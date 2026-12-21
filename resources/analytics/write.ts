@@ -1365,6 +1365,11 @@ function resolveFineTier(): FineTierConfig | undefined {
 	return active ? config : undefined;
 }
 
+/** Benchmarks only: settles once no aggregation cycle is running. */
+export function aggregationSettled(): Promise<void> {
+	return (runningAggregation ?? Promise.resolve()).catch(() => {});
+}
+
 /** Benchmarks only: the timing of every history write the runner makes. */
 export function onFineTierTiming(
 	listener: ((timing: CycleTiming & { kind: string; gauges: boolean }) => void) | undefined
@@ -1502,10 +1507,15 @@ async function aggregation(fromPeriod, toPeriod = 60000, forced: ForcedCycle = {
 		return;
 	historyCycle = historyTakesCycle() ? { rows: [], min: undefined, timing: newTiming() } : undefined;
 	// Taken once: a cycle that fails after this does not see the period again, so its rows are never stored twice.
-	const reported = waitingPeriods.take();
+	let reported = waitingPeriods.take();
 	aggregationBehind = Boolean(reported?.sealed);
 	// a fine entry is keyed by when its reports arrived, as rollups bucket it
 	if (fine?.mode === 'base' && reported && historyCycle) historyCycle.min = reported.first;
+	// a fine window the store cannot take is a gap, never a second of hdb_analytics rows
+	if (fine?.mode === 'base' && reported && !historyCycle) {
+		waitingPeriods.drop(reported, 'Analytics history could not take a fine window');
+		reported = undefined;
+	}
 	if (forced.key !== undefined && historyCycle) historyCycle.min ??= forced.key;
 	let hasUpdates = false;
 	if (reported) {

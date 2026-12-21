@@ -303,81 +303,85 @@ describe('stored finest analytics tier (harper#5438)', function () {
 			it(`paced: ${design.name}, ${scale} series, ${values} values/s`, async () => {
 				const pool = reportPool(scale, values);
 				await freshStore(design.fine);
-				if (design.control) {
-					setProperty(CONFIG_PARAMS.ANALYTICS_AGGREGATEPERIOD, 1);
-					setProperty(CONFIG_PARAMS.ANALYTICS_HISTORYTIERS, [
-						{ retention: '1h' },
-						{ period: 60, retention: '48h' },
-						{ period: 600, retention: '30d' },
-					]);
-					analytics.resetFineTierForBenchmarks(1000);
-				}
-				const period = design.control ? 1000 : PERIOD;
-				const tickEvery = Math.min(period, design.fine?.ms ?? Infinity) / 2;
-				const gcPauses = [];
-				const observer = new PerformanceObserver((list) => {
-					for (const entry of list.getEntries()) gcPauses.push([entry.startTime, entry.startTime + entry.duration]);
-				});
-				observer.observe({ entryTypes: ['gc'] });
-				const histogram = monitorEventLoopDelay({ resolution: 1 });
-				const timers = [];
-				let reportIndex = 0;
-				for (let t = 0; t < THREADS; t++) {
-					const timer = setTimeout(() => {
-						const repeat = setInterval(() => {
-							analytics.addAnalyticsReport(pool[Math.floor(reportIndex++ / THREADS) % POOL][t]);
-						}, 1000);
-						timers.push(repeat);
-					}, t * 250);
-					timers.push(timer);
-				}
-				const runner = setInterval(() => {
-					analytics.runAggregationCycle(1000, period).catch((error) => console.error(error));
-				}, tickEvery);
-				timers.push(runner);
-				// the first cycle opens the store and defines its series; every design pays it before measuring
-				await analytics.runAggregationCycle(1000, period, { fine: true, period: true });
-				const perSecond = [];
-				let cpu = process.threadCpuUsage();
-				let elu = performance.eventLoopUtilization();
-				let gcBefore = 0;
-				for (let s = 0; s < PACED_SECONDS; s++) {
-					await delay(1000);
-					const used = cpuMs(cpu);
-					cpu = process.threadCpuUsage();
-					const now = performance.eventLoopUtilization();
-					const busy = performance.eventLoopUtilization(now, elu);
-					elu = now;
-					const gcTotal = gcPauses.reduce((sum, [a, b]) => sum + (b - a), 0);
-					perSecond.push({ cpu: used, active: busy.active, gc: gcTotal - gcBefore });
-					gcBefore = gcTotal;
-					if (s === 9) histogram.enable();
-				}
-				for (const timer of timers) clearInterval(timer);
-				histogram.disable();
-				observer.disconnect();
-				await delay(200);
-				const steady = perSecond.slice(10);
-				const steadyGc = gcPauses.filter(([a]) => a > performance.now() - (PACED_SECONDS - 10) * 1000 - 400);
-				result('paced', {
-					design: design.name,
-					scale,
-					values,
-					seconds: PACED_SECONDS,
-					mainCpuMsPerSecond: summary(steady.map((s) => s.cpu)),
-					eluActiveMsPerSecond: summary(steady.map((s) => s.active)),
-					gcMsPerSecond: summary(steady.map((s) => s.gc)),
-					maxGcPauseMs: Math.round(Math.max(0, ...steadyGc.map(([a, b]) => b - a)) * 100) / 100,
-					eventLoopDelayMs: {
-						p50: histogram.percentile(50) / 1e6,
-						p99: histogram.percentile(99) / 1e6,
-						max: histogram.max / 1e6,
-					},
-					storeBytes: directoryStats(historyStorePath()).bytes,
-				});
-				if (design.control) {
-					setProperty(CONFIG_PARAMS.ANALYTICS_AGGREGATEPERIOD, PERIOD / 1000);
-					setProperty(CONFIG_PARAMS.ANALYTICS_HISTORYTIERS, undefined);
+				try {
+					if (design.control) {
+						setProperty(CONFIG_PARAMS.ANALYTICS_AGGREGATEPERIOD, 1);
+						setProperty(CONFIG_PARAMS.ANALYTICS_HISTORYTIERS, [
+							{ retention: '1h' },
+							{ period: 60, retention: '48h' },
+							{ period: 600, retention: '30d' },
+						]);
+						analytics.resetFineTierForBenchmarks(1000);
+					}
+					const period = design.control ? 1000 : PERIOD;
+					const tickEvery = Math.min(period, design.fine?.ms ?? Infinity) / 2;
+					const gcPauses = [];
+					const observer = new PerformanceObserver((list) => {
+						for (const entry of list.getEntries()) gcPauses.push([entry.startTime, entry.startTime + entry.duration]);
+					});
+					observer.observe({ entryTypes: ['gc'] });
+					const histogram = monitorEventLoopDelay({ resolution: 1 });
+					const timers = [];
+					let reportIndex = 0;
+					for (let t = 0; t < THREADS; t++) {
+						const timer = setTimeout(() => {
+							const repeat = setInterval(() => {
+								analytics.addAnalyticsReport(pool[Math.floor(reportIndex++ / THREADS) % POOL][t]);
+							}, 1000);
+							timers.push(repeat);
+						}, t * 250);
+						timers.push(timer);
+					}
+					const runner = setInterval(() => {
+						analytics.runAggregationCycle(1000, period).catch((error) => console.error(error));
+					}, tickEvery);
+					timers.push(runner);
+					// one round of reports and a cycle open the store and define every series; each design pays that first
+					for (let t = 0; t < THREADS; t++) analytics.addAnalyticsReport(pool[0][t]);
+					await analytics.runAggregationCycle(1000, period, { fine: true, period: true });
+					const perSecond = [];
+					let cpu = process.threadCpuUsage();
+					let elu = performance.eventLoopUtilization();
+					let gcBefore = 0;
+					for (let s = 0; s < PACED_SECONDS; s++) {
+						await delay(1000);
+						const used = cpuMs(cpu);
+						cpu = process.threadCpuUsage();
+						const now = performance.eventLoopUtilization();
+						const busy = performance.eventLoopUtilization(now, elu);
+						elu = now;
+						const gcTotal = gcPauses.reduce((sum, [a, b]) => sum + (b - a), 0);
+						perSecond.push({ cpu: used, active: busy.active, gc: gcTotal - gcBefore });
+						gcBefore = gcTotal;
+						if (s === 9) histogram.enable();
+					}
+					for (const timer of timers) clearInterval(timer);
+					histogram.disable();
+					observer.disconnect();
+					await analytics.aggregationSettled();
+					const steady = perSecond.slice(10);
+					const steadyGc = gcPauses.filter(([a]) => a > performance.now() - (PACED_SECONDS - 10) * 1000 - 400);
+					result('paced', {
+						design: design.name,
+						scale,
+						values,
+						seconds: PACED_SECONDS,
+						mainCpuMsPerSecond: summary(steady.map((s) => s.cpu)),
+						eluActiveMsPerSecond: summary(steady.map((s) => s.active)),
+						gcMsPerSecond: summary(steady.map((s) => s.gc)),
+						maxGcPauseMs: Math.round(Math.max(0, ...steadyGc.map(([a, b]) => b - a)) * 100) / 100,
+						eventLoopDelayMs: {
+							p50: histogram.percentile(50) / 1e6,
+							p99: histogram.percentile(99) / 1e6,
+							max: histogram.max / 1e6,
+						},
+						storeBytes: directoryStats(historyStorePath()).bytes,
+					});
+				} finally {
+					if (design.control) {
+						setProperty(CONFIG_PARAMS.ANALYTICS_AGGREGATEPERIOD, PERIOD / 1000);
+						setProperty(CONFIG_PARAMS.ANALYTICS_HISTORYTIERS, undefined);
+					}
 				}
 			});
 

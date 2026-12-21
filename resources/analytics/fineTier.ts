@@ -10,6 +10,7 @@
  *   written to a log of its own, outside the rollup chain.
  */
 import type { Tier } from './historyStore.ts';
+import harperLogger from '../../utility/logging/harper_logger.ts';
 
 export interface FineTierConfig {
 	mode: 'off' | 'base' | 'side';
@@ -38,6 +39,16 @@ const OFF: FineTierConfig = {
 function normalize(partial: Partial<FineTierConfig> | undefined): FineTierConfig {
 	if (!partial) return OFF;
 	const config = { ...OFF, ...partial };
+	if (
+		!['off', 'base', 'side'].includes(config.mode) ||
+		!(config.ms >= 1000 && config.ms % 1000 === 0) ||
+		!(config.retention > 0)
+	) {
+		harperLogger
+			.forComponent('analytics')
+			.warn('HARPER_ANALYTICS_FINE_TIER is not a valid fine-tier config; it is off');
+		return OFF;
+	}
 	// the base tier is what a restart keeps, so its windows are stored at a clean stop unless a run says otherwise
 	if (config.mode === 'base' && partial.exitDrain === undefined) config.exitDrain = true;
 	return config;
@@ -49,7 +60,7 @@ function fromEnvironment(): FineTierConfig {
 	try {
 		return normalize(JSON.parse(text));
 	} catch {
-		// a measurement switch: a value it cannot read leaves the store as it is
+		harperLogger.forComponent('analytics').warn('HARPER_ANALYTICS_FINE_TIER is not JSON; the fine tier is off');
 		return OFF;
 	}
 }

@@ -447,7 +447,20 @@ export class HistoryStore {
 			timing.encode += now - mark;
 			mark = now;
 		};
-		const budget = new EventLoopBudget();
+		const untimed = new EventLoopBudget();
+		// a yield is not encoding: the time spent waiting for the turn is left out of the timing
+		const budget = timing
+			? {
+					pause: () => {
+						const pause = untimed.pause();
+						if (!pause) return pause;
+						lap();
+						return pause.then(() => {
+							mark = performance.now();
+						});
+					},
+				}
+			: untimed;
 		const byMetric = new Map<
 			string,
 			{ series: Map<string, { labels: Labels; state: SeriesState }>; rows: CycleRow[] }
@@ -466,11 +479,7 @@ export class HistoryStore {
 			if (existing) foldState(existing.state, state);
 			else forMetric.series.set(key, { labels, state });
 			const pause = budget.pause();
-			if (pause) {
-				lap();
-				await pause;
-				if (timing) mark = performance.now();
-			}
+			if (pause) await pause;
 		}
 		const staged = new Staged();
 		const fields: Record<string, any> = {};
@@ -478,14 +487,18 @@ export class HistoryStore {
 		for (const { series } of byMetric.values())
 			for (const { state } of series.values()) if (state.rows > periods) periods = state.rows;
 		for (const [metric, { series, rows }] of byMetric) {
-			const block = await this.#prepareBlock(metric, series.values(), staged, cycle.min, budget, periods, rows);
+			const block = await this.#prepareBlock(
+				metric,
+				series.values(),
+				staged,
+				cycle.min,
+				budget as EventLoopBudget,
+				periods,
+				rows
+			);
 			if (block) fields[METRIC_KEY_PREFIX + metric] = encodeBlock(block);
 			const pause = budget.pause();
-			if (pause) {
-				lap();
-				await pause;
-				if (timing) mark = performance.now();
-			}
+			if (pause) await pause;
 		}
 		lap();
 		await this.#append(tierIndex, cycle.min, fields, staged, timing);

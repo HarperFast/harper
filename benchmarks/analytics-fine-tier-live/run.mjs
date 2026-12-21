@@ -83,7 +83,7 @@ function writeApp(root, routes) {
 	const directory = join(root, 'components', 'fine-tier-bench');
 	mkdirSync(directory, { recursive: true });
 	writeFileSync(join(directory, 'config.yaml'), "jsResource:\n  files: 'resources.js'\nrest: true\n");
-	const lines = [];
+	const lines = ["import { isMainThread } from 'node:worker_threads';"];
 	for (let i = 0; i < Math.max(routes, 1); i++)
 		lines.push(
 			`export class Route${i} extends Resource { static loadAsInstance = false; get() { return { route: ${i} }; } }`
@@ -91,6 +91,9 @@ function writeApp(root, routes) {
 	// a worker's own call of get_analytics, which is forwarded to the main thread and streamed back
 	lines.push(`export class HistoryRead extends Resource {
 	static loadAsInstance = false;
+	get() {
+		return { isMainThread };
+	}
 	async post(_target, body) {
 		return server.operation({ ...(await body), operation: 'get_analytics' }, { user: this.getContext()?.user }, true);
 	}
@@ -99,9 +102,18 @@ function writeApp(root, routes) {
 }
 
 let current;
+let interrupted = false;
+const loads = new Set();
+// a directory this harness created; nothing else under --root is deleted
+const MARKER = '.fine-tier-bench';
 async function startHarper(root, design, { fresh = true, routes } = {}) {
-	if (fresh) rmSync(root, { recursive: true, force: true });
+	if (interrupted) throw new Error('interrupted');
+	if (fresh && existsSync(root)) {
+		if (!existsSync(join(root, MARKER))) throw new Error(`${root} exists and was not created by this harness`);
+		rmSync(root, { recursive: true, force: true });
+	}
 	mkdirSync(root, { recursive: true });
+	writeFileSync(join(root, MARKER), '');
 	if (routes !== undefined) writeApp(root, routes);
 	const probeSocket = join(root, 'probe.sock');
 	const args = [
@@ -123,7 +135,8 @@ async function startHarper(root, design, { fresh = true, routes } = {}) {
 	];
 	const inherited = { ...process.env };
 	// the node's paths and settings are this run's alone
-	for (const name of Object.keys(inherited)) if (/^(HDB_|HARPER_|ROOTPATH|STORAGE)/.test(name)) delete inherited[name];
+	for (const name of Object.keys(inherited))
+		if (/^(HDB_|HARPER_|ROOTPATH|STORAGE|SCHEMAS_DATA_PATH)/.test(name)) delete inherited[name];
 	const env = {
 		...inherited,
 		HOME: root,
@@ -183,6 +196,7 @@ function probe(socketPath, command) {
 	return new Promise((resolve, reject) => {
 		const socket = net.connect(socketPath);
 		let text = '';
+		socket.setTimeout(30000, () => socket.destroy(new Error(`probe ${command} timed out`)));
 		socket.on('data', (chunk) => (text += chunk));
 		socket.on('end', () => resolve(text));
 		socket.on('error', reject);
@@ -190,8 +204,8 @@ function probe(socketPath, command) {
 	});
 }
 
-function request({ socketPath, port, path = '/', body }) {
-	const payload = Buffer.from(JSON.stringify(body));
+function request({ socketPath, port, path = '/', body, method = 'POST' }) {
+	const payload = body === undefined ? Buffer.alloc(0) : Buffer.from(JSON.stringify(body));
 	return new Promise((resolve, reject) => {
 		const started = performance.now();
 		let firstByte;
@@ -201,7 +215,7 @@ function request({ socketPath, port, path = '/', body }) {
 				host: socketPath ? undefined : '127.0.0.1',
 				port,
 				path,
-				method: 'POST',
+				method,
 				headers: { 'content-type': 'application/json', 'content-length': payload.length, 'authorization': AUTH },
 			},
 			(response) => {
@@ -223,6 +237,7 @@ function request({ socketPath, port, path = '/', body }) {
 				response.on('error', reject);
 			}
 		);
+		req.setTimeout(300000, () => req.destroy(new Error(`${path} timed out`)));
 		req.on('error', reject);
 		req.end(payload);
 	});
@@ -275,7 +290,8 @@ function startLoad(routes, seconds, out) {
 		],
 		{ stdio: 'inherit' }
 	);
-	const done = new Promise((resolve) => child.once('exit', resolve));
+	loads.add(child);
+	const done = new Promise((resolve) => child.once('exit', resolve)).finally(() => loads.delete(child));
 	return {
 		stop: async () => {
 			try {
@@ -358,8 +374,7 @@ async function loadRun(designName, scale) {
 	try {
 		stored = await seriesPerPeriod();
 		if (client && (design.fine?.mode === 'base' || design.analytics.aggregatePeriod === 1)) {
-			// one stored entry per finest period: counts per entry, not per second, for a 5 s or 10 s tier
-			// per-second request counts as the 1 s tier stores them, against what the client received
+			// request counts per stored entry (one per finest period), against the client's per second
 			const rows = await analyticsRows('duration', measureFrom, measureTo);
 			const bySecond = new Map();
 			for (const row of rows) {
@@ -488,6 +503,8 @@ async function readRun(scale) {
 	);
 	await startHarper(root, design, { fresh: false });
 	await delay(3000);
+	const served = JSON.parse((await request({ port: HTTP_PORT, path: '/HistoryRead', method: 'GET' })).text);
+	if (served.isMainThread !== false) throw new Error('/HistoryRead was not served by a worker');
 	// windows end at the newest seeded entry; the hour is 59 minutes, so it starts inside the 1 s tier's 1 h retention
 	// for the whole minute these reads take, and the read stays on that tier
 	const now = seeded.end + 1;
@@ -509,8 +526,9 @@ async function readRun(scale) {
 				if (response.status >= 300) throw new Error(`${pathName}: ${response.status} ${response.text.slice(0, 300)}`);
 				const rows = JSON.parse(response.text);
 				// one row per latency series per second of the window: anything less was answered from a coarser tier
-				const expected = Math.round(scale * 0.12) * Math.floor((now - start) / 1000);
-				if (rows.length < expected * 0.99)
+				// the newest seeded entry is a second before the seed's end
+				const expected = Math.round(scale * 0.12) * (Math.floor((now - start) / 1000) - 1);
+				if (rows.length < expected * 0.997)
 					throw new Error(
 						`${windowName} via ${pathName}: ${rows.length} rows, expected about ${expected} from the 1 s tier`
 					);
@@ -535,6 +553,8 @@ async function readRun(scale) {
 
 for (const signal of ['SIGINT', 'SIGTERM'])
 	process.on(signal, async () => {
+		interrupted = true;
+		for (const load of loads) load.kill('SIGKILL');
 		if (current) await stopHarper('SIGKILL');
 		process.exit(130);
 	});

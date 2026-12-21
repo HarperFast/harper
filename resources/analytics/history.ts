@@ -121,8 +121,8 @@ export function historyStoreForRead(): HistoryStore | undefined {
 }
 
 /**
- * When this node last ran an aggregation cycle, as far as the store knows: its newest tier-1 key, the cycle's first
- * minted time. Never later than the clock, which a key can be after the clock stepped back.
+ * When this node last ran an aggregation cycle, as far as the store knows: its base tier's newest key (tier 1's, or a
+ * fine tier's in the fine-tier prototype). Never later than the clock, which a key can be after the clock stepped back.
  */
 export function newestHistoryCycleTime(): number | undefined {
 	try {
