@@ -1,6 +1,6 @@
 import { isMainThread } from 'node:worker_threads';
 import { readdirSync } from 'node:fs';
-import { basename, join } from 'node:path';
+import { join } from 'node:path';
 import harperLogger from '../../utility/logging/harper_logger.ts';
 import { get as envGet } from '../../utility/environment/environmentManager.ts';
 import { CONFIG_PARAMS } from '../../utility/hdbTerms.ts';
@@ -35,15 +35,22 @@ export function historyStorePath(): string {
 /**
  * Whether the store may ever have held an entry, asked without opening it. The first entry is the cutover, and it
  * creates a log segment; retention can delete every segment, but leaves the log's `txn.state`. Opening a store writes
- * neither. Any tier's log counts, and only a directory known not to exist is no evidence.
+ * neither. Any tier's log counts, and of the errors only a missing log directory is no evidence.
  */
 function hasCutoverEvidence(path: string): boolean {
+	const logs = join(path, 'transaction_logs');
+	let tiers: string[];
 	try {
-		return (readdirSync(join(path, 'transaction_logs'), { recursive: true }) as string[]).some(
-			(name) => name.endsWith('.txnlog') || basename(name) === 'txn.state'
-		);
+		tiers = readdirSync(logs);
 	} catch (error) {
 		return error.code !== 'ENOENT' && error.code !== 'ENOTDIR';
+	}
+	try {
+		return tiers.some((tier) =>
+			readdirSync(join(logs, tier)).some((name) => name.endsWith('.txnlog') || name === 'txn.state')
+		);
+	} catch {
+		return true;
 	}
 }
 

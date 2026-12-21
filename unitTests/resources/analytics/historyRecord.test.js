@@ -238,6 +238,15 @@ describe('analytics history fold rules', () => {
 		assert.strictEqual(row.ratio, 14 / 40);
 	});
 
+	it('keeps the number of a measure another period has as null, whichever comes first', () => {
+		for (const sizes of [
+			[null, 8],
+			[8, null],
+		])
+			assert.strictEqual(stateToRow(fold(sizes.map((size) => ({ count: 1, size }))), {}).size, 8);
+		assert.strictEqual(stateToRow(fold([{ count: 1, size: null }]), {}).size, null);
+	});
+
 	for (const count of [5, 0])
 		it(`keeps the ratio of a fold in which a row of count ${count} has a total that is not a number`, () => {
 			const state = foldState(stateFromRow({ count: 5, total: 10 }), stateFromRow({ count, total: NaN }));

@@ -138,6 +138,7 @@ export function foldState(target: SeriesState, source: SeriesState): SeriesState
 		const existing = target.numbers.get(name);
 		if (!existing) {
 			target.numbers.set(name, { ...measure });
+			target.others.delete(name);
 			continue;
 		}
 		switch (measure.kind) {
@@ -160,7 +161,8 @@ export function foldState(target: SeriesState, source: SeriesState): SeriesState
 			}
 		}
 	}
-	for (const [name, value] of source.others) target.others.set(name, value);
+	// a period without a number for a measure leaves the numbers of the others
+	for (const [name, value] of source.others) if (!target.numbers.has(name)) target.others.set(name, value);
 	target.rows += source.rows;
 	target.totalCount += source.totalCount;
 	target.totalSum += source.totalSum;

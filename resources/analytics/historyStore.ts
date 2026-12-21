@@ -362,7 +362,7 @@ export class HistoryStore {
 					if (decode instanceof Set && !decode.has(metric)) continue;
 					try {
 						const bytes = record[METRIC_KEY_PREFIX + metric];
-						if (!bytes && !toFold) continue;
+						if (bytes === undefined && !toFold) continue;
 						blocks.set(metric, decodeBlock(bytes, histograms));
 					} catch (error) {
 						if (!toFold) {
@@ -764,15 +764,18 @@ export class HistoryStore {
 	}
 
 	/** After each cycle: a flush moves every log's flushed position (log-only commits leave nothing to flush otherwise),
-	 * and retention runs only on open and on purgeLogs(). */
+	 * and retention runs only on open and on purgeLogs(). A full disk fails the flush, and needs the purge all the more. */
 	async maintain(now = Date.now()): Promise<void> {
-		await this.db.flush();
-		if (now - this.#lastPurge >= PURGE_INTERVAL) {
-			// each log's recorded retention, a retired tier's log included; a tier expires by age whatever its rollup did
-			this.db.purgeLogs();
-			this.#lastPurge = now;
+		try {
+			await this.db.flush();
+			await this.#sealCutover();
+		} finally {
+			if (now - this.#lastPurge >= PURGE_INTERVAL && !this.closing) {
+				// each log's recorded retention, a retired tier's log included; a tier expires by age whatever its rollup did
+				this.db.purgeLogs();
+				this.#lastPurge = now;
+			}
 		}
-		await this.#sealCutover();
 	}
 
 	#warnOnce(key: string, message: string) {
