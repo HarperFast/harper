@@ -454,6 +454,8 @@ const ABSENT_ENTRY = Object.freeze({
 });
 const KEEP_STALE = Object.freeze({ allowStaleWhileRevalidate: () => true });
 const sourceInstanceHooks = new WeakMap<object, boolean>();
+// Contexts of source fills: their expiresAt belongs to the cache record, not to writes made through them.
+const sourceFillContexts = new WeakSet<object>();
 // `$distance` is left out: it can fall back to the record
 const ENTRY_SORT_ATTRIBUTES = new Set(['$id', '$updatedtime', '$updatedTime', '$expiresAt', '$score', '$highlights']);
 const MAX_CONCURRENT_HISTORY_REMOVALS = 10;
@@ -7845,14 +7847,13 @@ export function makeTable(options): TableResourceClass {
 					// options/context expiresAt are the most specific overrides, except that a source-applied write
 					// skips the context's: the apply loop shares one context (its first event, or the transaction
 					// event) across the whole source transaction. A source-fill context's expiresAt is the cache
-					// record's, which getFromSource passes as options.expiresAt, so a sibling-table write made through
-					// that context must not inherit it. A record @expiresAt field (resolved below, once
+					// record's, which getFromSource passes as options.expiresAt. A record @expiresAt field (resolved below, once
 					// recordToStore is merged) overrides the table default in both directions; the table default is
 					// the final fallback. -1 means no expiration.
 					let expiresAt: number | undefined = options?.expiresAt ?? undefined;
 					if (expiresAt === undefined) {
 						const contextExpiresAt = context?.expiresAt;
-						if (contextExpiresAt != undefined && !options?.isNotification && !(context as any).isSourceFill)
+						if (contextExpiresAt != undefined && !options?.isNotification && !sourceFillContexts.has(context))
 							expiresAt = contextExpiresAt;
 					}
 					let auditExpiresAt: number | undefined;
@@ -16804,7 +16805,6 @@ export function makeTable(options): TableResourceClass {
 		// we create a new context for the source, we want to determine the timestamp and don't want to
 		// attribute this to the current user
 		const sourceContext = {
-			isSourceFill: true,
 			requestContext: context,
 			// provide access to previous data
 			replacingRecord: existingRecord,
@@ -16821,6 +16821,7 @@ export function makeTable(options): TableResourceClass {
 			// a fill is a copy the source can supply again, so a configured confirmation default does not apply
 			replicatedConfirmation: 0,
 		};
+		sourceFillContexts.add(sourceContext);
 		const responseHeaders = (context as any)?.responseHeaders;
 		return new Promise((resolve, reject) => {
 			// we don't want to wait for the transaction because we want to return as fast as possible

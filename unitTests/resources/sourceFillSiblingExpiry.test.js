@@ -14,8 +14,7 @@ const PAST_EXPIRY_MS = CACHE_EXPIRATION_S * 1000 + 300;
 
 describe('A source fill expires only the cache record it resolves', function () {
 	this.timeout(20000);
-	let Cache, Permanent, Longer;
-	let sourceSetsExpiresAt = false;
+	let Cache, SourceDeadlineCache, Permanent, Longer;
 
 	before(function () {
 		setupTestDBPath();
@@ -37,9 +36,15 @@ describe('A source fill expires only the cache record it resolves', function () 
 			expiration: 3600,
 			attributes: [{ name: 'id', isPrimaryKey: true }, { name: 'tag' }],
 		});
-		Cache.sourcedFrom({
+		SourceDeadlineCache = table({
+			table: 'SiblingExpirySourceDeadlineCache',
+			database: 'test',
+			expiration: 3600,
+			attributes: [{ name: 'id', isPrimaryKey: true }, { name: 'name' }],
+		});
+		const siblingWritingSource = (setsExpiresAt) => ({
 			async get(id, context) {
-				if (sourceSetsExpiresAt) context.expiresAt = Date.now() + CACHE_EXPIRATION_S * 1000;
+				if (setsExpiresAt) context.expiresAt = Date.now() + CACHE_EXPIRATION_S * 1000;
 				const blob = await createBlob(randomBytes(20000)); // over the file-storage threshold
 				await Permanent.put(`put-${id}`, { id: `put-${id}`, tag: 'put', blob }, context);
 				await Permanent.patch(`patch-${id}`, { tag: 'patched' }, context);
@@ -47,15 +52,17 @@ describe('A source fill expires only the cache record it resolves', function () 
 				return { id, name: 'name ' + id };
 			},
 		});
+		Cache.sourcedFrom(siblingWritingSource(false));
+		SourceDeadlineCache.sourcedFrom(siblingWritingSource(true));
 	});
 
 	for (const setsExpiresAt of [false, true]) {
 		it(`leaves sibling-table rows on their own expiry when the source ${setsExpiresAt ? 'sets' : 'does not set'} context.expiresAt`, async function () {
-			sourceSetsExpiresAt = setsExpiresAt;
+			const CacheTable = setsExpiresAt ? SourceDeadlineCache : Cache;
 			const id = setsExpiresAt ? 'with-context' : 'no-context';
 			await Permanent.put(`patch-${id}`, { id: `patch-${id}`, tag: 'original' });
 
-			const cached = await Cache.get(id);
+			const cached = await CacheTable.get(id);
 			assert.equal(cached.name, 'name ' + id);
 			const putId = `put-${id}`;
 			const longerId = `longer-${id}`;
@@ -64,12 +71,12 @@ describe('A source fill expires only the cache record it resolves', function () 
 
 			const blobPath = getFilePathForBlob(Permanent.primaryStore.getEntry(putId).value.blob);
 			assert.ok(blobPath && existsSync(blobPath), 'precondition: the blob is file-backed');
-			const cacheEntry = Cache.primaryStore.getEntry(id);
+			const cacheEntry = CacheTable.primaryStore.getEntry(id);
 			assert.ok(cacheEntry.expiresAt > Date.now() - 1, 'precondition: the cache record carries a live expiry');
 
 			await delay(PAST_EXPIRY_MS);
 
-			const expiredCacheEntry = Cache.primaryStore.getEntry(id);
+			const expiredCacheEntry = CacheTable.primaryStore.getEntry(id);
 			assert.ok(!expiredCacheEntry || expiredCacheEntry.expiresAt < Date.now(), 'the cache record itself expires');
 			for (const key of [putId, `patch-${id}`]) {
 				const entry = Permanent.primaryStore.getEntry(key);
