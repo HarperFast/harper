@@ -37,6 +37,8 @@ const RANGES = (literal) => [
 	`BETWEEN ${literal} AND '30'`,
 ];
 const isNumberLiteral = (literal) => !literal.startsWith("'");
+const isNumericText = (literal) =>
+	literal.startsWith("'") && literal.length > 2 && !Number.isNaN(Number(literal.slice(1, -1)));
 // what the index reads a Date by: a number, or text a Date parses (#4151 owns the residual's reading of these)
 const hasDateReading = (literal) => !["'null'", "''", "'$a'", "'abc'"].includes(literal);
 
@@ -105,6 +107,8 @@ describe('SQL v2 reads a pushed literal as SQL, not as URL text', function () {
 					const equality = !RANGES(literal).includes(predicate);
 					// unchanged differences (sqlEngine/DESIGN.md, Pushed values)
 					if (type === 'Any' && isNumberLiteral(literal) && !predicate.includes('IN')) continue;
+					// `=` stays strict on an untyped attribute, as legacy's is
+					if (type === 'Any' && isNumericText(literal) && predicate.startsWith('= ')) continue;
 					if (type === 'Date' && equality && hasDateReading(literal)) continue;
 					if (type === 'Date' && !equality && !hasDateReading(literal)) {
 						it(`refuses v ${predicate}, which compares a Date with text that is no date`, async () => {
@@ -133,7 +137,8 @@ describe('SQL v2 reads a pushed literal as SQL, not as URL text', function () {
 		assert.deepStrictEqual(await select('Int', `vi < ''`), [2, 3, 4, 5, 6, 7, 8]);
 		assert.deepStrictEqual(await select('Int', `vi = '10'`), [3]);
 		assert.deepStrictEqual(await select('Float', `vi >= 'zz'`), []);
-		assert.deepStrictEqual(await select('Any', `vi = '123'`), [6, 7]);
+		assert.deepStrictEqual(await select('Any', `vi = '123'`), [7]);
+		assert.deepStrictEqual(await select('Any', `vi IN ('123')`), [6, 7]);
 		assert.deepStrictEqual(await select('Any', `vi = 'null'`), [9]);
 		assert.deepStrictEqual(await select('Any', `vi IN ('05')`), [14, 15]);
 		assert.deepStrictEqual(await select('Any', `vi > '20'`), [5, 6, 9, 13]);
@@ -232,12 +237,12 @@ describe('SQL v2 reads a pushed literal as SQL, not as URL text', function () {
 		await Big.put({ id: 3, grp: 'g', v: '9007199254740993' });
 		const big = async (where) =>
 			ids(await sql(`SELECT id FROM test.SqlPushdownLiteralBig WHERE grp = 'g' AND ${where}`));
-		assert.deepStrictEqual(await big(`v = '9007199254740993'`), [2, 3]);
+		assert.deepStrictEqual(await big(`v = '9007199254740993'`), [3]);
 		assert.deepStrictEqual(await big(`v > '9007199254740992'`), [2, 3]);
 		await Big.put({ id: 4, grp: 'g', v: 1n });
 		assert.deepStrictEqual(await big(`v = '1.00000000000000001'`), []);
 		assert.deepStrictEqual(await big(`v BETWEEN '2024-01-01T00:00:00Z' AND '2024-13-01'`), []);
-		await assert.rejects(sql(`SELECT id FROM test.SqlPushdownLiteralBig WHERE v = '9007199254740993'`), {
+		await assert.rejects(sql(`SELECT id FROM test.SqlPushdownLiteralBig WHERE v > '9007199254740992'`), {
 			name: 'EngineRuntimeError',
 			statusCode: 400,
 		});
@@ -318,7 +323,10 @@ describe('SQL v2 reads a pushed literal as SQL, not as URL text', function () {
 			for (const [type, predicate] of WRITES) {
 				it(`UPDATE and DELETE WHERE vi ${predicate} change the rows the mirror selects`, async () => {
 					const Table = tables[type];
-					const expected = await mirror(type, predicate);
+					await seed(type);
+					// the residual's `=` is loose; an untyped attribute's indexed `=` stays strict, as legacy's is
+					const strict = type === 'Any' && predicate.startsWith('= ');
+					const expected = strict ? await select(type, `vi ${predicate}`, 'legacy') : await mirror(type, predicate);
 					await sql(`UPDATE test.SqlPushdownLiteral${type} SET mark = 'hit' WHERE vi ${predicate}`, engine);
 					const marked = [];
 					for await (const row of Table.search({ select: ['id', 'mark'], allowFullScan: true }))

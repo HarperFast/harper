@@ -61,8 +61,9 @@ export function readBound(value: unknown, attribute: ReadAttribute | undefined, 
 		}
 		case undefined:
 		case 'Any': {
-			// the residual equates a string with itself and with every number its reading equals
-			const n = typeof value === 'string' ? stringToNumber(value) : Number.NaN;
+			// Legacy's `=` on an untyped attribute is strict, a quoted number is only the string; its `!=` and IN are
+			// loose, so `!=` excludes the number too (an IN item seeks it in `inVariants`).
+			const n = comparator === 'ne' && typeof value === 'string' ? stringToNumber(value) : Number.NaN;
 			if (n !== n) return [{ comparator, value }];
 			if (isAmbiguousKey(value as string, n)) return WITHHELD;
 			return [

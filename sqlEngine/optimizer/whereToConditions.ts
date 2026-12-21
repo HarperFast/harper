@@ -703,16 +703,16 @@ function typeOfAttribute(name: string, attributes: IndexedAttribute[] | undefine
 }
 
 // An IN item also matches the other form of a number (legacy AlaSQL's loose `==` membership): `id IN (5)` finds '5'.
-// `readBound` reads a string on an untyped attribute as itself and its number; an ID or a list with no element type
-// gets the number here. A BigInt item is read by BigInt(), and beyond 2^53 the other form spells another integer.
+// A quoted number also seeks the number on an untyped attribute, an ID or a list with no element type. A BigInt item is read by BigInt(), and beyond 2^53 the other form spells another integer.
 function inVariants(value: unknown, attribute: IndexedAttribute | undefined): unknown[] {
 	const type = attribute?.elementType ?? attribute?.type;
 	if (type === 'BigInt') return [value];
 	if (typeof value === 'number')
 		return Number.isSafeInteger(value) || !Number.isInteger(value) ? [value, String(value)] : [value];
-	if (typeof value === 'string' && (type === 'ID' || type === 'array')) {
+	if (typeof value === 'string' && (type === undefined || type === 'Any' || type === 'ID' || type === 'array')) {
 		const n = stringToNumber(value);
-		if (n === n) return [value, n];
+		// beyond 2^53 a double keys several integers, which only the residual tells apart
+		if (n === n && !(Number.isInteger(n) && !Number.isSafeInteger(n))) return [value, n];
 	}
 	return [value];
 }
