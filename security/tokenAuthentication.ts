@@ -205,7 +205,11 @@ export async function createTokens(authObj: AuthObject): Promise<JWTTokens> {
 			// No passwordless self-mint: a scoped token's username is an unverified attribution label (a
 			// real user created later with that name would get the standing tokens), and a bearer-validator
 			// principal would trade a component's token for longer-lived Harper tokens.
-			if (authObj.hdb_user?._scopedToken || (authObj.hdb_user as any)?._bearerValidator) {
+			if (
+				authObj.hdb_user?._scopedToken ||
+				(authObj.hdb_user as any)?._bearerValidator ||
+				(authObj.hdb_user as any)?._identityProvider
+			) {
 				throw new ClientError(AUTHENTICATION_ERROR_MSGS.INVALID_CREDENTIALS, HTTP_STATUS_CODES.UNAUTHORIZED);
 			}
 			// if the username and password are not provided, use the hdb_user making the request.
@@ -298,7 +302,10 @@ export async function createTokens(authObj: AuthObject): Promise<JWTTokens> {
 const MAX_SCOPED_TOKEN_LENGTH = 12288;
 
 async function createScopedToken(authObj: AuthObject): Promise<JWTTokens> {
-	if ((authObj.hdb_user as any)?._bearerValidator && !isOperationAuthorizationBypassed()) {
+	if (
+		((authObj.hdb_user as any)?._bearerValidator || (authObj.hdb_user as any)?._identityProvider) &&
+		!isOperationAuthorizationBypassed()
+	) {
 		throw new ClientError(AUTHENTICATION_ERROR_MSGS.INVALID_CREDENTIALS, HTTP_STATUS_CODES.UNAUTHORIZED);
 	}
 	if (authObj.password) {

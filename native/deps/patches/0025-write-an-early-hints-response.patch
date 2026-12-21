@@ -1,0 +1,25 @@
+HttpResponse::writeEarlyHints sends a 103 Early Hints informational response with the given header lines
+before the response's status, as writeContinue sends a 100, and refuses once the status has been written.
+Harper's request.sendEarlyHints() uses it, as it uses Node's writeEarlyHints.
+
+--- a/src/HttpResponse.h
++++ b/src/HttpResponse.h
+@@ -645,6 +645,18 @@ public:
+         return this;
+     }
+ 
++    /* Write a 103 Early Hints response with these header lines, each ending in CRLF, before the status;
++     * returns false once the status has been written */
++    bool writeEarlyHints(std::string_view headerLines) {
++        if (getHttpResponseData()->state & HttpResponseData<SSL>::HTTP_STATUS_CALLED) {
++            return false;
++        }
++        Super::template write<true>("HTTP/1.1 103 Early Hints\r\n", 26);
++        Super::template write<true>(headerLines.data(), (int) headerLines.length());
++        Super::template write<true>("\r\n", 2);
++        return true;
++    }
++
+     /* Write the HTTP status */
+     HttpResponse *writeStatus(std::string_view status) {
+         HttpResponseData<SSL> *httpResponseData = getHttpResponseData();

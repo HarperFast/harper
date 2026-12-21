@@ -29,6 +29,7 @@ import { table, type Table } from './databases.ts';
 import { attributeToFragment } from './jsonSchemaTypes.ts';
 import type { RecordLockOptions } from './recordLock.ts';
 import type { WritableRecord } from './ResourceInterface.ts';
+import { compileRowAccess } from './rowAccess.ts';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Field model — phantom-typed Field. Flags are set via GETTER PROPERTIES (no call):
@@ -287,6 +288,8 @@ export interface DefineTableOptions {
 	splitSegments?: boolean;
 	trackDeletes?: boolean;
 	randomAccessFields?: boolean;
+	/** `@rowAccess` parity: per-row rules for identity-provider principals, in the REST query grammar. */
+	rowAccess?: { read?: string | string[]; write?: string };
 }
 
 function memoize<T>(fn: () => T): () => T {
@@ -427,7 +430,10 @@ export function defineTableUsing<S extends Shape>(
 	options: DefineTableOptions = {}
 ): TableHandle<S> {
 	const typeDef = compileTypeDef(name, shape, options);
+	// a bad rule fails before the declaration changes the table
+	if (options.rowAccess != null) compileRowAccess(options.rowAccess, typeDef.attributes);
 	const tableClass = tableFactory(typeDef);
 	typeDef.tableClass = tableClass;
+	(tableClass as any).setRowAccess?.(options.rowAccess ?? null);
 	return tableClass as TableHandle<S>;
 }

@@ -312,6 +312,30 @@ export function withProxyProtocol(listener: (socket: any) => void, prehandoffTim
 	};
 }
 
+/** What the Node mirror's socket carries after applyDefaultPeerCertificate and applyProxyHeader. */
+export interface ProxiedConnection {
+	remoteAddress?: string;
+	remotePort?: number;
+	authorized: boolean;
+	getPeerCertificate: (detailed?: boolean) => any;
+	connectionInfo?: ConnectionInfo;
+}
+
+/**
+ * The client a connection's PROXY header (already framed, as uWS frames it) declares, in the shape the Node
+ * mirror gives its socket: by the same two functions, so both servers read a forwarded identity alike.
+ * Undefined for bytes that do not decode as a header, which the connection must not be served on.
+ */
+export function connectionFromProxyHeader(header: Buffer | undefined): ProxiedConnection | undefined {
+	const connection = {} as ProxiedConnection;
+	applyDefaultPeerCertificate(connection);
+	if (!header) return connection;
+	const decision = decodeProxyHeader(header);
+	if (decision.kind !== 'header' || decision.headerLength !== header.length) return undefined;
+	applyProxyHeader(connection, decision);
+	return connection;
+}
+
 const returnEmptyPeerCertificate = () => ({});
 
 /**
