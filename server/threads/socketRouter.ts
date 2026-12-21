@@ -12,7 +12,7 @@ import {
 	canaryVerdictTimeoutMs,
 } from './manageThreads.ts';
 import { admittedIsolatedApplications, failedClosedApplications } from './isolatedApplications.ts';
-import { lifecycle as componentLifecycle } from '../../components/status/index.ts';
+import { lifecycle as componentLifecycle, statusForComponent } from '../../components/status/index.ts';
 import * as hdbTerms from '../../utility/hdbTerms.ts';
 import * as harperLogger from '../../utility/logging/harper_logger.ts';
 import { recordHostname } from '../../resources/analytics/write.ts';
@@ -43,19 +43,26 @@ const HTTP_WORKER_STARTUP_DIAGNOSTIC_MS = 60000;
 let sweptSocketsDirectory = false;
 
 if (isMainThread) {
-	process.on('uncaughtException', (error) => {
+	process.on('uncaughtException', reportMainThreadUncaughtException);
+}
+
+// Any value can be thrown, null or one whose getters throw; a throw from this listener would end the process.
+export function reportMainThreadUncaughtException(error: any) {
+	try {
 		// TODO: Maybe we should try to log the first of each type of error
 		// Same `isHandled` contract as threadServer.js: an error another handler has already
 		// classified (a lost native file watch, for instance) must not be logged again here.
-		if ((error as any).isHandled) return;
-		if ((error as any).code === 'ECONNRESET') return; // that's what network connections do
-		if ((error as any).code === 'EIO') {
+		if (error?.isHandled) return;
+		if (error?.code === 'ECONNRESET') return; // that's what network connections do
+		if (error?.code === 'EIO') {
 			// that means the terminal is closed
 			harperLogger.disableStdio();
 			return;
 		}
 		console.error('uncaughtException', harperLogger.errorForLog(error));
-	});
+	} catch {
+		console.error('uncaughtException: a value whose properties could not be read');
+	}
 }
 
 export async function startHTTPThreads(threadCount = 2, dynamicThreads?: boolean) {
@@ -76,9 +83,10 @@ export async function startHTTPThreads(threadCount = 2, dynamicThreads?: boolean
 	// determine database storage path" before main() ever runs.
 	if (isMainThread && !sweptSocketsDirectory) {
 		sweptSocketsDirectory = true;
-		const { cleanupSocketsDirectory } = await import('../http.ts');
+		const { cleanupSocketsDirectory, prepareUwsDomainSockets } = await import('../http.ts');
 		if (isProcessShuttingDown()) return [];
 		cleanupSocketsDirectory();
+		prepareUwsDomainSockets();
 	}
 	recordHostname().catch((err) => harperLogger.error?.('Error recording hostname for analytics:', err));
 	// Drive transaction-log cooling from the main thread (the registry is a
@@ -193,6 +201,34 @@ let poolSize = 0;
 let dedicatedPoolsStarted = false;
 let dedicatedWorkerCount = 0;
 const refusedIsolated = new Set<string>(); // reported once, not on every reconcile
+// What this thread reported of each dedicated worker, by revision (every status write replaces `lastChecked`): a later
+// ready, or the application no longer being isolated, replaces or clears only a report that is still this thread's.
+const dedicatedWorkerReports = new Map<string, Date>();
+
+function reportDedicatedWorker(application: string, report: () => void) {
+	report();
+	dedicatedWorkerReports.set(application, statusForComponent(application).get()!.lastChecked);
+}
+
+function reportIsolatedFailure(application: string, error: Error, message: string) {
+	reportDedicatedWorker(application, () => componentLifecycle.workerFailed(application, error, message));
+}
+
+// The failure marks are this thread's record of the worker, so a running worker clears them even when a later report
+// on the application's key means its public status is no longer this thread's to replace.
+export function markDedicatedWorkerRunning(application: string): void {
+	componentLifecycle.completed(application);
+	if (dedicatedWorkerOwnsStatus(application)) {
+		reportDedicatedWorker(application, () =>
+			componentLifecycle.loaded(application, `Dedicated worker for '${application}' is running`)
+		);
+	}
+}
+
+function dedicatedWorkerOwnsStatus(application: string): boolean {
+	const current = statusForComponent(application).get();
+	return !current || current.lastChecked === dedicatedWorkerReports.get(application);
+}
 // A first release's start is held as its canary, so it may take the canary's whole report window before it binds.
 const isolatedWorkerReadyTimeoutMs = () => canaryVerdictTimeoutMs() + 60_000;
 let nextIsolatedIndex = 0;
@@ -204,6 +240,20 @@ type IsolatedSlot = {
 	application?: string;
 };
 const isolatedSlots = new Map<string, IsolatedSlot>();
+
+export function setIsolatedSlotForTests(application: string, slot: IsolatedSlot): void {
+	isolatedSlots.set(application, slot);
+}
+
+export function setPoolSizeForTests(size: number): void {
+	poolSize = size;
+}
+
+export function resetIsolatedApplicationForTests(application: string): void {
+	isolatedSlots.delete(application);
+	refusedIsolated.delete(application);
+	dedicatedWorkerReports.delete(application);
+}
 const poolSlots: IsolatedSlot[] = [];
 
 /**
@@ -219,7 +269,7 @@ function admitIsolatedWorkers(
 	for (const [name, refusal] of refused) {
 		if (only === undefined || only === name) reportIsolatedRefusal(name, refusal);
 	}
-	for (const name of admitted) refusedIsolated.delete(name);
+	for (const name of refusedIsolated) if (!refused.has(name)) refusedIsolated.delete(name);
 	return admitted;
 }
 
@@ -233,14 +283,16 @@ async function readFailedClosedApplications(): Promise<Map<string, Error> | unde
 	}
 }
 
-function reportIsolatedRefusal(name: string, refusal: string) {
-	if (refusedIsolated.has(name)) return;
+// Logged once, but marked again whenever the mark is gone, as after a retry clears the entry.
+export function reportIsolatedRefusal(name: string, refusal: string) {
+	const logged = refusedIsolated.has(name);
+	if (logged && statusForComponent(name).get()?.loadFailedOnWorker) return;
 	refusedIsolated.add(name);
 	const error = new Error(
 		`Application '${name}' is isolated but gets no dedicated worker: ${refusal}; it is not loaded anywhere`
 	);
-	harperLogger.error(error.message);
-	componentLifecycle.failed(name, error, `Component '${name}' failed to load`);
+	if (!logged) harperLogger.error(error.message);
+	reportDedicatedWorker(name, () => componentLifecycle.workerFailed(name, error, `Component '${name}' failed to load`));
 }
 
 /**
@@ -249,7 +301,7 @@ function reportIsolatedRefusal(name: string, refusal: string) {
  * only then has its slot freed, so the next reconcile retries against a worker that has exited.
  * Resolves whether it became ready.
  */
-function watchDedicatedStart(application: string, slot: IsolatedSlot): Promise<boolean> {
+export function watchDedicatedStart(application: string, slot: IsolatedSlot): Promise<boolean> {
 	return Promise.race([
 		slot.ready,
 		new Promise<never>((_, reject) =>
@@ -259,11 +311,14 @@ function watchDedicatedStart(application: string, slot: IsolatedSlot): Promise<b
 			).unref()
 		),
 	])
-		.then(() => true)
+		.then(() => {
+			if (isolatedSlots.get(application) === slot) markDedicatedWorkerRunning(application);
+			return true;
+		})
 		.catch(async (error) => {
 			if (isolatedSlots.get(application) !== slot) return false;
 			harperLogger.error(`Dedicated worker for isolated application '${application}' failed to start`, error);
-			componentLifecycle.failed(application, error, `Component '${application}' failed to load`);
+			reportIsolatedFailure(application, error, `Component '${application}' failed to load`);
 			// The slot IS the lease: holding it until the failed worker has actually exited is what stops a
 			// reconcile from starting a replacement over its still-bound UDS mirror and still-open stores,
 			// and what makes a concurrent drop's `await slot.shutdown()` cover this worker too.
@@ -299,8 +354,19 @@ export function reconcileIsolatedWorkers(only?: string, refused = false): Promis
 async function reconcileIsolatedWorkersNow(only?: string, refused = false): Promise<string[]> {
 	if (!isMainThread || poolSize === 0) return [];
 	const wanted = new Set(admitIsolatedWorkers([...isolatedSlots.keys()], await readFailedClosedApplications(), only));
-	// main already knows its release is refused, whatever this reading of the records says
-	if (refused && only !== undefined) wanted.delete(only);
+	// main already knows its release is refused, whatever this reading of the records says, so it records the refusal
+	// itself rather than clearing the application's status below
+	if (refused && only !== undefined) {
+		wanted.delete(only);
+		reportIsolatedRefusal(only, 'its live release is refused');
+	}
+	for (const application of dedicatedWorkerReports.keys()) {
+		if (wanted.has(application) || refusedIsolated.has(application)) continue;
+		if (only !== undefined && application !== only) continue;
+		if (dedicatedWorkerOwnsStatus(application)) componentLifecycle.cleared(application);
+		else componentLifecycle.completed(application);
+		dedicatedWorkerReports.delete(application);
+	}
 	const stopping = [];
 	for (const [application, slot] of isolatedSlots) {
 		if (wanted.has(application) || (only !== undefined && application !== only)) continue;
@@ -450,7 +516,7 @@ function startWorkerSlot(
 			if (waitingForInitialReady) failStartup(error);
 			else if (application && isolatedSlot && isolatedSlots.get(application) === isolatedSlot) {
 				isolatedSlots.delete(application);
-				componentLifecycle.failed(application, error, `Component '${application}' worker failed`);
+				reportIsolatedFailure(application, error, `Component '${application}' worker failed`);
 				void import('../http.ts').then(
 					({ cleanupApplicationSockets }) => {
 						// A config reconciliation may already have installed a replacement after the

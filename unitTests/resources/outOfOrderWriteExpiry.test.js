@@ -18,7 +18,6 @@ const { setMainIsWorker } = require('#src/server/threads/manageThreads');
 const { getIdOfRemoteNode } = require('#src/resources/nodeIdMapping');
 
 const ENGINE = process.env.HARPER_STORAGE_ENGINE ?? 'rocksdb';
-const SWEEP_INTERVAL_MS = 60_000;
 
 describe(`An out-of-order write keeps the newer head's expiry (${ENGINE})`, function () {
 	this.timeout(30_000);
@@ -390,44 +389,19 @@ describe(`An out-of-order write keeps the newer head's expiry (${ENGINE})`, func
 		assert.strictEqual(Table.indices.tag.getValuesCount('batch-renewed'), 1);
 	});
 
-	describe('the @expiresAt sweep', function () {
-		// RocksDB's index has no getValues(key), so the sweep cannot run there yet (harper#1481); this stands
-		// in for it so the eviction decision runs on both engines. A RocksDB key-only range still yields
-		// { key, value } entries, so the sweep hands it an entry.
-		function ensureIndexGetValues(index) {
-			if (typeof index.getValues === 'function') return;
-			index.getValues = (key) => [key.value];
-		}
-
-		async function captureSweep(Table) {
-			await Table.closeMaintenance();
-			const captured = [];
-			const realSetInterval = globalThis.setInterval;
-			globalThis.setInterval = (callback, interval, ...args) => {
-				if (interval === SWEEP_INTERVAL_MS) captured.push(callback);
-				return realSetInterval(callback, interval, ...args);
-			};
-			try {
-				Table.resumeMaintenance();
-			} finally {
-				globalThis.setInterval = realSetInterval;
-			}
-			assert.strictEqual(captured.length, 1, 'precondition: resumeMaintenance() armed the @expiresAt sweep');
-			return captured[0];
-		}
-
+	describe('the cleanup scan of an @expiresAt table', function () {
 		function sweptTable() {
-			const Table = newTable([
-				{ name: 'deadline', expiresAt: true, indexed: true },
-				{ name: 'tag', indexed: true },
-			]);
-			ensureIndexGetValues(Table.indices.deadline);
-			return Table;
+			return newTable(
+				[
+					{ name: 'deadline', expiresAt: true },
+					{ name: 'tag', indexed: true },
+				],
+				{ scanInterval: 0.02 }
+			);
 		}
 
 		it('keeps a record whose stored deadline overrides a past field, and evicts an expired one', async function () {
 			const Table = sweptTable();
-			const sweep = await captureSweep(Table);
 			const pastField = Date.now() - 5_000;
 			const futureExpiresAt = Date.now() + 60_000;
 			await Table.put(
@@ -439,7 +413,6 @@ describe(`An out-of-order write keeps the newer head's expiry (${ENGINE})`, func
 			assert.strictEqual(Table.primaryStore.getEntry('override').expiresAt, futureExpiresAt, 'precondition');
 			assert.ok(await Table.get('override'), 'precondition: reads see the record as live');
 
-			sweep();
 			await waitFor(() => Table.primaryStore.getEntry('z-expired') === undefined, 5_000);
 
 			assert.strictEqual(Table.primaryStore.getEntry('override')?.expiresAt, futureExpiresAt);
@@ -448,21 +421,11 @@ describe(`An out-of-order write keeps the newer head's expiry (${ENGINE})`, func
 
 		it('evicts on the stored deadline when the field is a date string', async function () {
 			const Table = sweptTable();
-			const sweep = await captureSweep(Table);
 			const pastMs = Date.now() - 6_000;
 			await Table.put('iso', { id: 'iso', deadline: new Date(pastMs).toISOString(), tag: 'iso' });
-			await Table.put('z-number', { id: 'z-number', deadline: pastMs + 1_000, tag: 'number' });
 			assert.strictEqual(Table.primaryStore.getEntry('iso').expiresAt, pastMs, 'precondition: the deadline is stored');
-			// The range scan stops at Date.now(), so it never reaches a string index key on its own; a numeric
-			// key stands in so the sweep reaches the row.
-			const index = Table.indices.deadline;
-			if (typeof index.putSync === 'function') index.putSync(pastMs, 'iso');
-			else await index.put(pastMs, 'iso');
 
-			sweep();
-			await waitFor(() => Table.primaryStore.getEntry('z-number') === undefined, 5_000);
-
-			assert.strictEqual(Table.primaryStore.getEntry('iso'), undefined);
+			await waitFor(() => Table.primaryStore.getEntry('iso') === undefined, 5_000);
 		});
 	});
 });

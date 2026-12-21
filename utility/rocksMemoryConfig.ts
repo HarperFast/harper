@@ -6,13 +6,19 @@
 // numbers/booleans/null — so we enforce types rather than coerce, and anything that isn't the
 // expected type falls through to the default.
 
+import { totalmem } from 'node:os';
+
+// The cgroup-aware memory base. constrainedMemory() reports no limit as 0 (Node 22+) or undefined.
+export function availableMemory(): number {
+	return Math.min(process.constrainedMemory?.() || Infinity, totalmem());
+}
+
 export interface RocksMemoryConfigInput {
 	configuredBlockCacheSize: unknown;
 	configuredWriteBufferManagerSize: unknown;
 	configuredCostToCache: unknown;
 	configuredAllowStall: unknown;
 	configuredFlushPolicy: unknown;
-	// min(process.constrainedMemory() ?? Infinity, totalmem()) — the cgroup-aware memory base.
 	availableMemory: number;
 }
 

@@ -36,6 +36,9 @@ function fakeWebSocket() {
 	const socket = { handlers: {}, sent: [], rawSocket, _socket: rawSocket, close() {}, terminate() {} };
 	socket.send = (packet) => socket.sent.push(packet);
 	socket.on = (event, handler) => (socket.handlers[event] = handler);
+	socket.removeListener = (event, handler) => {
+		if (socket.handlers[event] === handler) delete socket.handlers[event];
+	};
 	return socket;
 }
 

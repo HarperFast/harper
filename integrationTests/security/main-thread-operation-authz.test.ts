@@ -52,10 +52,6 @@ const LOCAL_SU_OP = 'get_configuration';
 const INACTIVE_USERNAME = 'main_thread_op_inactive';
 const UNKNOWN_USERNAME = 'main_thread_op_nobody';
 const OVERRIDE_PASSWORD = 'Override-pw!2026';
-const GETUSER_LEGACY_SKIP = process.env.HARPER_UWS_HTTP
-	? 'uWS: the legacy route re-authenticates against hdb_user, so a component getUser principal is a 401 (#4326)'
-	: false;
-
 const basic = (username: string, password: string) =>
 	`Basic ${Buffer.from(`${username}:${password}`).toString('base64')}`;
 const ovrLimited = basic('ovr-limited', OVERRIDE_PASSWORD);
@@ -499,33 +495,29 @@ suite(
 		// The override authenticates on the worker, and a worker-local super_user-only operation shows the
 		// privilege the worker's own view carries. (user_info is no oracle here: it re-reads the role from
 		// hdb_role by id, which a recordless role does not have.)
-		test(
-			'a component getUser principal is authorized on the main thread as the worker built it: legacy route',
-			{ skip: GETUSER_LEGACY_SKIP },
-			async () => {
-				assertDenied(await legacy({ operation: LOCAL_SU_OP }, ovrLimited), `ovr-limited local ${LOCAL_SU_OP}`);
-				const localSuper = await legacy({ operation: LOCAL_SU_OP }, ovrSuper);
-				strictEqual(localSuper.status, 200, `ovr-super local ${LOCAL_SU_OP}: ${localSuper.status} ${localSuper.text}`);
-				ok('threads' in (localSuper.json ?? {}), localSuper.text.slice(0, 200));
-				const rejected = await legacy({ operation: LOCAL_SU_OP }, basic('ovr-super', 'nope'));
-				strictEqual(rejected.status, 401, `ovr wrong password: ${rejected.status} ${rejected.text}`);
+		test('a component getUser principal is authorized on the main thread as the worker built it: legacy route', async () => {
+			assertDenied(await legacy({ operation: LOCAL_SU_OP }, ovrLimited), `ovr-limited local ${LOCAL_SU_OP}`);
+			const localSuper = await legacy({ operation: LOCAL_SU_OP }, ovrSuper);
+			strictEqual(localSuper.status, 200, `ovr-super local ${LOCAL_SU_OP}: ${localSuper.status} ${localSuper.text}`);
+			ok('threads' in (localSuper.json ?? {}), localSuper.text.slice(0, 200));
+			const rejected = await legacy({ operation: LOCAL_SU_OP }, basic('ovr-super', 'nope'));
+			strictEqual(rejected.status, 401, `ovr wrong password: ${rejected.status} ${rejected.text}`);
 
-				const limiteds = await onEveryWorker(async () => {
-					const r = await legacy({ operation: GRANTED_OP }, ovrLimited);
-					assertDenied(r, `ovr-limited legacy (worker ${r.thread})`);
-					return r;
-				}, legacyThread);
-				const supers = await onEveryWorker(async () => {
-					const r = await legacy({ operation: GRANTED_OP }, ovrSuper);
-					strictEqual(r.status, 200, `ovr-super legacy (worker ${r.thread}): ${r.status} ${r.text}`);
-					deepStrictEqual(r.json, referenceConfig, `ovr-super legacy body (worker ${r.thread})`);
-					return r;
-				}, legacyThread);
-				console.log(
-					`getUser legacy: limited ${limiteds.length} × 403 ${workers(limiteds, legacyThread)}, super ${supers.length} × 200 ${workers(supers, legacyThread)}`
-				);
-			}
-		);
+			const limiteds = await onEveryWorker(async () => {
+				const r = await legacy({ operation: GRANTED_OP }, ovrLimited);
+				assertDenied(r, `ovr-limited legacy (worker ${r.thread})`);
+				return r;
+			}, legacyThread);
+			const supers = await onEveryWorker(async () => {
+				const r = await legacy({ operation: GRANTED_OP }, ovrSuper);
+				strictEqual(r.status, 200, `ovr-super legacy (worker ${r.thread}): ${r.status} ${r.text}`);
+				deepStrictEqual(r.json, referenceConfig, `ovr-super legacy body (worker ${r.thread})`);
+				return r;
+			}, legacyThread);
+			console.log(
+				`getUser legacy: limited ${limiteds.length} × 403 ${workers(limiteds, legacyThread)}, super ${supers.length} × 200 ${workers(supers, legacyThread)}`
+			);
+		});
 
 		test('a component getUser principal is authorized on the main thread as the worker built it: server.operation()', async () => {
 			assertProbeLocalDenied(await probe(LOCAL_SU_OP, ovrLimited), `ovr-limited local ${LOCAL_SU_OP} probe`);
@@ -564,21 +556,17 @@ suite(
 			);
 		});
 
-		test(
-			'a getUser principal is normalized at authentication; one the hop cannot clone is a 500, never a grant: legacy route',
-			{ skip: GETUSER_LEGACY_SKIP },
-			async () => {
-				assertDenied(await legacy({ operation: LOCAL_SU_OP }, ovrProto), `ovr-proto local ${LOCAL_SU_OP}`);
-				assertDenied(await legacy({ operation: GRANTED_OP }, ovrProto), 'ovr-proto hop');
+		test('a getUser principal is normalized at authentication; one the hop cannot clone is a 500, never a grant: legacy route', async () => {
+			assertDenied(await legacy({ operation: LOCAL_SU_OP }, ovrProto), `ovr-proto local ${LOCAL_SU_OP}`);
+			assertDenied(await legacy({ operation: GRANTED_OP }, ovrProto), 'ovr-proto hop');
 
-				const local = await legacy({ operation: LOCAL_SU_OP }, ovrFn);
-				strictEqual(local.status, 200, `ovr-fn local ${LOCAL_SU_OP}: ${local.status} ${local.text}`);
-				const hop = await legacy({ operation: GRANTED_OP }, ovrFn);
-				strictEqual(hop.status, 500, `ovr-fn hop: ${hop.status} ${hop.text}`);
-				ok(FORWARD_CLONE_ERROR.test(hop.json?.error ?? ''), `ovr-fn hop text: ${hop.text}`);
-				ok(!hop.text.includes('"permission"') && !hop.text.includes('hdb_user'), `ovr-fn hop body: ${hop.text}`);
-			}
-		);
+			const local = await legacy({ operation: LOCAL_SU_OP }, ovrFn);
+			strictEqual(local.status, 200, `ovr-fn local ${LOCAL_SU_OP}: ${local.status} ${local.text}`);
+			const hop = await legacy({ operation: GRANTED_OP }, ovrFn);
+			strictEqual(hop.status, 500, `ovr-fn hop: ${hop.status} ${hop.text}`);
+			ok(FORWARD_CLONE_ERROR.test(hop.json?.error ?? ''), `ovr-fn hop text: ${hop.text}`);
+			ok(!hop.text.includes('"permission"') && !hop.text.includes('hdb_user'), `ovr-fn hop body: ${hop.text}`);
+		});
 
 		test('a getUser principal is normalized at authentication; one the hop cannot clone is a 500, never a grant: server.operation()', async () => {
 			assertProbeLocalDenied(await probe(LOCAL_SU_OP, ovrProto), `ovr-proto local ${LOCAL_SU_OP} probe`);

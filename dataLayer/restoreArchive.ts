@@ -33,6 +33,7 @@ import {
 	type StagedRecord,
 } from './archiveStaging.ts';
 import type { BackupArchiveManifest } from './backupArchiveManifest.ts';
+import { AcquisitionScope, ArchiveAcquisition } from './archiveSources/scope.ts';
 import { interruptedArchiveRestoreReceipt, readRestoreReceipt } from './restoreReceipt.ts';
 import { runRestoreChild } from './restoreChildRunner.ts';
 import {
@@ -58,9 +59,10 @@ const NOT_WITH_AN_ARCHIVE: Record<string, string> = {
 	resume: `'resume' finishes an interrupted restore from its record; send it without an archive`,
 	cancel: `'cancel' withdraws a restore by its record; send it without an archive`,
 	staging_id: `'staging_id' is set by the server`,
+	archive_source: `'archive_source' is set by the server; name where to pull the archive from as 'source'`,
 };
 
-interface ArchiveRestoreOptions {
+export interface ArchiveRestoreOptions {
 	databaseName: string;
 	onRestart: boolean;
 	retainPrevious: boolean;
@@ -71,7 +73,7 @@ interface ArchiveRestoreOptions {
 	sha256?: string;
 }
 
-function readArchiveRestoreOptions(request: any, { offline = false } = {}): ArchiveRestoreOptions {
+export function readArchiveRestoreOptions(request: any, { offline = false } = {}): ArchiveRestoreOptions {
 	for (const [field, message] of Object.entries(NOT_WITH_AN_ARCHIVE)) {
 		if (request[field] !== undefined) throw new ClientError(message);
 	}
@@ -92,7 +94,10 @@ function readArchiveRestoreOptions(request: any, { offline = false } = {}): Arch
 }
 
 /** The target, refused if it is LMDB: `get_backup` of an LMDB database is a database file, not this archive. */
-function archiveTarget(databaseName: string, { offline = false } = {}): { databaseDir: string; blobRoots: string[] } {
+export function archiveTarget(
+	databaseName: string,
+	{ offline = false } = {}
+): { databaseDir: string; blobRoots: string[] } {
 	validateDatabaseName(databaseName);
 	const loaded = offline ? undefined : getDatabases()[databaseName];
 	const databaseDir =
@@ -107,7 +112,7 @@ function archiveTarget(databaseName: string, { offline = false } = {}): { databa
  * Before an upload is read, what the claim would refuse. With Harper stopped nothing else finishes a
  * committed restore, and the claim would finish it first, so this does too.
  */
-async function assertTargetAdmitsArchive(
+export async function assertTargetAdmitsArchive(
 	databaseName: string,
 	databaseDir: string,
 	route: 'online' | 'offline',
@@ -127,10 +132,11 @@ interface StagedArchive {
  * instance, and writes its `staged.json` last. On any failure the area is removed before the extraction
  * lock is released, and before the error propagates unless `removeInBackground`, which a client waiting
  * on the refusal needs; the stream is consumed or destroyed either way. A function is called to open the
- * stream only once the upload is admitted.
+ * stream only once the upload is admitted. An acquisition is opened in a scope created here, so whatever
+ * it opened is torn down before the area is removed and the lock released, on every outcome.
  */
 export async function stageArchive(
-	input: Readable | (() => Readable),
+	input: Readable | (() => Readable) | ArchiveAcquisition,
 	target: {
 		databaseName: string;
 		databaseDir: string;
@@ -144,7 +150,9 @@ export async function stageArchive(
 	}
 ): Promise<StagedArchive> {
 	const plan = planStaging(target.databaseDir, target.blobRoots, mintStagingId());
-	let stream = typeof input === 'function' ? undefined : input;
+	const acquisition = input instanceof ArchiveAcquisition ? input : undefined;
+	let stream = typeof input === 'function' || acquisition ? undefined : (input as Readable);
+	let scope: AcquisitionScope | undefined;
 	let release: () => void;
 	try {
 		release = await acquireExtractionLock(plan.stagingId, plan.areas);
@@ -159,7 +167,12 @@ export async function stageArchive(
 		try {
 			createStagingAreas(plan);
 			const budgets = await stagingBudgets(plan);
-			assertUploadFits(plan, budgets, target.contentLength);
+			let contentLength = target.contentLength;
+			if (acquisition) {
+				scope = new AcquisitionScope(acquisition);
+				({ stream, contentLength } = await acquisition.open(scope));
+			}
+			assertUploadFits(plan, budgets, contentLength);
 			stream ??= (input as () => Readable)();
 			const router = archiveRouter(plan, {
 				acceptIncompatible: target.acceptIncompatible,
@@ -175,6 +188,7 @@ export async function stageArchive(
 				budgets: budgets.remaining,
 				allowMissingManifest: target.acceptIncompatible,
 			});
+			await scope?.settle();
 			if (target.sha256 && extracted.sha256 !== target.sha256) {
 				throw new ClientError(
 					`The archive's sha256 is ${extracted.sha256}, not the ${target.sha256} the request pinned`
@@ -211,6 +225,7 @@ export async function stageArchive(
 			return { stagingDir: plan.stagingDir, record };
 		} catch (error) {
 			if (stream && !stream.destroyed) stream.destroy();
+			await scope?.settle();
 			const removal = removeStagingArea(plan.areas);
 			if (!target.removeInBackground) await removal;
 			else {

@@ -17,6 +17,7 @@ import {
 	dispatchSubscriptionRequest,
 	findSilentProxies,
 	recordProxyWorker,
+	canRelayFailover,
 	withHostedProxies,
 	findStaleNodeUrls,
 	hasDeadOwner,
@@ -383,6 +384,21 @@ describe('recordProxyWorker', () => {
 	});
 });
 
+describe('canRelayFailover', () => {
+	const entry = (fields) => ({ nodes: [{ name: 'b', shard: 1 }], ...fields });
+	it('relays through a connected entry of the same shard', () => {
+		assert.strictEqual(canRelayFailover(entry({}), 1), true);
+	});
+	it('never relays through a host this node unsubscribed from, though it reports connected until its close lands', () => {
+		assert.strictEqual(canRelayFailover(entry({ unsubscribed: true }), 1), false);
+	});
+	it('skips a missing, disconnected or other-shard entry', () => {
+		assert.strictEqual(canRelayFailover(undefined, 1), false);
+		assert.strictEqual(canRelayFailover(entry({ connected: false }), 1), false);
+		assert.strictEqual(canRelayFailover(entry({}), 2), false);
+	});
+});
+
 describe('withHostedProxies', () => {
 	const worker = { threadId: 1 };
 	const proxy = (name) => {
@@ -401,7 +417,7 @@ describe('withHostedProxies', () => {
 		assert.strictEqual(withHostedProxies(fresh, undefined), fresh);
 		assert.strictEqual(withHostedProxies(fresh, [{ name: 'old-b' }, proxy('b')]), fresh);
 	});
-	it('keeps a proxy with no worker, which a single-threaded node runs on its main thread', () => {
+	it('keeps a proxy with no worker: a main-thread session, or one waiting to be placed again', () => {
 		const C = { name: 'c' };
 		assert.deepStrictEqual(withHostedProxies([{ name: 'b' }], [{ name: 'b' }, C]), [{ name: 'b' }, C]);
 	});

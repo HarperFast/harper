@@ -2,7 +2,7 @@ require('../testUtils');
 const assert = require('node:assert');
 const { randomBytes } = require('node:crypto');
 const { copyFileSync, statSync, truncateSync, unlinkSync, writeFileSync } = require('node:fs');
-const { sep } = require('node:path');
+const { join, sep } = require('node:path');
 const { RocksDatabase } = require('@harperfast/rocksdb-js');
 const { setupTestDBPath } = require('../testUtils');
 const { table } = require('#src/resources/databases');
@@ -11,11 +11,15 @@ const {
 	assessBlobReferences,
 	classifyRestoredBlobFile,
 	createCaptureMarker,
+	databasePaths,
+	getBlobPathsForDatabaseName,
 	getFilePathForBlob,
 	highestAuditedBlobFileId,
 	readBlobFileIdFloor,
 } = require('#src/resources/blob');
 const { waitFor } = require('../waitFor.js');
+const env = require('#src/utility/environment/environmentManager');
+const { CONFIG_PARAMS } = require('#src/utility/hdbTerms');
 
 const isLMDB = process.env.HARPER_STORAGE_ENGINE === 'lmdb';
 const DATABASE = 'blobassess';
@@ -52,6 +56,64 @@ describe('restored blob assessment', function () {
 		});
 		return path;
 	}
+
+	describe('a blob stored under a blob path this instance no longer has', function () {
+		it('is refused by name, where the path used to be joined from undefined', async function () {
+			const { name, Table } = newTable();
+			const blob = await createBlob(randomBytes(20000));
+			await Table.put({ id: 1, blob });
+			const path = getFilePathForBlob(blob);
+			const resolved = [...databasePaths];
+			assert.ok(resolved.length > 0, 'precondition: the blob roots are resolved');
+			for (const [store] of resolved) databasePaths.set(store, []);
+			try {
+				assert.throws(
+					() => getFilePathForBlob(blob),
+					(error) =>
+						!(error instanceof TypeError) &&
+						error.statusCode === 500 &&
+						/is stored under blob path index 0, but database 'blobassess' has 0 blob path\(s\)/.test(error.message)
+				);
+				await assert.rejects(
+					assessBlobReferences({ [name]: Table }),
+					/Could not read record 1 of table \w+ \(id 1\) while checking its blob references: Blob \w+ is stored under blob path index 0/
+				);
+			} finally {
+				for (const [store, paths] of resolved) databasePaths.set(store, paths);
+			}
+			assert.strictEqual(getFilePathForBlob(blob), path);
+		});
+
+		it('names a BigInt-keyed record in the proof error instead of failing to format its key', async function () {
+			const { name, Table } = newTable();
+			await Table.put({ id: 12345678901234567890n, blob: await createBlob(randomBytes(20000)) });
+			const resolved = [...databasePaths];
+			for (const [store] of resolved) databasePaths.set(store, []);
+			try {
+				await assert.rejects(
+					assessBlobReferences({ [name]: Table }),
+					/Could not read record 1 of table \w+ \(id 12345678901234567890n\) while checking its blob references: Blob \w+ is stored under blob path index 0/
+				);
+			} finally {
+				for (const [store, paths] of resolved) databasePaths.set(store, paths);
+			}
+		});
+	});
+
+	describe('storage.blobPaths given as one path', function () {
+		it('is one blob root, as a list of one is', function () {
+			const configured = env.get(CONFIG_PARAMS.STORAGE_BLOBPATHS);
+			const path = join(sep, 'srv', 'blobs');
+			try {
+				env.setProperty(CONFIG_PARAMS.STORAGE_BLOBPATHS, path);
+				assert.deepStrictEqual(getBlobPathsForDatabaseName('data'), [join(path, 'data')]);
+				env.setProperty(CONFIG_PARAMS.STORAGE_BLOBPATHS, [path]);
+				assert.deepStrictEqual(getBlobPathsForDatabaseName('data'), [join(path, 'data')]);
+			} finally {
+				env.setProperty(CONFIG_PARAMS.STORAGE_BLOBPATHS, configured);
+			}
+		});
+	});
 
 	describe('classifyRestoredBlobFile', function () {
 		it('tells a whole file from a capture marker, a missing file and a truncated one', async function () {

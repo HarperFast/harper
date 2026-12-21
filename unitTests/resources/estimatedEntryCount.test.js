@@ -80,10 +80,21 @@ describe('a store estimating zero entries', () => {
 			primaryKey: 'id',
 			primaryStore: churned,
 			indices: { attr: { getValuesCount: () => 500 } },
-			attributes: [],
+			attributes: [{ name: 'attr', type: 'Int' }, { name: 'any' }],
 		};
 		const estimated = estimateCondition(table)({ attribute: 'attr', comparator: 'ne', value: null });
 		assert.strictEqual(estimated, 0);
+		table.indices.any = table.indices.attr;
+		assert.strictEqual(estimateCondition(table)({ attribute: 'any', comparator: 'ne', value: null }), Infinity);
+		const listed = {
+			primaryKey: 'id',
+			primaryStore: { getStats: () => ({ entryCount: 100 }) },
+			indices: { tags: { getValuesCount: () => 30 } },
+			attributes: [{ name: 'tags', type: 'array', elements: { type: 'String' } }],
+		};
+		assert.strictEqual(estimateCondition(listed)({ attribute: 'tags', comparator: 'ne', value: null }), 70);
+		const unindexed = { ...listed, indices: {} };
+		assert.strictEqual(estimateCondition(unindexed)({ attribute: 'tags', comparator: 'ne', value: null }), 100);
 	});
 
 	it("keeps an AND group's estimate finite, so the adaptive index guard still applies", () => {
