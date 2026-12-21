@@ -1,0 +1,7 @@
+---
+section: 'Backups'
+---
+
+### Read-Only Startup Skips Restore Publication and Recovery
+
+Starting Harper in read-only mode (`HARPER_READONLY`, `--readonly`, or `storage.readOnly`) now skips startup restore finalization and recovery instead of running pending `on_restart` restores or removing restore records and staging directories. Live databases, blob roots, backup repositories and pins, restore receipts, markers, staging directories, and extraction locks stay untouched on disk, restore safe mode is not entered for a pending `on_restart` receipt, and Harper logs one warning naming the deferred restores so they run on the next writable start. See [restoring at the next startup](/reference/v5/backups/operations#restoring-at-the-next-startup).

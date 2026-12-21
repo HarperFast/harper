@@ -185,12 +185,10 @@ async function initialize(calledByInstall = false, calledByMain = false) {
 
 	// Before anything reads `system`: an offline restore (of `system` itself included) that committed and
 	// then stopped short of clearing its marker is finished here, from its receipt file alone.
-	if (!isReadOnlyMode()) {
-		try {
-			await (await import('../dataLayer/restorePublication.ts')).finishCommittedRestoresBeforeStartup();
-		} catch (error) {
-			hdbLogger.error('Could not finish a committed restore before startup', error);
-		}
+	try {
+		await (await import('../dataLayer/restorePublication.ts')).finishCommittedRestoresBeforeStartup();
+	} catch (error) {
+		hdbLogger.error('Could not finish a committed restore before startup', error);
 	}
 
 	// Check to see if an upgrade is needed based on existing hdbInfo data. If so, we need to force the user to upgrade

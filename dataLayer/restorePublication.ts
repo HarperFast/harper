@@ -816,7 +816,20 @@ export function interruptedArchiveRestoreJobs(scanned: ScannedReceipt[] = scanRe
  * leave startup refusing a `system` it cannot load.
  */
 export async function finishCommittedRestoresBeforeStartup(roots?: string[]): Promise<void> {
-	if (isReadOnlyMode()) return;
+	if (isReadOnlyMode()) {
+		for (const { read } of scanRestoreReceipts(roots)) {
+			if (read.kind !== 'valid' || read.receipt.database !== 'system') continue;
+			if (
+				(read.receipt.state === 'committed' && !read.receipt.job_id) ||
+				claimAbandonedBeforeDestruction(read.receipt)
+			) {
+				logger.warn(
+					`Read-only mode: skipping pre-startup restore settlement for 'system' (${read.receipt.route}, ${read.receipt.state}); a writable boot is required before 'system' can load`
+				);
+			}
+		}
+		return;
+	}
 	for (const { read } of scanRestoreReceipts(roots)) {
 		if (read.kind !== 'valid') continue;
 		try {
@@ -930,7 +943,7 @@ async function recoverRestoresOnce(): Promise<Set<string>> {
 		const pending = describePendingRestores(scanned);
 		if (pending.length > 0) {
 			logger.warn(
-				`Read-only mode: skipping startup restore recovery for ${pending.join(', ')}; pending restores will run on the next writable boot`
+				`Read-only mode: skipping startup restore recovery for ${pending.join(', ')}; restore recovery is deferred to the next writable boot`
 			);
 		}
 		setEnvironmentData(

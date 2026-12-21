@@ -93,7 +93,6 @@ function replaceExport(module, name, replacement) {
 	};
 }
 
-/** Deterministic SHA-256 inventory of every file and directory across the given paths. */
 function treeSnapshot(paths) {
 	const out = {};
 	function walk(target) {
@@ -114,7 +113,6 @@ function treeSnapshot(paths) {
 	return out;
 }
 
-/** Captures logger.warn lines during `fn`, including a synthetic foreign line so filters prove themselves. */
 async function captureWarnings(fn) {
 	const lines = [];
 	const original = logger.warn;
@@ -1284,8 +1282,6 @@ describeUnlessLmdb('restore publication', function () {
 					lockFile,
 				];
 				const before = treeSnapshot(watchedPaths);
-				const savedEnvReadOnly = process.env.HARPER_READONLY;
-				process.env.HARPER_READONLY = '1';
 				__setReadOnlyModeForTest(true);
 				try {
 					const {
@@ -1324,11 +1320,8 @@ describeUnlessLmdb('restore publication', function () {
 					assert.match(matching[0], /next writable boot/i);
 				} finally {
 					__setReadOnlyModeForTest(undefined);
-					if (savedEnvReadOnly === undefined) delete process.env.HARPER_READONLY;
-					else process.env.HARPER_READONLY = savedEnvReadOnly;
 				}
 
-				// Following writable boot performs the pending restore and sweeps stale staging/lock
 				resetStartupRecoveryForTesting();
 				await recoverRestoresAtStartup();
 				assert.strictEqual(readRestoreReceipt(fixture.dir).kind, 'absent');
@@ -1410,12 +1403,12 @@ describe('read-only startup restore hooks (engine-independent)', function () {
 	afterEach(function () {
 		__setReadOnlyModeForTest(undefined);
 		resetStartupRecoveryForTesting();
-		databasesModule.databaseRoots = originalDatabaseRoots;
-		rmSync(lockFile, { force: true });
-		rmSync(tempRoot, { recursive: true, force: true });
+		if (originalDatabaseRoots) databasesModule.databaseRoots = originalDatabaseRoots;
+		if (lockFile) rmSync(lockFile, { force: true });
+		if (tempRoot) rmSync(tempRoot, { recursive: true, force: true });
 	});
 
-	it('leaves receipts, markers, backup pins, live dirs, staging dirs and extraction locks byte-identical on both RocksDB and LMDB', async function () {
+	it('leaves receipts, markers, backup pins, live dirs, staging dirs and extraction locks byte-identical regardless of storage engine', async function () {
 		const pendingDb = `ro_pending_${process.pid}_${Date.now()}`;
 		const committedDb = `ro_committed_${process.pid}_${Date.now()}`;
 		const abandonedDb = `ro_abandoned_${process.pid}_${Date.now()}`;
@@ -1574,6 +1567,42 @@ describe('read-only startup restore hooks (engine-independent)', function () {
 		assert.ok(lines.includes(foreign), 'positive control: foreign warning captured');
 		const matching = lines.filter((line) => /skipping startup restore recovery/i.test(line));
 		assert.deepStrictEqual(matching, []);
+	});
+
+	it('warns in finishCommittedRestoresBeforeStartup when a committed system receipt needs a writable boot', async function () {
+		const systemDir = join(tempRoot, 'system');
+		const backupDir = join(tempRoot, 'backups');
+		mkdirSync(systemDir, { recursive: true });
+		mkdirSync(join(backupDir, 'pins'), { recursive: true });
+		const lock = acquireRestoreLock(systemDir);
+		try {
+			writeRestoreReceipt(
+				lock,
+				newRestoreReceipt({
+					route: 'offline',
+					state: 'committed',
+					database: 'system',
+					database_path: systemDir,
+					source_database: 'system',
+					backup_dir: backupDir,
+					backup_id: 1,
+					options: {},
+				})
+			);
+			markRestoreDestructive(lock);
+		} finally {
+			releaseRestoreLock(lock);
+		}
+		const before = treeSnapshot([tempRoot]);
+
+		__setReadOnlyModeForTest(true);
+		const { lines, foreign } = await captureWarnings(() => finishCommittedRestoresBeforeStartup([tempRoot]));
+
+		assert.deepStrictEqual(treeSnapshot([tempRoot]), before);
+		assert.ok(lines.includes(foreign), 'positive control: foreign warning captured');
+		const matching = lines.filter((line) => /skipping pre-startup restore settlement for 'system'/i.test(line));
+		assert.strictEqual(matching.length, 1, `expected one system warning; all=${JSON.stringify(lines)}`);
+		assert.match(matching[0], /writable boot is required/i);
 	});
 });
 

@@ -255,9 +255,13 @@ suite('restore_backup on_restart restores a component-held database', { skip: sk
 			lockFile,
 		];
 		const before = treeSnapshot(watchedPaths);
-		const warningsBefore = logText().split(READ_ONLY_SKIP_LOG).length - 1;
+		const matchingSkipWarnings = () =>
+			logText()
+				.split('\n')
+				.filter((line) => line.includes(READ_ONLY_SKIP_LOG) && line.includes(`'${DATABASE}' (on_restart, pending)`))
+				.length;
+		const warningsBefore = matchingSkipWarnings();
 
-		// Boot 1: read-only via HARPER_READONLY=1
 		await startHarper(ctx, {
 			...OPTIONS,
 			env: { ...OPTIONS.env, HARPER_READONLY: '1' },
@@ -267,10 +271,7 @@ suite('restore_backup on_restart restores a component-held database', { skip: sk
 		strictEqual(row1?.status, 'IN_PROGRESS', `pending job must stay IN_PROGRESS: ${jobAfterEnvReadOnly.text}`);
 		strictEqual(row1?.deferred_to, 'restore-intent');
 		await until('read-only skip warning in hdb.log (HARPER_READONLY=1)', 15_000, async () => {
-			const text = logText();
-			return text.split(READ_ONLY_SKIP_LOG).length - 1 >= warningsBefore + 1 && text.includes(DATABASE)
-				? true
-				: undefined;
+			return matchingSkipWarnings() >= warningsBefore + 1 ? true : undefined;
 		});
 		await killHarper(ctx);
 		deepStrictEqual(
@@ -280,8 +281,7 @@ suite('restore_backup on_restart restores a component-held database', { skip: sk
 		);
 		strictEqual(logText().includes(RESTORE_SAFE_MODE_LOG), false, 'HARPER_READONLY=1 boot must not enter safe mode');
 
-		// Boot 2: read-only via storage.readOnly: true
-		const warningsBeforeConfig = logText().split(READ_ONLY_SKIP_LOG).length - 1;
+		const warningsBeforeConfig = matchingSkipWarnings();
 		await startHarper(ctx, {
 			config: { ...OPTIONS.config, storage: { readOnly: true } },
 			env: { ...OPTIONS.env },
@@ -292,7 +292,7 @@ suite('restore_backup on_restart restores a component-held database', { skip: sk
 			: jobAfterConfigReadOnly.body;
 		strictEqual(row2?.status, 'IN_PROGRESS', `pending job must stay IN_PROGRESS: ${jobAfterConfigReadOnly.text}`);
 		await until('read-only skip warning in hdb.log (storage.readOnly=true)', 15_000, async () => {
-			return logText().split(READ_ONLY_SKIP_LOG).length - 1 >= warningsBeforeConfig + 1 ? true : undefined;
+			return matchingSkipWarnings() >= warningsBeforeConfig + 1 ? true : undefined;
 		});
 		await killHarper(ctx);
 		deepStrictEqual(
@@ -306,7 +306,6 @@ suite('restore_backup on_restart restores a component-held database', { skip: sk
 			'storage.readOnly=true boot must not enter safe mode'
 		);
 
-		// Boot 3: writable boot runs the pending restore
 		await startHarper(ctx, OPTIONS);
 		const restored = await settledJob(jobId);
 		strictEqual(restored.status, 'COMPLETE', `restore_backup failed on writable boot: ${JSON.stringify(restored)}`);
