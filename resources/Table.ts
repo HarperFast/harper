@@ -683,9 +683,10 @@ function refuseScopedSourceWrite(tableClass: any, context: any): void {
 	if (tableClass.source && !context?.source) throw new AccessViolation(context?.user);
 }
 
-/** The principal a request context carries, or a source callback's context carries for its request. */
-function principalOf(context: any): any {
-	return context?.user ?? context?.requestContext?.user;
+/** The request a source callback's context, however nested, stands for; any other context is its own. */
+function requestOf(context: any): any {
+	while (context?.user === undefined && context?.requestContext) context = context.requestContext;
+	return context;
 }
 function writeAllowed(matches: (record: any) => boolean, existing: any, next: any): boolean {
 	return (existing == null || matches(existing)) && (next == null || matches(next));
@@ -2830,6 +2831,7 @@ export function makeTable(options): TableResourceClass {
 	// bound row scopes and predicates by rowAccessPrincipalKey; an entry for another rowAccess is stale
 	const rowAccessCache = new Map<string, { rowAccess: any; [kind: string]: any }>();
 	let attributesEpoch = 0;
+	let boundAttributeTypes: string | undefined;
 	const unscopedBindings: { read?: RowAccessBinding; write?: RowAccessBinding } = {};
 	const noRowBindings: { read?: RowAccessBinding; write?: RowAccessBinding } = {};
 	let guardedRelationshipsFor: { generation: number; relationships: string[]; guarded?: Set<string> } | undefined;
@@ -3713,16 +3715,17 @@ export function makeTable(options): TableResourceClass {
 			if ((context != null && typeof context !== 'object') || context?._identityProvider !== undefined)
 				throw new ClientError('rowAccessFor() takes a request context, such as { user }, as its first argument');
 			const rowAccess = this.rowAccess;
-			const user = principalOf(context);
+			const request = requestOf(context);
+			const user = request?.user;
 			// a context without one would allow every row the request it runs in is scoped out of
-			if (rowAccess && user === undefined && context !== current && isRowScopedUser(principalOf(current)))
+			if (rowAccess && user == null && context !== current && isRowScopedUser(requestOf(current)?.user))
 				throw new ClientError('rowAccessFor() was given a context with no principal inside a scoped request');
 			if (!rowAccess || !isRowScopedUser(user)) return (unscopedBindings[kind] ??= rowAccessBinding(kind, true));
 			const cached = rowAccessCacheFor(user, rowAccess);
 			const scope = (cached[kind] ??= bindRowAccess(rowAccess, kind, user));
 			if (scope === true) return (unscopedBindings[kind] ??= rowAccessBinding(kind, true));
 			// a source can be attached after declaration
-			if (scope === false || (kind === 'write' && this.source && !context.source))
+			if (scope === false || (kind === 'write' && this.source && !request.source))
 				return (noRowBindings[kind] ??= rowAccessBinding(kind, false));
 			const bindingKey = kind + 'Binding';
 			if (cached[bindingKey]) return cached[bindingKey];
@@ -13629,7 +13632,12 @@ export function makeTable(options): TableResourceClass {
 			enumerableRelationDefs.clear();
 			enumerableRelationshipNames = [];
 			rowAccessGeneration++;
-			attributesEpoch++;
+			// a bound claim is coerced to its attribute's type; a refresh that changes no type keeps the bindings
+			const attributeTypes = this.attributes.map((attribute) => `${attribute.name}:${attribute.type}`).join();
+			if (attributeTypes !== boundAttributeTypes) {
+				boundAttributeTypes = attributeTypes;
+				attributesEpoch++;
+			}
 			hasSurfacedComputed = false;
 			const resolvedAttributeNames: string[] = [];
 			for (const attribute of attributes) {

@@ -789,17 +789,41 @@ describe('@rowAccess (#5166)', () => {
 				});
 				await Filled.get('f1', { user: bob });
 				const bobs = Notes.rowAccessFor({ user: bob }).key;
+				const alices = Notes.rowAccessFor({ user: alice }).key;
 				assert.deepStrictEqual(seen, [[bobs, bobs, [false, true, true, true]]]);
-				assert.throws(
-					() => contextStorage.run({ user: bob }, () => Notes.rowAccessFor({})),
-					(error) => error.statusCode === 400
+				// a fill that waits its turn behind another binds its own request's principal
+				seen.length = 0;
+				await Promise.all([Filled.get('f2', { user: alice }), Filled.get('f3', { user: bob })]);
+				assert.deepStrictEqual(
+					seen.map(([ambient, given]) => [ambient, given]),
+					[
+						[alices, alices],
+						[bobs, bobs],
+					]
 				);
+				// a fill a source runs from its own callback stands for the same request
+				assert.strictEqual(Notes.rowAccessFor({ requestContext: { requestContext: { user: bob } } }).key, bobs);
+				for (const empty of [{}, { user: null }, { requestContext: { user: null } }]) {
+					assert.throws(
+						() => contextStorage.run({ user: bob }, () => Notes.rowAccessFor(empty)),
+						(error) => error.statusCode === 400
+					);
+				}
 				assert.strictEqual(Notes.rowAccessFor({}).allows(rows[0]), true, 'no request is scoped by no rules');
 			});
 
-			it("keeps a table's bindings across another table's catalog refresh", () => {
+			it("writes no row of a table with a source from that source's callback", () => {
+				const Bound = databases.row_access_test.RowAccessBoundSource;
+				const row = { id: 'w1', ownerId: 'bob' };
+				Bound.sourcedFrom({ get: () => undefined, put() {} });
+				const binding = Bound.rowAccessFor({ requestContext: { user: bob }, source: {} }, 'write');
+				assert.strictEqual(binding.allows(row, row), false);
+			});
+
+			it("keeps a table's bindings across a catalog refresh that changes none of its attribute types", () => {
 				const binding = Notes.rowAccessFor({ user: bob });
 				Owners.updatedAttributes();
+				Notes.updatedAttributes();
 				assert.strictEqual(Notes.rowAccessFor({ user: bob }), binding);
 			});
 
