@@ -5239,6 +5239,14 @@ export function isAuthRejection(
 		closeCode === 1008 && typeof reason === 'string' && POLICY_CLOSE_REASONS.some((pattern) => pattern.test(reason))
 	);
 }
+// The upgrade's authentication rejects with a 4xx when it refuses the peer's credentials; anything else is a fault
+// on this side, which must close with 1011 so the dialer keeps its transient schedule instead of pacing a refusal.
+export function authorizationFailureClose(error: unknown): [number, string] {
+	const statusCode = (error as { statusCode?: unknown } | null | undefined)?.statusCode;
+	return typeof statusCode === 'number' && statusCode >= 400 && statusCode < 500
+		? [1008, 'Unauthorized']
+		: [1011, 'Authorization failed'];
+}
 function describeTlsTrustError(url: string, error: NodeJS.ErrnoException): string {
 	if (error.code === 'SELF_SIGNED_CERT_IN_CHAIN')
 		return `this server does not have a certificate authority for the certificate provided by ${url} (${error.code})`;
@@ -5659,7 +5667,8 @@ export class NodeReplicationConnection extends EventEmitter implements PrivatePa
 		};
 	}
 	peerLabel() {
-		return this.nodeName ?? this.configuredNodeName ?? redactUrlCredentials(this.url);
+		// the dialed peer: subscribeToNode sets nodeName to the origin a proxied failover link relays for
+		return this.configuredNodeName ?? this.nodeName ?? redactUrlCredentials(this.url);
 	}
 	authStatusKey() {
 		// a database name may contain '.' but never '/'; '@' would read as a thread label in the status collection
@@ -8903,7 +8912,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 					authorizationFinished = true;
 					logger.error?.(connectionId, 'Authorization failed', error);
 					// don't send disconnect because we want the client to potentially retry
-					close(1008, 'Unauthorized');
+					close(...authorizationFailureClose(error));
 					return;
 				}
 				if (!checkAuthorization()) return;

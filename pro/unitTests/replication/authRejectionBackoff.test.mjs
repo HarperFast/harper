@@ -5,6 +5,7 @@ import WebSocket, { WebSocketServer } from 'ws';
 import {
 	NodeReplicationConnection,
 	isAuthRejection,
+	authorizationFailureClose,
 	AUTH_RETRY_MAX_MS,
 } from '#src/pro/replication/replicationConnection';
 import { inRejectionWait, findWedgedNodeUrls } from '#src/pro/replication/subscriptionManager';
@@ -71,6 +72,26 @@ describe('isAuthRejection', () => {
 		])
 			assert.strictEqual(isAuthRejection(code, reason), false, `${code} ${reason}`);
 		assert.strictEqual(isAuthRejection(1006, 'connect ECONNREFUSED', 'ECONNREFUSED'), false);
+	});
+
+	it('closes a refused credential as a policy refusal and an internal authorization fault as transient', () => {
+		for (const statusCode of [401, 403])
+			assert.deepStrictEqual(authorizationFailureClose(Object.assign(new Error('refused'), { statusCode })), [
+				1008,
+				'Unauthorized',
+			]);
+		for (const error of [
+			new Error('lookup failed'),
+			Object.assign(new Error('unavailable'), { statusCode: 503 }),
+			Object.assign(new Error('odd'), { statusCode: '401' }),
+			undefined,
+			null,
+		]) {
+			const [code, reason] = authorizationFailureClose(error);
+			assert.strictEqual(code, 1011, String(error));
+			assert.strictEqual(isAuthRejection(code, reason), false, String(error));
+		}
+		assert.strictEqual(isAuthRejection(...authorizationFailureClose({ statusCode: 401 })), true);
 	});
 
 	it('sends a certificate refusal whole, with the remedy that fits its code', () => {
@@ -378,6 +399,19 @@ describe('the rejection schedule and its status entry', () => {
 		connection.onDurableProgress(1000);
 		assert.strictEqual(componentStatusRegistry.getStatus(key).status, COMPONENT_STATUS_LEVELS.HEALTHY);
 		assert.strictEqual(componentStatusRegistry.getStatus(KEY), undefined);
+	});
+
+	it('a failover link names the peer it dialed, not the origin it relays for', () => {
+		const { connection, advance } = rejectedConnection();
+		// subscribeToNode sets nodeName to the origin a proxied failover link relays for
+		connection.nodeName = 'origin.example.com';
+		rejected(connection);
+		advance(PERSISTENCE_MS);
+		rejected(connection);
+		assert.match(componentStatusRegistry.getStatus(KEY).message, /^Replication to peer\.example\.com /);
+		assert.strictEqual(componentStatusRegistry.getStatus('replication.connection.origin.example.com/db'), undefined);
+		connection.onDurableProgress(1000);
+		assert.strictEqual(componentStatusRegistry.getStatus(KEY).status, COMPONENT_STATUS_LEVELS.HEALTHY);
 	});
 });
 

@@ -238,7 +238,7 @@ Returns an array of status objects from the cluster, including active WebSocket 
 
 While a database is taking its initial full copy, these timing fields hold the literal string `"Copying"` rather than a timestamp. Anything that parses them as dates needs to handle that value, since a node taking a full copy is exactly the node you are most likely to be watching.
 
-A socket that has failed at least once also carries `lastConnectionError`: the `code` of its last close (a WebSocket close code, `0` when the dial failed before a socket opened, or `100001` when the worker thread that owned the link exited), its `time`, and from v5.5.0 the `reason` for that close, when there is one: the text the peer sent, or this node's own description (when it refused the peer's certificate itself, or closed the link because it stopped subscribing). A later successful connection leaves it in place as the record of the last failure.
+A socket that has failed at least once also carries `lastConnectionError`: the `code` of its last close (a WebSocket close code, `0` when the dial failed before a socket opened, or `100001` when the worker thread that owned the link exited), its `time`, and from v5.5.0 the `reason` for that close, when there is one: the text the peer sent, or this node's own text: the dial's socket error (such as `connect ECONNREFUSED …`), its description of a peer certificate it refused, or the reason it gave when it closed the link itself (for example because it stopped subscribing). A later successful connection leaves it in place as the record of the last failure.
 
 #### Rejected connections
 
