@@ -125,8 +125,11 @@ suite('scheduler failover: survivor write visibility (#1846)', { timeout: 30 * 6
 			hostnames.map(async (hostname, i) => {
 				const nodeCtx = { name: ctx.name, harper: { hostname } };
 				ctx.nodes[i] = nodeCtx.harper;
-				await startHarper(nodeCtx, nodeStartOptions(hostname));
-				ctx.nodes[i] = nodeCtx.harper;
+				try {
+					await startHarper(nodeCtx, nodeStartOptions(hostname));
+				} finally {
+					ctx.nodes[i] = nodeCtx.harper ?? ctx.nodes[i];
+				}
 			})
 		);
 		const failed = started.find((result) => result.status === 'rejected');
