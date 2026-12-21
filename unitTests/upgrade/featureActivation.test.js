@@ -56,6 +56,17 @@ describe('rollbackVersion and the features it holds', () => {
 		initConfig(true);
 		resetFeatureActivationForTests(runningVersion);
 	}
+	/**
+	 * A node whose only source of the key is a config variable. The record of earlier starts goes first:
+	 * HARPER_DEFAULT_CONFIG gives way to a key the file once held and lost, which is how the file edits of
+	 * the tests before this one read.
+	 */
+	function startWithOnlyLayer(layer, config) {
+		writeConfigFile(undefined);
+		fs.rmSync(path.join(ROOT, 'backup', '.harper-config-state.json'), { force: true });
+		process.env[layer] = JSON.stringify(config);
+		restartProcess('5.5.0');
+	}
 	function startProcess(runningVersion, yamlText) {
 		writeConfigFile(yamlText);
 		restartProcess(runningVersion);
@@ -275,11 +286,7 @@ describe('rollbackVersion and the features it holds', () => {
 	});
 
 	describe('through a JSON config layer', () => {
-		const startWithLayer = (layer, config) => {
-			writeConfigFile(undefined);
-			process.env[layer] = JSON.stringify(config);
-			restartProcess('5.5.0');
-		};
+		const startWithLayer = startWithOnlyLayer;
 		// what a start does once the variable is gone: the layer's value is taken back out of the file
 		const clearLayers = () => {
 			for (const layer of ENV_LAYERS) delete process.env[layer];
@@ -635,9 +642,7 @@ describe('rollbackVersion and the features it holds', () => {
 
 		for (const layer of ENV_LAYERS) {
 			it(`refuses, naming ${layer}, while that variable sets it, and a start without the variable leaves nothing to remove`, async () => {
-				writeConfigFile(undefined);
-				process.env[layer] = JSON.stringify({ rollbackVersion: '5.4' });
-				restartProcess('5.5.0');
+				startWithOnlyLayer(layer, { rollbackVersion: '5.4' });
 				const feature = register({ name: 'from55', version: '5.5', restartRequired: false });
 				const refused = (expected) => (error) => {
 					assert.strictEqual(error.statusCode, 409);

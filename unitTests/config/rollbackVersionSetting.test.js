@@ -1,7 +1,8 @@
 'use strict';
 
 const assert = require('node:assert');
-const { readFileSync } = require('node:fs');
+const { readFileSync, rmSync } = require('node:fs');
+const { join } = require('node:path');
 const testUtils = require('../testUtils.js');
 testUtils.preTestPrep();
 
@@ -15,6 +16,7 @@ const {
 } = require('#src/config/configUtils');
 const { envLayerNaming } = require('#src/config/harperConfigEnvVars');
 const assignCMDENVVariables = require('#src/utility/assignCmdEnvVariables');
+const env = require('#src/utility/environment/environmentManager');
 const { preserveRootConfig, readRootConfig, setRootConfigEntry } = require('../rootConfigFixture.js');
 
 const ENV_LAYERS = ['HARPER_DEFAULT_CONFIG', 'HARPER_CONFIG', 'HARPER_SET_CONFIG'];
@@ -68,6 +70,8 @@ describe('the rollbackVersion config key', () => {
 
 		for (const layer of ENV_LAYERS) {
 			it(`is read from ${layer}, and leaves with it`, () => {
+				// HARPER_DEFAULT_CONFIG gives way to a key the file once held and lost, which earlier tests' edits read as.
+				rmSync(join(env.get(CONFIG_PARAMS.ROOTPATH), 'backup', '.harper-config-state.json'), { force: true });
 				process.env[layer] = JSON.stringify({ rollbackVersion: '5.4' });
 				initConfig(true);
 				assert.deepStrictEqual(getComposedRollbackVersion(), { value: '5.4' });
