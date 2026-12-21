@@ -18,7 +18,9 @@ import type { PhysicalOp } from './op.ts';
 import type { Row, SqlEngineContext } from '../types.ts';
 import type { ConditionNode } from '../optimizer/whereToConditions.ts';
 import { compileExpr, compilePredicate, neverEqual } from '../expressions/compile.ts';
-import { equalNumber } from '../expressions/values.ts';
+import { equalNumber, valueKey } from '../expressions/values.ts';
+import { EngineRuntimeError } from '../errors.ts';
+import { SQL_VALUE } from '../../resources/search.ts';
 import type { SearchableTable } from './PhysicalIndexScan.ts';
 
 export interface IndexNLJoinOptions {
@@ -51,13 +53,19 @@ export function physicalIndexNestedLoopJoin(left: PhysicalOp, opts: IndexNLJoinO
 	return {
 		schema: [],
 		async *execute(ctx: SqlEngineContext): AsyncIterable<Row> {
-			const innerSelect = opts.innerSelect && resource._authorizeSelectedRelationships(opts.innerSelect, ctx.user);
+			let innerSelect = opts.innerSelect && resource._authorizeSelectedRelationships(opts.innerSelect, ctx.user);
+			if (innerSelect && !innerSelect.includes(opts.innerAttribute))
+				innerSelect = [...innerSelect, opts.innerAttribute];
 			for await (const outerRow of left.execute(ctx)) {
-				const value = probeValue(outerKeyEval(outerRow), opts.innerAttributeType);
+				const outerKey = outerKeyEval(outerRow);
+				const value = probeValue(outerKey, opts.innerAttributeType, opts.innerAttribute);
 				let matched = false;
 				if (value !== undefined) {
 					const target = buildProbeTarget(opts, value, innerSelect);
+					// the hash join's equality: an index entry can also be an element of a list or another type's value
+					const key = valueKey(outerKey);
 					for await (const innerRow of resource.search(target)) {
+						if (valueKey(innerRow[opts.innerAttribute]) !== key) continue;
 						if (innerResidual && !innerResidual(innerRow)) continue;
 						const merged: Row = { ...outerRow };
 						for (const k of Object.keys(innerRow)) merged[prefix + k] = innerRow[k];
@@ -76,22 +84,52 @@ export function physicalIndexNestedLoopJoin(left: PhysicalOp, opts: IndexNLJoinO
 	};
 }
 
-// The value to probe with, or undefined for a key the hash join would match to no inner value. Table.search
-// reads a probe by the inner attribute's type (coerceType): it refuses some bigint keys and reads others, and a
-// string or boolean against BigInt, as another value.
-function probeValue(value: unknown, innerType: string | undefined): unknown {
+// The value to look up in the inner index, or undefined when no inner value can be hash-join-equal (`valueKey`) to
+// the key. Table.search skips its URL reading for the probe (`SQL_VALUE`), so the key is read here by the inner
+// attribute's type: Dates are indexed as epoch numbers, a BigInt attribute holds bigints.
+function probeValue(value: unknown, innerType: string | undefined, innerAttribute: string): unknown {
 	if (neverEqual(value)) return undefined;
-	if (innerType === 'BigInt') {
-		return typeof value === 'bigint' || (typeof value === 'number' && Number.isInteger(value)) ? value : undefined;
+	if (typeof value === 'object' && !(value instanceof Date))
+		throw new EngineRuntimeError(
+			`a join key of "${innerAttribute}" is an array or object, which its index cannot look up; join on a scalar value`
+		);
+	switch (innerType) {
+		case 'BigInt':
+			if (typeof value === 'number') return Number.isInteger(value) ? BigInt(value) : undefined;
+			return typeof value === 'bigint' ? value : undefined;
+		case 'Int':
+		case 'Long':
+		case 'Float':
+			if (typeof value === 'number') return value;
+			return typeof value === 'bigint' ? numberOf(value, innerType) : undefined;
+		case 'Boolean':
+			return typeof value === 'boolean' ? value : undefined;
+		case 'String':
+			if (value instanceof Date) return isoText(value);
+			return typeof value === 'string' ? value : undefined;
+		case 'Date':
+			if (value instanceof Date) return epochOf(value);
+			return typeof value === 'string' && isoText(new Date(value)) === value ? new Date(value).getTime() : undefined;
 	}
-	if (typeof value !== 'bigint') return value;
-	if (innerType === 'Date') return undefined;
-	if (innerType !== 'Int' && innerType !== 'Long' && innerType !== 'Float') return value;
+	return value instanceof Date ? epochOf(value) : value;
+}
+
+function numberOf(value: bigint, innerType: string): number | undefined {
 	const number = equalNumber(value);
 	if (innerType === 'Float' || number === undefined) return number;
 	// Long holds ±2^53 as well; past its range, Table.search refuses the number's exponent form
 	const limit = innerType === 'Long' ? 2 ** 53 : Number.MAX_SAFE_INTEGER;
 	return Math.abs(number) <= limit ? number : undefined;
+}
+
+function epochOf(date: Date): number | undefined {
+	const time = date.getTime();
+	return time === time ? time : undefined;
+}
+
+// a Date's `valueKey` is its JSON text
+function isoText(date: Date): string | undefined {
+	return epochOf(date) === undefined ? undefined : date.toISOString();
 }
 
 function buildProbeTarget(opts: IndexNLJoinOptions, value: unknown, innerSelect: unknown[]): Record<string, unknown> {
@@ -104,7 +142,8 @@ function buildProbeTarget(opts: IndexNLJoinOptions, value: unknown, innerSelect:
 	} else {
 		conditions = [{ conditions: opts.innerBaseConditions, operator: 'or' }, probe];
 	}
-	const target: Record<string, unknown> = { conditions, operator: 'and', allowFullScan: false };
+	const target: Record<string | symbol, unknown> = { conditions, operator: 'and', allowFullScan: false };
+	target[SQL_VALUE] = true;
 	if (innerSelect) target.select = innerSelect;
 	return target;
 }

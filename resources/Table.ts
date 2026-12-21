@@ -215,6 +215,7 @@ import {
 	ALTERNATE_COMPARATOR_NAMES,
 	keyPredicate,
 	SCALAR_TYPES,
+	SQL_VALUE,
 } from './search.ts';
 import { logger } from '../utility/logging/logger.ts';
 import { isStaticResourceInstance } from './staticResourceDispatch.ts';
@@ -2076,6 +2077,13 @@ interface TableResourceClass {
 // `chainedConditions` sub-entries are intentionally left shared: planning only
 // reads them (collapsing into the parent's value/comparator), never writes them.
 // Module-scoped (stateless) so it isn't re-created on every search().
+// before the scope conditions a search adds itself, which keep their reading
+function markSqlValues(conditions: any[]): void {
+	for (const condition of conditions) {
+		if (condition?.conditions) markSqlValues(condition.conditions);
+		else if (condition && typeof condition === 'object') condition[SQL_VALUE] = true;
+	}
+}
 function cloneConditions(conditions: any[]): any[] {
 	return conditions.map((condition) => {
 		if (condition == null || typeof condition !== 'object') return condition;
@@ -9665,6 +9673,7 @@ export function makeTable(options): TableResourceClass {
 			// nested `and`/`or` groups) up front so all downstream mutation is on our own
 			// objects. Entries are small and shallow; the clone is cheap next to the query.
 			conditions = cloneConditions(conditions);
+			if (target[SQL_VALUE]) markSqlValues(conditions);
 			if (hasRelationships && isRowScopedUser(context?.user)) refuseScopedConditionPaths(conditions, sort, context);
 			let orderAlignedCondition;
 			let syntheticOrderCondition;
@@ -10459,7 +10468,7 @@ export function makeTable(options): TableResourceClass {
 					if (!attribute) {
 						if (attribute_name != null && !target.allowConditionsOnDynamicAttributes)
 							throw handleHDBError(new Error(), `${attribute_name} is not a defined attribute`, 404);
-					} else if (leafAttribute && condition.target === undefined) {
+					} else if (leafAttribute && condition.target === undefined && !condition[SQL_VALUE]) {
 						if (condition[1] === undefined)
 							condition.value = coerceConditionValue(condition.value, condition.comparator, leafAttribute);
 						else condition[1] = coerceConditionValue(condition[1], condition.comparator, leafAttribute);

@@ -133,6 +133,20 @@ On the new engine, comparisons and arithmetic operators do not read an empty or 
 
 `NaN` has no order: on a column without an index, `<`, `<=`, `>`, `>=`, `BETWEEN` and `NOT BETWEEN` with a `NaN` value are `NULL` and match no row. An index sorts a stored `NaN` above every number, so a range the index answers, such as `score > 0` on an indexed `score`, still matches it. A `NaN` join key matches nothing. With a `NULL` bound, `NOT BETWEEN` now matches a value the other bound already excludes (`5 NOT BETWEEN NULL AND 1`), as `NOT (v >= NULL AND v <= 1)` does.
 
+### Quoted Values on Indexed Columns
+
+<VersionBadge type="changed" version="v5.5.0" />
+
+On the new engine, a condition on an indexed column selects the rows the same condition selects on an unindexed column, whatever the literal. Before v5.5.0, the index read a literal as a REST URL value, so `UPDATE` and `DELETE` could change the wrong rows:
+
+- `''` and `'null'` matched the rows with no value on a typed column: `count = 'null'` on an indexed `Int` matched `NULL`. They match nothing now, and `count < ''` matches every number, since a string that is not a number sorts after every number.
+- `'$a'`, the REST shorthand for a base-36 number, matched `10` on an `Int` column. It matches nothing now.
+- On a column with no declared type, `tag = '123'` matched only the string, and `<`, `<=`, `>`, `>=`, `<>` and `NOT IN` read `'123'` as the number, `'null'` as `NULL` and `'true'` as `true`. Now `tag = '123'` matches both `123` and `'123'`, and a range compares a quoted number with stored numbers by number and with stored strings as text. `'null'` and `'true'` are strings, except that `= 'true'` and `<> 'true'` still also match the boolean.
+- A quoted value that is not a number, such as `count < 'zz'` or `amount = '$a'`, was a 400 error on an indexed `Int`, `Float` or `Date` column, or ran on the legacy engine under `auto`. It runs on the new engine now.
+- On an indexed `Date` column, a range against text that is no date, such as `created < 'null'`, is a 400 error under `auto` and `new`. Equality with such text matches nothing.
+
+A join on an indexed column pairs the rows a join on an unindexed column pairs. `''`, `'null'` and `'$a'` no longer match `NULL` or `10`, a quoted number no longer matches a number, and `-5.5` joined to an indexed `Int` column matches nothing instead of failing. A join key that is an array or an object is a 400 error when the joined column is indexed.
+
 ### BigInt Values
 
 <VersionBadge type="changed" version="v5.4.4" />

@@ -340,12 +340,19 @@ describe('sqlEngine phase 1: SELECT pipeline', () => {
 		}
 	});
 
-	it('= with a quoted number stays strict (no numeric coercion, unlike IN)', async () => {
-		// Legacy returns nothing for `age = '30'` (numeric column, quoted literal);
-		// the new engine must too — the boolean expansion must not loosen numeric `=`.
+	it('= with a quoted number on an untyped column also matches the number, as the residual does', async () => {
+		// The residual equates `age = '30'` with a stored 30 and a stored '30'; the mock matches strictly (===).
 		const data = await runSql("SELECT name FROM dev.user WHERE age = '30'");
-		assert.deepStrictEqual(data, []);
-		assert.deepStrictEqual(mockTable._lastTarget.conditions, [{ attribute: 'age', comparator: 'equals', value: '30' }]);
+		assert.deepStrictEqual(data, [{ name: 'alice' }]);
+		assert.deepStrictEqual(mockTable._lastTarget.conditions, [
+			{
+				conditions: [
+					{ attribute: 'age', comparator: 'equals', value: '30' },
+					{ attribute: 'age', comparator: 'equals', value: 30 },
+				],
+				operator: 'or',
+			},
+		]);
 	});
 
 	it('BETWEEN maps to between comparator', async () => {
