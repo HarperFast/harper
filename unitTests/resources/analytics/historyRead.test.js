@@ -979,6 +979,7 @@ describe('analytics history reads', function () {
 	});
 
 	it('checks a measure condition on each part of the window in the finest tier that holds it, and on bucketRows', async () => {
+		fs.mkdirSync(path.dirname(historyStorePath()), { recursive: true });
 		const directory = fs.mkdtempSync(path.join(path.dirname(historyStorePath()), 'finest-'));
 		const store = new HistoryStore(directory, TIERS);
 		try {
@@ -1023,19 +1024,27 @@ describe('analytics history reads', function () {
 				[7100, 1, undefined],
 			]);
 			assert.deepStrictEqual(await read('greater_than', 4000), [[4000, 4, 2]]);
-			// a rolled-up row carries the periods it holds, which a condition can name
-			assert.deepStrictEqual(
-				await collect(
+			// a rolled-up row carries the periods it holds, which a condition can name, bucketed or not
+			const rolledUp = (bucketMs) =>
+				collect(
 					readHistory(store, metric, {
 						startTime: base,
 						endTime: base + 8000,
+						bucketMs,
 						conditions: [{ attribute: 'bucketRows', comparator: 'equals', value: 1 }],
 						hostname: async () => server.hostname,
 						tableRead: async () => [],
 					})
-				).then((rows) => rows.map((row) => row.id - base)),
-				[0, 4000, 5000]
-			);
+				).then((rows) => rows.map((row) => [row.id - base, row.bucketRows]));
+			assert.deepStrictEqual(await rolledUp(), [
+				[0, 1],
+				[4000, 1],
+				[5000, 1],
+			]);
+			assert.deepStrictEqual(await rolledUp(4000), [
+				[0, 1],
+				[4000, 2],
+			]);
 		} finally {
 			await store.close();
 			fs.rmSync(directory, { recursive: true, force: true });

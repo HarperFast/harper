@@ -468,7 +468,7 @@ Number of aggregation cycles between disk-volume measurements. With the default 
 
 Type: `boolean`
 
-Default: `false`
+Default: `false`, as the default configuration sets it. A configuration without the key, possible on a node first installed on 4.5 or earlier, replicates, and [`analytics.history`](#analyticshistory) then stays off.
 
 When enabled, aggregate analytics entries are replicated across the cluster so a single peer can answer aggregate queries for the whole topology. Enable when running a centralized analytics consumer; leave disabled in large clusters to avoid replication overhead for high-cardinality metrics.
 

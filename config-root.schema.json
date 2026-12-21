@@ -1294,7 +1294,7 @@
 				},
 				"replicate": {
 					"type": "boolean",
-					"description": "Replicate aggregated analytics across cluster. Default: false"
+					"description": "Replicate aggregated analytics across cluster. Default: false, as the default configuration sets it; a configuration without the key replicates, and analytics.history then stays off"
 				},
 				"history": {
 					"type": "boolean",
