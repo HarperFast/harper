@@ -417,15 +417,18 @@ describe('analytics history store', function () {
 	it('does not take a cutover record it could not sync for a durable one, whatever fails next', async () => {
 		const store = openStore();
 		for (const at of [10000, 11000]) await store.writeCycle(cycle(at, [{ metric: 'm', count: 1 }]));
-		const { syncWal, transaction, purgeLogs } = store.db;
+		const { flush, syncWal, transaction, purgeLogs } = store.db;
 		let purges = 0;
 		store.db.purgeLogs = function () {
 			purges++;
 			return purgeLogs.call(this);
 		};
+		store.db.flush = () => Promise.reject(new Error('no space to flush'));
+		await assert.rejects(store.maintain(), /no space to flush/);
+		assert.strictEqual(purges, 1, 'tiers still expire by age');
+		store.db.flush = flush;
 		store.db.syncWal = () => Promise.reject(new Error('no space to sync'));
 		await assert.rejects(store.maintain(), /no space to sync/);
-		assert.strictEqual(purges, 1, 'tiers still expire by age');
 		store.db.syncWal = syncWal;
 		// a failed append takes the in-memory state from the store again, where the record can be read
 		store.db.transaction = () => Promise.reject(new Error('no space to append'));

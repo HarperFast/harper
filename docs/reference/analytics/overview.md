@@ -252,7 +252,7 @@ transaction-log replay. Each sample covers one commit attempt, not one logical w
 sample is recorded whether the attempt succeeds or fails, and a transient-conflict retry records its
 own sample, so `count` can exceed the number of logical writes. A sample is only recorded once an
 attempt settles, so a commit that is still outstanding contributes nothing yet. Its percentiles
-(`p1`, `p10`, `p25`, `median`, `p75`, `p90`, `p95`, `p99`, `p999`) are on the `hdb_analytics` rows,
+(`p1`, `p10`, `p25`, `median`, `p75`, `p90`, `p95`, `p99`, `p999`) are on the aggregate rows,
 written once per aggregation period. With the default
 [`analytics.aggregatePeriod`](#analyticsaggregateperiod) of 60 seconds, those alerts can observe new
 aggregate values no more than once per minute.
@@ -290,7 +290,7 @@ signal when the guard trips. Tune the threshold against a baseline for your work
 | `event-loop-delay`   | `mean`, `maxDelay`, `count` | `thread` | ms   | How late the thread's event loop ran a 20 ms timer, on average and at worst               |
 | `duration-by-thread` | `mean`, `count`             | `thread` | ms   | Handler `duration` across every request one worker thread handled, in aggregate rows only |
 
-Each `hdb_analytics` row names its thread in `thread`, the thread's `worker_threads` `threadId`, which changes when a worker is replaced.
+Each aggregate row names its thread in `thread`, the thread's `worker_threads` `threadId`, which changes when a worker is replaced.
 
 `event-loop-delay` comes from Node's [`monitorEventLoopDelay`](https://nodejs.org/api/perf_hooks.html#perf_hooksmonitoreventloopdelayoptions), which fires a timer every 20 ms. `mean` and `maxDelay` are the milliseconds by which it fired late, so an idle thread reads about 0, and `count` is the number of timer firings, not requests. A thread reports an entry only in a second in which it recorded other analytics. The measurement restarts with each report, and again when activity resumes after a quiet gap of more than a second, so a stall during that gap is not reported. A stall that begins in the same loop turn as that restart, or as a report's flush, is not measured either. An `hdb_analytics` row carries the count-weighted `mean`, the largest `maxDelay` in the period, and the summed `count`, with no percentiles. It is not recorded on Bun.
 
@@ -360,7 +360,7 @@ thread with no recordable activity in a given second emits no row at all rather 
 
 <VersionBadge type="changed" version="v5.5.0" />
 
-An `hdb_analytics` row sums, across threads, each thread's highest `maxDepth` in the period and each
+An aggregate row sums, across threads, each thread's highest `maxDepth` in the period and each
 thread's mean `depth`. The per-thread peaks need not have happened at the same moment, so the summed
 `maxDepth` is an upper bound on the node's concurrent depth, and one thread's brief spike shows as that
 thread's share of it. For a finer view, lower [`analytics.aggregatePeriod`](#analyticsaggregateperiod).
@@ -385,7 +385,7 @@ Includes everything returned by Node.js [`process.resourceUsage()`](https://node
 
 Harper Pro's CPU profiler (see [`analytics.profiling`](#analyticsprofiling)) samples a worker's stack with a timer signal, and while it runs the worker's event-loop idle time is under-counted, so `utilization` reads high: an idle worker can report 70%. The profiler captures one and two `aggregatePeriod`s after application load and then every thousand periods, about 16.7 hours at the default 60 seconds. It now samples only for one period before each capture: from application load until the second capture, and then for one period in every thousand.
 
-A worker's report carries a `profiler-sampling` entry when its `utilization` sample overlapped sampling. In `hdb_analytics`, the period's `profiler-sampling` row has the milliseconds sampled, summed over the node's workers, in `total`, and the number of reports that overlapped sampling in `count`. An aggregate `utilization` row includes those reports, so when using `utilization` as a load signal, discard a period whose `profiler-sampling` row has a `count` above 0, or set `analytics.profiling: false`. Before v5.5.0 the flagged per-second entries could be set aside one by one in `hdb_raw_analytics`.
+A worker's report carries a `profiler-sampling` entry when its `utilization` sample overlapped sampling. The period's aggregate `profiler-sampling` row has the milliseconds sampled, summed over the node's workers, in `total`, and the number of reports that overlapped sampling in `count`. An aggregate `utilization` row includes those reports, so when using `utilization` as a load signal, discard a period whose `profiler-sampling` row has a `count` above 0, or set `analytics.profiling: false`. Before v5.5.0 the flagged per-second entries could be set aside one by one in `hdb_raw_analytics`.
 
 ## Full-text Analytics
 
@@ -486,7 +486,7 @@ Whether history is on:
 
 - **Set to `true` or `false`**, the setting decides, whatever has been activated. Restart Harper after changing it.
 - **Not set**, the node's activation decides, under the name `analyticsHistory` in [`get_status`](../configuration/upgrades.md#checking-what-is-waiting). An upgraded node keeps writing `hdb_analytics`, which 5.4 reads, until you run `activate_features`. That takes effect without a restart: the next aggregation goes to the store.
-- **History is off in any case** unless `analytics.replicate` is `false` (with a replicated `hdb_analytics`, the table holds every node's rows and stays the source, and is written as before), and while `analytics.aggregatePeriod` stores nothing or the node is in read-only mode. `get_status` still reports the feature as `active` then: it shows what was activated or configured, not whether the store is in use.
+- **History is off in any case** unless `analytics.replicate` is `false` (with a replicated `hdb_analytics`, the table holds every node's rows and stays the source, and is written as before), and while `analytics.aggregatePeriod` stores nothing or the node is in read-only mode. `get_status` shows what was activated or configured, not whether the store is in use, so it reports the feature as enabled in these cases too.
 
 While history is on, the store is the only place an aggregation period is kept:
 
