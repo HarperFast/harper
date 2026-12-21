@@ -24,6 +24,7 @@ import {
 import { readStuckCopy } from './copyStall.ts';
 import { PATH_NAMES } from './privatePaths.ts';
 import { CONNECTION_PATH_POSITION } from './sharedStatusSlots.ts';
+import { readSkipCounters } from './sendSkips.ts';
 import '../../server/serverHelpers/serverUtilities.ts';
 import { redactUrlCredentials } from '../../utility/urlCredentials.ts';
 
@@ -163,6 +164,10 @@ export function applySharedStatus(socket, replicationSharedStatus: Float64Array)
 	// in the recovery paths reads it. Omitted entirely for a link where nothing has ever fired.
 	socket.recoveryFires = readFireCounters(replicationSharedStatus);
 	socket.stuckCopy = readStuckCopy(replicationSharedStatus);
+	// Records the sending side of this link deliberately did not send, by reason (harper#4819). A skip still advances
+	// the peer's resume cursor, so a link that is "current" while skipping every record shows up only here. Omitted
+	// for a link that has skipped nothing.
+	socket.skippedRecords = readSkipCounters(replicationSharedStatus);
 	socket.path = PATH_NAMES[replicationSharedStatus[CONNECTION_PATH_POSITION]];
 }
 

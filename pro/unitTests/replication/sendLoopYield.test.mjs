@@ -6,9 +6,10 @@ import { runInNewContext } from 'node:vm';
 import { Worker } from 'node:worker_threads';
 import sinon from 'sinon';
 import * as replication from '#src/pro/replication/replicationConnection';
+import * as sendSkips from '#src/pro/replication/sendSkips';
 
 const source = readFileSync(new URL('../../../dist/pro/replication/replicationConnection.js', import.meta.url), 'utf8');
-const skipStart = source.indexOf('function skipAuditRecord() {');
+const skipStart = source.indexOf('function skipAuditRecord(reason) {');
 const skipEnd = source.indexOf('if (!sentNodeIds.has(', skipStart);
 const waitStart = source.indexOf('if (ws._socket.writableNeedDrain)', skipEnd);
 const waitEnd = source.indexOf('const sendQueuedData =', waitStart);
@@ -27,6 +28,12 @@ function createSender() {
 	const state = {
 		ws,
 		logger: {},
+		auditRecord: {},
+		skipStatus: undefined,
+		getSharedStatus: () => state.skipStatus,
+		ownOriginWarnings: 0,
+		warnOwnOriginSkip: () => state.ownOriginWarnings++,
+		sendSkips_ts_1: sendSkips,
 		yieldSendLoop: replication.yieldSendLoop,
 		msgpackr_1: { encode: (message) => message },
 		setImmediate,
@@ -43,6 +50,7 @@ function createSender() {
 		currentTransaction: { txnLogKey: 0 },
 		isPausedForBackPressure: false,
 		currentSequenceId: 1000,
+		walkedSequenceId: 999,
 		sentSequenceId: 0,
 		skippedMessageSequenceUpdateTimer: null,
 		updateBackPressureRatio() {},
@@ -128,7 +136,8 @@ describe('replication sender yield budget on the main-thread fallback', function
 	it('keeps yielding during a long skipped run so the sequence-update timer fires', async () => {
 		let yields = 0;
 		for (let record = 0; record < 1600; record++) {
-			sender.state.currentSequenceId++;
+			// one record per transaction: the previous one is walked
+			sender.state.walkedSequenceId = sender.state.currentSequenceId++;
 			now = anchor + record * 0.25;
 			const result = sender.skipAuditRecord();
 			if (result) {
@@ -156,6 +165,33 @@ describe('replication sender yield budget on the main-thread fallback', function
 		sender.state.currentTransaction.txnLogKey = sender.state.currentSequenceId;
 		await clock.tickAsync(300);
 		assert.deepEqual(sender.sent, []);
+	});
+
+	it('publishes only the walked key while a transaction it skipped into is still being read (harper#4819)', async () => {
+		// the leading records of transaction 2000 were skipped; the rest are not framed yet, so no txnLogKey either
+		sender.state.sentSequenceId = 800;
+		sender.state.walkedSequenceId = 1000;
+		sender.state.currentSequenceId = 2000;
+		sender.skipAuditRecord('table');
+		await clock.tickAsync(300);
+		assert.deepEqual(sender.sent, [[sender.state.SEQUENCE_ID_UPDATE, 1000]]);
+	});
+
+	it('publishes nothing before the loop has walked past a transaction (harper#4819)', async () => {
+		sender.state.walkedSequenceId = undefined;
+		sender.state.currentSequenceId = 2000;
+		sender.skipAuditRecord('table');
+		await clock.tickAsync(300);
+		assert.deepEqual(sender.sent, []);
+	});
+
+	it('counts each skip by reason and reports skipped writes made on this node (harper#4819)', () => {
+		sender.state.skipStatus = new Float64Array(64);
+		sender.skipAuditRecord('origin');
+		sender.skipAuditRecord('own-origin');
+		sender.skipAuditRecord('own-origin');
+		assert.deepEqual(sendSkips.readSkipCounters(sender.state.skipStatus), { 'origin': 1, 'own-origin': 2 });
+		assert.equal(sender.state.ownOriginWarnings, 2);
 	});
 
 	it('waits for socket drain even below the fairness budget', async () => {

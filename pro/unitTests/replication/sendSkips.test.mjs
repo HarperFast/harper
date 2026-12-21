@@ -1,0 +1,235 @@
+/**
+ * Records the send loop skips still advance the peer's resume cursor, so a skip that should have been a delivery is
+ * silent, permanent loss (harper#4819). These cover the skip-driven sequence update, the skip counters
+ * `cluster_status` reads, and the renamed-publisher case: a peer that subscribes to this node under a stale name
+ * while excluding its current one, which used to skip every write made here.
+ */
+import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import { setTimeout as delay } from 'node:timers/promises';
+import { decode, encode } from 'msgpackr';
+import { table } from '#src/resources/databases';
+import { server } from '#src/server/Server';
+import { Decoder, getAuditResumeFloor, readAuditEntry } from '#src/resources/auditStore';
+import { buildLocalCapabilities } from '#src/pro/replication/protocolCapabilities';
+import { databaseSubscriptions, replicateOverWS } from '#src/pro/replication/replicationConnection';
+import { setReplicator } from '#src/pro/replication/replicator';
+import { getReplicationSharedStatus } from '#src/pro/replication/knownNodes';
+import { applySharedStatus } from '#src/pro/replication/clusterStatus';
+import { SKIP_REASONS } from '#src/pro/replication/sharedStatusSlots';
+import {
+	dropOwnOriginExclusion,
+	ownOriginCoverage,
+	readSkipCounters,
+	skipCounterPosition,
+	skippedSequenceUpdateTarget,
+} from '#src/pro/replication/sendSkips';
+
+const SUBSCRIPTION_REQUEST = 129;
+const NODE_NAME = 140;
+const SEQUENCE_ID_UPDATE = 143;
+
+describe('send-side skips (harper#4819)', function () {
+	describe('skippedSequenceUpdateTarget', () => {
+		it('advertises the walked key once it is far enough past the last one sent', () => {
+			assert.equal(skippedSequenceUpdateTarget(1000, 1200, 150), 1200);
+			assert.equal(skippedSequenceUpdateTarget(undefined, 1200, 150), 1200);
+		});
+
+		it('advertises nothing within the gap of the last key sent', () => {
+			assert.equal(skippedSequenceUpdateTarget(1000, 1100, 150), undefined);
+			assert.equal(skippedSequenceUpdateTarget(1200, 1000, 150), undefined);
+		});
+
+		it('advertises nothing before the loop has walked past any transaction', () => {
+			for (const walked of [undefined, 0, Infinity, NaN]) {
+				assert.equal(skippedSequenceUpdateTarget(undefined, walked, 150), undefined);
+			}
+		});
+	});
+
+	describe('dropOwnOriginExclusion', () => {
+		it('removes this node from an exclusion list that does not also list it', () => {
+			const excluded = ['peer', 'this-node', 'relay'];
+			assert.equal(dropOwnOriginExclusion(excluded, [{ name: 'this-node-old' }], 'this-node'), true);
+			assert.deepEqual(excluded, ['peer', 'relay']);
+		});
+
+		it('leaves the list alone when this node is listed, absent, or unnamed', () => {
+			const listed = ['peer', 'this-node'];
+			assert.equal(dropOwnOriginExclusion(listed, [{ name: 'this-node' }], 'this-node'), false);
+			assert.deepEqual(listed, ['peer', 'this-node']);
+			const absent = ['peer'];
+			assert.equal(dropOwnOriginExclusion(absent, [{ name: 'x' }], 'this-node'), false);
+			assert.deepEqual(absent, ['peer']);
+			assert.equal(dropOwnOriginExclusion(undefined, [], 'this-node'), false);
+			assert.equal(dropOwnOriginExclusion(['peer'], [], undefined), false);
+		});
+	});
+
+	describe('ownOriginCoverage', () => {
+		it('reads a listed, excluded and unlisted own id', () => {
+			assert.equal(ownOriginCoverage([{ startTime: 1 }], 0, false), 'covered');
+			assert.equal(ownOriginCoverage([false], 0, true), 'excluded');
+			assert.equal(ownOriginCoverage([undefined, { startTime: 1 }], 0, false), 'unlisted');
+			// an exclusion list includes every origin it does not name
+			assert.equal(ownOriginCoverage([undefined, { startTime: 1 }], 0, true), 'covered');
+		});
+	});
+
+	describe('skip counters', () => {
+		it('are omitted for a link that skipped nothing and reported by reason otherwise', () => {
+			const status = new Float64Array(64);
+			assert.equal(readSkipCounters(status), undefined);
+			status[skipCounterPosition('origin')] = 12;
+			status[skipCounterPosition('own-origin')] = 3;
+			assert.deepEqual(readSkipCounters(status), { 'origin': 12, 'own-origin': 3 });
+			const socket = {};
+			applySharedStatus(socket, status);
+			assert.deepEqual(socket.skippedRecords, { 'origin': 12, 'own-origin': 3 });
+		});
+
+		it('occupy one distinct slot per reason', () => {
+			const positions = SKIP_REASONS.map(skipCounterPosition);
+			assert.equal(new Set(positions).size, SKIP_REASONS.length);
+			assert.ok(Math.max(...positions) < 64);
+		});
+	});
+
+	describe('a peer subscribing to this node under a stale name', function () {
+		this.timeout(20_000);
+		const sockets = [];
+		let Records, auditStore, floorStart;
+		const database = 'sendSkipsRename';
+		const peer = 'rename-peer';
+		const staleName = 'publisher-before-rename';
+
+		class Socket extends EventEmitter {
+			readyState = 1;
+			sent = [];
+			_socket = Object.assign(new EventEmitter(), { bytesRead: 0, bytesWritten: 0, writableNeedDrain: false });
+			send(data) {
+				this.sent.push(data[0] > 127 ? decode(Buffer.from(data)) : Buffer.from(data));
+			}
+			close(code = 1000, reason = '') {
+				if (this.readyState === 3) return;
+				this.readyState = 3;
+				this.emit('close', code, Buffer.from(reason));
+			}
+			terminate() {
+				this.close(1006);
+			}
+			ping() {}
+			pause() {}
+			resume() {}
+		}
+
+		async function until(predicate, description) {
+			const deadline = Date.now() + 10_000;
+			while (!predicate()) {
+				assert.ok(Date.now() < deadline, description);
+				await delay(10);
+			}
+		}
+
+		function rows(socket) {
+			const ids = [];
+			for (const frame of socket.sent) {
+				if (!Buffer.isBuffer(frame)) continue;
+				const decoder = new Decoder(frame.buffer, frame.byteOffset, frame.byteLength);
+				decoder.position = 8;
+				while (decoder.position < frame.length) {
+					const length = decoder.readInt();
+					const offset = decoder.position;
+					decoder.position += length;
+					if (length === 9 && frame[offset] === 11) continue;
+					ids.push(readAuditEntry(frame, offset, offset + length).recordId);
+				}
+			}
+			return ids;
+		}
+
+		// `excluded` undefined sends a request without an exclusion list, as a peer that only lists origins does
+		async function subscribe(excluded) {
+			const socket = new Socket();
+			sockets.push(socket);
+			replicateOverWS(socket, {}, { name: peer, replicates: true });
+			socket.emit('message', encode([NODE_NAME, peer, database, [], buildLocalCapabilities(90_000, false, true)]));
+			await until(() => socket.sent.some((frame) => frame[0] === NODE_NAME), 'handshake');
+			const subscriptions = [
+				{ name: staleName, startTime: floorStart, tables: ['Records'], replicateByDefault: false },
+			];
+			socket.emit(
+				'message',
+				encode(excluded ? [SUBSCRIPTION_REQUEST, subscriptions, excluded] : [SUBSCRIPTION_REQUEST, subscriptions])
+			);
+			return socket;
+		}
+
+		const skipCounters = () => readSkipCounters(getReplicationSharedStatus(auditStore, database, peer));
+
+		before(async () => {
+			Records = table({ database, table: 'Records', audit: true, attributes: [{ name: 'id', isPrimaryKey: true }] });
+			setReplicator(database, Records, {});
+			await until(() => databaseSubscriptions.get(database)?.auditStore, 'database subscription');
+			auditStore = Records.auditStore;
+			floorStart = getAuditResumeFloor(auditStore);
+			await delay(5);
+			// written here, so carried under this node's id 0 while the stale name maps to another id
+			await Records.put('first', { id: 'first' });
+			await Records.put('second', { id: 'second' });
+		});
+
+		afterEach(() => {
+			for (const socket of sockets.splice(0)) socket.close();
+		});
+
+		it('still sends this node’s writes when the peer excludes this node’s current name', async () => {
+			const socket = await subscribe([peer, server.hostname]);
+			await until(
+				() => rows(socket).includes('first') && rows(socket).includes('second'),
+				'writes made here reach the peer despite the stale exclusion'
+			);
+			assert.equal(skipCounters()?.['own-origin'], undefined);
+		});
+
+		it('sends this node’s writes under a bare rename, which an exclusion list includes by default', async () => {
+			const socket = await subscribe([peer]);
+			await until(() => rows(socket).includes('first') && rows(socket).includes('second'), 'writes reach the peer');
+		});
+
+		it('never lists the node it subscribes to among the origins it excludes, under any name', async () => {
+			const renamed = 'publisher-after-rename';
+			const socket = new Socket();
+			sockets.push(socket);
+			const connection = new EventEmitter();
+			connection.socket = socket;
+			// subscribed under the name its row had before the rename; the main thread's exclusion set, built from every
+			// hdb_nodes row, has picked up the row the renamed node announced since
+			connection.nodeSubscriptions = [{ name: staleName, replicateByDefault: true }];
+			connection.exclusionOrigins = [renamed, 'relay-origin'];
+			// the peer authenticated under its new name; a mismatch of the configured name alone is refused at the handshake
+			replicateOverWS(socket, { connection }, { name: renamed, replicates: true });
+			socket.emit('message', encode([NODE_NAME, renamed, database, [], buildLocalCapabilities(90_000, false, true)]));
+			await until(() => socket.sent.some((frame) => frame[0] === SUBSCRIPTION_REQUEST), 'subscription request');
+			const [, subscriptions, excluded] = socket.sent.find((frame) => frame[0] === SUBSCRIPTION_REQUEST);
+			assert.equal(subscriptions[0].name, staleName);
+			assert.ok(!excluded.includes(renamed), `the connected node is excluded: ${excluded}`);
+			assert.ok(excluded.includes('relay-origin'), `other origins are still excluded: ${excluded}`);
+		});
+
+		it('never advances the cursor over a listing-only subscription that leaves this node out without counting it', async () => {
+			const socket = await subscribe(undefined);
+			// past several skip-timer periods
+			await delay(1500);
+			assert.deepEqual(rows(socket), [], 'nothing this subscription does not cover is sent');
+			// A RocksDB sender reads only the stale name's log, so it walks nothing and the cursor holds; a single-log
+			// (LMDB) sender walks this node's writes and skips them, and then the skips that advance the cursor show.
+			if (socket.sent.some((frame) => frame[0] === SEQUENCE_ID_UPDATE))
+				assert.ok(
+					skipCounters()?.['own-origin'] >= 2,
+					`own-origin skips must be counted: ${JSON.stringify(skipCounters())}`
+				);
+		});
+	});
+});

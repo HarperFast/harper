@@ -174,6 +174,13 @@ import {
 	PATH_PUBLIC_FALLBACK,
 } from './sharedStatusSlots.ts';
 import {
+	dropOwnOriginExclusion,
+	ownOriginCoverage,
+	skipCounterPosition,
+	skippedSequenceUpdateTarget,
+	type SkipReason,
+} from './sendSkips.ts';
+import {
 	localNetworks,
 	privatePathKey,
 	privatePaths,
@@ -1243,6 +1250,7 @@ const DEBUG_MODE = true;
 // when we skip messages (usually because we aren't the originating node), we still need to occassionally send a sequence update
 // so that catchup occurs more quickly
 const SKIPPED_MESSAGE_SEQUENCE_UPDATE_DELAY = 300;
+const OWN_ORIGIN_SKIP_WARN_INTERVAL = 60_000;
 // The amount time to await after a commit before sending out a committed update (and aggregating all updates).
 // We want it be fairly quick so we can let the sending node know that we have received and committed the update.
 // (but still allow for batching so we aren't sending out a message for every update under load)
@@ -6574,6 +6582,8 @@ export function replicateOverWS(
 		);
 	}
 	let remoteNodeName: string;
+	// the name the peer announced for itself in NODE_NAME, which a configured identity can differ from
+	let announcedRemoteNodeName: string | undefined;
 	let residencyIdentityBound = false;
 	const configuredPeerName = options.connection?.tentativeNode
 		? undefined
@@ -9449,6 +9459,7 @@ export function replicateOverWS(
 							recordShardingRecoveryCapability(canonical ?? data, peerCapabilities, residencyIdentityBound);
 
 							remoteNodeName = canonical ?? data;
+							announcedRemoteNodeName = data;
 							if (options.connection?.tentativeNode) {
 								const nodeToAdd = options.connection.tentativeNode;
 								nodeToAdd.name = remoteNodeName;
@@ -10670,6 +10681,18 @@ export function replicateOverWS(
 							? data.filter((node) => node.name === getThisNodeName())
 							: data;
 						const excludedNodes: string[] | undefined = restrictedSendingOrigins ? undefined : message[2]; // use the third argument for exclusion list
+						// A peer receives this node's writes from this node and nowhere else, so an exclusion of this node's own
+						// name is never a redundant path but a stale view of it: a node renamed since, which the peer still
+						// subscribes to under the old name while excluding the new one (computeExclusionOrigins walks every
+						// hdb_nodes row). Honored, it skips every local write while the peer's cursor advances past them
+						// (harper#4819). Redundant delivery is recoverable; a wrong exclusion is not.
+						if (dropOwnOriginExclusion(excludedNodes, nodeSubscriptions, getThisNodeName()))
+							logger.warn?.(
+								connectionId,
+								`${remoteNodeName} excluded this node (${getThisNodeName()}) as an origin of ${databaseName} while subscribing to it as`,
+								nodeSubscriptions.map(({ name }) => name),
+								"; sending this node's writes anyway, as a peer can receive them only from here"
+							);
 						const ownOriginRange = excludedNodes
 							? findOwnOriginRecoveryRange(
 									nodeSubscriptions,
@@ -10950,6 +10973,30 @@ export function replicateOverWS(
 						let tableById;
 						let currentSequenceId = Infinity; // the last sequence number in the audit log that we have processed, set this with a finite number from the subscriptions
 						let sentSequenceId; // the last sequence number we have sent
+						// The highest key the send loop has walked past: every record at or below it was framed or skipped. It
+						// trails currentSequenceId by the transaction being read, which is all a skip-driven sequence update may
+						// advertise (harper#4819).
+						let walkedSequenceId: number | undefined;
+						// this node's id in the database's mapping, read once the subscription resolves
+						let ownSendNodeId: number | undefined;
+						let ownOriginSkipWarnedAt = 0;
+						let ownOriginSkipsSinceWarn = 0;
+						// Every skip still advances the peer's cursor, so a write made here that this subscription does not cover
+						// is gone for that peer unless someone sees this: warn, throttled, at the first skip and then once a minute.
+						const warnOwnOriginSkip = () => {
+							ownOriginSkipsSinceWarn++;
+							const now = Date.now();
+							if (now - ownOriginSkipWarnedAt < OWN_ORIGIN_SKIP_WARN_INTERVAL) return;
+							logger.warn?.(
+								connectionId,
+								`Skipped ${ownOriginSkipsSinceWarn} write(s) made on this node (${getThisNodeName()}) for ${remoteNodeName} on ${databaseName}: its subscription does not cover this node's origin, and its resume cursor still advances past them. A node renamed since the peer last saw it causes this; the peer subscribed to`,
+								nodeSubscriptions.map(({ name }) => name),
+								'excluding',
+								excludedNodes
+							);
+							ownOriginSkipWarnedAt = now;
+							ownOriginSkipsSinceWarn = 0;
+						};
 						// The queued frame holds part of a transaction a corrupt frame cut short: sent, the peer would commit half
 						// a source transaction and its cursor would pass the rest, so the whole frame is withheld. A frame whose
 						// every origin read its closing entry is whole, even when another log's cut transaction shares its key.
@@ -11003,7 +11050,7 @@ export function replicateOverWS(
 							// peers. The flag rides the audit entry's extendedType, so this is a pure bitmask test
 							// on an already-decoded integer — no record value decode is added to the send path.
 							if (auditRecord.extendedType & LOCAL_ONLY) {
-								return skipAuditRecord();
+								return skipAuditRecord('local-only');
 							}
 							// Lock control entries (harper-pro#438) are the first capability-gated frame: a peer that
 							// has not advertised `recordLocks` would apply them as records. Skipping one can only
@@ -11012,7 +11059,7 @@ export function replicateOverWS(
 								isLockControlType(auditRecord.type) &&
 								!(peerCapabilitiesLearned && peerSupportsRecordLocks(peerCapabilities))
 							) {
-								return skipAuditRecord();
+								return skipAuditRecord('capability');
 							}
 							const nodeId = auditRecord.nodeId;
 							const tableId = auditRecord.tableId;
@@ -11021,13 +11068,13 @@ export function replicateOverWS(
 								tableEntry = tableById[tableId] = tableToTableEntry(tableSubscriptionToReplicator.tableById[tableId]);
 								if (!tableEntry) {
 									logger.debug?.('Not subscribed to table', tableId);
-									return skipAuditRecord();
+									return skipAuditRecord('table');
 								}
 							}
 							const table = tableEntry.table;
 							const liveTable = liveDeclaration(table, table.tableName);
 							if (!liveTable || !tableReplicates(liveTable)) {
-								return skipAuditRecord();
+								return skipAuditRecord('table');
 							}
 							const primaryStore = table.primaryStore;
 							const encoder = primaryStore.encoder;
@@ -11083,8 +11130,11 @@ export function replicateOverWS(
 									);
 								// we are skipping this message because it is being sent from another node, but we still want to
 								// occasionally send a sequence update so that if we reconnect we don't have to go back to far in the
-								// audit log
-								return skipAuditRecord();
+								// audit log. A write made on this node that the subscription does not cover at all has no other path
+								// to the peer, so it is reported rather than skipped quietly (harper#4819).
+								return skipAuditRecord(
+									typeof timeRange !== 'object' && subscriptionNodeId === ownSendNodeId ? 'own-origin' : 'origin'
+								);
 							}
 							if (DEBUG_MODE)
 								logger.trace?.(
@@ -11128,7 +11178,8 @@ export function replicateOverWS(
 								}
 								if (!receiverShardKnown)
 									throw new Error(`Unknown shard for peer ${remoteNodeName}; holding replication`);
-								if (!residency.includes(remoteNodeName) && !hasStoredIndexes(table)) return skipAuditRecord();
+								if (!residency.includes(remoteNodeName) && !hasStoredIndexes(table))
+									return skipAuditRecord('residency');
 								const snapshot = readResidencyMap(table.databaseName);
 								if (
 									peerSupportsResidencySlots(peerCapabilities) &&
@@ -11168,7 +11219,7 @@ export function replicateOverWS(
 							if (residency && !residency.includes(remoteNodeName)) {
 								// If this node won't have residency, we need to send out invalidation messages
 								if (table.residency ? !hasStoredIndexes(table) : table.getResidencyById) {
-									return skipAuditRecord();
+									return skipAuditRecord('residency');
 								}
 								if (!hasSlot) previousResidencyId = auditRecord.previousResidencyId;
 								// send out invalidation messages
@@ -11201,17 +11252,26 @@ export function replicateOverWS(
 							}
 
 							// Every skip branch must share the yield budget so the sequence-update timer can fire.
-							function skipAuditRecord() {
-								logger.trace?.(connectionId, 'skipping audit record', auditRecord.recordId);
+							function skipAuditRecord(reason: SkipReason) {
+								logger.trace?.(connectionId, 'skipping audit record', auditRecord.recordId, reason);
+								const status = getSharedStatus();
+								if (status) status[skipCounterPosition(reason)]++;
+								if (reason === 'own-origin') warnOwnOriginSkip();
 								if (!skippedMessageSequenceUpdateTimer) {
 									skippedMessageSequenceUpdateTimer = setTimeout(() => {
 										skippedMessageSequenceUpdateTimer = undefined;
 										if (closed || wsClosed || copying || currentTransaction.txnLogKey) return;
-										// check to see if we are too far behind, but if so, send a sequence update
-										if ((sentSequenceId || 0) + SKIPPED_MESSAGE_SEQUENCE_UPDATE_DELAY / 2 < currentSequenceId) {
-											if (DEBUG_MODE)
-												logger.trace?.(connectionId, 'sending skipped sequence update', currentSequenceId);
-											ws.send(encode([SEQUENCE_ID_UPDATE, currentSequenceId]));
+										// check to see if we are too far behind, but if so, send a sequence update. Only for what the loop
+										// has walked past: the peer resumes after this key, so the key of a transaction still being read
+										// would drop the rest of it on a reconnect (harper#4819).
+										const target = skippedSequenceUpdateTarget(
+											sentSequenceId,
+											walkedSequenceId,
+											SKIPPED_MESSAGE_SEQUENCE_UPDATE_DELAY / 2
+										);
+										if (target !== undefined) {
+											if (DEBUG_MODE) logger.trace?.(connectionId, 'sending skipped sequence update', target);
+											ws.send(encode([SEQUENCE_ID_UPDATE, target]));
 										}
 									}, SKIPPED_MESSAGE_SEQUENCE_UPDATE_DELAY).unref();
 								}
@@ -11564,6 +11624,17 @@ export function replicateOverWS(
 									subscribedNodeIds[localId] = { startTime, endTime };
 									if (subscription !== ownOriginRange) subscribedNodeName = name;
 								}
+								ownSendNodeId = getThisNodeId(auditStore);
+								if (
+									!restrictedSendingOrigins &&
+									ownOriginCoverage(subscribedNodeIds, ownSendNodeId, !!excludedNodes) === 'unlisted'
+								)
+									logger.warn?.(
+										connectionId,
+										`${remoteNodeName} subscribed to ${databaseName} without this node (${getThisNodeName()}) among its origins`,
+										nodeSubscriptions.map(({ name }) => name),
+										'; writes made on this node will not be sent to it on this connection'
+									);
 								// a peer that refuses copies skips the anchor probe, so a missing anchor would reconnect forever
 								ownLogAnchor = ownLogAppendAnchor(
 									ownSubscription,
@@ -12704,7 +12775,10 @@ export function replicateOverWS(
 												const key: number = next.value.txnLogKey;
 												const status = getSharedStatus();
 												if (key > status[SENDING_TIME_POSITION]) status[SENDING_TIME_POSITION] = key;
-												if (key > currentSequenceId) currentSequenceId = key;
+												if (key > currentSequenceId) {
+													walkedSequenceId = currentSequenceId;
+													currentSequenceId = key;
+												}
 												if (key > ownLogMaxKeySent) ownLogMaxKeySent = key;
 												await sendAuditRecord(next.value, key);
 												if (closed || wsClosed) return;
@@ -12730,12 +12804,17 @@ export function replicateOverWS(
 											if (key > status[SENDING_TIME_POSITION]) status[SENDING_TIME_POSITION] = key;
 											// The frame carries the real key; this cursor only climbs. Append order is not key order, so a
 											// late-committed older entry would otherwise drag the resume point back over records sent.
-											if (key > currentSequenceId) currentSequenceId = key;
+											if (key > currentSequenceId) {
+												walkedSequenceId = currentSequenceId;
+												currentSequenceId = key;
+											}
 											await sendAuditRecord(auditRecord, key);
 											if (closed || wsClosed) return;
 											if (key > auditSubscription.startTime) auditSubscription.startTime = key; // don't double send
 										}
 										if (closed || wsClosed) return;
+										// the pass read its range to the end, so the last transaction is walked too: as the end-of-pass flush
+										walkedSequenceId = currentSequenceId;
 										if (
 											ownLogRange &&
 											ownLogRange === auditLogIterable &&
@@ -15705,8 +15784,13 @@ export function replicateOverWS(
 		// silently drops the origin's records.
 		if (nodeSubscriptions && !restrictedOrigins) {
 			const exclusionOrigins: string[] = options.connection?.exclusionOrigins || [];
+			// Never the node this connection reaches, by its configured or its own announced name: only it sends its own
+			// writes, and a stale row of it under another name (a rename) would otherwise exclude them all (harper#4819).
 			excluded = [...new Set([getThisNodeName(), ...exclusionOrigins])].filter(
-				(nodeName) => nodeName && !nodeSubscriptions.some((subscription) => nodeName === subscription.name)
+				(nodeName) =>
+					nodeName &&
+					(nodeName === getThisNodeName() || (nodeName !== remoteNodeName && nodeName !== announcedRemoteNodeName)) &&
+					!nodeSubscriptions.some((subscription) => nodeName === subscription.name)
 			);
 		}
 

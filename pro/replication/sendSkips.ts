@@ -1,0 +1,70 @@
+/**
+ * Accounting for records the send loop deliberately does not send to a peer (harper#4819). A skipped record still
+ * lets the skip timer advance the peer's durable resume cursor with `SEQUENCE_ID_UPDATE`, so to the peer a skip is
+ * indistinguishable from a delivery: these counters are what tells "current" apart from "current but skipping".
+ * Must stay dependency-free apart from the slot registry: `clusterStatus.ts` reads the counters.
+ */
+import { SKIP_REASONS, SKIPPED_RECORD_COUNT_BASE_POSITION } from './sharedStatusSlots.ts';
+
+export type SkipReason = (typeof SKIP_REASONS)[number];
+
+export function skipCounterPosition(reason: SkipReason): number {
+	return SKIPPED_RECORD_COUNT_BASE_POSITION + SKIP_REASONS.indexOf(reason);
+}
+
+/** The per-reason counts of a (database, peer) link, or undefined when it has skipped nothing. */
+export function readSkipCounters(status: Float64Array | undefined): Partial<Record<SkipReason, number>> | undefined {
+	if (!status) return;
+	let counters: Partial<Record<SkipReason, number>> | undefined;
+	for (const reason of SKIP_REASONS) {
+		const position = skipCounterPosition(reason);
+		if (status.length <= position || !status[position]) continue;
+		(counters ??= {})[reason] = status[position];
+	}
+	return counters;
+}
+
+/**
+ * The key a skip-driven `SEQUENCE_ID_UPDATE` may advertise, or undefined when none should go out. Only a key the send
+ * loop has walked past is safe: the peer resumes exclusively after it, so advertising the key of a transaction still
+ * being read (its leading records skipped, the rest not yet framed) would lose the rest on a reconnect.
+ */
+export function skippedSequenceUpdateTarget(
+	sentSequenceId: number | undefined,
+	walkedSequenceId: number | undefined,
+	minimumGap: number
+): number | undefined {
+	if (!(walkedSequenceId > 0) || !isFinite(walkedSequenceId)) return;
+	if ((sentSequenceId || 0) + minimumGap < walkedSequenceId) return walkedSequenceId;
+}
+
+/**
+ * Removes this node's own name from a peer's exclusion list unless the peer also lists it, which wins anyway. Returns
+ * whether it was there: only this node sends its own writes, so excluding it can only come from a stale name.
+ */
+export function dropOwnOriginExclusion(
+	excludedNodes: string[] | undefined,
+	nodeSubscriptions: Array<{ name: string }>,
+	ownName: string | undefined
+): boolean {
+	const index = ownName ? (excludedNodes?.indexOf(ownName) ?? -1) : -1;
+	if (index === -1 || nodeSubscriptions.some(({ name }) => name === ownName)) return false;
+	excludedNodes.splice(index, 1);
+	return true;
+}
+
+/**
+ * Whether a peer's subscription covers writes that originate on this node. `false` in `subscribedNodeIds` is an
+ * excluded origin, an object a listed one, and undefined an unlisted one, which only an exclusion list sends.
+ */
+export function ownOriginCoverage(
+	subscribedNodeIds: Array<boolean | object> | undefined,
+	ownId: number | undefined,
+	includesUnlisted: boolean
+): 'covered' | 'excluded' | 'unlisted' {
+	if (ownId === undefined || !subscribedNodeIds) return 'covered';
+	const entry = subscribedNodeIds[ownId];
+	if (entry === false) return 'excluded';
+	if (entry === undefined && !includesUnlisted) return 'unlisted';
+	return 'covered';
+}
