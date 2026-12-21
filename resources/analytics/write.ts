@@ -1196,7 +1196,7 @@ export class PeriodAggregate {
 			this.actions.set(key, action);
 			if (perThread) {
 				delete action.perThread;
-				delete action.byThread;
+				if (this.#threadLabel) delete action.byThread;
 				action.thread = threadId;
 			} else if (action.byThread) {
 				action.threads = [];
@@ -1360,9 +1360,9 @@ let fineTimingListener: ((timing: CycleTiming & { kind: string; gauges: boolean 
 
 function resolveFineTier(): FineTierConfig | undefined {
 	const config = fineTier();
-	if (config.mode === 'off' || !historyConfigured()) return undefined;
-	waitingPeriods.threadLabel = fineWaiting.threadLabel = config.threadLabel;
-	return config;
+	const active = config.mode !== 'off' && historyConfigured();
+	waitingPeriods.threadLabel = fineWaiting.threadLabel = active && config.threadLabel;
+	return active ? config : undefined;
 }
 
 /** Benchmarks only: the timing of every history write the runner makes. */
@@ -1696,7 +1696,8 @@ function startScheduledTasks() {
 				if (
 					aggregateRetentionMs &&
 					!analyticsExiting &&
-					(!activeFine || Date.now() - lastCleanup >= AGGREGATE_PERIOD)
+					// at the cadence the period's ticks give it, so a fine tier's faster ticks add no cleanup
+					(!activeFine || Date.now() - lastCleanup >= AGGREGATE_PERIOD / 2)
 				) {
 					lastCleanup = Date.now();
 					await cleanupTable('aggregate', () => cleanupExpiredAnalytics(getAnalyticsTable(), aggregateRetentionMs));

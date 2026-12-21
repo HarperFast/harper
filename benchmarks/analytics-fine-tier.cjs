@@ -335,6 +335,8 @@ describe('stored finest analytics tier (harper#5438)', function () {
 					analytics.runAggregationCycle(1000, period).catch((error) => console.error(error));
 				}, tickEvery);
 				timers.push(runner);
+				// the first cycle opens the store and defines its series; every design pays it before measuring
+				await analytics.runAggregationCycle(1000, period, { fine: true, period: true });
 				const perSecond = [];
 				let cpu = process.threadCpuUsage();
 				let elu = performance.eventLoopUtilization();

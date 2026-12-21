@@ -43,9 +43,18 @@ function normalize(partial: Partial<FineTierConfig> | undefined): FineTierConfig
 	return config;
 }
 
-let config = normalize(
-	process.env.HARPER_ANALYTICS_FINE_TIER ? JSON.parse(process.env.HARPER_ANALYTICS_FINE_TIER) : undefined
-);
+function fromEnvironment(): FineTierConfig {
+	const text = process.env.HARPER_ANALYTICS_FINE_TIER;
+	if (!text) return OFF;
+	try {
+		return normalize(JSON.parse(text));
+	} catch {
+		// a measurement switch: a value it cannot read leaves the store as it is
+		return OFF;
+	}
+}
+
+let config = fromEnvironment();
 
 export function fineTier(): FineTierConfig {
 	return config;
@@ -60,6 +69,11 @@ export function withFineTier(tiers: Tier[], aggregatePeriodMs: number): { tiers:
 	if (config.mode === 'off') return { tiers, baseTier: 0 };
 	const fine: Tier = { name: 'tier-fine-' + config.ms, period: 0, retention: config.retention };
 	if (config.mode === 'side') return { tiers: [fine, ...tiers], baseTier: 1 };
-	const period: Tier = { name: 'tier-' + aggregatePeriodMs, period: aggregatePeriodMs, retention: tiers[0].retention };
+	// its own name: an aggregation period equal to a coarser tier's period must not share that tier's log
+	const period: Tier = {
+		name: 'tier-period-' + aggregatePeriodMs,
+		period: aggregatePeriodMs,
+		retention: tiers[0].retention,
+	};
 	return { tiers: [fine, period, ...tiers.slice(1)], baseTier: 0 };
 }

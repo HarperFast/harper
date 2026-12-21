@@ -6,6 +6,7 @@ import { spawn, execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -15,7 +16,7 @@ const { values: options } = parseArgs({
 	options: {
 		'phase': { type: 'string', default: 'load' },
 		// short: the probe's and the operations API's domain sockets must fit in 107 bytes
-		'root': { type: 'string', default: '/home/kzyp/dev/tmp/fine-live' },
+		'root': { type: 'string', default: join(tmpdir(), 'fl') },
 		'harper-cpus': { type: 'string', default: '0-7' },
 		'load-cpus': { type: 'string', default: '8-11' },
 		'seconds': { type: 'string', default: '150' },
@@ -56,6 +57,10 @@ const DESIGNS = {
 		},
 	},
 };
+
+// run directories stay short for the same 107 bytes
+const SHORT = { 'current': 'c', 'current-drain': 'cd', 'A-1s': 'a1', 'A-5s': 'a5', 'A-10s': 'a10', 'B-1s': 'b1' };
+const shortName = (design) => SHORT[design] ?? 'ctl';
 
 function result(name, value) {
 	console.log('RESULT ' + JSON.stringify({ name, ...value }));
@@ -116,8 +121,11 @@ async function startHarper(root, design, { fresh = true, routes } = {}) {
 		`--MQTT_NETWORK_SECUREPORT=127.0.0.1:${portBase + 84}`,
 		'--LOGGING_STDSTREAMS=false',
 	];
+	const inherited = { ...process.env };
+	// the node's paths and settings are this run's alone
+	for (const name of Object.keys(inherited)) if (/^(HDB_|HARPER_|ROOTPATH|STORAGE)/.test(name)) delete inherited[name];
 	const env = {
-		...process.env,
+		...inherited,
 		HOME: root,
 		NODE_OPTIONS: `--require ${join(import.meta.dirname, 'probe.cjs')}`,
 		FINE_TIER_PROBE_SOCKET: probeSocket,
@@ -126,6 +134,8 @@ async function startHarper(root, design, { fresh = true, routes } = {}) {
 	if (design.fine) env.HARPER_ANALYTICS_FINE_TIER = JSON.stringify(design.fine);
 	else delete env.HARPER_ANALYTICS_FINE_TIER;
 	const child = spawn('taskset', args, { env, stdio: ['ignore', 'pipe', 'pipe'], detached: true });
+	// recorded at once, so a failed start or an interrupt still stops this process group
+	current = { child, root, probeSocket };
 	let output = '';
 	const began = Date.now();
 	await new Promise((resolve, reject) => {
@@ -322,7 +332,7 @@ async function seriesPerPeriod() {
 
 async function loadRun(designName, scale) {
 	const design = DESIGNS[designName];
-	const root = join(options.root, `${designName}-${scale.name}`);
+	const root = join(options.root, `${shortName(designName)}-${scale.name}`);
 	await startHarper(root, design, { routes: scale.routes });
 	const { pid } = current;
 	await delay(5000);
@@ -347,7 +357,7 @@ async function loadRun(designName, scale) {
 	let jitter;
 	try {
 		stored = await seriesPerPeriod();
-		if (design.fine?.mode === 'base' || design.analytics.aggregatePeriod === 1) {
+		if (client && (design.fine?.mode === 'base' || design.analytics.aggregatePeriod === 1)) {
 			// one stored entry per finest period: counts per entry, not per second, for a 5 s or 10 s tier
 			// per-second request counts as the 1 s tier stores them, against what the client received
 			const rows = await analyticsRows('duration', measureFrom, measureTo);
@@ -413,7 +423,7 @@ async function storedCount(from, to) {
 async function lossRun(designName, signal, loadSeconds) {
 	const design = DESIGNS[designName];
 	const scale = SCALES.find((s) => s.name === '76') ?? SCALES[1];
-	const root = join(options.root, `loss-${designName}-${signal}-${loadSeconds}`);
+	const root = join(options.root, `l-${shortName(designName)}-${signal === 'SIGKILL' ? 'k' : 't'}${loadSeconds}`);
 	await startHarper(root, design, { routes: scale.routes });
 	await delay(3000);
 	const load = startLoad(scale.routes, loadSeconds + 60, join(root, 'load.json'));
@@ -453,7 +463,7 @@ async function lossRun(designName, signal, loadSeconds) {
 
 async function readRun(scale) {
 	const routes = 0;
-	const root = join(options.root, `read-${scale}`);
+	const root = join(options.root, `r-${scale}`);
 	const design = DESIGNS['A-1s'];
 	// install, then seed the stopped node's store with an hour of real 1 s entries, rolled up; the install's own entries
 	// would be newer than every seeded key, and keys only increase within a tier
@@ -498,6 +508,12 @@ async function readRun(scale) {
 				const probed = JSON.parse(await probe(current.probeSocket, 'read'));
 				if (response.status >= 300) throw new Error(`${pathName}: ${response.status} ${response.text.slice(0, 300)}`);
 				const rows = JSON.parse(response.text);
+				// one row per latency series per second of the window: anything less was answered from a coarser tier
+				const expected = Math.round(scale * 0.12) * Math.floor((now - start) / 1000);
+				if (rows.length < expected * 0.99)
+					throw new Error(
+						`${windowName} via ${pathName}: ${rows.length} rows, expected about ${expected} from the 1 s tier`
+					);
 				result('read', {
 					scale,
 					window: windowName,
@@ -517,15 +533,16 @@ async function readRun(scale) {
 	result('seed', seeded);
 }
 
-process.on('SIGINT', async () => {
-	if (current) await stopHarper('SIGKILL');
-	process.exit(130);
-});
+for (const signal of ['SIGINT', 'SIGTERM'])
+	process.on(signal, async () => {
+		if (current) await stopHarper('SIGKILL');
+		process.exit(130);
+	});
 
 try {
 	if (phases.has('calibrate')) {
 		for (const scale of SCALES.filter((s) => s.routes > 0)) {
-			const root = join(options.root, `calibrate-${scale.name}`);
+			const root = join(options.root, `cal-${scale.name}`);
 			await startHarper(root, DESIGNS.current, { routes: scale.routes });
 			const load = startLoad(scale.routes, 140, join(root, 'load.json'));
 			await delay(135000);
