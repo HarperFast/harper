@@ -33,6 +33,11 @@ function selectsAll(getAttributes: string[] | undefined): boolean {
 	return !getAttributes?.length || getAttributes.includes('*');
 }
 
+/** Conditions as a predicate on a row that carries its `node`. */
+export function rowFilterFor(conditions: Conditions): (row: Record<string, any>, entry: undefined) => boolean {
+	return compileConditions(conditions, 'and', CONDITION_TABLE, undefined, undefined);
+}
+
 /** Whether every condition names only what identifies a series, so one evaluation per series answers it. */
 function labelsOnly(conditions: Conditions): boolean {
 	for (const condition of conditions as any[]) {
@@ -53,21 +58,24 @@ function usableTiers(store: HistoryStore, bucketMs: number | undefined): number[
 }
 
 /**
- * The tier a read starts from, as an index into `usable`: without `bucket_ms` the finest whose retention reaches
- * `startTime`, with it the coarsest; the coarsest when none reaches.
+ * The tier a read starts from, as an index into `usable`: the finest whose retention reaches `startTime`, or with
+ * `bucket_ms` and no condition on a measure the coarsest; the coarsest when none reaches. A condition on a measure
+ * selects the rows a bucket folds, so it is checked on the finest rows kept for the window, as the table path checks it
+ * on each period's row.
  */
 export function chooseTier(
 	store: HistoryStore,
 	usable: number[],
 	startTime: number | undefined,
 	bucketMs: number | undefined,
-	now = Date.now()
+	now = Date.now(),
+	measureCondition = false
 ): number {
 	if (startTime == null) return usable.length - 1;
 	const reaching = [];
 	usable.forEach((tier, index) => startTime >= now - store.tiers[tier].retention && reaching.push(index));
 	if (!reaching.length) return usable.length - 1;
-	return bucketMs ? reaching[reaching.length - 1] : reaching[0];
+	return bucketMs && !measureCondition ? reaching[reaching.length - 1] : reaching[0];
 }
 
 /**
@@ -79,15 +87,16 @@ function tiersFor(
 	store: HistoryStore,
 	startTime: number | undefined,
 	bucketMs: number | undefined,
+	measureCondition: boolean,
 	now = Date.now()
 ): { usable: number[]; startIndex: number } {
 	const dividing = usableTiers(store, bucketMs);
-	const startIndex = chooseTier(store, dividing, startTime, bucketMs, now);
+	const startIndex = chooseTier(store, dividing, startTime, bucketMs, now, measureCondition);
 	if (!bucketMs || startTime == null || startTime >= now - store.tiers[dividing[startIndex]].retention)
 		return { usable: dividing, startIndex };
 	const fitting = [];
 	store.tiers.forEach((tier, index) => (index === 0 || tier.period <= bucketMs) && fitting.push(index));
-	return { usable: fitting, startIndex: chooseTier(store, fitting, startTime, bucketMs, now) };
+	return { usable: fitting, startIndex: chooseTier(store, fitting, startTime, bucketMs, now, measureCondition) };
 }
 
 /**
@@ -116,12 +125,10 @@ export async function* readHistory(
 	const { bucketMs, getAttributes } = options;
 	const start = options.startTime ?? 0;
 	const end = options.endTime ?? Infinity;
-	const { usable, startIndex } = tiersFor(store, options.startTime, bucketMs);
-	const filter = options.conditions.length
-		? compileConditions(options.conditions, 'and', CONDITION_TABLE, undefined, undefined)
-		: undefined;
+	const filter = options.conditions.length ? rowFilterFor(options.conditions) : undefined;
 	// a condition on a measure is checked on each row the store produces; the table checks its own rows
 	const rowFilter = filter && !labelsOnly(options.conditions) ? filter : undefined;
+	const { usable, startIndex } = tiersFor(store, options.startTime, bucketMs, rowFilter !== undefined);
 	const node = await options.hostname();
 	const matches = new Map<number, boolean>();
 	const passes = (id: number, labels: Record<string, any>) => {
@@ -207,8 +214,12 @@ export async function* readHistory(
 				for (let i = 0; i < block.ids.length; i++) {
 					const labels = store.labels(block.ids[i]);
 					if (!labels || !passes(block.ids[i], labels)) continue;
-					if (rowFilter && !rowFilter(block.row(i, { id: piece.entry.key, ...labels, node }, true), undefined))
-						continue;
+					if (rowFilter) {
+						const row: Metric = block.row(i, { id: piece.entry.key, ...labels }, true);
+						if (piece.tier > 0) row.bucketRows = block.rows[i];
+						row.node = node;
+						if (!rowFilter(row, undefined)) continue;
+					}
 					fold(
 						bucket,
 						JSON.stringify([seriesKey(labels), node]),

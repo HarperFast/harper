@@ -6,10 +6,12 @@ const os = require('node:os');
 const path = require('node:path');
 const { setTimeout: delay } = require('node:timers/promises');
 const { RocksDatabase } = require('@harperfast/rocksdb-js');
+const { unpack } = require('msgpackr');
 const {
 	HistoryStore,
 	MAX_SERIES_PER_ENTRY,
 	MAX_SERIES_PER_METRIC,
+	MAX_SERIES,
 	MAX_BUCKETS_PER_ROLLUP,
 	OVERFLOW_PATH,
 	tiersFrom,
@@ -58,7 +60,6 @@ function cycle(at, rows) {
 }
 
 const META_KEY = ['x', 'meta'];
-const STRUCTURES_KEY = ['x', 'structures'];
 
 /** What `work` warns through the analytics logger. */
 async function warningsOf(work) {
@@ -132,9 +133,11 @@ describe('analytics history store', function () {
 		assert.strictEqual(store.firstKey, 1000);
 		await store.writeCycle(cycle(2000, [{ metric: 'memory', heapUsed: 12, count: 1 }]));
 		assert.strictEqual(store.firstKey, 1000);
-		// the record is a structon struct keyed by metric: one structure for one metric set
+		// the record is a plain map of metric name to block bytes, readable with no dictionary
 		const raw = [...store.db.useLog('tier-1').query({ start: 0 })][0].data;
-		assert.ok(raw[0] >= 0x20 && raw[0] < 0x3b, `struct header, got 0x${raw[0].toString(16)}`);
+		const record = unpack(raw);
+		assert.deepStrictEqual(Object.keys(record), ['duration', 'memory']);
+		assert.ok(record.duration instanceof Uint8Array);
 	});
 
 	it('records each tier retention with its transaction log', async () => {
@@ -340,6 +343,54 @@ describe('analytics history store', function () {
 		assert.strictEqual(entry.blocks.get('wide').states.at(-1).rows, 4);
 	});
 
+	it('rolls up entries that already hold an overflow series without losing its counts', async () => {
+		const store = openStore();
+		const observations = (entry) => {
+			const { states } = entry.blocks.get('wide');
+			return states.reduce((sum, state) => {
+				const count = state.numbers.get('count');
+				return sum + count.value * count.weight;
+			}, 0);
+		};
+		// each cycle is over the per-entry cap on its own, with paths of its own, so the rollup is too
+		for (const [at, prefix] of [
+			[10000, 'a'],
+			[10500, 'b'],
+		]) {
+			const rows = [];
+			for (let n = 0; n < MAX_SERIES_PER_ENTRY + 10; n++) rows.push({ metric: 'wide', path: prefix + n, count: n + 1 });
+			await store.writeCycle(cycle(at, rows));
+		}
+		await store.writeCycle(cycle(11000, [{ metric: 'wide', path: 'a0', count: 1 }]));
+		await store.maintain(0);
+		const cycles = entriesOf(store, 0, 'wide').slice(0, 2);
+		assert.ok(cycles.every((entry) => rowsOf(store, entry, 'wide').some((row) => row.path === OVERFLOW_PATH)));
+		assert.strictEqual(await store.rollup(0), 1);
+		const [rolled] = entriesOf(store, 1, 'wide');
+		assert.strictEqual(rolled.blocks.get('wide').ids.length, MAX_SERIES_PER_ENTRY);
+		assert.strictEqual(observations(rolled), observations(cycles[0]) + observations(cycles[1]));
+	});
+
+	it('counts new series in their overflow series once the store holds MAX_SERIES', async function () {
+		this.timeout(120000);
+		const store = openStore();
+		const perMetric = MAX_SERIES_PER_ENTRY - 1;
+		const metrics = Math.ceil(MAX_SERIES / perMetric);
+		let at = 10000;
+		for (let first = 0; first < metrics; first += 10) {
+			const rows = [];
+			for (let m = first; m < Math.min(first + 10, metrics); m++)
+				for (let n = 0; n < perMetric; n++) rows.push({ metric: 'many' + m, path: 'p' + n, count: 1 });
+			await store.writeCycle(cycle((at += 1000), rows));
+		}
+		await store.writeCycle(cycle((at += 1000), [{ metric: 'late', path: 'q', count: 2 }]));
+		const entry = entriesOf(store, 0, 'late').at(-1);
+		assert.deepStrictEqual(
+			rowsOf(store, entry, 'late').map((row) => [row.path, row.count]),
+			[[OVERFLOW_PATH, 2]]
+		);
+	});
+
 	it('keeps the one cumulative series past the lifetime cap undivided', async () => {
 		const store = openStore();
 		const perCycle = MAX_SERIES_PER_ENTRY - 1;
@@ -367,7 +418,7 @@ describe('analytics history store', function () {
 		assert.deepStrictEqual(keys, [7000, nextDouble(7000)]);
 	});
 
-	it('makes series definitions durable before the entry that uses them, and reloads them after a failed append', async () => {
+	it('makes series definitions durable before the entry that uses them, and keeps them after a failed append', async () => {
 		const store = openStore();
 		const calls = [];
 		const { syncWal, transaction } = store.db;
@@ -483,7 +534,7 @@ describe('analytics history store', function () {
 		store.db.syncWal = () => Promise.reject(new Error('no space to sync'));
 		await assert.rejects(store.maintain(), /no space to sync/);
 		store.db.syncWal = syncWal;
-		// a failed append takes the in-memory state from the store again, where the record can be read
+		// a failed append leaves the unsynced record unsealed
 		store.db.transaction = () => Promise.reject(new Error('no space to append'));
 		await assert.rejects(store.writeCycle(cycle(11500, [{ metric: 'm', count: 1 }])), /no space to append/);
 		store.db.transaction = transaction;
@@ -506,7 +557,7 @@ describe('analytics history store', function () {
 		assert.deepStrictEqual(foldedRows(store, 1, 'm'), [[8000, 2]]);
 	});
 
-	it('adds to the stored structure dictionary when it opens with nothing left in tier 1', async () => {
+	it('keeps the coarser tiers readable when it opens with nothing left in tier 1', async () => {
 		const coarse = (metric) => [
 			metric,
 			[{ labels: { metric, path: 'p' }, state: stateFromRow({ metric, path: 'p', count: 3, period: 250 }) }],
@@ -593,30 +644,51 @@ describe('analytics history store', function () {
 		]);
 	});
 
-	it('rolls nothing up while the structure dictionary cannot be read, and the whole bucket once it can', async () => {
-		let store = openStore();
-		await writeCycles(store, 9000);
-		const saved = store.db.getSync(STRUCTURES_KEY);
-		for (const lose of [
-			(db) => db.putSync(STRUCTURES_KEY, Buffer.from([0xc1, 0xc1])),
-			(db) => db.removeSync(STRUCTURES_KEY),
-		]) {
-			lose(store.db);
-			await closeStore(store);
-			store = openStore();
-			await assert.rejects(store.rollup(0), /structure dictionary/);
-			assert.throws(
-				() => entriesOf(store, 0, 'm'),
-				(error) => error.statusCode === 503,
-				'a read is not answered as if the store held nothing'
-			);
-			assert.strictEqual(store.newestKey(1), undefined, 'the bucket is still to be rolled up');
-			store.db.putSync(STRUCTURES_KEY, saved);
-		}
-		// the same open store: a read fault that has passed needs no restart
+	it('writes nothing beside the entry when a cycle reports a different set of metrics', async () => {
+		const store = openStore();
+		const row = (metric) => ({ metric, path: 'p', count: 1 });
+		await store.writeCycle(cycle(1000, ['a', 'b', 'c'].map(row)));
+		const writes = [];
+		const { putSync, syncWal } = store.db;
+		store.db.putSync = function (key, value) {
+			writes.push(key);
+			return putSync.call(this, key, value);
+		};
+		store.db.syncWal = function () {
+			writes.push('syncWal');
+			return syncWal.call(this);
+		};
+		for (const [at, metrics] of [
+			[2000, ['a']],
+			[3000, ['b', 'c']],
+			[4000, ['c', 'a']],
+		])
+			await store.writeCycle(cycle(at, metrics.map(row)));
+		assert.deepStrictEqual(writes, []);
+		assert.deepStrictEqual(
+			entriesOf(store, 0, 'c')
+				.filter((entry) => entry.blocks.has('c'))
+				.map((entry) => entry.key),
+			[1000, 3000, 4000]
+		);
+	});
+
+	it('reads the newest key back after an append that failed once its entry was logged', async () => {
+		const store = openStore();
+		await writeCycles(store, 10000);
+		const { transaction } = store.db;
+		store.db.transaction = async function (...args) {
+			await transaction.apply(this, args);
+			throw new Error('commit reported failure after logging');
+		};
+		await assert.rejects(store.rollup(0), /after logging/);
+		store.db.transaction = transaction;
 		assert.strictEqual(await store.rollup(0), 1);
-		assert.deepStrictEqual(foldedRows(store, 1, 'm'), [[8000, 2]]);
-		assert.deepStrictEqual(foldedRows(store, 1, 'n'), [[8000, 2]]);
+		// the bucket the failed commit logged is not folded a second time
+		assert.deepStrictEqual(foldedRows(store, 1, 'm'), [
+			[8000, 2],
+			[9000, 2],
+		]);
 	});
 
 	it('ends a read suspended between entries when the store closes, without stepping the closed log', async () => {

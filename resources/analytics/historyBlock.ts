@@ -723,11 +723,16 @@ export class DecodedBlock {
 }
 
 /** Decodes a block; without `histograms` the histogram section is not read (stored percentile columns stand in). */
+// The store writes at most this many series in a block; a larger count is damage, whose columns could decode to far
+// more memory than the block's bytes
+export const MAX_BLOCK_SERIES = 1000;
+
 export function decodeBlock(bytes: Uint8Array, histograms = true): DecodedBlock {
 	const reader = new Reader(bytes);
 	const version = reader.u8();
 	if (version !== BLOCK_VERSION) throw new RangeError(`Unsupported analytics history block version ${version}`);
 	const seriesCount = reader.count(2);
+	if (seriesCount > MAX_BLOCK_SERIES) throw new RangeError('Analytics history block has too many series');
 	const ids: number[] = new Array(seriesCount);
 	for (let i = 0; i < seriesCount; i++) ids[i] = reader.varuint();
 	const rows = new Float64Array(seriesCount);

@@ -2,7 +2,6 @@ import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { RocksDatabase } from '@harperfast/rocksdb-js';
 import { Packr } from 'msgpackr';
-import { createStructon } from 'structon';
 import harperLogger from '../../utility/logging/harper_logger.ts';
 import { EventLoopBudget } from '../../utility/eventLoopBudget.ts';
 import { parseDurationMs } from '../../utility/common_utils.ts';
@@ -13,6 +12,7 @@ import {
 	type Block,
 	type DecodedBlock,
 	type SeriesState,
+	MAX_BLOCK_SERIES,
 	addPercentileColumns,
 	decodeBlock,
 	encodeBlock,
@@ -62,9 +62,11 @@ export function tiersFrom(config: unknown): Tier[] {
 }
 
 // Per metric, per entry; the rest fold into the metric's overflow series
-export const MAX_SERIES_PER_ENTRY = 1000;
+export const MAX_SERIES_PER_ENTRY = MAX_BLOCK_SERIES;
 // Over the store's life; ids are never reclaimed in this release
 export const MAX_SERIES_PER_METRIC = 10000;
+// Over the store's life, every metric together: the dictionary lives on the main thread, and is rebuilt there at open
+export const MAX_SERIES = 100000;
 const MAX_METRICS = 4096;
 export const OVERFLOW_PATH = '(other)';
 const LOG_MAX_SIZE = 4 * 1024 * 1024;
@@ -78,12 +80,11 @@ const NONE = Symbol('no blocks');
 const KEYS = Symbol('keys');
 
 // every key is an array whose first element says what it is: ['s', id], ['m', metric], ['x', name]
-const STRUCTURES_KEY = ['x', 'structures'];
 const META_KEY = ['x', 'meta'];
-const METRIC_KEY_PREFIX = 'm:';
 
-const Structon = createStructon(Packr) as unknown as typeof Packr;
-const structuresPackr = new Packr({ useRecords: false, moreTypes: false });
+// An entry is a plain map of metric name to block bytes: no learned structures, so no dictionary beside the series and
+// the catalog that an entry depends on, and nothing written when a cycle's set of metrics changes.
+const entryPackr = new Packr({ useRecords: false, moreTypes: false });
 
 type Labels = Record<string, any>;
 
@@ -96,9 +97,6 @@ export interface Entry {
 	// why the entry, or some of its blocks, could not be decoded; only a read of every block (a rollup) gets one
 	damage?: unknown;
 }
-
-/** The structure dictionary could not be read, so an entry that does not decode may decode once it can. */
-class DictionaryError extends Error {}
 
 interface CycleRow {
 	row: Record<string, any>;
@@ -152,7 +150,6 @@ export class HistoryStore {
 	#seriesIdByKey = new Map<string, number>();
 	#nextSeriesId = 1;
 	#metrics = new Map<string, MetricInfo>();
-	#encoder: any;
 	#newest: (number | undefined)[] = [];
 	#newestKnown: boolean[] = [];
 	#lastPurge = 0;
@@ -160,7 +157,7 @@ export class HistoryStore {
 	#iterators = new Set<any>();
 	// whether the cutover record is durable, and with it the entry it names
 	#cutoverSealed = false;
-	// definitions (series, catalog rows, encoder structures) written but not yet synced; an entry that follows syncs them
+	// definitions (series, catalog rows) written but not yet synced; an entry that follows syncs them
 	#syncOwed = false;
 
 	constructor(path: string, tiers: Tier[] = DEFAULT_TIERS) {
@@ -211,7 +208,6 @@ export class HistoryStore {
 			const info = this.#metrics.get(labels.metric);
 			if (info) info.seriesCount++;
 		}
-		this.#encoder = this.#newEncoder();
 		if (!this.#cutoverSealed) this.firstKey = this.#oldestCycleKey();
 	}
 
@@ -249,28 +245,6 @@ export class HistoryStore {
 		this.#cutoverSealed = true;
 	}
 
-	#newEncoder() {
-		const db = this.db;
-		return new Structon({
-			// no `structures`: given any, the encoder never loads the stored ones, and its first encode replaces them
-			useRecords: false,
-			maxOwnStructures: 1024,
-			saveStructures: (structures) => {
-				db.putSync(STRUCTURES_KEY, structuresPackr.pack(structures));
-				this.#syncOwed = true;
-				return true;
-			},
-			getStructures() {
-				try {
-					const saved = db.getSync(STRUCTURES_KEY);
-					return saved ? structuresPackr.unpack(saved) : undefined;
-				} catch (error) {
-					throw new DictionaryError('The analytics history structure dictionary could not be read', { cause: error });
-				}
-			},
-		} as any);
-	}
-
 	// a restart must not drop a metric from a short `list_metrics` window, and `lastSeen` is persisted only hourly
 	#rebuildLastSeen() {
 		const since = (this.newestKey(0) ?? Date.now()) - LAST_SEEN_PERSIST_INTERVAL * 2;
@@ -306,7 +280,7 @@ export class HistoryStore {
 	 * Entries of a tier with key ≥ start, in key order (keys strictly increase within a tier). The blocks asked for are
 	 * decoded before the iterator moves on, so nothing holds the log's bytes past that. A read of one metric skips an
 	 * entry it cannot decode it from, so a finer tier answers its span; a rollup (`ALL`, or the metrics to fold again) is
-	 * told, as it writes for good what it folds. Neither goes on without the structure dictionary.
+	 * told, as it writes for good what it folds.
 	 */
 	*#readEntries(
 		tierIndex: number,
@@ -334,15 +308,10 @@ export class HistoryStore {
 				}
 				let record;
 				try {
-					record = this.#encoder.decode(data);
+					record = entryPackr.unpack(data);
 					if (!record || typeof record !== 'object' || Array.isArray(record))
 						throw new RangeError('Analytics history entry is not a record');
 				} catch (error) {
-					if (decode !== NONE) {
-						if (error instanceof DictionaryError) throw error;
-						if (this.db.getSync(STRUCTURES_KEY) === undefined)
-							throw new DictionaryError('The analytics history structure dictionary is missing', { cause: error });
-					}
 					if (toFold) {
 						// definitions are durable before the entry that uses them, so this damage is the entry's own
 						yield { key: timestamp, metrics: [], blocks: new Map(), damage: error };
@@ -350,18 +319,13 @@ export class HistoryStore {
 					continue;
 				}
 				// a read of one metric never lists the others
-				const metrics = [];
-				if (typeof decode !== 'string') {
-					for (const field of Object.keys(record)) {
-						if (field.startsWith(METRIC_KEY_PREFIX)) metrics.push(field.slice(METRIC_KEY_PREFIX.length));
-					}
-				}
+				const metrics = typeof decode === 'string' ? [] : Object.keys(record);
 				const blocks = new Map<string, DecodedBlock | undefined>();
 				let damage: unknown;
 				for (const metric of typeof decode === 'string' ? [decode] : decode === NONE ? [] : metrics) {
 					if (decode instanceof Set && !decode.has(metric)) continue;
 					try {
-						const bytes = record[METRIC_KEY_PREFIX + metric];
+						const bytes = record[metric];
 						if (bytes === undefined && !toFold) continue;
 						blocks.set(metric, decodeBlock(bytes, histograms));
 					} catch (error) {
@@ -380,14 +344,8 @@ export class HistoryStore {
 		}
 	}
 
-	*entries(tierIndex: number, start: number, metric: string, histograms = true, end = Infinity): Generator<Entry> {
-		try {
-			yield* this.#readEntries(tierIndex, start, metric, histograms, end);
-		} catch (error) {
-			if (!(error instanceof DictionaryError)) throw error;
-			log.warn?.(error);
-			throw new ServerError('Analytics history cannot be read right now; try again shortly', 503);
-		}
+	entries(tierIndex: number, start: number, metric: string, histograms = true, end = Infinity): Generator<Entry> {
+		return this.#readEntries(tierIndex, start, metric, histograms, end);
 	}
 
 	/** Whether a tier holds an entry keyed in [from, to); nothing is decoded. */
@@ -450,7 +408,7 @@ export class HistoryStore {
 			for (const { state } of series.values()) if (state.rows > periods) periods = state.rows;
 		for (const [metric, { series, rows }] of byMetric) {
 			const block = await this.#prepareBlock(metric, series.values(), staged, cycle.min, budget, periods, rows);
-			if (block) fields[METRIC_KEY_PREFIX + metric] = encodeBlock(block);
+			if (block) fields[metric] = encodeBlock(block);
 			const pause = budget.pause();
 			if (pause) await pause;
 		}
@@ -492,10 +450,18 @@ export class HistoryStore {
 		for (const { labels, state } of entries) {
 			let id = this.#seriesIdByKey.get(seriesKey(labels)) ?? staged.seriesIdByKey.get(seriesKey(labels));
 			if (id === undefined) {
-				if (info.seriesCount + staged.seriesCountFor(metric) >= MAX_SERIES_PER_METRIC) {
+				const full =
+					info.seriesCount + staged.seriesCountFor(metric) >= MAX_SERIES_PER_METRIC
+						? `series:${metric}`
+						: this.#seriesById.size + staged.series.size >= MAX_SERIES
+							? 'series'
+							: undefined;
+				if (full) {
 					this.#warnOnce(
-						`series:${metric}`,
-						`Analytics history keeps at most ${MAX_SERIES_PER_METRIC} series of '${metric}'; new ones are counted in '${OVERFLOW_PATH}'`
+						full,
+						full === 'series'
+							? `Analytics history keeps at most ${MAX_SERIES} series; each metric's new ones are counted in its '${OVERFLOW_PATH}' series`
+							: `Analytics history keeps at most ${MAX_SERIES_PER_METRIC} series of '${metric}'; new ones are counted in '${OVERFLOW_PATH}'`
 					);
 					overflow = mergeSeries(overflow ?? newState(), state, periods);
 					continue;
@@ -567,8 +533,8 @@ export class HistoryStore {
 	}
 
 	/**
-	 * Definitions first, synced, then the entry: a log entry readable after a crash never references a series or a
-	 * structure that was not durable before it was appended.
+	 * Definitions first, synced, then the entry: a log entry readable after a crash never references a series that was
+	 * not durable before it was appended.
 	 */
 	async #append(tierIndex: number, key: number, fields: Record<string, any>, staged: Staged): Promise<number> {
 		const newest = this.newestKey(tierIndex);
@@ -579,8 +545,9 @@ export class HistoryStore {
 		const record: Record<string, any> = {};
 		for (const field of Object.keys(fields).sort()) record[field] = fields[field];
 		try {
-			// owed from the first put: whatever this attempt defines stays in the memtable if it fails, and #load() reads
-			// it back, so the next append must sync it even when it defines nothing new
+			// owed from the first put: whatever this attempt defines stays in the memtable if it fails, so the next append
+			// syncs it even when it defines nothing new. An id staged here and not applied is staged again, and put again,
+			// by the next append that needs one.
 			for (const [id, labels] of staged.series) {
 				this.#syncOwed = true;
 				this.db.putSync(['s', id], labels);
@@ -591,8 +558,7 @@ export class HistoryStore {
 				this.#syncOwed = true;
 				this.db.putSync(['m', metric], { lastSeen: change.lastSeen, attributes: change.attributes });
 			}
-			// the encoder reuses its output buffer
-			const encoded = Buffer.from(this.#encoder.encode(record));
+			const encoded = entryPackr.pack(record);
 			if (this.#syncOwed) {
 				await this.db.syncWal();
 				this.#syncOwed = false;
@@ -604,9 +570,8 @@ export class HistoryStore {
 				transaction.useLog(this.tiers[tierIndex].name).addEntry(encoded);
 			});
 		} catch (error) {
-			// in-memory ids and structures may now be ahead of what is durable; take both from the store again
-			this.#load();
-			this.#rebuildLastSeen();
+			// a commit that failed after logging can leave the entry in the log; the next append reads the newest key back
+			this.#newestKnown[tierIndex] = false;
 			throw error;
 		}
 		this.#newest[tierIndex] = key;
@@ -756,7 +721,7 @@ export class HistoryStore {
 		for (const [metric, series] of byMetric) {
 			const block = await this.#prepareBlock(metric, series, staged, key, budget, periods);
 			if (!block) continue;
-			fields[METRIC_KEY_PREFIX + metric] = encodeBlock(block);
+			fields[metric] = encodeBlock(block);
 			const pause = budget.pause();
 			if (pause) await pause;
 		}

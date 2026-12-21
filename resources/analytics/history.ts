@@ -6,7 +6,7 @@ import { get as envGet } from '../../utility/environment/environmentManager.ts';
 import { CONFIG_PARAMS } from '../../utility/hdbTerms.ts';
 import { resolveDatabaseStorageRoot } from '../databases.ts';
 import { HistoryStore, tiersFrom, type Cycle, type Tier } from './historyStore.ts';
-import { historyConfigured } from './historyConfig.ts';
+import { historyConfigured, historyReadable } from './historyConfig.ts';
 import { ServerError } from '../../utility/errors/hdbError.ts';
 
 const log = harperLogger.forComponent('analytics');
@@ -59,8 +59,8 @@ function hasCutoverEvidence(path: string): boolean {
  * `retryNow` is the cycle's: it has one period to store and nowhere else to put it, so it does not wait out the delay
  * that keeps reads from trying a failed open on every request.
  */
-export function getHistoryStore(retryNow = false): HistoryStore | undefined {
-	if (!historyActive()) return undefined;
+export function getHistoryStore(retryNow = false, forRead = false): HistoryStore | undefined {
+	if (!historyActive(forRead)) return undefined;
 	if (store) return store;
 	if (!retryNow && Date.now() < retryOpenAt) return undefined;
 	let path: string | undefined;
@@ -86,9 +86,12 @@ export function getHistoryStore(retryNow = false): HistoryStore | undefined {
 	return store;
 }
 
-/** Whether this thread keeps history: on the main thread, configured, not shut down, and not left to the table. */
-function historyActive(): boolean {
-	return !unavailable && !tableOnly && isMainThread && historyConfigured();
+/**
+ * Whether this thread keeps history (or, `forRead`, reads it): on the main thread, configured, not shut down, and not
+ * left to the table.
+ */
+function historyActive(forRead = false): boolean {
+	return !unavailable && !tableOnly && isMainThread && (forRead ? historyReadable() : historyConfigured());
 }
 
 /**
@@ -106,8 +109,11 @@ export function historyTakesCycle(): boolean {
  * failed, shutdown, a thread that is not main) is a retryable error rather than a table answer.
  */
 export function historyStoreForRead(): HistoryStore | undefined {
-	if (!historyConfigured()) return undefined;
-	const opened = getHistoryStore();
+	if (!historyReadable()) return undefined;
+	// a node that writes no history (read-only mode, or no aggregation) creates no store, but reads one that may have
+	// held a record: the table has nothing for that time
+	if (!store && !historyConfigured() && !(mayHoldCutover ??= hasCutoverEvidence(historyStorePath()))) return undefined;
+	const opened = getHistoryStore(false, true);
 	if (!opened && (unavailable || !tableOnly))
 		throw new ServerError('Analytics history is not available right now; try again shortly', 503);
 	return opened;

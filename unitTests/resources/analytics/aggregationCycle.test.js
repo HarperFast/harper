@@ -211,9 +211,9 @@ describe('analytics aggregation cycle', () => {
 		this.timeout(30000);
 		setupTestDBPath();
 		server.hostname ||= 'aggregation-cycle-test';
-		// The first recorded action also starts the production scheduler, which shares the waiting
-		// periods and the single-flight flag with the cycles driven here; an hour-long period keeps it
-		// from ticking.
+		// The first recorded action (here, or in an earlier file) starts the production scheduler, which
+		// shares the waiting periods and the single-flight flag with the cycles driven here; it is stopped
+		// below, once that action has started it.
 		setProperty(CONFIG_PARAMS.ANALYTICS_AGGREGATEPERIOD, 3600);
 		// these tests read what a cycle stores from hdb_analytics; historyRead.test.js covers the store
 		setProperty(CONFIG_PARAMS.ANALYTICS_HISTORY, false);
@@ -236,6 +236,7 @@ describe('analytics aggregation cycle', () => {
 			timeout: 10000,
 			message: 'the main thread recorded its own report',
 		});
+		analytics.stopScheduledAggregationForTests();
 		// The first cycle sets the period length for the periods that open after it.
 		await runCycle();
 	});
@@ -298,6 +299,29 @@ describe('analytics aggregation cycle', () => {
 				if (value.completed === '9007199254740997') return true;
 			return false;
 		}, 10000);
+	});
+
+	it('runs a cycle a period after the last one while the wall clock is stepped back', async function () {
+		this.timeout(30000);
+		await drainLiveReports();
+		await runCycle();
+		const { now } = Date;
+		Date.now = () => now() - 3600000;
+		try {
+			const published = rollups.length;
+			seedReports([rawReport(getNextMonotonicTime(), 'AggWindowStepBack')]);
+			await nextPeriod();
+			await runCycle();
+			assert.ok(
+				rollups
+					.slice(published)
+					.flat()
+					.some((row) => row.path === 'AggWindowStepBack'),
+				'the cadence guard reads the monotonic clock'
+			);
+		} finally {
+			Date.now = now;
+		}
 	});
 
 	it('aggregates a report that arrives after a cycle found nothing', async function () {

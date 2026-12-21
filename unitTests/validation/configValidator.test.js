@@ -238,6 +238,8 @@ describe('Test configValidator module', () => {
 				[{ retention: '500ms' }],
 				[{ retention: 'soon' }],
 				[{}, {}, {}, {}],
+				// the store reads a quoted period as no period, so it would keep the 3,600 s tier 3 beside a 700 s tier 2
+				[{}, { period: 700 }, { period: '1400' }],
 			];
 			for (const historyTiers of refused) {
 				const config = testUtils.deepClone(FAKE_CONFIG);

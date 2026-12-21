@@ -141,9 +141,9 @@ sources at one point:
   entry, and only once tier n holds an entry at or past the bucket's end, so a restart neither skips nor repeats a
   bucket, and what a rollup leaves out is lost for good. So an entry or block that does not decode is folded from
   the next finer tier's entries for its span (`#foldEntries`), what has no finer copy is left out with one warning
-  per bucket, and an unreadable or missing structure dictionary (`DictionaryError`) stops the rollup with the cursor
-  in place and makes a read a 503. A read skips an entry whose block for its metric does not decode, so the finer
-  tier answers that span. Keys strictly increase within a tier (`#append` clamps them), so readers stop at the first
+  per bucket. A read skips an entry whose block for its metric does not decode, so the finer tier answers that span.
+  An entry is a plain msgpack map of metric name to block, so it decodes with no dictionary beyond the series and
+  the catalog. Keys strictly increase within a tier (`#append` clamps them), so readers stop at the first
   key past the window: `log.query({ end })` filters rather than stops.
 - **Tiers expire by age alone.** Each tier's log deletes its files by its own recorded retention
   (`transactionLogOptions`, applied at open and by the hourly `purgeLogs()`), whatever the rollup did, so a tier's disk
@@ -152,10 +152,10 @@ sources at one point:
   not rolled up yet is lost (at most one tier-2 bucket of tier-1 cycles, 10 minutes by default); and a rollup that keeps
   failing for longer than a tier's retention loses the cycles it did not roll up. The validator keeps each retention at
   least twice the next tier's period, so a running node whose rollup works rolls a bucket up before its cycles expire.
-- **Definitions before references.** New series ids, catalog rows and structon structures are `putSync` and
-  `syncWal()`ed before the entry that uses them is appended (`#append`); a failed write reloads the in-memory
-  dictionary and encoder from the store. The encoder is given no `structures`: with any, it never loads the stored
-  ones, and the first encode after a reopen replaces them, making every older entry unreadable. The entry's
+- **Definitions before references.** New series ids and catalog rows are `putSync` and `syncWal()`ed before the
+  entry that uses them is appended (`#append`). A failed write leaves the in-memory dictionary as it was: an id it
+  staged and did not apply is staged and put again by the next write that needs one, and the next write syncs
+  whatever the failed one put; a failed commit only makes the newest key be read back. The entry's
   transaction writes nothing else, so `maintain` flushes after each cycle (a log-only log's flushed position moves
   only on a flush) and purges hourly.
 
@@ -166,7 +166,8 @@ The store is opened and read only on the main thread (`getHistoryStore`); `choos
 operations from a worker, and the bridge streams `get_analytics` rows back over a transferred port
 (`STREAMED_RESULT_OPERATIONS`; the rows are pulled after the request context exits). Reads follow the same rule
 as cycles when the store cannot be consulted (`historyStoreForRead`). It stands aside while `hdb_analytics` replicates
-(`historyConfigured`), and its directory is nested under `` `analytics` `` so no database scan opens it. Pinned by
+(`historyReadable`); a node that writes none (`historyConfigured`: read-only, or no aggregation) still reads a store
+that may hold a cutover, and creates none, and its directory is nested under `` `analytics` `` so no database scan opens it. Pinned by
 `historyRead.test.js`, `historyStore.test.js` and `historyRecord.test.js`.
 
 ## A reset ends the window that was being flushed too (`resources/analytics/write.ts`)

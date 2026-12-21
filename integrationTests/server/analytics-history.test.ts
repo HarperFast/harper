@@ -79,11 +79,12 @@ suite('analytics history store (harper#5438)', (ctx: ContextWithHarper) => {
 		await waitFor(async () => (await analytics({ start_time: beforeEnable })).length >= 2, 'table rows');
 		ok(!existsSync(join(ctx.harper.dataRootDir, 'database', '`analytics`')), 'no store while the setting is off');
 		await killHarper(ctx);
+		// taken before the start, so a table row the restarted node writes in its first second is not counted as earlier
+		enabledAt = Date.now();
 		await startHarper(ctx, {
 			config: { threads: { count: 1 }, analytics: { aggregatePeriod: 1, history: true } },
 		});
 		await connect();
-		enabledAt = Date.now();
 		await record();
 		await waitFor(
 			async () => (await analytics({ start_time: enabledAt })).some((row) => row.path === 'p'),

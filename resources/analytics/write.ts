@@ -999,8 +999,15 @@ const DEFAULT_STORAGE_INTERVAL = 10;
 let nodeStorageInterval = DEFAULT_STORAGE_INTERVAL;
 let nodeStorageCycleCount = 0;
 let nodeStorageWalkInFlight = false;
+// A finished walk's size, which the next cycle stores: a cycle, its history entry and shutdown never wait for a walk
+// of the whole root.
+let nodeStorageSize: number | undefined;
 
-async function storeNodeStorageMetric(analyticsTable: Table) {
+function storeNodeStorageMetric(analyticsTable: Table) {
+	if (nodeStorageSize !== undefined) {
+		storeMetric(analyticsTable, { metric: METRIC.NODE_STORAGE, size: nodeStorageSize });
+		nodeStorageSize = undefined;
+	}
 	if (nodeStorageInterval <= 0 || ++nodeStorageCycleCount % nodeStorageInterval !== 1) return;
 	// A walk of a large root can outlast the cadence; overlapping walks would multiply the peak. Logged
 	// so a gap in the series reads as "measurement is not keeping up" rather than "storage stopped".
@@ -1009,25 +1016,21 @@ async function storeNodeStorageMetric(analyticsTable: Table) {
 		return;
 	}
 	nodeStorageWalkInFlight = true;
-	try {
-		const size = await getDirectorySizeAsync(getHdbBasePath());
-		storeMetric(analyticsTable, {
-			metric: METRIC.NODE_STORAGE,
-			size,
-		});
-	} catch (error) {
-		log.warn?.('Error getting node storage metric', error);
-	} finally {
-		nodeStorageWalkInFlight = false;
-	}
+	getDirectorySizeAsync(getHdbBasePath())
+		.then(
+			(size) => (nodeStorageSize = size),
+			(error) => log.warn?.('Error getting node storage metric', error)
+		)
+		.finally(() => (nodeStorageWalkInFlight = false));
 }
 
-// Upper bound on the cold-start reverse scan that seeds `lastAggregationTime`. A healthy node's
+// Upper bound on the cold-start reverse scan that seeds `lastAggregationMark`. A healthy node's
 // newest record matches at depth 1; this cap only engages in the pathological no-matching-record
 // case, keeping the one-time main-thread decode cost bounded instead of O(table size). See #1538.
 const MAX_LAST_AGGREGATION_SCAN = 1000;
-// Time of this node's last completed aggregation, tracked in O(1) across cycles within a process.
-let lastAggregationTime: number | undefined;
+// This node's last completed aggregation on the monotonic clock, as report times are: a wall-clock step back would
+// otherwise refuse cycles while periods keep closing. Tracked in O(1) across cycles within a process.
+let lastAggregationMark: number | undefined;
 // A cycle took a period that later reports had already closed, so the next one skips the cadence
 // guard and takes the period after it.
 let aggregationBehind = false;
@@ -1062,7 +1065,8 @@ let historyCycle: Cycle | undefined;
 /** The scheduler does not await its callback, and a cycle that started inside another would take
  * the next period before the cadence marker moved. */
 export async function runAggregationCycle(fromPeriod, toPeriod = 60000) {
-	if (aggregationRunning) return;
+	// a cycle after exit began would find the store closed and write its period to the table
+	if (aggregationRunning || analyticsExiting) return;
 	aggregationRunning = true;
 	cyclePeriod = toPeriod;
 	try {
@@ -1347,22 +1351,23 @@ async function aggregation(fromPeriod, toPeriod = 60000) {
 	})();
 	const localNodeId = getHostNodeId(server.hostname);
 	// Find the time of this node's last aggregation. In steady state this is tracked in O(1) via
-	// `lastAggregationTime` (set at the end of every completed run below), so cycles after the
+	// `lastAggregationMark` (set at the end of every completed run below), so cycles after the
 	// first never touch the table. On the first cycle after boot we seed it once from the table
 	// via a bounded reverse scan (see findLastAggregationTime). Caching the seeded value keeps
 	// the next cycle O(1) even when this run early-returns below as "too recent"; a bound-hit
 	// (no match) leaves it undefined so we don't early-return, proceed to aggregate, and stamp the
 	// cadence marker at the end of the cycle instead (#1538).
-	let lastForPeriod = lastAggregationTime;
-	if (lastForPeriod === undefined) {
-		lastForPeriod = findLastAggregationTime(analyticsTable.primaryStore, localNodeId);
+	if (lastAggregationMark === undefined) {
+		let lastForPeriod = findLastAggregationTime(analyticsTable.primaryStore, localNodeId);
 		// with history on no row is written, so the newest cycle is the store's newest tier-1 entry
 		const stored = newestHistoryCycleTime();
 		if (stored !== undefined && !(lastForPeriod >= stored)) lastForPeriod = stored;
-		if (lastForPeriod !== undefined) lastAggregationTime = lastForPeriod;
+		// a wall-clock seed later than the clock (it stepped back across the restart) counts as now
+		if (lastForPeriod !== undefined) lastAggregationMark = performance.now() - Math.max(0, Date.now() - lastForPeriod);
 	}
 	// was the last aggregation too recent to calculate a whole period?
-	if (!aggregationBehind && lastForPeriod !== undefined && Date.now() - toPeriod < lastForPeriod) return;
+	if (!aggregationBehind && lastAggregationMark !== undefined && performance.now() - toPeriod < lastAggregationMark)
+		return;
 	historyCycle = historyTakesCycle() ? { rows: [], min: undefined } : undefined;
 	// Taken once: a cycle that fails after this does not see the period again, so its rows are never stored twice.
 	const reported = waitingPeriods.take();
@@ -1423,7 +1428,7 @@ async function aggregation(fromPeriod, toPeriod = 60000) {
 	};
 	storeMetric(analyticsTable, cruMetric);
 	lastResourceUsage = resourceUsage;
-	lastAggregationTime = now;
+	lastAggregationMark = performance.now();
 
 	// `system` is set as non-enumerable on the object returned by getDatabases() so most
 	// callers skip it; for analytics we want it included, so build a view where it's enumerable.
@@ -1441,8 +1446,8 @@ async function aggregation(fromPeriod, toPeriod = 60000) {
 	pruneRocksDBStatsCache(databases);
 	lastRocksDBStatsTime = now;
 
-	// node storage metric (total HDB directory size)
-	await storeNodeStorageMetric(analyticsTable);
+	// node storage metric (total HDB directory size), measured by the walk an earlier cycle started
+	storeNodeStorageMetric(analyticsTable);
 
 	const cycle = historyCycle;
 	historyCycle = undefined;
@@ -1518,6 +1523,7 @@ function getAnalyticsTable() {
 
 if (!parentPort) onMessageByType(ANALYTICS_REPORT_TYPE, recordAnalytics);
 let scheduledTasksRunning;
+let aggregationTimer: ReturnType<typeof setInterval> | undefined;
 function startScheduledTasks() {
 	scheduledTasksRunning = true;
 	nodeStorageInterval = envGet(CONFIG_PARAMS.ANALYTICS_STORAGEINTERVAL) ?? DEFAULT_STORAGE_INTERVAL;
@@ -1526,9 +1532,8 @@ function startScheduledTasks() {
 	void clearStoredReports();
 	if (AGGREGATE_PERIOD > 0) {
 		const aggregateRetentionMs = envGet(CONFIG_PARAMS.ANALYTICS_AGGREGATERETENTIONMS) ?? AGGREGATE_EXPIRATION;
-		setInterval(
+		aggregationTimer = setInterval(
 			async () => {
-				if (analyticsExiting) return;
 				try {
 					await runAggregationCycle(analyticsDelay, AGGREGATE_PERIOD);
 				} catch (error) {
@@ -1543,6 +1548,21 @@ function startScheduledTasks() {
 			Math.max(0, Math.min(AGGREGATE_PERIOD / 2, MAX_SET_TIMEOUT_MS))
 		).unref();
 	}
+}
+
+/**
+ * Stops the scheduled cycles for the rest of the process, so a test drives every cycle itself: a tick takes the period
+ * a test is building, and sets the period length to the configured one.
+ */
+export function stopScheduledAggregationForTests(): void {
+	clearInterval(aggregationTimer);
+	aggregationTimer = undefined;
+}
+
+/** Undoes `flushAnalyticsForExit`, for a test that exercised it in a process that goes on. */
+export function resetAnalyticsExitForTests(): void {
+	analyticsExiting = false;
+	exitAnalyticsFlush = undefined;
 }
 
 let totalBytesProcessed = 0;

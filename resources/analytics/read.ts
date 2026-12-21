@@ -17,7 +17,7 @@ import { get as envGet } from '../../utility/environment/environmentManager.ts';
 import { validateGetAnalytics } from '../../validation/analyticsValidator.ts';
 import { handleHDBError, hdbErrors } from '../../utility/errors/hdbError.ts';
 import { getThisNodeName } from '../../server/nodeName.ts';
-import { historyDescribe, historyMetricNames, historyRead } from './historyRead.ts';
+import { historyDescribe, historyMetricNames, historyRead, rowFilterFor } from './historyRead.ts';
 import { historyStoreForRead } from './history.ts';
 
 // default to one week time window for finding custom metrics
@@ -373,6 +373,36 @@ interface GetAnalyticsOpts {
 	log?: string;
 }
 
+const ALWAYS = Symbol('always');
+
+/** A condition with each one on `node` taken as true: a superset of what it matches, as no group negates. */
+function withoutNode(condition: Condition): Condition | typeof ALWAYS {
+	if ('conditions' in condition) {
+		const kept = [];
+		for (const inner of condition.conditions) {
+			const simplified = withoutNode(inner);
+			if (simplified !== ALWAYS) kept.push(simplified);
+			else if (condition.operator === 'or') return ALWAYS;
+		}
+		return kept.length ? { ...condition, conditions: kept } : ALWAYS;
+	}
+	return condition.attribute === 'node' ? ALWAYS : condition;
+}
+
+async function* checkedRows(
+	rows: AsyncIterable<Metric>,
+	filter: (row: Metric, entry: undefined) => boolean,
+	getAttributes: string[] | undefined
+): AsyncGenerator<Metric> {
+	for await (const row of rows) {
+		if (!filter(row, undefined)) continue;
+		if (!selectsAll(getAttributes)) {
+			for (const attribute in row) if (attribute !== 'id' && !getAttributes.includes(attribute)) delete row[attribute];
+		}
+		yield row;
+	}
+}
+
 export async function get(metric: string, opts?: GetAnalyticsOpts): Promise<GetAnalyticsResponse> {
 	const store = historyStoreForRead();
 	if (!store) return tableGet(metric, opts);
@@ -380,6 +410,10 @@ export async function get(metric: string, opts?: GetAnalyticsOpts): Promise<GetA
 	const conditions: Conditions = [];
 	if (logName !== undefined) conditions.push({ attribute: 'log', comparator: 'equals', value: logName });
 	if (additionalConditions) conditions.push(...additionalConditions.map(conformCondition));
+	// The store's rows carry `node`; a stored table row does not until its hostname is resolved, so a search would match
+	// none of them. The table half then searches without those conditions and checks them all on the resolved rows.
+	const searchConditions = conditions.map(withoutNode).filter((condition) => condition !== ALWAYS) as Conditions;
+	const checkNode = JSON.stringify(searchConditions) !== JSON.stringify(conditions);
 	const history = historyRead(store, metric, {
 		getAttributes,
 		startTime: opts?.startTime,
@@ -387,17 +421,24 @@ export async function get(metric: string, opts?: GetAnalyticsOpts): Promise<GetA
 		bucketMs: opts?.bucketMs,
 		conditions,
 		hostname: () => lookupHostname(stableNodeId(server.hostname)).then((hostname) => hostname ?? server.hostname),
-		tableRead: async (startTime, endTime, withNode) =>
-			(await tableGet(metric, {
+		tableRead: async (startTime, endTime, withNode) => {
+			const rows = (await tableGet(metric, {
 				...opts,
 				startTime,
 				endTime,
 				bucketMs: undefined,
 				// coalesced once, below, over both sources
 				coalesceTime: undefined,
-				getAttributes:
-					withNode && !selectsAll(getAttributes) ? [...withBucketInputs(getAttributes), 'node'] : getAttributes,
-			})) as AsyncIterable<Metric>,
+				...(checkNode
+					? { log: undefined, additionalConditions: searchConditions, getAttributes: undefined }
+					: {
+							getAttributes:
+								withNode && !selectsAll(getAttributes) ? [...withBucketInputs(getAttributes), 'node'] : getAttributes,
+						}),
+			})) as AsyncIterable<Metric>;
+			// a bucketed read projects after its fold
+			return checkNode ? checkedRows(rows, rowFilterFor(conditions), withNode ? undefined : getAttributes) : rows;
+		},
 	});
 	if (!history) return tableGet(metric, opts);
 	// a bucketed read does not coalesce, as today's table path does not

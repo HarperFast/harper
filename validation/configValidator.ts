@@ -40,7 +40,8 @@ function checkHistoryRetention(value: unknown, helpers: any) {
 const historyTiersConstraints = array
 	.items(
 		Joi.object({
-			period: number.integer().min(1).optional(),
+			// `convert: false`: validateConfig() does not write the coerced number back, and the store ignores a quoted one
+			period: number.integer().min(1).optional().prefs({ convert: false }),
 			retention: Joi.alternatives([
 				number.custom(checkHistoryRetention),
 				string.custom(checkHistoryRetention),

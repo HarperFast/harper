@@ -11,6 +11,7 @@ const {
 	stateToRow,
 	encodeBlock,
 	decodeBlock,
+	MAX_BLOCK_SERIES,
 } = require('#src/resources/analytics/historyBlock');
 const { bucketResults } = require('#src/resources/analytics/read');
 const { PER_ROW } = require('#src/resources/analytics/metadata');
@@ -183,6 +184,15 @@ describe('analytics history blocks', () => {
 		corrupt[2] = 0xff;
 		corrupt[3] = 0x7f;
 		assert.throws(() => decodeBlock(corrupt), RangeError);
+	});
+
+	it('refuses a block with more series than the store writes, whose constant columns would cost 8 bytes a series', () => {
+		const block = (count) => {
+			const states = Array.from({ length: count }, () => stateFromRow({ count: 1 }));
+			return encodeBlock({ ids: states.map((_, i) => i + 1), states });
+		};
+		assert.strictEqual(decodeBlock(block(MAX_BLOCK_SERIES)).ids.length, MAX_BLOCK_SERIES);
+		assert.throws(() => decodeBlock(block(MAX_BLOCK_SERIES + 1)), /too many series/);
 	});
 
 	it('keeps weight and total-count columns intact wherever the encoder grows its buffer', () => {
