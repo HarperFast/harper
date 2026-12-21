@@ -31,7 +31,6 @@ import * as globalSchema from '../globalSchema.ts';
 import { promisify } from 'node:util';
 const pSchemaToGlobal = promisify(globalSchema.setSchemaDataToGlobal);
 import * as keys from '../../security/keys.ts';
-import { confirmNewInstall, seedNewInstall } from '../../upgrade/featureActivation.ts';
 import { closeDatabase, databases, resolveDatabaseStorageRoot } from '../../resources/databases.ts';
 import { resolveConfiguredPath } from '../../config/componentEnvPrepass.ts';
 import * as initPaths from '../../dataLayer/harperBridge/lmdbBridge/lmdbUtility/initializePaths.ts';
@@ -176,67 +175,6 @@ function isOccupiedStore(storePath: string): boolean {
 	} catch (error) {
 		if (error.code === 'ENOENT' || error.code === 'ENOTDIR') return false;
 		throw error;
-	}
-}
-
-/**
- * A resumed clone reaches install() over stores an earlier release wrote, with or without `system`.
- * Only what a store leaves counts: an LMDB file, or a directory holding one or RocksDB's `CURRENT`.
- * A volume's `lost+found`, a log directory or an empty `system` directory does not turn a new install
- * into an unknown one. A path or child directory that cannot be read is not evidence of a new install.
- */
-function installFoundExistingStore(...configSources: Array<Record<string, any> | undefined>): boolean {
-	const isLmdbFile = (name: string) => name.toLowerCase().endsWith('.mdb');
-	const isFile = (filePath: string) => fs.statSync(filePath, { throwIfNoEntry: false })?.isFile() === true;
-	const holdsStore = (dirPath: string) =>
-		fs.readdirSync(dirPath).some((name) => {
-			const entryPath = path.join(dirPath, name);
-			if (isLmdbFile(name) && isFile(entryPath)) return true;
-			try {
-				return fs
-					.readdirSync(entryPath)
-					.some((child) => (child === 'CURRENT' || isLmdbFile(child)) && isFile(path.join(entryPath, child)));
-			} catch (error) {
-				// neither a directory nor a link to one; anything else could be a store this process cannot list
-				return !['ENOTDIR', 'ENOENT'].includes((error as NodeJS.ErrnoException).code!);
-			}
-		});
-	try {
-		const systemStoreOccupied = (storePath: string) =>
-			!storePath.endsWith('-lock') && preExistingSystemDbPaths?.has(storePath) && isOccupiedStore(storePath);
-		if (candidateSystemDbPaths?.some(systemStoreOccupied)) return true;
-		for (const fileName of [hdbTerms.HARPER_CONFIG_FILE, hdbTerms.HDB_CONFIG_FILE]) {
-			const rootConfigPath = path.join(hdbRoot, fileName);
-			if (fs.existsSync(rootConfigPath)) configSources.push(YAML.parse(fs.readFileSync(rootConfigPath, 'utf8')));
-		}
-		const storeDirs = new Set(preExistingStorageDirEntries?.keys());
-		// the installer resolves a configured path against the root, the loader against the working directory
-		const addStoreDir = (configuredPath: unknown) => {
-			if (typeof configuredPath !== 'string' || !configuredPath) return;
-			storeDirs.add(path.resolve(configuredPath));
-			const underRoot = resolveConfiguredPath(configuredPath, hdbRoot);
-			if (underRoot) storeDirs.add(underRoot);
-		};
-		storeDirs.add(path.join(hdbRoot, hdbTerms.LEGACY_DATABASES_DIR_NAME));
-		addStoreDir(process.env.STORAGE_PATH);
-		// the loader takes this one as given, relative to the working directory
-		if (process.env.SCHEMAS_DATA_PATH) storeDirs.add(path.resolve(process.env.SCHEMAS_DATA_PATH));
-		for (const cfg of configSources) {
-			for (const database of Object.values<any>(cfg?.databases ?? {})) {
-				addStoreDir(database?.path);
-				for (const table of Object.values<any>(database?.tables ?? {})) addStoreDir(table?.path);
-			}
-		}
-		for (const dirPath of storeDirs) {
-			if (fs.existsSync(dirPath) && holdsStore(dirPath)) return true;
-		}
-		return false;
-	} catch (error) {
-		// a YAML parser's message can quote the line it failed on
-		hdbLogger.warn(
-			`Could not tell whether this install found an existing store (${(error as Error)?.name}), so it is treated as one`
-		);
-		return true;
 	}
 }
 
@@ -428,9 +366,6 @@ async function install() {
 					if (!rootTemplate) rollbackInstall(configErr);
 					throw configErr;
 				}
-				// Before the first database of the process opens, and only when this install creates every
-				// store: one that was already there keeps whatever its own history says.
-				if (!installFoundExistingStore(configFromFile, stagedJson)) seedNewInstall(hdbRoot);
 			});
 			await createBootPropertiesFile();
 		} catch (error) {
@@ -451,17 +386,6 @@ async function install() {
 		candidateSystemDbPaths = null;
 		preExistingSystemDbPaths = null;
 		systemStoreExistedBeforeInstall = false;
-	}
-
-	// Past the last step that rolls the install back, and before the version stamp. Without the record
-	// the node is still installed: its gated features stay off until the operation records one.
-	try {
-		confirmNewInstall(hdbRoot);
-	} catch (error) {
-		hdbLogger.error(
-			`Could not record the activated feature version, so version-gated features stay off after this process until ${hdbTerms.OPERATIONS_ENUM.ACTIVATE_FEATURES} is run`,
-			error
-		);
 	}
 
 	// At this point there should be config and Harper folders so re-init log settings to update

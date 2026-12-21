@@ -1,21 +1,25 @@
 /**
- * Release gate for one-way features (harper#5174): previous minor → this build, not activated →
- * previous minor again, on one data directory. A node upgraded in place writes nothing the minor it
- * came from cannot read until an operator runs `activate_features`, so the previous minor must boot
- * and read everything this build wrote before activation. A feature that turns itself on before
- * activation, or a default-on change that leaves data the previous minor cannot read, fails here.
+ * Release gate for one-way features (harper#5174), on one data directory per suite.
  *
- * The target is the HARPER_PREVIOUS_MINOR_PATH install (see minorVersionFixtures.ts) one minor
- * below `package.json`. HARPER_TEST_REQUIRE_PREVIOUS_MINOR=1, set on the Linux Node job, makes a
- * missing target a failure instead of a skip. The cross-version suite skips under Bun and on
- * Windows (`skipCrossVersion`); the new-install suite runs everywhere.
+ * With `rollbackVersion` set before the upgrade: previous minor → this build → previous minor again → this
+ * build → `activate_features`. While the setting names the previous minor, this build writes nothing that minor
+ * cannot read, so it must boot and read everything this build wrote. A feature that turns itself on under the
+ * setting, or a default-on change that leaves data the previous minor cannot read, fails here.
  *
- * `release-gate/gatedFeature.js` registers the test-only feature in this build's process.
+ * Without it, an in-place upgrade and a new install both start with every feature of this build on.
+ *
+ * The target is the HARPER_PREVIOUS_MINOR_PATH install (see minorVersionFixtures.ts) one minor below
+ * `package.json`. HARPER_TEST_REQUIRE_PREVIOUS_MINOR=1, set on the Linux Node job, makes a missing target a
+ * failure instead of a skip. The cross-version suites skip under Bun and on Windows (`skipCrossVersion`); the
+ * new-install suite runs everywhere.
+ *
+ * `release-gate/gatedFeature.js` registers the test-only features in this build's process.
  */
 import { suite, test, before, after } from 'node:test';
-import { deepStrictEqual, ok, strictEqual } from 'node:assert';
+import { deepStrictEqual, match, ok, strictEqual } from 'node:assert';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
+import { parse as parseYaml } from 'yaml';
 import {
 	killHarper,
 	sendOperation,
@@ -32,59 +36,99 @@ import {
 	skipCrossVersion,
 } from './minorVersionFixtures.ts';
 import { NEW_TABLE, NEW_TABLE_TARGET_ROW, rollbackMatrix } from './rollbackMatrix.ts';
-import { FEATURE_NAME, WRITTEN_FILE } from './release-gate/gatedFeature.js';
+import { FEATURE_NAME, LIVE_FEATURE_NAME, LIVE_PATH, WRITTEN_FILE } from './release-gate/gatedFeature.js';
 
 const FIXTURE_PATH = resolve(import.meta.dirname, 'release-gate');
-const STATE_FILE = 'feature-activation.json';
+const SETTING = 'rollbackVersion';
+const CONFIG_FILE = 'harper-config.yaml';
 const REQUEST_TIMEOUT_MS = 30_000;
 const LIMITED = { role: 'release_gate_limited_role', username: 'release_gate_limited', password: 'ReleaseGate-pw!1' };
 const WITH_FIXTURE_FEATURE = {
 	HARPER_BUILTIN_COMPONENTS: 'releaseGateFeature=@/integrationTests/upgrade/release-gate/gatedFeature.js',
 };
 const majorMinor = (version: string) => version.split('.').slice(0, 2).map(Number);
-const minorOf = (version: string) => majorMinor(version).join('.');
 const [currentMajor, currentMinor] = majorMinor(CURRENT_VERSION);
-const RUNNING_MINOR = minorOf(CURRENT_VERSION);
+const RUNNING_MINOR = `${currentMajor}.${currentMinor}`;
+const PREVIOUS_MINOR = `${currentMajor}.${currentMinor - 1}`;
 
 type FeatureStatus = { name: string; version: string; restartRequired: boolean; enabled: boolean; state: string };
 type Status = {
 	restartRequired: boolean;
-	featureActivation: { runningVersion: string; activatedVersion: string | null; features: FeatureStatus[] };
+	featureActivation: { runningVersion: string; rollbackVersion: string | null; features: FeatureStatus[] };
 };
+type Activation = { message: string; runningVersion: string; activated: FeatureStatus[]; restartRequired: string[] };
 
-const isAfter = (version: string, activated: string) => {
+const isAfter = (version: string, rollbackVersion: string) => {
 	const [major, minor] = majorMinor(version);
-	const [activatedMajor, activatedMinor] = majorMinor(activated);
-	return major > activatedMajor || (major === activatedMajor && minor > activatedMinor);
+	const [heldMajor, heldMinor] = majorMinor(rollbackVersion);
+	return major > heldMajor || (major === heldMajor && minor > heldMinor);
 };
+const basicAuth = (username: string, password: string) =>
+	`Basic ${Buffer.from(`${username}:${password}`).toString('base64')}`;
 
 function gate(ctx: ContextWithHarper) {
 	const status = (): Promise<Status> => sendOperation(ctx.harper, { operation: 'get_status' });
-	const fixtureOf = ({ featureActivation }: Status) => {
-		const fixture = featureActivation.features.find(({ name }) => name === FEATURE_NAME);
-		ok(fixture, `${FEATURE_NAME} must be registered, or the checks on registered features pass on nothing`);
-		return fixture;
+	const fixturesOf = ({ featureActivation }: Status) => {
+		const [restartBound, live] = [FEATURE_NAME, LIVE_FEATURE_NAME].map((fixtureName) => {
+			const fixture = featureActivation.features.find(({ name }) => name === fixtureName);
+			ok(fixture, `${fixtureName} must be registered, or the checks on registered features pass on nothing`);
+			return { state: fixture.state, enabled: fixture.enabled, version: fixture.version };
+		});
+		return { restartBound, live };
 	};
 	async function activateFromWorker(username = ctx.harper.admin.username, password = ctx.harper.admin.password) {
 		const response = await fetch(`${ctx.harper.httpURL}/ActivateFromWorker/`, {
 			method: 'POST',
-			headers: {
-				'Authorization': `Basic ${Buffer.from(`${username}:${password}`).toString('base64')}`,
-				'Content-Type': 'application/json',
-			},
+			headers: { 'Authorization': basicAuth(username, password), 'Content-Type': 'application/json' },
 			body: '{}',
 			signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
 		});
 		strictEqual(response.status, 200, 'POST /ActivateFromWorker/');
 		const answer = await response.json();
 		strictEqual(answer.isMainThread, false, 'the request must be served by a worker thread');
-		return answer;
+		return answer as { result?: Activation; error?: string; statusCode?: number };
+	}
+	/** Direct, since `sendOperation` hides the status of a refusal. */
+	async function activateDirectly(username = ctx.harper.admin.username, password = ctx.harper.admin.password) {
+		const response = await fetch(ctx.harper.operationsAPIURL, {
+			method: 'POST',
+			headers: { 'Authorization': basicAuth(username, password), 'Content-Type': 'application/json' },
+			body: JSON.stringify({ operation: 'activate_features' }),
+			signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+		});
+		return { status: response.status, body: await response.json() };
+	}
+	/** What a worker's request handler sees, which is where a feature that needs no restart is read. */
+	async function seenByWorker(): Promise<{ enabled: boolean; restartBound: boolean }> {
+		const response = await fetch(`${ctx.harper.httpURL}${LIVE_PATH}`, {
+			signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+		});
+		strictEqual(response.status, 200, `GET ${LIVE_PATH}`);
+		const { isMainThread, ...seen } = await response.json();
+		strictEqual(isMainThread, false, 'the request must be served by a worker thread');
+		return seen;
 	}
 	const written = () => existsSync(join(ctx.harper.dataRootDir, WRITTEN_FILE));
-	const stateFile = () => JSON.parse(readFileSync(join(ctx.harper.dataRootDir, STATE_FILE), 'utf8'));
-	const writeStateFile = (content: { activatedVersion: string }) =>
-		writeFileSync(join(ctx.harper.dataRootDir, STATE_FILE), JSON.stringify(content));
-	return { status, fixtureOf, activateFromWorker, written, stateFile, writeStateFile };
+	const configFile = () => join(ctx.harper.dataRootDir, CONFIG_FILE);
+	const settingInFile = () => parseYaml(readFileSync(configFile(), 'utf8'))[SETTING];
+	/** A hand edit, as an operator makes it: `yamlText` is the text after the key. */
+	const writeSetting = (yamlText: string) =>
+		writeFileSync(configFile(), `${readFileSync(configFile(), 'utf8').trimEnd()}\n${SETTING}: ${yamlText}\n`);
+	const log = () => {
+		const logFile = join((ctx.harper as any).logDir ?? join(ctx.harper.dataRootDir, 'log'), 'hdb.log');
+		return existsSync(logFile) ? readFileSync(logFile, 'utf8') : '';
+	};
+	return {
+		status,
+		fixturesOf,
+		activateFromWorker,
+		activateDirectly,
+		seenByWorker,
+		written,
+		settingInFile,
+		writeSetting,
+		log,
+	};
 }
 
 const target = previousMinorInstalls.find(({ version }) => {
@@ -93,45 +137,42 @@ const target = previousMinorInstalls.find(({ version }) => {
 });
 
 if (!target) {
-	const missing = `HARPER_PREVIOUS_MINOR_PATH names no ${currentMajor}.${currentMinor - 1} install`;
+	const missing = `HARPER_PREVIOUS_MINOR_PATH names no ${PREVIOUS_MINOR} install`;
 	if (process.env.HARPER_TEST_REQUIRE_PREVIOUS_MINOR === '1' && !skipCrossVersion)
 		test('release gate: the previous minor is installed', () => ok(false, missing));
 	else suite('release gate', { skip: missing }, () => {});
 } else {
 	const v = `v${target.version}`;
-	const previousMinor = minorOf(target.version);
 
 	suite(
-		`release gate ${v} → current (${CURRENT_VERSION}), not activated → ${v} → activated`,
+		`release gate ${v} with ${SETTING} → current (${CURRENT_VERSION}), held → ${v} → current → activated`,
 		{ skip: skipCrossVersion, timeout: SUITE_TIMEOUT_MS },
 		(ctx: ContextWithHarper) => {
 			const { expectedRows, write, readAll, assertEveryRow, seedOnTarget, writeAsCurrentBuild, writeAsTarget } =
 				rollbackMatrix(ctx);
-			const { status, fixtureOf, activateFromWorker, written, stateFile, writeStateFile } = gate(ctx);
+			const { status, fixturesOf, activateFromWorker, seenByWorker, written, settingInFile, writeSetting, log } =
+				gate(ctx);
 			const startCurrent = () => startHarper(ctx, { config: {}, env: WITH_FIXTURE_FEATURE });
 			const startTarget = () =>
 				startHarper(ctx, { config: {}, env: { CONFIRM_DOWNGRADE: 'yes' }, harperBinPath: target.binPath });
 
-			async function assertNothingActivated(phase: string) {
+			async function assertHeld(phase: string) {
 				const current = await status();
 				strictEqual(current.featureActivation.runningVersion, CURRENT_VERSION, phase);
-				strictEqual(current.featureActivation.activatedVersion, previousMinor, `${phase}: activated version`);
-				deepStrictEqual(stateFile(), { activatedVersion: previousMinor }, `${phase}: ${STATE_FILE}`);
-				const fixture = fixtureOf(current);
-				deepStrictEqual(
-					{ state: fixture.state, enabled: fixture.enabled, version: fixture.version },
-					{ state: 'waiting', enabled: false, version: RUNNING_MINOR },
-					`${phase}: the fixture feature`
-				);
+				strictEqual(current.featureActivation.rollbackVersion, PREVIOUS_MINOR, `${phase}: ${SETTING} in status`);
+				strictEqual(settingInFile(), PREVIOUS_MINOR, `${phase}: ${SETTING} in ${CONFIG_FILE}`);
+				const held = { state: 'held', enabled: false, version: RUNNING_MINOR };
+				deepStrictEqual(fixturesOf(current), { restartBound: held, live: held }, `${phase}: the fixture features`);
 				deepStrictEqual(
 					current.featureActivation.features
-						.filter(({ version, enabled }) => isAfter(version, previousMinor) && enabled)
+						.filter(({ version, enabled }) => isAfter(version, PREVIOUS_MINOR) && enabled)
 						.map(({ name }) => name),
 					[],
-					`${phase}: a registered feature is on before activation`
+					`${phase}: a registered feature is on under ${SETTING}`
 				);
 				strictEqual(current.restartRequired, false, `${phase}: nothing is pending a restart`);
-				strictEqual(written(), false, `${phase}: the fixture feature wrote before activation`);
+				deepStrictEqual(await seenByWorker(), { enabled: false, restartBound: false }, `${phase}: on a worker`);
+				strictEqual(written(), false, `${phase}: the fixture feature wrote while held`);
 			}
 
 			before(
@@ -150,16 +191,25 @@ if (!target) {
 				await teardownHarper(ctx);
 			});
 
-			test(`upgrade: the current build keeps every registered feature off and records ${previousMinor} as activated`, async () => {
+			test(`step 1, set the key: ${v} runs with ${SETTING} in its configuration file`, async () => {
+				await killHarper(ctx);
+				writeSetting(`'${PREVIOUS_MINOR}'`);
+				await startTarget();
+				await assertEveryRow(`${v} with ${SETTING} set`);
+				strictEqual(settingInFile(), PREVIOUS_MINOR, `${v} leaves the key as written`);
+			});
+
+			test(`step 2, upgrade: the current build holds every feature that arrives after ${PREVIOUS_MINOR}, and says so`, async () => {
 				await killHarper(ctx);
 				await startCurrent();
-				await assertNothingActivated('current build after upgrade');
+				await assertHeld('current build after upgrade');
 				await assertEveryRow('current build after upgrade');
+				match(log(), new RegExp(`${SETTING} ${PREVIOUS_MINOR.replace('.', '\\.')} is holding \\d+ feature\\(s\\)`));
 
 				await writeAsCurrentBuild();
 				await assertEveryRow('current build after its own writes');
 				deepStrictEqual(await readAll(NEW_TABLE), expectedRows(NEW_TABLE), `current build: ${NEW_TABLE}`);
-				await assertNothingActivated('current build after its own writes');
+				await assertHeld('current build after its own writes');
 			});
 
 			test(`rollback: ${v} boots on the root the current build wrote, reads every row and writes`, async () => {
@@ -174,82 +224,140 @@ if (!target) {
 				deepStrictEqual(await readAll(NEW_TABLE), expectedRows(NEW_TABLE), `${v}: ${NEW_TABLE} after writing`);
 			});
 
-			// The file is written here rather than by activating, so the step does not depend on what an
-			// activated feature goes on to write.
-			test(`${v} starts cleanly when ${STATE_FILE} names the running version`, async () => {
-				await killHarper(ctx);
-				const afterRollback = stateFile();
-				deepStrictEqual(afterRollback, { activatedVersion: previousMinor }, `${v} left the file as it found it`);
-				writeStateFile({ activatedVersion: RUNNING_MINOR });
-				try {
-					await startTarget();
-					await assertEveryRow(`${v} over an activated ${STATE_FILE}`);
-					deepStrictEqual(stateFile(), { activatedVersion: RUNNING_MINOR }, `${v} leaves the file alone`);
-					await killHarper(ctx);
-				} finally {
-					writeStateFile(afterRollback);
-				}
-				await startTarget();
-			});
-
-			test('re-upgrade: the activated version survives the round trip and nothing has turned on', async () => {
+			test(`re-upgrade: ${SETTING} survives the round trip and nothing has turned on`, async () => {
 				await killHarper(ctx);
 				await startCurrent();
-				await assertNothingActivated('current build after the round trip');
+				await assertHeld('current build after the round trip');
 				await assertEveryRow('current build after the round trip');
 			});
 
-			test('activate_features, asked of a worker: lists the fixture feature as needing a restart, and a second call activates nothing', async () => {
+			test('step 4, activate_features, asked of a worker: removes the key, turns on at once what needs no restart, and lists what does', async () => {
 				const { result: response, error } = await activateFromWorker();
 				strictEqual(error, undefined);
-				strictEqual(response.activatedVersion, RUNNING_MINOR);
-				strictEqual(response.previousActivatedVersion, previousMinor);
-				ok(
-					response.activated.some(({ name }: FeatureStatus) => name === FEATURE_NAME),
-					'the response lists the fixture feature as activated'
+				ok(response);
+				strictEqual(
+					response.message,
+					`Removed ${SETTING} (${PREVIOUS_MINOR}) and activated ${response.activated.length} feature(s)`
 				);
-				ok(response.restartRequired.includes(FEATURE_NAME), 'the response lists it as needing a restart');
-				deepStrictEqual(stateFile(), { activatedVersion: RUNNING_MINOR });
+				for (const name of [FEATURE_NAME, LIVE_FEATURE_NAME]) {
+					ok(
+						response.activated.some((feature) => feature.name === name),
+						`the response lists ${name} as activated`
+					);
+				}
+				ok(response.restartRequired.includes(FEATURE_NAME), 'the response lists the restart-bound feature');
+				ok(!response.restartRequired.includes(LIVE_FEATURE_NAME), 'and not the one that needs no restart');
+				strictEqual(settingInFile(), undefined, `${SETTING} is gone from ${CONFIG_FILE}`);
 
-				const pending = await status();
-				strictEqual(pending.featureActivation.activatedVersion, RUNNING_MINOR);
 				deepStrictEqual(
-					{ state: fixtureOf(pending).state, enabled: fixtureOf(pending).enabled },
-					{ state: 'restart-pending', enabled: false }
+					await seenByWorker(),
+					{ enabled: true, restartBound: false },
+					'a worker sees the feature that needs no restart on, with no restart'
 				);
+				const pending = await status();
+				strictEqual(pending.featureActivation.rollbackVersion, null);
+				deepStrictEqual(fixturesOf(pending), {
+					restartBound: { state: 'restart-pending', enabled: false, version: RUNNING_MINOR },
+					live: { state: 'active', enabled: true, version: RUNNING_MINOR },
+				});
 				strictEqual(pending.restartRequired, true, 'get_status reports the pending restart');
 				strictEqual(written(), false, 'a restart-bound feature does not start writing in a running process');
 
-				const again = await sendOperation(ctx.harper, { operation: 'activate_features' });
+				const again: Activation = await sendOperation(ctx.harper, { operation: 'activate_features' });
+				match(again.message, /rollbackVersion is not set/);
 				deepStrictEqual(again.activated, []);
 				deepStrictEqual(again.restartRequired, []);
-				strictEqual(again.activatedVersion, RUNNING_MINOR);
 			});
 
-			test('after a restart every registered feature reports on, and the fixture feature writes', async () => {
+			test('after a restart every registered feature is on, the key is still gone, and the fixture feature writes', async () => {
 				await killHarper(ctx);
 				await startCurrent();
 				const current = await status();
-				strictEqual(current.featureActivation.activatedVersion, RUNNING_MINOR);
+				strictEqual(current.featureActivation.rollbackVersion, null);
+				strictEqual(settingInFile(), undefined);
 				deepStrictEqual(
 					current.featureActivation.features.filter(({ enabled }) => !enabled).map(({ name }) => name),
 					[],
 					'a registered feature is still off after activation and a restart'
 				);
-				strictEqual(fixtureOf(current).state, 'active');
+				const active = { state: 'active', enabled: true, version: RUNNING_MINOR };
+				deepStrictEqual(fixturesOf(current), { restartBound: active, live: active });
 				strictEqual(current.restartRequired, false);
+				deepStrictEqual(await seenByWorker(), { enabled: true, restartBound: true });
 				strictEqual(written(), true, 'the fixture feature writes once it is on');
 				await assertEveryRow('current build, activated');
+			});
+		}
+	);
+
+	suite(
+		`release gate ${v} → current (${CURRENT_VERSION}) with no ${SETTING}: every feature is on at the first start`,
+		{ skip: skipCrossVersion, timeout: SUITE_TIMEOUT_MS },
+		(ctx: ContextWithHarper) => {
+			const { assertEveryRow, seedOnTarget } = rollbackMatrix(ctx);
+			const { status, fixturesOf, seenByWorker, written, settingInFile, log } = gate(ctx);
+
+			before(
+				async () => {
+					await setupHarperWithFixture(ctx, FIXTURE_PATH, {
+						config: {},
+						env: FIRST_BOOT_ENV,
+						harperBinPath: target.binPath,
+					});
+					await seedOnTarget(`${v} before upgrade`);
+				},
+				{ timeout: SUITE_TIMEOUT_MS }
+			);
+
+			after(async () => {
+				await teardownHarper(ctx);
+			});
+
+			test('an in-place upgrade turns every registered feature on, and reads every row', async () => {
+				await killHarper(ctx);
+				await startHarper(ctx, { config: {}, env: WITH_FIXTURE_FEATURE });
+
+				const current = await status();
+				strictEqual(current.featureActivation.runningVersion, CURRENT_VERSION);
+				strictEqual(current.featureActivation.rollbackVersion, null);
+				strictEqual(settingInFile(), undefined);
+				const active = { state: 'active', enabled: true, version: RUNNING_MINOR };
+				deepStrictEqual(fixturesOf(current), { restartBound: active, live: active });
+				deepStrictEqual(
+					current.featureActivation.features.filter(({ enabled }) => !enabled).map(({ name }) => name),
+					[]
+				);
+				strictEqual(current.restartRequired, false);
+				deepStrictEqual(await seenByWorker(), { enabled: true, restartBound: true });
+				strictEqual(written(), true);
+				ok(!log().includes(`${SETTING} `), 'nothing is logged about a setting that is absent');
+				await assertEveryRow('current build after an upgrade with no setting');
+
+				const response: Activation = await sendOperation(ctx.harper, { operation: 'activate_features' });
+				match(response.message, /rollbackVersion is not set/);
+				deepStrictEqual(response.activated, []);
 			});
 		}
 	);
 }
 
 suite(
-	`release gate: a new install of ${CURRENT_VERSION} is activated at its own version`,
+	`release gate: a new install of ${CURRENT_VERSION} has every feature on, and holds them when ${SETTING} is set later`,
 	{ timeout: SUITE_TIMEOUT_MS },
 	(ctx: ContextWithHarper) => {
-		const { status, fixtureOf, activateFromWorker, written, stateFile } = gate(ctx);
+		const {
+			status,
+			fixturesOf,
+			activateFromWorker,
+			activateDirectly,
+			seenByWorker,
+			written,
+			settingInFile,
+			writeSetting,
+			log,
+		} = gate(ctx);
+		const active = { state: 'active', enabled: true, version: RUNNING_MINOR };
+		const held = { state: 'held', enabled: false, version: RUNNING_MINOR };
 
 		before(
 			async () => {
@@ -274,45 +382,91 @@ suite(
 			await teardownHarper(ctx);
 		});
 
-		test('nothing waits on activation and the fixture feature is on from the first start', async () => {
+		test('the fixture features are on from the first start, and activate_features has nothing to do', async () => {
 			const current = await status();
 			strictEqual(current.featureActivation.runningVersion, CURRENT_VERSION);
-			strictEqual(current.featureActivation.activatedVersion, RUNNING_MINOR);
-			deepStrictEqual(stateFile(), { activatedVersion: RUNNING_MINOR });
-			deepStrictEqual(
-				{ state: fixtureOf(current).state, enabled: fixtureOf(current).enabled },
-				{ state: 'active', enabled: true }
-			);
+			strictEqual(current.featureActivation.rollbackVersion, null);
+			deepStrictEqual(Object.keys(current.featureActivation).sort(), ['features', 'rollbackVersion', 'runningVersion']);
+			deepStrictEqual(fixturesOf(current), { restartBound: active, live: active });
 			strictEqual(current.restartRequired, false);
 			strictEqual(written(), true);
+			deepStrictEqual(await seenByWorker(), { enabled: true, restartBound: true });
 
-			const response = await sendOperation(ctx.harper, { operation: 'activate_features' });
-			deepStrictEqual(response.activated, []);
-			strictEqual(response.previousActivatedVersion, RUNNING_MINOR);
+			const response: Activation = await sendOperation(ctx.harper, { operation: 'activate_features' });
+			deepStrictEqual(response, {
+				message: `Nothing to activate: ${SETTING} is not set`,
+				runningVersion: CURRENT_VERSION,
+				activated: [],
+				restartRequired: [],
+			});
 		});
 
 		test('activate_features is refused for a role that lists it, on the operations API and across the hop from a worker', async () => {
 			const limited = { ...ctx.harper, admin: { username: LIMITED.username, password: LIMITED.password } };
 			const granted: Status = await sendOperation(limited, { operation: 'get_status' });
-			strictEqual(granted.featureActivation.activatedVersion, RUNNING_MINOR, "control: the role's other grant works");
+			strictEqual(granted.featureActivation.rollbackVersion, null, "control: the role's other grant works");
 
-			const direct = await fetch(ctx.harper.operationsAPIURL, {
-				method: 'POST',
-				headers: {
-					'Authorization': `Basic ${Buffer.from(`${LIMITED.username}:${LIMITED.password}`).toString('base64')}`,
-					'Content-Type': 'application/json',
-				},
-				body: JSON.stringify({ operation: 'activate_features' }),
-				signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-			});
-			strictEqual(direct.status, 403);
-
+			strictEqual((await activateDirectly(LIMITED.username, LIMITED.password)).status, 403);
 			const fromWorker = await activateFromWorker(LIMITED.username, LIMITED.password);
 			strictEqual(fromWorker.statusCode, 403, JSON.stringify(fromWorker));
 			strictEqual(fromWorker.result, undefined);
 
 			const { result } = await activateFromWorker();
-			deepStrictEqual(result.activated, [], 'control: a super-user gets an answer across the same hop');
+			deepStrictEqual(result?.activated, [], 'control: a super-user gets an answer across the same hop');
+		});
+
+		test(`an unquoted 5.10 is not read as 5.1: the node starts, holds everything, says why, and activate_features releases it`, async () => {
+			await killHarper(ctx);
+			writeSetting('5.10');
+			await startHarper(ctx, { config: {}, env: WITH_FIXTURE_FEATURE });
+
+			const current = await status();
+			strictEqual(current.featureActivation.rollbackVersion, 'invalid');
+			deepStrictEqual(fixturesOf(current), { restartBound: held, live: held });
+			deepStrictEqual(
+				current.featureActivation.features.filter(({ enabled }) => enabled).map(({ name }) => name),
+				[],
+				'no registered feature is on under a value that names no version'
+			);
+			match(log(), /rollbackVersion is the number 5\.1, not a quoted major\.minor version/);
+
+			const { result } = await activateFromWorker();
+			strictEqual(
+				result?.message,
+				`Removed ${SETTING} (an invalid value) and activated ${result?.activated.length} feature(s)`
+			);
+			strictEqual(settingInFile(), undefined);
+			deepStrictEqual(await seenByWorker(), { enabled: true, restartBound: false });
+		});
+
+		test(`a ${SETTING} from HARPER_SET_CONFIG holds, and activate_features refuses with 409 naming the variable, from a worker too`, async () => {
+			await killHarper(ctx);
+			await startHarper(ctx, { config: { [SETTING]: PREVIOUS_MINOR }, env: WITH_FIXTURE_FEATURE });
+
+			const current = await status();
+			strictEqual(current.featureActivation.rollbackVersion, PREVIOUS_MINOR);
+			deepStrictEqual(fixturesOf(current), { restartBound: held, live: held });
+
+			const direct = await activateDirectly();
+			strictEqual(direct.status, 409, JSON.stringify(direct.body));
+			match(direct.body.error, /HARPER_SET_CONFIG sets rollbackVersion/);
+			const fromWorker = await activateFromWorker();
+			strictEqual(fromWorker.statusCode, 409, JSON.stringify(fromWorker));
+			match(fromWorker.error ?? '', /HARPER_SET_CONFIG sets rollbackVersion/);
+
+			strictEqual(settingInFile(), PREVIOUS_MINOR, 'nothing was changed');
+			deepStrictEqual(await seenByWorker(), { enabled: false, restartBound: false });
+			strictEqual((await status()).featureActivation.rollbackVersion, PREVIOUS_MINOR);
+		});
+
+		test('a start without the variable takes its value back out, and every feature is on again', async () => {
+			await killHarper(ctx);
+			await startHarper(ctx, { config: {}, env: WITH_FIXTURE_FEATURE });
+
+			const current = await status();
+			strictEqual(current.featureActivation.rollbackVersion, null);
+			strictEqual(settingInFile(), undefined);
+			deepStrictEqual(fixturesOf(current), { restartBound: active, live: active });
 		});
 	}
 );

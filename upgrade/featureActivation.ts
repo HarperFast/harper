@@ -1,23 +1,23 @@
 /**
- * The upgrade activation gate: one activated feature version per node, the registry of features
- * that wait on it, and the operation that raises it. dataLayer/DESIGN.md states the rules.
+ * The rollback hold: the `rollbackVersion` setting keeps the features of later versions off, the registry
+ * lists the features it can hold, and `activate_features` removes it. dataLayer/DESIGN.md states the rules.
  */
-import { readFileSync, rmSync, statSync } from 'node:fs';
-import { join } from 'node:path';
 import { isMainThread, workerData } from 'node:worker_threads';
 import * as env from '../utility/environment/environmentManager.ts';
-import { atomicWriteFile, syncFileToStorageSync } from '../config/configUtils.ts';
+import {
+	atomicWriteFile,
+	getComposedRollbackVersion,
+	getRootConfigFilePath,
+	parseYamlDoc,
+	syncFileToStorageSync,
+} from '../config/configUtils.ts';
+import { envLayerOwning } from '../config/harperConfigEnvVars.ts';
 import { packageJson, PRODUCT_NAME } from '../utility/packageUtils.js';
 import harperLogger from '../utility/logging/harper_logger.ts';
-import { ServerError } from '../utility/errors/hdbError.ts';
-import { CONFIG_PARAMS, OPERATIONS_ENUM } from '../utility/hdbTerms.ts';
+import { ClientError, ServerError } from '../utility/errors/hdbError.ts';
+import { CONFIG_PARAMS, OPERATIONS_ENUM, ROLLBACK_VERSION_CONFIG_KEY } from '../utility/hdbTerms.ts';
 
-export const FEATURE_ACTIVATION_FILE = 'feature-activation.json';
-/** The first release with the gate. A root whose history reaches it without a state file is not a first adoption. */
-const FIRST_GATED_VERSION = '5.5';
-
-type UnknownReason = 'missing' | 'unreadable' | 'inaccessible';
-type FeatureState = 'active' | 'waiting' | 'restart-pending' | 'configured';
+type FeatureState = 'active' | 'held' | 'restart-pending' | 'configured';
 
 export interface GatedFeatureDefinition {
 	/** Unique across the process. */
@@ -27,12 +27,12 @@ export interface GatedFeatureDefinition {
 	description: string;
 	/** True when the feature resolves once per process, so an activation reaches it at the next process start. */
 	restartRequired: boolean;
-	/** The feature's explicit configuration: `true` or `false` wins over the gate, `undefined` or `null` defers to it. */
+	/** The feature's explicit configuration: `true` or `false` wins over the hold, `undefined` or `null` defers to it. */
 	configured?: () => boolean | undefined | null;
 }
 
 export interface GatedFeature extends Readonly<GatedFeatureDefinition> {
-	/** Whether the feature is on: its explicit configuration when set, otherwise whether its version is activated. */
+	/** Whether the feature is on: its explicit configuration when set, otherwise whether `rollbackVersion` leaves it on. */
 	enabled(): boolean;
 	unregister(): void;
 }
@@ -48,8 +48,8 @@ interface FeatureStatus {
 
 export interface FeatureActivationStatus {
 	runningVersion: string;
-	activatedVersion: string | null;
-	unknownReason?: UnknownReason;
+	/** The `major.minor` in force in this process, `'invalid'` for a value that is not one, `null` for none. */
+	rollbackVersion: string | null;
 	features: FeatureStatus[];
 }
 
@@ -62,135 +62,73 @@ interface FeatureEntry extends GatedFeatureDefinition {
 interface InheritedState {
 	startup: number;
 	live: SharedArrayBuffer;
-	unknownReason?: UnknownReason;
 	resolved: Record<string, boolean>;
 }
 
 const FEATURE_NAME = /^[A-Za-z][A-Za-z0-9]*$/;
-const MAJOR_MINOR = /^(\d{1,5})\.(\d{1,5})$/;
-const LEADING_MAJOR_MINOR = /^(\d{1,5})\.(\d{1,5})(?:\.|$)/;
+const MAJOR_MINOR = /^(\d{1,4})\.(\d{1,4})$/;
+const RELEASE_VERSION = /^(\d{1,4})\.(\d{1,4})(?:\.\d+(?:[-+][0-9A-Za-z.+-]+)?)?$/;
+
+// The ceiling: the highest packed `major.minor` whose features are on by default. Four digits a part keep
+// every version between the two ends, and a feature's version above HOLD_ALL.
+const NO_HOLD = 0x7fffffff;
+const HOLD_ALL = 0;
 
 function pack(match: RegExpMatchArray | null): number {
 	if (!match) return 0;
 	const major = Number(match[1]);
-	const minor = Number(match[2]);
-	return major >= 1 && major <= 0x7fff && minor <= 0xffff ? major * 0x10000 + minor : 0;
-}
-
-/** `major.minor` exactly, as one comparable integer; 0 when it is anything else. */
-function packMajorMinor(version: unknown): number {
-	return typeof version === 'string' ? pack(version.match(MAJOR_MINOR)) : 0;
-}
-
-/** The `major.minor` a full version starts with (`5.5.0-alpha.1` is 5.5); 0 when it has none. */
-function packReleaseVersion(version: unknown): number {
-	return typeof version === 'string' || typeof version === 'number'
-		? pack(String(version).match(LEADING_MAJOR_MINOR))
-		: 0;
-}
-
-function recordIdentity(root: string): string | undefined {
-	try {
-		const stats = statSync(join(root, FEATURE_ACTIVATION_FILE), { bigint: true, throwIfNoEntry: false });
-		return stats && `${stats.dev}:${stats.ino}:${stats.mtimeNs}:${stats.size}`;
-	} catch {
-		// unknown is never equal to a confirmed record, so the next repeat syncs again
-		return undefined;
-	}
+	return major >= 1 ? major * 0x10000 + Number(match[2]) : 0;
 }
 
 function unpack(packed: number): string {
 	return `${packed >>> 16}.${packed & 0xffff}`;
 }
 
-const FIRST_GATED = packMajorMinor(FIRST_GATED_VERSION);
+/**
+ * A `rollbackVersion` as one comparable integer, 0 when it is not one. Only a string is read: YAML and JSON
+ * both turn an unquoted `5.10` into the number 5.1, which names another release. A full version counts as its
+ * `major.minor`, since a patch release never introduces a gated feature.
+ */
+export function packRollbackVersion(value: unknown): number {
+	return typeof value === 'string' ? pack(value.match(RELEASE_VERSION)) : 0;
+}
+
 let runningVersion: string = packageJson.version;
-let running = packReleaseVersion(runningVersion);
+let running = packRollbackVersion(runningVersion);
 
 const inherited: InheritedState | undefined = workerData?.featureActivation;
-// One word shared by every thread of the process: the activated version, 0 while it is unknown.
+// One word shared by every thread of the process, so removing the hold reaches all of them at once.
 const live = new Int32Array(inherited?.live ?? new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT));
 let startup: number | undefined = inherited?.startup;
-// The root `startup` and `live` were read from, which is also the only one this process writes.
-let stateRoot: string | undefined;
-let seededRoot: string | undefined;
-// the file this process has put on storage, which a repeat activation need not sync again
-let confirmedRecord: string | undefined;
-let unknownReason: UnknownReason | undefined = inherited?.unknownReason;
+let settingAtStartup: unknown;
 let inheritedResolved: Record<string, boolean> = inherited?.resolved ?? {};
+let settingForTests: { value: unknown } | undefined;
 const features = new Map<string, FeatureEntry>();
-
-function rootPath(): string | undefined {
-	return env.get(CONFIG_PARAMS.ROOTPATH) ?? env.getHdbBasePath();
-}
-
-interface StateFileRead {
-	activated: number;
-	/** `inaccessible`: the file is there and could not be read, so what it holds is not known. */
-	reason?: UnknownReason;
-}
-
-function readStateFile(root: string): StateFileRead {
-	const filePath = join(root, FEATURE_ACTIVATION_FILE);
-	let content: string;
-	try {
-		content = readFileSync(filePath, 'utf8');
-	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { activated: 0, reason: 'missing' };
-		harperLogger.error(`Could not read ${filePath}; version-gated features stay off`, error);
-		return { activated: 0, reason: 'inaccessible' };
-	}
-	const activated = parseStateFile(content);
-	if (activated) return { activated };
-	harperLogger.error(`${filePath} does not hold an activated version; version-gated features stay off`);
-	return { activated: 0, reason: 'unreadable' };
-}
-
-function parseStateFile(content: string): number {
-	try {
-		return packMajorMinor(JSON.parse(content)?.activatedVersion);
-	} catch {
-		return 0;
-	}
-}
-
-function writeStateFile(root: string, activated: number): void {
-	atomicWriteFile(join(root, FEATURE_ACTIVATION_FILE), `${JSON.stringify({ activatedVersion: unpack(activated) })}\n`, {
-		durable: true,
-	});
-}
-
-function setActivated(activated: number): void {
-	Atomics.store(live, 0, activated);
-	unknownReason = undefined;
-}
 
 function load(): void {
 	if (startup !== undefined) return;
-	if (!isMainThread) {
-		// A worker that read the file itself could take a value written after its process started.
-		harperLogger.error('This thread was started without the feature activation state; version-gated features stay off');
-		startup = 0;
-		unknownReason = 'missing';
-		return;
+	let ceiling = HOLD_ALL;
+	if (isMainThread) {
+		// Until a config has been composed nothing is latched, and every check answers held.
+		const composed = settingForTests ?? getComposedRollbackVersion();
+		if (!composed) return;
+		settingAtStartup = composed.value;
+		if (settingAtStartup === undefined || settingAtStartup === null) ceiling = NO_HOLD;
+		else ceiling = packRollbackVersion(settingAtStartup);
+	} else {
+		// Its own config can differ from what the process started with: activate_features may have removed the key.
+		harperLogger.error(
+			`This thread was started without the ${ROLLBACK_VERSION_CONFIG_KEY} state of its process, so it holds every version-gated feature off`
+		);
 	}
-	const root = rootPath();
-	if (!root) return;
-	const { activated, reason } = readStateFile(root);
-	stateRoot = root;
-	startup = activated;
-	unknownReason = reason;
-	Atomics.store(live, 0, activated);
-}
-
-function forgetResolved(): void {
-	for (const entry of features.values()) entry.resolved = undefined;
+	startup = ceiling;
+	Atomics.store(live, 0, ceiling);
 }
 
 /**
  * The feature's explicit setting, or undefined when it has none. A setting that throws or is not a
  * boolean counts as none, so a mistyped value can leave a default in force but can never turn a
- * feature on ahead of activation, or take down the status and startup paths that read it.
+ * held feature on, or take down the status and startup paths that read it.
  */
 function configuredValue(entry: FeatureEntry): boolean | undefined {
 	let configured: unknown;
@@ -205,24 +143,28 @@ function configuredValue(entry: FeatureEntry): boolean | undefined {
 	if (problem && !entry.invalidSettingReported) {
 		entry.invalidSettingReported = true;
 		harperLogger.error(
-			`The setting of gated feature '${entry.name}' ${problem}, so it is ignored and the feature follows activation`
+			`The setting of gated feature '${entry.name}' ${problem}, so it is ignored and the feature follows ${ROLLBACK_VERSION_CONFIG_KEY}`
 		);
 	}
 }
 
 function isEnabled(entry: FeatureEntry): boolean {
 	load();
-	if (!entry.restartRequired) return configuredValue(entry) ?? Atomics.load(live, 0) >= entry.packedVersion;
+	const atStartup = entry.packedVersion <= (startup ?? HOLD_ALL);
+	// The ceiling only rises within a process, so what the startup value permits needs no shared read.
+	if (!entry.restartRequired) {
+		return configuredValue(entry) ?? (atStartup || entry.packedVersion <= Atomics.load(live, 0));
+	}
 	if (entry.resolved !== undefined) return entry.resolved;
 	const resolved = Object.hasOwn(inheritedResolved, entry.name)
 		? inheritedResolved[entry.name]
-		: (configuredValue(entry) ?? (startup ?? 0) >= entry.packedVersion);
+		: (configuredValue(entry) ?? atStartup);
 	if (startup !== undefined) entry.resolved = resolved;
 	return resolved;
 }
 
 /**
- * Registers a feature that stays off after an in-place upgrade until the operator activates.
+ * Registers a feature that `rollbackVersion` holds off when it names a version before the feature's.
  * Call it at module load, on every thread, from a module that loads at startup: status and the
  * activation response list what the answering thread has registered.
  */
@@ -232,11 +174,13 @@ export function registerGatedFeature(definition: GatedFeatureDefinition): GatedF
 		throw new TypeError(`A gated feature needs a name of letters and digits, not '${name}'`);
 	}
 	if (features.has(name)) throw new Error(`Gated feature '${name}' is already registered`);
-	const packedVersion = packMajorMinor(version);
-	if (packedVersion < FIRST_GATED) {
-		throw new RangeError(
-			`Gated feature '${name}' needs a major.minor version of ${FIRST_GATED_VERSION} or later, not '${version}'`
-		);
+	const packedVersion = typeof version === 'string' ? pack(version.match(MAJOR_MINOR)) : 0;
+	if (!packedVersion) {
+		throw new RangeError(`Gated feature '${name}' needs a major.minor version, not '${version}'`);
+	}
+	// Nothing could hold it: a rollbackVersion at or above the running version holds nothing.
+	if (running && packedVersion > running) {
+		throw new RangeError(`Gated feature '${name}' names version ${version}, which is after ${runningVersion}`);
 	}
 	if (typeof description !== 'string' || !description)
 		throw new TypeError(`Gated feature '${name}' needs a description`);
@@ -266,92 +210,24 @@ export function registerGatedFeature(definition: GatedFeatureDefinition): GatedF
 	});
 }
 
-/**
- * The installer's decision, once it has established that no store exists: this process runs with
- * the installed version activated, from before its first database opens. Nothing is written until
- * {@link confirmNewInstall}, so an install that stops early leaves no record an earlier release
- * could install over and a later upgrade mistake for the node's own.
- */
-export function seedNewInstall(root: string): void {
-	seededRoot = root;
-	stateRoot = root;
-	startup = running;
-	setActivated(running);
-	// nothing resolved before the root existed was resolved against this node's state
-	forgetResolved();
-}
-
-/** Records the seeded version, once the install is past every step that can still roll it back. */
-export function confirmNewInstall(root: string): void {
-	if (seededRoot !== root) return;
-	writeStateFile(root, running);
-	confirmedRecord = recordIdentity(root);
-	seededRoot = undefined;
-}
-
-/**
- * First start of a gate-aware build on an existing root: records the version the node is upgrading
- * from, given every version `hdb_info` holds, oldest first. A root that has already been stamped at
- * {@link FIRST_GATED_VERSION} or later lost its file; it stays unknown, because the history cannot
- * say whether the operator had activated.
- */
-export function adoptExistingRoot(recordedVersions: unknown[]): void {
-	if (isMainThread && stateRoot !== rootPath()) {
-		// this runs once the root is settled; anything read earlier was read from somewhere else
-		startup = undefined;
-		forgetResolved();
-	}
-	load();
-	if (!stateRoot) return;
-	const packedVersions = recordedVersions.map(packReleaseVersion);
-	const upgradingFrom = packedVersions.at(-1);
-	if (!upgradingFrom || packedVersions.some((packed) => packed === 0 || packed >= FIRST_GATED)) return;
-	// Nothing has stamped the gate's first release yet. A record found here may be a rename an earlier
-	// start never synced, so it is synced, and an absent one is written.
-	const recorded = Atomics.load(live, 0);
-	if (recorded === 0 && unknownReason !== 'missing') return;
-	try {
-		if (recorded) syncFileToStorageSync(join(stateRoot, FEATURE_ACTIVATION_FILE));
-		else writeStateFile(stateRoot, upgradingFrom);
-	} catch (error) {
-		// The caller stamps the running version next. Stamped without this record, the root could never
-		// be told from one that lost its file, and the only way out of that state closes the rollback.
-		// A first write that landed without its directory sync is removed, so the next start repeats it.
-		if (!recorded) {
-			try {
-				rmSync(join(stateRoot, FEATURE_ACTIVATION_FILE), { force: true });
-			} catch {
-				// the write's own error is the one to report
-			}
-		}
-		(error as Error).message =
-			`Could not record the version this node is upgrading from in ${FEATURE_ACTIVATION_FILE}: ${(error as Error).message}`;
-		throw error;
-	}
-	confirmedRecord = recordIdentity(stateRoot);
-	if (recorded) return;
-	startup = upgradingFrom;
-	setActivated(upgradingFrom);
-}
-
 export function getFeatureActivationWorkerData(): InheritedState {
 	load();
 	const resolved = { ...inheritedResolved };
 	for (const entry of features.values()) {
 		if (entry.restartRequired) resolved[entry.name] = isEnabled(entry);
 	}
-	return { startup: startup ?? 0, live: live.buffer as SharedArrayBuffer, unknownReason, resolved };
+	return { startup: startup ?? HOLD_ALL, live: live.buffer as SharedArrayBuffer, resolved };
 }
 
-function describeFeature(entry: FeatureEntry, activated: number): FeatureStatus {
+function describeFeature(entry: FeatureEntry, ceiling: number): FeatureStatus {
 	const configured = configuredValue(entry);
-	const enabledAfterRestart = configured ?? activated >= entry.packedVersion;
+	const enabledAfterRestart = configured ?? entry.packedVersion <= ceiling;
 	// a live feature is judged against the one value this report captured
 	const enabled = entry.restartRequired ? isEnabled(entry) : enabledAfterRestart;
 	let state: FeatureState;
 	if (enabledAfterRestart !== enabled) state = 'restart-pending';
 	else if (configured !== undefined) state = 'configured';
-	else state = enabled ? 'active' : 'waiting';
+	else state = enabled ? 'active' : 'held';
 	return {
 		name: entry.name,
 		version: entry.version,
@@ -362,145 +238,195 @@ function describeFeature(entry: FeatureEntry, activated: number): FeatureStatus 
 	};
 }
 
+function describeCeiling(ceiling: number): string | null {
+	if (ceiling === NO_HOLD) return null;
+	return ceiling === HOLD_ALL ? 'invalid' : unpack(ceiling);
+}
+
 export function getFeatureActivationStatus(): FeatureActivationStatus {
 	load();
-	const activated = Atomics.load(live, 0);
-	const status: FeatureActivationStatus = {
+	// From the shared word, so a thread that inherited a hold reports none once another thread has removed it.
+	const ceiling = Atomics.load(live, 0);
+	return {
 		runningVersion,
-		activatedVersion: activated ? unpack(activated) : null,
-		features: Array.from(features.values(), (entry) => describeFeature(entry, activated)),
+		rollbackVersion: describeCeiling(ceiling),
+		features: Array.from(features.values(), (entry) => describeFeature(entry, ceiling)),
 	};
-	if (!activated) status.unknownReason = unknownReason ?? 'missing';
-	return status;
 }
 
 export function featureActivationNeedsRestart(status = getFeatureActivationStatus()): boolean {
 	return status.features.some(({ state }) => state === 'restart-pending');
 }
 
-export function logWaitingFeatures(): void {
-	const { activatedVersion, unknownReason: reason, features: statuses } = getFeatureActivationStatus();
-	const waiting = statuses.filter(({ state }) => state === 'waiting').map(({ name }) => name);
-	if (waiting.length === 0) return;
-	const remedy = `Run the ${OPERATIONS_ENUM.ACTIVATE_FEATURES} operation to turn them on; a version before ${runningVersion} may not read what they write.`;
-	if (activatedVersion === null) {
+// Never the value of a map or list: a mis-indented block under the key can hold credentials.
+function describeSetting(value: unknown): string {
+	if (typeof value === 'string') return JSON.stringify(value.length > 32 ? `${value.slice(0, 32)}...` : value);
+	if (typeof value === 'number' || typeof value === 'boolean') return `the ${typeof value} ${value}`;
+	return Array.isArray(value) ? 'a list' : 'a map';
+}
+
+function isPreviousMinorOrLater(ceiling: number): boolean {
+	const major = ceiling >>> 16;
+	const runningMajor = running >>> 16;
+	const runningMinor = running & 0xffff;
+	if (major === runningMajor) return (ceiling & 0xffff) >= runningMinor - 1;
+	// which minor was the last of the major before cannot be known here
+	return major > runningMajor || (major === runningMajor - 1 && runningMinor === 0);
+}
+
+/** Says at each start, while `rollbackVersion` is set, what it is holding off. */
+export function logRollbackHold(): void {
+	const { rollbackVersion, features: statuses } = getFeatureActivationStatus();
+	if (rollbackVersion === null) return;
+	const held = statuses.filter(({ state }) => state === 'held').map(({ name }) => name);
+	const remove = `run the ${OPERATIONS_ENUM.ACTIVATE_FEATURES} operation to remove it`;
+	if (rollbackVersion === 'invalid') {
 		harperLogger.error(
-			`The activated feature version of this node is unknown (${FEATURE_ACTIVATION_FILE} is ${reason}), so ${waiting.length} feature(s) stay off: ${waiting.join(', ')}. ${
-				reason === 'inaccessible'
-					? `Restore access to the file, or replace it with ${PRODUCT_NAME} stopped; it may record a later version, so ${OPERATIONS_ENUM.ACTIVATE_FEATURES} will not write over it.`
-					: remedy
-			}`
+			`${ROLLBACK_VERSION_CONFIG_KEY} is ${describeSetting(settingAtStartup)}, not a quoted major.minor version such as '5.4', so every version-gated feature is held off${
+				held.length > 0 ? `: ${held.join(', ')}` : ''
+			}. Correct it and restart ${PRODUCT_NAME}, or ${remove}.`
 		);
-	} else {
+		return;
+	}
+	const ceiling = packRollbackVersion(rollbackVersion);
+	if (running && ceiling >= running) {
 		harperLogger.notify(
-			`${waiting.length} feature(s) of ${runningVersion} are waiting on activation (activated version ${activatedVersion}): ${waiting.join(', ')}. ${remedy}`
+			`${ROLLBACK_VERSION_CONFIG_KEY} is ${rollbackVersion}, which is not before the running version ${runningVersion}, so it holds no feature off. Delete it, or ${remove}.`
+		);
+		return;
+	}
+	harperLogger.notify(
+		held.length > 0
+			? `${ROLLBACK_VERSION_CONFIG_KEY} ${rollbackVersion} is holding ${held.length} feature(s) of ${runningVersion} off: ${held.join(', ')}. To turn them on, ${remove}; ${rollbackVersion} may not read what they write.`
+			: `${ROLLBACK_VERSION_CONFIG_KEY} is ${rollbackVersion}; no feature of ${runningVersion} is held off by it.`
+	);
+	if (running && !isPreviousMinorOrLater(ceiling)) {
+		harperLogger.warn(
+			`${ROLLBACK_VERSION_CONFIG_KEY} ${rollbackVersion} is more than one minor version before ${runningVersion}. Only a rollback to the previous minor version is tested.`
 		);
 	}
 }
 
+function readSettingInFile(configFilePath: string) {
+	let configDoc;
+	try {
+		configDoc = parseYamlDoc(configFilePath);
+	} catch (error) {
+		harperLogger.error(`Could not read ${configFilePath}`, error);
+	}
+	if (!configDoc || configDoc.errors?.length > 0) {
+		if (configDoc) harperLogger.error(`${configFilePath} does not parse: ${configDoc.errors}`);
+		throw new ServerError('The configuration file could not be read, so nothing was changed; see the log');
+	}
+	const value = configDoc.get(ROLLBACK_VERSION_CONFIG_KEY);
+	return { configDoc, present: value !== undefined && value !== null };
+}
+
+interface ActivationResponse {
+	message: string;
+	runningVersion: string;
+	activated: FeatureStatus[];
+	restartRequired: string[];
+}
+
+function activationResponse(message: string, activated: FeatureStatus[] = []): ActivationResponse {
+	return {
+		message,
+		runningVersion,
+		activated,
+		restartRequired: activated.filter(({ state }) => state === 'restart-pending').map(({ name }) => name),
+	};
+}
+
 /**
- * The `activate_features` operation: raises this node's activated version to the running version.
- * It runs on the main thread (`chooseOperation` forwards it), so the read, the durable write and the
- * publication to every thread are one step with one writer.
+ * The `activate_features` operation: removes `rollbackVersion` from the configuration file, then from the
+ * running process. It runs on the main thread (`chooseOperation` forwards it) and under the lock every
+ * writer of that file holds, so the read, the durable write and the publication to every thread are one step.
  */
-export function activateFeatures(request: { hdb_user?: { username?: string } } = {}) {
+export async function activateFeatures(
+	request: { hdb_user?: { username?: string } } = {}
+): Promise<ActivationResponse> {
 	if (!isMainThread) {
 		throw new ServerError(
 			`${OPERATIONS_ENUM.ACTIVATE_FEATURES} runs on the main thread, which this thread did not reach`
 		);
 	}
 	load();
-	if (!stateRoot || !running) {
-		throw new ServerError(`${OPERATIONS_ENUM.ACTIVATE_FEATURES} needs an installed root and a release version`);
+	if (startup === undefined) {
+		throw new ServerError(`${OPERATIONS_ENUM.ACTIVATE_FEATURES} needs an installed ${PRODUCT_NAME}`);
 	}
-	const previous = Atomics.load(live, 0);
-	// The file, not this process's value, decides whether there is something to write: an install whose
-	// record could not be written serves as activated with nothing on disk.
-	const recorded = readStateFile(stateRoot);
-	if (recorded.activated > Math.max(previous, running)) {
-		throw new ServerError(
-			`${FEATURE_ACTIVATION_FILE} records ${unpack(recorded.activated)}, above the version this process read and the version it runs, so nothing was changed; restart ${runningVersion} to read it`,
-			409
-		);
+	const notSet = `Nothing to activate: ${ROLLBACK_VERSION_CONFIG_KEY} is not set`;
+	const configFilePath = getRootConfigFilePath();
+	// A node with nothing to activate takes no lock, which needs a writable root.
+	if (Atomics.load(live, 0) === NO_HOLD && !readSettingInFile(configFilePath).present) {
+		return activationResponse(notSet);
 	}
-	const target = Math.max(previous, running);
-	const alreadyOn = `Features are already activated through ${unpack(previous)}, but the record could not be confirmed on disk; see the log, then run ${OPERATIONS_ENUM.ACTIVATE_FEATURES} again`;
-	if (recorded.activated < target) {
-		if (recorded.reason === 'inaccessible') {
-			throw new ServerError(
-				`${FEATURE_ACTIVATION_FILE} could not be read, so it may record a later version and nothing was changed; see the log`,
-				503
+	// Imported lazily: the lock's module loads the thread manager, which loads this one.
+	const { withRootConfigPublicationLock } = await import('../components/rootConfigPublication.ts');
+	return withRootConfigPublicationLock(async () => {
+		const ceiling = Atomics.load(live, 0);
+		const { configDoc, present } = readSettingInFile(configFilePath);
+		if (ceiling === NO_HOLD && !present) return activationResponse(notSet);
+		// The env-config state file sits under the root the file itself names, as at boot.
+		const rootPath = configDoc.get('rootPath') ?? env.get(CONFIG_PARAMS.ROOTPATH) ?? env.getHdbBasePath();
+		const owner = envLayerOwning(ROLLBACK_VERSION_CONFIG_KEY, rootPath);
+		if (owner) {
+			throw new ClientError(
+				owner.pending
+					? `A ${ROLLBACK_VERSION_CONFIG_KEY} that ${owner.envVar} set at an earlier start has not been cleared, and the next start would restore it, so nothing was changed. Restart ${PRODUCT_NAME}, then run ${OPERATIONS_ENUM.ACTIVATE_FEATURES} again.`
+					: `${owner.envVar} sets ${ROLLBACK_VERSION_CONFIG_KEY} and would put it back at the next start, so nothing was changed. Remove it from that variable and restart ${PRODUCT_NAME}; if get_status still reports a ${ROLLBACK_VERSION_CONFIG_KEY} then, run ${OPERATIONS_ENUM.ACTIVATE_FEATURES} again.`,
+				409
 			);
 		}
 		try {
-			writeStateFile(stateRoot, target);
+			if (present) {
+				configDoc.delete(ROLLBACK_VERSION_CONFIG_KEY);
+				atomicWriteFile(configFilePath, String(configDoc), { durable: true, ownerOnly: true });
+			} else {
+				// An earlier attempt can have renamed the file in without the directory sync that failed.
+				syncFileToStorageSync(configFilePath);
+			}
 		} catch (error) {
-			harperLogger.error(`Could not write ${FEATURE_ACTIVATION_FILE}`, error);
-			// The rename can land before the directory sync that fails, so only reading the earlier value
-			// back shows that nothing changed.
-			const left = readStateFile(stateRoot);
-			if (previous >= running) throw new ServerError(alreadyOn);
+			harperLogger.error(`Could not remove ${ROLLBACK_VERSION_CONFIG_KEY} from ${configFilePath}`, error);
 			throw new ServerError(
-				left.activated === recorded.activated &&
-					left.reason === recorded.reason &&
-					left.activated > 0 &&
-					left.activated < target
-					? `The activated version could not be recorded, so nothing was activated; see the log, then run ${OPERATIONS_ENUM.ACTIVATE_FEATURES} again`
-					: `The activated version may have been written but could not be confirmed on disk, so the features are not on yet and may turn on at the next start; see the log, then run ${OPERATIONS_ENUM.ACTIVATE_FEATURES} again`
+				`${ROLLBACK_VERSION_CONFIG_KEY} could not be confirmed removed from the configuration file, so the features it holds are still off and may turn on at the next start; see the log, then run ${OPERATIONS_ENUM.ACTIVATE_FEATURES} again`
 			);
 		}
-		confirmedRecord = recordIdentity(stateRoot);
-	} else if (!confirmedRecord || confirmedRecord !== recordIdentity(stateRoot)) {
-		// the record may be a rename an earlier attempt or the install never synced
-		try {
-			syncFileToStorageSync(join(stateRoot, FEATURE_ACTIVATION_FILE));
-		} catch (error) {
-			harperLogger.error(`Could not sync ${FEATURE_ACTIVATION_FILE}`, error);
-			throw new ServerError(
-				previous >= running
-					? alreadyOn
-					: `The activated version is written but could not be confirmed on disk, so the features are not on yet and may turn on at the next start; see the log, then run ${OPERATIONS_ENUM.ACTIVATE_FEATURES} again`
+		if (ceiling === NO_HOLD) {
+			return activationResponse(
+				`Removed ${ROLLBACK_VERSION_CONFIG_KEY} from the configuration file. It was not in force in this process, so no feature changed`
 			);
 		}
-		confirmedRecord = recordIdentity(stateRoot);
-	}
-	if (previous < running) {
-		setActivated(running);
+		Atomics.store(live, 0, NO_HOLD);
+		const activated = Array.from(features.values())
+			.filter((entry) => entry.packedVersion > ceiling && configuredValue(entry) === undefined)
+			.map((entry) => describeFeature(entry, NO_HOLD));
+		const removed = ceiling === HOLD_ALL ? 'an invalid value' : unpack(ceiling);
 		harperLogger.notify(
-			`Features activated through ${unpack(running)} by ${request.hdb_user?.username ?? 'an internal caller'} (was ${previous ? unpack(previous) : 'unknown'})`
+			`${ROLLBACK_VERSION_CONFIG_KEY} (${removed}) removed by ${request.hdb_user?.username ?? 'an internal caller'}; ${activated.length} feature(s) of ${runningVersion} activated`
 		);
-	}
-	const activated = Math.max(previous, running);
-	const raised = Array.from(features.values())
-		.filter(
-			(entry) =>
-				entry.packedVersion > previous && entry.packedVersion <= running && configuredValue(entry) === undefined
-		)
-		.map((entry) => describeFeature(entry, activated));
-	return {
-		message:
-			previous >= running
-				? `Nothing to activate: features are already activated through ${unpack(previous)}`
-				: `Activated features through ${unpack(running)}`,
-		runningVersion,
-		activatedVersion: unpack(activated),
-		previousActivatedVersion: previous ? unpack(previous) : null,
-		activated: raised,
-		restartRequired: raised.filter(({ state }) => state === 'restart-pending').map(({ name }) => name),
-	};
+		return activationResponse(
+			`Removed ${ROLLBACK_VERSION_CONFIG_KEY} (${removed}) and activated ${activated.length} feature(s)`,
+			activated
+		);
+	});
 }
 
-/** Between tests only: the next use reads the root again, optionally as another release. */
-export function resetFeatureActivationForTests(asVersion: string = packageJson.version): void {
+/**
+ * Between tests only: the next use reads the setting again, optionally as another release. A second
+ * argument stands in for the composed configuration's `rollbackVersion`, `undefined` for none.
+ */
+export function resetFeatureActivationForTests(
+	asVersion: string = packageJson.version,
+	...rollbackVersion: [value?: unknown]
+): void {
 	runningVersion = asVersion;
-	running = packReleaseVersion(asVersion);
+	running = packRollbackVersion(asVersion);
 	startup = undefined;
-	stateRoot = undefined;
-	seededRoot = undefined;
-	confirmedRecord = undefined;
-	unknownReason = undefined;
+	settingAtStartup = undefined;
+	settingForTests = rollbackVersion.length > 0 ? { value: rollbackVersion[0] } : undefined;
 	inheritedResolved = {};
-	Atomics.store(live, 0, 0);
+	Atomics.store(live, 0, HOLD_ALL);
 	for (const entry of features.values()) {
 		entry.resolved = undefined;
 		entry.invalidSettingReported = undefined;

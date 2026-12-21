@@ -808,16 +808,17 @@ describe('install storage.engine resolution', () => {
 		assert.strictEqual(env_manager.getConfigOverrides()?.storage_engine, undefined);
 	});
 
-	describe('the activated feature version', () => {
+	describe('version-gated features at the first open of a new root', () => {
 		const {
-			FEATURE_ACTIVATION_FILE,
 			registerGatedFeature,
 			getFeatureActivationStatus,
 			resetFeatureActivationForTests,
 		} = require('#js/upgrade/featureActivation');
 		const { databaseEventsEmitter } = require('#js/resources/databases');
 		const { packageJson } = require('#js/utility/packageUtils');
-		const installedMinor = packageJson.version.split('.').slice(0, 2).join('.');
+		const [major, minor] = packageJson.version.split('.').map(Number);
+		const installedMinor = `${major}.${minor}`;
+		const previousMinor = `${major}.${minor - 1}`;
 		let openTimeFeature;
 
 		beforeEach(() => {
@@ -832,14 +833,14 @@ describe('install storage.engine resolution', () => {
 
 		afterEach(() => {
 			openTimeFeature.unregister();
-			resetFeatureActivationForTests();
 		});
 
-		it('is the installed version from before the first table is created, and recorded once the install cannot roll back', async () => {
-			const stateFile = path.join(tempBaseDir, 'hdb', FEATURE_ACTIVATION_FILE);
+		// after the outer hook has composed the unit root's configuration again
+		after(() => resetFeatureActivationForTests());
+
+		async function installWatchingTables() {
 			const seenAtTableCreation = [];
-			const onTable = () =>
-				seenAtTableCreation.push({ enabled: openTimeFeature.enabled(), recorded: fs.existsSync(stateFile) });
+			const onTable = () => seenAtTableCreation.push(openTimeFeature.enabled());
 			databaseEventsEmitter.on('updateTable', onTable);
 			try {
 				await runInstall();
@@ -847,77 +848,42 @@ describe('install storage.engine resolution', () => {
 				databaseEventsEmitter.off('updateTable', onTable);
 			}
 			assert.ok(seenAtTableCreation.length > 0, 'the install must have created tables while this listened');
-			assert.deepStrictEqual(
-				seenAtTableCreation.filter(({ enabled }) => !enabled),
-				[],
-				'every table was created with the feature already on'
-			);
-			assert.strictEqual(seenAtTableCreation[0].recorded, false, 'no record exists while the install can still fail');
-			assert.deepStrictEqual(JSON.parse(fs.readFileSync(stateFile, 'utf8')), { activatedVersion: installedMinor });
+			return seenAtTableCreation;
+		}
+
+		it('are on from before the first table is created when the install has no rollbackVersion', async () => {
+			const seen = await installWatchingTables();
+
+			assert.ok(!seen.includes(false), 'every table was created with the feature already on');
 			assert.strictEqual(openTimeFeature.enabled(), true, 'the installing process serves with the feature on');
+			assert.strictEqual(getFeatureActivationStatus().rollbackVersion, null);
 		});
 
-		it('is not seeded when the install finds a store an earlier release left behind', async () => {
-			const leftBehind = path.join(tempBaseDir, 'hdb', 'database', 'data');
-			fs.mkdirSync(leftBehind, { recursive: true });
-			fs.writeFileSync(path.join(leftBehind, 'CURRENT'), 'MANIFEST-000001\n');
+		for (const [source, configure] of [
+			['HARPER_SET_CONFIG', () => (process.env.HARPER_SET_CONFIG = JSON.stringify({ rollbackVersion: previousMinor }))],
+			[
+				'an HDB_CONFIG template',
+				() => {
+					const templatePath = path.join(tempBaseDir, 'template-harper-config.yaml');
+					fs.writeFileSync(templatePath, `rollbackVersion: '${previousMinor}'\n`, 'utf8');
+					process.env.HDB_CONFIG = templatePath;
+				},
+			],
+		]) {
+			it(`are held from before the first table is created when ${source} sets rollbackVersion`, async () => {
+				configure();
 
-			const rootPath = await runInstall();
+				const seen = await installWatchingTables();
 
-			assert.strictEqual(fs.existsSync(path.join(rootPath, FEATURE_ACTIVATION_FILE)), false);
-			assert.strictEqual(openTimeFeature.enabled(), false);
-			assert.strictEqual(getFeatureActivationStatus().activatedVersion, null);
-		});
-
-		it('is not seeded when a configured database path already holds a store', async () => {
-			const elsewhere = path.join(tempBaseDir, 'analytics-volume');
-			fs.mkdirSync(path.join(elsewhere, 'analytics'), { recursive: true });
-			fs.writeFileSync(path.join(elsewhere, 'analytics', 'CURRENT'), 'MANIFEST-000001\n');
-			process.env.HARPER_SET_CONFIG = JSON.stringify({ databases: { analytics: { path: elsewhere } } });
-
-			const rootPath = await runInstall();
-
-			assert.strictEqual(fs.existsSync(path.join(rootPath, FEATURE_ACTIVATION_FILE)), false);
-			assert.strictEqual(openTimeFeature.enabled(), false);
-		});
-
-		it('is not seeded over a RocksDB store whose directory is named like an LMDB file', async () => {
-			const leftBehind = path.join(tempBaseDir, 'hdb', 'database', 'archive.MDB');
-			fs.mkdirSync(leftBehind, { recursive: true });
-			fs.writeFileSync(path.join(leftBehind, 'CURRENT'), 'MANIFEST-000001\n');
-
-			const rootPath = await runInstall();
-
-			assert.strictEqual(fs.existsSync(path.join(rootPath, FEATURE_ACTIVATION_FILE)), false);
-			assert.strictEqual(openTimeFeature.enabled(), false);
-		});
-
-		it('is not seeded when a database directory is a link to a store', async function () {
-			if (process.platform === 'win32') this.skip();
-			const linked = path.join(tempBaseDir, 'linked-store');
-			fs.mkdirSync(linked, { recursive: true });
-			fs.writeFileSync(path.join(linked, 'CURRENT'), 'MANIFEST-000001\n');
-			const storageDir = path.join(tempBaseDir, 'hdb', 'database');
-			fs.mkdirSync(storageDir, { recursive: true });
-			fs.symlinkSync(linked, path.join(storageDir, 'data'));
-
-			const rootPath = await runInstall();
-
-			assert.strictEqual(fs.existsSync(path.join(rootPath, FEATURE_ACTIVATION_FILE)), false);
-		});
-
-		it('is seeded over what is not a store: lost+found, a placeholder file, an empty system directory', async () => {
-			const storageDir = path.join(tempBaseDir, 'hdb', 'database');
-			fs.mkdirSync(path.join(storageDir, 'lost+found'), { recursive: true });
-			fs.writeFileSync(path.join(storageDir, '.keep'), '');
-			fs.mkdirSync(path.join(storageDir, 'system'));
-			fs.mkdirSync(path.join(storageDir, 'logs'));
-			fs.writeFileSync(path.join(storageDir, 'logs', 'app.log'), 'not a store');
-			const rootPath = await runInstall();
-			assert.deepStrictEqual(JSON.parse(fs.readFileSync(path.join(rootPath, FEATURE_ACTIVATION_FILE), 'utf8')), {
-				activatedVersion: installedMinor,
+				assert.ok(!seen.includes(true), 'no table was created with the feature on');
+				assert.strictEqual(openTimeFeature.enabled(), false);
+				assert.strictEqual(getFeatureActivationStatus().rollbackVersion, previousMinor);
+				const installed = YAML.parse(
+					fs.readFileSync(path.join(tempBaseDir, 'hdb', hdbTerms.HARPER_CONFIG_FILE), 'utf8')
+				);
+				assert.strictEqual(installed.rollbackVersion, previousMinor, 'and the installed file carries it');
 			});
-		});
+		}
 	});
 
 	it('honours HARPER_SET_CONFIG={"storage":{"engine":"lmdb"}} during install', async () => {

@@ -159,6 +159,9 @@ function isPlainObject(value: any): value is Record<string, any> {
  */
 const DIRECTIVE_UNION = '$union';
 const SUPPORTED_DIRECTIVES = [DIRECTIVE_UNION];
+// Carried whole, whatever a layer puts there: the reader of this path holds on any value it cannot read, so a
+// map, an empty object or a malformed directive has to reach it instead of being split, dropped or thrown on.
+const OPAQUE_LEAF_PATHS: ReadonlySet<string> = new Set([hdbTerms.ROLLBACK_VERSION_CONFIG_KEY]);
 
 /**
  * True if value is a plain object carrying a supported directive key. Detection is
@@ -243,7 +246,7 @@ function unionArrays(current: any, items: any[]): any[] {
  * path. Plain leaves overwrite (default); directive leaves compose against current.
  */
 function resolveLeafValue(currentValue: any, leafValue: any, path: string): any {
-	if (isDirectiveObject(leafValue)) {
+	if (isDirectiveObject(leafValue) && !OPAQUE_LEAF_PATHS.has(path)) {
 		return unionArrays(currentValue, parseDirective(leafValue, path).items);
 	}
 	return leafValue;
@@ -361,7 +364,7 @@ export function flattenObject(obj: ConfigObject, prefix = '', warnOnEmptyDrop = 
 		const value = obj[key];
 		const newKey = prefix ? `${prefix}.${key}` : key;
 
-		if (isPlainObject(value) && !isDirectiveObject(value)) {
+		if (isPlainObject(value) && !isDirectiveObject(value) && !OPAQUE_LEAF_PATHS.has(newKey)) {
 			// Recurse for nested objects. An EMPTY object contributes no leaves — that is
 			// load-bearing for removal semantics (`http: {}` in SET_CONFIG means "no
 			// overrides under http", restoring originals) — but it also means a bare
@@ -1097,6 +1100,23 @@ export function envLayerNaming(path: string): string | undefined {
 		} catch {
 			// Malformed env config is reported by config loading itself.
 		}
+	}
+	return undefined;
+}
+
+/**
+ * The config env var that would put `path` back after it is removed from the config file: one this process was
+ * started with, or (`pending`) one whose removal an earlier start could not persist, so the state file still
+ * attributes the path to it and the next start restores what the file held before.
+ */
+export function envLayerOwning(path: string, rootPath: string): { envVar: string; pending: boolean } | undefined {
+	const named = envLayerNaming(path);
+	if (named) return { envVar: named, pending: false };
+	const { sources } = loadConfigState(rootPath);
+	for (const tracked of Object.keys(sources)) {
+		const source = sources[tracked];
+		if (source === 'user' || source === 'default') continue;
+		if (tracked === path || tracked.startsWith(`${path}.`)) return { envVar: source, pending: true };
 	}
 	return undefined;
 }
