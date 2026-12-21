@@ -64,14 +64,11 @@ export function readBound(value: unknown, attribute: ReadAttribute | undefined, 
 			// the residual equates a string with itself and with every number its reading equals
 			const n = typeof value === 'string' ? stringToNumber(value) : Number.NaN;
 			if (n !== n) return [{ comparator, value }];
-			const seeks: Seek[] = [
+			if (isAmbiguousKey(n)) return WITHHELD;
+			return [
 				{ comparator, value },
 				{ comparator, value: n },
 			];
-			// a double cannot hold the integer, which a stored bigint can
-			if (Number.isFinite(n) && !Number.isSafeInteger(n) && isBigintSpelling(value as string))
-				seeks.push({ comparator, value: BigInt((value as string).trim()) });
-			return seeks;
 		}
 	}
 	return [{ comparator, value }];
@@ -143,7 +140,14 @@ interface End {
  * against an unquoted bound is read as the index orders it (after every number), not by its number. ISO date text
  * bounds numbers (and Dates) by its epoch, as `autoCast` read it, where the residual orders every number below it.
  */
+// Beyond 2^53 a double is the key of several integers, and a stored bigint near it can sort on either side of it,
+// so the index cannot select what the residual's exact comparison does.
+function isAmbiguousKey(n: number): boolean {
+	return Number.isInteger(n) && Number.isFinite(n) && !Number.isSafeInteger(n);
+}
+
 function readMixedRange(bounds: Bound[]): BoundReading {
+	if (bounds.some(([value]) => typeof value === 'string' && isAmbiguousKey(stringToNumber(value)))) return WITHHELD;
 	const seeks = booleanSeeks(bounds) ?? [];
 	let numberLow: End = { value: -Infinity, inclusive: true };
 	let numberHigh: End = { value: Infinity, inclusive: true };

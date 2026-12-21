@@ -213,6 +213,29 @@ describe('SQL v2 reads a pushed literal as SQL, not as URL text', function () {
 		}
 	});
 
+	it('leaves a quoted integer beyond 2^53 on an untyped column to the residual', async () => {
+		const Big = table({
+			table: 'SqlPushdownLiteralBig',
+			database: 'test',
+			attributes: [
+				{ name: 'id', isPrimaryKey: true },
+				{ name: 'grp', indexed: true },
+				{ name: 'v', indexed: true },
+			],
+		});
+		await Big.put({ id: 1, grp: 'g', v: 9007199254740992n });
+		await Big.put({ id: 2, grp: 'g', v: 9007199254740993n });
+		await Big.put({ id: 3, grp: 'g', v: '9007199254740993' });
+		const big = async (where) =>
+			ids(await sql(`SELECT id FROM test.SqlPushdownLiteralBig WHERE grp = 'g' AND ${where}`));
+		assert.deepStrictEqual(await big(`v = '9007199254740993'`), [2, 3]);
+		assert.deepStrictEqual(await big(`v > '9007199254740992'`), [2, 3]);
+		await assert.rejects(sql(`SELECT id FROM test.SqlPushdownLiteralBig WHERE v = '9007199254740993'`), {
+			name: 'EngineRuntimeError',
+			statusCode: 400,
+		});
+	});
+
 	it('reads the text of the status a reading returns as text', async () => {
 		for (const literal of ["'withheld'", "'refused'"])
 			for (const type of ['Int', 'Any'])
