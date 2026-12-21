@@ -63,6 +63,8 @@ interface ExtractStreamOptions {
 	allowMissingManifest?: boolean;
 	/** Writer for a file already created exclusively; replaceable to simulate a failing device. */
 	createWriteStream?: (handle: FileHandle) => Writable;
+	/** Kept current with the archive bytes read, for a caller that samples progress. */
+	progress?: { archiveBytes: number };
 }
 
 interface ExtractStreamResult {
@@ -127,6 +129,7 @@ export async function extractArchiveStream(
 		transform(chunk: Buffer, _encoding, callback) {
 			hash.update(chunk);
 			result.archiveBytes += chunk.length;
+			if (options.progress) options.progress.archiveBytes = result.archiveBytes;
 			callback(null, chunk);
 		},
 	});

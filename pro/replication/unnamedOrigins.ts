@@ -1,4 +1,5 @@
-const PREFIX = 'unnamed-origin-';
+export const UNNAMED_ORIGIN_PREFIX = 'unnamed-origin-';
+const PREFIX = UNNAMED_ORIGIN_PREFIX;
 
 function escapeNodeName(nodeName: string): string {
 	return nodeName.replace(

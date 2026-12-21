@@ -52,6 +52,7 @@ export type ParentToChild =
 export type ChildToParent =
 	| { type: 'ready'; pid: number }
 	| { type: 'destroying' }
+	| { type: 'step'; step: string; done?: number }
 	| { type: 'refused'; reason: 'busy' | 'target-busy' }
 	| { type: 'result'; result: any }
 	| { type: 'error'; name?: string; message: string; statusCode?: number; phase?: string; cause?: string };
@@ -62,6 +63,8 @@ export interface RestoreChildOptions {
 	/** When set, the child re-reads the receipt and proceeds only if it still names this attempt. */
 	receipt?: ReceiptAuthorization;
 	timeoutMs?: number;
+	/** The step the child is on, and how many items of it are done where it counts them. */
+	onStep?: (step: string, done?: number) => void;
 	/** How long a child that has reported may take to exit before it is killed. */
 	exitGraceMs?: number;
 	heapMb?: number;
@@ -312,7 +315,12 @@ export function runRestoreChild<T = any>(
 				if (message?.type === 'ready' || message?.type === 'destroying') kill();
 				return;
 			}
-			if (message?.type === 'ready') {
+			if (message?.type === 'step') {
+				// progress is advisory: an observer that fails must not touch the restore
+				try {
+					Promise.resolve(options.onStep?.(message.step, message.done)).catch(() => {});
+				} catch {}
+			} else if (message?.type === 'ready') {
 				const authorize: ParentToChild = { type: 'authorize', command, args, receipt: options.receipt };
 				child.send(authorize);
 			} else if (message?.type === 'destroying') {

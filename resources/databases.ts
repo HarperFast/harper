@@ -2074,6 +2074,15 @@ function catalogPrimary({ primary, attributes }: CatalogTable): any {
 	return primary ?? attributes.find((attribute) => attribute.isPrimaryKey);
 }
 
+export function nonReplicatingCatalogTables(attributesDbi: any): string[] {
+	const names: string[] = [];
+	for (const [tableName, tableDef] of collectCatalogTables(attributesDbi)) {
+		if ((tableDef.tombstone ?? tableDef.primary)?.dropping) continue;
+		if (catalogPrimary(tableDef)?.replicate === false) names.push(tableName);
+	}
+	return names;
+}
+
 /**
  * Every column family `initStores` opens for this catalogue, by the same rules it opens them with:
  * a table mid-drop or without a primary-key row is never loaded, and only indexed attributes have a
@@ -2113,7 +2122,7 @@ interface InitStoresOptions {
 	openedStores?: StoreOwner;
 }
 
-function openCatalogStore(rootStore: RootDatabaseKind, openedStores?: StoreOwner) {
+export function openCatalogStore(rootStore: RootDatabaseKind, openedStores?: StoreOwner) {
 	let attributesDbi = rootStore.dbisDb;
 	if (!attributesDbi) {
 		const internalDbiInit = createOpenDBIObject(false);
@@ -3277,6 +3286,12 @@ export function resolveDatabaseStorageRoot(databaseName: string, tableName?: str
  */
 export function resolveDatabasePath(databaseName: string): string {
 	return join(resolveDatabaseStorageRoot(databaseName), databaseName);
+}
+
+/** Whether a database has storage on disk, loaded on this thread or not (RocksDB directory or LMDB file). */
+export function databaseStorageExists(databaseName: string): boolean {
+	const databasePath = resolveDatabasePath(databaseName);
+	return existsSync(databasePath) || existsSync(databasePath + '.mdb');
 }
 
 /**

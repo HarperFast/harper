@@ -141,6 +141,7 @@ import {
 	readOriginStateEpoch,
 	resumeBoundary,
 	validateCheckpoint,
+	wholeByCopyCurrent,
 	withReplacedGeneration,
 	type CertifiedFloors,
 	type MemberBoundary,
@@ -261,6 +262,7 @@ import {
 	getDatabaseGeneration,
 	auditHistoryAbortMarked,
 	type AuditRecord,
+	revokeOwnLogWhole,
 } from './auditStore.ts';
 import { abortMarkersEnabled } from './transactionLogAbortMarkers.ts';
 import {
@@ -434,6 +436,8 @@ type SourceTxnStream = {
 	lastSequenceId: number | undefined;
 	failure?: { error: unknown; position: number | undefined; event: any };
 	held?: boolean;
+	/** From the first event of a frame its source holds open: told once the frame can no longer commit. */
+	onAbandoned?: () => void;
 };
 type SourceFill = {
 	source: unknown;
@@ -2669,6 +2673,7 @@ export function makeTable(options): TableResourceClass {
 	const tableRootPath = tableRootStore.path;
 	registerResidencyRoot(databaseName, tableRootStore, !!options.residency);
 	let { expirationMS: expirationMs, evictionMS: evictionMs, audit, trackDeletes } = options;
+	if (!audit) revokeOwnLogWhole(tableRootStore);
 	const isRocksDB = primaryStore instanceof RocksDatabase;
 	let residencyPolicy: Readonly<ResidencyPolicy> | undefined =
 		options.residency && normalizeResidencyPolicy(options.residency);
@@ -4032,10 +4037,11 @@ export function makeTable(options): TableResourceClass {
 							const originFloorRevocations: (number | [number, string?])[] | undefined = certifyingStream
 								? event.originFloorRevocations
 								: undefined;
-							// `[id, certifiedFrom, partialHistory, hole, generation?, fullCoverage?]`: a mark derived under one origin
-							// generation says nothing about another, so a generation it names must be the row's
-							const originRouteStates: [number, number | undefined, boolean, boolean, string?, boolean?][] | undefined =
-								certifyingStream ? event.originRouteStates : undefined;
+							// `[id, certifiedFrom, partialHistory, hole, generation?, fullCoverage?, answeredWhole?, copiedWhole?]`: a
+							// mark derived under one origin generation says nothing about another, so a generation it names must be the row's
+							const originRouteStates:
+								| [number, number | undefined, boolean, boolean, string?, boolean?, boolean?, (string | false)?][]
+								| undefined = certifyingStream ? event.originRouteStates : undefined;
 							let qualifiersChanged = false;
 							// the key for tracking the sequence ids and txn times received from this node
 							const seqKey = [Symbol.for('seq'), event.remoteNodeIds[0]];
@@ -4181,17 +4187,40 @@ export function makeTable(options): TableResourceClass {
 									hole,
 									generation,
 									fullCoverage,
+									answeredWhole,
+									copiedWhole,
 								] of originRouteStates) {
 									// a mark for a generation the route has not certified is ignored, so it must not add the origin
-									const nodeState =
+									let nodeState =
 										generation === undefined
 											? nodeStateIn(nodeStates, nodeId)
 											: nodeStates.find((existingNode) => existingNode.id === nodeId);
+									// the origin itself replays its whole log of this generation to a route that holds nothing of it,
+									// before any floor names the generation
+									if (
+										answeredWhole === true &&
+										certifiedFrom === 0 &&
+										typeof generation === 'string' &&
+										nodeId === event.remoteNodeIds[0] &&
+										holdsNothingOfOrigin(nodeState)
+									) {
+										nodeState ??= nodeStateIn(nodeStates, nodeId);
+										nodeState.originGeneration = generation;
+										qualifiersChanged = true;
+									}
 									if (
 										generation !== undefined &&
 										(nodeState?.originGeneration ?? nodeState?.lastGeneration) !== generation
 									)
 										continue;
+									// only the origin's own copy holds every row it has of itself; the mark names the generation it held
+									if (copiedWhole !== undefined && nodeId === event.remoteNodeIds[0]) {
+										const wholeByCopy = typeof copiedWhole === 'string' ? copiedWhole : undefined;
+										if (wholeByCopyCurrent(nodeState.wholeByCopy, existingSeq?.seqId) !== wholeByCopy) {
+											nodeState.wholeByCopy = wholeByCopy;
+											qualifiersChanged = true;
+										}
+									}
 									if (
 										typeof certifiedFrom === 'number' &&
 										Number.isFinite(certifiedFrom) &&
@@ -4243,6 +4272,15 @@ export function makeTable(options): TableResourceClass {
 								new Date(event.localTime),
 								event.remoteNodeIds
 							);
+							// the mark moves with the row, so one an earlier build carried through its own write reads as stale
+							const routeNode = nodeStates.find((existingNode) => existingNode.id === event.remoteNodeIds[0]);
+							if (routeNode?.wholeByCopy !== undefined) {
+								const mark =
+									typeof routeNode.wholeByCopy === 'string'
+										? routeNode.wholeByCopy
+										: wholeByCopyCurrent(routeNode.wholeByCopy, existingSeq?.seqId);
+								routeNode.wholeByCopy = mark === undefined ? undefined : [mark, seqId];
+							}
 							const seqRecord = { seqId, nodes: nodeStates };
 							// On RocksDB `put` is aliased to `putSync` (see openRocksDatabase), so writing
 							// the cursor directly absorbs RocksDB write-stall back-pressure on the event
@@ -4293,6 +4331,14 @@ export function makeTable(options): TableResourceClass {
 						};
 						const defaultStream: SourceTxnStream = { txn: undefined, lastSequenceId: undefined };
 						let taggedStreams: WeakMap<object, SourceTxnStream> | undefined;
+						let abandonable: Set<SourceTxnStream> | undefined;
+						const abortSourceTxn = async (txn) => {
+							txn.sourceAborted = true;
+							txn.abortSource(new Error('Source connection ended mid-transaction'));
+							try {
+								await txn.committed;
+							} catch {}
+						};
 						// we listen for events by iterating through the async iterator provided by the subscription
 						for await (const event of subscription) {
 							const txnStreamKey = event?.txnStream;
@@ -4304,6 +4350,10 @@ export function makeTable(options): TableResourceClass {
 								}
 								stream = (taggedStreams ??= new WeakMap()).get(txnStreamKey);
 								if (!stream) taggedStreams.set(txnStreamKey, (stream = { txn: undefined, lastSequenceId: undefined }));
+							}
+							if (event.beginTxn && event.onAbandoned) {
+								stream.onAbandoned = event.onAbandoned;
+								(abandonable ??= new Set()).add(stream);
 							}
 							let txnInProgress = stream.txn;
 							let failureEvent = event;
@@ -4338,13 +4388,7 @@ export function makeTable(options): TableResourceClass {
 								if (event.type === 'abort_txn') {
 									taggedStreams?.delete(txnStreamKey);
 									stream.txn = undefined;
-									if (txnInProgress) {
-										txnInProgress.sourceAborted = true;
-										txnInProgress.abortSource(new Error('Source connection ended mid-transaction'));
-										try {
-											await txnInProgress.committed;
-										} catch {}
-									}
+									if (txnInProgress) await abortSourceTxn(txnInProgress);
 									applied = true;
 									continue;
 								}
@@ -4569,6 +4613,15 @@ export function makeTable(options): TableResourceClass {
 								if (!applied)
 									await notifyReplicatedApplyFailure(databaseName, failureEvent, failurePosition, error, tableName);
 							} finally {
+								// every exit tells the source the frame is done with, committed or not
+								const type = event?.type;
+								if (type === 'end_txn' || type === 'abort_txn') {
+									event.onSettled?.();
+									if (stream.onAbandoned) {
+										stream.onAbandoned = undefined;
+										abandonable!.delete(stream);
+									}
+								}
 								while (pendingApplyFailures) {
 									const notification = pendingApplyFailures;
 									pendingApplyFailures = undefined;
@@ -4576,6 +4629,15 @@ export function makeTable(options): TableResourceClass {
 								}
 							}
 						}
+						// The queue closed mid-frame: a source apply is never aborted for its age, so without this abort the
+						// frame's rows could commit after its source was told they never would.
+						if (abandonable)
+							for (const stream of abandonable) {
+								const txn = stream.txn;
+								stream.txn = undefined;
+								if (txn) await abortSourceTxn(txn);
+								stream.onAbandoned?.();
+							}
 					}
 				} catch (error) {
 					logger.error?.(error);
@@ -18766,6 +18828,20 @@ export function coerceType(value: any, attribute: any, name?: string): any {
 function rejectNaN(value: number) {
 	if (isNaN(value)) throw new SyntaxError(); // will set the message in the catch block with more context
 	return value;
+}
+
+function holdsNothingOfOrigin(nodeState: any): boolean {
+	return (
+		!nodeState ||
+		(nodeState.originGeneration === undefined &&
+			nodeState.lastGeneration === undefined &&
+			nodeState.replacedGenerations === undefined &&
+			nodeState.closedFloor === undefined &&
+			nodeState.certifiedFrom === undefined &&
+			nodeState.floorRevoked === undefined &&
+			nodeState.partialHistory === undefined &&
+			nodeState.hole === undefined)
+	);
 }
 
 /** The seq row's state for `nodeId`, added to `nodeStates` when the row has none. */

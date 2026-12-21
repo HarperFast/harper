@@ -55,6 +55,11 @@ export interface BackupArchiveManifest {
 	created_at: number;
 	/** Provenance, never gated on — `requires` is the gate. Kept separate so it stays that way. */
 	source: BackupArchiveSource;
+	/**
+	 * Only in an archive made for a node joining the cluster: the base copy pass reservations, as `[peerId, pass]`,
+	 * whose pass was dead when the snapshot was taken, so every row it applied is in the archive.
+	 */
+	dead_copy_reservations?: [number, string | number][];
 }
 
 export interface BackupArchiveSource {
@@ -137,11 +142,13 @@ export function buildArchiveManifest({
 	blobs,
 	blobRootCount,
 	roles,
+	deadCopyReservations,
 }: {
 	databaseName: string;
 	blobs: boolean;
 	blobRootCount: number;
 	roles: string[] | null;
+	deadCopyReservations?: [number, string | number][];
 }): BackupArchiveManifest {
 	const requires = ['rocksdb-stream-backup'];
 	if (blobs) requires.push('blob-root-index', 'blob-deflate');
@@ -157,6 +164,7 @@ export function buildArchiveManifest({
 		roles,
 		created_at: Date.now(),
 		source: collectSource(),
+		...(deadCopyReservations ? { dead_copy_reservations: deadCopyReservations } : undefined),
 	};
 }
 
