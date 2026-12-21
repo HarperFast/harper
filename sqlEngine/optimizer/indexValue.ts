@@ -154,7 +154,8 @@ function readMixedRange(bounds: Bound[]): BoundReading {
 	for (const [value, comparator] of bounds) {
 		const lower = comparator === 'gt' || comparator === 'ge';
 		const inclusive = comparator === 'ge' || comparator === 'le';
-		const n = typeof value === 'string' && ISO_DATE.test(value) ? new Date(value).getTime() : numericReading(value);
+		const n =
+			typeof value === 'string' && isDateText(value, bounds) ? new Date(value).getTime() : numericReading(value);
 		if (n === n) {
 			if (lower) numberLow = tighter(numberLow, { value: n, inclusive }, 1);
 			else numberHigh = tighter(numberHigh, { value: n, inclusive }, -1);
@@ -169,6 +170,14 @@ function readMixedRange(bounds: Bound[]): BoundReading {
 	else if (texts && isInterval(textLow, textHigh)) seeks.push(interval(textLow, textHigh));
 	// no key sorts between false and true
 	return seeks.length > 0 ? seeks : [{ comparator: 'gtlt', value: [false, true] }];
+}
+
+const DATE_ONLY = /^\d{4}-[01]\d-[0-3]\d$/;
+
+// ISO date text, or a date-only bound beside one (BETWEEN '2024-01-01T00:00:00Z' AND '2024-06-01')
+function isDateText(value: string, bounds: Bound[]): boolean {
+	if (ISO_DATE.test(value)) return true;
+	return DATE_ONLY.test(value) && bounds.some(([other]) => typeof other === 'string' && ISO_DATE.test(other));
 }
 
 // the end that admits fewer values: for a lower end (`direction` 1) the greater one

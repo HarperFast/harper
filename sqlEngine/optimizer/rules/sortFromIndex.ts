@@ -34,9 +34,11 @@ function rewrite(plan: LogicalPlan): LogicalPlan {
 				const { conditions } = whereToConditions(child.pushedFilter, attributes);
 				if (!column.isPrimaryKey && !conditions.some((c) => conditionUsesIndex(c, attributes, true)))
 					return { ...plan, input: child };
-				// a split range on the sort attribute streams as an ordered union (`orderedUnion`); one elsewhere cannot
-				if (conditions.some((c) => rangeUnionOn(c) !== attribute && holdsRangeUnion(c)))
-					return { ...plan, input: child };
+				// A split range on the sort attribute streams as an ordered union (`orderedUnion`) when it is the scan's
+				// only condition: a more selective sibling must not be forced to follow it. Table.search orders no other
+				// scan holding one.
+				const ordered = conditions.length === 1 && rangeUnionOn(conditions[0]) === attribute;
+				if (!ordered && conditions.some(holdsRangeUnion)) return { ...plan, input: child };
 				return { ...child, pushedSort: [key] };
 			}
 			return { ...plan, input: child };

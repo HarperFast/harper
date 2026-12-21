@@ -70,11 +70,8 @@ async function* executeScan(
 	if (scan.pushedSort && scan.pushedSort.length > 0) {
 		const k = scan.pushedSort[0];
 		const attribute = sortedBy(scan);
-		const union = opts.conditions.findIndex((condition) => rangeUnionOn(condition) === attribute);
-		if (union >= 0) {
-			// it leads, and Table.search keeps the order of its seeks
-			const ordered = orderedUnion(opts.conditions[union] as CompoundCondition, Boolean(k.descending));
-			target.conditions = [ordered, ...opts.conditions.filter((_condition, index) => index !== union)];
+		if (opts.conditions.length === 1 && rangeUnionOn(opts.conditions[0]) === attribute) {
+			target.conditions = [orderedUnion(opts.conditions[0] as CompoundCondition, Boolean(k.descending))];
 			target.enforceExecutionOrder = true;
 		} else if (attribute !== undefined) {
 			target.sort = { attribute, descending: k.descending };

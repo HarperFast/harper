@@ -42,7 +42,11 @@ export interface DirectCondition {
 export interface CompoundCondition {
 	conditions: ConditionNode[];
 	operator: 'and' | 'or';
+	[SPLIT_RANGE]?: boolean;
 }
+
+/** Marks the `or` of seeks `readRange` reads one range on an untyped attribute as. */
+export const SPLIT_RANGE = Symbol('splitRange');
 
 export type ConditionNode = DirectCondition | CompoundCondition;
 
@@ -247,6 +251,36 @@ export function conditionUsesIndex(
 	return false;
 }
 
+/** The column a scan's pushed sort orders it by. */
+export function sortedBy(scan: { pushedSort?: { expr: ExprNode }[] }): string | undefined {
+	const key = scan.pushedSort?.[0]?.expr;
+	return key?.kind === 'column' ? key.name : undefined;
+}
+
+/**
+ * The attribute of the `or` `readRange` splits a quoted range on an untyped attribute into (`SPLIT_RANGE`): its seeks
+ * are disjoint and in key order, which `Table.search` cannot align a sort with, but streams in the order given.
+ */
+export function rangeUnionOn(condition: ConditionNode): string | undefined {
+	if (!('conditions' in condition) || !condition[SPLIT_RANGE]) return undefined;
+	const [first] = condition.conditions;
+	return 'attribute' in first ? first.attribute : undefined;
+}
+
+/** Whether a condition holds such a union anywhere. */
+export function holdsRangeUnion(condition: ConditionNode): boolean {
+	return (
+		rangeUnionOn(condition) !== undefined || ('conditions' in condition && condition.conditions.some(holdsRangeUnion))
+	);
+}
+
+/** The union's seeks as one condition that streams in the order of `sortedBy`'s attribute, ascending or not. */
+export function orderedUnion(condition: CompoundCondition, descending: boolean): CompoundCondition {
+	if (!descending) return condition;
+	const leaves = condition.conditions as DirectCondition[];
+	return { operator: 'or', conditions: leaves.map((leaf) => ({ ...leaf, descending: true })).reverse() };
+}
+
 /**
  * Whether a pushed sort can itself drive an index-ordered scan: its primary key
  * is a single column on the table's PRIMARY KEY. Table.search aligns such a sort
@@ -269,47 +303,6 @@ export function conditionUsesIndex(
  * matches legacy in both directions. Secondary-index sort streaming can be a
  * follow-up once those two divergences are handled.
  */
-/** The column a scan's pushed sort orders it by. */
-export function sortedBy(scan: { pushedSort?: { expr: ExprNode }[] }): string | undefined {
-	const key = scan.pushedSort?.[0]?.expr;
-	return key?.kind === 'column' ? key.name : undefined;
-}
-
-const EQUALITY_COMPARATORS = new Set(['equals', 'ne']);
-
-/**
- * The attribute of an `or` of seeks on one attribute that holds a range, as `readRange` splits a quoted range on an
- * untyped attribute: its seeks are disjoint and in key order, which `Table.search` cannot align a sort with, but
- * streams in the order given (`orderedUnion`).
- */
-export function rangeUnionOn(condition: ConditionNode): string | undefined {
-	if (!('conditions' in condition) || condition.operator !== 'or' || condition.conditions.length === 0)
-		return undefined;
-	const [first] = condition.conditions;
-	const attribute = 'attribute' in first ? first.attribute : undefined;
-	if (attribute === undefined) return undefined;
-	let range = false;
-	for (const leaf of condition.conditions) {
-		if (!('attribute' in leaf) || leaf.attribute !== attribute) return undefined;
-		if (!EQUALITY_COMPARATORS.has(leaf.comparator ?? 'equals')) range = true;
-	}
-	return range ? attribute : undefined;
-}
-
-/** Whether a condition holds such a union anywhere. */
-export function holdsRangeUnion(condition: ConditionNode): boolean {
-	return (
-		rangeUnionOn(condition) !== undefined || ('conditions' in condition && condition.conditions.some(holdsRangeUnion))
-	);
-}
-
-/** The union's seeks as one condition that streams in the order of `sortedBy`'s attribute, ascending or not. */
-export function orderedUnion(condition: CompoundCondition, descending: boolean): CompoundCondition {
-	if (!descending) return condition;
-	const leaves = condition.conditions as DirectCondition[];
-	return { operator: 'or', conditions: leaves.map((leaf) => ({ ...leaf, descending: true })).reverse() };
-}
-
 export function sortDrivesIndex(
 	pushedSort: { expr: ExprNode }[] | undefined,
 	attributes: IndexedAttribute[] | undefined
@@ -485,6 +478,11 @@ function seeksOf(reading: BoundReading): Seek[] | undefined {
 	return reading === WITHHELD || reading === REFUSED ? undefined : reading;
 }
 
+function splitRange(attribute: string, seeks: Seek[]): ConditionNode {
+	const leaves = seekLeaves(attribute, seeks);
+	return leaves.length === 1 ? leaves[0] : { conditions: leaves, operator: 'or', [SPLIT_RANGE]: true };
+}
+
 function seekLeaves(attribute: string, seeks: Seek[]): DirectCondition[] {
 	return seeks.map(({ comparator, value }) => ({ attribute, comparator, value }));
 }
@@ -513,13 +511,16 @@ function convertLeaf(expr: ExprNode, attributes: IndexedAttribute[] | undefined)
 				conditions.push({ attribute, comparator: 'ne', value: null });
 				return { conditions, operator: 'and' };
 			}
-			const branches =
-				comparator === 'equals' ? equalityBranches(attribute, colLit.value, seeks) : seekLeaves(attribute, seeks);
-			return branches.length > 1 ? { conditions: branches, operator: 'or' } : branches[0];
+			if (comparator === 'equals') {
+				const branches = equalityBranches(attribute, colLit.value, seeks);
+				return branches.length > 1 ? { conditions: branches, operator: 'or' } : branches[0];
+			}
+			return splitRange(attribute, seeks);
 		}
 		case 'in': {
 			if (expr.expr.kind !== 'column') return undefined;
 			if (!Array.isArray(expr.list)) return undefined;
+			if (expr.list.length === 0) return undefined;
 			const attribute = expr.expr.name;
 			const info = findAttribute(attribute, attributes);
 			const comparator = expr.negated ? 'ne' : 'equals';
@@ -567,8 +568,7 @@ function convertLeaf(expr: ExprNode, attributes: IndexedAttribute[] | undefined)
 				)
 			);
 			if (!seeks) return undefined;
-			const leaves = seekLeaves(attribute, seeks);
-			return leaves.length === 1 ? leaves[0] : { conditions: leaves, operator: 'or' };
+			return splitRange(attribute, seeks);
 		}
 		case 'like': {
 			if (expr.expr.kind !== 'column') return undefined;

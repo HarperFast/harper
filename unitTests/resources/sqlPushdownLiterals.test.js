@@ -170,6 +170,28 @@ describe('SQL v2 reads a pushed literal as SQL, not as URL text', function () {
 			for (const range of [`> '20'`, `< '20'`, `>= '0'`, `BETWEEN '05' AND '30'`]) {
 				const ordered = await sql(`SELECT id FROM test.SqlPushdownLiteralAny WHERE vi ${range} ORDER BY vi`, engine);
 				assert.deepStrictEqual(ids(ordered), await mirror('Any', range), range);
+				// the index's order: booleans, numbers, then strings as text
+				const kind = (value) => (typeof value === 'boolean' ? 0 : typeof value === 'number' ? 1 : 2);
+				const expected = ROWS.Any.map((value, index) => ({ id: index + 1, value }))
+					.filter(({ id }) => ids(ordered).includes(id))
+					.sort((a, b) => kind(a.value) - kind(b.value) || (a.value < b.value ? -1 : a.value > b.value ? 1 : 0));
+				assert.deepStrictEqual(
+					ordered.map((row) => row.id),
+					expected.map(({ id }) => id),
+					`${range} order`
+				);
+			}
+			// as on main, Table.search cannot order a written OR, which 'auto' runs on legacy
+			if (engine === 'auto') {
+				const written = await sql(
+					`SELECT id FROM test.SqlPushdownLiteralInt WHERE vi > 30 OR vi < 10 ORDER BY vi LIMIT 2`,
+					engine
+				);
+				assert.deepStrictEqual(
+					written.map((row) => row.id),
+					[2, 8],
+					`${engine}, a written OR`
+				);
 			}
 			const descending = await sql(
 				`SELECT id FROM test.SqlPushdownLiteralAny WHERE vi < '20' ORDER BY vi DESC LIMIT 3`,
@@ -218,6 +240,7 @@ describe('SQL v2 reads a pushed literal as SQL, not as URL text', function () {
 		assert.deepStrictEqual(await stamped(`at < '2024-01-01T00:00:00Z'`), [1, 3]);
 		assert.deepStrictEqual(await stamped(`at > '2024-01-01T00:00:00Z'`), [2, 4]);
 		assert.deepStrictEqual(await stamped(`at BETWEEN '2023-01-01T00:00:00Z' AND '2024-01-01T00:00:00Z'`), [1, 3]);
+		assert.deepStrictEqual(await stamped(`at BETWEEN '2023-01-01T00:00:00Z' AND '2024-01-01'`), [1, 3]);
 		for (const [predicate, expected] of [
 			[`at < '2024-01-01T00:00:00Z'`, [1, 3]],
 			[`at > '2024-01-01T00:00:00Z'`, [2, 4]],
@@ -226,7 +249,11 @@ describe('SQL v2 reads a pushed literal as SQL, not as URL text', function () {
 				const rows = await sql(
 					`SELECT id FROM test.SqlPushdownLiteralStamped WHERE ${predicate} ORDER BY at ${direction}`
 				);
-				assert.deepStrictEqual(ids(rows), expected, `${predicate} ${direction}`);
+				assert.deepStrictEqual(
+					rows.map((row) => row.id),
+					direction === 'ASC' ? expected : [...expected].reverse(),
+					`${predicate} ${direction}`
+				);
 			}
 		await sql(`DELETE FROM test.SqlPushdownLiteralStamped WHERE at < '2024-01-01T00:00:00Z'`);
 		assert.deepStrictEqual(await stamped(`id > 0`), [2, 4]);

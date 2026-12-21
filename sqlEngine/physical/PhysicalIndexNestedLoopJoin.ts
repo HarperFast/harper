@@ -134,9 +134,11 @@ function probeValues(value: unknown, opts: IndexNLJoinOptions): unknown[] | unde
 	return epoch === undefined ? [value] : [value, epoch];
 }
 
-// a part of a composite primary key: anything but an object
+// what a composite primary key holds: scalars, binary values and nested keys
 function isKeyPart(part: unknown): boolean {
-	return part === null || typeof part !== 'object' || part instanceof Date;
+	if (part === null) return true;
+	if (Array.isArray(part)) return part.every(isKeyPart);
+	return typeof part === 'object' ? ArrayBuffer.isView(part) : part !== undefined;
 }
 
 function epochOf(date: Date): number | undefined {

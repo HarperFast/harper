@@ -63,13 +63,16 @@ export function analyzeJoin(join: LogicalJoin): JoinAnalysis | null {
  */
 export function pickIndexedProbe(analysis: JoinAnalysis): { pair: EquiPair; attribute: string } | null {
 	const attrs = analysis.rightScan.boundTable?.attributes ?? [];
+	let picked: { pair: EquiPair; attribute: string } | null = null;
 	for (const pair of analysis.equiPairs) {
 		if (pair.inner.kind === 'column' && pair.inner.table === analysis.rightAlias) {
 			const attr = attrs.find((a) => a.name === (pair.inner as { name: string }).name);
-			if (attr?.indexed) return { pair, attribute: pair.inner.name };
+			// the primary key first: its store also looks up a composite key, which a secondary index cannot
+			if (attr?.isPrimaryKey) return { pair, attribute: pair.inner.name };
+			if (attr?.indexed) picked ??= { pair, attribute: pair.inner.name };
 		}
 	}
-	return null;
+	return picked;
 }
 
 function asEquiPair(expr: ExprNode, rightAlias: string): EquiPair | null {
