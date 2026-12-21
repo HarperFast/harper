@@ -1182,11 +1182,13 @@ describe('identity providers (#5166)', function () {
 				const response = await handler(request, () => ({ status: 404 }));
 				let text = '';
 				response.body.on('data', (chunk) => (text += chunk));
-				const ended = new Promise((resolve) => response.body.once('end', resolve));
+				let ended = false;
+				response.body.once('end', () => (ended = true));
 				try {
 					Notes.setRowAccess({ read: 'id==$user.id' });
-					await ended;
+					await waitFor(() => ended, { message: 'the event stream outlived the rule change' });
 				} finally {
+					if (!ended) response.body.destroy();
 					Notes.setRowAccess(undefined);
 				}
 				const frames = text
@@ -1227,7 +1229,6 @@ describe('identity providers (#5166)', function () {
 					await waitFor(() => bound, { message: 'the subscription never bound its scope' });
 					Notes.setRowAccess({ read: 'id==$user.id' });
 					release();
-					// refused as it registers, since the scope it bound is the old one; the principal may still read
 					await assert.rejects(
 						opening,
 						(error) => error.code === 'ROW_ACCESS_RULES_CHANGED' && error.statusCode === 409
@@ -1471,7 +1472,7 @@ describe('identity providers (#5166)', function () {
 				noteRowAccessRulesChanged();
 				ping();
 				await waitFor(disconnect, { message: 'no DISCONNECT after the rules changed' });
-				// Administrative action: the principal may still be authorized
+				// Administrative action
 				assert.strictEqual(disconnect().reasonCode, 0x98);
 				assert.match(disconnect().properties?.reasonString ?? '', /@rowAccess rules/);
 			});
@@ -1495,8 +1496,8 @@ describe('identity providers (#5166)', function () {
 					});
 				});
 				after(async () => {
-					Durable.setRowAccess(undefined);
-					await databases.system.hdb_role.put({ ...granted });
+					Durable?.setRowAccess(undefined);
+					if (granted) await databases.system.hdb_role.put({ ...granted });
 				});
 
 				async function subscribed(clientId) {
@@ -1540,6 +1541,75 @@ describe('identity providers (#5166)', function () {
 					await waitFor(disconnect, { message: 'no DISCONNECT after the rules changed' });
 					assert.strictEqual(disconnect().reasonCode, 0x98);
 					assert.strictEqual(await reconnectsClean(client, clientId), true);
+				});
+
+				it('resets it when its role changed too, though the role is what it reports', async () => {
+					const { noteRowAccessRulesChanged } = require('#src/resources/rowAccess');
+					const { _sweepNow } = require('#src/server/liveSubscriptionAuth');
+					applyProviderRows([{ id: 'acme', ...providerDefinition() }], { prefetch: false });
+					const clientId = `idp-durable-${++sequence}`;
+					const client = await subscribed(clientId);
+					const disconnect = () => client.parse().find((packet) => packet.cmd === 'disconnect');
+					const { isCurrentUser } = require('#src/security/user');
+					const { userChangeCount } = require('#src/security/authn/jwtProviders/providerTokens');
+					const changes = userChangeCount();
+					const current = await databases.system.hdb_role.get(APP_ROLE);
+					try {
+						await databases.system.hdb_role.put({
+							...current,
+							permission: { ...current.permission, idp_unused: { tables: {} } },
+						});
+						await waitFor(() => userChangeCount() !== changes && !isCurrentUser(client.session.user), {
+							message: 'the role change was never noticed',
+						});
+						// the role change's recheck leaves the subscription open, so only the packet below notices either change
+						await _sweepNow();
+						noteRowAccessRulesChanged();
+						client.socket.handlers.message(mqttPacket.generate({ cmd: 'pingreq' }, { protocolVersion: 5 }));
+						await waitFor(disconnect, { message: 'no DISCONNECT after the role and rules changed' });
+						assert.strictEqual(disconnect().reasonCode, 0x87);
+						assert.strictEqual(await reconnectsClean(client, clientId), true);
+					} finally {
+						await databases.system.hdb_role.put({ ...current });
+					}
+				});
+
+				it('closes a clean connection whose SUBSCRIBE opened across a rule change', async () => {
+					const { noteRowAccessRulesChanged } = require('#src/resources/rowAccess');
+					applyProviderRows([{ id: 'acme', ...providerDefinition() }], { prefetch: false });
+					const client = await connect({ username: 'acme', password: sign(), clientId: `idp-durable-${++sequence}` });
+					const disconnect = () => client.parse().find((packet) => packet.cmd === 'disconnect');
+					let bound = false;
+					let release;
+					const gate = new Promise((resolve) => (release = resolve));
+					const subscribe = Durable.prototype.subscribe;
+					Durable.prototype.subscribe = async function (query) {
+						const subscription = await subscribe.call(this, query);
+						bound = true;
+						await gate;
+						return subscription;
+					};
+					try {
+						client.socket.handlers.message(
+							mqttPacket.generate(
+								{ cmd: 'subscribe', messageId: 4, subscriptions: [{ topic: 'IdpDurableNotes/#', qos: 0 }] },
+								{ protocolVersion: 5 }
+							)
+						);
+						await waitFor(() => bound, { message: 'the subscription never bound its scope' });
+						noteRowAccessRulesChanged();
+						release();
+						await waitFor(disconnect, { message: 'no DISCONNECT after the rules changed' });
+						assert.strictEqual(disconnect().reasonCode, 0x98);
+						assert.strictEqual(
+							client.parse().find((packet) => packet.cmd === 'suback'),
+							undefined
+						);
+					} finally {
+						Durable.prototype.subscribe = subscribe;
+						release();
+						client.socket.handlers.close?.();
+					}
 				});
 
 				it('resets it when the rule change ends its subscription first', async () => {

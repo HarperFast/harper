@@ -135,6 +135,7 @@ import {
 	admitCheckpoint,
 	bumpOriginStateEpoch,
 	checkpointScope,
+	scopeWithoutRowAccess,
 	encodeCheckpoint,
 	positionBefore,
 	readCopyHistoryStart,
@@ -11435,7 +11436,7 @@ export function makeTable(options): TableResourceClass {
 				readScope === true
 					? undefined
 					: `rowAccess:${createHash('sha256').update(JSON.stringify(readScope)).digest('base64url')}`;
-			const scope = () =>
+			const scope = (withRowScope = true) =>
 				checkpointScope({
 					database: databaseName,
 					table: tableName,
@@ -11445,9 +11446,10 @@ export function makeTable(options): TableResourceClass {
 					rawEvents: request.rawEvents,
 					includeSuperseded: request.includeSuperseded ?? request.rawEvents,
 					onlyChildren: request.onlyChildren,
-					filterKey: rowScopeKey
-						? [request.filterKey, rowScopeKey].filter((key) => key != null).join('|')
-						: request.filterKey,
+					filterKey:
+						rowScopeKey && withRowScope
+							? [request.filterKey, rowScopeKey].filter((key) => key != null).join('|')
+							: request.filterKey,
 				});
 			const portable = request.portablePositions === true;
 			if (
@@ -11485,6 +11487,8 @@ export function makeTable(options): TableResourceClass {
 					);
 				}
 				if (checkpointToken.scope !== scope()) {
+					// the same subscription under another bound row scope: rows the client holds may be outside this one
+					if (scopeWithoutRowAccess(checkpointToken.scope) === scope(false)) throw new RowAccessRulesChangedError();
 					throw new ClientError('The checkpoint was issued for a different subscription scope', 409);
 				}
 				// read before the admission, so a change that lands during it is seen at the first recheck

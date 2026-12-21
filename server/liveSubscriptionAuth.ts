@@ -357,13 +357,14 @@ const REGISTERED_ENTRY = Symbol('liveSubscriptionEntry');
 function untrackOnClose(this: any) {
 	untrack(this[REGISTERED_ENTRY]);
 }
+/** Returns what the teardown returns, so an async one's rejection is caught rather than left unhandled. */
 function endSubscription(subscription: any, error?: Error) {
 	// a queue closed with an error delivers it as its last value, which is how its consumer learns why it ended
-	if (error && subscription.close) subscription.close(error);
+	if (error && subscription.close) return subscription.close(error);
 	// end() removes the subscription from the broadcast loop and closes its iterable queue.
-	else if (subscription.end) subscription.end();
-	else if (subscription.close) subscription.close();
-	else subscription.emit?.('close');
+	if (subscription.end) return subscription.end();
+	if (subscription.close) return subscription.close();
+	return subscription.emit?.('close');
 }
 
 /** Untrack first: a teardown (`revoke`, or ending the subscription) that hangs or fails must not wedge a pass or be re-entered by a later one. */

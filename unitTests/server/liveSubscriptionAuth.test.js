@@ -4,7 +4,7 @@ const testUtils = require('../testUtils.js');
 testUtils.preTestPrep();
 
 const assert = require('node:assert');
-const { AccessViolation } = require('#src/utility/errors/hdbError');
+const { AccessViolation, RowAccessRulesChangedError } = require('#src/utility/errors/hdbError');
 const { EventEmitter } = require('node:events');
 
 // The module reads its interval once at import and the first register() starts a real timer; a
@@ -519,6 +519,40 @@ describe('liveSubscriptionAuth.ts registerLiveSubscription', () => {
 			await _sweepNow();
 
 			assert.strictEqual(calls, 1, 'a rejected revoke is best effort: the registry does not retry it');
+		});
+
+		it('ends one whose recheck reports a rule change with that error, containing an async close that rejects', async () => {
+			const subscription = fakeSubscription();
+			const failure = new Error('close failed');
+			const closedWith = [];
+			let ended = 0;
+			subscription.end = () => ended++;
+			subscription.close = async (error) => {
+				closedWith.push(error);
+				throw failure;
+			};
+			const escaped = [];
+			const onUnhandled = (reason) => escaped.push(reason);
+			process.on('unhandledRejection', onUnhandled);
+			try {
+				register({
+					subscription,
+					username: 'rules-changed-async-close',
+					recheck: async () => {
+						throw new RowAccessRulesChangedError();
+					},
+				});
+				handles.pop();
+				await _sweepNow();
+				await new Promise((resolveTick) => setImmediate(resolveTick));
+				assert.strictEqual(closedWith.length, 1);
+				assert.ok(closedWith[0] instanceof RowAccessRulesChangedError);
+				assert.strictEqual(ended, 0, 'closed with the error rather than ended');
+				assert.strictEqual(_liveSubscriptionCount(), 0);
+				assert.strictEqual(escaped.includes(failure), false, 'the rejected close escaped');
+			} finally {
+				process.off('unhandledRejection', onUnhandled);
+			}
 		});
 
 		it('a never-settling revoke cannot wedge the sweep or block the entries after it', async () => {

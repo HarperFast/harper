@@ -10,6 +10,8 @@ const { compileRowAccess, bindRowAccess, rowAccessPrincipalKey } = require('#src
 const { RequestTarget } = require('#src/resources/RequestTarget');
 const { contextStorage } = require('#src/resources/transaction');
 const { publishedRow } = require('#src/resources/Table');
+const { checkpointScope } = require('#src/resources/subscriptionCheckpoint');
+const { createHash } = require('node:crypto');
 
 const ATTRIBUTES = [
 	{ name: 'id', isPrimaryKey: true },
@@ -842,7 +844,6 @@ describe('@rowAccess (#5166)', () => {
 				// subscription has no recheck to end it
 				await Notes.put('a6', { ownerId: 'alice', shared: false, notes: 'never bob' });
 				await waitFor(() => subscription.closed, { message: 'the subscription outlived its rules' });
-				// typed, so a client can tell it from an ordinary end and read again
 				assert.strictEqual(subscription.closedWith?.code, 'ROW_ACCESS_RULES_CHANGED');
 				assert.strictEqual(subscription.closedWith.statusCode, 409);
 				await Notes.put('a5', { ownerId: 'alice', shared: true, notes: 'no longer shared with bob' });
@@ -887,6 +888,46 @@ describe('@rowAccess (#5166)', () => {
 				await Notes.delete('r1');
 				await Notes.delete('r2');
 			}
+		});
+
+		it('refuses a checkpoint issued under another bound row scope with RowAccessRulesChangedError', async function () {
+			// checkpoints are issued and resumed on RocksDB only
+			if (process.env.HARPER_STORAGE_ENGINE === 'lmdb') this.skip();
+			const digest = (scope) => `rowAccess:${createHash('sha256').update(JSON.stringify(scope)).digest('base64url')}`;
+			const tokenFor = (filterKey, table = Notes.tableName) => ({
+				v: 1,
+				scope: checkpointScope({
+					database: Notes.databaseName,
+					table,
+					tableGeneration: Notes.storageGeneration,
+					target: null,
+					collection: true,
+					filterKey,
+				}),
+				time: 10,
+				overlap: 0,
+				exceptions: {},
+				members: '0'.repeat(64),
+			});
+			const resume = (token) =>
+				Notes.subscribe({ isCollection: true, omitCurrent: true, resume: token }, undefined, { user: bob });
+			const bound = Notes._rowAccessFor({ user: bob }, 'read').scope;
+			// the scope bob binds now passes the scope check, so whatever refuses this token is later
+			await assert.rejects(
+				resume(tokenFor(digest(bound))),
+				(error) => error.code !== 'ROW_ACCESS_RULES_CHANGED' && !/different subscription scope/.test(error.message)
+			);
+			const other = { attribute: 'ownerId', comparator: 'equals', value: 'alice' };
+			for (const filterKey of [digest(other), undefined]) {
+				await assert.rejects(
+					resume(tokenFor(filterKey)),
+					(error) => error.code === 'ROW_ACCESS_RULES_CHANGED' && error.statusCode === 409
+				);
+			}
+			await assert.rejects(
+				resume(tokenFor(digest(bound), 'AnotherTable')),
+				(error) => error.statusCode === 409 && /different subscription scope/.test(error.message)
+			);
 		});
 
 		it('sends a scoped subscriber no event without a row, whatever its eventFilter admits', async () => {

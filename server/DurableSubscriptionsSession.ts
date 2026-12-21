@@ -1544,6 +1544,10 @@ const NO_RESERVED_IDS: Set<number> = new SharedEmptySet<number>();
  * another generation resumes unchecked instead.
  */
 const RESETTING_REFUSALS = new Set(['RESUME_HISTORY_UNAVAILABLE', 'ROW_ACCESS_RULES_CHANGED']);
+/** A refused checkpoint resumes from the topic's scalar position, unless the refusal resets the session. */
+function fallsBackToScalar(error: any): boolean {
+	return (error?.statusCode === 409 || error?.statusCode === 400) && !RESETTING_REFUSALS.has(error.code);
+}
 
 function logKeysPerEntry(topic: string): boolean {
 	const auditStore = resources.getMatch(topic.split('?')[0], 'mqtt')?.Resource?.auditStore;
@@ -1870,7 +1874,7 @@ export class DurableSubscriptionsSession extends SubscriptionsSession {
 						continue;
 					} catch (error) {
 						// a checkpoint for another scope (the table was recreated) resumes from the scalar it kept
-						if (error?.statusCode !== 409 && error?.statusCode !== 400) throw error;
+						if (!fallsBackToScalar(error)) throw error;
 						warn(
 							`Durable session ${this.sessionId} resumes ${topic} from its position; its checkpoint was refused: ${error.message}`
 						);
@@ -2339,7 +2343,7 @@ export class DurableSubscriptionsSession extends SubscriptionsSession {
 				try {
 					started = await this.resumeSubscription(request, needsAck);
 				} catch (error) {
-					if (error?.statusCode !== 409 && error?.statusCode !== 400) throw error;
+					if (!fallsBackToScalar(error)) throw error;
 					// another scope, or LMDB: continue from the scalar the topic kept, as a resume does
 					warn(
 						`Durable session ${this.sessionId} continues ${topic} from its position; its checkpoint was refused: ${error.message}`

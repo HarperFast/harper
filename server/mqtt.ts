@@ -994,14 +994,13 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 		const stale = principalStale();
 		if (!stale) return false;
 		if (!connection.closing) {
-			if (stale === 'principal')
-				closeConnection(Object.assign(new Error('Identity provider changed'), { mqttReasonCode: 0x87 }));
-			else {
-				// positions taken under the old rules would resume past rows the new rules exclude, which nothing removes
-				const error = new RowAccessRulesChangedError();
-				if (session?.reset) session.reset(error);
-				else closeConnection(error);
-			}
+			const error =
+				stale === 'principal'
+					? Object.assign(new Error('Identity provider changed'), { mqttReasonCode: 0x87 })
+					: new RowAccessRulesChangedError();
+			// positions taken under the old rules would resume past rows the new rules exclude, which nothing removes
+			if (rowAccessRulesVersion() !== rulesAtAuthentication && session?.reset) session.reset(error);
+			else closeConnection(error);
 		}
 		return true;
 	}
@@ -1438,6 +1437,8 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 									: 0x8f; // invalid topic indicated
 							if (!grantedSubscription && !subscriberGone()) recordRefusal(MQTT_REASON.TOPIC_INVALID, 'subscribe');
 						} catch (error) {
+							// the rules changed while it opened, which ends the connection as its next packet would
+							if (error instanceof RowAccessRulesChangedError && providerChanged()) break;
 							if (!subscriberGone()) recordRefusal(refusalReasonFor(error), 'subscribe');
 							emitMqttEvent(mqttSettings, 'error', error, socket, subscription, session);
 							if (error.statusCode) {

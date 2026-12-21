@@ -955,6 +955,21 @@ export function admitCheckpoint(
 }
 
 /** Canonical scope identity: what a checkpoint's evaluation guarantee is bound to. */
+// the digest of a bound @rowAccess read scope that a row-scoped subscription adds to the end of its filterKey
+const ROW_ACCESS_SCOPE_KEY = /(?:^|\|)rowAccess:[\w-]+$/;
+/** `scope` without a bound `@rowAccess` read scope's digest, or undefined when it is not a `checkpointScope`. */
+export function scopeWithoutRowAccess(scope: string): string | undefined {
+	let parts: unknown;
+	try {
+		parts = JSON.parse(scope);
+	} catch {
+		return undefined;
+	}
+	if (!Array.isArray(parts) || parts.length !== 9) return undefined;
+	if (typeof parts[8] === 'string') parts[8] = parts[8].replace(ROW_ACCESS_SCOPE_KEY, '') || null;
+	return JSON.stringify(parts);
+}
+
 export function checkpointScope(parts: {
 	database: string;
 	table: string;

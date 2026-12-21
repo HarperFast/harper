@@ -1341,8 +1341,6 @@ function registerLiveSubscriptionForContext(
 				// (authExpiresAt above) and closing are their only revocation besides allowRead. An identity
 				// provider's change ends its principal's subscriptions as it does its requests, and its role is read again.
 				if (user._identityProvider === true) {
-					// the scope its subscription delivers under was bound from the rules it was admitted with
-					if (rowAccessRulesVersion() !== rulesAtAdmission) throw new RowAccessRulesChangedError();
 					providerTokens ??= await import('../security/authn/jwtProviders/providerTokens.ts');
 					const current = providerTokens.currentProviderPrincipal(providerPrincipal);
 					if (!current) return false;
@@ -1384,6 +1382,10 @@ function registerLiveSubscriptionForContext(
 			}
 			// Re-run the same operation-level allowRead that granted the subscription.
 			if (!(await (sharedDecision ? pass.memo(fresh, resourceClass, evaluate) : evaluate(viewer)))) return false;
+			// read after every await: its scope was bound from the rules it was admitted with, and a principal that lost
+			// access is told so rather than to read again
+			if (user._identityProvider === true && rowAccessRulesVersion() !== rulesAtAdmission)
+				throw new RowAccessRulesChangedError();
 			if (admittedAttributes === UNWATCHED_ATTRIBUTES) return true;
 			const current: ReadonlySet<string> | null | undefined = resourceClass._readableAttributes(fresh);
 			if (current !== verifiedAttributes) {
@@ -1408,7 +1410,6 @@ function registerLiveSubscriptionForContext(
 	// Admitted by records that changed before it registered, so the notification for that change may already
 	// have run without it: recheck before any delivery.
 	return handle.verify().then((outcome) => {
-		// a rule change ended it with its own error, which says to read again rather than that access was lost
 		if (outcome === 'revoked')
 			throw subscription.closedWith instanceof RowAccessRulesChangedError
 				? subscription.closedWith
