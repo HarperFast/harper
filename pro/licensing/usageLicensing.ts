@@ -46,7 +46,15 @@ interface LicenseComponentConfig {
 let licenseRegion: string | undefined;
 let licenseConsoleErrorPrinted = false;
 let licenseWarningIntervalId: NodeJS.Timeout | undefined;
+let unlicensedHeaderRefreshIntervalId: NodeJS.Timeout | undefined;
+let startedOnMainThread = false;
+let usageRecording: Promise<void> = Promise.resolve();
 const LICENSE_NAG_PERIOD = 600000; // ten minutes
+const UNLICENSED_HEADER_REFRESH_PERIOD = 60000;
+const UNLICENSED_HEADER: [string, string] = [
+	'X-License-Info',
+	'Unlicensed Harper Pro, this should only be used for educational and development purposes',
+];
 
 /**
  * Main-thread entry point.
@@ -54,11 +62,14 @@ const LICENSE_NAG_PERIOD = 600000; // ten minutes
  * In v5.1+ the operations API only runs on the main thread, so
  * `install_usage_license` and `get_usage_licenses` must register here. The
  * licenses-directory watcher also lives on the main thread so it isn't
- * duplicated per worker.
+ * duplicated per worker. Analytics are aggregated on the main thread only,
+ * so the usage listener registers here too.
  */
 export function startOnMainThread(options: LicenseComponentConfig) {
 	initPublicKey(options.mode);
 	licenseRegion = options.region;
+	// An application whose config names `license` runs this again, and a second listener would record usage twice.
+	if (startedOnMainThread) return;
 
 	server.registerOperation?.({
 		name: 'install_usage_license',
@@ -80,18 +91,40 @@ export function startOnMainThread(options: LicenseComponentConfig) {
 		ignored: (file: string, stats: Stats) => stats?.isFile() && !file.endsWith('.txt'),
 	};
 	watch(licensesPath, watchOptions).on('add', loadLicenseFile);
+
+	onAnalyticsAggregate((analytics: any) => {
+		recordUsage(analytics).catch((error) => logger.error?.('Failed to record usage into license', error));
+	});
+	startedOnMainThread = true;
 }
 
 /**
  * Worker-thread entry point.
  *
- * Per-worker bookkeeping — analytics aggregates fire on the worker that
- * owns the metric, so each worker subscribes here and rolls usage up into
- * the active license.
+ * `universalHeaders` is per-thread, so each worker keeps its own copy of the
+ * unlicensed notice current. Awaited so a worker never answers before its
+ * first check.
  */
-export function start(options: LicenseComponentConfig) {
+export async function start(options: LicenseComponentConfig) {
 	licenseRegion = options.region;
-	onAnalyticsAggregate(recordUsage);
+	await refreshUnlicensedHeader();
+	unlicensedHeaderRefreshIntervalId ??= setInterval(refreshUnlicensedHeader, UNLICENSED_HEADER_REFRESH_PERIOD).unref();
+}
+
+async function refreshUnlicensedHeader() {
+	try {
+		setUnlicensedHeader(!(await isLicensed()));
+	} catch (error) {
+		logger.warn?.('Failed to check for an active usage license', error);
+	}
+}
+
+// `universalHeaders` also carries the configured `http.securityHeaders`, so only this entry is ours to change.
+function setUnlicensedHeader(unlicensed: boolean) {
+	const index = universalHeaders.indexOf(UNLICENSED_HEADER);
+	if (unlicensed) {
+		if (index === -1) universalHeaders.push(UNLICENSED_HEADER);
+	} else if (index !== -1) universalHeaders.splice(index, 1);
 }
 
 async function installUsageLicenseOp(req: InstallLicenseRequest): Promise<string> {
@@ -141,7 +174,8 @@ export async function getActiveLicense(): Promise<UsageLicense | undefined> {
 		sort: { attribute: '__createdtime__' },
 		conditions: [{ attribute: 'expiration', comparator: 'greater_than', value: new Date().toISOString() }],
 	};
-	if (licenseRegion !== undefined) {
+	// the default config sets `license.region: null`
+	if (licenseRegion != null) {
 		licenseQuery.conditions.push({ attribute: 'region', comparator: 'equals', value: licenseRegion });
 	}
 	const results = databases.system.hdb_license?.search(licenseQuery as any);
@@ -158,14 +192,21 @@ export async function isLicensed(): Promise<boolean> {
 	return activeLicense !== undefined;
 }
 
-async function recordUsage(analytics: any) {
+/** Calls run one at a time, so two aggregation periods never pick the same license before either commits. */
+export function recordUsage(analytics: any): Promise<void> {
+	const recording = usageRecording.then(() => recordUsageIntoActiveLicense(analytics));
+	usageRecording = recording.catch(() => {});
+	return recording;
+}
+
+async function recordUsageIntoActiveLicense(analytics: any) {
 	logger.trace?.('Recording usage into license from analytics');
 	const activeLicenseId = (await getActiveLicense())?.id;
 	if (activeLicenseId) {
 		logger.trace?.('Found license to record usage into:', activeLicenseId);
 		const context: any = {};
-		transaction(context, () => {
-			const updatableActiveLicense = databases.system.hdb_license.update(activeLicenseId, context);
+		await transaction(context, async () => {
+			const updatableActiveLicense = await databases.system.hdb_license.update(activeLicenseId, context);
 			for (const analyticsRecord of analytics) {
 				logger.trace?.('Processing analytics record:', analyticsRecord);
 				switch (analyticsRecord.metric) {
@@ -195,18 +236,14 @@ async function recordUsage(analytics: any) {
 				}
 			}
 		});
-		universalHeaders.splice(0, universalHeaders.length); // clear out any previous license nag headers
+		setUnlicensedHeader(false);
 		if (licenseWarningIntervalId !== undefined) {
 			clearInterval(licenseWarningIntervalId);
 			licenseWarningIntervalId = undefined;
 			licenseConsoleErrorPrinted = false;
 		}
 	} else {
-		// assign license nag header
-		universalHeaders.splice(0, universalHeaders.length, [
-			'X-License-Info',
-			'Unlicensed Harper Pro, this should only be used for educational and development purposes',
-		]);
+		setUnlicensedHeader(true);
 		if (!process.env.DEV_MODE) {
 			const msg =
 				'This server does not have valid usage licenses, this should only be used for educational and development purposes.';

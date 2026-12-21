@@ -9,14 +9,15 @@
  */
 import { existsSync, readdirSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { getEnvironmentData, setEnvironmentData } from 'node:worker_threads';
-import { ClientError } from '../utility/errors/hdbError.ts';
+import { getEnvironmentData, isMainThread, setEnvironmentData } from 'node:worker_threads';
+import { loadRuntimeModule } from '../utility/packageUtils.js';
+import { ClientError, ServerError } from '../utility/errors/hdbError.ts';
 import * as hdbTerms from '../utility/hdbTerms.ts';
 import logger from '../utility/logging/harper_logger.ts';
 import { databaseRoots, resetDatabases } from '../resources/databases.ts';
 import { acquireMembershipFence, assertNoReplicationPeers } from '../server/replicationMembership.ts';
 import { JobCompletion } from '../server/jobs/deferredJobCompletion.ts';
-import { pinBackup, unpinBackup, readBackupPins } from './backupRepository.ts';
+import { pinBackup, readBackupPin, unpinBackup, type BackupPin } from './backupRepository.ts';
 import { assertBlobSnapshotRestorable, assertEngineOnlyRestoreAllowed } from './blobBackup.ts';
 import type { BackupManifest } from './backupManifest.ts';
 import {
@@ -31,6 +32,9 @@ import {
 import {
 	RESTORE_RECEIPT_SUFFIX,
 	describeRestoreSource,
+	inheritedStagingDirs,
+	interruptedArchiveRestoreReceipt,
+	isStagedReceipt,
 	newRestoreReceipt,
 	readRestoreReceipt,
 	readRestoreReceiptFile,
@@ -88,6 +92,20 @@ export interface PublishRestoreRequest {
 	jobId?: string;
 	requestedBy?: string;
 	online?: OnlineRestoreHooks;
+	/** A proven staged archive in place of a managed backup: no repository lock, no source pin. */
+	staged?: StagedRestoreSource;
+}
+
+export interface StagedRestoreSource {
+	stagingDir: string;
+	restoredFrom: string;
+	archiveSha256: string;
+	/** The database the archive's manifest names, when it has one. */
+	sourceDatabase?: string;
+	/** Finish the interrupted archive restore the target's receipt records, instead of starting one. */
+	resume?: boolean;
+	/** Made with `exclude_blobs`: the swap installs the engine part alone, admitted by `allow_engine_only`. */
+	engineOnly?: boolean;
 }
 
 /**
@@ -109,22 +127,82 @@ async function settleCommittedRestore(lock: RestoreLock, receipt: RestoreReceipt
 	const again = readRestoreReceipt(lock.dbPath);
 	if (again.kind !== 'valid' || again.receipt.operation_id !== receipt.operation_id) return;
 	if (receipt.job_id) await settleRestoreJob(receipt, hdbTerms.JOB_STATUS_ENUM.COMPLETE);
+	// before the receipt, which is what owns the area: a crash in between leaves a receipt with nothing to finish
+	await removeReceiptStaging(receipt);
 	removeRestoreReceipt(lock, receipt.operation_id);
 }
 
-export function releaseReceiptPins(receipt: RestoreReceipt): void {
-	const sourcePinId = receipt.source_pin_id;
-	// immutable_source pins nothing of its own, but still retires what the attempts it took over pinned
-	if (!sourcePinId && !receipt.superseded_pin_ids?.length && !receipt.pre_restore_pin_id) return;
+/**
+ * The staged archive a receipt owns, with the generation its swap replaced. A published restore removes
+ * it before it takes the lock to settle, since deleting a large replaced generation under the lock would
+ * hold off every open of the database meanwhile; the settle repeats it, which costs nothing once done.
+ */
+export async function removeReceiptStaging(receipt: RestoreReceipt): Promise<void> {
+	const stagingDirs = [
+		...(receipt.superseded_staging_dirs ?? []),
+		...(isStagedReceipt(receipt) && receipt.staging_dir ? [receipt.staging_dir] : []),
+	];
+	if (stagingDirs.length === 0) return;
 	try {
-		// Only a pin this receipt's backup holds: another restore of the same target pins the same id.
-		const pin = sourcePinId && readBackupPins(receipt.backup_dir).find((candidate) => candidate.pin_id === sourcePinId);
-		if (pin && pin.backup_id === receipt.backup_id) unpinBackup(receipt.backup_dir, sourcePinId!);
-		for (const superseded of receipt.superseded_pin_ids ?? []) unpinBackup(receipt.backup_dir, superseded);
-		if (receipt.pre_restore_pin_id) unpinBackup(receipt.backup_dir, receipt.pre_restore_pin_id);
+		const { keepInstalledCharge, removeStagingArea, stagedAreasOfReceipt } = await import('./archiveStaging.ts');
+		for (const stagingDir of stagingDirs) {
+			// before the charge takes the record the areas are read from
+			const areas = stagedAreasOfReceipt({ ...receipt, staging_dir: stagingDir });
+			try {
+				await keepInstalledCharge(stagingDir);
+			} catch (error) {
+				// the record still in the area charges the quota; the startup sweep tries the move again before removing it
+				logger.warn(
+					`Could not keep the quota charge of the archive restored into '${receipt.database}'; its staging ${stagingDir} is left in place`,
+					error
+				);
+				continue;
+			}
+			await removeStagingArea(areas);
+		}
 	} catch (error) {
-		logger.error(`Could not release the source pin of the restore of '${receipt.database}'`, error);
+		logger.warn(`Could not remove the staged archive of the restore of '${receipt.database}'`, error);
 	}
+}
+
+export function releaseReceiptPins(receipt: RestoreReceipt): void {
+	const retire = (pinId: string, heldBy?: number) => {
+		try {
+			// Only a pin this receipt's backup holds: another restore of the same target pins the same id.
+			if (heldBy !== undefined && readBackupPin(receipt.backup_dir, pinId)?.backup_id !== heldBy) return;
+			unpinBackup(receipt.backup_dir, pinId);
+		} catch (error) {
+			logger.error(`Could not release backup pin ${pinId} of the restore of '${receipt.database}'`, error);
+		}
+	};
+	if (typeof receipt.source_pin_id === 'string' && Number.isInteger(receipt.backup_id)) {
+		retire(receipt.source_pin_id, receipt.backup_id);
+	}
+	// immutable_source pins nothing of its own, but still retires what the attempts it took over pinned
+	for (const superseded of pinIdsOf(receipt.superseded_pin_ids)) retire(superseded);
+	if (typeof receipt.pre_restore_pin_id === 'string') retire(receipt.pre_restore_pin_id);
+}
+
+/**
+ * The pins an earlier attempt on this target holds on `backupDir`, which a claim taking it over keeps
+ * until it commits. Only the earlier receipt's own ids are read, which are unique to its operation, so a
+ * repository reached through another path still finds them; the target's deterministic id stands in for a
+ * marker that predates receipts.
+ */
+export function inheritedPins(
+	backupDir: string,
+	databaseDir: string,
+	earlier: RestoreReceipt | undefined
+): BackupPin[] {
+	const ids = new Set([
+		restorePinId(databaseDir),
+		...pinIdsOf([earlier?.source_pin_id, earlier?.pre_restore_pin_id, ...pinIdsOf(earlier?.superseded_pin_ids)]),
+	]);
+	return [...ids].map((id) => readBackupPin(backupDir, id)).filter((pin) => pin !== undefined);
+}
+
+function pinIdsOf(ids: unknown): string[] {
+	return Array.isArray(ids) ? ids.filter((id) => typeof id === 'string') : [];
 }
 
 export async function settleRestoreJob(receipt: RestoreReceipt, status: string, message?: string): Promise<void> {
@@ -147,7 +225,9 @@ function restoreResult(receipt: RestoreReceipt): Record<string, unknown> {
 	const evidence = (receipt.evidence ?? {}) as Partial<RestoreEvidence> & { compatibility_waived?: string[] };
 	return {
 		database: receipt.database,
-		backup_id: receipt.backup_id,
+		...(receipt.backup_id !== undefined ? { backup_id: receipt.backup_id } : {}),
+		...(receipt.restored_from !== undefined ? { restored_from: receipt.restored_from } : {}),
+		...(receipt.archive_sha256 !== undefined ? { archive_sha256: receipt.archive_sha256 } : {}),
 		...(receipt.database !== receipt.source_database ? { source_database: receipt.source_database } : {}),
 		...(receipt.pre_restore_backup_id !== undefined ? { pre_restore_backup_id: receipt.pre_restore_backup_id } : {}),
 		...(receipt.route === 'on_restart' && receipt.retain_previous === false ? { retain_previous: false } : {}),
@@ -186,6 +266,7 @@ export async function finishOutstandingRestore(databaseDir: string, reload?: () 
 	} catch (error) {
 		logger.error(`Restore of '${published.database}' is published, but not every thread reloaded it`, error);
 	}
+	await removeReceiptStaging(published);
 	const settling = acquireRestoreLockFor(published.database, databaseDir);
 	try {
 		await settleCommittedRestore(settling, published);
@@ -194,11 +275,16 @@ export async function finishOutstandingRestore(databaseDir: string, reload?: () 
 	}
 }
 
-/** Under the claim: what an earlier receipt on this target allows; returns the attempt taken over. */
-function admitOverEarlierReceipt(
+/**
+ * Under the claim: what an earlier receipt on this target allows; returns the attempt taken over. An archive
+ * upload also asks before it is read, where `replacesRestartRestore` is an on_restart request, which may
+ * take over a pending restart restore.
+ */
+export function admitOverEarlierReceipt(
 	databaseDir: string,
 	databaseName: string,
-	route: RestoreRoute
+	route: RestoreRoute,
+	{ replacesRestartRestore = false } = {}
 ): RestoreReceipt | undefined {
 	const read = readRestoreReceipt(databaseDir);
 	if (read.kind === 'absent') return undefined;
@@ -217,8 +303,10 @@ function admitOverEarlierReceipt(
 			409
 		);
 	}
+	// its staging area may hold the only copy of what it began installing, so only it may finish or withdraw
+	if (isStagedReceipt(earlier) && earlier.state !== 'terminal') throw interruptedArchiveRestore(databaseName, earlier);
 	// a terminal restart restore is no longer scheduled, so any restore may take its target over
-	if (earlier.route === 'on_restart' && earlier.state !== 'terminal') {
+	if (earlier.route === 'on_restart' && earlier.state !== 'terminal' && !replacesRestartRestore) {
 		const pending = `Database '${databaseName}' has a pending restart restore (job ${earlier.job_id ?? earlier.operation_id}, ${earlier.state})`;
 		throw new ClientError(
 			route === 'offline'
@@ -230,6 +318,18 @@ function admitOverEarlierReceipt(
 	// A failed online or offline attempt: its marker (kept by the claim) blocks the target, and this
 	// claim takes it over exactly as a rerun took over the marker before receipts existed.
 	return earlier;
+}
+
+export function interruptedArchiveRestore(databaseName: string, earlier: RestoreReceipt): ClientError {
+	const job = `job ${earlier.job_id ?? earlier.interrupted_job_id ?? earlier.operation_id}`;
+	const what =
+		earlier.state === 'pending'
+			? `a restore from an archive scheduled for the next startup (${job})`
+			: `an interrupted restore from an archive (${job}, ${earlier.state})`;
+	return new ClientError(
+		`Database '${databaseName}' has ${what}; finish it with restore_backup resume=true or withdraw it with cancel=true`,
+		409
+	);
 }
 
 /** The backup a restore reads: the requested id, or the latest complete one, with its blob snapshot restorable here. */
@@ -247,7 +347,7 @@ async function resolveRestoreSource(
 	} catch (error) {
 		throw restoreSourceHint(error, request.sourceDatabase, request.requestedBackupId);
 	}
-	await assertBlobSnapshotRestorable(request.backupDir, selected.backupId, request.blobRoots);
+	await assertBlobSnapshotRestorable(request.backupDir, selected.backupId, request.blobRoots, selected.manifest);
 	return selected;
 }
 
@@ -273,7 +373,85 @@ async function drainedRestart(): Promise<() => void> {
 	return (await import('./restoreIntent.ts')).requestDrainedRestart;
 }
 
+interface ClaimedRestore {
+	lock: RestoreLock;
+	receipt: RestoreReceipt;
+	apply: Pick<ApplyOptions, 'manifest' | 'waived'>;
+	/** A source pin this claim minted, which a failure before destruction removes again. */
+	mintedPinId?: string;
+}
+
 async function publishUnderFence(request: PublishRestoreRequest): Promise<Record<string, unknown>> {
+	const claimed = request.staged ? await claimStagedSource(request) : await claimManagedSource(request);
+	return applyAndPublish(request, claimed);
+}
+
+/**
+ * The claim of a staged archive: the staged proof already ran, so only the receipt is new. The target's
+ * repository is still its `backup_dir`, where a rollback copy and an earlier attempt's pins live.
+ */
+async function claimStagedSource(request: PublishRestoreRequest): Promise<ClaimedRestore> {
+	const { databaseDir, targetDatabase, backupDir } = request;
+	const staged = request.staged!;
+	const { isEngineOnly, readStagedRecord } = await import('./archiveStaging.ts');
+	const record = readStagedRecord(staged.stagingDir, targetDatabase);
+	if (record.state !== 'proven') throw new Error('The staged archive has not been proven');
+	let receipt!: RestoreReceipt;
+	const lock = beginRestoreForDatabase(databaseDir, targetDatabase, staged.stagingDir, (_preexisting, claimLock) => {
+		if (staged.resume) {
+			const read = readRestoreReceipt(databaseDir);
+			const earlier = read.kind === 'valid' ? read.receipt : undefined;
+			if (!earlier || !interruptedArchiveRestoreReceipt(earlier) || earlier.staging_dir !== staged.stagingDir) {
+				throw new ClientError(`Database '${targetDatabase}' has no interrupted archive restore to resume`, 404);
+			}
+			receipt = writeRestoreReceipt(claimLock, {
+				...earlier,
+				route: request.route,
+				job_id: request.jobId,
+				...(request.jobId === undefined && earlier.job_id ? { interrupted_job_id: earlier.job_id } : {}),
+				attempts: earlier.attempts + 1,
+				last_error: undefined,
+			});
+			return;
+		}
+		const earlier = admitOverEarlierReceipt(databaseDir, targetDatabase, request.route);
+		// retired once this attempt commits, marker or not: a terminal receipt left none and still holds pins
+		const supersededPinIds = inheritedPins(backupDir, databaseDir, earlier).map((pin) => pin.pin_id);
+		receipt = writeRestoreReceipt(claimLock, {
+			...newRestoreReceipt({
+				route: request.route,
+				state: 'applying',
+				database: targetDatabase,
+				database_path: databaseDir,
+				source_database: record.manifest?.database ?? targetDatabase,
+				backup_dir: backupDir,
+				source_kind: 'staged_tree',
+				staging_dir: staged.stagingDir,
+				restored_from: staged.restoredFrom,
+				archive_sha256: staged.archiveSha256,
+				job_id: request.jobId,
+				requested_by: request.requestedBy,
+				options: {
+					accept_unverified_blobs: request.acceptUnverifiedBlobs,
+					...(isEngineOnly(record) ? { allow_engine_only: true } : {}),
+					accept_incompatible_backup: request.acceptIncompatible,
+				},
+			}),
+			...(earlier?.route === 'on_restart' || earlier?.superseded_from ? { superseded_from: earlier.operation_id } : {}),
+			...(supersededPinIds.length > 0 ? { superseded_pin_ids: supersededPinIds } : {}),
+			...inheritedStagingDirs(earlier),
+			attempts: 1,
+		});
+	});
+	if (record.waived.length > 0) {
+		logger.warn(
+			`Restoring database '${targetDatabase}' from ${describeRestoreSource(receipt)} with accept_incompatible_backup; waived: ${record.waived.join('; ')}`
+		);
+	}
+	return { lock, receipt, apply: { waived: record.waived } };
+}
+
+async function claimManagedSource(request: PublishRestoreRequest): Promise<ClaimedRestore> {
 	const { backupDir, databaseDir, targetDatabase, sourceDatabase } = request;
 	let pinId = request.immutableSource ? undefined : restorePinId(databaseDir);
 	let minted = false;
@@ -291,7 +469,12 @@ async function publishUnderFence(request: PublishRestoreRequest): Promise<Record
 			const claimed = beginRestoreForDatabase(databaseDir, targetDatabase, backupDir, (preexisting, claimLock) => {
 				const earlier = admitOverEarlierReceipt(databaseDir, targetDatabase, request.route);
 				assertTargetClaimable(
-					{ databaseDir, databaseName: targetDatabase, inPlace: request.inPlace },
+					{
+						databaseDir,
+						databaseName: targetDatabase,
+						inPlace: request.inPlace,
+						blobRoots: selected.manifest.blobs ? request.blobRoots : [],
+					},
 					backupDir,
 					preexisting
 				);
@@ -314,17 +497,7 @@ async function publishUnderFence(request: PublishRestoreRequest): Promise<Record
 				// An interrupted attempt's source stays pinned until this one proves its own: until then the
 				// earlier backup may be the blocked database's only usable recovery source. A pin on this
 				// attempt's own backup is reused; the rest are retired once this attempt commits.
-				const inherited = new Set(
-					[
-						restorePinId(databaseDir),
-						earlier?.source_pin_id,
-						earlier?.pre_restore_pin_id,
-						...(earlier?.superseded_pin_ids ?? []),
-					].filter(Boolean)
-				);
-				// immutable_source writes nothing in the repository, so it neither reuses nor retires a pin there;
-				// the earlier pins lapse on their own once nothing marks or records the target
-				const held = preexisting && pinId ? readBackupPins(backupDir).filter((pin) => inherited.has(pin.pin_id)) : [];
+				const held = preexisting || earlier ? inheritedPins(backupDir, databaseDir, earlier) : [];
 				const same = pinId ? held.find((pin) => pin.backup_id === selected.backupId) : undefined;
 				const supersededPinIds = held.filter((pin) => pin !== same).map((pin) => pin.pin_id);
 				if (pinId) {
@@ -341,6 +514,7 @@ async function publishUnderFence(request: PublishRestoreRequest): Promise<Record
 						: {}),
 					...(pinId !== undefined ? { source_pin_id: pinId } : {}),
 					...(supersededPinIds.length > 0 ? { superseded_pin_ids: supersededPinIds } : {}),
+					...inheritedStagingDirs(earlier),
 					attempts: 1,
 				});
 			});
@@ -348,26 +522,43 @@ async function publishUnderFence(request: PublishRestoreRequest): Promise<Record
 		}
 	);
 	logCompatibilityWaived(targetDatabase, backupId, manifest, waived);
+	return { lock, receipt, apply: { manifest, waived }, mintedPinId: minted ? pinId : undefined };
+}
+
+async function applyAndPublish(
+	request: PublishRestoreRequest,
+	claimed: ClaimedRestore
+): Promise<Record<string, unknown>> {
+	const { databaseDir, targetDatabase } = request;
+	const { lock } = claimed;
+	let { receipt } = claimed;
 	let destructionStarted = false;
 	try {
 		await request.online?.close();
 		receipt = await applyProveAndCommit(lock, receipt, {
-			manifest,
+			...claimed.apply,
 			blobRoots: request.blobRoots,
 			probe: request.probeEngineLock,
 			acceptUnverifiedBlobs: request.acceptUnverifiedBlobs,
-			waived,
 			checkPeers: request.checkPeers,
 			onDestruction: () => {
 				destructionStarted = true;
 			},
 		});
 	} catch (error: any) {
-		await abandonOrRelease(lock, receipt, request, minted ? pinId : undefined, destructionStarted, error);
-		if (destructionStarted || lock.preexisting) {
+		// a resumed receipt was there before this attempt, so the attempt's failure leaves it to be resumed again
+		const kept = destructionStarted || lock.preexisting || request.staged?.resume === true;
+		await abandonOrRelease(lock, receipt, request, claimed.mintedPinId, { destructionStarted, kept }, error);
+		if (kept) {
+			// with no marker the kept claim lasts only until startup drops it (`dropAbandonedClaim`)
+			const recover = !isStagedReceipt(receipt)
+				? 'rerun restore_backup to recover'
+				: restoreMarkerPresent(databaseDir)
+					? 'restore_backup resume=true to recover'
+					: 'nothing was replaced; restore_backup resume=true tries again, and the next Harper startup withdraws it';
 			throw withRecoveryGuidance(
 				error,
-				`Restore of database '${targetDatabase}' from ${describeRestoreSource({ backup_id: backupId })} failed (rerun restore_backup to recover): ${error.message}`
+				`Restore of database '${targetDatabase}' from ${describeRestoreSource(receipt)} failed (${recover}): ${error.message}`
 			);
 		}
 		throw error;
@@ -399,6 +590,7 @@ async function publishUnderFence(request: PublishRestoreRequest): Promise<Record
 	} catch (error) {
 		logger.error(`Restore of '${targetDatabase}' is published, but not every thread reloaded it`, error);
 	}
+	await removeReceiptStaging(receipt);
 	try {
 		const settling = acquireRestoreLock(databaseDir);
 		try {
@@ -416,19 +608,23 @@ async function publishUnderFence(request: PublishRestoreRequest): Promise<Record
 	};
 }
 
-/** Adds recovery guidance without losing what a caller branches on: the client status and the phase. */
+/**
+ * Adds recovery guidance without losing what a caller branches on: the client status and the phase. It
+ * has a status either way, since the CLI prints an error without one as a stack trace of this wrapper.
+ */
 function withRecoveryGuidance(error: any, message: string): Error {
 	const wrapped: any =
 		error?.statusCode >= 400 && error.statusCode < 500
 			? new ClientError(message, error.statusCode)
-			: new Error(message);
+			: new ServerError(message, error?.statusCode);
 	wrapped.cause = error;
 	if (error?.phase !== undefined) wrapped.phase = error.phase;
 	return wrapped;
 }
 
 export interface ApplyOptions {
-	manifest: BackupManifest;
+	/** Absent for a staged archive, whose staged proof recorded what it holds. */
+	manifest?: BackupManifest;
 	blobRoots: string[];
 	probe: boolean;
 	acceptUnverifiedBlobs: boolean;
@@ -458,6 +654,8 @@ export async function applyProveAndCommit(
 			backupDir: receipt.backup_dir,
 			backupId: receipt.backup_id,
 			manifest: options.manifest,
+			sourceKind: receipt.source_kind,
+			stagingDir: receipt.staging_dir,
 			blobRoots: options.blobRoots,
 			probe: options.probe,
 			interrupted: lock.preexisting,
@@ -483,17 +681,24 @@ export async function applyProveAndCommit(
 /**
  * A failure before the publication boundary. After destruction began, or over a target an earlier
  * attempt had already marked, the marker, pin and receipt all stay: the target is blocked and the
- * rerun has its source. Otherwise nothing was touched, so the claim is released whole.
+ * rerun has its source. A resumed receipt stays too, still reserving a target nothing has touched, as
+ * it did before the resume. Otherwise the claim is this attempt's own, and it is released whole.
  */
 async function abandonOrRelease(
 	lock: RestoreLock,
 	receipt: RestoreReceipt,
 	request: PublishRestoreRequest,
 	pinId: string | undefined,
-	destructionStarted: boolean,
+	{ destructionStarted, kept }: { destructionStarted: boolean; kept: boolean },
 	error: any
 ): Promise<void> {
-	if (destructionStarted || lock.preexisting) {
+	if (kept) {
+		try {
+			// published by this attempt, whose child was never told to proceed: it marks nothing
+			if (!destructionStarted && !lock.preexisting) clearRestoringMarker(lock);
+		} catch (markerError) {
+			logger.error(`Could not clear the marker of the failed restore of '${request.targetDatabase}'`, markerError);
+		}
 		try {
 			// a pin minted for a backup that never touched the target protects nothing the rerun needs
 			if (!destructionStarted && pinId && receipt.source_pin_id === pinId) {
@@ -505,20 +710,24 @@ async function abandonOrRelease(
 			logger.error(`Could not record the failed restore of '${request.targetDatabase}'`, recordError);
 		}
 		releaseRestoreLock(lock);
-		await releaseFence(request, true);
+		await releaseFence(request, destructionStarted || lock.preexisting);
 		return;
 	}
 	try {
 		clearRestoringMarker(lock);
-		// the receipt first: a pin left behind lapses on its own, an applying receipt reserves the database
+		// nothing marked or replaced the target, so neither this claim's pin nor those it took over protect
+		// anything. Pins before the receipt: only the receipt names the minted and inherited ids, and an
+		// applying, marker-less receipt left behind is dropped at startup (`dropAbandonedClaim`).
+		releaseReceiptPins(receipt);
 		removeRestoreReceipt(lock, receipt.operation_id);
-		if (pinId) unpinBackup(request.backupDir, pinId);
 	} catch (cleanupError) {
 		logger.error(`Could not release the claim of the failed restore of '${request.targetDatabase}'`, cleanupError);
 	} finally {
 		releaseRestoreLock(lock);
 	}
 	await releaseFence(request, false);
+	// what the removed receipt inherited has no other owner; its own staging is its creator's to remove
+	if (receipt.superseded_staging_dirs?.length) await removeReceiptStaging({ ...receipt, staging_dir: undefined });
 }
 
 async function releaseFence(request: PublishRestoreRequest, generationReplaced: boolean): Promise<void> {
@@ -568,6 +777,26 @@ export function restoreReceiptOwnsJob(jobId: string): boolean {
 }
 
 /**
+ * What to tell the job of an archive restore that stopped after its claim, by job id. Its receipt does
+ * not settle the job, but it outlives it and refuses the operation run again, so the job says what does
+ * move it.
+ */
+export function interruptedArchiveRestoreJobs(scanned: ScannedReceipt[] = scanRestoreReceipts()): Map<string, string> {
+	const guidance = new Map<string, string>();
+	for (const { read } of scanned) {
+		if (read.kind !== 'valid' || !interruptedArchiveRestoreReceipt(read.receipt)) continue;
+		const { database, database_path, job_id, interrupted_job_id } = read.receipt;
+		const actions = `finish it with restore_backup database=${database} resume=true, or withdraw it with cancel=true`;
+		// with no marker the claim lasts only until startup drops it (`dropAbandonedClaim`)
+		const message = restoreMarkerPresent(database_path)
+			? `Its restore of database '${database}' from an archive is unfinished: ${actions}.`
+			: `Its restore of database '${database}' from an archive stopped before replacing anything: ${actions}, as the next Harper startup also does.`;
+		for (const jobId of [job_id, interrupted_job_id]) if (jobId) guidance.set(jobId, message);
+	}
+	return guidance;
+}
+
+/**
  * Finishes committed receipts that need nothing but files — no job row to settle — before anything
  * opens a database. An offline restore of `system` that committed and then crashed would otherwise
  * leave startup refusing a `system` it cannot load.
@@ -609,8 +838,8 @@ function dropAbandonedClaim(receipt: RestoreReceipt): boolean {
 			!claimAbandonedBeforeDestruction(again.receipt)
 		)
 			return false;
-		removeRestoreReceipt(lock, receipt.operation_id);
 		releaseReceiptPins(receipt);
+		removeRestoreReceipt(lock, receipt.operation_id);
 		logger.warn(
 			`Dropped the claim of a restore of '${receipt.database}' that stopped before replacing anything; the database loads as it was`
 		);
@@ -709,9 +938,24 @@ async function recoverRestoresOnce(): Promise<Set<string>> {
 		HELD_AT_BOOT_KEY,
 		scanned.filter(({ read }) => receiptBlocksDiscovery(read)).map(({ file }) => resolve(file))
 	);
+	await sweepArchiveStaging();
 	// a receipt withdrawn while a later one recovered no longer owns its job
 	const stillOwned = jobsOwnedByRestoreReceipts(scanned);
 	return new Set([...owned].filter((jobId) => stillOwned.has(jobId)));
+}
+
+/** After recovery has settled every receipt it can: what archive restores of an earlier process left. */
+async function sweepArchiveStaging(): Promise<void> {
+	try {
+		const { releaseStaleExtractionLock, watchExtractionLockOwners } = await import('./archiveExtractionLock.ts');
+		await releaseStaleExtractionLock();
+		if (isMainThread) watchExtractionLockOwners(loadRuntimeModule('server/threads/manageThreads').onThreadExit);
+		const { sweepStagingAtStartup } = await import('./archiveStaging.ts');
+		const removed = sweepStagingAtStartup();
+		if (removed.length > 0) logger.info(`Removed ${removed.length} restore staging area(s) an earlier process left`);
+	} catch (error) {
+		logger.error('Could not sweep restore staging at startup', error);
+	}
 }
 
 function restartRestoreStillScheduled(receipt: RestoreReceipt): boolean {

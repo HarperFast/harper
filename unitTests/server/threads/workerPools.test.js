@@ -57,7 +57,10 @@ describe('dedicated worker pools', () => {
 				env().setProperty(CONFIG_PARAMS.TLS_UNIXDOMAINSOCKETS, before);
 			}
 			const { SERVERS } = require('#src/server/serverRegistry');
-			const mirror = Object.keys(SERVERS).find((key) => key.endsWith('-19936.sock'));
+			// a uWS-served mirror is registered as a serve config, and in SERVERS only once bound
+			const mirror = [...Object.keys(SERVERS), ...Object.keys(http().uwsServeConfigs)].find((key) =>
+				key.endsWith('-19936.sock')
+			);
 			assert.ok(mirror, 'the secure port got a UDS mirror');
 			assert.strictEqual(pools().listenerOwner(19936), 'replication');
 			assert.strictEqual(pools().listenerOwner(mirror), 'replication', 'the mirror is owned with its port');

@@ -643,6 +643,8 @@ describe('Harper full-text analytics lifecycle and persistence', function () {
 			assert.strictEqual(writer.native_snapshotBytesEnabled, false);
 			await waitFor(async () => {
 				await analytics.runAggregationCycle(1000, 1);
+				// Runs only when the 1 ms cycle stopped at its window edge (`aggregationBehind`), and then drains the rest.
+				await analytics.runAggregationCycle(1000, Number.MAX_SAFE_INTEGER);
 				const found = [];
 				for await (const row of await analyticsRead.getOp({
 					metric: 'fulltext',

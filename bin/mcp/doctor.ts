@@ -17,7 +17,7 @@ import type { McpCliOptions } from './options.ts';
 import { resolveConnection } from './client.ts';
 
 const SESSION_HEADER = 'mcp-session-id';
-const PROTOCOL_VERSION = '2025-06-18';
+const PROTOCOL_VERSION = '2025-11-25';
 
 export interface DoctorResult {
 	ok: boolean;

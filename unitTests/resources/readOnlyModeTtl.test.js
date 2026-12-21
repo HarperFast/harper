@@ -20,7 +20,6 @@ describe('read-only mode does not evict expired records', () => {
 
 	afterEach(() => __setReadOnlyModeForTest(undefined));
 
-	const SWEEP_INTERVAL = 60_000;
 	const PAST = () => Date.now() - 60_000;
 	const FUTURE = () => Date.now() + 3_600_000;
 
@@ -145,48 +144,31 @@ describe('read-only mode does not evict expired records', () => {
 		});
 	});
 
-	describe('expiresAt sweep', () => {
+	describe('cleanup scan of an @expiresAt table', () => {
 		it('is not armed by a read-only process, and is once the flag is off', async function () {
 			const Table = table({
 				table: `ReadOnlyTtlSweep${++tableSeq}`,
 				database: 'test',
 				attributes: [
 					{ name: 'id', isPrimaryKey: true },
-					{ name: 'expiresAt', expiresAt: true, indexed: true },
+					{ name: 'expiresAt', expiresAt: true },
 				],
 			});
 			await Table.put('expired', { id: 'expired', expiresAt: PAST() });
 			await waitFor(() => Table.primaryStore.getEntry('expired'));
 			await Table.closeMaintenance();
-
-			// Capture only around the synchronous resume, so another module's interval cannot be counted
-			const resumeAndCaptureSweeps = () => {
-				const sweeps = [];
-				const realSetInterval = globalThis.setInterval;
-				globalThis.setInterval = (callback, interval, ...args) => {
-					if (interval === SWEEP_INTERVAL) sweeps.push(callback);
-					return realSetInterval(callback, interval, ...args);
-				};
-				try {
-					Table.resumeMaintenance();
-				} finally {
-					globalThis.setInterval = realSetInterval;
-				}
-				return sweeps;
-			};
 			try {
 				__setReadOnlyModeForTest(true);
-				assert.strictEqual(resumeAndCaptureSweeps().length, 0, 'a read-only process must not arm the sweep');
+				Table.resumeMaintenance();
+				Table.setTTLExpiration({ scanInterval: 0.01 });
+				await delay(500);
+				assert.ok(Table.primaryStore.getEntry('expired')?.value, 'a read-only process must not evict');
 
 				__setReadOnlyModeForTest(undefined);
 				await Table.closeMaintenance();
-				const sweeps = resumeAndCaptureSweeps();
-				assert.strictEqual(sweeps.length, 1, 'a writable process arms the sweep');
-				// RocksDB's index stores have no getValues(), which the sweep calls, so only LMDB's sweep can evict
-				if (isLmdb) {
-					sweeps[0]();
-					await waitFor(() => Table.primaryStore.getEntry('expired') === undefined, 5000);
-				}
+				Table.resumeMaintenance();
+				Table.setTTLExpiration({ scanInterval: 0.01 });
+				await waitFor(() => Table.primaryStore.getEntry('expired') === undefined, 5000);
 			} finally {
 				await Table.closeMaintenance();
 			}

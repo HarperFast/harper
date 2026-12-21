@@ -1,12 +1,14 @@
 const assert = require('node:assert');
 const {
 	PROTOCOL_VERSION_PREFERRED,
+	PROTOCOL_VERSION_2025_06_18,
 	PROTOCOL_VERSION_BACKCOMPAT,
 	SUPPORTED_PROTOCOL_VERSIONS,
 	SERVER_INFO,
 	SERVER_CAPABILITIES,
 	handleInitialize,
 	handleInitialized,
+	pickClientCapabilities,
 } = require('#src/components/mcp/lifecycle');
 const { _setSessionTableForTest, loadSession } = require('#src/components/mcp/session');
 const {
@@ -40,8 +42,12 @@ describe('mcp/lifecycle', () => {
 	afterEach(() => _setSessionTableForTest(undefined));
 
 	describe('exported constants', () => {
-		it('lists the supported protocol versions', () => {
-			assert.deepEqual([...SUPPORTED_PROTOCOL_VERSIONS], [PROTOCOL_VERSION_PREFERRED, PROTOCOL_VERSION_BACKCOMPAT]);
+		it('lists the supported protocol versions, newest (preferred) first', () => {
+			assert.deepEqual(
+				[...SUPPORTED_PROTOCOL_VERSIONS],
+				[PROTOCOL_VERSION_PREFERRED, PROTOCOL_VERSION_2025_06_18, PROTOCOL_VERSION_BACKCOMPAT]
+			);
+			assert.deepEqual([...SUPPORTED_PROTOCOL_VERSIONS], ['2025-11-25', '2025-06-18', '2025-03-26']);
 		});
 
 		it('advertises tools.listChanged, resources.listChanged, prompts.listChanged, logging capabilities', () => {
@@ -61,14 +67,33 @@ describe('mcp/lifecycle', () => {
 	});
 
 	describe('handleInitialize', () => {
-		it('accepts the preferred protocol version and creates a session', async () => {
-			const outcome = await handleInitialize({ protocolVersion: '2025-06-18' }, 'alice');
+		it('accepts the preferred protocol version (2025-11-25) and creates a session', async () => {
+			const outcome = await handleInitialize({ protocolVersion: '2025-11-25' }, 'alice');
 			assert.equal(outcome.ok, true);
 			assert.equal(outcome.session.user, 'alice');
-			assert.equal(outcome.session.protocolVersion, '2025-06-18');
+			assert.equal(outcome.session.protocolVersion, '2025-11-25');
 			assert.equal(outcome.session.initialized, false);
-			assert.equal(outcome.result.protocolVersion, '2025-06-18');
+			assert.equal(outcome.result.protocolVersion, '2025-11-25');
 			assert.deepEqual(outcome.result.capabilities, SERVER_CAPABILITIES);
+		});
+
+		it('keeps a client on 2025-06-18 when it asks for 2025-06-18 (spec: MUST respond with the same version)', async () => {
+			const outcome = await handleInitialize({ protocolVersion: '2025-06-18' }, 'alice');
+			assert.equal(outcome.ok, true);
+			assert.equal(outcome.session.protocolVersion, '2025-06-18');
+			assert.equal(outcome.result.protocolVersion, '2025-06-18');
+		});
+
+		it('answers a stateless initialize with the version asked for, writing no session', async () => {
+			for (const version of SUPPORTED_PROTOCOL_VERSIONS) {
+				const outcome = await handleInitialize({ protocolVersion: version }, 'alice', {
+					profile: 'application',
+					stateless: true,
+				});
+				assert.equal(outcome.ok, true, version);
+				assert.equal(outcome.session, undefined, version);
+				assert.equal(outcome.result.protocolVersion, version);
+			}
 		});
 
 		it('accepts the backcompat protocol version', async () => {
@@ -88,10 +113,11 @@ describe('mcp/lifecycle', () => {
 			assert.equal(outcome.session.protocolVersion, SUPPORTED_PROTOCOL_VERSIONS[0]);
 		});
 
-		it('also negotiates down for a newer-than-supported version (e.g. 2025-11-25 from SDK 1.29)', async () => {
-			const outcome = await handleInitialize({ protocolVersion: '2025-11-25' }, 'alice');
+		it('answers a newer-than-supported version with the preferred one, 2025-11-25', async () => {
+			const outcome = await handleInitialize({ protocolVersion: '2026-07-28' }, 'alice');
 			assert.equal(outcome.ok, true);
-			assert.equal(outcome.result.protocolVersion, SUPPORTED_PROTOCOL_VERSIONS[0]);
+			assert.equal(outcome.result.protocolVersion, '2025-11-25');
+			assert.equal(outcome.session.protocolVersion, '2025-11-25');
 		});
 
 		it('rejects missing protocolVersion', async () => {
@@ -99,9 +125,70 @@ describe('mcp/lifecycle', () => {
 			assert.equal(outcome.ok, false);
 		});
 
+		it('persists the gated capabilities and the elicitation modes declared, and nothing else (#4678)', async () => {
+			for (const [declared, kept] of [
+				[{ elicitation: { form: {}, url: { pad: 'x'.repeat(1000) } } }, { elicitation: { form: {}, url: {} } }],
+				[{ elicitation: { url: {} } }, { elicitation: { url: {} } }],
+				[{ elicitation: { url: 'yes' } }, undefined],
+				[{ elicitation: {} }, { elicitation: { form: {} } }],
+				[{ elicitation: { other: {} }, roots: { listChanged: true } }, { roots: {} }],
+				[{ experimental: { x: {} } }, undefined],
+			]) {
+				const outcome = await handleInitialize({ protocolVersion: '2025-06-18', capabilities: declared }, 'alice');
+				const saved = await loadSession(outcome.session.id);
+				assert.deepEqual(saved.clientCapabilities, kept, JSON.stringify(declared));
+			}
+		});
+
 		it('rejects a non-string protocolVersion', async () => {
 			const outcome = await handleInitialize({ protocolVersion: 1 }, 'alice');
 			assert.equal(outcome.ok, false);
+		});
+	});
+
+	describe('client capabilities kept on the session (harper#5188)', () => {
+		it('keeps elicitation modes and sampling.tools as presence only, and drops everything else', () => {
+			assert.deepEqual(
+				pickClientCapabilities({
+					elicitation: { form: { extra: 1 }, url: {}, other: {} },
+					sampling: { tools: { x: 'y' }, context: {} },
+					roots: { listChanged: true },
+					experimental: { anything: {} },
+				}),
+				{ elicitation: { form: {}, url: {} }, sampling: { tools: {} }, roots: {} }
+			);
+		});
+
+		it('keeps an empty elicitation (form only, per 2025-11-25) and a url-only one apart', () => {
+			assert.deepEqual(pickClientCapabilities({ elicitation: {} }), { elicitation: { form: {} } });
+			assert.deepEqual(pickClientCapabilities({ elicitation: { url: {} } }), { elicitation: { url: {} } });
+		});
+
+		it('ignores sub-capabilities and capabilities that are not objects', () => {
+			assert.deepEqual(pickClientCapabilities({ elicitation: { form: true, url: [] }, sampling: { tools: 'yes' } }), {
+				sampling: {},
+			});
+			assert.equal(pickClientCapabilities({ elicitation: true, sampling: [], roots: 'yes' }), undefined);
+		});
+
+		it('keeps no elicitation for a non-empty declaration that names no mode Harper knows', () => {
+			assert.equal(pickClientCapabilities({ elicitation: { other: {} } }), undefined);
+			assert.deepEqual(pickClientCapabilities({ elicitation: { other: {}, url: {} } }), { elicitation: { url: {} } });
+		});
+
+		it('returns nothing for capabilities that are not an object or declare nothing Harper gates on', () => {
+			assert.equal(pickClientCapabilities(undefined), undefined);
+			assert.equal(pickClientCapabilities([{ elicitation: {} }]), undefined);
+			assert.equal(pickClientCapabilities({ pad: 'x'.repeat(1000) }), undefined);
+		});
+
+		it('persists what it keeps on the session row', async () => {
+			const outcome = await handleInitialize(
+				{ protocolVersion: '2025-11-25', capabilities: { elicitation: { form: {}, url: {} }, sampling: {} } },
+				'alice'
+			);
+			const reloaded = await loadSession(outcome.session.id);
+			assert.deepEqual(reloaded.clientCapabilities, { elicitation: { form: {}, url: {} }, sampling: {} });
 		});
 	});
 

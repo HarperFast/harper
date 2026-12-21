@@ -48,14 +48,13 @@
 			"automerge": false
 		},
 		{
-			"description": "Compiled addons, the at-rest/wire encoders, and the SQL engine are merged by a human. Only the node images are reachable today, since the root manifest is disabled above; the rest are listed so this file and harper's stay one policy.",
+			"description": "Compiled addons and the at-rest/wire encoders are merged by a human. Only the node images are reachable today, since the root manifest is disabled above; the rest are listed so this file and harper's stay one policy.",
 			"matchPackageNames": [
 				"lmdb",
 				"msgpackr",
 				"cbor-x",
 				"ordered-binary",
 				"structon",
-				"alasql",
 				"argon2",
 				"bufferutil",
 				"utf-8-validate",

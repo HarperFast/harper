@@ -15,7 +15,7 @@ import { CONFIG_PARAMS, MAX_SET_TIMEOUT_MS } from '../../utility/hdbTerms.ts';
 import { server } from '../../server/Server.ts';
 import * as fs from 'node:fs';
 import { getAnalyticsHostnameTable, nodeIds, stableNodeId } from './hostnames.ts';
-import { METRIC } from './metadata.ts';
+import { MAX_MEASURE_NAME, METRIC } from './metadata.ts';
 import { acceptsFullTextTelemetryRow, setFullTextAnalyticsEnabled } from './fullTextTelemetryRuntime.ts';
 import {
 	readEventLoopDelay,
@@ -229,6 +229,7 @@ let analyticsStart = 0;
 let lastFlushAt = 0;
 export const analyticsDelay = 1000;
 const ANALYTICS_REPORT_TYPE = 'analytics-report';
+const pendingRawAnalyticsWrites = new Set<Promise<unknown>>();
 const analyticsListeners = [];
 const analyticsAggregateListeners = [];
 
@@ -254,7 +255,10 @@ export function flushAnalyticsForExit(): Promise<void> {
 		await runningAnalyticsFlush?.catch(() => {});
 		if (checkAnalyticsEnabled(false)) await flushAnalytics(true);
 		else for (const listener of [...analyticsListeners]) listener([], true);
-		if (!parentPort) await RawAnalyticsTable?.primaryStore.committed;
+		if (!parentPort) {
+			while (pendingRawAnalyticsWrites.size) await Promise.allSettled(pendingRawAnalyticsWrites);
+			await RawAnalyticsTable?.primaryStore.committed;
+		}
 	}));
 }
 
@@ -1086,8 +1090,6 @@ export async function runAggregationCycle(fromPeriod, toPeriod = 60000) {
 	}
 }
 
-// A mean of per-sample peaks is not a peak, so peak-named measures fold with max.
-const MAX_MEASURE_NAME = /^max[A-Z]/;
 const PER_THREAD_METRICS = new Map<string, string>([['duration', METRIC.DURATION_BY_THREAD]]);
 
 async function aggregation(fromPeriod, toPeriod = 60000) {
@@ -1501,10 +1503,23 @@ function recordAnalytics(message, worker?) {
 		lastUtilizations.set(worker, worker.performance.eventLoopUtilization());
 	}
 	report.id = getNextMonotonicTime();
-	const written = getRawAnalyticsTable().primaryStore.put(report.id, report);
+	let written;
+	try {
+		written = Promise.resolve(getRawAnalyticsTable().put(report, {})).catch(logRawAnalyticsWriteError);
+		pendingRawAnalyticsWrites.add(written);
+		written.then(
+			() => pendingRawAnalyticsWrites.delete(written),
+			() => pendingRawAnalyticsWrites.delete(written)
+		);
+	} catch (error) {
+		logRawAnalyticsWriteError(error);
+	}
 	if (!scheduledTasksRunning) startScheduledTasks();
 	if (LOG_ANALYTICS) lastAppend = logAnalytics(report);
 	return written;
+}
+function logRawAnalyticsWriteError(error) {
+	log[error?.statusCode === 503 ? 'debug' : 'warn']?.('Unable to save raw analytics report', error);
 }
 let lastAppend;
 let analyticsLog;

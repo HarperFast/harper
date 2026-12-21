@@ -106,7 +106,10 @@ describe('NodeReplicationConnection session settlement (harper-pro#1189)', () =>
 		it('reports a first dial whose createWebSocket rejects, once across later failed attempts', async () => {
 			const connection = subscribedConnection();
 			await connection.connect();
-			assert.deepStrictEqual(reports, [{ name: 'peer', database: 'db', url: null, finished: false }]);
+			// assignment is undefined here: this connection was never placed by a subscribe-to-node that carries one.
+			assert.deepStrictEqual(reports, [
+				{ name: 'peer', database: 'db', url: null, finished: false, assignment: undefined },
+			]);
 			assert.strictEqual(connection.sharedStatus[CONNECTION_STATE_POSITION], CONNECTION_STATE_DOWN);
 			assert.strictEqual(connection.sharedStatus[LAST_ERROR_CODE_POSITION], 0);
 			assert.ok(connection.sharedStatus[LAST_ERROR_TIME_POSITION] > 0);
@@ -120,7 +123,9 @@ describe('NodeReplicationConnection session settlement (harper-pro#1189)', () =>
 			connection.getRecord({ id: 'a' }).catch(() => {});
 			connection.unsubscribe();
 			await attempt;
-			assert.deepStrictEqual(reports, [{ name: 'peer', database: 'db', url: null, finished: true }]);
+			assert.deepStrictEqual(reports, [
+				{ name: 'peer', database: 'db', url: null, finished: true, assignment: undefined },
+			]);
 			assert.strictEqual(connection.sharedStatus[CONNECTION_STATE_POSITION], CONNECTION_STATE_DOWN);
 			assert.strictEqual(connection.sharedStatus[LAST_ERROR_CODE_POSITION], 1008);
 		});
