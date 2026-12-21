@@ -33,7 +33,7 @@ import { physicalQualify } from './PhysicalQualify.ts';
 import { physicalHashJoin } from './PhysicalHashJoin.ts';
 import { physicalNestedLoopJoin } from './PhysicalNestedLoopJoin.ts';
 import { physicalIndexNestedLoopJoin } from './PhysicalIndexNestedLoopJoin.ts';
-import { whereToConditions, conditionUsesIndex, sortDrivesIndex } from '../optimizer/whereToConditions.ts';
+import { whereToConditions, conditionUsesIndex, sortDrivesIndex, sortedBy } from '../optimizer/whereToConditions.ts';
 import { analyzeJoin, pickIndexedProbe } from '../optimizer/joinAnalysis.ts';
 import { getSqlEngineConfig } from '../config.ts';
 import { EngineUnsupportedError } from '../errors.ts';
@@ -45,7 +45,11 @@ export function compileToPhysical(plan: LogicalPlan): PhysicalOp {
 function lower(plan: LogicalPlan, qualified: boolean): PhysicalOp {
 	switch (plan.kind) {
 		case 'Scan': {
-			const { conditions, operator, residual } = whereToConditions(plan.pushedFilter, plan.boundTable?.attributes);
+			const { conditions, operator, residual } = whereToConditions(
+				plan.pushedFilter,
+				plan.boundTable?.attributes,
+				sortedBy(plan)
+			);
 			// A scan with no index-driving predicate but a pushed sort on an indexed
 			// attribute is driven by the index's natural order — Table.search flags it
 			// needFullScan, so it must run with allowFullScan (D-219). validateScannable

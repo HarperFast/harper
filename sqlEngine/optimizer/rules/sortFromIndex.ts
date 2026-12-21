@@ -17,12 +17,11 @@ import { whereToConditions, conditionUsesIndex, type ConditionNode } from '../wh
 
 const EQUALITY = new Set(['equals', 'ne']);
 
-// an `or` of seeks on the attribute that are not all equalities, as a quoted range on an untyped one reads
-function isRangeUnion(condition: ConditionNode, attribute: string): boolean {
-	if (!('conditions' in condition) || condition.operator !== 'or') return false;
-	return condition.conditions.some(
-		(leaf) => 'attribute' in leaf && leaf.attribute === attribute && !EQUALITY.has(leaf.comparator ?? 'equals')
-	);
+// an `or` holding a range on the attribute, as a quoted range on an untyped one reads
+function isRangeUnion(condition: ConditionNode, attribute: string, inOr = false): boolean {
+	if ('conditions' in condition)
+		return condition.conditions.some((child) => isRangeUnion(child, attribute, inOr || condition.operator === 'or'));
+	return inOr && condition.attribute === attribute && !EQUALITY.has(condition.comparator ?? 'equals');
 }
 
 export function sortFromIndex(plan: LogicalPlan): LogicalPlan | null {
@@ -41,10 +40,11 @@ function rewrite(plan: LogicalPlan): LogicalPlan {
 				const attributes = child.boundTable?.attributes;
 				const column = attributes?.find((a) => a.name === attribute);
 				if (!column?.indexed) return { ...plan, input: child };
-				const { conditions } = whereToConditions(child.pushedFilter, attributes);
+				const { conditions } = whereToConditions(child.pushedFilter, attributes, attribute);
 				if (!column.isPrimaryKey && !conditions.some((c) => conditionUsesIndex(c, attributes, true)))
 					return { ...plan, input: child };
-				// Table.search orders a scan by a range on the sort attribute only when the range is one condition
+				// Table.search orders a scan by a range on the sort attribute only when the range is one condition, and an
+				// OR holding a quoted range on an untyped attribute is several
 				if (conditions.some((c) => isRangeUnion(c, attribute))) return { ...plan, input: child };
 				return { ...child, pushedSort: [key] };
 			}

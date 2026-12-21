@@ -17,7 +17,7 @@
  */
 
 import type { LogicalPlan, LogicalScan } from '../../logical/op.ts';
-import { whereToConditions } from '../whereToConditions.ts';
+import { sortedBy, whereToConditions } from '../whereToConditions.ts';
 
 export function limitPushdown(plan: LogicalPlan): LogicalPlan | null {
 	return rewrite(plan);
@@ -25,7 +25,7 @@ export function limitPushdown(plan: LogicalPlan): LogicalPlan | null {
 
 function scanHasResidual(scan: LogicalScan): boolean {
 	if (scan.residualFilter) return true;
-	return whereToConditions(scan.pushedFilter, scan.boundTable?.attributes).residual !== undefined;
+	return whereToConditions(scan.pushedFilter, scan.boundTable?.attributes, sortedBy(scan)).residual !== undefined;
 }
 
 function rewrite(plan: LogicalPlan): LogicalPlan {

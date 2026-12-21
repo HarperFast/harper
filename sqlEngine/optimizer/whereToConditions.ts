@@ -19,8 +19,10 @@
 import type { ExprNode } from '../parser/ast.ts';
 import { tokenizeLike } from '../expressions/like.ts';
 import { SCALAR_TYPES, WHOLE_NULL } from '../../resources/search.ts';
+import { stringToNumber } from '../expressions/values.ts';
 import {
 	readBound,
+	readSupersetRange,
 	readRange,
 	REFUSED,
 	WITHHELD,
@@ -83,7 +85,12 @@ export type IndexedAttribute = {
 const LOWER_COMPARATORS: Record<string, 'ge' | 'gt'> = { ge: 'ge', gt: 'gt' };
 const UPPER_COMPARATORS: Record<string, 'le' | 'lt'> = { le: 'le', lt: 'lt' };
 
-export function whereToConditions(predicate: ExprNode | undefined, attributes?: IndexedAttribute[]): ConvertResult {
+/** `sortedBy` names the attribute a pushed sort orders the scan by, whose ranges must stay one ordered seek. */
+export function whereToConditions(
+	predicate: ExprNode | undefined,
+	attributes?: IndexedAttribute[],
+	sortedBy?: string
+): ConvertResult {
 	if (!predicate) {
 		return { conditions: [], operator: 'and' };
 	}
@@ -91,6 +98,12 @@ export function whereToConditions(predicate: ExprNode | undefined, attributes?: 
 	const conditions: ConditionNode[] = [];
 	const residuals: ExprNode[] = [];
 	for (const e of conjuncts) {
+		const superset = sortedBy === undefined ? undefined : supersetRange(e, attributes, sortedBy);
+		if (superset) {
+			conditions.push(superset);
+			residuals.push(e);
+			continue;
+		}
 		const cond = convertLeaf(e, attributes);
 		if (cond && attributes) markWholeNull(cond, attributes);
 		// Only push a conjunct into the Resource API condition tree when every
@@ -267,6 +280,12 @@ export function conditionUsesIndex(
  * matches legacy in both directions. Secondary-index sort streaming can be a
  * follow-up once those two divergences are handled.
  */
+/** The column a scan's pushed sort orders it by. */
+export function sortedBy(scan: { pushedSort?: { expr: ExprNode }[] }): string | undefined {
+	const key = scan.pushedSort?.[0]?.expr;
+	return key?.kind === 'column' ? key.name : undefined;
+}
+
 export function sortDrivesIndex(
 	pushedSort: { expr: ExprNode }[] | undefined,
 	attributes: IndexedAttribute[] | undefined
@@ -438,6 +457,37 @@ function findAttribute(name: string, attributes: IndexedAttribute[] | undefined)
 	return attributes?.find((attribute) => attribute.name === name);
 }
 
+// a quoted range on the untyped, indexed attribute a scan is sorted by, as one ordered seek
+function supersetRange(
+	expr: ExprNode,
+	attributes: IndexedAttribute[] | undefined,
+	sortedBy: string
+): ConditionNode | undefined {
+	const attribute = findAttribute(sortedBy, attributes);
+	if (!attribute?.indexed || attribute.elementType !== undefined) return undefined;
+	if (attribute.type !== undefined && attribute.type !== 'Any') return undefined;
+	let bounds: [unknown, Comparator][];
+	if (expr.kind === 'binop') {
+		const comparator = BINARY_TO_COMPARATOR[expr.op];
+		const colLit = comparator && pickColumnAndLiteral(expr.left, expr.right);
+		if (!colLit || colLit.column !== sortedBy || colLit.value == null) return undefined;
+		const read = colLit.reversed ? (REVERSED_COMPARATOR[comparator] ?? comparator) : comparator;
+		if (read === 'equals' || read === 'ne') return undefined;
+		bounds = [[colLit.value, read]];
+	} else if (expr.kind === 'between') {
+		if (expr.negated || expr.expr.kind !== 'column' || expr.expr.name !== sortedBy) return undefined;
+		if (expr.low.kind !== 'literal' || expr.high.kind !== 'literal') return undefined;
+		if (expr.low.value == null || expr.high.value == null) return undefined;
+		bounds = [
+			[expr.low.value, 'ge'],
+			[expr.high.value, 'le'],
+		];
+	} else return undefined;
+	if (!bounds.some(([value]) => typeof value === 'string')) return undefined;
+	const { comparator, value } = readSupersetRange(bounds as Parameters<typeof readSupersetRange>[0]);
+	return { attribute: sortedBy, comparator, value };
+}
+
 function seeksOf(reading: BoundReading): Seek[] | undefined {
 	return reading === WITHHELD || reading === REFUSED ? undefined : reading;
 }
@@ -588,18 +638,22 @@ function typeOf(name: string, attributes: IndexedAttribute[] | undefined): strin
 	return attributes?.find((attribute) => attribute.name === name)?.type;
 }
 
-// a list attribute's element type, which its index holds an entry for
 function typeOfAttribute(name: string, attributes: IndexedAttribute[] | undefined): string | undefined {
 	const attribute = findAttribute(name, attributes);
 	return attribute?.elementType ?? attribute?.type;
 }
 
-// An IN item also matches the text of a number (legacy AlaSQL's loose `==` membership): `id IN (5)` finds '5'.
-// `readBound` reads a string on an untyped attribute as itself and its number. A BigInt item is read by BigInt(),
-// and beyond 2^53 the other form spells another integer.
+// An IN item also matches the other form of a number (legacy AlaSQL's loose `==` membership): `id IN (5)` finds '5'.
+// `readBound` reads a string on an untyped attribute as itself and its number; an ID or a list with no element type
+// gets the number here. A BigInt item is read by BigInt(), and beyond 2^53 the other form spells another integer.
 function inVariants(value: unknown, attribute: IndexedAttribute | undefined): unknown[] {
-	if ((attribute?.elementType ?? attribute?.type) !== 'BigInt' && typeof value === 'number' && Number.isFinite(value))
-		return [value, String(value)];
+	const type = attribute?.elementType ?? attribute?.type;
+	if (type === 'BigInt') return [value];
+	if (typeof value === 'number') return Number.isFinite(value) ? [value, String(value)] : [value];
+	if (typeof value === 'string' && (type === 'ID' || type === 'array')) {
+		const n = stringToNumber(value);
+		if (n === n) return [value, n];
+	}
 	return [value];
 }
 

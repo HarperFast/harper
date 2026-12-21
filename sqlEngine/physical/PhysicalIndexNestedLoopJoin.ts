@@ -98,7 +98,8 @@ export function physicalIndexNestedLoopJoin(left: PhysicalOp, opts: IndexNLJoinO
 function probeValues(value: unknown, opts: IndexNLJoinOptions): unknown[] | undefined {
 	if (neverEqual(value)) return undefined;
 	if (typeof value === 'object' && !(value instanceof Date)) {
-		if (opts.innerIsPrimaryKey && (Array.isArray(value) || ArrayBuffer.isView(value))) return [value];
+		if (opts.innerIsPrimaryKey && (ArrayBuffer.isView(value) || (Array.isArray(value) && value.every(isKeyPart))))
+			return [value];
 		throw new EngineRuntimeError(
 			`a join key of "${opts.innerAttribute}" is an array, object or binary value, which its index cannot look up; join on a scalar value`
 		);
@@ -131,6 +132,11 @@ function probeValues(value: unknown, opts: IndexNLJoinOptions): unknown[] | unde
 	}
 	const epoch = typeof value === 'string' ? isoEpoch(value) : undefined;
 	return epoch === undefined ? [value] : [value, epoch];
+}
+
+// a part of a composite primary key: anything but an object
+function isKeyPart(part: unknown): boolean {
+	return part === null || typeof part !== 'object' || part instanceof Date;
 }
 
 function epochOf(date: Date): number | undefined {

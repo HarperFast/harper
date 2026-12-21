@@ -9667,7 +9667,6 @@ export function makeTable(options): TableResourceClass {
 			// misplans (harper#1572). Copy the array and every entry (recursing into
 			// nested `and`/`or` groups) up front so all downstream mutation is on our own
 			// objects. Entries are small and shallow; the clone is cheap next to the query.
-			// marked before the scope conditions below, which keep their URL reading
 			conditions = cloneConditions(conditions, target[SQL_VALUE] === true);
 			if (hasRelationships && isRowScopedUser(context?.user)) refuseScopedConditionPaths(conditions, sort, context);
 			let orderAlignedCondition;
