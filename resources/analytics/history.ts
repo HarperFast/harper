@@ -71,7 +71,7 @@ export function getHistoryStore(retryNow = false): HistoryStore | undefined {
 		if (mayHoldCutover === false) {
 			tableOnly = true;
 			log.warn(
-				'Analytics history could not be opened and this node has stored none yet; analytics stays in the hdb_analytics table until Harper restarts',
+				`Analytics history could not be opened at ${historyStorePath()}, which holds none yet. Analytics stays in the hdb_analytics table while this process runs; the next start with history on tries again`,
 				error
 			);
 			return undefined;
