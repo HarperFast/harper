@@ -51,7 +51,7 @@ The value is a quoted `major.minor`. A full version such as `'5.4.6'` is read as
 Where it can be set:
 
 - **The configuration file**, by hand. This is the way to set it on a version before v5.5.0, which does not know the key and ignores it.
-- **[`set_configuration`](../operations-api/operations.md#set_configuration)** with `"rollbackVersion": "5.4"`, from v5.5.0. It refuses a value that is not a version, with a `400`, and refuses with a `409` while `HARPER_SET_CONFIG` or `HARPER_CONFIG` sets the key or a value one of them set earlier is still to be cleared by a restart. It writes the file durably before it answers. `"rollbackVersion": null` clears it for the next start.
+- **[`set_configuration`](../operations-api/operations.md#set_configuration)** with `"rollbackVersion": "5.4"`, from v5.5.0. It refuses a value that is not a version, with a `400`, and refuses with a `409` while `HARPER_SET_CONFIG`, `HARPER_CONFIG` or `HARPER_DEFAULT_CONFIG` sets the key, or while a value one of them set earlier is still to be cleared by a restart. It writes the file durably before it answers. `"rollbackVersion": null` clears it for the next start.
 - **`HARPER_SET_CONFIG`, `HARPER_CONFIG` or `HARPER_DEFAULT_CONFIG`**, as `{"rollbackVersion": "5.4"}`. A value from one of these lasts as long as the variable does: [`activate_features` cannot remove it](#when-the-setting-comes-from-an-environment-variable).
 - **An `HDB_CONFIG` template**, for a new install that should start with the setting.
 

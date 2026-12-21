@@ -2203,8 +2203,10 @@ describe('deploy by reference (by_ref)', () => {
 		});
 
 		it('reads rollbackVersion=null as null, the value that clears the setting', () => {
-			process.argv = ['node', 'harper', 'set_configuration', 'rollbackVersion=null'];
-			assert.strictEqual(buildRequest().rollbackVersion, null);
+			for (const typed of ['null', ' null ']) {
+				process.argv = ['node', 'harper', 'set_configuration', `rollbackVersion=${typed}`];
+				assert.strictEqual(buildRequest().rollbackVersion, null);
+			}
 		});
 
 		it('leaves ordinary refs and other fields alone', () => {
