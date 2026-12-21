@@ -53,10 +53,12 @@ function lower(plan: LogicalPlan, qualified: boolean): PhysicalOp {
 			// pushed sort, validateScannable passes any scan, so a pushed non-driving
 			// condition (LIKE→contains) must be allowed to full-scan too. A pushed
 			// non-PK sort keeps its D-219 handling.
-			const indexDriven = conditions.some((c) => conditionUsesIndex(c, plan.boundTable?.attributes));
+			const attributes = plan.boundTable?.attributes;
+			const indexDriven = conditions.some((c) => conditionUsesIndex(c, attributes, true));
 			const allowFullScan =
 				!indexDriven &&
-				(sortDrivesIndex(plan.pushedSort, plan.boundTable?.attributes) ||
+				(conditions.some((c) => conditionUsesIndex(c, attributes)) ||
+					sortDrivesIndex(plan.pushedSort, attributes) ||
 					(!plan.pushedSort && getSqlEngineConfig().allowFullScan));
 			let op = physicalIndexScan(plan, { conditions, operator, allowFullScan });
 			const combinedResidual = mergeResidual(residual, plan.residualFilter);
@@ -113,6 +115,7 @@ function lowerJoin(join: LogicalJoin): PhysicalOp {
 			innerResource: inner.boundTable?.resource,
 			innerAlias: analysis.rightAlias,
 			innerAttribute: probe.attribute,
+			innerAttributeType: inner.boundTable?.attributes.find((attribute) => attribute.name === probe.attribute)?.type,
 			outerKey: probe.pair.outer,
 			innerBaseConditions: conditions,
 			innerOperator: operator,

@@ -65,6 +65,11 @@ function getImportModules() {
 		);
 	return importModules;
 }
+/** Test seam: the preloads are resolved once per process, at the first spawn, which any earlier suite may make. */
+function resetPreloadModules() {
+	importModules = undefined;
+	requireModules = undefined;
+}
 let requireModules;
 function getRequireModules() {
 	if (requireModules === undefined)
@@ -101,6 +106,7 @@ const FORCE_EXIT = 'force-exit';
 // Worker -> main request to push out the force-terminate backstop while the worker gracefully drains
 // in-flight work (e.g. replication blob sends) before shutdown. Carries an absolute epoch deadline.
 const EXTEND_SHUTDOWN_DEADLINE = 'extend-shutdown-deadline';
+const LISTENERS_CLOSING = 'worker-listeners-closing';
 const REGISTER_PROCESS_GROUP = 'register-process-group';
 const UNREGISTER_PROCESS_GROUP = 'unregister-process-group';
 // Worker -> main: ask whether a dead owner thread's tracked process groups have been confirmed
@@ -145,6 +151,24 @@ function armSelfExit(delay?: any) {
 		// require('why-is-node-running')();
 		realExit(0);
 	}, delay).unref(); // don't block the shutdown
+}
+
+function notifyListenersClosing() {
+	parentPort?.postMessage({ type: LISTENERS_CLOSING });
+}
+
+// An exclusive replacement can bind once the outgoing worker stops accepting, even if an
+// accepted HTTP request is still draining. Exit also releases the port if that worker dies.
+function whenListenersReleased(worker) {
+	return new Promise<void>((resolve) => {
+		const released = () => {
+			worker.off('exit', released);
+			worker.off(LISTENERS_CLOSING, released);
+			resolve();
+		};
+		worker.once('exit', released);
+		worker.once(LISTENERS_CLOSING, released);
+	});
 }
 
 // Worker-side: push both termination backstops out to `deadlineMs` (an absolute epoch timestamp) so the
@@ -197,10 +221,10 @@ export {
 	shutdownWorkers,
 	shutdownWorkersNow,
 	forceWorkerExit,
-	forceUwsWorkersToExit,
 	workers,
 	setMonitorListener,
 	sampleWorkerELU,
+	sinceLastWorkerReport,
 	onMessageFromWorkers,
 	setIsolatedWorkerReconciler,
 	setRunningIsolatedApplicationsGetter,
@@ -211,7 +235,6 @@ export {
 	isDedicatedWorker,
 	markBranchStorePath,
 	ownsStoreMaintenance,
-	ownsStoreExpiration,
 	workersForApplication,
 	stopWorker,
 	stopWorkersForExit,
@@ -233,6 +256,7 @@ export {
 	setTerminateTimeout,
 	getTerminateTimeout,
 	extendShutdownDeadline,
+	notifyListenersClosing,
 	restoreShutdownDeadline,
 	notifyJobCleanupComplete,
 	beginProcessShutdown,
@@ -258,6 +282,7 @@ export {
 	failedClosedInMemory,
 	setCanaryVerdictTimeout,
 	setRootComponentsReload,
+	resetPreloadModules,
 	processIncarnation,
 	whenThreadsStarted,
 	threadsHaveStarted,
@@ -327,11 +352,6 @@ function markBranchStorePath(path?: any, isBranch: any = true) {
 function ownsStoreMaintenance(storePath?: any) {
 	if (workerData?.isolatedApplication !== undefined) return branchStorePaths.has(storePath);
 	return getWorkerIndex() === getWorkerCount() - 1;
-}
-/** The "worker 0" counterpart: expiration eviction for `storePath`. */
-function ownsStoreExpiration(storePath?: any) {
-	if (workerData?.isolatedApplication !== undefined) return branchStorePaths.has(storePath);
-	return getWorkerIndex() === 0;
 }
 /**
  * Whether a singleton set up by APPLICATION CODE runs here (a caching table's `sourcedFrom`
@@ -407,13 +427,7 @@ function armWorkerTerminate(worker: any, delay: number) {
 	).unref();
 }
 
-/**
- * Stop `worker` from outside, resolving once it has exited (at once on Bun, which is only asked). terminate() stops
- * its JavaScript where it stands, and a worker holding uWebSockets.js sockets cannot survive that: they are libuv
- * handles Node never closes, so its teardown aborts the process, as does a request uWS hands the stopped isolate.
- * Such a worker exits itself instead (its `exit` listener closes them). One still busy after
- * threadTerminationTimeout is terminated anyway, and aborts the process.
- */
+/** Stop `worker` from outside, resolving once it has exited (at once on Bun, which is only asked). */
 function forceWorkerExit(worker: any): Promise<unknown> | undefined {
 	if (isBun) {
 		try {
@@ -421,44 +435,7 @@ function forceWorkerExit(worker: any): Promise<unknown> | undefined {
 		} catch {}
 		return;
 	}
-	if (!worker.usesUwsBackend) return worker.terminate();
-	return (worker.forcedExit ??= new Promise<void>((resolve) => {
-		if (worker.threadId === -1) return resolve();
-		const terminate = () => {
-			clearTimeout(fallback);
-			worker.terminate().then(() => resolve());
-		};
-		const fallback = setTimeout(
-			() => {
-				harperLogger.warn(
-					'Thread did not exit on request; terminating it, which aborts the process if it holds uWebSockets.js sockets',
-					worker.threadId
-				);
-				terminate();
-			},
-			Math.min(threadTerminationTimeout, shutdownDrainRuntimeModule.MAX_TIMER_MS)
-		);
-		worker.once('exit', () => {
-			clearTimeout(fallback);
-			resolve();
-		});
-		try {
-			worker.postMessage({ type: FORCE_EXIT });
-		} catch {
-			terminate();
-		}
-	}));
-}
-
-/** Main exits on a signal without waiting for workers, and Node's exit tears them down as terminate() does. */
-function forceUwsWorkersToExit(): Promise<unknown> {
-	beginProcessShutdown();
-	return Promise.all(workers.filter((worker) => worker.usesUwsBackend).map(forceWorkerExit));
-}
-
-// Node hands a worker `${value}` for every key it is given, so a key counts as set exactly when http.ts will read it so.
-function usesUwsBackend(env: NodeJS.Dict<unknown>): boolean {
-	return ['HARPER_UWS_UDS', 'HARPER_UWS_HTTP'].some((name) => Object.hasOwn(env, name) && `${env[name]}` !== '');
+	return worker.terminate();
 }
 
 let workersStoppedForExit: Promise<unknown> = Promise.resolve();
@@ -658,6 +635,7 @@ if (!parentPort) {
 		await (pendingProcessGroupTerminations.get(message.ownerThreadId) ?? Promise.resolve());
 		worker.postMessage({ type: PROCESS_GROUP_TERMINATION_CONFIRMED, requestId: message.requestId });
 	});
+	onMessageByType(LISTENERS_CLOSING, (_message, worker) => worker?.emit(LISTENERS_CLOSING));
 	onMessageByType(EXTEND_SHUTDOWN_DEADLINE, (message, worker) => {
 		worker?.extendTerminateDeadline?.(message.deadlineMs);
 	});
@@ -673,6 +651,7 @@ for (const type of [
 	hdbTerms.ITC_EVENT_TYPES.RESOURCE_OPENAPI_RESPONSE,
 	hdbTerms.ITC_EVENT_TYPES.MIDDLEWARE_CHAINS_REQUEST,
 	hdbTerms.ITC_EVENT_TYPES.MIDDLEWARE_CHAINS_RESPONSE,
+	hdbTerms.ITC_EVENT_TYPES.DRAIN_MQTT_WILLS,
 	hdbTerms.ITC_EVENT_TYPES.OPERATION_REGISTERED,
 	hdbTerms.ITC_EVENT_TYPES.OPERATION_EXECUTE_REQUEST,
 	hdbTerms.ITC_EVENT_TYPES.OPERATION_EXECUTE_RESPONSE,
@@ -1591,6 +1570,7 @@ function startWorker(path?: any, options: any = {}, startOptions: any = {}) {
 		...options,
 		env: compileCacheWorkerEnv(options.env),
 	});
+	worker.startedAt = Date.now();
 	// now that we have the new thread ids, we can finishing connecting the channel and notify the existing
 	// worker of the new port with thread id.
 	const isJobWorker = options.name === hdbTerms.THREAD_TYPES.JOB;
@@ -1606,9 +1586,8 @@ function startWorker(path?: any, options: any = {}, startOptions: any = {}) {
 		);
 	}
 	addPort(worker, true, isJobWorker);
-	worker.usesUwsBackend =
-		!isJobWorker && usesUwsBackend(options.env && typeof options.env === 'object' ? options.env : process.env);
 	worker.unexpectedRestarts = options.unexpectedRestarts || 0;
+	worker.replaceable = options.replaceable !== false;
 	worker.startCopy = (copyOptions) => {
 		// in a shutdown sequence we use overlapping restarts, starting the new thread while waiting for the old thread
 		// to die, to ensure there is no loss of service and maximum availability.
@@ -1948,6 +1927,8 @@ async function replaceWorkers(
 			// A refusal ends the rollout wherever it was decided, including by a crash restart's canary.
 			if (certification?.decision && refusesRelease(certification.decision)) break;
 			if ((name && !typeMatches(name, worker.name)) || worker.wasShutdown) continue; // filter by type, if specified
+			// a one-shot worker is left to finish: a copy would re-run its work without what only its first spawn was given
+			if (startReplacementThreads && worker.replaceable === false) continue;
 			// exited on its own since the snapshot; its exit handler restarts it (or holds that start for a decision)
 			if (!workers.includes(worker)) continue;
 			if (application !== '*' && worker.application !== application && !(withPool && !worker.application)) continue;
@@ -2124,13 +2105,10 @@ async function replaceWorkers(
 				// non-overlapping types have no advance replacement, so start it once the old one is gone
 				if (!overlapping && startReplacementThreads && !processShuttingDown) worker.startCopy();
 			});
-			// Overlapping types we couldn't pre-start (Windows/Bun): start the replacement now that the old
-			// worker is releasing its port. server.close() stops accepting immediately, so the port frees up
-			// well before the replacement finishes booting and binds. A worker answering a certifying deploy keeps
-			// its ports while its drain holds that deploy, so its copy starts once it has exited.
+			// A shutdown drain may hold an exclusive port long enough for an immediate replacement to miss its bind.
 			let replacementStarting;
 			if (overlapping && startReplacementThreads && !canPreStartReplacement && !processShuttingDown) {
-				replacementStarting = (answersCertifyingDeploy(worker) ? whenDone : Promise.resolve())
+				replacementStarting = (answersCertifyingDeploy(worker) ? whenDone : whenListenersReleased(worker))
 					.then(() => (processShuttingDown ? false : startedCopyOf(worker)))
 					.then((started) => {
 						if (!started && !processShuttingDown) replacementsFailedToStart++;
@@ -2820,6 +2798,16 @@ function recordResourceReport(worker?: any, message?: any) {
 	worker.resources = message;
 	// we want to record when this happens so we know if it has reported recently
 	worker.resources.updated = Date.now();
+}
+
+/**
+ * Milliseconds since `worker` last turned its event loop over, measured by its 1 s resource report: a
+ * loop that has stopped yielding cannot post one. Before the first report, the time since the worker was
+ * started; undefined only for a worker object this thread did not start.
+ */
+function sinceLastWorkerReport(worker?: any, now = Date.now()): number | undefined {
+	const since = worker?.resources?.updated ?? worker?.startedAt;
+	return since > 0 ? now - since : undefined;
 }
 
 function setMonitorListener(listener?: any) {
@@ -3604,8 +3592,7 @@ if (isMainThread) {
 		armSelfExit(threadTerminationTimeout);
 	});
 	onMessageByType(ALL_REQUESTS_DRAINED, () => allRequestsDrained.resolve());
-	// Sent where terminate() would crash the process: always on Bun (a NAPI segfault), and to a worker serving
-	// through uWebSockets.js, whose exit listener closes its sockets.
+	// Sent where terminate() would crash the process: on Bun (a NAPI segfault).
 	onMessageByType(FORCE_EXIT, () => {
 		realExit(0);
 	});

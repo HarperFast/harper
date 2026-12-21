@@ -24,14 +24,13 @@ Generally, dependencies are added by simply adding them to the dependencies list
 
 ## react-native-fs (removed from the published tree, not a dependency)
 
-This is the inverse of the entries below — a dependency we take deliberate steps to _not_ ship.
+This is the inverse of the entries below — a dependency we took deliberate steps to _not_ ship.
 
-- Where it comes from: `alasql` declares `optionalDependencies: { "react-native-fs": "^2.20.0" }`, and `react-native-fs` peer-depends on `react-native` **without** marking it optional. npm 7+ auto-installs peer dependencies, so resolving alasql pulls in `react-native`, `react`, `hermes`, `metro` and `react-devtools-core` — ~140MB and ~200 packages (#1937).
-- Why none of it is needed: every `require('react-native-fs')` in `alasql/dist/alasql.fs.js` sits behind a `utils.isReactNative` guard, so it is unreachable under Node. Harper only uses `alasql.parse` plus its function extensions.
+- Where it came from: `alasql` declared `optionalDependencies: { "react-native-fs": "^2.20.0" }`, and `react-native-fs` peer-depends on `react-native` **without** marking it optional, so npm 7+ installed `react-native`, `react`, `hermes`, `metro` and `react-devtools-core` with it — ~140MB and ~200 packages (#1937). AlaSQL is no longer a dependency (Harper parses and runs SQL itself, see `sqlTranslator/DESIGN.md`), so nothing in the lock declares `react-native-fs` now.
 - How it is removed: `build-tools/bundleDependencies.ts` omits unused optional `react-native-fs` declarations from copied package manifests before bundling the locked JavaScript closure. Its reachability walk preserves children shared with other production dependencies and never severs an explicit required producer. Development-installed manifests and the repository lock stay intact.
 - Why bundling: root `overrides` do not constrain a consumer's install, and npm 12 [no longer honors shrinkwraps](https://docs.npmjs.com/cli/v12/using-npm/changelog/). The published `bundleDependencies` ships the tested JavaScript bytes for registry, tarball and global installs. Native-containing roots remain regular, exact-pinned dependencies so npm selects the consumer's platform; their ranged transitives and externally supplied optional peers are outside the bundle's reproducibility guarantee.
-- Docker image: a standard global install uses the same portable bundle. The copied AlaSQL manifest no longer declares the unused optional edge, so the image no longer re-adds the React Native subtree. PR consumer tests run `npm ci` after installation, and archive/installed checks reject native binaries in the bundle and verify locked versions and shared storage-module resolution.
-- Eventual removal: retire the React Native rule once AlaSQL stops declaring that optional dependency. The helper also cuts optional-peer-only `utf-8-validate` references when they appear in the bundled closure; explicit producers are preserved.
+- Docker image: a standard global install uses the same portable bundle. PR consumer tests run `npm ci` after installation, and archive/installed checks reject native binaries in the bundle and verify locked versions and shared storage-module resolution.
+- Eventual removal: with AlaSQL gone the React Native rule can be retired. The helper also cuts optional-peer-only `utf-8-validate` references when they appear in the bundled closure; explicit producers are preserved.
 
 ## graphql
 
@@ -68,14 +67,22 @@ This is the inverse of the entries below — a dependency we take deliberate ste
 - Can be deferred: Yes, this only loaded when secure sand-boxing is enabled and modules are loaded.
 - Eventual removal: Same as above
 
-## uWebSockets.js
+## @harperfast/harper-\* platform packages (optional dependencies of the published packages)
 
-- Need for usage: Optional high-performance HTTP/WebSocket backend (#914), gated default-off behind HARPER_UWS_UDS (plaintext UDS behind symphony) / HARPER_UWS_HTTP (direct plaintext TCP). Loaded lazily only when a flag is set.
-- Size/memory cost: Prebuilt native V8 addon (~1MB per platform binary; the GitHub tarball contains all platform binaries).
-- Security: Actively maintained C++ HTTP server; no npm advisory registry entry (installed from a pinned GitHub tarball, not from npm).
-- Binary compilation: Yes — ABI-locked, platform-specific prebuilt `.node` binaries committed in the repo. No musl/Alpine (glibc only). Harper declares version 20.68.0 as an optional peer; operators enabling the backend must install the pinned GitHub tarball separately. It remains a devDependency so Harper's uWS test jobs install it without adding the GitHub tarball to consumers' production locks.
+- Need for usage: Harper's native addon, `harper.node`, built in this repository from `native/` (below). Its only part today is the uWS HTTP/WebSocket backend (#914): it serves the per-worker Unix domain sockets (plaintext UDS behind a TLS-terminating proxy) by default (`http.domainSocketServer`), and a direct plaintext TCP port behind HARPER_UWS_HTTP. It is loaded only when `tls.unixDomainSockets` or HARPER_UWS_HTTP is set; Harper serves with Node's server where it does not load.
+- Size/memory cost: One platform package per install: 0.1–0.5 MB to download, 0.3–1.3 MB installed. The JavaScript ships in Harper's own package.
+- Security: First-party Apache-2.0 packages published by Harper's own release, at Harper's version, from the release's commit. The release manifest pins all seven exactly; they are absent from the source `package.json` and lockfile, since a version is published only by its release (`build-tools/bundleDependencies.ts` adds them when it stages the published manifest).
+- Transitive dependencies: None.
 - Overlap: Overlaps `ws` (WebSockets) and the Node/Bun HTTP paths; this is an alternative transport, not an addition.
-- Eventual removal: Kept as long as it demonstrates a meaningful throughput/latency win over the Node path; the flags let it be dropped without touching the default path.
+- Eventual removal: The uWS part is kept as long as it demonstrates a meaningful throughput/latency win over the Node path; the flags let it be dropped without touching the default path. The packages stay while any native part does.
+
+## uWebSockets and uSockets (vendored in `native/deps`), node-gyp (devDependency)
+
+- Need for usage: `native/` builds `harper.node`, whose uWS part binds the uWebSockets C++ server. uWebSockets and the uSockets commit it pins are copied in as plain files, only their `src` directories and both licenses; `native/deps/VERSION` names both commits and `native/scripts/updateUWebSockets.sh` reproduces the tree from a release tag. uWebSockets is not published to npm on its own, at its authors' request: it ships only inside Harper's addon. node-gyp 13.1.0, already in the lock through `re2`, builds it.
+- Size/memory cost: ~750 KB of C and C++ source in the repository, none of it in harper's npm package (`build-tools/check-harper-pack.mts` forbids `native/` and any addon outside `node_modules`).
+- Security: The same library uWebSockets.js wraps, built without TLS (`LIBUS_NO_SSL`), with PROXY protocol framing that an app opts into.
+- Binary compilation: Only in CI (`.github/workflows/native-build.yml`) and in the Docker images' build stage, published as the seven `@harperfast/harper-<target>` packages (macOS arm64 and x64, Linux arm64 and x64 on glibc 2.31+ and on musl, Windows x64; no Windows arm64); nothing compiles on install. A checkout builds it with `npm run build:native`.
+- Eventual removal: With the last native part.
 
 ## ws
 
@@ -116,16 +123,16 @@ This is the inverse of the entries below — a dependency we take deliberate ste
 
 ## tar-stream
 
-- Need for usage: The low-level USTAR pack/extract streams underneath `tar-fs`. Used directly by the RocksDB backup path (`dataLayer/rocksdbBackup.ts`) to append the database's file-backed blobs (and the generated READMEs) into the `get_backup` archive: the native engine backup emits a plain tar, and its entries are streamed on while blob/README entries are packed and appended before the single end-of-archive trailer. Declared as a direct dependency (rather than relied on transitively via `tar-fs`) so the import contract is stable across package-manager layouts.
+- Need for usage: The low-level USTAR pack/extract streams underneath `tar-fs`. Used directly by the RocksDB backup path (`dataLayer/rocksdbBackup.ts`) to append the database's file-backed blobs (and the generated READMEs) into the `get_backup` archive: the native engine backup emits a plain tar, and its entries are streamed on while blob/README entries are packed and appended before the single end-of-archive trailer. Its extract stream reads that archive back for `restore_backup file=` (`dataLayer/archiveExtraction.ts`), which routes each entry to the database directory or a blob root as it is uploaded. Declared as a direct dependency (rather than relied on transitively via `tar-fs`) so the import contract is stable across package-manager layouts.
 - Size/memory cost: Approximately 30KB
 - Security: None known
 - Overlap: Pulled in transitively by `tar-fs` already; declaring it direct only pins the contract, no new tree.
-- Can be deferred: Only loaded on the `get_backup` blob path
-- Eventual removal: We could write our own minimal USTAR encoder (the engine binding already ships one)
+- Can be deferred: `dataLayer/rocksdbBackup.ts` imports the packer at the top, so it loads at startup; the archive restore loads the extractor on first use
+- Eventual removal: We could write our own minimal USTAR encoder (the engine binding already ships one), but the restore would still need an extractor
 
 ## gunzip-maybe
 
-- Need for usage: Used by deploy component
+- Need for usage: Used by deploy component, and by `restore_backup file=` to accept a gzipped or a plain `get_backup` archive (zlib checks the gzip trailer's CRC32 and length as it inflates)
 - Size/memory cost: Approximately 320B
 - Security: None
 - Overlap: None
@@ -212,10 +219,11 @@ This is the inverse of the entries below — a dependency we take deliberate ste
 ## @aws-sdk/client-s3, @aws-sdk/lib-storage (optional peerDependencies)
 
 - Need for usage: the `export_to_s3` operation (`dataLayer/export.ts`) and the `import_from_s3` operation (`dataLayer/bulkLoad.ts`, via `utility/AWS/AWSConnector.ts`) — reading an S3 object to import, and multipart-uploading an export result to S3.
+- Restore pull (`dataLayer/archiveSources/s3.ts`): an `s3` source of `restore_backup_archive` signs its `GetObject` with `@aws-sdk/client-s3` only (no `lib-storage`), and the bytes travel through `utility/httpsGet.ts`. The client gets a structural `requestHandler` (`{ handle, destroy }`, no `@smithy/*` import) so the address policy, deadline and teardown have one owner; an explicit `endpoint`, so `AWS_ENDPOINT_URL_S3` and profile endpoints never apply; and `maxAttempts: 1`, since a retry would re-send bearer material and a failed pull is re-sent by the operator. The handler was verified against 3.0.0 (the oldest in the `^3.0.0` range) and 3.1184.0, and the tests run against the dev dependency, so no minimum version is enforced. A missing SDK refuses the request with the same 501 `MissingAwsSdkError`.
 - Classification: **optional `peerDependency`**, not a direct dependency, mirroring `@aws-sdk/client-bedrock-runtime` above. `package.json` declares both in `peerDependenciesMeta.<pkg>.optional: true`. `AWSConnector.ts` and `dataLayer/export.ts` `require()` the SDKs lazily, through the shared `utility/AWS/awsSdkLoader.ts` helper, only when an S3 export/import actually runs. The helper first tries a normal `require()` (finds an SDK installed alongside Harper itself); if that's `MODULE_NOT_FOUND` for one of these two packages, it retries with a `node:module` `createRequire` anchored at the configured Harper instance root (`rootPath`/`ROOTPATH`, e.g. `/home/harperdb/harper` in the official Docker image) — the volume an operator actually owns and where `npm install @aws-sdk/client-s3 @aws-sdk/lib-storage` naturally lands, since Harper's own code lives in a separate global `node_modules` tree the operator doesn't control (`$NPM_CONFIG_PREFIX/lib/node_modules/harper`) that a rootPath-local install would never reach via Node's normal `require` walk. If both attempts fail, `export_to_s3` and `import_from_s3` throw a 501 `MissingAwsSdkError` naming the rootPath: "S3 export/import requires the optional AWS SDK — npm install @aws-sdk/client-s3 @aws-sdk/lib-storage in the Harper instance root (<rootPath>), or alongside Harper globally". Every other operation is unaffected. The official Docker image (`Dockerfile`) preinstalls both packages globally alongside Harper, so S3 export/import works out of the box there — only npm/tarball consumers who never touch it get to skip the install.
 - Size/memory cost: ~18 MB unpacked including transitive `@smithy/*` packages. Paid by the official Docker image (preinstalled) and by npm/tarball operators who explicitly add both SDKs to their own project's `package.json`; skipped by everyone else.
 - Security: AWS-maintained, weekly-cadence releases. CVE history is in the standard AWS SDK channel; Harper does not freeze the patch range — operators install the version their project pins.
-- Environment interaction: None at Harper load time (the `require()` only fires when `export_to_s3` or `import_from_s3` is invoked). At runtime, the SDK uses the credentials passed in the operation body (`aws_access_key_id`/`aws_secret_access_key`/`region`), not the ambient AWS credential chain.
+- Environment interaction: None at Harper load time (the `require()` only fires when `export_to_s3`, `import_from_s3` or an `s3` restore pull is invoked). At runtime, the SDK uses the credentials passed in the operation body (`aws_access_key_id`/`aws_secret_access_key`/`region`), not the ambient AWS credential chain.
 - Overlap: None — no other Harper code path touches S3.
 - Transitive dependencies: Large `@smithy/*` set shared with `@aws-sdk/client-bedrock-runtime`'s tree. Acceptable because installation is opt-in via peerDep.
 - Can be deferred: Yes, by design — lazily required on first S3 export/import call. Customers who never use these two operations never load it.

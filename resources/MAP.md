@@ -13,7 +13,7 @@ Where things are in `resources/`. The rules live in [DESIGN.md](DESIGN.md): read
 - `PrimaryRocksDatabase.ts`, `RocksIndexStore.ts` — RocksDB primary and index stores
 - `RocksTransactionLogStore.ts`, `auditStore.ts` — per-origin transaction logs; audit records, audit floor, per-log purge bounds, database generation
 - `replayLogs.ts`, `replayLogsGuards.ts` — crash replay of the transaction logs
-- `transactionBroadcast.ts`, `IterableEventQueue.ts` — commit notification fan-out; subscription queues
+- `transactionBroadcast.ts`, `IterableEventQueue.ts` — commit notification fan-out; subscription queues, `limitQueued`
 - `subscriptionCheckpoint.ts`, `originClosedFloor.ts` — per-origin subscription checkpoints; the certified local log floor
 - `transactionLogAbortMarkers.ts` — the process-latched abort-marker and write-intent settings (`latchAbortMarkers`, `latchWriteIntents`)
 - `search.ts` — FIQL parsing, condition planning and estimation, index scans, joins

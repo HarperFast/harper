@@ -11,7 +11,7 @@
  */
 
 const assert = require('assert');
-const alasql = require('alasql');
+const { parse: parseSql } = require('#src/sqlTranslator/parser/parser');
 
 const router = require('#src/sqlEngine/router');
 const binder = require('#src/sqlEngine/binder/bind');
@@ -110,7 +110,7 @@ function evalCondition(row, c) {
 
 function runSql(sql) {
 	return new Promise((resolve, reject) => {
-		const parsed = alasql.parse(sql);
+		const parsed = parseSql(sql);
 		const variant = sql.trim().split(/\s+/)[0].toLowerCase();
 		router.route(
 			{
@@ -257,7 +257,7 @@ describe('sqlEngine phase 1: SELECT pipeline', () => {
 			primaryKey: 'id',
 			attributes: [
 				{ name: 'id', indexed: true },
-				{ name: 'active', indexed: true },
+				{ name: 'active', type: 'Boolean', indexed: true },
 			],
 			rows: [
 				{ id: 1, active: true },
@@ -290,7 +290,7 @@ describe('sqlEngine phase 1: SELECT pipeline', () => {
 			primaryKey: 'id',
 			attributes: [
 				{ name: 'id', indexed: true },
-				{ name: 'active', indexed: true, indexNulls: true },
+				{ name: 'active', type: 'Boolean', indexed: true, indexNulls: true },
 			],
 			rows: [
 				{ id: 1, active: true },
@@ -318,7 +318,7 @@ describe('sqlEngine phase 1: SELECT pipeline', () => {
 			primaryKey: 'id',
 			attributes: [
 				{ name: 'id', indexed: true },
-				{ name: 'b', indexed: true, indexNulls: true },
+				{ name: 'b', type: 'Int', indexed: true, indexNulls: true },
 			],
 			rows: [
 				{ id: 1, b: 1 },
@@ -591,7 +591,7 @@ describe('sqlEngine phase 1: SELECT pipeline', () => {
 	it("'auto' falls back to legacy when search() throws a ClientError", async () => {
 		makeThrowingTable(new ClientError('search rejected', 403));
 		process.env.HARPER_SQL_ENGINE = 'auto';
-		const parsed = alasql.parse('SELECT id FROM dev.user WHERE id = 1');
+		const parsed = parseSql('SELECT id FROM dev.user WHERE id = 1');
 		const data = await new Promise((resolve, reject) => {
 			router.route(
 				{
@@ -611,8 +611,8 @@ describe('sqlEngine phase 1: SELECT pipeline', () => {
 			primaryKey: 'id',
 			attributes: [
 				{ name: 'id', indexed: true },
-				{ name: 'name', indexed: true, indexNulls: true },
-				{ name: 'age', indexed: true, indexNulls: true },
+				{ name: 'name', type: 'String', indexed: true, indexNulls: true },
+				{ name: 'age', type: 'Int', indexed: true, indexNulls: true },
 			],
 			rows: [
 				{ id: 1, name: 'alice', age: 30 },

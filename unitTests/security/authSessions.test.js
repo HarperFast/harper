@@ -100,6 +100,36 @@ describe('authentication session helpers', function () {
 		await databases.system.hdb_session.delete(sessionIdOf(cookie));
 	});
 
+	it('keeps a login through a later update that spreads the session', async () => {
+		const { response } = await authenticate(remoteRequest(), async (request) => {
+			await request.login('admin', 'password');
+			assert.strictEqual(request.session.user, 'admin');
+			await request.session.update({ ...request.session, theme: 'dark' });
+		});
+		const cookie = sessionCookie(response);
+		await waitFor(async () => (await storedSession(cookie))?.theme === 'dark');
+		assert.strictEqual((await storedSession(cookie)).user, 'admin');
+		const { user } = await authenticate(remoteRequest({ cookie }));
+		assert.strictEqual(user?.username, 'admin');
+		await databases.system.hdb_session.delete(sessionIdOf(cookie));
+	});
+
+	it('fails a login whose session cannot be stored', async () => {
+		const { __setReadOnlyModeForTest } = require('#src/resources/readOnlyMode');
+		let failure;
+		await authenticate(remoteRequest(), async (request) => {
+			__setReadOnlyModeForTest(true);
+			try {
+				await request.login('admin', 'password');
+			} catch (error) {
+				failure = error;
+			} finally {
+				__setReadOnlyModeForTest(undefined);
+			}
+		});
+		assert.ok(failure, 'a login that stored no session must not report success');
+	});
+
 	it('overwrites a stored session field named update with the helper', async () => {
 		const first = await authenticate(remoteRequest(), (request) => request.session.update({ update: 'stored' }));
 		const cookie = sessionCookie(first.response);

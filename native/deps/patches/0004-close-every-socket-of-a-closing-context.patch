@@ -1,0 +1,34 @@
+A close callback that closed the next socket in the list sent us_socket_context_close along the
+loop's closed list, leaving the rest of the context open. It now closes the head until none is left.
+
+--- a/uSockets/src/context.c
++++ b/uSockets/src/context.c
+@@ -51,20 +51,14 @@ void us_listen_socket_close(int ssl, struct us_listen_socket_t *ls) {
+ }
+ 
+ void us_socket_context_close(int ssl, struct us_socket_context_t *context) {
+-    /* Begin by closing all listen sockets */
+-    struct us_listen_socket_t *ls = context->head_listen_sockets;
+-    while (ls) {
+-        struct us_listen_socket_t *nextLS = (struct us_listen_socket_t *) ls->s.next;
+-        us_listen_socket_close(ssl, ls);
+-        ls = nextLS;
+-    }
+-
+-    /* Then close all regular sockets */
+-    struct us_socket_t *s = context->head_sockets;
+-    while (s) {
+-        struct us_socket_t *nextS = s->next;
+-        us_socket_close(ssl, s, 0, 0);
+-        s = nextS;
++    /* Closing unlinks each socket from the context, and a close callback can close others: a socket
++     * it closes moves to the loop's closed list, so take the next one from the context each time */
++    while (context->head_listen_sockets) {
++        us_listen_socket_close(ssl, context->head_listen_sockets);
++    }
++
++    while (context->head_sockets) {
++        us_socket_close(ssl, context->head_sockets, 0, 0);
+     }
+ }
+ 

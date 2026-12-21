@@ -23,9 +23,10 @@ no longer exists, and the published path is never absent between an unlink and a
   before any worker binds.
 - The operations API's primary domain socket keeps the direct bind on purpose: `bin/cliOperations.ts`
   reads that file's presence as "Harper is running", so its unlink on close is load-bearing.
-- The uWS mirror (`HARPER_UWS_UDS`) keeps its direct bind: measured on uWebSockets.js 20.68.0,
-  `app.close()` never unlinks a `listen_unix` path, so it is not exposed. Bun restarts are
-  non-overlapping, so the Bun mirror is not exposed either.
+- The uWS mirror (`listenOnUwsServer`) binds the same temp name and renames it: `app.close()` never
+  unlinks a `listen_unix` path, but binding directly first unlinks the published path, which leaves
+  it absent while the replacement binds. Bun restarts are non-overlapping, so the Bun mirror binds
+  directly.
 - A mirror's `.yaml` is published only by the worker whose bind is the socket on disk.
   `restartWorkers()` never pre-starts an isolated application's worker, so on a certified (rolling
   or full-restart) redeploy its replacement is held: it loads beside its predecessor and binds only
@@ -38,6 +39,10 @@ no longer exists, and the published path is never absent between an unlink and a
   `cleanupApplicationSockets()` once an application has no slot) remove files their writer cannot.
   Covered by the redeploy suite in `integrationTests/components/isolated-application-lifecycle.test.ts`
   and the `publishUdsMetadata` cases in `unitTests/server/udsMirror.test.js`.
+
+## A shutdown drain runs while the worker's listeners still accept (`server/threads/threadServer.ts`, `server/mqtt.ts`)
+
+`shutdownServers()` runs `runShutdownDrains()` before `closeServers()`, because a drain needs the worker's open connections (blob sends, will delivery to subscribers). Its listeners keep accepting meanwhile, and with `reusePort` the kernel keeps handing the draining worker a share of new connections while a sibling could serve them. So a drain that stops admitting new work closes its own listeners when it starts: MQTT's `prepareShutdownWills` calls `STOP_ACCEPTING` on what `server.socket()` returned (every listener that call bound, its UDS mirror included), closes an MQTT WebSocket that still arrives on the open HTTP listener with 1001, and answers with CONNACK "server unavailable" a CONNECT that reaches an already admitted connection before the drain closes it. Accepting and then ending a socket before CONNACK looks like a network failure to the client (harper#4675's restart test). Pinned by `unitTests/server/mqttDrainStopsAccepting.test.js`.
 
 ## A worker that misses an ITC ack gets its OS thread state logged (`server/threads/manageThreads.ts`)
 
@@ -117,8 +122,7 @@ The guard installs when its module loads, and must be the first module of each t
 
 For the same reason, `nativeAddonAbi.ts` imports only Node builtins; the guard also uses the builtin-only `packageUtils.js` runtime-path helper. Out of scope:
 `NODE_OPTIONS` preloads. They run in the main thread before Harper's entry module, where no Harper
-code can precede them. `createUwsServer` checks the uWS binary itself, because `uws.js` rethrows
-any load error as a misleading "supports only Node.js versions" message.
+code can precede them.
 
 ## `threads.v8Flags` is applied once, before the first Harper worker (`server/threads/v8Flags.ts`)
 

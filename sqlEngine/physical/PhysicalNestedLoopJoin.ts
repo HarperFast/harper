@@ -14,6 +14,7 @@ import type { ExprNode } from '../parser/ast.ts';
 import type { PhysicalOp } from './op.ts';
 import type { Row, SqlEngineContext } from '../types.ts';
 import { compilePredicate } from '../expressions/compile.ts';
+import { EventLoopBudget } from '../../utility/eventLoopBudget.ts';
 import { EngineUnsupportedError } from '../errors.ts';
 
 export interface NestedLoopJoinOptions {
@@ -37,9 +38,12 @@ export function physicalNestedLoopJoin(left: PhysicalOp, right: PhysicalOp, opts
 				inner.push(rrow);
 			}
 
+			const budget = new EventLoopBudget();
 			for await (const lrow of left.execute(ctx)) {
 				let matched = false;
 				for (const rrow of inner) {
+					const pause = budget.pause();
+					if (pause) await pause;
 					const merged = { ...lrow, ...rrow };
 					if (on && !on(merged)) continue;
 					matched = true;

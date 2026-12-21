@@ -4,6 +4,7 @@ const { table, tables } = require('#src/resources/databases');
 const { loadGQLSchema } = require('#src/resources/graphql');
 const { open } = require('lmdb');
 const {
+	auditRetention: configuredAuditRetention,
 	setAuditRetention,
 	openAuditStore,
 	readAuditEntry,
@@ -63,6 +64,9 @@ describe('Audit log', () => {
 	});
 	afterEach(function () {
 		setAuditRetention(60000);
+	});
+	after(function () {
+		setAuditRetention(configuredAuditRetention, 10_000);
 	});
 	it('check log after writes and prune', async () => {
 		events = [];
@@ -1923,6 +1927,7 @@ describe('Audit cleanup retirement', () => {
 		setAuditRetention(60_000, 10_000);
 	});
 	after(function () {
+		setAuditRetention(configuredAuditRetention, 10_000);
 		for (const directory of scratchDirs) rmSync(directory, { recursive: true, force: true });
 	});
 

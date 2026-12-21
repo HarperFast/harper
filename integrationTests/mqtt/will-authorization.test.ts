@@ -27,8 +27,7 @@ import { waitForRouteReady } from '../apiTests/utils/lifecycle.mjs';
 
 const FIXTURE_PATH = resolve(import.meta.dirname, 'will-authorization');
 const CONFIG = { threads: { count: 1 }, mqtt: { requireAuthentication: false } };
-// mqtt.js's WebSocket transport doesn't complete CONNACK on Bun, the same skip the sibling suites carry
-const skipSuite = process.env.HARPER_RUNTIME === 'bun' || process.platform === 'win32';
+const skipSuite = process.platform === 'win32';
 
 type Credentials = { username?: string; password?: string };
 
@@ -127,7 +126,10 @@ suite('MQTT last will authorization (harper#1874)', { skip: skipSuite }, (ctx: C
 		admin.username = ctx.harper.admin.username;
 		admin.password = ctx.harper.admin.password;
 		const httpURL = ctx.harper.httpURL;
-		mqttURL = `${httpURL.replace(/^https?/, httpURL.startsWith('https') ? 'wss' : 'ws')}/mqtt`;
+		mqttURL =
+			process.env.HARPER_RUNTIME === 'bun'
+				? `mqtt://${ctx.harper.hostname}:1883`
+				: `${httpURL.replace(/^https?/, httpURL.startsWith('https') ? 'wss' : 'ws')}/mqtt`;
 		await waitForRouteReady(createApiClient(ctx.harper), '/WillTopic/', 120_000);
 		for (const [user, canPublish] of [
 			[publisher, true],

@@ -511,7 +511,15 @@ describe('NodeReplicationConnection against a real peer', () => {
 		);
 		assert.strictEqual(connection.authRejection.count, 1);
 		assert.deepStrictEqual(reports, [
-			{ name: 'peer.example.com', database: 'db', url, finished: false, closeCode: 1008, closeReason: 'Unauthorized' },
+			{
+				name: 'peer.example.com',
+				database: 'db',
+				url,
+				finished: false,
+				closeCode: 1008,
+				closeReason: 'Unauthorized',
+				assignment: undefined,
+			},
 		]);
 		assert.strictEqual(componentStatusRegistry.getStatus(KEY), undefined);
 

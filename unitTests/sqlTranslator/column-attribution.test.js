@@ -6,9 +6,10 @@
  */
 
 const assert = require('assert');
-const alasql = require('alasql');
+const { parse: parseSql } = require('#src/sqlTranslator/parser/parser');
 
 const SqlStatementBucket = require('#src/sqlTranslator/sql_statement_bucket').default;
+const { verifyPermsAST } = require('#src/utility/operation_authorization');
 const { _setDatabasesLoader } = require('#src/sqlEngine/binder/defaultDatabase');
 
 const attributes = (...names) => ({ attributes: names.map((name) => ({ name })) });
@@ -26,11 +27,65 @@ let registry = REGISTRY;
 let registryLoads = 0;
 
 function bucketFor(sql) {
-	return new SqlStatementBucket(alasql.parse(sql).statements[0]);
+	return new SqlStatementBucket(parseSql(sql).statements[0]);
 }
 
 function attributesOf(bucket, database, table) {
 	return bucket.affected_attributes.get(database).get(table);
+}
+
+// The permission cache is keyed by role id, so each role needs its own.
+function roleReading(...readable) {
+	return {
+		username: `reader-${readable.join('-')}`,
+		role: {
+			id: `reader-${readable.join('-')}`,
+			role: `reader-${readable.join('-')}`,
+			__updatedtime__: 1,
+			permission: {
+				super_user: false,
+				data: {
+					tables: {
+						L: {
+							read: true,
+							insert: false,
+							update: false,
+							delete: false,
+							attribute_permissions: ['id', 'label', 'ssn'].map((attribute_name) => ({
+								attribute_name,
+								read: readable.includes(attribute_name),
+								insert: false,
+								update: false,
+							})),
+						},
+					},
+				},
+			},
+		},
+	};
+}
+
+function checkSelect(sql, user) {
+	return verifyPermsAST(parseSql(sql).statements[0], user, 'select');
+}
+
+function withLSchema(callback) {
+	const priorSchema = global.hdb_schema;
+	global.hdb_schema = {
+		data: {
+			L: {
+				name: 'L',
+				schema: 'data',
+				hash_attribute: 'id',
+				attributes: ['id', 'label', 'ssn'].map((attribute) => ({ attribute })),
+			},
+		},
+	};
+	try {
+		callback();
+	} finally {
+		global.hdb_schema = priorSchema;
+	}
 }
 
 describe('SQL column attribution for attribute permissions', () => {
@@ -73,6 +128,35 @@ describe('SQL column attribution for attribute permissions', () => {
 			const bucket = bucketFor('SELECT a.id FROM data.L a JOIN data.C c USING (code)');
 			assert.ok(attributesOf(bucket, 'data', 'L').includes('code'));
 			assert.ok(attributesOf(bucket, 'data', 'C').includes('code'));
+		});
+	});
+
+	describe('DISTINCT ON', () => {
+		it('records the DISTINCT ON column, which decides how many rows the statement returns', () => {
+			const bucket = bucketFor('SELECT DISTINCT ON (ssn) label FROM data.L');
+			assert.ok(attributesOf(bucket, 'data', 'L').includes('ssn'));
+			assert.ok(attributesOf(bucket, 'data', 'L').includes('label'));
+		});
+
+		it('refuses a role that may not read the DISTINCT ON column and admits one that may', () => {
+			const distinctOnSsn = 'SELECT DISTINCT ON (ssn) label FROM data.L';
+			withLSchema(() => {
+				assert.ok(checkSelect(distinctOnSsn, roleReading('id', 'label')), 'ssn is not readable');
+				assert.strictEqual(checkSelect(distinctOnSsn, roleReading('id', 'label', 'ssn')), null);
+				assert.strictEqual(
+					checkSelect('SELECT DISTINCT ON (label) label FROM data.L', roleReading('id', 'label')),
+					null
+				);
+			});
+		});
+
+		it('attributes a qualified DISTINCT ON column to its table and reports an unknown qualifier', () => {
+			const joined = bucketFor('SELECT DISTINCT ON (r.code) l.label FROM data.L l JOIN data.R r ON l.id = r.id');
+			assert.ok(attributesOf(joined, 'data', 'R').includes('code'));
+			assert.ok(!attributesOf(joined, 'data', 'L').includes('code'));
+			assert.deepStrictEqual(bucketFor('SELECT DISTINCT ON (x.ssn) label FROM data.L').getUnresolvedColumnRefs(), [
+				'x.ssn',
+			]);
 		});
 	});
 
@@ -201,6 +285,16 @@ describe('SQL column attribution for attribute permissions', () => {
 		assert.ok(!attributesOf(nested, 'data', 'L').includes('y'));
 		const wrapped = bucketFor(`SELECT {a: ssn} AS obj FROM data.L WHERE id = 'x'`);
 		assert.ok(attributesOf(wrapped, 'data', 'L').includes('ssn'));
+	});
+
+	it('refuses a role that may not read a column used only inside an ORDER BY expression', () => {
+		withLSchema(() => {
+			for (const order of ['TRIM(ssn)', 'UPPER(TRIM(ssn))', 'ssn * 2', '-ssn']) {
+				const sql = `SELECT id, label FROM data.L ORDER BY ${order} LIMIT 1`;
+				assert.ok(checkSelect(sql, roleReading('id', 'label')), `${order}: ssn is not readable`);
+				assert.strictEqual(checkSelect(sql, roleReading('id', 'label', 'ssn')), null, order);
+			}
+		});
 	});
 
 	it('does not load the registry for a single-table SELECT', () => {

@@ -4,8 +4,8 @@ const path = require('node:path');
 const { spawn } = require('node:child_process');
 const { cpSync, mkdtempSync, readdirSync, rmSync } = require('node:fs');
 const { tmpdir } = require('node:os');
-const { setupTestDBPath } = require('../testUtils');
-const { closeDatabase, closeRestoredGeneration, openRestoredGeneration, table } = require('#src/resources/databases');
+const { copyClosedDatabase, setupTestDBPath } = require('../testUtils');
+const { closeRestoredGeneration, openRestoredGeneration, table } = require('#src/resources/databases');
 const { replayLogs } = require('#src/resources/replayLogs');
 const auditStore = require('#src/resources/auditStore');
 const { setMainIsWorker } = require('#src/server/threads/manageThreads');
@@ -181,9 +181,12 @@ describeUnlessLmdb('replayLogs restore policy over a restored database', functio
 				attributes: [{ name: 'id', isPrimaryKey: true }, { name: 'n' }],
 			});
 			for (let n = 0; n < 5; n++) await Logged.put({ id: n, n });
-			sourcePath = Logged.primaryStore.rootStore.path;
 			await Logged.primaryStore.rootStore.flush();
-			await closeDatabase(SOURCE);
+			sourcePath = await copyClosedDatabase(
+				SOURCE,
+				Logged.primaryStore.rootStore.path,
+				path.join(tempDir, 'retention-source')
+			);
 			originalRetention = auditStore.auditRetention;
 			// every log file of the source is older than this
 			auditStore.setAuditRetention(1);

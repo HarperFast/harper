@@ -1,4 +1,4 @@
-import type { Socket } from 'node:net';
+import type { Server as NetServer, Socket } from 'node:net';
 import { _assignPackageExport } from '../globals.js';
 import type { Value } from '../resources/analytics/write.ts';
 import type { Resources } from '../resources/Resources.ts';
@@ -8,6 +8,10 @@ import type { OperationDefinition } from './serverHelpers/serverUtilities.ts';
 import type { Duplex } from 'node:stream';
 import type { Request } from './serverHelpers/Request.ts';
 import { isValidChallengeUrl } from '../security/challengeUrl.ts';
+
+/** Set on what `server.socket()` returns: closes every listener that call bound; open connections stay. Internal. */
+export const STOP_ACCEPTING = Symbol('stopAccepting');
+export type SocketServer = NetServer & { [STOP_ACCEPTING]?: () => void };
 
 export type HttpListener = (request: Request, nextLayer: (request: Request) => Response) => void;
 // based on `upgrade` event in Node.js http server: https://nodejs.org/docs/latest/api/http.html#event-upgrade-1
@@ -67,7 +71,12 @@ export interface Server {
 	http?(listener: HttpListener, options?: HttpOptions): void;
 	request?(listener: HttpListener, options?: HttpOptions): void;
 	ws?(
-		listener: (ws: WebSocket, request: Request, requestCompletion: Promise<any>) => any,
+		listener: (
+			ws: WebSocket,
+			request: Request,
+			requestCompletion: Promise<any>,
+			next: (ws: WebSocket, request: Request, requestCompletion: Promise<any>) => any
+		) => any,
 		options?: WebSocketOptions
 	): void;
 	upgrade?(listener: UpgradeListener, options?: UpgradeOptions): void;
@@ -154,7 +163,11 @@ export interface ServerOptions {
 	host?: string;
 }
 interface WebSocketOptions extends ServerOptions {
-	subProtocol: string;
+	/**
+	 * Subprotocols this handler speaks. A handshake on the port answers the first offered token any handler there
+	 * registered, exposed to handlers as `request.webSocketProtocol`; with none registered it answers the first offered token.
+	 */
+	subProtocol?: string | string[];
 }
 export interface UpgradeOptions extends ServerOptions {}
 

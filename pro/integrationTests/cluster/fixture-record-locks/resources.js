@@ -173,3 +173,36 @@ export class LockControlEntries extends Resource {
 		return entries;
 	}
 }
+
+/**
+ * POST { databases }: per database, the peers with a clean and with a purged own-origin recovery report for its
+ * current epoch (pro/replication/ownOriginRecovery.ts); null for a database without one.
+ */
+export class OwnOriginRecovery extends Resource {
+	async post(data) {
+		const state = {};
+		for (const name of data.databases) {
+			let dbisDB;
+			for (const tableName in databases[name]) if ((dbisDB = databases[name][tableName]?.dbisDB)) break;
+			const epoch = dbisDB?.getSync(Symbol.for('ownOriginRecovery'));
+			if (typeof epoch?.after !== 'number' || typeof epoch.before !== 'number') {
+				state[name] = null;
+				continue;
+			}
+			const peersReporting = (kind) => {
+				const prefix = Symbol.for(kind);
+				const peers = [];
+				for (const { key, value } of dbisDB.getRange({ start: [prefix], end: [prefix, Buffer.from([0xff])] }))
+					if (value?.epoch === epoch.before) peers.push(key[1]);
+				return peers;
+			};
+			state[name] = {
+				finished: epoch.finished === true,
+				requiredPeers: epoch.requiredPeers,
+				clean: peersReporting('ownOriginRecovered'),
+				purged: peersReporting('ownOriginPurged'),
+			};
+		}
+		return state;
+	}
+}

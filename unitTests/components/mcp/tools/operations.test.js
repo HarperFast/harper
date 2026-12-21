@@ -153,7 +153,9 @@ describe('mcp/tools/operations — registration', () => {
 		// out a credential — pinned here so a future glob cannot quietly pull it onto the surface.
 		const oidcTrustOps = ['add_oidc_trust', 'list_oidc_trust', 'drop_oidc_trust', 'exchange_oidc_token'];
 		const previewOps = ['enable_previews', 'disable_previews', 'fence_preview_releases', 'get_preview_policy'];
-		const credentialOps = [...secretOps, ...oidcTrustOps, ...previewOps];
+		// an identity provider's trust lets its tokens authenticate end users, so its operations are credential management too
+		const identityProviderOps = ['add_identity_provider', 'list_identity_providers', 'drop_identity_provider'];
+		const credentialOps = [...secretOps, ...oidcTrustOps, ...previewOps, ...identityProviderOps];
 		assert.deepEqual([...DEFAULT_EXCLUDED].sort(), [...credentialOps].sort());
 
 		_setOperationFunctionMapForTest(

@@ -1,0 +1,9 @@
+type Item @table @export {
+	id: ID @primaryKey
+	label: String
+}
+
+type ItemCopy @table @export {
+	id: ID @primaryKey
+	label: String
+}

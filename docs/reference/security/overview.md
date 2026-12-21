@@ -28,7 +28,7 @@ Harper supports three authentication methods:
 - [JWT Authentication](./jwt-authentication.md) — Token-based authentication using JSON Web Tokens. Clients authenticate once and receive short-lived operation tokens and longer-lived refresh tokens.
 - [mTLS Authentication](./mtls-authentication.md) — Mutual TLS certificate-based authentication.
 
-A component can also accept Bearer tokens Harper did not issue, such as access tokens from its own OAuth authorization server, by registering a [Bearer validator](../http/api.md#serverregisterbearervalidatorvalidator-options) that maps each token to a Harper user.
+Harper can also trust tokens from an [external identity provider](./identity-providers.md) (Auth0, Okta, Entra ID and others) by its JSON Web Key Set, authenticating each token as a user with no stored record. A component can also accept Bearer tokens Harper did not issue, such as access tokens from its own OAuth authorization server, by registering a [Bearer validator](../http/api.md#serverregisterbearervalidatorvalidator-options) that maps each token to a Harper user. A table's [`@rowAccess`](../database/schema.md#rowaccess) rules scope only identity-provider principals, not users a Bearer validator or `server.getUser` returns.
 
 ## Authentication and Route Ownership
 

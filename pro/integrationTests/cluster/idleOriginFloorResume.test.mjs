@@ -188,6 +188,8 @@ suite('Idle origins keep a certified resume floor (harper-pro#922)', { timeout: 
 
 		// one hop: B forwards A's floor to C from its direct row, and C stores it as not relayable
 		await waitForFloor(C, B, A, 0, "A's floor relayed through B");
+		// B certifies its own floor and A's relayed one independently, so either can reach C first
+		await waitForFloor(C, B, B, 0, "B's own floor");
 		const onC = await floorsOn(C, B);
 		equal(onC.nodes[A.hostname].relayable, false, 'C does not receive A directly');
 		ok(onC.nodes[A.hostname].closedFloor <= (await floorFor(B, A, A)), "C's floor for A never passes B's");

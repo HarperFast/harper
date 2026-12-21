@@ -111,6 +111,10 @@ ORDER BY d.dog_name
 - `<>` and `NOT IN` with non-null values exclude `NULL` and omitted values.
 - <VersionBadge type="changed" version="v5.4.0" /> With the default `auto` engine, a range (`<`, `<=`, `>`, `>=`, `BETWEEN`) compared with a `NULL` literal matches no rows. Before v5.4.0, it could fail with an `Invalid value for attribute` error, and `BETWEEN NULL AND x` could return rows whose value is `NULL`. This change is pending release; see [Match null and omitted values the same way whether a condition leads the scan or filters](https://github.com/HarperFast/harper/pull/3925).
 
+<VersionBadge type="changed" version="v5.4.6" /> An empty array, an array that holds only `null`, and an object are values, not `NULL`: `IS NULL` does not match them and `IS NOT NULL` does. On an indexed column, `<>` is true for an array that is empty or holds an element other than the value, so `tags <> 'sale'` matches `[]` and `['sale', 'new']` and does not match `['sale']`. `NOT IN (a, b)` is `<> a AND <> b`, and a different element can satisfy each, so `tags NOT IN ('sale', 'new')` matches `['sale', 'new']`. Before v5.4.6, the new engine read such a column by its elements when the column was indexed: `IS NULL` also matched `[]` and `[null]`, so an `UPDATE` or `DELETE` with it changed those rows, and `IS NOT NULL`, `<>` and `NOT IN` skipped them, along with objects in some plans.
+
+This affects an indexed attribute that can hold an array or an object: a list such as `[String]`, `Any`, `Bytes`, an `ID` other than the primary key, or an attribute with no declared type, as `create_attribute` creates. On such an attribute these predicates do not read an index: the new engine checks them against each row another index-driving condition selects, and a statement with no such condition reads every record for `IS NOT NULL`, `<>` or `NOT IN` (an `OR` of them reads every record once for each), then sorts the rows in memory if it has an `ORDER BY` on an attribute other than the primary key, up to `sql.maxSortRows` (1,000,000 by default). On an index built without null entries, such a statement follows [the fallback contract](#the-fallback-contract) instead. Inside an `OR` that also holds a condition no index can check (one on an unindexed attribute, or a null test on an index built without null entries), the new engine compares an array as one value, as it does for an unindexed column, so `tags <> 'sale'` there also matches `['sale']`.
+
 Use `IS NULL` and `IS NOT NULL` to test for `NULL`. REST and Resource API conditions follow different rules: `ne` with a non-null value matches null and omitted values, and a `null` lower bound means no lower bound. See [Null and Omitted Values](../rest/querying.md#null-and-omitted-values).
 
 ### Falsy, Blank and NaN Values
@@ -128,6 +132,26 @@ On the new engine, comparisons and arithmetic operators do not read an empty or 
 - Arithmetic on it is `NaN`, as it is for any other string that is not a number, so `SET total = qty * 2` and `SET qty = qty + 1` store `NaN` for `qty = ''` (returned as `null` in JSON). Functions such as `ABS` and `ROUND`, and aggregates such as `SUM` and `AVG`, still read it as `0`.
 
 `NaN` has no order: on a column without an index, `<`, `<=`, `>`, `>=`, `BETWEEN` and `NOT BETWEEN` with a `NaN` value are `NULL` and match no row. An index sorts a stored `NaN` above every number, so a range the index answers, such as `score > 0` on an indexed `score`, still matches it. A `NaN` join key matches nothing. With a `NULL` bound, `NOT BETWEEN` now matches a value the other bound already excludes (`5 NOT BETWEEN NULL AND 1`), as `NOT (v >= NULL AND v <= 1)` does.
+
+### BigInt Values
+
+<VersionBadge type="changed" version="v5.4.4" />
+
+On the new engine, a `BigInt` value is compared, ordered and grouped as the number of the same value, at full precision:
+
+- `=`, `<>`, `<`, `<=`, `>`, `>=`, `IN` and `BETWEEN` compare a `BigInt` with a number, another `BigInt` or a numeric string by value: `balance < 50` matches `9n` and not `100n`, and `balance = 100` and `balance = '100'` both match `100n`.
+- `ORDER BY`, `MIN` and `MAX` order `BigInt` values numerically, and tell `9007199254740993n` from `9007199254740992n`.
+- `DISTINCT`, `GROUP BY`, `MODE` and `DISTINCT_ARRAY` treat a `BigInt` and a number of the same value as one value. A `BigInt` and a string stay two values there, as a number and a string do. `NULLIF(balance, 100)` is `NULL` for `100n`; `NULLIF` does not read a string as a number, so `NULLIF(balance, '100')` returns `100n`.
+
+Before v5.4.4, a condition on a `BigInt` that no index answered compared it as text. With only `category` indexed, `WHERE category = 'a' AND balance < 50` selected `100n` and `-100n` and skipped `9n`, in `SELECT`, `UPDATE` and `DELETE`; `=` and `IN` matched no `BigInt`. `ORDER BY` on an unindexed `BigInt` column sorted as text, `MIN` and `MAX` could return either of two values that differ only beyond 2^53, and `DISTINCT`, `GROUP BY` and `MODE` over `BigInt` values, and a join on an unindexed `BigInt` column, failed with an error.
+
+A numeric literal is read as a double, so an unquoted integer beyond 2^53 is rounded before it is compared: `balance = 9007199254740993` matches `9007199254740992n`. Quote it to compare it exactly: `balance = '9007199254740993'`. A quoted number is compared with a `BigInt` exactly in any form (`'9007199254740993.0'`, `'9.007199254740993e15'`, `'100.5'`), not as the double it would round to.
+
+An index on a `BigInt` column answers a condition whose bound is an integer, written as a number or as a quoted integer. Any other bound (a fraction, an exponent form, a blank string, a boolean) is compared row by row, with the result it has on an unindexed column: `balance < 9.5` matches `9n`, `balance = '1e2'` matches `100n`, and a blank string or a boolean equals no `BigInt`. Such a condition does not drive the statement: when nothing else does (and `sql.allowFullScan` is off), the statement is rejected with a 400 error under `auto` and `new` alike, rather than run on the legacy engine, which reads such a bound differently. Before v5.4.4, a fraction or an exponent form on an indexed `BigInt` column was rejected with a 400 error, a string of spaces matched `0n`, an empty string matched the rows with no value, `IN` with an unquoted integer beyond 2^53 also matched the integer the rounded value prints as, and an `IN` list of one string on an indexed column failed with an error.
+
+A join matches a `BigInt` with a number of the same value (`100n` joins `100`), whether or not the joined column is indexed. One case differs: on an indexed column with no declared type, a join that also filters the joined table by another indexed condition can miss a row that stores the value as the other of the two types. Before v5.4.4, a `BigInt` joined to an indexed `Int`, `Long` or `Float` column, and a number with a fraction joined to an indexed `BigInt` column, were rejected with a 400 error, and a string or boolean joined to an indexed `BigInt` column was read as a number.
+
+Arithmetic on a `BigInt` is `NaN`, except the `SET col = col + N` increment described under [UPDATE](#update), and `SUM`, `AVG` and the other numeric aggregates read a `BigInt` as a double.
 
 ### Relationship Columns
 
@@ -187,11 +211,13 @@ These can't be served from an index. Under the default `auto` mode with `sql.all
 - **`SEARCH_JSON`** — evaluates JSONata over each candidate row's nested JSON; it is not index-backed. Narrow the candidate set with an indexed `WHERE` condition first.
 - **`RIGHT`/`FULL OUTER JOIN`, no-`WHERE` `UPDATE`/`DELETE`, `COUNT(DISTINCT ...)`** — the new engine doesn't plan these yet, so they run on the legacy engine (legacy results and cost).
 
-Note that `UNION`, sub-`SELECT`, and `INSERT … SELECT` are not supported by either engine — see the [Features Matrix](#features-matrix).
+Note that `UNION`, sub-`SELECT`, and `INSERT … SELECT` are not supported by either engine — see the [Features Matrix](#features-matrix). An INSERT must list its columns and give its rows with `VALUES`: `INSERT … SELECT`, `INSERT … SET`, `INSERT … DEFAULT VALUES`, `VALUES` with no column list and a `VALUES` row that is not a parenthesized list return a 400 error naming the form.
 
 ### The fallback contract
 
 The engine runs in `auto` mode by default: it executes every query it can plan on the new engine and transparently falls back to the legacy engine for anything it can't. A query that falls back returns exactly what the legacy engine would, at the legacy engine's cost. This includes `UPDATE` and `DELETE`: the engine plans the statement's `WHERE` as it plans a `SELECT`'s, so with `sql.allowFullScan` off, one with no index-driving condition falls back before it changes any row, and the legacy engine picks the rows to change. Fallbacks are logged (`SQL engine v2 fallback: ...`) with the reason, which is a useful signal for finding queries worth an added index or a reshape. They are logged at the `info` level, below the default `warn`, so set [`logging.level`](../logging/configuration.md#logginglevel) to `info` to see them. (Where the two engines differ, which engine runs a statement decides its results: for queries the new engine _does_ plan, it corrects a few long-standing legacy quirks, and `LIKE` matches differently — see [Behavior changes from the legacy engine](#behavior-changes-from-the-legacy-engine).)
+
+The new engine does not model the constructs below, so `auto` runs a statement that uses one on the legacy engine, and `new` rejects it with a 400 error. They are `UNION`, `EXCEPT` and `INTERSECT`, `DISTINCT ON`, `SELECT VALUE`, `ROW`, `COLUMN`, `MATRIX`, `INDEX` and `RECORDSET`, window functions (`OVER`), `ORDER BY` with `COLLATE NOCASE`, `ASC NULLS FIRST`, `DESC NULLS LAST` and the other `NULLS` forms that follow `ASC` or `DESC`, or a column position (`ORDER BY 2`), `MAX` or `MIN` with more than one argument, `EXISTS`, JavaScript and JSON object expressions (the legacy engine fails a sub-`SELECT` or `EXISTS` inside `UPDATE` and `DELETE`, and any JavaScript expression in `SELECT` or in a `WHERE` clause; a bare JavaScript expression in `INSERT VALUES` or `UPDATE SET` is still stored as text). <VersionBadge type="changed" version="v5.5.0" /> Before v5.5.0 the new engine ran such a statement without the construct, which could return the wrong rows or change the wrong records. The legacy engine does not apply `NULLS FIRST` or `NULLS LAST`: a null sorts where plain `ASC` or `DESC` puts it. `SELECT ... INTO`, `PIVOT` and `UNPIVOT` are rejected with a 400 error in `auto` as well, because the legacy engine runs a statement's text, which is written without those clauses, so a fallback would return the plain rows and skip the write; `sql.engine: legacy` still does. A role that cannot read a column cannot use it in `DISTINCT ON`.
 
 The `sql.engine` setting in the [configuration file](../configuration/overview.md) selects the mode, and the `HARPER_SQL_ENGINE` environment variable overrides it:
 
@@ -351,12 +377,12 @@ These differences apply whenever the new engine serves the query — not on fall
 
 ### Logical
 
-| Function                         | Description                                             |
-| -------------------------------- | ------------------------------------------------------- |
-| `IF(cond, true_val, false_val)`  | Returns one of two values based on a condition.         |
-| `IIF(cond, true_val, false_val)` | Alias for IF.                                           |
-| `IFNULL(expr, alt)`              | Returns alt if expr is null.                            |
-| `NULLIF(expr1, expr2)`           | Returns null if expr1 = expr2, otherwise returns expr1. |
+| Function                         | Description                                                                                                                                                                  |
+| -------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `IF(cond, true_val, false_val)`  | Returns one of two values based on a condition.                                                                                                                              |
+| `IIF(cond, true_val, false_val)` | Alias for IF.                                                                                                                                                                |
+| `IFNULL(expr, alt)`              | Returns alt if expr is null.                                                                                                                                                 |
+| `NULLIF(expr1, expr2)`           | Returns null if expr1 and expr2 are the same value, otherwise returns expr1. A `BigInt` and a number of the same value are the same value; a string is not read as a number. |
 
 ---
 
