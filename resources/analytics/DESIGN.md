@@ -178,7 +178,7 @@ that may hold a cutover, and creates none, and its directory is nested under `` 
 `get_analytics`, or on a `GET` to the metrics listener, which authorizes nothing.
 On the operations path, only the internal dispatch argument and ITC envelope select that iterable; the HTTP body
 cannot select it.
-`recordAnalytics` offers each new report once, including a period that straddles activation.
+The accumulator is an `onAnalyticsReport` listener, so it is offered each new report once, including a period that straddles activation.
 The accumulator folds reports in arrival order even when a fold yields. The first report can always
 run. A busy fold refuses work past 65,536 pending rows and counts the skipped rows without delaying storage.
 `storeCollectedMetric` adds the main thread's own measurements. A cycle's period rows reach `storeMetric`

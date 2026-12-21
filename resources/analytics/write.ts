@@ -1653,6 +1653,7 @@ export function scrapeMetrics(format: MetricsFormat, knownOperation: (name: stri
 	if (!activeMetrics) {
 		activeMetrics = new Metrics(knownOperation, metricDeclarations);
 		onThreadExit((id: number) => activeMetrics.removeThread(id));
+		onAnalyticsReport((threadId, rows, exited) => activeMetrics.report(threadId, rows, exited));
 	}
 	return activeMetrics.scrape(format);
 }
@@ -1684,11 +1685,6 @@ function recordAnalytics(message, worker?) {
 		});
 		lastUtilizations.set(worker, worker.performance.eventLoopUtilization());
 	}
-	// Before the arrival listeners: they cannot change what is counted.
-	if (activeMetrics)
-		void activeMetrics
-			.report(report.threadId, report.metrics, hasThreadExited)
-			.catch((error) => log.warn?.('Unable to update scrape metrics', error));
 	addAnalyticsReport(report);
 	if (LOG_ANALYTICS) lastAppend = logAnalytics(report);
 }
