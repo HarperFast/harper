@@ -491,13 +491,13 @@ export class Metrics {
 	// Keep arrival order across yields. A slow scrape accumulator never holds up the next report's own aggregation.
 	report(threadId: number, rows: Metric[], exited: (id: number) => boolean): Promise<void> {
 		const previous = this.#folding;
-		// The fold outlives the call, and a later listener may add rows to the array it was handed.
-		rows = rows.slice();
 		const cost = Math.max(1, rows.length);
 		if (previous && this.#pending + cost > MAX_PENDING_ROWS) {
 			this.#dropped += rows.length;
 			return Promise.resolve();
 		}
+		// The fold outlives the call, and a later listener may add rows to the array it was handed.
+		rows = rows.slice();
 		this.#pending += cost;
 		if (!previous) this.#foldBudget = new EventLoopBudget();
 		const sparse = this.#sparse;

@@ -28,7 +28,8 @@ produce the same rows, and keep it bounded:
   sealed period is dropped with one warning and its reports are added to `droppedReports`. The open period and the
   newest sealed one are kept whatever their size.
 - **Arrival listeners run after the fold.** `onAnalyticsReport` hands each report on in its own `try`, so a listener
-  neither changes what is aggregated nor waits for the period.
+  neither changes what is aggregated nor waits for the period. A listener must not change the rows it is handed; the
+  scrape fold, which outlives the call, copies only the array.
 - **A restart loses what waits:** the open period and any sealed ones. The exit flush's reports reach the arrival
   listeners; a first report at exit starts no scheduler, and a tick after exit began runs no cycle. The cadence marker is seeded from `hdb_analytics`
   (`findLastAggregationTime`) or, with history on, the store's newest tier-1 key, never from reports. With `aggregatePeriod: 0` no cycle runs, so nothing is folded.
