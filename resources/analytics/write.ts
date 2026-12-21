@@ -1,7 +1,6 @@
-import { parentPort, threadId } from 'node:worker_threads';
+import { parentPort, threadId, workerData } from 'node:worker_threads';
 import { onStartup } from '../../utility/lifecycle.ts';
 import { hasThreadExited, onMessageByType, onThreadExit } from '../../server/threads/manageThreads.ts';
-import { mainThreadReachable } from '../../server/serverHelpers/registeredOperations.ts';
 import { getDatabases, table, isReadOnlyMode } from '../databases.ts';
 import type { Databases, Table, Tables } from '../databases.ts';
 import harperLogger from '../../utility/logging/harper_logger.ts';
@@ -1566,18 +1565,21 @@ export function describeBuiltInAnalytics(
 	declareMetric(metric, declaration, shape);
 }
 
+// The test registeredOperations.ts's mainThreadReachable() makes, inlined: importing that module here changes when
+// config loads relative to analyticsEnabled.
+const spawnedByMain = Array.isArray(workerData?.mainThreadOperations);
+let unreachableLogged = false;
 function declareMetric(metric: string, declaration: AnalyticsDeclaration, builtIn?: BuiltInShape) {
 	const normalized = normalizeDeclaration(metric, declaration);
 	if (!parentPort) declareOnMain(metric, normalized, builtIn);
 	// on the port analytics reports use, so it reaches main before this thread's next report
-	else if (mainThreadReachable())
+	else if (spawnedByMain)
 		parentPort.postMessage({ type: DESCRIBE_ANALYTICS_TYPE, metric, declaration: normalized.declaration, builtIn });
 	else if (!unreachableLogged) {
 		unreachableLogged = true;
 		log.debug?.(`Analytics declarations from thread ${threadId} do not reach /metrics: main did not start this thread`);
 	}
 }
-let unreachableLogged = false;
 
 function declareOnMain(metric: string, declaration: MetricDeclaration, builtIn?: BuiltInShape) {
 	metricDeclarations.declare(metric, declaration, activeMetrics, builtIn);
