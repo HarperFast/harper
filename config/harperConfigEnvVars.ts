@@ -843,9 +843,8 @@ function applyConfigLayer(
 const CONFIG_ENV_VARS = ['HARPER_DEFAULT_CONFIG', 'HARPER_CONFIG', 'HARPER_SET_CONFIG'] as const;
 
 /**
- * Release the paths `sourceName` owns that its env var no longer names. Ownership is read from `state.sources`,
- * not from the last snapshot: a snapshot nests a dotted key, and flattening it again can name another path
- * than the one recorded (an opaque leaf's child), which would then never be released.
+ * Release the paths `sourceName` owns that its env var no longer names. Ownership is what `state.sources`
+ * records: a snapshot flattened again can name a path by another key than the one recorded.
  */
 function handleDeletions(
 	fileConfig: ConfigObject,
