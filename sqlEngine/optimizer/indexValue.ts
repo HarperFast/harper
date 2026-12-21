@@ -213,23 +213,3 @@ function epochOf(value: unknown): number | undefined {
 	const time = new Date(ENDS_WITH_TIMEZONE.test(value) ? value : value + 'Z').getTime();
 	return time === time ? time : undefined;
 }
-
-/**
- * One ordered seek over a quoted range on an untyped attribute that selects every row the residual does and some it
- * does not, for a scan ordered by the attribute: the kind-by-kind seeks of `readMixedRange` would lose the index
- * order. The caller keeps the conjunct as a residual filter.
- */
-export function readSupersetRange(bounds: Bound[]): Seek {
-	const read = bounds.map(([value, comparator]): Bound => {
-		if (typeof value !== 'string') return [value, comparator];
-		const n = ISO_DATE.test(value) ? new Date(value).getTime() : stringToNumber(value);
-		// as written, an upper bound keeps every boolean and number below it, and a lower one with no numeric reading
-		// keeps the strings above it, which are all the residual admits
-		if (comparator === 'lt' || comparator === 'le' || n !== n) return [value, comparator];
-		// read as its number, a lower bound keeps every string; a boolean sorts below every number
-		const holds = (ordinal: number) => (comparator === 'gt' ? ordinal > n : ordinal >= n);
-		if (holds(0)) return [false, 'ge'];
-		return holds(1) ? [true, 'ge'] : [n, comparator];
-	});
-	return read.length === 1 ? { comparator: read[0][1], value: read[0][0] } : fused(read[0], read[1]);
-}

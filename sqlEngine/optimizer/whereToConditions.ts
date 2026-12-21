@@ -20,10 +20,8 @@ import type { ExprNode } from '../parser/ast.ts';
 import { tokenizeLike } from '../expressions/like.ts';
 import { SCALAR_TYPES, WHOLE_NULL } from '../../resources/search.ts';
 import { stringToNumber } from '../expressions/values.ts';
-import { ISO_DATE } from '../../utility/common_utils.ts';
 import {
 	readBound,
-	readSupersetRange,
 	readRange,
 	REFUSED,
 	WITHHELD,
@@ -37,6 +35,7 @@ export interface DirectCondition {
 	value?: unknown;
 	comparator?: string;
 	negated?: boolean;
+	descending?: boolean;
 	[WHOLE_NULL]?: boolean;
 }
 
@@ -86,12 +85,7 @@ export type IndexedAttribute = {
 const LOWER_COMPARATORS: Record<string, 'ge' | 'gt'> = { ge: 'ge', gt: 'gt' };
 const UPPER_COMPARATORS: Record<string, 'le' | 'lt'> = { le: 'le', lt: 'lt' };
 
-/** `sortedBy` names the attribute a pushed sort orders the scan by, whose ranges must stay one ordered seek. */
-export function whereToConditions(
-	predicate: ExprNode | undefined,
-	attributes?: IndexedAttribute[],
-	sortedBy?: string
-): ConvertResult {
+export function whereToConditions(predicate: ExprNode | undefined, attributes?: IndexedAttribute[]): ConvertResult {
 	if (!predicate) {
 		return { conditions: [], operator: 'and' };
 	}
@@ -99,12 +93,6 @@ export function whereToConditions(
 	const conditions: ConditionNode[] = [];
 	const residuals: ExprNode[] = [];
 	for (const e of conjuncts) {
-		const superset = sortedBy === undefined ? undefined : supersetRange(e, attributes, sortedBy);
-		if (superset) {
-			conditions.push(superset);
-			residuals.push(e);
-			continue;
-		}
 		const cond = convertLeaf(e, attributes);
 		if (cond && attributes) markWholeNull(cond, attributes);
 		// Only push a conjunct into the Resource API condition tree when every
@@ -287,6 +275,41 @@ export function sortedBy(scan: { pushedSort?: { expr: ExprNode }[] }): string | 
 	return key?.kind === 'column' ? key.name : undefined;
 }
 
+const EQUALITY_COMPARATORS = new Set(['equals', 'ne']);
+
+/**
+ * The attribute of an `or` of seeks on one attribute that holds a range, as `readRange` splits a quoted range on an
+ * untyped attribute: its seeks are disjoint and in key order, which `Table.search` cannot align a sort with, but
+ * streams in the order given (`orderedUnion`).
+ */
+export function rangeUnionOn(condition: ConditionNode): string | undefined {
+	if (!('conditions' in condition) || condition.operator !== 'or' || condition.conditions.length === 0)
+		return undefined;
+	const [first] = condition.conditions;
+	const attribute = 'attribute' in first ? first.attribute : undefined;
+	if (attribute === undefined) return undefined;
+	let range = false;
+	for (const leaf of condition.conditions) {
+		if (!('attribute' in leaf) || leaf.attribute !== attribute) return undefined;
+		if (!EQUALITY_COMPARATORS.has(leaf.comparator ?? 'equals')) range = true;
+	}
+	return range ? attribute : undefined;
+}
+
+/** Whether a condition holds such a union anywhere. */
+export function holdsRangeUnion(condition: ConditionNode): boolean {
+	return (
+		rangeUnionOn(condition) !== undefined || ('conditions' in condition && condition.conditions.some(holdsRangeUnion))
+	);
+}
+
+/** The union's seeks as one condition that streams in the order of `sortedBy`'s attribute, ascending or not. */
+export function orderedUnion(condition: CompoundCondition, descending: boolean): CompoundCondition {
+	if (!descending) return condition;
+	const leaves = condition.conditions as DirectCondition[];
+	return { operator: 'or', conditions: leaves.map((leaf) => ({ ...leaf, descending: true })).reverse() };
+}
+
 export function sortDrivesIndex(
 	pushedSort: { expr: ExprNode }[] | undefined,
 	attributes: IndexedAttribute[] | undefined
@@ -456,39 +479,6 @@ function boundOutcome(
 
 function findAttribute(name: string, attributes: IndexedAttribute[] | undefined): IndexedAttribute | undefined {
 	return attributes?.find((attribute) => attribute.name === name);
-}
-
-// a quoted range on the untyped, indexed attribute a scan is sorted by, as one ordered seek
-function supersetRange(
-	expr: ExprNode,
-	attributes: IndexedAttribute[] | undefined,
-	sortedBy: string
-): ConditionNode | undefined {
-	const attribute = findAttribute(sortedBy, attributes);
-	if (!attribute?.indexed || attribute.elementType !== undefined) return undefined;
-	if (attribute.type !== undefined && attribute.type !== 'Any') return undefined;
-	let bounds: [unknown, Comparator][];
-	if (expr.kind === 'binop') {
-		const comparator = BINARY_TO_COMPARATOR[expr.op];
-		const colLit = comparator && pickColumnAndLiteral(expr.left, expr.right);
-		if (!colLit || colLit.column !== sortedBy || colLit.value == null) return undefined;
-		const read = colLit.reversed ? (REVERSED_COMPARATOR[comparator] ?? comparator) : comparator;
-		if (read === 'equals' || read === 'ne') return undefined;
-		bounds = [[colLit.value, read]];
-	} else if (expr.kind === 'between') {
-		if (expr.negated || expr.expr.kind !== 'column' || expr.expr.name !== sortedBy) return undefined;
-		if (expr.low.kind !== 'literal' || expr.high.kind !== 'literal') return undefined;
-		if (expr.low.value == null || expr.high.value == null) return undefined;
-		bounds = [
-			[expr.low.value, 'ge'],
-			[expr.high.value, 'le'],
-		];
-	} else return undefined;
-	if (!bounds.some(([value]) => typeof value === 'string')) return undefined;
-	// the residual orders every number below ISO text, which the index reads by its epoch: no recheck can follow
-	if (bounds.some(([value]) => typeof value === 'string' && ISO_DATE.test(value))) return undefined;
-	const { comparator, value } = readSupersetRange(bounds as Parameters<typeof readSupersetRange>[0]);
-	return { attribute: sortedBy, comparator, value };
 }
 
 function seeksOf(reading: BoundReading): Seek[] | undefined {

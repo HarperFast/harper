@@ -20,7 +20,6 @@ import {
 	findRefusedBound,
 	findWithheldBound,
 	sortDrivesIndex,
-	sortedBy,
 } from '../whereToConditions.ts';
 import { getSqlEngineConfig } from '../../config.ts';
 
@@ -57,7 +56,7 @@ function validateScan(scan: LogicalScan, allowFullScan: boolean): void {
 	// an index seek/range — a lone full-scan comparator (e.g. LIKE→contains) or a
 	// pushed sort is treated by Table.search as needFullScan and rejected under
 	// allowFullScan:false, so reject here too and let 'auto' fall back to legacy.
-	const { conditions } = whereToConditions(scan.pushedFilter, scan.boundTable?.attributes, sortedBy(scan));
+	const { conditions } = whereToConditions(scan.pushedFilter, scan.boundTable?.attributes);
 	if (conditions.some((c) => conditionUsesIndex(c, scan.boundTable?.attributes))) return;
 	// A sort pushed onto an indexed attribute drives the scan via the index's
 	// natural order (D-219): rows stream ordered from the index and a pushed LIMIT

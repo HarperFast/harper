@@ -9,7 +9,8 @@ import type { LogicalScan } from '../logical/op.ts';
 import type { Row, SqlEngineContext } from '../types.ts';
 import type { ColumnSchema } from '../types.ts';
 import type { PhysicalOp } from './op.ts';
-import type { ConditionNode } from '../optimizer/whereToConditions.ts';
+import type { CompoundCondition, ConditionNode } from '../optimizer/whereToConditions.ts';
+import { orderedUnion, rangeUnionOn, sortedBy } from '../optimizer/whereToConditions.ts';
 import { EngineUnsupportedError } from '../errors.ts';
 import { ClientError, IndexRebuildingError } from '../../utility/errors/hdbError.ts';
 import { SQL_VALUE } from '../../resources/search.ts';
@@ -68,8 +69,15 @@ async function* executeScan(
 	if (scan.projection) target.select = resource._authorizeSelectedRelationships(scan.projection, ctx.user);
 	if (scan.pushedSort && scan.pushedSort.length > 0) {
 		const k = scan.pushedSort[0];
-		if (k.expr.kind === 'column') {
-			target.sort = { attribute: k.expr.name, descending: k.descending };
+		const attribute = sortedBy(scan);
+		const union = opts.conditions.findIndex((condition) => rangeUnionOn(condition) === attribute);
+		if (union >= 0) {
+			// it leads, and Table.search keeps the order of its seeks
+			const ordered = orderedUnion(opts.conditions[union] as CompoundCondition, Boolean(k.descending));
+			target.conditions = [ordered, ...opts.conditions.filter((_condition, index) => index !== union)];
+			target.enforceExecutionOrder = true;
+		} else if (attribute !== undefined) {
+			target.sort = { attribute, descending: k.descending };
 		}
 	}
 	if (scan.pushedLimit) {

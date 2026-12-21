@@ -171,6 +171,15 @@ describe('SQL v2 reads a pushed literal as SQL, not as URL text', function () {
 				const ordered = await sql(`SELECT id FROM test.SqlPushdownLiteralAny WHERE vi ${range} ORDER BY vi`, engine);
 				assert.deepStrictEqual(ids(ordered), await mirror('Any', range), range);
 			}
+			const descending = await sql(
+				`SELECT id FROM test.SqlPushdownLiteralAny WHERE vi < '20' ORDER BY vi DESC LIMIT 3`,
+				engine
+			);
+			assert.deepStrictEqual(
+				descending.map((row) => row.id),
+				[7, 8, 14],
+				`${engine}, descending`
+			);
 			const byId = await sql(`SELECT id FROM test.SqlPushdownLiteralAny WHERE vi > '20' ORDER BY id LIMIT 2`, engine);
 			assert.deepStrictEqual(ids(byId), [5, 6], `${engine}, by another key`);
 			const keyed = await sql(`SELECT id FROM test.SqlPushdownLiteralAny WHERE id > '3' ORDER BY id LIMIT 2`, engine);

@@ -13,26 +13,7 @@
  */
 
 import type { LogicalPlan } from '../../logical/op.ts';
-import { whereToConditions, conditionUsesIndex, type ConditionNode } from '../whereToConditions.ts';
-
-const EQUALITY = new Set(['equals', 'ne']);
-
-// an `or` of seeks on one attribute holding a range, as a quoted range on an untyped attribute reads: Table.search
-// cannot order such a scan, by that attribute or another
-function isRangeUnion(condition: ConditionNode): boolean {
-	if (!('conditions' in condition)) return false;
-	if (condition.operator === 'or') {
-		const leaves = condition.conditions;
-		const attribute = 'attribute' in leaves[0] ? leaves[0].attribute : undefined;
-		if (
-			attribute !== undefined &&
-			leaves.every((leaf) => 'attribute' in leaf && leaf.attribute === attribute) &&
-			leaves.some((leaf) => !EQUALITY.has((leaf as { comparator?: string }).comparator ?? 'equals'))
-		)
-			return true;
-	}
-	return condition.conditions.some(isRangeUnion);
-}
+import { whereToConditions, conditionUsesIndex, holdsRangeUnion, rangeUnionOn } from '../whereToConditions.ts';
 
 export function sortFromIndex(plan: LogicalPlan): LogicalPlan | null {
 	return rewrite(plan);
@@ -50,10 +31,12 @@ function rewrite(plan: LogicalPlan): LogicalPlan {
 				const attributes = child.boundTable?.attributes;
 				const column = attributes?.find((a) => a.name === attribute);
 				if (!column?.indexed) return { ...plan, input: child };
-				const { conditions } = whereToConditions(child.pushedFilter, attributes, attribute);
+				const { conditions } = whereToConditions(child.pushedFilter, attributes);
 				if (!column.isPrimaryKey && !conditions.some((c) => conditionUsesIndex(c, attributes, true)))
 					return { ...plan, input: child };
-				if (conditions.some((c) => isRangeUnion(c))) return { ...plan, input: child };
+				// a split range on the sort attribute streams as an ordered union (`orderedUnion`); one elsewhere cannot
+				if (conditions.some((c) => rangeUnionOn(c) !== attribute && holdsRangeUnion(c)))
+					return { ...plan, input: child };
 				return { ...child, pushedSort: [key] };
 			}
 			return { ...plan, input: child };
