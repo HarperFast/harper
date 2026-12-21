@@ -8,7 +8,6 @@ import { SKIP_REASONS, SKIPPED_RECORD_COUNT_BASE_POSITION } from './sharedStatus
 
 export type SkipReason = (typeof SKIP_REASONS)[number];
 
-// resolved once: the send loop looks a position up for every skipped record
 const SKIP_COUNTER_POSITIONS = Object.fromEntries(
 	SKIP_REASONS.map((reason, index) => [reason, SKIPPED_RECORD_COUNT_BASE_POSITION + index])
 ) as Record<SkipReason, number>;

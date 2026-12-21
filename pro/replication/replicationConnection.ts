@@ -10977,9 +10977,7 @@ export function replicateOverWS(
 						let tableById;
 						let currentSequenceId = Infinity; // the last sequence number in the audit log that we have processed, set this with a finite number from the subscriptions
 						let sentSequenceId; // the last sequence number we have sent
-						// The highest key the send loop has walked past: every record at or below it was framed or skipped. It
-						// trails currentSequenceId by the transaction being read, which is all a skip-driven sequence update may
-						// advertise (harper#4819).
+						// Every record at or below it was framed or skipped; the skip timer advertises only this (harper#4819).
 						let walkedSequenceId: number | undefined;
 						// this node's id in the database's mapping, read once the subscription resolves
 						let ownSendNodeId: number | undefined;
@@ -11137,7 +11135,12 @@ export function replicateOverWS(
 								// audit log. A write made on this node that the subscription does not cover at all has no other path
 								// to the peer, so it is reported rather than skipped quietly (harper#4819).
 								return skipAuditRecord(
-									typeof timeRange !== 'object' && subscriptionNodeId === ownSendNodeId ? 'own-origin' : 'origin'
+									typeof timeRange !== 'object' &&
+										subscriptionNodeId === ownSendNodeId &&
+										!ownLogRangeFailed &&
+										!restrictedSendingOrigins
+										? 'own-origin'
+										: 'origin'
 								);
 							}
 							if (DEBUG_MODE)
@@ -11265,8 +11268,10 @@ export function replicateOverWS(
 									skippedMessageSequenceUpdateTimer = setTimeout(() => {
 										skippedMessageSequenceUpdateTimer = undefined;
 										if (closed || wsClosed || copying || currentTransaction.txnLogKey) return;
-										// a log cut short at a corrupt frame may have left a walked-looking key with its remainder unread
-										if ((auditLogIterable as any)?.corruptFrameStop?.breaks > 0 || ownLogCorruptRange) return;
+										// a log cut short at a corrupt frame or a failed read may have left a walked-looking key with its rest unread
+										const range: any = auditLogIterable;
+										if (range?.corruptFrameStop?.breaks > 0 || range?.failedLogs?.size > 0 || ownLogCorruptRange)
+											return;
 										// check to see if we are too far behind, but if so, send a sequence update. Only for what the loop
 										// has walked past: the peer resumes after this key, so the key of a transaction still being read
 										// would drop the rest of it on a reconnect (harper#4819).
@@ -11484,7 +11489,6 @@ export function replicateOverWS(
 							}
 							// Add new excluded nodes (remove their logs from the iterator)
 							for (const nodeName of nodesToExclude) {
-								// as at the request: only this node sends its own writes (harper#4819)
 								if (nodeName === getThisNodeName() && !nodeSubscriptions.some(({ name }) => name === nodeName)) {
 									logger.warn?.(
 										connectionId,

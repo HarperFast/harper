@@ -195,6 +195,14 @@ describe('replication sender yield budget on the main-thread fallback', function
 		assert.deepEqual(sender.sent, []);
 	});
 
+	it('publishes nothing once a log of the range failed (harper#4819)', async () => {
+		sender.state.walkedSequenceId = 1000;
+		sender.state.auditLogIterable = { failedLogs: new Set(['peer']) };
+		sender.skipAuditRecord('table');
+		await clock.tickAsync(300);
+		assert.deepEqual(sender.sent, []);
+	});
+
 	it('counts each skip by reason and reports skipped writes made on this node (harper#4819)', () => {
 		sender.state.skipStatus = new Float64Array(64);
 		sender.skipAuditRecord('origin');

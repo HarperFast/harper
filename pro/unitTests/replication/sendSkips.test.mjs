@@ -255,6 +255,12 @@ describe('send-side skips (harper#4819)', function () {
 			assert.equal(subscriptions[0].name, staleName);
 			assert.ok(!excluded.includes(renamed), `the connected node is excluded: ${excluded}`);
 			assert.ok(excluded.includes('relay-origin'), `other origins are still excluded: ${excluded}`);
+			// the main thread's recomputed set, pushed live, is filtered the same way
+			connection.emit('exclusion-origins-updated', [renamed, 'relay-origin', 'another-origin']);
+			await until(() => socket.sent.some((frame) => frame[0] === SUBSCRIPTION_UPDATE), 'subscription update');
+			const updates = socket.sent.filter((frame) => frame[0] === SUBSCRIPTION_UPDATE);
+			assert.ok(updates.some((frame) => frame[1].excludeNodes?.includes('another-origin')));
+			assert.ok(!updates.some((frame) => frame[1].excludeNodes?.includes(renamed)), JSON.stringify(updates));
 		});
 
 		it('never advances the cursor over a listing-only subscription that leaves this node out without counting it', async () => {

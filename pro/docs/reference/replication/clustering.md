@@ -248,7 +248,7 @@ A peer can refuse a connection as a matter of policy rather than because of a fa
 
 <VersionBadge version="v5.5.0" />
 
-A `database_sockets` entry has a `skippedRecords` object once the node has skipped any record it would otherwise send that peer on that database, counted by reason. The field is absent while nothing has been skipped. A skipped record still advances the peer's resume point, the same way a sent one does, so a socket that reports a current `lastReceivedRemoteTime` while its counts grow is not receiving data:
+A `database_sockets` entry has a `skippedRecords` object once this node has skipped records it sends that peer on that database, counted by reason. The field is absent while nothing has been skipped. The sending node reports it, so run `cluster_status` on the node the data comes from. A skipped record still advances the peer's resume point the same way a sent one does, which is why the peer's `lastReceivedRemoteTime` stays current. If the peer is current but missing data while the sender's counts grow, the sender is skipping records for it:
 
 | Reason       | Records skipped                                                                                                       |
 | ------------ | --------------------------------------------------------------------------------------------------------------------- |
@@ -259,7 +259,7 @@ A `database_sockets` entry has a `skippedRecords` object once the node has skipp
 | `residency`  | Records of a sharded table that the peer does not hold                                                                |
 | `own-origin` | Writes made on this node that the peer's subscription does not cover. This node also logs a warning; check node names |
 
-Counts reset when the node restarts.
+Counts reset when the node restarts or the peer is removed from the cluster.
 
 ### Stuck Copies
 
