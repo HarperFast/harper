@@ -21,7 +21,7 @@ Analytics data is stored in one system table in the `system` database:
 | --------------- | --------------------------------------------------------------------------------------------------------------------------- |
 | `hdb_analytics` | Aggregate entries recorded once per aggregation period (a minute by default), summarizing what every thread reported in it. |
 
-The table requires `superuser` permission to query. With [`analytics.history`](#analyticshistory) on, which is the default on a new v5.5.0 install, the aggregate entries go to the node's history store and this table gets no new rows. Before v5.5.0 a second table, `hdb_raw_analytics`, held per-second entries; see [Per-thread reports](#per-thread-reports).
+The table requires `superuser` permission to query. With [`analytics.history`](#analyticshistory) on, which is the default from v5.5.0 unless [`rollbackVersion`](../configuration/upgrades.md#feature-activation) holds it off, the aggregate entries go to the node's history store and this table gets no new rows. Before v5.5.0 a second table, `hdb_raw_analytics`, held per-second entries; see [Per-thread reports](#per-thread-reports).
 
 ## Per-Thread Reports
 
@@ -41,7 +41,7 @@ A thread reports the samples of a sampled metric (a duration, a size) as counts 
 
 ## Aggregate Analytics (`hdb_analytics`)
 
-Aggregate entries are recorded once per minute, combining what all threads reported in the period into one row for each series. While [`analytics.history`](#analyticshistory) is on (the default on a new v5.5.0 install) the table gets no new rows, so read with [`get_analytics`](./operations.md#get_analytics) there. Otherwise, use `search_by_conditions` on the `hdb_analytics` table with a broader time range:
+Aggregate entries are recorded once per minute, combining what all threads reported in the period into one row for each series. While [`analytics.history`](#analyticshistory) is on (the default, unless `rollbackVersion` holds it off) the table gets no new rows, so read with [`get_analytics`](./operations.md#get_analytics) there. Otherwise, use `search_by_conditions` on the `hdb_analytics` table with a broader time range:
 
 ```http
 POST http://localhost:9925

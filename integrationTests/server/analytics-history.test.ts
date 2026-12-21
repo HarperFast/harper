@@ -262,8 +262,10 @@ suite('analytics history on a node that does not set it', (ctx: ContextWithHarpe
 		(await sendOperation(ctx.harper, { operation: 'get_status' })).featureActivation.features.find(
 			({ name }: { name: string }) => name === 'analyticsHistory'
 		).state;
+	const customMetrics = (): Promise<string[]> =>
+		sendOperation(ctx.harper, { operation: 'list_metrics', metric_types: ['custom'] });
 	async function assertCatalogAnswers() {
-		const metrics = await sendOperation(ctx.harper, { operation: 'list_metrics', metric_types: ['custom'] });
+		const metrics = await customMetrics();
 		ok(metrics.includes(METRIC), metrics.join());
 		const described = await sendOperation(ctx.harper, { operation: 'describe_metric', metric: METRIC });
 		ok(described.attributes.some((attribute: any) => attribute.name === 'p90'));
@@ -295,6 +297,7 @@ suite('analytics history on a node that does not set it', (ctx: ContextWithHarpe
 		await startHarper(ctx, { config });
 		strictEqual(await historyState(), 'held');
 		deepStrictEqual(await read(1), []);
+		ok(!(await customMetrics()).includes(METRIC), 'the catalog of the store does not answer');
 
 		held = await recordAndRead(1);
 		ok(held[0] >= heldAt, 'only what was recorded while held');
