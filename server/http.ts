@@ -855,6 +855,13 @@ function isReadMethod(method) {
 	return method === 'GET' || method === 'HEAD' || method === 'OPTIONS';
 }
 
+function markOperationsRequest(request: any) {
+	request.isOperationsServer = true;
+	// A credential refusal can precede Fastify. Metrics formats only apply to successful scrapes.
+	if ((request.method === 'GET' || request.method === 'HEAD') && request.pathname === '/metrics')
+		request.requestedContentType = 'application/json';
+}
+
 function readRejectionHeaders(isOperationsServer: boolean) {
 	const prefix = isOperationsServer ? 'operationsApi_network' : 'http';
 	const cors = env.get(prefix + '_cors');
@@ -998,12 +1005,7 @@ function getHTTPServer(port: number, secure: boolean, options: ServerOptions) {
 			let requestId = 0;
 			try {
 				const request = new Request(nodeRequest, nodeResponse);
-				if (isOperationsServer) {
-					request.isOperationsServer = true;
-					// A credential refusal can precede Fastify. Metrics formats only apply to successful scrapes.
-					if ((request.method === 'GET' || request.method === 'HEAD') && request.pathname === '/metrics')
-						request.requestedContentType = 'application/json';
-				}
+				if (isOperationsServer) markOperationsRequest(request);
 				if (httpOptions.logging?.id) request.requestId = requestId = getRequestId();
 				// assign a more WHATWG compliant headers object, this is our real standard interface
 				let response = isolatedApplicationUnavailable(request, isOperationsServer) ?? (await httpChain[port](request));
@@ -1347,7 +1349,7 @@ export function makeUwsHandler(
 		const startTime = performance.now();
 		const receivedAt = request.receivedAt;
 		let requestId = 0;
-		if (isOperationsServer) request.isOperationsServer = true;
+		if (isOperationsServer) markOperationsRequest(request);
 		if (httpOptions.logging?.id) request.requestId = requestId = getRequestId();
 		let response = isolatedApplicationUnavailable(request, isOperationsServer) ?? (await httpChain[port](request));
 		if (!response) response = unhandled(request);
@@ -1648,7 +1650,7 @@ function getBunHTTPServer(port: number, secure: boolean, options: ServerOptions)
 			let requestId = 0;
 			try {
 				const request = new BunRequest(webRequest, bunServer, secure) as any;
-				if (isOperationsServer) request.isOperationsServer = true;
+				if (isOperationsServer) markOperationsRequest(request);
 				if (httpOptions.logging?.id) request.requestId = requestId = getRequestId();
 				let response = isolatedApplicationUnavailable(request, isOperationsServer) ?? (await httpChain[port](request));
 				if (!response) {

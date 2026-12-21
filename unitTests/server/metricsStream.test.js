@@ -61,3 +61,40 @@ describe('metrics through Fastify injection', function () {
 		});
 	}
 });
+
+describe('metrics credential refusal format on the uWS handler', function () {
+	const port = 19468;
+	const seen = [];
+	before(() => {
+		httpServer(
+			(request) => {
+				seen.push(request.requestedContentType);
+				return { status: 401, headers: {} };
+			},
+			{ port, name: 'metricsRefusal' }
+		);
+	});
+	const send = async (isOperationsServer, method, pathname) => {
+		seen.length = 0;
+		await makeUwsHandler(
+			port,
+			isOperationsServer
+		)({
+			method,
+			url: pathname,
+			pathname,
+			headers: { asObject: {}, get: () => undefined },
+			signal: new AbortController().signal,
+		});
+		return seen[0];
+	};
+	it('answers a refusal of GET or HEAD /metrics in JSON, as the Node handler does', async () => {
+		assert.strictEqual(await send(true, 'GET', '/metrics'), 'application/json');
+		assert.strictEqual(await send(true, 'HEAD', '/metrics'), 'application/json');
+	});
+	it('leaves other paths, methods and servers alone', async () => {
+		assert.strictEqual(await send(true, 'GET', '/other'), undefined);
+		assert.strictEqual(await send(true, 'POST', '/metrics'), undefined);
+		assert.strictEqual(await send(false, 'GET', '/metrics'), undefined);
+	});
+});
