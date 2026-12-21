@@ -46,7 +46,7 @@ export interface CompoundCondition {
 }
 
 /** Marks the `or` of seeks `readRange` reads one range on an untyped attribute as. */
-export const SPLIT_RANGE = Symbol('splitRange');
+const SPLIT_RANGE = Symbol('splitRange');
 
 export type ConditionNode = DirectCondition | CompoundCondition;
 
@@ -93,7 +93,7 @@ export function whereToConditions(predicate: ExprNode | undefined, attributes?: 
 	if (!predicate) {
 		return { conditions: [], operator: 'and' };
 	}
-	const conjuncts = flattenAnd(predicate);
+	const conjuncts = fuseQuotedRanges(flattenAnd(predicate), attributes);
 	const conditions: ConditionNode[] = [];
 	const residuals: ExprNode[] = [];
 	for (const e of conjuncts) {
@@ -278,7 +278,11 @@ export function holdsRangeUnion(condition: ConditionNode): boolean {
 export function orderedUnion(condition: CompoundCondition, descending: boolean): CompoundCondition {
 	if (!descending) return condition;
 	const leaves = condition.conditions as DirectCondition[];
-	return { operator: 'or', conditions: leaves.map((leaf) => ({ ...leaf, descending: true })).reverse() };
+	return {
+		operator: 'or',
+		conditions: leaves.map((leaf) => ({ ...leaf, descending: true })).reverse(),
+		[SPLIT_RANGE]: true,
+	};
 }
 
 /**
@@ -311,6 +315,48 @@ export function sortDrivesIndex(
 	if (!key || key.expr.kind !== 'column') return false;
 	const attr = attributes?.find((x) => x.name === (key.expr as { name: string }).name);
 	return attr?.indexed === true && attr.isPrimaryKey === true;
+}
+
+// a quoted range leaf on an indexed untyped attribute, whose two bounds `readRange` reads together
+function quotedRange(
+	e: ExprNode,
+	attributes: IndexedAttribute[] | undefined
+): { column: string; value: string; comparator: 'lt' | 'le' | 'gt' | 'ge' } | undefined {
+	if (e.kind !== 'binop') return undefined;
+	const base = BINARY_TO_COMPARATOR[e.op];
+	const colLit = base && pickColumnAndLiteral(e.left, e.right);
+	if (!colLit || typeof colLit.value !== 'string') return undefined;
+	const attribute = findAttribute(colLit.column, attributes);
+	if (!attribute?.indexed || attribute.elementType !== undefined) return undefined;
+	if (attribute.type !== undefined && attribute.type !== 'Any') return undefined;
+	const comparator = colLit.reversed ? (REVERSED_COMPARATOR[base] ?? base) : base;
+	if (comparator === 'equals' || comparator === 'ne') return undefined;
+	return { column: colLit.column, value: colLit.value, comparator };
+}
+
+// `v >= 'a' AND v <= 'b'` on an untyped attribute is one split range, as `v BETWEEN 'a' AND 'b'` is
+function fuseQuotedRanges(conjuncts: ExprNode[], attributes: IndexedAttribute[] | undefined): ExprNode[] {
+	const sides = new Map<string, { lower: ExprNode[]; upper: ExprNode[] }>();
+	for (const e of conjuncts) {
+		const range = quotedRange(e, attributes);
+		if (!range) continue;
+		const entry = sides.get(range.column) ?? { lower: [], upper: [] };
+		entry[LOWER_COMPARATORS[range.comparator] ? 'lower' : 'upper'].push(e);
+		sides.set(range.column, entry);
+	}
+	const fused = new Map<ExprNode, ExprNode | undefined>();
+	for (const { lower, upper } of sides.values()) {
+		if (lower.length !== 1 || upper.length !== 1) continue;
+		fused.set(lower[0], { kind: 'logical', op: 'and', args: [lower[0], upper[0]] });
+		fused.set(upper[0], undefined);
+	}
+	if (fused.size === 0) return conjuncts;
+	const out: ExprNode[] = [];
+	for (const e of conjuncts) {
+		if (!fused.has(e)) out.push(e);
+		else if (fused.get(e)) out.push(fused.get(e)!);
+	}
+	return out;
 }
 
 function flattenAnd(expr: ExprNode): ExprNode[] {
@@ -605,6 +651,26 @@ function convertLeaf(expr: ExprNode, attributes: IndexedAttribute[] | undefined)
 		}
 		case 'logical': {
 			if (expr.op !== 'or' && expr.op !== 'and') return undefined;
+			if (expr.op === 'and' && expr.args.length === 2) {
+				const [low, high] = expr.args.map((arg) => quotedRange(arg, attributes));
+				if (
+					low &&
+					high &&
+					low.column === high.column &&
+					Boolean(LOWER_COMPARATORS[low.comparator]) !== Boolean(LOWER_COMPARATORS[high.comparator])
+				) {
+					const seeks = seeksOf(
+						readRange(
+							[
+								[low.value, low.comparator],
+								[high.value, high.comparator],
+							],
+							findAttribute(low.column, attributes)
+						)
+					);
+					return seeks && splitRange(low.column, seeks);
+				}
+			}
 			const sub: ConditionNode[] = [];
 			for (const a of expr.args) {
 				const c = convertLeaf(a, attributes);
@@ -642,7 +708,8 @@ function typeOfAttribute(name: string, attributes: IndexedAttribute[] | undefine
 function inVariants(value: unknown, attribute: IndexedAttribute | undefined): unknown[] {
 	const type = attribute?.elementType ?? attribute?.type;
 	if (type === 'BigInt') return [value];
-	if (typeof value === 'number') return Number.isFinite(value) ? [value, String(value)] : [value];
+	if (typeof value === 'number')
+		return Number.isSafeInteger(value) || !Number.isInteger(value) ? [value, String(value)] : [value];
 	if (typeof value === 'string' && (type === 'ID' || type === 'array')) {
 		const n = stringToNumber(value);
 		if (n === n) return [value, n];

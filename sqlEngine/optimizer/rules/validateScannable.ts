@@ -64,7 +64,8 @@ function validateScan(scan: LogicalScan, allowFullScan: boolean): void {
 	if (sortDrivesIndex(scan.pushedSort, scan.boundTable?.attributes)) return;
 	const withheld = findWithheldBound(scan.pushedFilter, scan.boundTable?.attributes);
 	if (withheld !== undefined) {
-		const type = scan.boundTable?.attributes.find((attribute) => attribute.name === withheld)?.type;
+		const attribute = scan.boundTable?.attributes.find((candidate) => candidate.name === withheld);
+		const type = attribute?.elementType ?? attribute?.type;
 		throw new EngineRuntimeError(
 			type === 'BigInt'
 				? `the index on BigInt attribute "${withheld}" answers a condition only for an integer bound; give the statement an integer bound or another indexed condition`

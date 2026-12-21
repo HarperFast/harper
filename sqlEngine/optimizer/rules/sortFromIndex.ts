@@ -37,7 +37,9 @@ function rewrite(plan: LogicalPlan): LogicalPlan {
 				// A split range on the sort attribute streams as an ordered union (`orderedUnion`) when it is the scan's
 				// only condition: a more selective sibling must not be forced to follow it. Table.search orders no other
 				// scan holding one.
-				const ordered = conditions.length === 1 && rangeUnionOn(conditions[0]) === attribute;
+				// a @rowAccess scope the search adds would be forced to follow it too
+				const scoped = Boolean((child.boundTable?.resource as { rowAccess?: unknown } | undefined)?.rowAccess);
+				const ordered = !scoped && conditions.length === 1 && rangeUnionOn(conditions[0]) === attribute;
 				if (!ordered && conditions.some(holdsRangeUnion)) return { ...plan, input: child };
 				return { ...child, pushedSort: [key] };
 			}

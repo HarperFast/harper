@@ -203,7 +203,11 @@ describe('SQL v2 reads a pushed literal as SQL, not as URL text', function () {
 				`${engine}, descending`
 			);
 			const byId = await sql(`SELECT id FROM test.SqlPushdownLiteralAny WHERE vi > '20' ORDER BY id LIMIT 2`, engine);
-			assert.deepStrictEqual(ids(byId), [5, 6], `${engine}, by another key`);
+			assert.deepStrictEqual(
+				byId.map((row) => row.id),
+				[5, 6],
+				`${engine}, by another key`
+			);
 			const keyed = await sql(`SELECT id FROM test.SqlPushdownLiteralAny WHERE id > '3' ORDER BY id LIMIT 2`, engine);
 			assert.deepStrictEqual(
 				keyed.map((row) => row.id),
@@ -230,6 +234,9 @@ describe('SQL v2 reads a pushed literal as SQL, not as URL text', function () {
 			ids(await sql(`SELECT id FROM test.SqlPushdownLiteralBig WHERE grp = 'g' AND ${where}`));
 		assert.deepStrictEqual(await big(`v = '9007199254740993'`), [2, 3]);
 		assert.deepStrictEqual(await big(`v > '9007199254740992'`), [2, 3]);
+		await Big.put({ id: 4, grp: 'g', v: 1n });
+		assert.deepStrictEqual(await big(`v = '1.00000000000000001'`), []);
+		assert.deepStrictEqual(await big(`v BETWEEN '2024-01-01T00:00:00Z' AND '2024-13-01'`), []);
 		await assert.rejects(sql(`SELECT id FROM test.SqlPushdownLiteralBig WHERE v = '9007199254740993'`), {
 			name: 'EngineRuntimeError',
 			statusCode: 400,
@@ -264,6 +271,14 @@ describe('SQL v2 reads a pushed literal as SQL, not as URL text', function () {
 		assert.deepStrictEqual(await stamped(`at > '2024-01-01T00:00:00Z'`), [2, 4]);
 		assert.deepStrictEqual(await stamped(`at BETWEEN '2023-01-01T00:00:00Z' AND '2024-01-01T00:00:00Z'`), [1, 3]);
 		assert.deepStrictEqual(await stamped(`at BETWEEN '2023-01-01T00:00:00Z' AND '2024-01-01'`), [1, 3]);
+		assert.deepStrictEqual(await stamped(`at >= '2023-01-01T00:00:00Z' AND at <= '2024-01-01'`), [1, 3]);
+		const page = await sql(
+			`SELECT id FROM test.SqlPushdownLiteralStamped WHERE at >= '2023-01-01T00:00:00Z' AND at <= '2026-01-01T00:00:00Z' ORDER BY at LIMIT 3`
+		);
+		assert.deepStrictEqual(
+			page.map((row) => row.id),
+			[1, 2, 3]
+		);
 		for (const [predicate, expected] of [
 			[`at < '2024-01-01T00:00:00Z'`, [1, 3]],
 			[`at > '2024-01-01T00:00:00Z'`, [2, 4]],

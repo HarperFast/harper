@@ -64,7 +64,7 @@ export function readBound(value: unknown, attribute: ReadAttribute | undefined, 
 			// the residual equates a string with itself and with every number its reading equals
 			const n = typeof value === 'string' ? stringToNumber(value) : Number.NaN;
 			if (n !== n) return [{ comparator, value }];
-			if (isAmbiguousKey(n)) return WITHHELD;
+			if (isAmbiguousKey(value as string, n)) return WITHHELD;
 			return [
 				{ comparator, value },
 				{ comparator, value: n },
@@ -142,12 +142,16 @@ interface End {
  */
 // Beyond 2^53 a double is the key of several integers, and a stored bigint near it can sort on either side of it,
 // so the index cannot select what the residual's exact comparison does.
-function isAmbiguousKey(n: number): boolean {
-	return Number.isInteger(n) && Number.isFinite(n) && !Number.isSafeInteger(n);
+// so is the double a decimal or exponent spelling rounds to an integer, and text read as an infinity
+function isAmbiguousKey(text: string, n: number): boolean {
+	if (n !== n) return false;
+	if (!Number.isFinite(n)) return true;
+	return Number.isInteger(n) && (!Number.isSafeInteger(n) || /[.eE]/.test(text));
 }
 
 function readMixedRange(bounds: Bound[]): BoundReading {
-	if (bounds.some(([value]) => typeof value === 'string' && isAmbiguousKey(stringToNumber(value)))) return WITHHELD;
+	if (bounds.some(([value]) => typeof value === 'string' && isAmbiguousKey(value, stringToNumber(value))))
+		return WITHHELD;
 	const seeks = booleanSeeks(bounds) ?? [];
 	let numberLow: End = { value: -Infinity, inclusive: true };
 	let numberHigh: End = { value: Infinity, inclusive: true };
@@ -160,6 +164,8 @@ function readMixedRange(bounds: Bound[]): BoundReading {
 		const inclusive = comparator === 'ge' || comparator === 'le';
 		const n =
 			typeof value === 'string' && isDateText(value, bounds) ? new Date(value).getTime() : numericReading(value);
+		// text shaped like a date that is none (month 13) would leave the numbers unbounded
+		if (n !== n && typeof value === 'string' && isDateText(value, bounds)) return WITHHELD;
 		if (n === n) {
 			if (lower) numberLow = tighter(numberLow, { value: n, inclusive }, 1);
 			else numberHigh = tighter(numberHigh, { value: n, inclusive }, -1);
