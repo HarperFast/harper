@@ -4,8 +4,7 @@ import { classifyPullRequest, easyDiffWaiver, isAiAuthored } from './prExemption
 
 // The grammar of `formatReviewCoverage` (HarperFast/skills-internal
 // skills/cross-model-review/bin/prepush-policy.mjs), whose leg names come from REVIEW_LEGS there.
-// A footer that helper could not have written grants no enforceable coverage; a leg in none of these
-// sets is not malformed, since coverage is a floor.
+// A footer that helper could not have written grants no enforceable coverage.
 export const COVERAGE_LEGS = new Set([
 	'codex',
 	'codex2',
