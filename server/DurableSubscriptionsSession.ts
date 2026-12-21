@@ -1563,7 +1563,6 @@ const NO_RESERVED_IDS: Set<number> = new SharedEmptySet<number>();
  * another generation resumes unchecked instead.
  */
 const RESETTING_REFUSALS = new Set(['RESUME_HISTORY_UNAVAILABLE', 'ROW_ACCESS_RULES_CHANGED']);
-/** A refused checkpoint resumes from the topic's scalar position, unless the refusal resets the session. */
 function fallsBackToScalar(error: any): boolean {
 	return (error?.statusCode === 409 || error?.statusCode === 400) && !RESETTING_REFUSALS.has(error.code);
 }
@@ -1708,7 +1707,7 @@ function commitSaveGroup(group: GroupedSave[]): Promise<unknown> {
  * A released QoS 2 message is the client's to act on, and the reset a resume under other rules makes cannot recall it,
  * so a session owing one for rows its table no longer binds the principal to is not resumed.
  */
-export function owesRescopedRelease(owedScopes: Iterable<OwedScope> | undefined, user: any): boolean {
+function owesRescopedRelease(owedScopes: Iterable<OwedScope> | undefined, user: any): boolean {
 	if (!owedScopes) return false;
 	const context = { user };
 	for (const [databaseName, tableName, rowScope] of owedScopes) {
@@ -2868,7 +2867,6 @@ export class DurableSubscriptionsSession extends SubscriptionsSession {
 		}
 		this.reset(error);
 	}
-	/** Ends the connection with `error` and deletes the stored session, so the client's next CONNECT starts clean. */
 	reset(error) {
 		if (this.discarded || this.terminated) return;
 		this.stopCheckpoints();

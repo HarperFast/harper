@@ -11651,7 +11651,6 @@ export function makeTable(options): TableResourceClass {
 			const isActive = () => isSubscriptionActive(subscription);
 			const send = (event: any, alreadyFiltered = false) => sendSubscriptionEvent(state, event, alreadyFiltered);
 			subscription.rowScope = rowScopeKey ?? null;
-			// what a durable session checks a QoS 2 release it owes against at a reconnect
 			if (isRowScopedUser(subContext?.user)) subscription.rowScopeTable = [databaseName, tableName];
 			if (request.reportProgress && subscription.reportsProgress) {
 				state.reportingProgress = state.closesOnGap = true;
