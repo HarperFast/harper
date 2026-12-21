@@ -64,7 +64,7 @@ export function tiersFrom(config: unknown): Tier[] {
 // Per metric, per entry; the rest fold into the metric's overflow series
 export const MAX_SERIES_PER_ENTRY = 1000;
 // Over the store's life; ids are never reclaimed in this release
-const MAX_SERIES_PER_METRIC = 10000;
+export const MAX_SERIES_PER_METRIC = 10000;
 const MAX_METRICS = 4096;
 export const OVERFLOW_PATH = '(other)';
 const LOG_MAX_SIZE = 4 * 1024 * 1024;

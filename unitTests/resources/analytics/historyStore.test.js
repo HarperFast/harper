@@ -9,6 +9,7 @@ const { RocksDatabase } = require('@harperfast/rocksdb-js');
 const {
 	HistoryStore,
 	MAX_SERIES_PER_ENTRY,
+	MAX_SERIES_PER_METRIC,
 	MAX_BUCKETS_PER_ROLLUP,
 	OVERFLOW_PATH,
 	tiersFrom,
@@ -304,6 +305,58 @@ describe('analytics history store', function () {
 		assert.strictEqual(overflow.count, 66);
 		assert.strictEqual(block.states[block.ids.length - 1].rows, 1);
 		assert.ok(!rowsOf(store, entry, 'wide').some((row) => row.path === 'p0'));
+	});
+
+	it('sums cumulative series past the per-entry cap undivided in a rollup', async () => {
+		const store = openStore();
+		const half = 700;
+		// every other cycle holds the other half of the series, so only the rollup is over the cap
+		for (let i = 0; i < 4; i++) {
+			const rows = [{ metric: 'every-cycle', count: 1 }];
+			for (let n = (i % 2) * half; n < ((i % 2) + 1) * half; n++) {
+				const count = n < MAX_SERIES_PER_ENTRY - 1 ? 1000 : 400;
+				const counters = { cumulative: true, count, exactDocs: String(count) };
+				rows.push({ metric: 'wide', path: 'p' + n, ...counters, mean: 7, p90: 9, period: 250, sampledAt: i });
+			}
+			await store.writeCycle(cycle(10000 + i * 250, rows));
+		}
+		await store.writeCycle(cycle(11000, [{ metric: 'every-cycle', count: 1 }]));
+		await store.maintain(0);
+		assert.strictEqual(await store.rollup(0), 1);
+		const [entry] = entriesOf(store, 1, 'wide');
+		const overflow = rowsOf(store, entry, 'wide').find((row) => row.path === OVERFLOW_PATH);
+		const sum = (2 * half - (MAX_SERIES_PER_ENTRY - 1)) * 400;
+		assert.deepStrictEqual(overflow, {
+			metric: 'wide',
+			path: OVERFLOW_PATH,
+			cumulative: true,
+			count: sum,
+			exactDocs: String(sum),
+			mean: 7,
+			p90: 9,
+			period: 250,
+			sampledAt: 3,
+		});
+		assert.strictEqual(entry.blocks.get('wide').states.at(-1).rows, 4);
+	});
+
+	it('keeps the one cumulative series past the lifetime cap undivided', async () => {
+		const store = openStore();
+		const perCycle = MAX_SERIES_PER_ENTRY - 1;
+		for (let first = 0; first < MAX_SERIES_PER_METRIC; first += perCycle) {
+			const rows = [];
+			for (let n = first; n < Math.min(first + perCycle, MAX_SERIES_PER_METRIC); n++)
+				rows.push({ metric: 'wide', path: 'p' + n, cumulative: true, count: 1 });
+			await store.writeCycle(cycle(10000 + first, rows));
+		}
+		// four rows of one series make the entry cover four periods
+		const rows = Array.from({ length: 4 }, () => ({ metric: 'busy', count: 1 }));
+		rows.push({ metric: 'wide', path: 'late', cumulative: true, count: 400, exactDocs: '400', period: 250 });
+		await store.writeCycle(cycle(30000, rows));
+		const entry = entriesOf(store, 0, 'wide').at(-1);
+		assert.deepStrictEqual(rowsOf(store, entry, 'wide'), [
+			{ metric: 'wide', path: OVERFLOW_PATH, cumulative: true, count: 400, exactDocs: '400', period: 250 },
+		]);
 	});
 
 	it('keeps keys increasing within a tier when a cycle id is not past the newest key', async () => {
