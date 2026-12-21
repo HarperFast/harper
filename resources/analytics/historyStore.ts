@@ -172,6 +172,9 @@ export class HistoryStore {
 		mkdirSync(dirname(path), { recursive: true });
 		this.db = RocksDatabase.open(path, { transactionLogOptions } as any);
 		try {
+			// asked only here: a record this process wrote is readable before it is synced
+			this.firstKey = this.db.getSync(META_KEY)?.firstKey;
+			this.#cutoverSealed = this.firstKey !== undefined;
 			this.#load();
 			this.#rebuildLastSeen();
 		} catch (error) {
@@ -209,9 +212,7 @@ export class HistoryStore {
 			if (info) info.seriesCount++;
 		}
 		this.#encoder = this.#newEncoder();
-		const recorded: number | undefined = this.db.getSync(META_KEY)?.firstKey;
-		this.#cutoverSealed = recorded !== undefined;
-		this.firstKey = recorded ?? this.#oldestCycleKey();
+		if (!this.#cutoverSealed) this.firstKey = this.#oldestCycleKey();
 	}
 
 	#oldestCycleKey(): number | undefined {
@@ -232,7 +233,9 @@ export class HistoryStore {
 	async #sealCutover() {
 		if (this.#cutoverSealed || this.firstKey === undefined) return;
 		const cycles = this.db.useLog(this.tiers[0].name);
-		const committed = cycles.getLastCommitted().endPosition;
+		// undefined until this process commits one
+		const committed = cycles.getLastCommitted()?.endPosition;
+		if (!committed) return;
 		const flushed = cycles.getStats().lastFlushedPosition;
 		if (
 			flushed.sequence < committed.sequence ||
@@ -301,21 +304,23 @@ export class HistoryStore {
 
 	/**
 	 * Entries of a tier with key ≥ start, in key order (keys strictly increase within a tier). The blocks asked for are
-	 * decoded before the iterator moves on, so nothing holds the log's bytes past that. A read skips what it cannot
-	 * decode; a rollup (`ALL`) is told, as it writes for good what it folds.
+	 * decoded before the iterator moves on, so nothing holds the log's bytes past that. A read of one metric skips an
+	 * entry it cannot decode it from, so a finer tier answers its span; a rollup (`ALL`, or the metrics to fold again) is
+	 * told, as it writes for good what it folds. Neither goes on without the structure dictionary.
 	 */
 	*#readEntries(
 		tierIndex: number,
 		start: number,
-		decode: string | typeof ALL | typeof NONE | typeof KEYS,
+		decode: string | Set<string> | typeof ALL | typeof NONE | typeof KEYS,
 		histograms = true,
 		end = Infinity
 	): Generator<Entry> {
 		if (this.closing) throw closingError();
 		const iterator = this.db.useLog(this.tiers[tierIndex].name).query({ start });
 		this.#iterators.add(iterator);
+		const toFold = decode === ALL || decode instanceof Set;
 		try {
-			for (;;) {
+			nextEntry: for (;;) {
 				// a reader can resume after close() has ended its iterator
 				if (this.closing) throw closingError();
 				const step = iterator.next();
@@ -333,10 +338,12 @@ export class HistoryStore {
 					if (!record || typeof record !== 'object' || Array.isArray(record))
 						throw new RangeError('Analytics history entry is not a record');
 				} catch (error) {
-					if (decode === ALL) {
+					if (decode !== NONE) {
 						if (error instanceof DictionaryError) throw error;
 						if (this.db.getSync(STRUCTURES_KEY) === undefined)
 							throw new DictionaryError('The analytics history structure dictionary is missing', { cause: error });
+					}
+					if (toFold) {
 						// definitions are durable before the entry that uses them, so this damage is the entry's own
 						yield { key: timestamp, metrics: [], blocks: new Map(), damage: error };
 					} else log.warn?.(`Skipping an analytics history entry that could not be decoded`, error);
@@ -351,14 +358,18 @@ export class HistoryStore {
 				}
 				const blocks = new Map<string, DecodedBlock | undefined>();
 				let damage: unknown;
-				for (const metric of decode === ALL ? metrics : decode === NONE ? [] : [decode]) {
+				for (const metric of typeof decode === 'string' ? [decode] : decode === NONE ? [] : metrics) {
+					if (decode instanceof Set && !decode.has(metric)) continue;
 					try {
 						const bytes = record[METRIC_KEY_PREFIX + metric];
-						if (!bytes && decode !== ALL) continue;
+						if (!bytes && !toFold) continue;
 						blocks.set(metric, decodeBlock(bytes, histograms));
 					} catch (error) {
-						if (decode === ALL) damage ??= error;
-						else log.warn?.(`Analytics history block for '${metric}' could not be decoded`, error);
+						if (!toFold) {
+							log.warn?.(`Analytics history block for '${metric}' could not be decoded`, error);
+							continue nextEntry;
+						}
+						damage ??= error;
 						blocks.set(metric, undefined);
 					}
 				}
@@ -369,8 +380,14 @@ export class HistoryStore {
 		}
 	}
 
-	entries(tierIndex: number, start: number, metric: string, histograms = true, end = Infinity): Generator<Entry> {
-		return this.#readEntries(tierIndex, start, metric, histograms, end);
+	*entries(tierIndex: number, start: number, metric: string, histograms = true, end = Infinity): Generator<Entry> {
+		try {
+			yield* this.#readEntries(tierIndex, start, metric, histograms, end);
+		} catch (error) {
+			if (!(error instanceof DictionaryError)) throw error;
+			log.warn?.(error);
+			throw new ServerError('Analytics history cannot be read right now; try again shortly', 503);
+		}
 	}
 
 	/** Whether a tier holds an entry keyed in [from, to); nothing is decoded. */
@@ -641,6 +658,8 @@ export class HistoryStore {
 			const byMetric = new Map<string, Map<number, SeriesState>>();
 			const damage: Damage = { entries: 0, rebuilt: 0 };
 			await this.#foldEntries(tierIndex, bucketStart, bucketStart + period, byMetric, budget, damage);
+			// the fold ends early at shutdown; the next start folds the bucket again
+			if (this.stopping) break;
 			await this.#writeRollup(tierIndex + 1, bucketStart, byMetric);
 			if (damage.entries)
 				log.warn?.(
@@ -666,12 +685,11 @@ export class HistoryStore {
 		only?: Set<string>
 	): Promise<number> {
 		let folded = 0;
-		for (const entry of this.#readEntries(tierIndex, from, ALL, true, to)) {
-			const lost = new Set<string>();
+		for (const entry of this.#readEntries(tierIndex, from, only ?? ALL, true, to)) {
+			let lost: Set<string> | undefined;
 			for (const [metric, block] of entry.blocks) {
-				if (only && !only.has(metric)) continue;
 				if (!block) {
-					lost.add(metric);
+					(lost ??= new Set()).add(metric);
 					continue;
 				}
 				let folding = byMetric.get(metric);
@@ -683,8 +701,7 @@ export class HistoryStore {
 				});
 				folded++;
 			}
-			const whole = entry.damage !== undefined && !entry.blocks.size;
-			if (whole || lost.size) {
+			if (entry.damage !== undefined) {
 				damage.entries++;
 				damage.error ??= entry.damage;
 				const { period } = this.tiers[tierIndex];
@@ -697,13 +714,14 @@ export class HistoryStore {
 						byMetric,
 						budget,
 						damage,
-						whole ? only : lost
+						lost ?? only
 					))
 				)
 					damage.rebuilt++;
 			}
 			const pause = budget.pause();
 			if (pause) await pause;
+			if (this.stopping) break;
 		}
 		return folded;
 	}
@@ -749,12 +767,12 @@ export class HistoryStore {
 	 * and retention runs only on open and on purgeLogs(). */
 	async maintain(now = Date.now()): Promise<void> {
 		await this.db.flush();
-		await this.#sealCutover();
 		if (now - this.#lastPurge >= PURGE_INTERVAL) {
 			// each log's recorded retention, a retired tier's log included; a tier expires by age whatever its rollup did
 			this.db.purgeLogs();
 			this.#lastPurge = now;
 		}
+		await this.#sealCutover();
 	}
 
 	#warnOnce(key: string, message: string) {

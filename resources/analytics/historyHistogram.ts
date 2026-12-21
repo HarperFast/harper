@@ -189,7 +189,7 @@ export function coarsenBuckets(buckets: Buckets, scale: number): Buckets {
  * What a thread reports for the values a series recorded in one period. `buckets` and `negative` are ascending runs of
  * consecutive buckets, `[first index, count, count, ...]`, positive values and the magnitudes of negative ones.
  */
-export interface ReportedHistogram {
+interface ReportedHistogram {
 	/** the sum of every recorded value, binned or not */
 	total: number;
 	/** of the binned values, as the float32 the recorder holds */

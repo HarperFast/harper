@@ -29,6 +29,7 @@ const { MAX_SERIES_PER_ENTRY } = require('#src/resources/analytics/historyStore'
 const { Histogram, RELATIVE_ERROR, binValues } = require('#src/resources/analytics/historyHistogram');
 const analytics = require('#src/resources/analytics/write');
 const { samples, exactShape, shapeOf } = require('./histogramSamples.cjs');
+const { changeAppends, damageFirstBlock } = require('./historyDamage.cjs');
 const { storedReportsTable, watchStore } = require('./storedReports.cjs');
 const { getNextMonotonicTime } = require('#src/utility/lmdb/commonUtility');
 
@@ -284,6 +285,27 @@ describe('analytics history reads', function () {
 		);
 	});
 
+	it('reads a coarse bucket whose block for the metric cannot be decoded from the finer tier', async () => {
+		const store = getHistoryStore();
+		const metric = 'history-damaged-block';
+		const base = Math.floor((Date.now() - 30000) / 4000) * 4000;
+		for (let at = base; at <= base + 3000; at += 250) await cycle(at, [{ metric, path: 'p', count: 1, time: at }]);
+		await store.maintain(0);
+		let appended = 0;
+		const restore = changeAppends(store, 'tier-1000', (bytes) => (++appended === 2 ? damageFirstBlock(bytes) : bytes));
+		assert.strictEqual(await store.rollup(0), 3);
+		restore();
+		const rows = await collect(get(metric, { startTime: base, endTime: base + 3000, bucketMs: 1000 }));
+		assert.deepStrictEqual(
+			rows.map((row) => [row.id - base, row.bucketRows]),
+			[
+				[0, 4],
+				[1000, 4],
+				[2000, 4],
+			]
+		);
+	});
+
 	it('lets a coarse bucket that runs past end_time stand in when the finer tiers no longer hold its part', async () => {
 		const store = getHistoryStore();
 		const metric = 'history-edge';
@@ -430,16 +452,16 @@ describe('analytics history reads', function () {
 	});
 
 	/** Leaves a store that cannot be opened, with `file` in tier 1's log directory if given. */
-	async function brokenStore(file) {
+	async function brokenStore(file, tier = 'tier-1') {
 		await closeHistoryStore();
 		const container = path.dirname(historyStorePath());
 		fs.rmSync(container, { recursive: true, force: true });
 		fs.mkdirSync(historyStorePath(), { recursive: true });
 		fs.writeFileSync(path.join(historyStorePath(), 'CURRENT'), 'not a manifest name');
 		if (file) {
-			const tierOne = path.join(historyStorePath(), 'transaction_logs', 'tier-1');
-			fs.mkdirSync(tierOne, { recursive: true });
-			fs.writeFileSync(path.join(tierOne, file), '');
+			const log = path.join(historyStorePath(), 'transaction_logs', tier);
+			fs.mkdirSync(log, { recursive: true });
+			fs.writeFileSync(path.join(log, file), '');
 		}
 		return container;
 	}
@@ -483,12 +505,13 @@ describe('analytics history reads', function () {
 		return messages.filter((message) => /could not be opened/.test(message));
 	}
 
-	for (const [what, file] of [
+	for (const [what, file, tier] of [
 		['holds a log segment', '1.txnlog'],
 		['has only the record retention leaves of its log', 'txn.state'],
+		['holds a coarser tier alone', '1.txnlog', 'tier-3600000'],
 	]) {
 		it(`answers 503, and writes no table row, while a store that ${what} cannot be opened`, async () => {
-			const container = await brokenStore(file);
+			const container = await brokenStore(file, tier);
 			const metric = 'history-unavailable';
 			try {
 				resetHistoryForTests(TIERS);
@@ -549,6 +572,8 @@ describe('analytics history reads', function () {
 				assert.strictEqual(messages.length, 1, messages.join('\n'));
 				assert.match(messages[0], /stored none yet; analytics stays in the hdb_analytics table until Harper restarts/);
 				assert.ok(!fs.existsSync(container), 'and nothing created it');
+				await closeHistoryStore();
+				await assert.rejects(collect(get(metric, { startTime: before })), (error) => error.statusCode === 503);
 
 				// the next process opens it
 				resetHistoryForTests(TIERS);
@@ -741,8 +766,8 @@ describe('analytics history reads', function () {
 
 		assert.deepStrictEqual(
 			warnings.map(([message, error]) => [message, error]),
-			Array(3).fill(['Rolling up analytics history failed', failure]),
-			'each rollup failure is reported, and nothing else is'
+			Array(6).fill(['Rolling up analytics history failed', failure]),
+			'one tier’s failed rollup does not stop the next, each is reported, and nothing else is'
 		);
 		assert.strictEqual(calls.flush, 3, 'a flush on every cycle');
 		assert.strictEqual(calls.purgeLogs, 1, 'one purge within the hour');
@@ -780,7 +805,7 @@ describe('analytics history reads', function () {
 		}
 		assert.deepStrictEqual(
 			warnings.map(([, error]) => error),
-			[rollupFailure, flushFailure]
+			[rollupFailure, rollupFailure, flushFailure]
 		);
 	});
 

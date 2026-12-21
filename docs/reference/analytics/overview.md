@@ -484,7 +484,7 @@ Keep analytics history in the node's own store, and answer `get_analytics`, `lis
 
 Whether history is on:
 
-- **Set to `true` or `false`**, the setting decides, whatever has been activated. A change to it takes effect on restart.
+- **Set to `true` or `false`**, the setting decides, whatever has been activated. Restart Harper after changing it.
 - **Not set**, the node's activation decides, under the name `analyticsHistory` in [`get_status`](../configuration/upgrades.md#checking-what-is-waiting). An upgraded node keeps writing `hdb_analytics`, which 5.4 reads, until you run `activate_features`. That takes effect without a restart: the next aggregation goes to the store.
 - **History is off in any case** unless `analytics.replicate` is `false` (with a replicated `hdb_analytics`, the table holds every node's rows and stays the source, and is written as before), and while `analytics.aggregatePeriod` stores nothing or the node is in read-only mode.
 

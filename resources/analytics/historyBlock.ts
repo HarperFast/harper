@@ -77,7 +77,7 @@ function hasPercentileColumns(state: SeriesState): boolean {
 	return false;
 }
 
-// a series that also has stored percentiles keeps those while it is one row
+// a series with both folds its histogram; one row on its own keeps its stored percentiles
 function percentileSource(state: SeriesState): 'histogram' | 'columns' | 'none' {
 	if (state.histogram) return 'histogram';
 	return hasPercentileColumns(state) ? 'columns' : 'none';
