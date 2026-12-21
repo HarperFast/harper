@@ -955,6 +955,9 @@ export function admitCheckpoint(
 }
 
 const SCOPE_PARTS = 9;
+const FILTER_KEY_PART = 8;
+// 5.5.0-alpha.1 appended the digest to the filter key
+const LEGACY_ROW_SCOPE = /(?:^|\|)rowAccess:[\w-]{43}$/;
 /** `scope` without its bound `@rowAccess` read scope, or undefined when it is not a `checkpointScope`. */
 export function scopeWithoutRowAccess(scope: string): string | undefined {
 	let parts: unknown;
@@ -964,6 +967,9 @@ export function scopeWithoutRowAccess(scope: string): string | undefined {
 		return undefined;
 	}
 	if (!Array.isArray(parts) || (parts.length !== SCOPE_PARTS && parts.length !== SCOPE_PARTS + 1)) return undefined;
+	const filterKey = parts[FILTER_KEY_PART];
+	if (parts.length === SCOPE_PARTS && typeof filterKey === 'string' && LEGACY_ROW_SCOPE.test(filterKey))
+		parts[FILTER_KEY_PART] = filterKey.replace(LEGACY_ROW_SCOPE, '') || null;
 	return JSON.stringify(parts.slice(0, SCOPE_PARTS));
 }
 

@@ -575,6 +575,30 @@ describe('liveSubscriptionAuth.ts registerLiveSubscription', () => {
 			});
 		}
 
+		it('lets a close that takes a turn deliver the rule-change error before end() runs', async () => {
+			const subscription = fakeSubscription();
+			let ended = false;
+			let delivered;
+			subscription.end = () => {
+				ended = true;
+			};
+			subscription.close = async (error) => {
+				await new Promise((resolveTick) => setImmediate(resolveTick));
+				delivered = ended ? 'after end()' : error;
+			};
+			register({
+				subscription,
+				username: 'rules-changed-delayed-close',
+				recheck: async () => {
+					throw new RowAccessRulesChangedError();
+				},
+			});
+			handles.pop();
+			await _sweepNow();
+			await waitFor(() => ended, { message: 'end() never ran' });
+			assert.ok(delivered instanceof RowAccessRulesChangedError, `the close delivered ${delivered}`);
+		});
+
 		it('reports the error a verify ended it with, whatever the subscription keeps', async () => {
 			const subscription = fakeSubscription();
 			const handle = register({

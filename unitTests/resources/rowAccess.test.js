@@ -921,13 +921,17 @@ describe('@rowAccess (#5166)', () => {
 				);
 			}
 			const other = { attribute: 'ownerId', comparator: 'equals', value: 'alice' };
-			for (const rowScope of [digest(other), undefined]) {
+			for (const token of [
+				tokenFor(digest(other)),
+				tokenFor(undefined),
+				tokenFor(undefined, undefined, digest(other)),
+			]) {
 				await assert.rejects(
-					resume(tokenFor(rowScope)),
+					resume(token),
 					(error) => error.code === 'ROW_ACCESS_RULES_CHANGED' && error.statusCode === 409
 				);
 			}
-			for (const token of [tokenFor(digest(bound), 'AnotherTable'), tokenFor(undefined, undefined, digest(other))]) {
+			for (const token of [tokenFor(digest(bound), 'AnotherTable'), tokenFor(undefined, undefined, 'another')]) {
 				await assert.rejects(
 					resume(token),
 					(error) => error.statusCode === 409 && /different subscription scope/.test(error.message)

@@ -1834,7 +1834,7 @@ export class DurableSubscriptionsSession extends SubscriptionsSession {
 							foreignGeneration: boundToCurrentGeneration(entry) ? undefined : databaseGeneration,
 							rowScope: entry.rowScope,
 						}
-					: { qos, topic }
+					: { qos, topic, rowScope: entry.rowScope }
 			);
 			// keys from another node's log, or from before a restore or copy, name nothing here; receipts kept with
 			// a checkpoint name origin keys, which are the same on every node
@@ -1902,7 +1902,7 @@ export class DurableSubscriptionsSession extends SubscriptionsSession {
 								filterKey: topic,
 								rowScope: state.entry.rowScope,
 							}
-						: { topic, qos, rh: 2 },
+						: { topic, qos, rh: 2, rowScope: state.entry.rowScope },
 					durable
 				);
 			} catch (error) {
@@ -1918,7 +1918,7 @@ export class DurableSubscriptionsSession extends SubscriptionsSession {
 		let state = this.topics.get(subscription.topic);
 		if (!(subscription.qos > 0)) {
 			if (state) this.forgetTopic(state);
-			state = newTopicState({ qos: 0, topic: subscription.topic });
+			state = newTopicState({ qos: 0, topic: subscription.topic, rowScope: subscription.rowScope });
 			state.subscription = subscription;
 			this.topics.set(subscription.topic, state);
 			return;

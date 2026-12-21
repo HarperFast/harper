@@ -373,25 +373,30 @@ const REGISTERED_ENTRY = Symbol('liveSubscriptionEntry');
 function untrackOnClose(this: any) {
 	untrack(this[REGISTERED_ENTRY]);
 }
-/** Returns what the teardown returns, so the caller can catch an async one's rejection. */
 function endSubscription(subscription: any, error?: Error) {
-	// a queue closed with an error delivers it as its last value, which is how its consumer learns why it ended; end()
-	// still runs after it, for a stream that leaves its teardown to end()
-	if (error && subscription.close)
-		return Promise.all([settled(() => subscription.close(error)), settled(() => subscription.end?.())]);
+	if (error && subscription.close) return closeThenEnd(subscription, error);
 	// end() removes the subscription from the broadcast loop and closes its iterable queue.
 	if (subscription.end) return subscription.end();
 	if (subscription.close) return subscription.close();
 	return subscription.emit?.('close');
 }
 
-/** `teardown`'s result as a promise, so one that throws neither skips nor strands another. */
-function settled(teardown: () => unknown): Promise<unknown> {
+/**
+ * A queue closed with an error delivers it as its last value, which is how its consumer learns why it ended, so end()
+ * waits for the close: run together, an end() that closes the queue first discards that value. end() still runs, for
+ * a stream that leaves its teardown to it, whether or not the close failed.
+ */
+async function closeThenEnd(subscription: any, error: Error) {
+	let closeFailed = false;
+	let closeFailure: unknown;
 	try {
-		return Promise.resolve(teardown());
-	} catch (error) {
-		return Promise.reject(error);
+		await subscription.close(error);
+	} catch (failure) {
+		closeFailed = true;
+		closeFailure = failure;
 	}
+	await subscription.end?.();
+	if (closeFailed) throw closeFailure;
 }
 
 /** Untrack first: a teardown (`revoke`, or ending the subscription) that hangs or fails must not wedge a pass or be re-entered by a later one. */

@@ -1066,7 +1066,7 @@ describe('MQTT durable sessions resuming through the checked subscription', func
 		const first = await connect(clientId);
 		await first.session.addSubscription({ topic, qos: 0, rh: 2 }, false);
 		const entry = await storedEntry(clientId, () => true);
-		assert.deepStrictEqual({ ...entry }, { qos: 0, topic });
+		assert.deepStrictEqual({ ...entry }, { qos: 0, topic, rowScope: null });
 		first.session.disconnect(true);
 		const dispatched = [];
 		const observer = await T.subscribe({ omitCurrent: true, listener: (event) => dispatched.push(event.value?.value) });

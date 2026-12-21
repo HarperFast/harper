@@ -315,7 +315,7 @@ const eventStreamHandler = {
 			cursor
 				? (value) => value instanceof Error || (value !== undefined && Object.is(value, iterable.closedWith))
 				: carriesOverflow(iterable)
-					? isSubscriptionOverflow
+					? endsSubscription
 					: undefined
 		);
 	},
@@ -1055,6 +1055,8 @@ function pipelineOnRead(source: Readable, transform: Transform): Transform {
 }
 
 const isSubscriptionOverflow = (value: any) => value instanceof SubscriptionOverflowError;
+// a table's queue reached through a resource that issues no cursor, such as a subclass delegating to its subscribe
+const endsSubscription = (value: any) => value instanceof SubscriptionOverflowError || voidsEventId(value);
 // A subscription arrives as its queue, or through a resource's async generator that forwards it with `yield*`.
 // Other sources skip the per-row check: it measured ~3% on an NDJSON export.
 const carriesOverflow = (source: any) =>

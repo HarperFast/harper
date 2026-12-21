@@ -1007,10 +1007,12 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 	function principalStale(): false | 'principal' | 'rules' {
 		if (!isProviderPrincipal(user)) return false;
 		if (!isCurrentProviderPrincipal(user)) return 'principal';
+		const rulesChanged = rowAccessRulesVersion() !== rulesAtAuthentication;
 		const userChanges = userChangeCount();
 		// monotonic, so a wall-clock step back does not postpone the recheck
 		const now = performance.now();
-		if (userChanges !== seenUserChanges || now >= nextRoleCheck) {
+		// a connection a rule change ends rereads its role only if a user or role change was notified
+		if (userChanges !== seenUserChanges || (!rulesChanged && now >= nextRoleCheck)) {
 			let current: boolean;
 			try {
 				current = isCurrentUser(user);
@@ -1021,7 +1023,7 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 			seenUserChanges = userChanges;
 			nextRoleCheck = now + ROLE_RECHECK_MS;
 		}
-		return rowAccessRulesVersion() === rulesAtAuthentication ? false : 'rules';
+		return rulesChanged ? 'rules' : false;
 	}
 	/**
 	 * A CONNECT to refuse with a CONNACK: its provider or role changed, or its token lapsed, while it waited. A rule change

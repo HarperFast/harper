@@ -1143,7 +1143,6 @@ describe('identity providers (#5166)', function () {
 					for await (const value of subscription) values.push(value);
 				})();
 				try {
-					// the same rules declared again leave it open
 					Notes.setRowAccess(undefined);
 					await _sweepNow();
 					assert.ok(!subscription.closed);
@@ -1161,54 +1160,65 @@ describe('identity providers (#5166)', function () {
 				}
 			});
 
-			it("ends its event stream with a harper-error that voids the client's id once the rules change", async () => {
-				require('#src/server/serverHelpers/serverUtilities');
-				const { Resources } = require('#src/resources/Resources');
-				const { handleApplication } = require('#src/server/REST');
-				applyProviderRows([{ id: 'acme', ...providerDefinition() }], { prefetch: false });
-				const resources = new Resources();
-				let handler;
-				handleApplication({
-					resources,
-					options: { getAll: () => ({ webSocket: false }) },
-					routeFor: () => ({ urlPath: '/idp-live-event-stream' }),
-					server: { http: (listener) => (handler = listener) },
-				});
-				resources.set('IdpLiveNotes', Notes, { rest: true, sse: true });
-				const user = await verify(sign());
-				const headers = { accept: 'text/event-stream' };
-				const request = { method: 'GET', url: '/IdpLiveNotes/', user, headers: new Headers(headers) };
-				request.headers.asObject = headers;
-				const response = await handler(request, () => ({ status: 404 }));
-				let text = '';
-				response.body.on('data', (chunk) => (text += chunk));
-				let ended = false;
-				response.body.once('end', () => (ended = true));
-				try {
-					Notes.setRowAccess({ read: 'id==$user.id' });
-					await waitFor(() => ended, { message: 'the event stream outlived the rule change' });
-				} finally {
-					if (!ended) response.body.destroy();
-					Notes.setRowAccess(undefined);
-				}
-				const frames = text
-					.split('\n\n')
-					.filter((block) => block.trim())
-					.map((block) => {
-						const frame = {};
-						for (const line of block.split('\n')) {
-							const colon = line.indexOf(':');
-							const value = line.slice(colon + 1).replace(/^ /, '');
-							frame[line.slice(0, colon)] = line.startsWith('data:') ? JSON.parse(value) : value;
-						}
-						return frame;
+			for (const delegating of [false, true]) {
+				it(`ends its event stream with a harper-error once the rules change, served ${delegating ? 'through a subclass delegating to its subscribe' : 'by the table'}`, async () => {
+					require('#src/server/serverHelpers/serverUtilities');
+					const { Resources } = require('#src/resources/Resources');
+					const { handleApplication } = require('#src/server/REST');
+					applyProviderRows([{ id: 'acme', ...providerDefinition() }], { prefetch: false });
+					const resources = new Resources();
+					let handler;
+					handleApplication({
+						resources,
+						options: { getAll: () => ({ webSocket: false }) },
+						routeFor: () => ({ urlPath: `/idp-live-event-stream${delegating ? '-delegating' : ''}` }),
+						server: { http: (listener) => (handler = listener) },
 					});
-				const last = frames.at(-1);
-				assert.strictEqual(last.event, 'harper-error');
-				assert.strictEqual(last.data.error, 'ROW_ACCESS_RULES_CHANGED');
-				assert.strictEqual(last.data.status, 409);
-				assert.strictEqual(last.id, '', 'the id is void, so a reconnect starts a new subscription');
-			});
+					const served = delegating
+						? class extends Notes {
+								subscribe(subscriptionRequest) {
+									return super.subscribe(subscriptionRequest);
+								}
+							}
+						: Notes;
+					resources.set('IdpLiveNotes', served, { rest: true, sse: true });
+					const user = await verify(sign());
+					const headers = { accept: 'text/event-stream' };
+					const request = { method: 'GET', url: '/IdpLiveNotes/', user, headers: new Headers(headers) };
+					request.headers.asObject = headers;
+					const response = await handler(request, () => ({ status: 404 }));
+					let text = '';
+					response.body.on('data', (chunk) => (text += chunk));
+					let ended = false;
+					response.body.once('end', () => (ended = true));
+					try {
+						Notes.setRowAccess({ read: 'id==$user.id' });
+						await waitFor(() => ended, { message: 'the event stream outlived the rule change' });
+					} finally {
+						if (!ended) response.body.destroy();
+						Notes.setRowAccess(undefined);
+					}
+					const frames = text
+						.split('\n\n')
+						.filter((block) => block.trim())
+						.map((block) => {
+							const frame = {};
+							for (const line of block.split('\n')) {
+								const colon = line.indexOf(':');
+								const value = line.slice(colon + 1).replace(/^ /, '');
+								frame[line.slice(0, colon)] = line.startsWith('data:') ? JSON.parse(value) : value;
+							}
+							return frame;
+						});
+					const last = frames.at(-1);
+					assert.strictEqual(last.event, 'harper-error');
+					assert.strictEqual(last.data.error, 'ROW_ACCESS_RULES_CHANGED');
+					assert.strictEqual(last.data.status, 409);
+					// the application owns the ids of a stream it serves
+					if (delegating) assert.strictEqual(last.id, undefined);
+					else assert.strictEqual(last.id, '', 'the id is void, so a reconnect starts a new subscription');
+				});
+			}
 
 			it('ends one whose table changed its @rowAccess rules while it was opening', async () => {
 				applyProviderRows([{ id: 'acme', ...providerDefinition() }], { prefetch: false });
@@ -1499,19 +1509,19 @@ describe('identity providers (#5166)', function () {
 					if (granted) await databases.system.hdb_role.put({ ...granted });
 				});
 
-				async function subscribed(clientId) {
+				async function subscribed(clientId, qos = 1) {
 					const client = await connect({ username: 'acme', password: sign(), clientId, clean: false });
 					assert.strictEqual(client.connack.reasonCode, 0);
 					client.socket.handlers.message(
 						mqttPacket.generate(
-							{ cmd: 'subscribe', messageId: 3, subscriptions: [{ topic: 'IdpDurableNotes/#', qos: 1 }] },
+							{ cmd: 'subscribe', messageId: 3, subscriptions: [{ topic: 'IdpDurableNotes/#', qos }] },
 							{ protocolVersion: 5 }
 						)
 					);
 					const suback = await waitFor(() => client.parse().find((packet) => packet.cmd === 'suback'), {
 						message: 'no SUBACK',
 					});
-					assert.deepStrictEqual(suback.granted, [1]);
+					assert.deepStrictEqual(suback.granted, [qos]);
 					return client;
 				}
 				async function reconnectsClean(client, clientId) {
@@ -1529,26 +1539,27 @@ describe('identity providers (#5166)', function () {
 					assert.strictEqual(await reconnectsClean(client, clientId), false);
 				});
 
-				it('resets it at reconnect when the rules it was scoped by changed while it was away', async () => {
-					applyProviderRows([{ id: 'acme', ...providerDefinition() }], { prefetch: false });
-					Durable.setRowAccess({ read: 'id==$user.id' });
-					const clientId = `idp-durable-${++sequence}`;
-					let client = await subscribed(clientId);
-					client.socket.handlers.close?.();
-					await client.session.writes;
-					// unchanged rules resume it
-					client = await connect({ username: 'acme', password: sign(), clientId, clean: false });
-					assert.strictEqual(client.connack.sessionPresent, true);
-					await client.session.writes;
-					client.socket.handlers.close?.();
-					await client.session.writes;
-					Durable.setRowAccess({ read: 'id=sw=$user.id' });
-					client = await connect({ username: 'acme', password: sign(), clientId, clean: false });
-					const disconnect = () => client.parse().find((packet) => packet.cmd === 'disconnect');
-					await waitFor(disconnect, { message: 'no DISCONNECT after resuming under other rules' });
-					assert.strictEqual(disconnect().reasonCode, 0x98);
-					assert.strictEqual(await reconnectsClean(client, clientId), true);
-				});
+				for (const qos of [1, 0]) {
+					it(`resets it at reconnect when the rules a QoS ${qos} topic was scoped by changed while it was away`, async () => {
+						applyProviderRows([{ id: 'acme', ...providerDefinition() }], { prefetch: false });
+						Durable.setRowAccess({ read: 'id==$user.id' });
+						const clientId = `idp-durable-${++sequence}`;
+						let client = await subscribed(clientId, qos);
+						client.socket.handlers.close?.();
+						await client.session.writes;
+						client = await connect({ username: 'acme', password: sign(), clientId, clean: false });
+						assert.strictEqual(client.connack.sessionPresent, true);
+						await client.session.writes;
+						client.socket.handlers.close?.();
+						await client.session.writes;
+						Durable.setRowAccess({ read: 'id=sw=$user.id' });
+						client = await connect({ username: 'acme', password: sign(), clientId, clean: false });
+						const disconnect = () => client.parse().find((packet) => packet.cmd === 'disconnect');
+						await waitFor(disconnect, { message: 'no DISCONNECT after resuming under other rules' });
+						assert.strictEqual(disconnect().reasonCode, 0x98);
+						assert.strictEqual(await reconnectsClean(client, clientId), true);
+					});
+				}
 
 				it('resets it when the connection notices any rule change, so the next CONNECT starts clean', async () => {
 					const { noteRowAccessRulesChanged } = require('#src/resources/rowAccess');

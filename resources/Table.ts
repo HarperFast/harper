@@ -11636,7 +11636,7 @@ export function makeTable(options): TableResourceClass {
 			if (deliveredAttributes) projectDeliveries(subscription, deliveredAttributes);
 			const isActive = () => isSubscriptionActive(subscription);
 			const send = (event: any, alreadyFiltered = false) => sendSubscriptionEvent(state, event, alreadyFiltered);
-			if (request.reportProgress) subscription.rowScope = rowScopeKey ?? null;
+			subscription.rowScope = rowScopeKey ?? null;
 			if (request.reportProgress && subscription.reportsProgress) {
 				state.reportingProgress = state.closesOnGap = true;
 				trackSubscriptionProgress(
