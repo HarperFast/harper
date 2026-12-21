@@ -128,7 +128,6 @@ function mergePercentiles(target: SeriesState, source: SeriesState): SeriesState
 	return source;
 }
 
-/** Folds a measure that averages: the mean weighted by what each side covers. */
 function foldMean(existing: Measure, measure: Measure): void {
 	const weight = existing.weight + measure.weight;
 	if (measure.weight > 0)
@@ -220,34 +219,37 @@ function mergeSummed(target: SeriesState, source: SeriesState, periods?: number)
 }
 
 const DECIMAL_COUNTER = /^-?\d+$/;
-// a time or an age: the newest sample and the oldest observation stand for the others
-const TIME_OR_AGE = /^sampledAt$|Age(Milli|Nano)seconds$/;
+// full-text telemetry values that do not add up across series: times, ages, histogram bounds, a worker's dropped rows
+const TAKES_MAX = /^(sampledAt|droppedRows)$|Age(Milli|Nano)seconds$|_upperBounds/;
+
+function isDecimal(value: unknown): value is string {
+	return typeof value === 'string' && DECIMAL_COUNTER.test(value);
+}
 
 /**
  * Two cumulative series of one entry: `(other)` carries the sum of their counters, exact ones (decimal strings)
- * included. A period, a mean or a percentile is not a counter and folds as in `foldState`.
+ * included. A period, a mean or a percentile is not a counter and folds as in `foldState`. A null on one side leaves the
+ * other's value.
  */
 function mergeCumulative(target: SeriesState, source: SeriesState): void {
 	source = mergePercentiles(target, source);
 	for (const [name, measure] of source.numbers) {
 		const existing = target.numbers.get(name);
-		if (!existing) target.numbers.set(name, { ...measure });
-		else if (measure.kind === MAX || TIME_OR_AGE.test(name)) existing.value = Math.max(existing.value, measure.value);
+		if (!existing) {
+			target.numbers.set(name, { ...measure });
+			target.others.delete(name);
+		} else if (measure.kind === MAX || TAKES_MAX.test(name)) existing.value = Math.max(existing.value, measure.value);
 		else if (measure.kind === NEWEST || measure.kind === RATIO) existing.value = measure.value;
 		else if (measure.kind === PER_OBSERVATION || name === 'period') foldMean(existing, measure);
 		else existing.value += measure.value;
 	}
 	for (const [name, value] of source.others) {
 		const existing = target.others.get(name);
-		target.others.set(
-			name,
-			typeof value === 'string' &&
-				typeof existing === 'string' &&
-				DECIMAL_COUNTER.test(value) &&
-				DECIMAL_COUNTER.test(existing)
-				? String(BigInt(existing) + BigInt(value))
-				: value
-		);
+		if (target.numbers.has(name) || (value === null && existing !== undefined)) continue;
+		if (isDecimal(value) && isDecimal(existing)) {
+			const [a, b] = [BigInt(existing), BigInt(value)];
+			target.others.set(name, String(TAKES_MAX.test(name) ? (a > b ? a : b) : a + b));
+		} else target.others.set(name, value);
 	}
 	target.totalCount += source.totalCount;
 	target.totalSum += source.totalSum;

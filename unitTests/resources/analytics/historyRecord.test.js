@@ -377,6 +377,37 @@ describe('analytics history fold rules', () => {
 			});
 		});
 
+	it('takes the largest of full-text ages, bounds and dropped rows, and keeps a value the other series has as null', () => {
+		const first = {
+			native_queues_ordinarySearch_oldestAgeNanoseconds: '9007199254740993',
+			native_phases_search_upperBoundsNanoseconds_0: '1000',
+			droppedRows: '3',
+			native_operations_search_completed: '5',
+			observationAgeMilliseconds: 5,
+			native_queues_ordinarySearch_commands: null,
+		};
+		const second = {
+			native_queues_ordinarySearch_oldestAgeNanoseconds: '7',
+			native_phases_search_upperBoundsNanoseconds_0: '1000',
+			droppedRows: '3',
+			native_operations_search_completed: null,
+			observationAgeMilliseconds: null,
+			native_queues_ordinarySearch_commands: '2',
+		};
+		for (const rows of [
+			[first, second],
+			[second, first],
+		]) {
+			const other = newState();
+			for (const row of rows) mergeSeries(other, stateFromRow({ cumulative: true, ...row }), 4);
+			assert.deepStrictEqual(decodeBlock(encodeBlock({ ids: [1], states: [other] })).row(0, {}), {
+				cumulative: true,
+				...first,
+				native_queues_ordinarySearch_commands: '2',
+			});
+		}
+	});
+
 	it('takes the percentiles of cumulative series from their merged histograms', () => {
 		const other = newState();
 		for (const [value, count] of [
