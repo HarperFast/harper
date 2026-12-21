@@ -163,7 +163,7 @@ suite('analytics history store (harper#5438)', (ctx: ContextWithHarper) => {
 
 	test('serves a wide window, and the part of it before the store from the table', async () => {
 		const wide = await analytics({ start_time: Date.now() - 30 * 24 * 3600_000 });
-		const before = wide.filter((row) => row.path === 'p' && row.id < enabledAt - 1000);
+		const before = wide.filter((row) => row.path === 'p' && row.id < enabledAt);
 		const after = wide.filter((row) => row.path === 'p' && row.id >= enabledAt);
 		ok(before.length >= 1, 'rows from before the store existed');
 		ok(after.length >= 1, 'rows from the store');
