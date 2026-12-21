@@ -2,9 +2,11 @@ import { COVERAGE_REQUIRED, reportedCrossModelReviews, structuredCoverage } from
 import { stripFencedBlocks } from './prFormatLinks.mjs';
 import { classifyPullRequest, easyDiffWaiver, isAiAuthored } from './prExemption.mjs';
 
-// The exact output of `formatReviewCoverage` (HarperFast/skills-internal
+// The grammar of `formatReviewCoverage` (HarperFast/skills-internal
 // skills/cross-model-review/bin/prepush-policy.mjs), whose leg names come from REVIEW_LEGS there.
-// A footer that helper could not have written grants no enforceable coverage.
+// A footer that helper could not have written grants no enforceable coverage. A leg name that is in
+// none of these sets is not malformed: coverage is a floor, so a leg this version has not learned
+// counts toward nothing and holds nothing, while the legs it knows still count.
 export const COVERAGE_LEGS = new Set([
 	'codex',
 	'claude',
@@ -25,12 +27,26 @@ const ADJUDICATOR_LABELS = new Set(['domain', 'domain(claude)', 'domain(codex)']
 const NON_COVERAGE_LEGS = ['domain', 'conformance'];
 const DECLINED_LEGS = new Set([...COVERAGE_LEGS, ...NON_COVERAGE_LEGS]);
 const BLOCKED_LEGS = new Set([...GATING_LEGS, ...NON_COVERAGE_LEGS]);
-const knownLegs = (key, allowed, legs) => {
-	const unknown = legs.find((leg) => !allowed.has(leg));
-	if (unknown !== undefined) return `names unknown leg \`${unknown}\` in \`${key}=\``;
+// A name listed here but outside the segment's own set is one the helper never writes there, so it is
+// malformed rather than unknown.
+const KNOWN_NAMES = new Set([...COVERAGE_LEGS, ...NON_COVERAGE_LEGS, ...ADJUDICATOR_LABELS, 'none']);
+const LEG_NAME = /^[a-z0-9][a-z0-9._-]*(?:\([a-z0-9][a-z0-9._-]*\))?$/;
+const BLOCKED_ENTRY = /^(.+)\(([^(),;@]+)\)$/;
+// Segments this check does not know may follow the ones it does. Their values exclude `;`, which the
+// vendored scorer splits on without the space, and Markdown or HTML delimiters, which would mask a
+// later footer from the line selection.
+const EXTENSION_KEY = /^[a-z][a-z0-9-]*$/;
+const EXTENSION_VALUE = /^[a-z0-9._:,()+-]+$/;
+const sortLegs = (key, allowed, legs, unknown) => {
+	for (const leg of legs) {
+		if (!LEG_NAME.test(leg)) return `has \`${key}=\` entry \`${leg}\`, not a leg name`;
+		if (allowed.has(leg)) continue;
+		if (KNOWN_NAMES.has(leg)) return `names \`${leg}\` in \`${key}=\`, where the helper never writes it`;
+		unknown.push(`\`${leg}\` in \`${key}=\``);
+	}
 	return new Set(legs).size === legs.length ? '' : `repeats a leg in \`${key}=\``;
 };
-const legList = (key, allowed) => (value) => knownLegs(key, allowed, value.split(','));
+const legList = (key, allowed) => (value, unknown) => sortLegs(key, allowed, value.split(','), unknown);
 // skills-internal rules/prepush-cli.md "The footer token": `pending` until a round or the leg's own
 // fold adjudicates it; the rest are consumed.
 const LATE_STATES = new Set(['pending', 'adjudicated', 'failed', 'timeout', 'lost', 'no-scope']);
@@ -44,11 +60,11 @@ const SEGMENTS = new Map([
 				? ''
 				: `has \`authored=${value}\`, not claude, codex, gemini or unknown`,
 	],
-	['ran', (value) => (value === 'none' ? '' : legList('ran', COVERAGE_LEGS)(value))],
+	['ran', (value, unknown) => (value === 'none' ? '' : legList('ran', COVERAGE_LEGS)(value, unknown))],
 	['pending', legList('pending', GATING_LEGS)],
 	[
 		'late',
-		(value) => {
+		(value, unknown) => {
 			const legs = [];
 			for (const entry of value.split(',')) {
 				const parsed = /^(.+):([^:]+)$/.exec(entry);
@@ -57,20 +73,31 @@ const SEGMENTS = new Map([
 					return `has \`late=\` entry \`${entry}\`, whose state is not one of ${[...LATE_STATES].join(', ')}`;
 				legs.push(parsed[1]);
 			}
-			return knownLegs('late', COVERAGE_LEGS, legs);
+			return sortLegs('late', COVERAGE_LEGS, legs, unknown);
 		},
 	],
-	['adjudicated', legList('adjudicated', ADJUDICATOR_LABELS)],
+	[
+		// Closed, unlike the leg lists: the segment's presence clears a blocked `domain`, so a label this
+		// check does not know must not release that hold.
+		'adjudicated',
+		(value) => {
+			const labels = value.split(',');
+			const outside = labels.find((label) => !ADJUDICATOR_LABELS.has(label));
+			if (outside !== undefined)
+				return `names \`${outside}\` in \`adjudicated=\`, which takes only ${[...ADJUDICATOR_LABELS].join(', ')}`;
+			return new Set(labels).size === labels.length ? '' : 'repeats a label in `adjudicated=`';
+		},
+	],
 	[
 		'blocked',
-		(value) => {
+		(value, unknown) => {
 			const legs = [];
 			for (const entry of value.split(',')) {
-				const parsed = /^(.+)\(([^(),;@]+)\)$/.exec(entry);
+				const parsed = BLOCKED_ENTRY.exec(entry);
 				if (!parsed) return `has \`blocked=\` entry \`${entry}\`, not \`<leg>(<reason>)\``;
 				legs.push(parsed[1]);
 			}
-			return knownLegs('blocked', BLOCKED_LEGS, legs);
+			return sortLegs('blocked', BLOCKED_LEGS, legs, unknown);
 		},
 	],
 	['declined', legList('declined', DECLINED_LEGS)],
@@ -91,7 +118,7 @@ const ORDER = [...SEGMENTS.keys()];
 const FIELD = 'Review-Coverage: ';
 
 function readCoverageFooter(line) {
-	const fail = (problem) => ({ problem, segments: new Map() });
+	const fail = (problem) => ({ problem, segments: new Map(), unknown: [] });
 	let field = line.replace(/^[ \t]+/, '').replace(/[ \t]+$/, '');
 	const opened = field.startsWith('<sub>');
 	const closed = field.endsWith('</sub>');
@@ -109,9 +136,24 @@ function readCoverageFooter(line) {
 		return split < 0 ? [segment, undefined] : [segment.slice(0, split), segment.slice(split + 1)];
 	});
 	let previous = -1;
+	const extensions = [];
 	for (const [key, value] of segments) {
 		const position = ORDER.indexOf(key);
-		if (position < 0 || value === undefined) return fail(`has segment \`${key}\` the helper does not write`);
+		if (value === undefined || (position < 0 && !EXTENSION_KEY.test(key)))
+			return fail(`has segment \`${key}\` the helper does not write`);
+		if (position < 0) {
+			if (extensions.includes(key)) return fail(`repeats \`${key}=\``);
+			if (!EXTENSION_VALUE.test(value))
+				return fail(
+					`has segment \`${key}\` this check does not know, whose value is not made of a-z, 0-9 and \`._:,()+-\``
+				);
+			extensions.push(key);
+			continue;
+		}
+		if (extensions.length)
+			return fail(
+				`has segment \`${extensions[0]}\` before \`${key}=\`; a segment this check does not know may only follow the ones it does`
+			);
 		if (position === previous) return fail(`repeats \`${key}=\``);
 		if (position < previous)
 			return fail(`has \`${key}=\` after \`${ORDER[previous]}=\`; the helper writes ${ORDER.join(', ')} in that order`);
@@ -119,12 +161,22 @@ function readCoverageFooter(line) {
 	}
 	for (const required of ['authored', 'ran', 'rounds'])
 		if (!segments.some(([key]) => key === required)) return fail(`has no \`${required}=\` segment`);
+	const unknown = [];
 	for (const [key, value] of segments) {
-		const problem = SEGMENTS.get(key)(value);
+		const problem = SEGMENTS.get(key)?.(value, unknown);
 		if (problem) return fail(problem);
 	}
-	return { problem: '', segments: new Map(segments) };
+	unknown.push(...extensions.map((key) => `segment \`${key}=\``));
+	return { problem: '', segments: new Map(segments), unknown };
 }
+
+// The vendored scorer reads only these three segments. Handing it the validated known legs, rather
+// than the raw line, keeps its prose fallback from giving an unknown leg such as `gemini-bot` a family.
+const scoredLine = (segments) => {
+	const ran = segments.get('ran') === 'none' ? [] : segments.get('ran').split(',');
+	const known = ran.filter((leg) => COVERAGE_LEGS.has(leg));
+	return `${FIELD}authored=${segments.get('authored')}; ran=${known.join(',') || 'none'}; rounds=${segments.get('rounds')}`;
+};
 
 export const coverageFooterProblem = (line) => readCoverageFooter(line).problem;
 
@@ -140,11 +192,13 @@ export function evaluateCiCoverage(pr, { mode = 'report', required = COVERAGE_RE
 	// non-global exec, so it is handed that line rather than the whole body. The grammar reads the
 	// unmasked line: masking blanks a trailing `<!-- -->` or inline code the helper never writes.
 	const hasFooter = footerIndex >= 0;
-	const structured = hasFooter ? structuredCoverage(proseLines[footerIndex]) : null;
 	const footerRead = hasFooter
 		? readCoverageFooter(body.replace(/\r\n?/g, '\n').split('\n')[footerIndex])
-		: { problem: '', segments: new Map() };
+		: { problem: '', segments: new Map(), unknown: [] };
 	const grammarProblem = footerRead.problem;
+	const structured = !hasFooter
+		? null
+		: structuredCoverage(grammarProblem ? proseLines[footerIndex] : scoredLine(footerRead.segments));
 	// Report what is enforced: the summary and the gate must not read different lines, so a footer
 	// too broken to parse reports nothing rather than falling back to an earlier one.
 	const { count, families } = hasFooter ? (structured ?? { count: 0, families: [] }) : reportedCrossModelReviews(prose);
@@ -158,7 +212,10 @@ export function evaluateCiCoverage(pr, { mode = 'report', required = COVERAGE_RE
 	// fails regardless of outside coverage; `declined=` is a policy choice and does not fail.
 	const adjudicatorBlocked = footerRead.segments.has('adjudicated')
 		? ''
-		: (/(?:^|,)domain\(([^)]+)\)/.exec(footerRead.segments.get('blocked') ?? '')?.[1] ?? '');
+		: ((footerRead.segments.get('blocked') ?? '')
+				.split(',')
+				.map((entry) => BLOCKED_ENTRY.exec(entry))
+				.find((parsed) => parsed?.[1] === 'domain')?.[2] ?? '');
 	// `pending=` is the older form the helper still writes beside `late=`; either one marks the leg pending.
 	const pendingLegs = [
 		...new Set([
@@ -168,7 +225,10 @@ export function evaluateCiCoverage(pr, { mode = 'report', required = COVERAGE_RE
 				.filter((entry) => entry.endsWith(':pending'))
 				.map((entry) => entry.slice(0, -':pending'.length)),
 		]),
-	].filter((leg) => !ADVISORY_LATE_LEGS.has(leg));
+	].filter((leg) => GATING_LEGS.has(leg));
+	const unknownNotice = footerRead.unknown.length
+		? `the \`Review-Coverage:\` footer names ${footerRead.unknown.join(', ')}, which this check does not know: not counted toward coverage and holding nothing; the legs it knows are scored as usual`
+		: '';
 	const urgency = footerRead.segments.get('urgency') ?? 'normal';
 	const plural = count === 1 ? 'review' : 'reviews';
 	const reported = `${count} cross-model ${plural} reported${families.length ? ` (${families.join(', ')})` : ''}`;
@@ -265,7 +325,8 @@ export function evaluateCiCoverage(pr, { mode = 'report', required = COVERAGE_RE
 		pendingHeld,
 		urgency,
 		lateNotice,
+		unknownNotice,
 		summary,
-		detail: `${coverage}; ${footerNote}${easyNote}${proseNote}${adjudicationNote}${pendingNote}${lateNotice ? `; ${lateNotice}` : ''}`,
+		detail: `${coverage}; ${footerNote}${easyNote}${proseNote}${adjudicationNote}${pendingNote}${lateNotice ? `; ${lateNotice}` : ''}${unknownNotice ? `; ${unknownNotice}` : ''}`,
 	};
 }
