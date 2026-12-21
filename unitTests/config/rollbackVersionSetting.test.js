@@ -93,6 +93,25 @@ describe('the rollbackVersion config key', () => {
 			}
 		});
 
+		for (const layer of ENV_LAYERS) {
+			it(`keeps the hold the file had through a mistyped dotted key in ${layer}, and after the key is corrected`, () => {
+				const root = env.get(CONFIG_PARAMS.ROOTPATH);
+				rmSync(join(root, 'backup', '.harper-config-state.json'), { force: true });
+				setRootConfigEntry(ROLLBACK_VERSION_CONFIG_KEY, '5.4');
+				const unrelated = { http: { compressionThreshold: 1300 } };
+
+				process.env[layer] = JSON.stringify({ 'rollbackVersion.typo': {}, ...unrelated });
+				initConfig(true);
+				const held = getComposedRollbackVersion().value;
+				assert.ok(held === '5.4' || typeof held === 'object', 'the file value, or a map that holds everything');
+
+				process.env[layer] = JSON.stringify(unrelated);
+				initConfig(true);
+				assert.deepStrictEqual(getComposedRollbackVersion(), { value: '5.4' });
+				assert.strictEqual(readRootConfig().rollbackVersion, '5.4');
+			});
+		}
+
 		it('lets go of a mistyped dotted key when its variable drops it, so a lower variable can set the key', () => {
 			const root = env.get(CONFIG_PARAMS.ROOTPATH);
 			rmSync(join(root, 'backup', '.harper-config-state.json'), { force: true });
