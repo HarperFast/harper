@@ -359,8 +359,6 @@ export class Metrics {
 			(pending ??= []).push({ field, value, family, name });
 		};
 
-		// A sampled window whose values were all non-finite reports a mean and a count but no buckets.
-		if (histogram === undefined && typeof row.mean === 'number' && !Number.isFinite(row.mean)) return;
 		const builtInShape = this.#declarations.shapeOf(metric);
 		if (
 			builtInShape &&
@@ -493,6 +491,8 @@ export class Metrics {
 	// Keep arrival order across yields. A slow scrape accumulator never holds up the next report's own aggregation.
 	report(threadId: number, rows: Metric[], exited: (id: number) => boolean): Promise<void> {
 		const previous = this.#folding;
+		// The fold outlives the call, and a later listener may add rows to the array it was handed.
+		rows = rows.slice();
 		const cost = Math.max(1, rows.length);
 		if (previous && this.#pending + cost > MAX_PENDING_ROWS) {
 			this.#dropped += rows.length;

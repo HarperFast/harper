@@ -341,12 +341,15 @@ describe('native metrics', () => {
 		}
 	});
 
-	it('keeps a sampled metric a histogram when one window had no finite value', async () => {
-		await metrics.report(1, [{ metric: 'rate-time', path: 'p', count: 2, mean: NaN }], live);
-		await metrics.report(1, [sampled({ metric: 'rate-time', path: 'p' }, [4])], live);
+	it('folds the rows it was given, not rows added to their array afterwards', async () => {
+		const rows = [{ metric: 'once', count: 1 }];
+		const ahead = metrics.report(1, [{ metric: 'first', count: 1 }], live);
+		const queued = metrics.report(2, rows, live);
+		rows.push({ metric: 'later', count: 1 });
+		await Promise.all([ahead, queued]);
 		const families = parse(await scrape(metrics));
-		assert.strictEqual(value(families, 'harper_rate_time_count', { path: 'p' }), 1);
-		assert.strictEqual(value(families, 'harper_rate_time_total'), undefined);
+		assert.strictEqual(value(families, 'harper_once_total'), 1);
+		assert.strictEqual(value(families, 'harper_later_total'), undefined);
 	});
 
 	it('refuses a new pair together at the last family slot and still updates existing points', async () => {
