@@ -119,8 +119,6 @@ describe('SQL v2 reads a pushed literal as SQL, not as URL text', function () {
 						const expected = await mirror(type, predicate);
 						for (const engine of ['new', 'auto']) {
 							assert.deepStrictEqual(await select(type, `grp = 'g' AND vi ${predicate}`, engine), expected, engine);
-							// a one-item IN of text on a Date is left to the residual, which needs a driver ('auto' runs legacy)
-							if (type === 'Date' && predicate.startsWith('IN (') && !predicate.includes(',')) continue;
 							assert.deepStrictEqual(await select(type, `vi ${predicate}`, engine), expected, `${engine}, no driver`);
 						}
 					});
@@ -148,10 +146,17 @@ describe('SQL v2 reads a pushed literal as SQL, not as URL text', function () {
 				assert.deepStrictEqual(await select(type, `grp = 'g' AND ${predicate}`), [], `${type} ${predicate}`);
 	});
 
-	it('leaves an OR to the residual when a rechecked range sits beside a leg the index reads its own way', async () => {
-		for (const predicate of [`(v = 'true' OR v > '20')`, `(v != 'false' OR v < '20')`]) {
-			const expected = await select('Any', `grp = 'g' AND ${predicate}`);
-			assert.deepStrictEqual(await select('Any', `grp = 'g' AND ${predicate.replace(/\bv\b/g, 'vi')}`), expected);
+	it('reads a range with a quoted bound exactly, so an OR branch never loses the rows it selects alone', async () => {
+		const alone = await select('Any', `vi = 'true'`);
+		assert.deepStrictEqual(alone, [12]);
+		for (const range of [`vi > '20'`, `vi < '20'`, `vi BETWEEN '05' AND '30'`]) {
+			const both = await select('Any', `(vi = 'true' OR ${range})`);
+			const ranged = await select('Any', range);
+			assert.deepStrictEqual(
+				both,
+				[...new Set([...alone, ...ranged])].sort((a, b) => a - b),
+				range
+			);
 		}
 	});
 
@@ -260,6 +265,28 @@ describe('SQL v2 reads a pushed literal as SQL, not as URL text', function () {
 				});
 			}
 		}
+
+		it('joins a composite key to a primary key, which looks it up as one value', async () => {
+			const Regions = table({
+				table: 'SqlPushdownLiteralRegions',
+				database: 'test',
+				attributes: [{ name: 'id', isPrimaryKey: true }, { name: 'copy' }],
+			});
+			await Regions.put({ id: ['acme', 'eu'], copy: ['acme', 'eu'] });
+			await Regions.put({ id: ['acme', 'us'], copy: ['acme', 'us'] });
+			await Keys.put({ id: 91, k: ['acme', 'eu'] });
+			try {
+				const pairs = async (column) =>
+					(
+						await sql(
+							`SELECT o.id AS oid, r.copy FROM test.SqlPushdownLiteralKeys o INNER JOIN test.SqlPushdownLiteralRegions r ON o.k = r.${column} WHERE o.id = 91`
+						)
+					).map((row) => [row.oid, row.copy]);
+				assert.deepStrictEqual(await pairs('id'), [[91, ['acme', 'eu']]]);
+			} finally {
+				await Keys.delete(91);
+			}
+		});
 
 		it('refuses an array or object key, which an index cannot look up', async () => {
 			await Keys.put({ id: 90, k: [] });

@@ -29,6 +29,8 @@ export interface IndexNLJoinOptions {
 	/** Indexed inner attribute the probe equates against the outer key value. */
 	innerAttribute: string;
 	innerAttributeType?: string;
+	/** the primary store looks up an array or binary key as one value, where a secondary index cannot */
+	innerIsPrimaryKey?: boolean;
 	/** Outer-side join-key expression (compiled in qualified mode). */
 	outerKey: ExprNode;
 	/** Inner scan's own pushed-down conditions, ANDed with the probe equality. */
@@ -58,7 +60,7 @@ export function physicalIndexNestedLoopJoin(left: PhysicalOp, opts: IndexNLJoinO
 				innerSelect = [...innerSelect, opts.innerAttribute];
 			for await (const outerRow of left.execute(ctx)) {
 				const outerKey = outerKeyEval(outerRow);
-				const values = probeValues(outerKey, opts.innerAttributeType, opts.innerAttribute);
+				const values = probeValues(outerKey, opts);
 				let matched = false;
 				if (values !== undefined) {
 					const target = buildProbeTarget(opts, values, innerSelect);
@@ -66,7 +68,12 @@ export function physicalIndexNestedLoopJoin(left: PhysicalOp, opts: IndexNLJoinO
 					for await (const innerRow of resource.search(target)) {
 						// the hash join's equality: an index entry can also be a list's element or another type's value
 						const innerKey = innerRow[opts.innerAttribute];
-						if (innerKey !== outerKey && valueKey(innerKey) !== (key ??= valueKey(outerKey))) continue;
+						if (
+							innerKey !== outerKey &&
+							!(innerKey instanceof Date && outerKey instanceof Date && innerKey.getTime() === outerKey.getTime()) &&
+							valueKey(innerKey) !== (key ??= valueKey(outerKey))
+						)
+							continue;
 						if (innerResidual && !innerResidual(innerRow)) continue;
 						const merged: Row = { ...outerRow };
 						for (const k of Object.keys(innerRow)) merged[prefix + k] = innerRow[k];
@@ -88,13 +95,15 @@ export function physicalIndexNestedLoopJoin(left: PhysicalOp, opts: IndexNLJoinO
 // The values to look up in the inner index, or undefined when no inner value can be hash-join-equal (`valueKey`)
 // to the key. Table.search skips its URL reading for the probe (`SQL_VALUE`), so the key is read here by the inner
 // attribute's type: Dates are indexed as epoch numbers, and a Date's `valueKey` is its ISO text.
-function probeValues(value: unknown, innerType: string | undefined, innerAttribute: string): unknown[] | undefined {
+function probeValues(value: unknown, opts: IndexNLJoinOptions): unknown[] | undefined {
 	if (neverEqual(value)) return undefined;
-	if (typeof value === 'object' && !(value instanceof Date))
+	if (typeof value === 'object' && !(value instanceof Date)) {
+		if (opts.innerIsPrimaryKey) return [value];
 		throw new EngineRuntimeError(
-			`a join key of "${innerAttribute}" is an array or object, which its index cannot look up; join on a scalar value`
+			`a join key of "${opts.innerAttribute}" is an array, object or binary value, which its index cannot look up; join on a scalar value`
 		);
-	switch (innerType) {
+	}
+	switch (opts.innerAttributeType) {
 		case 'BigInt':
 			if (typeof value === 'number') return Number.isInteger(value) ? [BigInt(value)] : undefined;
 			return typeof value === 'bigint' ? [value] : undefined;
@@ -133,8 +142,9 @@ function isoText(date: Date): string | undefined {
 	return epochOf(date) === undefined ? undefined : date.toISOString();
 }
 
-// the epoch of a Date whose `valueKey` is this text
+// the epoch of a Date whose `valueKey` is this text (`toISOString`: 24 or 27 characters, ending in Z)
 function isoEpoch(text: string): number | undefined {
+	if ((text.length !== 24 && text.length !== 27) || text.charCodeAt(text.length - 1) !== 90) return undefined;
 	const date = new Date(text);
 	return isoText(date) === text ? date.getTime() : undefined;
 }
