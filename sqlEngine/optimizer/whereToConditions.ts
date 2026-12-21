@@ -20,6 +20,7 @@ import type { ExprNode } from '../parser/ast.ts';
 import { tokenizeLike } from '../expressions/like.ts';
 import { SCALAR_TYPES, WHOLE_NULL } from '../../resources/search.ts';
 import { stringToNumber } from '../expressions/values.ts';
+import { ISO_DATE } from '../../utility/common_utils.ts';
 import {
 	readBound,
 	readSupersetRange,
@@ -484,6 +485,8 @@ function supersetRange(
 		];
 	} else return undefined;
 	if (!bounds.some(([value]) => typeof value === 'string')) return undefined;
+	// the residual orders every number below ISO text, which the index reads by its epoch: no recheck can follow
+	if (bounds.some(([value]) => typeof value === 'string' && ISO_DATE.test(value))) return undefined;
 	const { comparator, value } = readSupersetRange(bounds as Parameters<typeof readSupersetRange>[0]);
 	return { attribute: sortedBy, comparator, value };
 }

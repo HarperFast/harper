@@ -171,6 +171,8 @@ describe('SQL v2 reads a pushed literal as SQL, not as URL text', function () {
 				const ordered = await sql(`SELECT id FROM test.SqlPushdownLiteralAny WHERE vi ${range} ORDER BY vi`, engine);
 				assert.deepStrictEqual(ids(ordered), await mirror('Any', range), range);
 			}
+			const byId = await sql(`SELECT id FROM test.SqlPushdownLiteralAny WHERE vi > '20' ORDER BY id LIMIT 2`, engine);
+			assert.deepStrictEqual(ids(byId), [5, 6], `${engine}, by another key`);
 			const keyed = await sql(`SELECT id FROM test.SqlPushdownLiteralAny WHERE id > '3' ORDER BY id LIMIT 2`, engine);
 			assert.deepStrictEqual(
 				keyed.map((row) => row.id),
@@ -207,6 +209,16 @@ describe('SQL v2 reads a pushed literal as SQL, not as URL text', function () {
 		assert.deepStrictEqual(await stamped(`at < '2024-01-01T00:00:00Z'`), [1, 3]);
 		assert.deepStrictEqual(await stamped(`at > '2024-01-01T00:00:00Z'`), [2, 4]);
 		assert.deepStrictEqual(await stamped(`at BETWEEN '2023-01-01T00:00:00Z' AND '2024-01-01T00:00:00Z'`), [1, 3]);
+		for (const [predicate, expected] of [
+			[`at < '2024-01-01T00:00:00Z'`, [1, 3]],
+			[`at > '2024-01-01T00:00:00Z'`, [2, 4]],
+		])
+			for (const direction of ['ASC', 'DESC']) {
+				const rows = await sql(
+					`SELECT id FROM test.SqlPushdownLiteralStamped WHERE ${predicate} ORDER BY at ${direction}`
+				);
+				assert.deepStrictEqual(ids(rows), expected, `${predicate} ${direction}`);
+			}
 		await sql(`DELETE FROM test.SqlPushdownLiteralStamped WHERE at < '2024-01-01T00:00:00Z'`);
 		assert.deepStrictEqual(await stamped(`id > 0`), [2, 4]);
 	});
