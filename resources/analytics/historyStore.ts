@@ -6,6 +6,7 @@ import harperLogger from '../../utility/logging/harper_logger.ts';
 import { EventLoopBudget } from '../../utility/eventLoopBudget.ts';
 import { parseDurationMs } from '../../utility/common_utils.ts';
 import { ServerError } from '../../utility/errors/hdbError.ts';
+import { isReadOnlyMode } from '../readOnlyMode.ts';
 import { SERIES_ATTRIBUTES } from './metadata.ts';
 import type { Histogram } from './historyHistogram.ts';
 import {
@@ -166,8 +167,10 @@ export class HistoryStore {
 		const transactionLogOptions = {};
 		for (const tier of tiers)
 			transactionLogOptions[tier.name] = { retention: tier.retention, maxSize: tier.maxSize ?? LOG_MAX_SIZE };
-		mkdirSync(dirname(path), { recursive: true });
-		this.db = RocksDatabase.open(path, { transactionLogOptions } as any);
+		// a read-only node only reads a store a writable start left, so nothing writes to it while it is open
+		const readOnly = isReadOnlyMode();
+		if (!readOnly) mkdirSync(dirname(path), { recursive: true });
+		this.db = RocksDatabase.open(path, { transactionLogOptions, readOnly } as any);
 		try {
 			// asked only here: a record this process wrote is readable before it is synced
 			this.firstKey = this.db.getSync(META_KEY)?.firstKey;

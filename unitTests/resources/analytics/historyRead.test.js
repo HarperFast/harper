@@ -1084,13 +1084,19 @@ describe('analytics history reads', function () {
 		assert.ok(!wide.includes('history-table-after'), 'the table answers only before the cutover');
 	});
 
-	for (const [what, set, unset] of [
+	for (const [what, set, unset, unwritable] of [
 		[
 			'analytics.aggregatePeriod is 0',
 			() => setProperty(CONFIG_PARAMS.ANALYTICS_AGGREGATEPERIOD, 0),
 			() => setProperty(CONFIG_PARAMS.ANALYTICS_AGGREGATEPERIOD, 3600),
 		],
-		['the node is in read-only mode', () => __setReadOnlyModeForTest(true), () => __setReadOnlyModeForTest(undefined)],
+		// on storage it cannot write to, as a read-only mount is
+		[
+			'the node is in read-only mode',
+			() => __setReadOnlyModeForTest(true),
+			() => __setReadOnlyModeForTest(undefined),
+			true,
+		],
 	]) {
 		it(`reads a store that holds history while ${what}, and creates none`, async () => {
 			const metric = 'history-reads-only';
@@ -1100,6 +1106,7 @@ describe('analytics history reads', function () {
 			await closeHistoryStore();
 			resetHistoryForTests(TIERS);
 			set();
+			if (unwritable) fs.chmodSync(historyStorePath(), 0o555);
 			try {
 				assert.strictEqual(historyConfigured(), false);
 				const read = async () =>
@@ -1112,11 +1119,13 @@ describe('analytics history reads', function () {
 					[2, 'store'],
 				]);
 				await closeHistoryStore();
+				if (unwritable) fs.chmodSync(historyStorePath(), 0o755);
 				fs.rmSync(historyStorePath(), { recursive: true, force: true });
 				resetHistoryForTests(TIERS);
 				assert.deepStrictEqual(await read(), [[1, 'table']]);
 				assert.ok(!fs.existsSync(historyStorePath()), 'a node that writes no history creates no store');
 			} finally {
+				if (unwritable && fs.existsSync(historyStorePath())) fs.chmodSync(historyStorePath(), 0o755);
 				unset();
 			}
 		});
