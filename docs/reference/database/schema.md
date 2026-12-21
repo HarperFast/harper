@@ -359,12 +359,13 @@ export const Note = defineTable(
 - `allows(record)` - for `'read'`, whether the principal may read `record`. For `'write'`, `allows(record, next)` says whether it may write the row from `record` to `next`; each is checked only when given, so `allows(null, next)` checks an insert and `allows(record)` checks a row as it stands. A principal the rules scope writes no row of a table with a source.
 - `key` - a string naming the rows the rules bind the principal to on this table, for this kind: principals with one key are bound to the same rows. The converse does not hold, since a claim that lists the same values in another order gives another key. A change of rules or claims changes it when it changes the bound rows. Use it to share a list of rows, or which of them a principal may see, between principals.
 
-Bind the principal the request authenticated. A principal the rules do not scope, or a table without `@rowAccess`, is allowed every row, and so is a call outside a request that is given no context, so pass one there. A binding holds the rules and claims it was made with, so bind again for each request rather than keep one. The role's permissions are not part of the check: a read or write still needs the table permission, and two principals with one `key` may have roles that show them different attributes, so apply the role's attribute permissions to what you return, and include the role in a cache key when what is cached holds attributes. A write's own check, made when it commits against the row as it is then, still applies. A claim that cannot be compared with its attribute's type throws a `400` error that does not quote the claim.
+Bind the principal the request authenticated. A principal the rules do not scope, or a table without `@rowAccess`, is allowed every row, and so is a call outside a request that is given no context, so pass one there. A binding holds the rules and claims it was made with, so bind again for each request rather than keep one. The role's permissions are not part of the check: a read or write still needs the table permission, and two principals with one `key` may have roles that show them different attributes, so apply the role's attribute permissions to what you return, and include the role in a cache key when what is cached holds attributes. A write's own check, made when it commits against the row as it is then, still applies. A claim that cannot be compared with its attribute's type throws a `400` error that does not quote the claim, here and in a scoped read or write.
 
 ```javascript
 import { tables } from 'harper';
 
-const readable = tables.Note.rowAccessFor(); // the current request's principal
+const readable = tables.Note.rowAccessFor(); // the current request's principal, bound for this request
+// still subject to the role's table and attribute permissions before it is returned
 const visible = notes.filter((note) => readable.allows(note));
 const writable = tables.Note.rowAccessFor(undefined, 'write');
 const editable = visible.filter((note) => writable.allows(note));

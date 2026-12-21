@@ -288,7 +288,7 @@ describe('@rowAccess (#5166)', () => {
 				type RowAccessRanked @table(database: "row_access_test") @rowAccess(read: "rank==$user.claims.rank") {
 					id: ID @primaryKey
 					rank: Int @indexed
-					since: Date @indexed
+					score: Float @indexed
 				}
 				type RowAccessLibrary @table(database: "row_access_test") {
 					id: ID @primaryKey
@@ -728,11 +728,36 @@ describe('@rowAccess (#5166)', () => {
 				assert.strictEqual(Bound.rowAccessFor({ user: admin }, 'write').allows(row, row), true);
 			});
 
-			it('refuses a claim it cannot coerce without quoting it, and binds the next principal', () => {
+			it('keys a non-finite claim apart from a null one', () => {
 				const Ranked = databases.row_access_test.RowAccessRanked;
-				assert.throws(
-					() => Ranked.rowAccessFor({ user: principal('r1', { rank: 'private-rank' }) }),
-					(error) => error.statusCode === 400 && !error.message.includes('private-rank') && error.cause === undefined
+				Ranked.setRowAccess({ read: 'score==$user.claims.score' });
+				try {
+					const infinite = Ranked.rowAccessFor({ user: principal('f1', { score: 'Infinity' }) });
+					const none = Ranked.rowAccessFor({ user: principal('f2', { score: 'null' }) });
+					const unscored = { id: 'u', score: null };
+					assert.notStrictEqual(infinite.allows(unscored), none.allows(unscored));
+					assert.notStrictEqual(infinite.key, none.key);
+				} finally {
+					Ranked.setRowAccess({ read: 'rank==$user.claims.rank' });
+				}
+			});
+
+			it('takes a null context as the current request', () => {
+				const binding = contextStorage.run({ user: bob }, () => Notes.rowAccessFor(null, 'read'));
+				assert.deepStrictEqual(
+					rows.map((row) => binding.allows(row)),
+					[false, true, true, true]
+				);
+			});
+
+			it('refuses a claim it cannot coerce without quoting it, here and in a scoped read, and binds the next principal', async () => {
+				const Ranked = databases.row_access_test.RowAccessRanked;
+				const refusal = (error) =>
+					error.statusCode === 400 && !error.message.includes('private-rank') && error.cause === undefined;
+				assert.throws(() => Ranked.rowAccessFor({ user: principal('r1', { rank: 'private-rank' }) }), refusal);
+				await assert.rejects(
+					async () => collect(Ranked.search({ conditions: [] }, { user: principal('r3', { rank: 'private-rank' }) })),
+					refusal
 				);
 				const ranked = Ranked.rowAccessFor({ user: principal('r2', { rank: 7 }) });
 				assert.deepStrictEqual(

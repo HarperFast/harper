@@ -688,8 +688,8 @@ function writeAllowed(matches: (record: any) => boolean, existing: any, next: an
 }
 
 /**
- * Coerced values `JSON.stringify` cannot write, or writes alike: a `BigInt`, and a `Date`, which it writes as null when
- * it is invalid (seen here before its `toJSON`).
+ * Coerced values `JSON.stringify` cannot write, or writes as null: a `BigInt`, a non-finite number, and a `Date` (seen
+ * here before its `toJSON`), which is null when invalid.
  */
 function typedJSONValue(this: any, key: string, value: any): any {
 	const original = this[key];
@@ -697,6 +697,7 @@ function typedJSONValue(this: any, key: string, value: any): any {
 		const time = original.getTime();
 		return { date: Number.isNaN(time) ? 'invalid' : time };
 	}
+	if (typeof value === 'number' && !Number.isFinite(value)) return { number: String(value) };
 	return typeof value === 'bigint' ? { bigint: value.toString() } : value;
 }
 
@@ -2826,7 +2827,8 @@ export function makeTable(options): TableResourceClass {
 	const enumerableRelationDefs = new Set<any>();
 	// bound row scopes and predicates by rowAccessPrincipalKey; an entry for another rowAccess is stale
 	const rowAccessCache = new Map<string, { rowAccess: any; [kind: string]: any }>();
-	const unscopedBindings: { read?: RowAccessBinding; write?: RowAccessBinding; sourced?: RowAccessBinding } = {};
+	const unscopedBindings: { read?: RowAccessBinding; write?: RowAccessBinding } = {};
+	const noRowBindings: { read?: RowAccessBinding; write?: RowAccessBinding } = {};
 	let guardedRelationshipsFor: { generation: number; relationships: string[]; guarded?: Set<string> } | undefined;
 	let guardReachFor: { generation: number; relationships: string[]; reaches: boolean } | undefined;
 	let guardReachVisiting = false;
@@ -3696,9 +3698,11 @@ export function makeTable(options): TableResourceClass {
 		}
 		/**
 		 * How `@rowAccess` scopes `context`'s principal (the current request's by default) on this table, for a component
-		 * that checks rows itself. The role's permissions are not part of it, and with no context every row is allowed.
+		 * that checks rows itself. The role's permissions are not part of it, and with no context every row is allowed. The
+		 * binding holds the rules and claims it was bound with.
 		 */
-		static rowAccessFor(context: any = contextStorage.getStore(), kind: 'read' | 'write' = 'read'): RowAccessBinding {
+		static rowAccessFor(context?: any, kind: 'read' | 'write' = 'read'): RowAccessBinding {
+			context ??= contextStorage.getStore();
 			if (kind !== 'read' && kind !== 'write')
 				throw new ClientError("rowAccessFor() takes a kind of 'read' or 'write'");
 			// a principal or a kind in its place would otherwise read as a request with no principal, which nothing scopes
@@ -3711,19 +3715,11 @@ export function makeTable(options): TableResourceClass {
 			const scope = (cached[kind] ??= bindRowAccess(rowAccess, kind, user));
 			if (scope === true) return (unscopedBindings[kind] ??= rowAccessBinding(kind, true));
 			// a source can be attached after declaration
-			if (kind === 'write' && this.source && !context.source)
-				return (unscopedBindings.sourced ??= rowAccessBinding(kind, false));
+			if (scope === false || (kind === 'write' && this.source && !context.source))
+				return (noRowBindings[kind] ??= rowAccessBinding(kind, false));
 			const bindingKey = kind + 'Binding';
 			if (cached[bindingKey]) return cached[bindingKey];
-			let matches: (record: any) => boolean;
-			try {
-				matches = rowPredicateFor(cached, kind, scope, user);
-			} catch (error) {
-				// the coercion error quotes the claim, which a component may log
-				if (error?.statusCode === 400)
-					throw new ClientError("A claim the @rowAccess rules bind cannot be coerced to its attribute's type");
-				throw error;
-			}
+			const matches = rowPredicateFor(cached, kind, scope, user);
 			return (cached[bindingKey] = rowAccessBinding(kind, cached[kind + 'Prepared'], matches));
 		}
 		/**
@@ -15378,12 +15374,15 @@ export function makeTable(options): TableResourceClass {
 		// a rule names only the table's own scalar attributes, so the compiled filter depends on nothing else in context;
 		// the cache outlives the request, so it must not hold the request's context
 		const bindingContext = { user };
-		const prepared = TableResource._prepareQueryConditions(
-			cloneConditions([scope]),
-			'and',
-			{},
-			bindingContext
-		).conditions;
+		let prepared: any;
+		try {
+			prepared = TableResource._prepareQueryConditions(cloneConditions([scope]), 'and', {}, bindingContext).conditions;
+		} catch (error) {
+			// the coercion error quotes the claim, which is the principal's own data and may be logged
+			if (error?.statusCode === 400)
+				throw new ClientError("A claim the @rowAccess rules bind cannot be coerced to its attribute's type");
+			throw error;
+		}
 		const filter = compileConditions(prepared, 'and', TableResource, bindingContext, undefined);
 		cached[kind + 'Prepared'] = prepared;
 		return (cached[key] = (record) =>
@@ -15411,7 +15410,10 @@ export function makeTable(options): TableResourceClass {
 				return (key ??= createHash('sha256')
 					.update(
 						// a branch shares its base's database name
-						JSON.stringify([databaseName, isBranch ? databasePath : null, tableName, kind, prepared], typedJSONValue)
+						JSON.stringify(
+							[databaseName, isBranch ? (primaryStore.rootStore?.path ?? null) : null, tableName, kind, prepared],
+							typedJSONValue
+						)
 					)
 					.digest('base64url'));
 			},
