@@ -376,6 +376,49 @@ describe('Source fills from search', function () {
 		assert.deepEqual(exactLookups, []);
 	});
 
+	it('a read under a @rowAccess scope does not fill an uncached primary key', async () => {
+		const scopedCalls = [];
+		const Scoped = table({
+			database: 'test',
+			table: 'SourceFillSearchScoped',
+			attributes: [
+				{ name: 'id', type: 'ID', isPrimaryKey: true },
+				{ name: 'ownerId', type: 'ID', indexed: true },
+			],
+		});
+		Scoped.sourcedFrom({
+			get(id) {
+				scopedCalls.push(id);
+				return { id, ownerId: 'u1' };
+			},
+		});
+		Scoped.setRowAccess({ read: 'ownerId==$user.id' });
+		// the scope's own condition matches many rows, so the primary-key equality leads the query
+		for (let i = 0; i < 50; i++) await Scoped.put(`sc-cached-${i}`, { id: `sc-cached-${i}`, ownerId: 'u1' });
+		const user = { username: 'acme:u1', id: 'u1', provider: 'acme', claims: {}, _identityProvider: true, role: {} };
+		const getEntry = Scoped.primaryStore.getEntry;
+		const exactLookups = [];
+		Scoped.primaryStore.getEntry = function (id, options) {
+			if (id === 'sc1') exactLookups.push(id);
+			return getEntry.call(this, id, options);
+		};
+		const found = [];
+		try {
+			for await (const record of Scoped.search({ conditions: [{ attribute: 'id', value: 'sc1' }] }, { user }))
+				found.push(record);
+		} finally {
+			Scoped.primaryStore.getEntry = getEntry;
+		}
+		assert.deepEqual(found, []);
+		assert.deepEqual(scopedCalls, []);
+		assert.deepEqual(exactLookups, []);
+		const unscoped = [];
+		for await (const record of Scoped.search({ conditions: [{ attribute: 'id', value: 'sc1' }] }))
+			unscoped.push(record);
+		assert.deepEqual(unscoped, [{ id: 'sc1', ownerId: 'u1' }]);
+		assert.deepEqual(scopedCalls, ['sc1']);
+	});
+
 	it('a read with a row filter leaves its forward targets uncached', async () => {
 		await Node.put('rf1', { id: 'rf1', name: 'filtered', parentId: 'rf0' });
 		const query = {

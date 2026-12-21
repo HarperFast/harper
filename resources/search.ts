@@ -184,7 +184,9 @@ export function executeConditions(
 				typeof request.rowFilter !== 'function' &&
 				context?.replicateFrom !== false &&
 				!context?.onlyIfCached &&
-				table.isCaching,
+				table.isCaching &&
+				// a @rowAccess scope is folded into the transform's row filter
+				!(table.rowAccess && table._rowScope(context, 'read') !== true),
 			minResults:
 				request.limit === 0 ? 0 : request.limit !== undefined ? (request.offset || 0) + request.limit : undefined,
 			resultOffset: request.offset || 0,
