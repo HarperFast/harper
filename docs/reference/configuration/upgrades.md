@@ -51,7 +51,7 @@ The value is a quoted `major.minor`. A full version such as `'5.4.6'` is read as
 Where it can be set:
 
 - **The configuration file**, by hand. A version before v5.5.0 does not know the key and ignores it, so on one you set it here or in one of the variables below.
-- **[`set_configuration`](../operations-api/operations.md#set_configuration)** with `"rollbackVersion": "5.4"`, from v5.5.0. It refuses a value that is not a version, with a `400`. `"rollbackVersion": null` clears it for the next start. It writes only the configuration file: while `HARPER_SET_CONFIG` or `HARPER_CONFIG` also sets the key, the variable's value is the one the next start reads.
+- **[`set_configuration`](../operations-api/operations.md#set_configuration)** with `"rollbackVersion": "5.4"`, from v5.5.0. It refuses a value that is not a version, with a `400`, and writes the file to storage before it answers. `"rollbackVersion": null` clears it for the next start. It writes only the configuration file: while `HARPER_SET_CONFIG` or `HARPER_CONFIG` also sets the key, the variable's value is the one the next start reads.
 - **`HARPER_SET_CONFIG`, `HARPER_CONFIG` or `HARPER_DEFAULT_CONFIG`**, as `{"rollbackVersion": "5.4"}`. A value from one of these lasts as long as the variable does: [`activate_features` cannot remove it](#when-the-setting-comes-from-an-environment-variable). Prefer `HARPER_SET_CONFIG` or `HARPER_CONFIG`, which put the key back at every start. `HARPER_DEFAULT_CONFIG` yields to the configuration file, so a file edited or regenerated without the key stays without it.
 - **An `HDB_CONFIG` template**, for a new install that should start with the setting.
 

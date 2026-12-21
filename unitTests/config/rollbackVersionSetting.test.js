@@ -101,6 +101,13 @@ describe('the rollbackVersion config key', () => {
 			assert.strictEqual(getComposedRollbackVersion().value, '5.10');
 		});
 
+		it('answers a repeat of the value it already wrote, leaving the file as it is', async () => {
+			await set({ rollbackVersion: '5.4' });
+			const written = readFileSync(getConfigFilePath(), 'utf8');
+			await set({ rollbackVersion: '5.4' });
+			assert.strictEqual(readFileSync(getConfigFilePath(), 'utf8'), written);
+		});
+
 		it('writes null, which is no setting', async () => {
 			await set({ rollbackVersion: '5.4' });
 			await set({ rollbackVersion: null });

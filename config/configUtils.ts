@@ -1545,9 +1545,14 @@ export function updateConfigValue(
 		);
 	}
 	const nextDocument = String(configDoc);
-	if (previousDocument === nextDocument) return;
+	if (previousDocument === nextDocument) {
+		// An earlier identical write can have been renamed in without reaching storage.
+		syncFileToStorageSync(configFilePath);
+		return;
+	}
 	if (createBackup === true) backupConfigFile(configFilePath, hdbRoot);
-	atomicWriteFile(configFilePath, nextDocument, { ownerOnly: true });
+	// An operation answers that the setting is stored, and a caller acts on that: an upgrade after a rollbackVersion.
+	atomicWriteFile(configFilePath, nextDocument, { ownerOnly: true, durable: options?.fromOperation === true });
 	if (update_config_obj) {
 		flatConfigObj = setActiveConfig(configDoc.toJSON());
 		configGenerationCount++;
