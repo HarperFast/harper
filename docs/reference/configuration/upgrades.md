@@ -189,11 +189,19 @@ A feature's own configuration setting always wins over `rollbackVersion`, in bot
 
 Use it this way only to stop a feature from writing more while you decide what to do.
 
+### Gated Features in v5.5.0
+
+| Name               | What it does                                                                                                                           | Setting                                                          | Takes effect      | After rolling back to 5.4                                                                                                    |
+| ------------------ | -------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------- | ----------------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| `analyticsHistory` | Keeps analytics in the node's own tiered store and stops writing the `hdb_analytics` table. Not used while `analytics.replicate` is on | [`analytics.history`](../analytics/overview.md#analyticshistory) | Without a restart | 5.4 runs normally and writes the table again. It has no analytics for the time the feature was on. No other data is affected |
+
+Without `rollbackVersion`, analytics history is on from the first start of v5.5.0. Before that start, see [Reading `hdb_analytics` directly](../analytics/overview.md#reading-hdb_analytics-directly) if anything of yours queries that table.
+
 ### What Is Guaranteed
 
 With `rollbackVersion` naming the previous minor from before the upgrade, no gated feature of the new minor writes anything until you run `activate_features` or turn that feature on in its own configuration.
 
-- **Gated features, and only those.** The setting does not cover a change that ships without the gate. v5.5.0 has one: local replicas now store a deadline that earlier versions misread, so [drain a node's replicas](../database/schema.md#replicaexpiration-and-replicarefreshfraction) before taking it back to 5.4. No feature of v5.5.0 is behind the gate yet. The upgrade notes of each release list what it does not cover.
+- **Gated features, and only those.** The setting does not cover a change that ships without the gate. v5.5.0 has one: local replicas now store a deadline that earlier versions misread, so [drain a node's replicas](../database/schema.md#replicaexpiration-and-replicarefreshfraction) before taking it back to 5.4. The upgrade notes of each release list what it does not cover.
 - **One minor back.** Only a rollback to the previous minor is tested. A setting that names an earlier minor is honored, with a warning in the log.
 - **Minor releases only.** A patch release does not add a gated feature.
 - **Per node.** Each node reads its own configuration. A node added to a cluster starts with every feature on unless its own configuration sets `rollbackVersion`; a cloned node does not copy the setting from the node it clones. Features whose data replicates between nodes will state their own rule for mixed clusters when they ship.

@@ -1,15 +1,15 @@
 /**
  * harper#5438: with `analytics.history` on, get_analytics, list_metrics and describe_metric read the node's tiered
  * history store, and the part of a window before the store's first record still comes from hdb_analytics, which gets
- * no row once the setting is on. The node
- * runs first with the setting off (table rows only, no store directory), then restarts with it on. A new install
- * that does not set it is a second suite: the store from the first cycle on.
+ * no row once the setting is on. The node runs first with the setting off (table rows only, no store directory),
+ * then restarts with it on. A new install that does not set it is a second suite: the store from the first cycle
+ * on, then `rollbackVersion` set over a store that already holds records, then `activate_features`.
  *
  *   npm run build && npm run test:integration -- "integrationTests/server/analytics-history.test.ts"
  */
 import { suite, test, before, after } from 'node:test';
 import { ok, strictEqual, deepStrictEqual } from 'node:assert';
-import { existsSync } from 'node:fs';
+import { appendFileSync, existsSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import {
@@ -220,18 +220,12 @@ suite('analytics history store (harper#5438)', (ctx: ContextWithHarper) => {
 	});
 });
 
-suite('analytics history on a new install that does not set it', (ctx: ContextWithHarper) => {
-	before(async () => {
-		await setupHarperWithFixture(ctx, FIXTURE_PATH, {
-			config: { threads: { count: 1 }, analytics: { aggregatePeriod: 1 } },
-		});
-	});
+suite('analytics history on a node that does not set it', (ctx: ContextWithHarper) => {
+	const config = { threads: { count: 1 }, analytics: { aggregatePeriod: 1 } };
+	const storeFile = () => join(ctx.harper.dataRootDir, 'database', '`analytics`', 'history', 'CURRENT');
 
-	after(async () => {
-		await teardownHarper(ctx);
-	});
-
-	test('answers all three operations from the store, and hdb_analytics never gets a row', async () => {
+	/** The ids of the probe's rows from `since` on, once there is one. */
+	async function recordAndRead(since: number): Promise<number[]> {
 		const client = createApiClient(ctx.harper);
 		const response = await fetch(`${client.restURL}/HistoryProbe/`, {
 			method: 'POST',
@@ -240,25 +234,90 @@ suite('analytics history on a new install that does not set it', (ctx: ContextWi
 		});
 		strictEqual(response.status, 200);
 		const deadline = Date.now() + 60_000;
-		let rows: any[] = [];
-		while (!rows.length) {
+		for (;;) {
+			const rows = await read(since);
+			if (rows.length) {
+				strictEqual(rows[0].count, VALUES.length);
+				return rows.map(({ id }) => id);
+			}
 			ok(Date.now() < deadline, 'the aggregate became readable');
 			await sleep(250);
-			rows = await sendOperation(ctx.harper, { operation: 'get_analytics', metric: METRIC, start_time: 1 });
 		}
-		strictEqual(rows.find((row) => row.path === 'p').count, VALUES.length);
+	}
+	async function read(since: number): Promise<any[]> {
+		const rows = await sendOperation(ctx.harper, { operation: 'get_analytics', metric: METRIC, start_time: since });
+		return rows.filter(({ path }: { path: string }) => path === 'p');
+	}
+	const tableIds = async (since: number): Promise<number[]> =>
+		(
+			await sendOperation(ctx.harper, {
+				operation: 'search_by_conditions',
+				database: 'system',
+				table: 'hdb_analytics',
+				get_attributes: ['id', 'metric'],
+				conditions: [{ search_attribute: 'id', search_type: 'greater_than_equal', search_value: [since] }],
+			})
+		).map(({ id }: { id: [number, unknown] }) => id[0]);
+	const historyState = async () =>
+		(await sendOperation(ctx.harper, { operation: 'get_status' })).featureActivation.features.find(
+			({ name }: { name: string }) => name === 'analyticsHistory'
+		).state;
+	async function assertCatalogAnswers() {
 		const metrics = await sendOperation(ctx.harper, { operation: 'list_metrics', metric_types: ['custom'] });
 		ok(metrics.includes(METRIC), metrics.join());
 		const described = await sendOperation(ctx.harper, { operation: 'describe_metric', metric: METRIC });
 		ok(described.attributes.some((attribute: any) => attribute.name === 'p90'));
-		ok(existsSync(join(ctx.harper.dataRootDir, 'database', '`analytics`', 'history', 'CURRENT')));
-		const inTable = await sendOperation(ctx.harper, {
-			operation: 'search_by_conditions',
-			database: 'system',
-			table: 'hdb_analytics',
-			get_attributes: ['id', 'metric'],
-			conditions: [{ search_attribute: 'id', search_type: 'greater_than_equal', search_value: [1] }],
-		});
-		deepStrictEqual(inTable, []);
+	}
+	let stored: number[];
+	let held: number[];
+	let heldAt: number;
+
+	before(async () => {
+		await setupHarperWithFixture(ctx, FIXTURE_PATH, { config });
+	});
+
+	after(async () => {
+		await teardownHarper(ctx);
+	});
+
+	test('a new install answers all three operations from the store, and hdb_analytics never gets a row', async () => {
+		stored = await recordAndRead(1);
+		strictEqual(await historyState(), 'active');
+		await assertCatalogAnswers();
+		ok(existsSync(storeFile()));
+		deepStrictEqual(await tableIds(1), []);
+	});
+
+	test('rollbackVersion set after that sends the operations to the table: the stored time is empty, not an error', async () => {
+		await killHarper(ctx);
+		appendFileSync(join(ctx.harper.dataRootDir, 'harper-config.yaml'), "\nrollbackVersion: '5.4'\n");
+		heldAt = Date.now();
+		await startHarper(ctx, { config });
+		strictEqual(await historyState(), 'held');
+		deepStrictEqual(await read(1), []);
+
+		held = await recordAndRead(1);
+		ok(held[0] >= heldAt, 'only what was recorded while held');
+		const inTable = await tableIds(1);
+		ok(inTable.length > 0 && inTable.every((id) => id >= heldAt), 'the table is written again');
+		await assertCatalogAnswers();
+		ok(existsSync(storeFile()), 'the store is kept');
+	});
+
+	test('activate_features brings the stored time back without a restart, and the held time is a gap', async () => {
+		const { activated, restartRequired } = await sendOperation(ctx.harper, { operation: 'activate_features' });
+		deepStrictEqual(
+			activated.map(({ name }: { name: string }) => name),
+			['analyticsHistory']
+		);
+		deepStrictEqual(restartRequired, []);
+		const releasedAt = Date.now();
+		await recordAndRead(releasedAt);
+		const ids = (await read(1)).map(({ id }) => id);
+		ok(
+			stored.every((id) => ids.includes(id)),
+			'the stored rows are back'
+		);
+		ok(!held.some((id) => ids.includes(id)), 'rows the table took while held are not read');
 	});
 });

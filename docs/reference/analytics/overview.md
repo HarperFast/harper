@@ -478,33 +478,33 @@ When enabled, aggregate analytics entries are replicated across the cluster so a
 
 Type: `boolean`
 
-Default: on for a new install; off for a node upgraded in place from an earlier minor, until [`activate_features`](../configuration/upgrades.md#feature-activation) is run on it
+Default: on, for a new install and for a node upgraded in place; off while [`rollbackVersion`](../configuration/upgrades.md#feature-activation) names a version before 5.5, until `activate_features` removes that key
 
 Keep analytics history in the node's own store, and answer `get_analytics`, `list_metrics` and `describe_metric` from it (see [Analytics history](./operations.md#analytics-history)). The store sits in the storage directory as `` `analytics`/history ``, holds only this node's history, is not replicated and is not part of database backups. It keeps one wide record per aggregation period in three tiers and rolls each tier up into the next, keeping histograms rather than percentiles so rolled-up percentiles stay accurate.
 
 Whether history is on:
 
-- **Set to `true` or `false`**, the setting decides, whatever has been activated. Restart Harper after changing it. If the running process reads its configuration again before that, as it does when a component is deployed, the change applies from the next aggregation.
-- **Not set**, the node's activation decides, under the name `analyticsHistory` in [`get_status`](../configuration/upgrades.md#checking-what-is-waiting). An upgraded node keeps writing `hdb_analytics`, which 5.4 reads, until you run `activate_features`. That takes effect without a restart: the next aggregation goes to the store.
-- **History is off in any case** unless `analytics.replicate` is `false` (with a replicated `hdb_analytics`, the table holds every node's rows and stays the source, and is written as before), and while `analytics.aggregatePeriod` stores nothing or the node is in read-only mode. `get_status` shows what was activated or configured, not whether the store is in use, so it can report the feature as enabled while one of these keeps the store out of use.
+- **Set to `true` or `false`**, the setting decides, whatever `rollbackVersion` says. Restart Harper after changing it. If the running process reads its configuration again before that, as it does when a component is deployed, the change applies from the next aggregation.
+- **Not set**, history is on. A node upgraded in place moves to the store at its first start on v5.5.0, so a rollback to 5.4 after that has no analytics for the time spent on v5.5.0. To keep that time readable by 5.4, set `rollbackVersion: '5.4'` before you upgrade: the node then keeps writing `hdb_analytics` until you run [`activate_features`](../configuration/upgrades.md#feature-activation), which takes effect without a restart (the next aggregation goes to the store). [`get_status`](../configuration/upgrades.md#checking-what-is-held) lists the feature as `analyticsHistory`.
+- **History is off in any case** unless `analytics.replicate` is `false` (with a replicated `hdb_analytics`, the table holds every node's rows and stays the source, and is written as before), and while `analytics.aggregatePeriod` stores nothing or the node is in read-only mode. `get_status` shows what `rollbackVersion` and the configuration decide, not whether the store is in use, so it can report the feature as enabled while one of these keeps the store out of use.
 
 While history is on, the store is the only place an aggregation period is kept:
 
 - **`hdb_analytics` gets no new rows.** The rows already in it stay, answer the time before the store's first record, and expire as before (after a year by default). Anything that reads the table directly sees nothing newer. See [Reading `hdb_analytics` directly](#reading-hdb_analytics-directly).
 - **A period the store does not take is not stored.** That is a period whose write to the store fails, or one that ends while a store that holds history, or may hold it, cannot be opened (the open is tried again at each period, and logged). It is not written to the table instead.
 - **A store that cannot be opened, and in which Harper finds no stored history,** leaves analytics on `hdb_analytics`, written and read as with history off, for as long as that Harper process runs. Harper looks for a tier's log files under the store's `transaction_logs` directory, so a store restored without that directory counts as having none, and one whose directory it cannot read counts as having some. Harper logs one warning, which names the store's path and the error. Each later start with history on looks and tries again.
-- **Turning history off** (`analytics.history: false`) sends the read operations back to `hdb_analytics`, which has no rows for the time history was on, so that time reads as empty. The store is kept on disk: with history back on, that time is read again, as far as each tier's retention reaches, and the time history was off after the store's first record is a gap.
-- **Going back to 5.4** has the same effect: 5.4 writes and reads `hdb_analytics`, shows no analytics for the time history was on, and leaves the store's directory alone.
+- **Turning history off** (`analytics.history: false`, or `rollbackVersion: '5.4'` set on a node that already has history) sends the read operations back to `hdb_analytics`, which has no rows for the time history was on, so that time reads as empty. The store is kept on disk: with history back on, that time is read again, as far as each tier's retention reaches, and the time history was off after the store's first record is a gap.
+- **Going back to 5.4** has the same effect, with or without `rollbackVersion` set after history was on: 5.4 writes and reads `hdb_analytics`, shows no analytics for the time history was on, and leaves the store's directory alone.
 - **Backups.** The store is not in a database backup, so a node restored from one, or a replacement node, has no analytics for the time history was on.
 - **After a restart**, the first aggregation waits out the period that was running, counted from the store's newest record. On the default tiers the store takes about 90 MB a year at 76 series per aggregation period, and about 830 MB at 764, in a measurement where an eighth of the series are latency series whose values spread over three decades.
 
 #### Reading `hdb_analytics` directly
 
-A query against the table (`search_by_conditions`, SQL, a REST or resource read) and the external [Prometheus exporter](https://github.com/HarperFast/prometheus-exporter), which reads the table, get no new rows from a node with history on. Before you activate an upgraded node, or put a new v5.5.0 install behind an existing dashboard, do one of these:
+A query against the table (`search_by_conditions`, SQL, a REST or resource read) and the external [Prometheus exporter](https://github.com/HarperFast/prometheus-exporter), which reads the table, get no new rows from a node with history on. Before you upgrade a node to v5.5.0 (or, with `rollbackVersion` set, before you run `activate_features`), and before you put a new v5.5.0 install behind an existing dashboard, do one of these:
 
 - Read with [`get_analytics`](./operations.md#get_analytics), which returns the same rows from either source. It needs permission for that operation.
-- Scrape Harper's own metrics endpoint, `/metrics`, in place of the exporter.
-- Set `analytics.history: false`, which keeps the table written.
+- Set `analytics.history: false`, which keeps the table written. 5.4 ignores the setting, so you can add it before the upgrade.
+- Scrape Harper's own metrics endpoint, `/metrics`, in place of the exporter. 5.4 does not have it: keep the table written across the upgrade, with `analytics.history: false` or `rollbackVersion: '5.4'`, until the scrape has moved.
 
 ### `analytics.historyTiers`
 
