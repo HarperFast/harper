@@ -14,7 +14,8 @@ const {
 	tiersFrom,
 	nextDouble,
 } = require('#src/resources/analytics/historyStore');
-const { stateToRow } = require('#src/resources/analytics/historyBlock');
+const { forComponent } = require('#src/utility/logging/harper_logger');
+const { decodeBlock, stateFromRow, stateToRow } = require('#src/resources/analytics/historyBlock');
 const { Histogram, HistogramSum, RELATIVE_ERROR, binValues } = require('#src/resources/analytics/historyHistogram');
 const { samples, exactShape, shapeOf, SHAPES } = require('./histogramSamples.cjs');
 
@@ -54,8 +55,66 @@ function cycle(at, rows) {
 	};
 }
 
+const META_KEY = ['x', 'meta'];
+const STRUCTURES_KEY = ['x', 'structures'];
+
+/** What `work` warns through the analytics logger. */
+async function warningsOf(work) {
+	const { conditional } = forComponent('analytics');
+	const { warn } = conditional;
+	const warnings = [];
+	conditional.warn = (message) => warnings.push(message);
+	try {
+		await work();
+	} finally {
+		conditional.warn = warn;
+	}
+	return warnings;
+}
+
+/** Passes the bytes of each entry appended to `tier` through `change` before they reach the log. */
+function changeAppends(store, tier, change) {
+	const { transaction } = store.db;
+	store.db.transaction = function (work, ...rest) {
+		const changed = (txn, attempt) =>
+			work(
+				{
+					logWritten: () => txn.logWritten?.(),
+					setTimestamp: (key) => txn.setTimestamp(key),
+					useLog: (name) => ({
+						addEntry: (bytes) => txn.useLog(name).addEntry(name === tier ? change(bytes) : bytes),
+					}),
+				},
+				attempt
+			);
+		return transaction.call(this, changed, ...rest);
+	};
+	return () => (store.db.transaction = transaction);
+}
+
 function entriesOf(store, tier, metric, start = 0) {
 	return [...store.entries(tier, start, metric)];
+}
+
+/** Where the first block starts in an entry's bytes: a block opens with its version, then its series count. */
+function blockOffset(bytes) {
+	for (let at = 0; at < bytes.length - 2; at++) {
+		if (bytes[at] !== 1) continue;
+		try {
+			if (decodeBlock(bytes.subarray(at)).columns.length) return at;
+		} catch {}
+	}
+	throw new Error('no block found');
+}
+
+function stateOf(entry, metric) {
+	const { histogram, ...state } = entry.blocks.get(metric).states[0];
+	return { ...state, histogram: histogram && shapeOf(histogram) };
+}
+
+/** The tier-2 entries whose block for `metric` decodes. */
+function decodable(store, metric) {
+	return entriesOf(store, 1, metric).filter((entry) => entry.blocks.get(metric));
 }
 
 function rowsOf(store, entry, metric) {
@@ -160,6 +219,7 @@ describe('analytics history store', function () {
 			);
 		}
 		// cycles at 10000 … 12000: the 10000 and 11000 buckets are closed, 12000's is not
+		await store.maintain(0);
 		assert.strictEqual(await store.rollup(0), 2);
 		const [bucket] = entriesOf(store, 1, 'duration');
 		assert.strictEqual(bucket.key, 10000);
@@ -204,6 +264,7 @@ describe('analytics history store', function () {
 		const stored = (tier) =>
 			entriesOf(store, tier, 'duration').map((entry) => shapeOf(entry.blocks.get('duration').states[0].histogram));
 		assert.deepStrictEqual(stored(0), cycles.map(exactShape));
+		await store.maintain(0);
 		assert.strictEqual(await store.rollup(0), 6);
 		assert.deepStrictEqual(
 			stored(1),
@@ -217,6 +278,7 @@ describe('analytics history store', function () {
 		let store = openStore();
 		const write = (at) => store.writeCycle(cycle(at, [{ metric: 'm', count: 1, period: 500 }]));
 		for (let at = 20000; at < 23500; at += 500) await write(at);
+		await store.maintain(0);
 		assert.strictEqual(await store.rollup(0), 3);
 		await closeStore(store);
 		store = openStore();
@@ -250,6 +312,7 @@ describe('analytics history store', function () {
 			// every other bucket is empty: the node was down
 			await store.writeCycle(cycle(100000 + i * 2000, [{ metric: 'm', count: 1 }]));
 		}
+		await store.maintain(0);
 		assert.strictEqual(await store.rollup(0), MAX_BUCKETS_PER_ROLLUP);
 		assert.strictEqual(await store.rollup(0), buckets - MAX_BUCKETS_PER_ROLLUP);
 		assert.strictEqual(await store.rollup(0), 0);
@@ -318,6 +381,184 @@ describe('analytics history store', function () {
 			rowsOf(reopened, entry, 'm').map((row) => row.path),
 			['x', 'y']
 		);
+	});
+
+	it('records the cutover only once the entry it names would survive a power loss, and rolls nothing up before', async () => {
+		const store = openStore();
+		const survivor = directory + '-survivor';
+		const { putSync, syncWal } = store.db;
+		const order = [];
+		store.db.putSync = function (key, value) {
+			const result = putSync.call(this, key, value);
+			if (key[0] === META_KEY[0] && key[1] === META_KEY[1]) {
+				order.push('record');
+				// the worst power loss at this moment: the record's write survives, and of the log only what was synced does
+				const flushed = store.db.useLog('tier-1').getStats().lastFlushedPosition;
+				fs.cpSync(directory, survivor, { recursive: true });
+				const segment = path.join(survivor, 'transaction_logs', 'tier-1', '1.txnlog');
+				if (flushed.sequence === 1) fs.truncateSync(segment, flushed.offset);
+				else fs.rmSync(segment);
+			}
+			return result;
+		};
+		store.db.syncWal = function () {
+			if (order.length) order.push('syncWal');
+			return syncWal.call(this);
+		};
+		try {
+			for (const at of [10000, 10500, 11000]) await store.writeCycle(cycle(at, [{ metric: 'm', count: 1 }]));
+			assert.strictEqual(store.firstKey, 10000);
+			assert.deepStrictEqual(order, []);
+			assert.strictEqual(await store.rollup(0), 0, 'a coarser tier waits for the record');
+			await store.maintain(0);
+			assert.deepStrictEqual(order, ['record', 'syncWal']);
+			assert.strictEqual(await store.rollup(0), 1);
+			const after = new HistoryStore(survivor, TIERS);
+			open.push(after);
+			assert.strictEqual(after.firstKey, 10000);
+			assert.deepStrictEqual(
+				entriesOf(after, 0, 'm').map((entry) => entry.key),
+				[10000, 10500, 11000],
+				'the record names an entry that is there'
+			);
+		} finally {
+			for (const each of open.splice(0)) each.close();
+			fs.rmSync(survivor, { recursive: true, force: true });
+		}
+	});
+
+	it('leaves the cutover unrecorded, and retries, while the log is not synced', async () => {
+		let store = openStore();
+		store.db.flush = async () => {};
+		for (const at of [10000, 11000]) await store.writeCycle(cycle(at, [{ metric: 'm', count: 1 }]));
+		await store.maintain(0);
+		assert.strictEqual(store.db.getSync(META_KEY), undefined);
+		assert.strictEqual(await store.rollup(0), 0);
+		await closeStore(store);
+		store = openStore();
+		assert.strictEqual(store.firstKey, 10000, 'read back from tier 1');
+		assert.strictEqual(store.db.getSync(META_KEY), undefined);
+		await store.writeCycle(cycle(12000, [{ metric: 'm', count: 1 }]));
+		await store.maintain(0);
+		assert.deepStrictEqual(store.db.getSync(META_KEY), { firstKey: 10000 });
+		assert.strictEqual(await store.rollup(0), 2);
+	});
+
+	it('adds to the stored structure dictionary when it opens with nothing left in tier 1', async () => {
+		const coarse = (metric) => [
+			metric,
+			[{ labels: { metric, path: 'p' }, state: stateFromRow({ metric, path: 'p', count: 3, period: 250 }) }],
+		];
+		let store = openStore();
+		await store.writeFolded(1, 10000, new Map([coarse('a'), coarse('b')]));
+		await closeStore(store);
+		// tier 1 expired while the node was down, so nothing is decoded before the next cycle is encoded
+		store = openStore();
+		await store.writeCycle(cycle(20000, [{ metric: 'c', count: 1 }]));
+		await closeStore(store);
+		store = openStore();
+		for (const metric of ['a', 'b']) {
+			const [entry] = entriesOf(store, 1, metric);
+			assert.strictEqual(entry?.key, 10000, `tier 2 still holds '${metric}'`);
+			assert.strictEqual(rowsOf(store, entry, metric)[0].count, 3);
+		}
+		assert.strictEqual(entriesOf(store, 0, 'c').length, 1);
+	});
+
+	/** Cycles every 500 from 8000 to `until`, of two metrics with one value each per cycle. */
+	async function writeCycles(store, until, from = 8000) {
+		for (let at = from; at <= until; at += 500)
+			await store.writeCycle(
+				cycle(at, [
+					[{ metric: 'm', path: 'p', count: 1, mean: at, period: 500 }, [at]],
+					{ metric: 'n', path: 'p', count: 2, period: 500 },
+				])
+			);
+		await store.maintain(0);
+	}
+	const foldedRows = (store, tier, metric) =>
+		entriesOf(store, tier, metric).map((entry) => [entry.key, entry.blocks.get(metric).states[0].rows]);
+
+	for (const [what, damage, lostBlocks] of [
+		['entry', () => Buffer.from([0xc1, 0xc1, 0xc1]), 2],
+		[
+			'block of an entry',
+			(bytes) => {
+				// the first block's version byte
+				const damaged = Buffer.from(bytes);
+				damaged[blockOffset(damaged)] = 0xff;
+				return damaged;
+			},
+			1,
+		],
+	]) {
+		it(`folds a tier-2 ${what} it cannot decode from tier 1 instead, once`, async () => {
+			const intact = openStore();
+			await writeCycles(intact, 13000);
+			await intact.rollup(0);
+			await intact.rollup(1);
+			const expected = ['m', 'n'].map((metric) => stateOf(entriesOf(intact, 2, metric)[0], metric));
+			await closeStore(intact);
+			fs.rmSync(directory, { recursive: true });
+
+			const store = openStore();
+			await writeCycles(store, 13000);
+			let appended = 0;
+			const restore = changeAppends(store, 'tier-1000', (bytes) => (++appended === 2 ? damage(bytes) : bytes));
+			assert.strictEqual(await store.rollup(0), 5);
+			restore();
+			const damaged = ['m', 'n'].filter((metric) => decodable(store, metric).length < 5);
+			assert.strictEqual(damaged.length, lostBlocks);
+			const warnings = await warningsOf(() => store.rollup(1));
+			assert.strictEqual(warnings.length, 1, warnings.join('\n'));
+			assert.match(warnings[0], /could not decode 1 entries .* 1 were folded from a finer tier/);
+			assert.deepStrictEqual(foldedRows(store, 2, 'm'), [[8000, 8]]);
+			assert.deepStrictEqual(foldedRows(store, 2, 'n'), [[8000, 8]]);
+			assert.deepStrictEqual(
+				['m', 'n'].map((metric) => stateOf(entriesOf(store, 2, metric)[0], metric)),
+				expected
+			);
+		});
+	}
+
+	it('leaves out a tier-1 entry it cannot decode, says so once, and goes on', async () => {
+		const store = openStore();
+		let appended = 0;
+		changeAppends(store, 'tier-1', (bytes) => (++appended === 2 ? Buffer.from([0xc1, 0xc1]) : bytes));
+		await writeCycles(store, 10000);
+		let folded;
+		const warnings = await warningsOf(async () => (folded = await store.rollup(0)));
+		assert.strictEqual(folded, 2);
+		assert.strictEqual(warnings.length, 1, warnings.join('\n'));
+		assert.match(
+			warnings[0],
+			/could not decode 1 entries .* 0 were folded from a finer tier instead, the rest are left out/
+		);
+		assert.deepStrictEqual(foldedRows(store, 1, 'm'), [
+			[8000, 1],
+			[9000, 2],
+		]);
+	});
+
+	it('rolls nothing up while the structure dictionary cannot be read, and the whole bucket once it can', async () => {
+		let store = openStore();
+		await writeCycles(store, 9000);
+		const saved = store.db.getSync(STRUCTURES_KEY);
+		for (const lose of [
+			(db) => db.putSync(STRUCTURES_KEY, Buffer.from([0xc1, 0xc1])),
+			(db) => db.removeSync(STRUCTURES_KEY),
+		]) {
+			lose(store.db);
+			await closeStore(store);
+			store = openStore();
+			await assert.rejects(store.rollup(0), /structure dictionary/);
+			assert.strictEqual(store.newestKey(1), undefined, 'the bucket is still to be rolled up');
+			store.db.putSync(STRUCTURES_KEY, saved);
+		}
+		// the same open store: a read fault that has passed needs no restart
+		assert.strictEqual(await store.rollup(0), 1);
+		assert.deepStrictEqual(foldedRows(store, 1, 'm'), [[8000, 2]]);
+		assert.deepStrictEqual(foldedRows(store, 1, 'n'), [[8000, 2]]);
 	});
 
 	it('ends a read suspended between entries when the store closes, without stepping the closed log', async () => {
