@@ -102,6 +102,10 @@ loadEnv:
 
 Files are loaded in the order specified.
 
+<VersionBadge type="changed" version="v5.5.0" />
+
+A directory deploy with `harper deploy` leaves `.env.local` and `.env.<name>.local` files out unless you pass `skip_local_env=false`: see [`harper deploy`](../cli/commands.md#harper-deploy). To set a value only on the cluster, use [`set_env_value`](../operations-api/operations.md#environment-file-operations) or an [encrypted value](./encrypted-values.md).
+
 ## Related
 
 - [Encrypted Environment Values](./encrypted-values.md)

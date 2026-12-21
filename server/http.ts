@@ -24,7 +24,14 @@ import { createTLSSelector, getEffectiveTlsCiphers } from '../security/keys.ts';
 import { allowedSourcesFor, watchNetworkAccess } from '../security/networkAccess.ts';
 import { createSecureServer, createServer as createH2CServer } from 'node:http2';
 import { createServer as createSecureServerHttp1 } from 'node:https';
-import { createServer, IncomingMessage, STATUS_CODES, validateHeaderName, validateHeaderValue } from 'node:http';
+import {
+	createServer,
+	IncomingMessage,
+	maxHeaderSize,
+	STATUS_CODES,
+	validateHeaderName,
+	validateHeaderValue,
+} from 'node:http';
 import { createServer as createNetServer } from 'node:net';
 import { Request, BunRequest, UwsRequest, isBun } from './serverHelpers/Request.ts';
 import {
@@ -44,7 +51,7 @@ import {
 import { Blob } from '../resources/blob.ts';
 import { checkAnalyticsEnabled, recordAction, recordActionBinary } from '../resources/analytics/write.ts';
 import { METRIC } from '../resources/analytics/metadata.ts';
-import { Readable, Writable, finished, pipeline } from 'node:stream';
+import { PassThrough, Readable, Writable, finished, pipeline } from 'node:stream';
 import { mkdirSync, unlinkSync, readdirSync, statSync, chmodSync } from 'node:fs';
 import { join } from 'node:path';
 import { server, type ServerOptions, type HttpOptions, type UpgradeOptions, type UpgradeListener } from './Server.ts';
@@ -56,6 +63,9 @@ import { isolatedApplicationUnavailable } from './isolatedHostGuard.ts';
 import { corsAccessListAllows } from '../utility/corsAccessList.ts';
 import { WebSocketServer } from 'ws';
 import { loadNativePackage } from '../utility/packageUtils.js';
+import { uwsUsable } from './serverHelpers/uwsServer.ts';
+import { injectWithBaseRequest } from './serverHelpers/fastifyInjectContext.ts';
+import { registeredProtocolTokens, selectProtocol } from './serverHelpers/webSocketProtocol.ts';
 
 const { errorToString, errorForLog } = harperLogger;
 const websocketServers = {};
@@ -75,11 +85,37 @@ let httpOptions: HttpOptions = {};
 export const universalHeaders: [string, string][] = [];
 // Bun-specific: stores fetch handler configs per port, used by threadServer.js to call Bun.serve()
 export const bunServeConfigs: Record<string | number, any> = {};
-// uWS backend (#914): stores { socketPath, secure, handler } configs keyed by UDS path. When
-// HARPER_UWS_UDS is set, the per-worker UDS mirror is served by uWebSockets.js instead of a Node
-// http server; threadServer.js consumes these and calls createUwsServer(). Symphony must forward
-// client identity via X-Forwarded-For (not the PROXY protocol) on these sockets, as the Bun path does.
+// uWS backend (#914): serve configs keyed by UDS path (the per-worker mirrors, see servesDomainSocketWithUws)
+// or by port (HARPER_UWS_HTTP); threadServer.ts consumes these and calls createUwsServer().
 export const uwsServeConfigs: Record<string, any> = {};
+
+/**
+ * Whether a secure port's per-worker HTTP/1.1 mirror is served by uWS (`http.domainSocketServer`, default
+ * `uws`). The operations API's mirror stays on Node: its Fastify instance is reached through the Node
+ * server's 'unhandled' event, which uWS has no counterpart of. So do a replication port's (also when
+ * replication registers on a port another registration built: see hasReplicationListener).
+ */
+function servesDomainSocketWithUws(usageType?: string): boolean {
+	return (
+		// Bun binds its mirrors itself and never reads uwsServeConfigs. listenOnPorts() reads a Windows path (no '/')
+		// as a TCP address and skips the Node mirror, which uWS would bind.
+		!isBun &&
+		process.platform !== 'win32' &&
+		usageType !== 'operations-api' &&
+		usageType !== 'replication' &&
+		(env.get(terms.CONFIG_PARAMS.HTTP_DOMAINSOCKETSERVER) ?? 'uws') === 'uws'
+	);
+}
+
+/**
+ * Main thread, before any worker starts. uWS reads its header-size limit (default 4 KiB) from the
+ * process environment once, when the addon first loads in the process, so it is set here to the
+ * limit the Node server applies; workers inherit it.
+ */
+export function prepareUwsDomainSockets(): void {
+	if (isBun || !env.get(terms.CONFIG_PARAMS.TLS_UNIXDOMAINSOCKETS) || !servesDomainSocketWithUws()) return;
+	process.env.UWS_HTTP_MAX_HEADERS_SIZE ??= String(env.get(terms.CONFIG_PARAMS.HTTP_MAXHEADERSIZE) || maxHeaderSize);
+}
 // Stores non-function listeners (e.g. Fastify servers) per port for fallback delegation on the
 // backends that don't register their own Node http server (Bun, and the uWS HTTP path). Keeping
 // them out of SERVERS is what prevents a competing Node server from binding the same port.
@@ -221,8 +257,8 @@ export function writeUdsMetadata(
 	port: number | string,
 	secureServer: any,
 	protocol?: string,
-	mtlsForwarding = true,
-	route: { application: string; hosts: string[] } | undefined = isolatedApplicationRoute()
+	route: { application: string; hosts: string[] } | undefined = isolatedApplicationRoute(),
+	proxyProtocolV2 = false
 ): boolean {
 	const allowedSources = secureServer.networkAccessScope && allowedSourcesFor(secureServer.networkAccessScope);
 	if (secureServer.networkAccessScope && !allowedSources) return false;
@@ -241,12 +277,13 @@ export function writeUdsMetadata(
 	// Which application protocol this socket speaks (absent = http/1.1, the historical
 	// default) — lets a fronting proxy route by negotiated ALPN.
 	if (protocol) yaml += `protocol: ${protocol}\n`;
+	// host-manager sends a route without mTLS PROXY v2 only when every socket on it declares this, and then
+	// to all of them, so only a socket that decodes v2 may declare it.
+	if (proxyProtocolV2) yaml += `proxyProtocolV2: true\n`;
 	// Whether the mirrored port verifies client certificates: a fronting proxy that
 	// terminates TLS should request client certs (mtlsRequired: reject when absent)
-	// and forward the verified chain via PROXY v2 TLVs. Only advertised when the
-	// mirror can actually decode that header (mtlsForwarding=false for the uWS
-	// mirror, which speaks X-Forwarded-For and has no PROXY parsing).
-	if (mtlsForwarding && secureServer.verifiesClientCerts) {
+	// and forward the verified chain via PROXY v2 TLVs.
+	if (secureServer.verifiesClientCerts) {
 		yaml += `mtls: true\n`;
 		if (secureServer.mtlsRequired) yaml += `mtlsRequired: true\n`;
 	}
@@ -535,6 +572,11 @@ export function registerServer(server, port, checkPort = true) {
 		if (lastServer === server) throw new Error(`Can not register the same server twice for the same port ${port}`);
 		if (checkPort && Boolean(lastServer.sessionIdContext) !== Boolean(server.sessionIdContext) && +port)
 			throw new Error(`Can not mix secure HTTPS and insecure HTTP on the same port ${port}`);
+		if (httpServers[port]?.udsMirrorUwsConfig?.servedBy === 'uws') {
+			harperLogger.warn(
+				`A server registered on port ${port} ('${getComponentName()}') is not reached through its uWS-served Unix domain sockets. Restart to serve them with Node.`
+			);
+		}
 		lastServer.off('unhandled', defaultNotFound);
 		lastServer.on('unhandled', (request, response) => {
 			// fastify can't clean up properly, and as soon as we have received a fastify request, must mark our mode
@@ -589,7 +631,7 @@ export function httpServer(listener, options) {
 		if (typeof listener === 'function') {
 			const entry = {
 				listener,
-				port: options?.port || port,
+				port,
 				name: options?.name ?? getComponentName(),
 				before: options?.before,
 				after: options?.after,
@@ -601,7 +643,7 @@ export function httpServer(listener, options) {
 			// On Bun, store non-function listeners (e.g. Fastify's http.Server) for fallback delegation
 			registerFallbackServer(port, listener);
 		} else if ((httpServers[port] as any)?.uws) {
-			// uWS HTTP path (#914, HARPER_UWS_HTTP): the port is backed by uWebSockets.js, not a Node
+			// uWS HTTP path (#914, HARPER_UWS_HTTP): the port is backed by uWS, not a Node
 			// http server, so a raw non-function listener (e.g. Fastify's http.Server via
 			// server.http(fastify.server)) must NOT go through registerServer() — that would put it in
 			// SERVERS and threadServer would bind a Node http server competing with uWS on the same TCP
@@ -726,24 +768,29 @@ const STAGED_ENTITY_HEADERS = [
 	'accept-ranges',
 ];
 
+/** The status, headers and body that answer an error raised before any header was sent. */
+function errorBeforeHeaders(error: any): { status: number; headers: Record<string, any>; body: string } {
+	const status = errorStatus(error) ?? 500;
+	// the body is ours, so a length the error declared for another one would leave the client waiting
+	const declared = toWriteHeadHeaders(error?.headers);
+	const headers = {};
+	for (const name in declared) if (name.toLowerCase() !== 'content-length') headers[name] = declared[name];
+	// Only a message written for clients is sent; others (a blob or filesystem error) can name a path.
+	// The class name stays: it is the public error code.
+	const body =
+		(error?.expose ?? error instanceof ClientError)
+			? errorToString(error)
+			: `${error?.constructor?.name ?? 'Error'}: ${STATUS_CODES[status]}`;
+	return { status, headers, body };
+}
+
 function answerBeforeHeaders(nodeResponse: any, error: any): boolean {
-	const declaredStatus = errorStatus(error);
-	const status = declaredStatus ?? 500;
 	try {
+		const { status, headers, body } = errorBeforeHeaders(error);
 		for (const name of STAGED_ENTITY_HEADERS) nodeResponse.removeHeader(name);
 		nodeResponse.setHeader('Cache-Control', 'no-store');
-		// the body is ours, so a length the error declared for another one would leave the client waiting
-		const declared = toWriteHeadHeaders(error?.headers);
-		const headers = {};
-		for (const name in declared) if (name.toLowerCase() !== 'content-length') headers[name] = declared[name];
 		nodeResponse.writeHead(status, headers);
-		// Only a message written for clients is sent; others (a blob or filesystem error) can name a path.
-		// The class name stays: it is the public error code.
-		nodeResponse.end(
-			(error?.expose ?? error instanceof ClientError)
-				? errorToString(error)
-				: `${error?.constructor?.name ?? 'Error'}: ${STATUS_CODES[status]}`
-		);
+		nodeResponse.end(body);
 		return true;
 	} catch {
 		return false;
@@ -863,15 +910,23 @@ function getHTTPServer(port: number, secure: boolean, options: ServerOptions) {
 	claimPortForThreadType(port, options);
 	const threadType = options?.threadType;
 	const { mtls: isMtls, usageType } = options || {};
+	if (usageType === 'replication') {
+		replicationPorts.add(String(port));
+		if (httpServers[port]?.udsMirrorUwsConfig?.servedBy === 'uws') {
+			harperLogger.warn(
+				`A replication listener registered on port ${port} is not reached through its uWS-served Unix domain sockets. Restart to serve them with Node.`
+			);
+		}
+	}
 	const isOperationsServer = usageType === 'operations-api';
 	setPortServerMap(port, { protocol_name: secure ? 'HTTPS' : 'HTTP', name: getComponentName() });
 	if (!httpServers[port]) {
 		// TODO: These should all come from httpOptions or operationsApiOptions
 		const serverPrefix = isOperationsServer ? 'operationsApi_network' : (usageType ?? 'http');
 		// uWS plaintext-HTTP path (#914, HARPER_UWS_HTTP): back a non-secure TCP HTTP port with
-		// uWebSockets.js directly instead of a Node http server. This is the flag used to run the
+		// uWS directly instead of a Node http server. This is the flag used to run the
 		// integration suite through uWS (no symphony/UDS needed). WebSocket upgrades are wired on this
-		// path via onWebSocket's uWS branch; it's opt-in and separate from HARPER_UWS_UDS.
+		// path via onWebSocket's uWS branch; it's opt-in and separate from the UDS mirrors (http.domainSocketServer).
 		const lastColon = String(port).lastIndexOf(':');
 		const uwsPort = lastColon > 0 ? +String(port).slice(lastColon + 1) : +port;
 		if (
@@ -879,7 +934,8 @@ function getHTTPServer(port: number, secure: boolean, options: ServerOptions) {
 			!secure &&
 			!isOperationsServer &&
 			!String(port).includes('/') &&
-			!Number.isNaN(uwsPort)
+			!Number.isNaN(uwsPort) &&
+			uwsUsable()
 		) {
 			uwsServeConfigs[port] = {
 				port: uwsPort,
@@ -891,6 +947,7 @@ function getHTTPServer(port: number, secure: boolean, options: ServerOptions) {
 					env.get(serverPrefix + '_requestQueueLimit'),
 					env.get(terms.CONFIG_PARAMS.HTTP_READREQUESTQUEUELIMIT)
 				),
+				uploadStallTimeout: env.get(serverPrefix + '_timeout'),
 			};
 			// Marker so the httpServers guard is satisfied and the caller has a truthy handle; the
 			// actual listen happens in threadServer.js from uwsServeConfigs. onWebSocket() detects
@@ -1165,11 +1222,34 @@ function getHTTPServer(port: number, secure: boolean, options: ServerOptions) {
 			const yamlPath = join(socketsDir, `${socketName}.yaml`);
 			if (threadType) claimListener(udsPath, threadType);
 
-			if (process.env.HARPER_UWS_UDS) {
-				// uWS backend (#914): serve the UDS mirror with uWebSockets.js instead of a Node http
-				// server. threadServer.js consumes uwsServeConfigs and calls createUwsServer(). uWS does
-				// not parse the PROXY protocol, so symphony must use sourceAddressHeader: 'xForwardedFor'
-				// for this socket (the same mode it uses for the Bun path).
+			// Built for every mirror: it serves the socket when uWS is not chosen, and is what a uWS mirror
+			// falls back to when the uWS one cannot be served (see threadServer.ts's listenOnUwsServer).
+			const udsServer = createServer(
+				{
+					keepAliveTimeout,
+					headersTimeout,
+					requestTimeout,
+					highWaterMark: 128 * 1024,
+					...socketOptionDefaults,
+					maxHeaderSize: env.get(terms.CONFIG_PARAMS.HTTP_MAXHEADERSIZE),
+				},
+				queuedRequestHandler
+			);
+
+			udsServer.isPerThreadSocket = true;
+			// Mirror the secure server's mTLS config so a client cert forwarded by the
+			// fronting proxy (PROXY v2 TLVs) authenticates exactly like one this worker
+			// terminated itself.
+			udsServer.verifiesClientCerts = server.verifiesClientCerts;
+			udsServer.mtlsRequired = server.mtlsRequired;
+			if (mtls) udsServer.mtlsConfig = mtls;
+			enableProxyProtocol(udsServer);
+			// Let onWebSocket() attach its 'upgrade' dispatch to this mirror too — a Node
+			// HTTP server with no 'upgrade' listener destroys upgrade sockets with no
+			// response and no log.
+			server.udsMirror = udsServer;
+			if (servesDomainSocketWithUws(usageType)) {
+				// threadServer.ts binds this with createUwsServer(), or binds udsServer in its place
 				uwsServeConfigs[udsPath] = {
 					socketPath: udsPath,
 					secure: true,
@@ -1179,40 +1259,28 @@ function getHTTPServer(port: number, secure: boolean, options: ServerOptions) {
 						env.get(serverPrefix + '_requestQueueLimit'),
 						env.get(terms.CONFIG_PARAMS.HTTP_READREQUESTQUEUELIMIT)
 					),
+					// the client, its TLS facts and certificate come in the PROXY header, as on the Node mirror
+					proxyProtocol: true,
+					mtlsConfig: udsServer.mtlsConfig,
+					// as the Node mirror applies them (Node resolved their defaults); uWS then bounds a paused
+					// upload by requestTimeout, so the adapter's own stall timer stays off
+					keepAliveTimeout: udsServer.keepAliveTimeout,
+					headersTimeout: udsServer.headersTimeout,
+					requestTimeout: udsServer.requestTimeout,
+					uploadStallTimeout: 0,
+					// the Node mirror sets no ceiling of its own; the per-request limit is http.maxRequestBodySize
+					maxBodyBytes: Number.MAX_SAFE_INTEGER,
+					wsMaxPayload: 100 * 1024 * 1024,
+					chainPort: port,
+					fallbackServer: udsServer,
 				};
 				// Let onWebSocket() install its wsHandler on this mirror too
 				server.udsMirrorUwsConfig = uwsServeConfigs[udsPath];
-			} else {
-				// Create a plain HTTP server (no TLS) with the same request handler
-				const udsServer = createServer(
-					{
-						keepAliveTimeout,
-						headersTimeout,
-						requestTimeout,
-						highWaterMark: 128 * 1024,
-						...socketOptionDefaults,
-						maxHeaderSize: env.get(terms.CONFIG_PARAMS.HTTP_MAXHEADERSIZE),
-					},
-					queuedRequestHandler
-				);
-
-				udsServer.isPerThreadSocket = true;
-				// Mirror the secure server's mTLS config so a client cert forwarded by the
-				// fronting proxy (PROXY v2 TLVs) authenticates exactly like one this worker
-				// terminated itself.
-				udsServer.verifiesClientCerts = server.verifiesClientCerts;
-				udsServer.mtlsRequired = server.mtlsRequired;
-				if (mtls) udsServer.mtlsConfig = mtls;
-				enableProxyProtocol(udsServer);
-				SERVERS[udsPath] = udsServer;
-				// Let onWebSocket() attach its 'upgrade' dispatch to this mirror too — a Node
-				// HTTP server with no 'upgrade' listener destroys upgrade sockets with no
-				// response and no log.
-				server.udsMirror = udsServer;
-			}
+			} else SERVERS[udsPath] = udsServer;
 			registerUdsCleanupPaths(udsPath, yamlPath);
 
-			const writeMetadata = () => writeUdsMetadata(yamlPath, port, server, undefined, !process.env.HARPER_UWS_UDS);
+			// both servers decode PROXY v2 there, client certificates included
+			const writeMetadata = () => writeUdsMetadata(yamlPath, port, server, undefined, undefined, true);
 			publishUdsMetadata(udsPath, options.SNICallback.ready, server, writeMetadata);
 
 			// Optional cleartext HTTP/2 mirror (spike: HARPER_H2C_UDS=1). A separate socket
@@ -1245,7 +1313,7 @@ function getHTTPServer(port: number, secure: boolean, options: ServerOptions) {
 				SERVERS[udsPathH2] = h2Front;
 				registerUdsCleanupPaths(udsPathH2, yamlPathH2);
 
-				const writeMetadataH2 = () => writeUdsMetadata(yamlPathH2, port, server, 'h2');
+				const writeMetadataH2 = () => writeUdsMetadata(yamlPathH2, port, server, 'h2', undefined, true);
 				publishUdsMetadata(udsPathH2, options.SNICallback.ready, server, writeMetadataH2);
 			}
 		}
@@ -1288,14 +1356,16 @@ export function makeUwsHandler(
 			// headers must be (re-)applied on whichever Headers object actually gets returned.
 			const fastify = fastifyInstances[port];
 			if (fastify) {
-				const injectResult = await injectToFastify(fastify, {
-					method: request.method,
-					url: request.url,
-					headers: request.headers.asObject,
-					body: request.body, // stream; inject() consumes it as the payload
-					user: request.user,
-					ip: isOperationsServer ? request.ip : undefined,
-				});
+				const injectResult = await injectWithBaseRequest(request, () =>
+					injectToFastify(fastify, {
+						method: request.method,
+						url: request.url,
+						headers: request.headers.asObject,
+						body: request.body, // stream; inject() consumes it as the payload
+						ip: isOperationsServer ? request.ip : undefined,
+						remoteAddress: request.ip,
+					})
+				);
 				const respHeaders = new Headers();
 				for (const [k, v] of Object.entries(injectResult.headers)) {
 					if (v == null) continue;
@@ -1349,20 +1419,38 @@ export function makeUwsHandler(
 		recordActionBinary(status < 400, 'success', request.handlerPath, request.method);
 		if (checkAnalyticsEnabled()) recordActionBinary(1, 'response_' + status, request.handlerPath, request.method);
 		logHttpRequest(request, status, requestId, executionTime);
-		// Static handlers (the only handlesHeaders producers) return a `send` SendStream that writes
-		// its own headers/body to a Node ServerResponse via .pipe(). uWS has no such object, and a
-		// SendStream doesn't start until piped, so streaming it directly hangs (headers never flush).
-		// Pipe it into a Writable shim that captures the headers and buffers the file, mirroring the
-		// Bun path. Non-handlesHeaders bodies keep streaming through normalizeUwsBody.
+		// Static handlers (the only handlesHeaders producers) return a `send` SendStream, which writes its
+		// own head and body to a Node ServerResponse and starts only once piped to one.
 		if (response.handlesHeaders && response.body && typeof response.body.pipe === 'function') {
 			// send() may return 304 (conditional GET) or 206/416 (Range) — honor the status it set.
-			const sent = await bufferSendStream(response.body, headers, status, request.signal);
-			return { status: sent.status, headers, handlesHeaders: true, body: sent.body };
+			const sent = await startSendStream(response.body, headers, status, request.signal);
+			return {
+				status: sent.status,
+				headers,
+				handlesHeaders: true,
+				body: sent.body,
+				contentLength: sent.contentLength,
+			};
 		}
 		let body = response.body;
-		if (body == null) body = null;
+		// framed with its length when the blob knows it, as the Node mirror does
+		const contentLength = body instanceof Blob && body.size > 0 ? body.size : undefined;
+		if (contentLength !== undefined && request.method === 'HEAD') headers.set('content-length', String(contentLength));
+		if (body instanceof Blob && contentLength === undefined && request.method !== 'HEAD') {
+			try {
+				body = await startBlobStream(body, request);
+			} catch (error) {
+				if (request.isAborted) throw error;
+				// answered as the Node mirror's pipeBeforeHeaders answers it
+				const answer = errorBeforeHeaders(error);
+				for (const name of STAGED_ENTITY_HEADERS) headers.delete(name);
+				headers.set('cache-control', 'no-store');
+				for (const name in answer.headers) headers.set(name, answer.headers[name]);
+				return { status: answer.status, headers, body: answer.body };
+			}
+		} else if (body == null) body = null;
 		else if (!isFinalUwsBody(body)) body = await normalizeUwsBody(body, request);
-		return { status, headers, handlesHeaders: response.handlesHeaders, body };
+		return { status, headers, handlesHeaders: response.handlesHeaders, body, contentLength };
 	};
 	const rejectionHeaders = readRejectionHeaders(isOperationsServer);
 	return throttleRequests(
@@ -1384,31 +1472,22 @@ export function makeUwsHandler(
 }
 
 /**
- * Drive a `send` SendStream to completion against a Writable shim, capturing the headers it writes
- * (setHeader/writeHead) onto `headers` and the status it sets (statusCode/writeHead) and buffering
- * the file body. `send` targets an http.ServerResponse (setHeader/writeHead/statusCode/finished);
- * uWS has none, so we adapt — mirrors the Bun fetchHandler's SendStream path. The captured status
- * carries send's conditional-GET (304) and Range (206/416) results. Buffering is fine for static
- * assets and keeps Content-Length set. `defaultStatus` is used when send sets none.
+ * Start a `send` SendStream against a ServerResponse stand-in and resolve once it has settled its
+ * head: the status (send's 304, 206 and 416 included) and the headers it set, which it writes onto
+ * `headers`. The file then streams through the returned body with backpressure, with its
+ * Content-Length; a response send ends without streaming a file (304, HEAD, a redirect) resolves
+ * with what it wrote. A failure before then (send's 404 and 416 among them) resolves with the error
+ * response the Node mirror writes for it.
  */
-function bufferSendStream(
-	body: any,
+function startSendStream(
+	sendStream: any,
 	headers: Headers,
 	defaultStatus: number,
 	signal?: AbortSignal
-): Promise<{ body: Buffer; status: number }> {
+): Promise<{ status: number; body: Readable | Buffer | null; contentLength?: number }> {
 	return new Promise((resolve, reject) => {
-		const chunks: Buffer[] = [];
-		const dest: any = new Writable({
-			write(chunk, _encoding, callback) {
-				chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-				callback();
-			},
-			final(callback) {
-				callback();
-				resolve({ body: Buffer.concat(chunks), status: dest.statusCode || defaultStatus });
-			},
-		});
+		// a file stream's chunks are 64 KiB; a smaller highWaterMark would stall the pipe once per chunk
+		const dest: any = new PassThrough({ highWaterMark: 64 * 1024 });
 		Object.assign(dest, {
 			setHeader: (n: string, v: any) => headers.set(n, v),
 			getHeader: (n: string) => headers.get(n),
@@ -1425,18 +1504,67 @@ function bufferSendStream(
 			// the read stream before data flows; keep it false so it waits for the 'finish' event.
 			finished: false,
 		});
+		// streamResponse() takes over its errors, but one can come first
+		dest.on('error', () => {});
+		// What send ends without a file (a redirect page; nothing for 304 or HEAD) is the whole body. It is
+		// taken here: through the PassThrough, a body past its highWaterMark would hold 'finish' for a reader.
+		let fileStarted = false;
+		let bodyWithoutFile: Buffer | null = null;
+		const endDest = dest.end;
+		dest.end = function (chunk?: any, encoding?: any, callback?: any) {
+			if (fileStarted || chunk == null || typeof chunk === 'function')
+				return endDest.call(this, chunk, encoding, callback);
+			bodyWithoutFile = Buffer.isBuffer(chunk)
+				? chunk
+				: Buffer.from(chunk, typeof encoding === 'string' ? encoding : 'utf8');
+			return endDest.call(this, typeof encoding === 'function' ? encoding : callback);
+		};
+		let settled = false;
 		const onAbort = () => {
-			body.destroy?.();
-			dest.destroy?.();
+			settled = true;
+			sendStream.destroy?.();
+			dest.destroy();
 			reject(new Error('client aborted'));
+		};
+		const settle = (streaming: boolean) => {
+			if (settled) return;
+			settled = true;
+			signal?.removeEventListener('abort', onAbort);
+			const status = dest.statusCode || defaultStatus;
+			if (!streaming) return resolve({ status, body: bodyWithoutFile ?? dest.read() });
+			const length = Number(headers.get('content-length'));
+			resolve({ status, body: dest, contentLength: Number.isSafeInteger(length) && length >= 0 ? length : undefined });
 		};
 		if (signal) {
 			if (signal.aborted) return onAbort();
 			signal.addEventListener('abort', onAbort, { once: true });
 		}
-		body.on('error', reject);
-		dest.on('error', reject);
-		body.pipe(dest);
+		sendStream.once('stream', (fileStream: Readable) => {
+			fileStarted = true;
+			// the response stopped reading (the client left, or the transfer failed): close the file
+			if (dest.destroyed) return fileStream.destroy();
+			dest.once('close', () => fileStream.destroy());
+			// settled once the file is open, so failing to open it is still an error response
+			fileStream.once('ready', () => settle(true));
+		});
+		dest.once('finish', () => settle(false));
+		sendStream.on('error', (error: Error) => {
+			if (settled) return dest.destroy(error);
+			settled = true;
+			signal?.removeEventListener('abort', onAbort);
+			// answered as the Node mirror answers it (answerBeforeHeaders): send's 404 and 416 with no path
+			// in the message, and the 416's Content-Range
+			try {
+				const answer = errorBeforeHeaders(error);
+				for (const name of STAGED_ENTITY_HEADERS) headers.delete(name);
+				headers.set('cache-control', 'no-store');
+				for (const name in answer.headers) headers.set(name, answer.headers[name]);
+				resolve({ status: answer.status, body: Buffer.from(answer.body) });
+			} catch {
+				reject(new Error('Internal Server Error'));
+			}
+		});
+		sendStream.pipe(dest);
 	});
 }
 
@@ -1446,7 +1574,7 @@ function isFinalUwsBody(body: unknown): body is string | Uint8Array {
 
 /**
  * uWS: normalize a Harper response body into what the adapter can serialize. Finite bodies collapse
- * to a string/Buffer; a Node stream or async-iterable is returned as a Readable so writeResponse can
+ * to a string/Buffer; a Blob, Node stream or async-iterable is returned as a Readable so writeResponse can
  * stream it incrementally (buffering an SSE/event-stream body here would never return). A client
  * disconnect stops the collapse of a sync iterable.
  */
@@ -1456,7 +1584,7 @@ async function normalizeUwsBody(
 ): Promise<string | Buffer | Uint8Array | Readable | null> {
 	if (body == null) return null;
 	if (isFinalUwsBody(body)) return body;
-	if (body instanceof Blob) return Buffer.from(await body.arrayBuffer());
+	if (body instanceof Blob) return Readable.fromWeb(body.stream() as any);
 	if (typeof body.then === 'function') return normalizeUwsBody(await body, request);
 	// Already a Node stream — stream it as-is (re-wrapping in Readable.from breaks destroy propagation).
 	if (typeof body.pipe === 'function') return body;
@@ -1472,6 +1600,37 @@ async function normalizeUwsBody(
 		return Buffer.concat(chunks);
 	}
 	return String(body);
+}
+
+/**
+ * A Blob of unknown size (one still being written) can fail before its first byte, which still has a status
+ * to answer with, as the Node mirror's pipeBeforeHeaders does; so its first chunk is read before the head.
+ */
+async function startBlobStream(blob: Blob, request: { readonly isAborted: boolean }): Promise<Readable> {
+	const reader = blob.stream().getReader();
+	// cancelling releases the blob's file; it settles at once on a stream that already ended or failed
+	const cancel = (reason?: unknown) => reader.cancel(reason).catch(() => {});
+	let next: Promise<ReadableStreamReadResult<Uint8Array>> | undefined = reader.read();
+	await next;
+	if (request.isAborted) {
+		cancel();
+		throw new Error('client aborted');
+	}
+	return new Readable({
+		async read() {
+			try {
+				const chunk = await (next ?? reader.read());
+				next = undefined;
+				this.push(chunk.done ? null : chunk.value);
+			} catch (error) {
+				this.destroy(error);
+			}
+		},
+		destroy(error, callback) {
+			cancel(error);
+			callback(error);
+		},
+	});
 }
 
 /**
@@ -1703,6 +1862,23 @@ function getBunHTTPServer(port: number, secure: boolean, options: ServerOptions)
  * method to send the request through its internal router without needing a real socket.
  */
 let fastifyInstances: Record<string | number, any> = {};
+/**
+ * Whether a request the port's chain leaves unhandled cascades to a server registered with
+ * server.http(server) (a legacy Fastify app's included). The Node mirror cascades through 'unhandled'; the
+ * uWS one has no counterpart, and its Fastify inject() buffers finite replies whole.
+ */
+export function hasCascadedServer(port: number | string): boolean {
+	return Boolean(SERVERS[port]?.lastServer);
+}
+
+// Ports a replication listener registered on, whichever registration built the port's server
+const replicationPorts = new Set<string>();
+
+/** Replication reads its connection's Node socket (its certificate's authorizationError, unref()). */
+export function hasReplicationListener(port: number | string): boolean {
+	return replicationPorts.has(String(port));
+}
+
 export function registerFastifyInstance(port: string | number, instance: any) {
 	fastifyInstances[port] = instance;
 }
@@ -1715,12 +1891,12 @@ const INTERNAL_USER_HEADER = 'x-harper-internal-pre-auth-user';
 /**
  * Run a request through a Fastify instance via inject() — its internal router, no socket needed.
  * Shared by the Bun and uWS fallback-delegation paths. Strips any forged pre-auth header from the
- * client and, when Harper's auth middleware resolved a user without credentials (e.g. AUTHORIZE_LOCAL
- * for loopback in dev), forwards it so Fastify can skip its own auth — only when no Authorization
- * header was supplied, otherwise Fastify's Passport validates the credentials normally.
- * `payloadAsStream` makes inject() resolve as soon as the response headers are written and exposes
- * the body as a Readable, so a long-lived SSE response (the MCP server-push GET) streams instead of
- * buffering forever.
+ * client. Under Bun, when Harper's auth middleware resolved a user without credentials (e.g.
+ * AUTHORIZE_LOCAL for loopback in dev), it is forwarded in that header so Fastify can skip its own
+ * auth — only when no Authorization header was supplied; the uWS path passes Harper's request instead
+ * (injectWithBaseRequest). `payloadAsStream` makes inject() resolve as soon as the response headers
+ * are written and exposes the body as a Readable, so a long-lived SSE response (the MCP server-push
+ * GET) streams instead of buffering forever.
  */
 function injectToFastify(
 	fastify: any,
@@ -1731,6 +1907,7 @@ function injectToFastify(
 		body?: Buffer | Readable;
 		user?: any;
 		ip?: string;
+		remoteAddress?: string;
 	}
 ) {
 	const headers: Record<string, any> = {};
@@ -1747,7 +1924,14 @@ function injectToFastify(
 	if (req.user && !headers['authorization']) {
 		headers[INTERNAL_USER_HEADER] = JSON.stringify(req.user);
 	}
-	return fastify.inject({ method: req.method, url: req.url, headers, payload: req.body, payloadAsStream: true });
+	return fastify.inject({
+		method: req.method,
+		url: req.url,
+		headers,
+		payload: req.body,
+		payloadAsStream: true,
+		remoteAddress: req.remoteAddress || undefined,
+	});
 }
 
 export async function bunDelegateToNodeServer(
@@ -1840,7 +2024,6 @@ const resolvedChainDescriptions: Record<string, Record<string, SerializedRoute[]
 	websocket: {},
 };
 
-// Preserve the original port type because route selection uses strict equality.
 const builtChainPorts: Record<string, Map<string, number | string>> = {
 	http: new Map(),
 	upgrade: new Map(),
@@ -1961,28 +2144,40 @@ Object.defineProperty(IncomingMessage.prototype, 'upgrade', {
 const upgradeListeners = [],
 	upgradeChains = {};
 
-// uWS-served listeners (HARPER_UWS_HTTP ports, HARPER_UWS_UDS mirrors) accept WebSocket
-// handshakes natively in app.ws() — the Node 'upgrade' event never fires there, so
-// server.upgrade() middleware cannot run pre-handshake (auth still runs in the WS
-// connection chain, matching the Node path's upgrade-then-authorize order). Warn instead
-// of silently skipping the middleware. The default handler onWebSocket() registers is
-// exempt: its job (ws.handleUpgrade) is what uWS performs natively.
-function warnIfUpgradeMiddlewareUnreachable(listener: UpgradeListener, port: number | string) {
-	if ((listener as any).isDefaultWsUpgrade) return;
-	const server: any = httpServers[port];
-	if (server?.uws || server?.udsMirrorUwsConfig) {
-		harperLogger.warn(
-			`Upgrade middleware ('${getComponentName()}') is not applied on uWS-served listeners for port ${port}; uWS accepts WebSocket handshakes natively, so pre-handshake upgrade middleware only runs on Node-served listeners.`
-		);
+/**
+ * Whether `port` has upgrade middleware besides Harper's own WebSocket upgrade. uWS completes a
+ * handshake natively, before any such middleware could run or take the socket over, so a mirror of
+ * such a port is served by Node (threadServer.ts's listenOnUwsServer).
+ */
+export function hasUpgradeMiddleware(port: number | string): boolean {
+	return upgradeListeners.some(
+		// chains are kept by object key, so a registration under '9443' runs on port 9443 too
+		(entry) =>
+			(String(entry.port) === String(port) || entry.port === 'all') && !(entry.listener as any).isDefaultWsUpgrade
+	);
+}
+
+/**
+ * Middleware registered for a listener uWS already serves (a HARPER_UWS_HTTP port, or a mirror bound
+ * with uWS before the middleware arrived) never runs; say so instead of skipping it silently.
+ */
+function warnIfUpgradeMiddlewareUnreachable(name: string, port: number | string) {
+	for (const serverPort of port === 'all' ? Object.keys(httpServers) : [port]) {
+		const server: any = httpServers[serverPort];
+		if (server?.uws || server?.udsMirrorUwsConfig?.servedBy === 'uws') {
+			harperLogger.warn(
+				`Upgrade middleware ('${name}') is not applied on uWS-served listeners for port ${serverPort}; uWS accepts WebSocket handshakes natively, so pre-handshake upgrade middleware only runs on Node-served listeners. Restart to serve this port's Unix domain sockets with Node.`
+			);
+		}
 	}
 }
 
 function onUpgrade(listener: UpgradeListener, options: UpgradeOptions) {
 	for (const { port } of getPorts(options)) {
-		warnIfUpgradeMiddlewareUnreachable(listener, port);
+		if (!(listener as any).isDefaultWsUpgrade) warnIfUpgradeMiddlewareUnreachable(getComponentName(), port);
 		const entry = {
 			listener,
-			port: options?.port || port,
+			port,
 			name: options?.name ?? getComponentName(),
 			before: options?.before,
 			after: options?.after,
@@ -2007,10 +2202,41 @@ type OnWebSocketOptions = {
 	after?: string;
 	urlPath?: string;
 	host?: string;
+	subProtocol?: string | readonly string[];
 };
 const websocketListeners = [],
 	websocketChains = {};
+// A uWS-served port's WebSockets, which no ws server tracks
+const uwsWebSockets = new Set<any>();
+let uwsWebSocketsClosing = false;
+const uwsListenerWebSockets = new WeakMap<object, { open: Set<any>; closed?: PromiseWithResolvers<void> }>();
+/** Settles once the listener serving `cfg` has no WebSocket open, as a Node server's close() waits for its upgraded sockets. */
+export function whenUwsWebSocketsClosed(cfg: object): Promise<void> {
+	const listener = uwsListenerWebSockets.get(cfg);
+	if (!listener?.open.size) return Promise.resolve();
+	listener.closed ??= Promise.withResolvers<void>();
+	return listener.closed.promise;
+}
+// one set per port, shared by the Node server and the uWS serve configs of the port and its UDS mirror; keyed
+// as the servers and chains are, so 9926 and '9926' are one port. A chain also runs the handlers registered on
+// 'all', so every port's set holds their tokens too
+const webSocketProtocolsByPort = new Map<string, Set<string>>();
+function webSocketProtocols(port: number | string): Set<string> {
+	const key = String(port);
+	let protocols = webSocketProtocolsByPort.get(key);
+	if (!protocols) {
+		protocols = new Set(key === 'all' ? undefined : webSocketProtocolsByPort.get('all'));
+		webSocketProtocolsByPort.set(key, protocols);
+	}
+	return protocols;
+}
+function registerWebSocketProtocols(port: number | string, tokens: readonly string[]) {
+	for (const token of tokens) webSocketProtocols(port).add(token);
+	if (String(port) !== 'all') return;
+	for (const protocols of webSocketProtocolsByPort.values()) for (const token of tokens) protocols.add(token);
+}
 export function hasOpenWebSockets(): boolean {
+	if (uwsWebSockets.size > 0) return true;
 	for (const port in websocketServers) {
 		if (websocketServers[port].clients.size > 0) return true;
 	}
@@ -2021,6 +2247,11 @@ export function closeWebSockets() {
 	for (const port in websocketServers) {
 		closed.push(new Promise<void>((resolve) => websocketServers[port].close(() => resolve()))); // an upgrade still arriving gets a 503
 		for (const ws of websocketServers[port].clients) ws.close(1001, 'Server shutting down');
+	}
+	uwsWebSocketsClosing = true;
+	for (const ws of uwsWebSockets) {
+		closed.push(new Promise<void>((resolve) => ws.once('close', () => resolve())));
+		ws.close(1001, 'Server shutting down');
 	}
 	return Promise.all(closed);
 }
@@ -2033,6 +2264,7 @@ export function closeWebSockets() {
  */
 function onWebSocket(listener: (ws: WebSocket) => void, options: OnWebSocketOptions) {
 	const servers = [];
+	const subProtocols = registeredProtocolTokens(options?.subProtocol);
 
 	for (const { port, secure } of getPorts(options)) {
 		setPortServerMap(port, {
@@ -2041,21 +2273,36 @@ function onWebSocket(listener: (ws: WebSocket) => void, options: OnWebSocketOpti
 		});
 
 		const server = getHTTPServer(port, secure, options);
+		const protocols = webSocketProtocols(port);
 
 		const installUwsWsHandler = (cfg: any) => {
 			if (!cfg || cfg.wsHandler) return;
-			// Registration-order complement to warnIfUpgradeMiddlewareUnreachable(): middleware
-			// registered before this uWS transport existed is equally unreachable.
-			for (const entry of upgradeListeners) {
-				if (entry.port == port && !(entry.listener as any).isDefaultWsUpgrade) {
-					harperLogger.warn(
-						`Upgrade middleware ('${entry.name}') is not applied on uWS-served listeners for port ${port}; uWS accepts WebSocket handshakes natively, so pre-handshake upgrade middleware only runs on Node-served listeners.`
-					);
+			cfg.wsProtocols = protocols;
+			// middleware registered before this HARPER_UWS_HTTP port existed is equally unreachable (a mirror
+			// of a port with middleware is served by Node instead)
+			if (!cfg.fallbackServer) {
+				for (const entry of upgradeListeners) {
+					if (entry.port == port && !(entry.listener as any).isDefaultWsUpgrade) {
+						warnIfUpgradeMiddlewareUnreachable(entry.name, port);
+					}
 				}
 			}
 			// Honor a configured WebSocket maxPayload on the uWS transport too (else it defaults to 100 MiB).
 			if (options.maxPayload != null) cfg.wsMaxPayload = options.maxPayload;
 			cfg.wsHandler = (ws: any, upgrade: any) => {
+				// after closeWebSockets(), where a ws server answers an upgrade 503, uWS has already sent 101
+				if (uwsWebSocketsClosing) return ws.close(1001, 'Server shutting down');
+				uwsWebSockets.add(ws);
+				let listener = uwsListenerWebSockets.get(cfg);
+				if (!listener) uwsListenerWebSockets.set(cfg, (listener = { open: new Set() }));
+				listener.open.add(ws);
+				ws.once('close', () => {
+					uwsWebSockets.delete(ws);
+					listener.open.delete(ws);
+					if (listener.open.size > 0) return;
+					listener.closed?.resolve();
+					listener.closed = undefined;
+				});
 				try {
 					// UwsRequest.signal falls back to a controller nothing can fire. Wire a real one, the
 					// same way uwsServer.ts's HTTP path wires res.onAborted.
@@ -2072,8 +2319,11 @@ function onWebSocket(listener: (ws: WebSocket) => void, options: OnWebSocketOpti
 						secure,
 						ip: upgrade.ip,
 						signal: ac.signal,
+						socket: upgrade.socket,
+						mtlsConfig: cfg.mtlsConfig,
 					});
 					request.isWebSocket = true;
+					request.webSocketProtocol = upgrade.protocol;
 					if (isolatedApplicationUnavailable(request, options.usageType === 'operations-api')) {
 						return ws.close(1013, 'Try again later');
 					}
@@ -2087,7 +2337,7 @@ function onWebSocket(listener: (ws: WebSocket) => void, options: OnWebSocketOpti
 				}
 			};
 		};
-		// A uWS-served UDS mirror (HARPER_UWS_UDS) needs the wsHandler regardless of whether the
+		// A uWS-served UDS mirror needs the wsHandler regardless of whether the
 		// port itself is uWS- or Node-backed.
 		installUwsWsHandler((server as any)?.udsMirrorUwsConfig);
 		if ((server as any)?.uws) {
@@ -2095,7 +2345,9 @@ function onWebSocket(listener: (ws: WebSocket) => void, options: OnWebSocketOpti
 			// native app.ws() rather than the Node ws.WebSocketServer + server 'upgrade' event. We wire a
 			// wsHandler into the shared uwsServeConfig; createUwsServer registers app.ws() when it listens.
 			installUwsWsHandler(uwsServeConfigs[port]);
-		} else if (!websocketServers[port]) {
+		} else if (String(port) !== 'all' && !websocketServers[port]) {
+			// not for 'all', which never binds: its default upgrade would take over the handshakes of the ports
+			// registered after it, and each port's own server already runs the 'all' handlers in its chain
 			const WebSocketServerForPort = isBun
 				? (bunWebSocketServer ??= loadNativePackage('ws', 'index.js').WebSocketServer)
 				: WebSocketServer;
@@ -2103,12 +2355,15 @@ function onWebSocket(listener: (ws: WebSocket) => void, options: OnWebSocketOpti
 				noServer: true,
 				// TODO: this should be a global config and not per ws listener
 				maxPayload: options.maxPayload ?? 100 * 1024 * 1024, // The ws library has a default of 100MB
+				// called only for an offer; without it ws answers the first offered token
+				handleProtocols: (offered: Set<string>) => selectProtocol(offered, protocols) ?? false,
 			});
 
 			websocketServers[port].on('connection', (ws, incomingMessage) => {
 				try {
 					const request = new Request(incomingMessage);
 					request.isWebSocket = true;
+					if (protocols.has(ws.protocol)) request.webSocketProtocol = ws.protocol;
 					if (isolatedApplicationUnavailable(request, options.usageType === 'operations-api')) {
 						return ws.close(1013, 'Try again later');
 					}
@@ -2155,7 +2410,7 @@ function onWebSocket(listener: (ws: WebSocket) => void, options: OnWebSocketOpti
 
 		const wsEntry = {
 			listener,
-			port: options?.port || port,
+			port,
 			name: options?.name ?? getComponentName(),
 			before: options?.before,
 			after: options?.after,
@@ -2164,6 +2419,8 @@ function onWebSocket(listener: (ws: WebSocket) => void, options: OnWebSocketOpti
 		};
 		websocketListeners[options?.runFirst ? 'unshift' : 'push'](wsEntry);
 		buildChains(websocketChains, websocketListeners, port, 1, 'websocket');
+		// once the handler is in the chain, so a registration that failed never answers its tokens
+		registerWebSocketProtocols(port, subProtocols);
 
 		// mqtt doesn't invoke the http handler so this needs to be here to load up the http chains.
 		buildChains(httpChain, httpResponders, port);

@@ -128,6 +128,9 @@ async function socketSessions(name, count, counter) {
 			else if (type === SUBACK) subacks++;
 		};
 		socket.on = (event, handler) => (socket.handlers[event] = handler);
+		socket.removeListener = (event, handler) => {
+			if (socket.handlers[event] === handler) socket.handlers[event] = undefined;
+		};
 		listener(socket, request, Promise.resolve({ status: 200 }), () => {});
 		socket.handlers.message(
 			generate({
