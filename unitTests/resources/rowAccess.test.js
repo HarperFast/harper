@@ -851,6 +851,24 @@ describe('@rowAccess (#5166)', () => {
 				assert.strictEqual(binding.allows(row, row), false);
 			});
 
+			it('takes a redeclaration that edits and reuses its rules array as a change', () => {
+				const declared = JSON.parse(JSON.stringify(Notes.rowAccess.definition));
+				const read = ['ownerId==$user.id', 'shared==true'];
+				const shared = { id: 'n-shared', ownerId: 'someone-else', shared: true };
+				try {
+					// other rules first, so the next declaration installs this array
+					Notes.setRowAccess({ read: 'shared==true' });
+					Notes.setRowAccess({ read, write: 'ownerId==$user.id' });
+					assert.strictEqual(Notes.rowAccessFor({ user: bob }).allows(shared), true);
+					read.pop();
+					Notes.setRowAccess({ read, write: 'ownerId==$user.id' });
+					assert.deepStrictEqual(Notes.rowAccess.definition.read, ['ownerId==$user.id']);
+					assert.strictEqual(Notes.rowAccessFor({ user: bob }).allows(shared), false);
+				} finally {
+					Notes.setRowAccess(declared);
+				}
+			});
+
 			it("keeps a table's bindings across a catalog refresh that changes none of its attribute types", () => {
 				const binding = Notes.rowAccessFor({ user: bob });
 				Owners.updatedAttributes();
