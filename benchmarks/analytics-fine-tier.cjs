@@ -188,8 +188,8 @@ describe('stored finest analytics tier (harper#5438)', function () {
 		server.hostname ||= 'analytics-fine-tier-bench';
 		setProperty(CONFIG_PARAMS.ANALYTICS_REPLICATE, false);
 		setProperty(CONFIG_PARAMS.ANALYTICS_HISTORY, true);
-		// the first report starts the real scheduler; at an hour it never ticks during a case
-		setProperty(CONFIG_PARAMS.ANALYTICS_AGGREGATEPERIOD, 3600);
+		// the first report starts the real scheduler; with aggregation off then, it never sets an interval
+		setProperty(CONFIG_PARAMS.ANALYTICS_AGGREGATEPERIOD, 0);
 		analytics.addAnalyticsReport({ threadId: 99, metrics: [] });
 		setProperty(CONFIG_PARAMS.ANALYTICS_AGGREGATEPERIOD, PERIOD / 1000);
 	});

@@ -1486,7 +1486,7 @@ async function aggregation(fromPeriod, toPeriod = 60000, forced: ForcedCycle = {
 	let lastForPeriod = lastAggregationTime;
 	if (lastForPeriod === undefined) {
 		lastForPeriod = findLastAggregationTime(analyticsTable.primaryStore, localNodeId);
-		// with history on no row is written, so the newest cycle is the store's newest tier-1 entry
+		// with history on no row is written, so the newest cycle is the store's newest base-tier entry
 		const stored = newestHistoryCycleTime();
 		if (stored !== undefined && !(lastForPeriod >= stored)) lastForPeriod = stored;
 		if (lastForPeriod !== undefined) lastAggregationTime = lastForPeriod;
