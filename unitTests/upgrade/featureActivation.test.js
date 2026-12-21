@@ -203,6 +203,8 @@ describe('rollbackVersion and the features it holds', () => {
 			['a range', "'5.x'"],
 			['a major of 0', "'0.4'"],
 			['a part of five digits', "'5.12345'"],
+			['an empty pre-release part', "'5.5.0-alpha..1'"],
+			['two build parts', "'5.5.0+build+extra'"],
 			['a list', "['5.4']"],
 			['a map', "\n  version: '5.4'"],
 			['an empty map', '{}'],
@@ -238,7 +240,7 @@ describe('rollbackVersion and the features it holds', () => {
 			}
 		});
 
-		for (const version of ['5.5', '5.5.3', '5.6', '6.0']) {
+		for (const version of ['5.5', '5.5.3', '5.5.0-alpha.1', '5.5.0-rc.1+build.7', '5.6', '6.0']) {
 			it(`holds nothing when it names ${version}, which is not before the running 5.5`, () => {
 				startProcess('5.5.0', `'${version}'`);
 				assert.strictEqual(register({ name: 'from55', version: '5.5', restartRequired: true }).enabled(), true);

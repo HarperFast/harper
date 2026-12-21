@@ -419,7 +419,7 @@ function startupLog(portResolutions: any) {
 	let components = [];
 	const configObj = configUtils.getConfigObj();
 	for (const cfg in configObj) {
-		if (configObj[cfg].package) components.push(cfg);
+		if (configObj[cfg]?.package) components.push(cfg);
 	}
 
 	// portResolutions is a Map of port to protocol name and component name built in threadServer.js

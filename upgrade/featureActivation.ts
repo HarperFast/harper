@@ -67,7 +67,8 @@ interface InheritedState {
 
 const FEATURE_NAME = /^[A-Za-z][A-Za-z0-9]*$/;
 const MAJOR_MINOR = /^(\d{1,4})\.(\d{1,4})$/;
-const RELEASE_VERSION = /^(\d{1,4})\.(\d{1,4})(?:\.\d+(?:[-+][0-9A-Za-z.+-]+)?)?$/;
+const RELEASE_VERSION =
+	/^(\d{1,4})\.(\d{1,4})(?:\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?)?$/;
 
 // The ceiling: the highest packed `major.minor` whose features are on by default. Four digits a part keep
 // every version between the two ends, and a feature's version above HOLD_ALL.
