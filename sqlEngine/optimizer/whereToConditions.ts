@@ -59,6 +59,11 @@ const REVERSED_COMPARATOR: Record<string, Comparator> = {
 	ge: 'le',
 };
 
+interface ReadState {
+	recheck: boolean;
+	indexOnly: boolean;
+}
+
 export type IndexedAttribute = {
 	name: string;
 	type?: string;
@@ -83,8 +88,10 @@ export function whereToConditions(predicate: ExprNode | undefined, attributes?: 
 	const conditions: ConditionNode[] = [];
 	const residuals: ExprNode[] = [];
 	for (const e of conjuncts) {
-		const read = { recheck: false };
-		const cond = convertLeaf(e, attributes, read);
+		const read: ReadState = { recheck: false, indexOnly: false };
+		let cond = convertLeaf(e, attributes, read);
+		// a recheck would drop the rows a leg the residual reads differently selected, so the residual answers it all
+		if (read.recheck && read.indexOnly) cond = undefined;
 		if (cond && attributes) markWholeNull(cond, attributes);
 		// Only push a conjunct into the Resource API condition tree when every
 		// attribute it references is indexed: Table.search runs searchByIndex on
@@ -301,13 +308,8 @@ function isRangeLeafOn(cond: ConditionNode, attribute: string): cond is DirectCo
  * O(window). (A SQL `BETWEEN` already maps directly to a single `between`
  * condition upstream, so it never needed fusing.)
  *
- * Deliberately limited to the primary key. The PK is always typed, so
- * Table.search's prepareConditions coerces the fused bounds to the key type and
- * the single seek's start/end always match stored-key ordering. A non-PK indexed
- * attribute may be UNTYPED (e.g. system `hdb_job.start_datetime`): coercion is
- * skipped, so a string literal against numeric storage would make the fused seek
- * return nothing. The two-condition path tolerates that mismatch via its
- * in-memory filter (JS type-juggling), so we leave non-PK ranges unfused.
+ * Deliberately limited to the primary key, the attribute #1822 measured; other
+ * ranges keep their two seeks.
  *
  * Only the unambiguous case is fused: exactly one lower bound (ge/gt) and one
  * upper bound (le/lt) on the PK within this AND group. Extra bounds (rare, e.g.
@@ -411,7 +413,7 @@ function boundOutcome(
 		bounds = [];
 		for (const item of expr.list) {
 			if (item.kind !== 'literal') return undefined;
-			// Table.search would read a NULL item with BigInt()
+			// as before Table.search's BigInt() reading of the item was skipped
 			if (item.value == null && findAttribute(name, attributes)?.type === 'BigInt') return { name, outcome: WITHHELD };
 			bounds.push([item.value, 'equals']);
 		}
@@ -440,11 +442,12 @@ function readExact(
 	value: unknown,
 	attribute: IndexedAttribute | undefined,
 	comparator: Comparator,
-	read: { recheck: boolean }
+	read: ReadState
 ): Seek[] | undefined {
 	const reading = readBound(value, attribute, comparator);
 	if (reading === WITHHELD || reading === REFUSED) return undefined;
 	if (reading.recheck) read.recheck = true;
+	if (reading.indexOnly) read.indexOnly = true;
 	return reading.seeks;
 }
 
@@ -455,7 +458,7 @@ function seekLeaves(attribute: string, seeks: Seek[]): DirectCondition[] {
 function convertLeaf(
 	expr: ExprNode,
 	attributes: IndexedAttribute[] | undefined,
-	read: { recheck: boolean }
+	read: ReadState
 ): ConditionNode | undefined {
 	switch (expr.kind) {
 		case 'binop': {
@@ -464,25 +467,24 @@ function convertLeaf(
 			const colLit = pickColumnAndLiteral(expr.left, expr.right);
 			if (!colLit) return undefined;
 			const comparator = colLit.reversed ? (REVERSED_COMPARATOR[baseComparator] ?? baseComparator) : baseComparator;
-			// a range against NULL is UNKNOWN for every row, where a pushed null bound would open the range; the
-			// residual's three-valued logic answers it (a NULL literal normalizes to `undefined`)
-			if (colLit.value == null && comparator !== 'equals' && comparator !== 'ne') return undefined;
+			// a comparison with NULL is UNKNOWN for every row, where a pushed null bound would open a range or match
+			// every other value; the residual's three-valued logic answers it (a NULL literal normalizes to `undefined`)
+			if (colLit.value == null) return undefined;
 			const attribute = colLit.column;
-			if (colLit.value == null) return { attribute, comparator, value: colLit.value };
 			const seeks = readExact(colLit.value, findAttribute(attribute, attributes), comparator, read);
 			if (!seeks) return undefined;
 			// `=` matches either form (OR); `!=` must NOT match either form, and (SQL
 			// three-valued logic / legacy AlaSQL) must also exclude NULLs, so it's an
 			// AND that includes an explicit not-null guard.
 			if (comparator === 'ne') {
-				const conditions: ConditionNode[] = equalityBranches(attribute, colLit.value, seeks);
+				const conditions: ConditionNode[] = equalityBranches(attribute, colLit.value, seeks, read);
 				// `col != X` is UNKNOWN (not true) for a NULL col, so NULL rows are
 				// excluded — match legacy by AND-ing an `IS NOT NULL` guard.
 				conditions.push({ attribute, comparator: 'ne', value: null });
 				return { conditions, operator: 'and' };
 			}
 			const branches =
-				comparator === 'equals' ? equalityBranches(attribute, colLit.value, seeks) : seekLeaves(attribute, seeks);
+				comparator === 'equals' ? equalityBranches(attribute, colLit.value, seeks, read) : seekLeaves(attribute, seeks);
 			return branches.length > 1 ? { conditions: branches, operator: 'or' } : branches[0];
 		}
 		case 'in': {
@@ -516,13 +518,12 @@ function convertLeaf(
 				// divergence when the NOT IN is ANDed with another indexed conjunct).
 				conditions.push({ attribute, comparator: 'ne', value: null });
 			}
-			// Table.search refuses an `or` of one condition. A Date equals no string in the residual (#4151), so
-			// that one-item form is left to it, as before the index read Dates by SQL rules.
+			// Table.search refuses an `or` of one condition. The residual equals a Date to no string (#4151), and the
+			// index's date reading of a lone quoted item is left to it, as it was before the index read Dates.
 			if (conditions.length === 1) {
 				const [item] = expr.list;
-				return info?.type === 'Date' && item.kind === 'literal' && typeof item.value === 'string'
-					? undefined
-					: conditions[0];
+				const quotedDate = expr.list.length === 1 && item.kind === 'literal' && typeof item.value === 'string';
+				return quotedDate && info?.type === 'Date' && typeof values[0] === 'number' ? undefined : conditions[0];
 			}
 			return { conditions, operator: expr.negated ? 'and' : 'or' };
 		}
@@ -643,10 +644,12 @@ function booleanVariant(value: unknown): boolean | undefined {
  * boolean a quoted boolean literal also covers (legacy AlaSQL coercion). Each branch stays an indexed
  * equality lookup.
  */
-function equalityBranches(attribute: string, literal: unknown, seeks: Seek[]): DirectCondition[] {
+function equalityBranches(attribute: string, literal: unknown, seeks: Seek[], read: ReadState): DirectCondition[] {
 	const branches = seekLeaves(attribute, seeks);
 	const boolValue = booleanVariant(literal);
-	if (boolValue !== undefined && !seeks.some((seek) => seek.value === boolValue))
+	if (boolValue !== undefined && !seeks.some((seek) => seek.value === boolValue)) {
 		branches.push({ attribute, comparator: seeks[0].comparator, value: boolValue });
+		read.indexOnly = true;
+	}
 	return branches;
 }

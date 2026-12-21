@@ -2077,14 +2077,8 @@ interface TableResourceClass {
 // `chainedConditions` sub-entries are intentionally left shared: planning only
 // reads them (collapsing into the parent's value/comparator), never writes them.
 // Module-scoped (stateless) so it isn't re-created on every search().
-// before the scope conditions a search adds itself, which keep their reading
-function markSqlValues(conditions: any[]): void {
-	for (const condition of conditions) {
-		if (condition?.conditions) markSqlValues(condition.conditions);
-		else if (condition && typeof condition === 'object') condition[SQL_VALUE] = true;
-	}
-}
-function cloneConditions(conditions: any[]): any[] {
+// `sqlValue` marks each leaf `SQL_VALUE`, for a target the SQL engine built (sqlEngine/DESIGN.md, Pushed values).
+function cloneConditions(conditions: any[], sqlValue = false): any[] {
 	return conditions.map((condition) => {
 		if (condition == null || typeof condition !== 'object') return condition;
 		if (Array.isArray(condition)) {
@@ -2093,7 +2087,8 @@ function cloneConditions(conditions: any[]): any[] {
 			return Object.assign(condition.slice(), condition);
 		}
 		const copy = { ...condition };
-		if (copy.conditions) copy.conditions = cloneConditions(copy.conditions);
+		if (copy.conditions) copy.conditions = cloneConditions(copy.conditions, sqlValue);
+		else if (sqlValue) copy[SQL_VALUE] = true;
 		return copy;
 	});
 }
@@ -9672,8 +9667,8 @@ export function makeTable(options): TableResourceClass {
 			// misplans (harper#1572). Copy the array and every entry (recursing into
 			// nested `and`/`or` groups) up front so all downstream mutation is on our own
 			// objects. Entries are small and shallow; the clone is cheap next to the query.
-			conditions = cloneConditions(conditions);
-			if (target[SQL_VALUE]) markSqlValues(conditions);
+			// marked before the scope conditions below, which keep their URL reading
+			conditions = cloneConditions(conditions, target[SQL_VALUE] === true);
 			if (hasRelationships && isRowScopedUser(context?.user)) refuseScopedConditionPaths(conditions, sort, context);
 			let orderAlignedCondition;
 			let syntheticOrderCondition;

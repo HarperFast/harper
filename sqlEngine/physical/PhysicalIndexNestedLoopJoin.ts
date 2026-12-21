@@ -58,14 +58,15 @@ export function physicalIndexNestedLoopJoin(left: PhysicalOp, opts: IndexNLJoinO
 				innerSelect = [...innerSelect, opts.innerAttribute];
 			for await (const outerRow of left.execute(ctx)) {
 				const outerKey = outerKeyEval(outerRow);
-				const value = probeValue(outerKey, opts.innerAttributeType, opts.innerAttribute);
+				const values = probeValues(outerKey, opts.innerAttributeType, opts.innerAttribute);
 				let matched = false;
-				if (value !== undefined) {
-					const target = buildProbeTarget(opts, value, innerSelect);
-					// the hash join's equality: an index entry can also be an element of a list or another type's value
-					const key = valueKey(outerKey);
+				if (values !== undefined) {
+					const target = buildProbeTarget(opts, values, innerSelect);
+					let key: string | undefined;
 					for await (const innerRow of resource.search(target)) {
-						if (valueKey(innerRow[opts.innerAttribute]) !== key) continue;
+						// the hash join's equality: an index entry can also be a list's element or another type's value
+						const innerKey = innerRow[opts.innerAttribute];
+						if (innerKey !== outerKey && valueKey(innerKey) !== (key ??= valueKey(outerKey))) continue;
 						if (innerResidual && !innerResidual(innerRow)) continue;
 						const merged: Row = { ...outerRow };
 						for (const k of Object.keys(innerRow)) merged[prefix + k] = innerRow[k];
@@ -84,10 +85,10 @@ export function physicalIndexNestedLoopJoin(left: PhysicalOp, opts: IndexNLJoinO
 	};
 }
 
-// The value to look up in the inner index, or undefined when no inner value can be hash-join-equal (`valueKey`) to
-// the key. Table.search skips its URL reading for the probe (`SQL_VALUE`), so the key is read here by the inner
-// attribute's type: Dates are indexed as epoch numbers, a BigInt attribute holds bigints.
-function probeValue(value: unknown, innerType: string | undefined, innerAttribute: string): unknown {
+// The values to look up in the inner index, or undefined when no inner value can be hash-join-equal (`valueKey`)
+// to the key. Table.search skips its URL reading for the probe (`SQL_VALUE`), so the key is read here by the inner
+// attribute's type: Dates are indexed as epoch numbers, and a Date's `valueKey` is its ISO text.
+function probeValues(value: unknown, innerType: string | undefined, innerAttribute: string): unknown[] | undefined {
 	if (neverEqual(value)) return undefined;
 	if (typeof value === 'object' && !(value instanceof Date))
 		throw new EngineRuntimeError(
@@ -95,31 +96,32 @@ function probeValue(value: unknown, innerType: string | undefined, innerAttribut
 		);
 	switch (innerType) {
 		case 'BigInt':
-			if (typeof value === 'number') return Number.isInteger(value) ? BigInt(value) : undefined;
-			return typeof value === 'bigint' ? value : undefined;
+			if (typeof value === 'number') return Number.isInteger(value) ? [BigInt(value)] : undefined;
+			return typeof value === 'bigint' ? [value] : undefined;
 		case 'Int':
 		case 'Long':
-		case 'Float':
-			if (typeof value === 'number') return value;
-			return typeof value === 'bigint' ? numberOf(value, innerType) : undefined;
+		case 'Float': {
+			const number = typeof value === 'bigint' ? equalNumber(value) : value;
+			return typeof number === 'number' ? [number] : undefined;
+		}
 		case 'Boolean':
-			return typeof value === 'boolean' ? value : undefined;
-		case 'String':
-			if (value instanceof Date) return isoText(value);
-			return typeof value === 'string' ? value : undefined;
-		case 'Date':
-			if (value instanceof Date) return epochOf(value);
-			return typeof value === 'string' && isoText(new Date(value)) === value ? new Date(value).getTime() : undefined;
+			return typeof value === 'boolean' ? [value] : undefined;
+		case 'String': {
+			const text = value instanceof Date ? isoText(value) : value;
+			return typeof text === 'string' ? [text] : undefined;
+		}
+		case 'Date': {
+			const epoch = value instanceof Date ? epochOf(value) : typeof value === 'string' ? isoEpoch(value) : undefined;
+			return epoch === undefined ? undefined : [epoch];
+		}
 	}
-	return value instanceof Date ? epochOf(value) : value;
-}
-
-function numberOf(value: bigint, innerType: string): number | undefined {
-	const number = equalNumber(value);
-	if (innerType === 'Float' || number === undefined) return number;
-	// Long holds ±2^53 as well; past its range, Table.search refuses the number's exponent form
-	const limit = innerType === 'Long' ? 2 ** 53 : Number.MAX_SAFE_INTEGER;
-	return Math.abs(number) <= limit ? number : undefined;
+	// an untyped or ID attribute can hold a Date (indexed by its epoch) or the ISO text it serializes to
+	if (value instanceof Date) {
+		const epoch = epochOf(value);
+		return epoch === undefined ? undefined : [epoch, value.toISOString()];
+	}
+	const epoch = typeof value === 'string' ? isoEpoch(value) : undefined;
+	return epoch === undefined ? [value] : [value, epoch];
 }
 
 function epochOf(date: Date): number | undefined {
@@ -127,13 +129,27 @@ function epochOf(date: Date): number | undefined {
 	return time === time ? time : undefined;
 }
 
-// a Date's `valueKey` is its JSON text
 function isoText(date: Date): string | undefined {
 	return epochOf(date) === undefined ? undefined : date.toISOString();
 }
 
-function buildProbeTarget(opts: IndexNLJoinOptions, value: unknown, innerSelect: unknown[]): Record<string, unknown> {
-	const probe: ConditionNode = { attribute: opts.innerAttribute, value, comparator: 'equals' };
+// the epoch of a Date whose `valueKey` is this text
+function isoEpoch(text: string): number | undefined {
+	const date = new Date(text);
+	return isoText(date) === text ? date.getTime() : undefined;
+}
+
+function buildProbeTarget(
+	opts: IndexNLJoinOptions,
+	values: unknown[],
+	innerSelect: unknown[]
+): Record<string, unknown> {
+	const leaves: ConditionNode[] = values.map((value) => ({
+		attribute: opts.innerAttribute,
+		value,
+		comparator: 'equals',
+	}));
+	const probe: ConditionNode = leaves.length === 1 ? leaves[0] : { conditions: leaves, operator: 'or' };
 	let conditions: ConditionNode[];
 	if (opts.innerBaseConditions.length === 0) {
 		conditions = [probe];

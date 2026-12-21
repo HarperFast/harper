@@ -103,8 +103,10 @@ describe('SQL v2 reads a pushed literal as SQL, not as URL text', function () {
 			for (const literal of LITERALS) {
 				for (const predicate of [...EQUALITY(literal), ...RANGES(literal)]) {
 					const equality = !RANGES(literal).includes(predicate);
-					if (type === 'Any' && isNumberLiteral(literal) && !predicate.includes('IN')) continue; // D4
-					if (type === 'Date' && equality && hasDateReading(literal)) continue; // D1, #4151
+					// a number misses a stored numeric string the residual equates ('10' = 10), as before
+					if (type === 'Any' && isNumberLiteral(literal) && !predicate.includes('IN')) continue;
+					// the index keeps its date reading, where the residual equals a Date to no literal (#4151)
+					if (type === 'Date' && equality && hasDateReading(literal)) continue;
 					if (type === 'Date' && !equality && !hasDateReading(literal)) {
 						it(`refuses v ${predicate}, which compares a Date with text that is no date`, async () => {
 							for (const engine of ['new', 'auto'])
@@ -138,6 +140,19 @@ describe('SQL v2 reads a pushed literal as SQL, not as URL text', function () {
 		assert.deepStrictEqual(await select('Any', `vi = 'null'`), [9]);
 		assert.deepStrictEqual(await select('Any', `vi IN ('05')`), [14, 15]);
 		assert.deepStrictEqual(await select('Any', `vi > '20'`), [5, 6, 9, 13]);
+	});
+
+	it('answers a comparison with NULL as UNKNOWN beside another driver', async () => {
+		for (const type of Object.keys(ROWS))
+			for (const predicate of ['vi = NULL', 'vi != NULL', 'NULL = vi', 'vi < NULL'])
+				assert.deepStrictEqual(await select(type, `grp = 'g' AND ${predicate}`), [], `${type} ${predicate}`);
+	});
+
+	it('leaves an OR to the residual when a rechecked range sits beside a leg the index reads its own way', async () => {
+		for (const predicate of [`(v = 'true' OR v > '20')`, `(v != 'false' OR v < '20')`]) {
+			const expected = await select('Any', `grp = 'g' AND ${predicate}`);
+			assert.deepStrictEqual(await select('Any', `grp = 'g' AND ${predicate.replace(/\bv\b/g, 'vi')}`), expected);
+		}
 	});
 
 	const WRITES = [
@@ -202,7 +217,8 @@ describe('SQL v2 reads a pushed literal as SQL, not as URL text', function () {
 	});
 
 	describe('an index nested-loop join', () => {
-		const KEYS = ['', 'null', '$a', '10', 10, -5.5, true, '2020-01-01T00:00:00.000Z', 15.5, '123', 123, 5, '05'];
+		const ISO = '2020-01-01T00:00:00.000Z';
+		const KEYS = ['', 'null', '$a', '10', 10, -5.5, true, ISO, new Date(ISO), 15.5, '123', 123, 5, '05'];
 		let Keys, originalAllowFullScan;
 
 		before(async () => {
@@ -212,6 +228,13 @@ describe('SQL v2 reads a pushed literal as SQL, not as URL text', function () {
 				attributes: [{ name: 'id', isPrimaryKey: true }, { name: 'k' }],
 			});
 			for (const [index, k] of KEYS.entries()) await Keys.put({ id: index + 1, k });
+			tables.Dated = table({
+				table: 'SqlPushdownLiteralDated',
+				database: 'test',
+				attributes: [{ name: 'id', isPrimaryKey: true }, { name: 'v' }, { name: 'vi', indexed: true }],
+			});
+			for (const [index, value] of [new Date(ISO), ISO, 10, '10'].entries())
+				await tables.Dated.put({ id: index + 1, v: value, vi: value });
 			// the hash join reads its unindexed inner side whole
 			originalAllowFullScan = configUtils.getConfigValue(CONFIG_PARAMS.SQL_ALLOWFULLSCAN);
 			configUtils.updateConfigObject(CONFIG_PARAMS.SQL_ALLOWFULLSCAN, true);
@@ -219,7 +242,7 @@ describe('SQL v2 reads a pushed literal as SQL, not as URL text', function () {
 
 		after(() => configUtils.updateConfigObject(CONFIG_PARAMS.SQL_ALLOWFULLSCAN, originalAllowFullScan));
 
-		for (const type of Object.keys(ROWS)) {
+		for (const type of [...Object.keys(ROWS), 'Dated']) {
 			for (const join of ['INNER', 'LEFT']) {
 				it(`${join} JOIN on an indexed ${type} key pairs the rows a hash join pairs`, async () => {
 					const pairs = async (column, engine = 'new') =>
@@ -250,6 +273,38 @@ describe('SQL v2 reads a pushed literal as SQL, not as URL text', function () {
 			} finally {
 				await Keys.delete(90);
 			}
+		});
+	});
+
+	describe('an indexed list column', () => {
+		before(async () => {
+			tables.Lists = table({
+				table: 'SqlPushdownLiteralLists',
+				database: 'test',
+				schemaDefined: true,
+				attributes: [
+					{ name: 'id', isPrimaryKey: true, type: 'Int' },
+					{ name: 'nums', type: 'array', elements: { type: 'BigInt' }, indexed: true },
+					{ name: 'dates', type: 'array', elements: { type: 'Date' }, indexed: true },
+					{ name: 'tags', type: 'array', elements: { type: 'Any' }, indexed: true },
+				],
+			});
+			await tables.Lists.put({ id: 1, nums: [100n], dates: [new Date(10)], tags: [5, 'x'] });
+			await tables.Lists.put({ id: 2, nums: [500n], dates: [new Date(500)], tags: [500] });
+		});
+		const lists = (where, engine) => select('Lists', where, engine);
+
+		it('refuses a bound its element index cannot answer instead of seeking it as text', async () => {
+			for (const engine of ['new', 'auto']) {
+				await assert.rejects(lists(`nums < '1e2'`, engine), { name: 'EngineRuntimeError', statusCode: 400 });
+				await assert.rejects(lists(`dates < 'abc'`, engine), { name: 'EngineRuntimeError', statusCode: 400 });
+			}
+		});
+
+		it('compares an element with a quoted number by its number', async () => {
+			assert.deepStrictEqual(await lists(`tags < '20'`), [1]);
+			assert.deepStrictEqual(await lists(`nums = '100'`), [1]);
+			assert.deepStrictEqual(await lists(`dates > '100'`), [2]);
 		});
 	});
 

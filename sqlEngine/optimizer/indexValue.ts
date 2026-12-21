@@ -21,6 +21,8 @@ export interface Reading {
 	seeks: Seek[];
 	/** the seeks select a superset of the residual's rows, so the conjunct is also kept as a residual */
 	recheck: boolean;
+	/** the seeks keep a reading the residual does not share (a Date equality, #4151), so no recheck may follow */
+	indexOnly?: boolean;
 }
 
 /** No index condition selects a superset of the rows: the conjunct stays a residual. */
@@ -42,9 +44,10 @@ const ENDS_WITH_TIMEZONE = /[+-][0-9]{2}:[0-9]{2}|[a-zA-Z]$/;
 export function readBound(value: unknown, attribute: ReadAttribute | undefined, comparator: Comparator): BoundReading {
 	if (value == null) return as(value, comparator);
 	if (attribute?.elementType !== undefined) {
-		// the index holds one entry per element, which the residual's whole-value comparison never matched
 		const reading = readScalar(value, attribute.elementType, comparator);
-		return typeof reading === 'string' ? as(value, comparator) : { seeks: reading.seeks, recheck: false };
+		// The index holds one entry per element, which the residual's whole-value comparison never matches, so a
+		// superset cannot be rechecked: an element is compared with a quoted number by its number, as before.
+		return typeof reading !== 'string' && reading.recheck ? as(stringToNumber(value as string), comparator) : reading;
 	}
 	return readScalar(value, attribute?.type, comparator);
 }
@@ -127,9 +130,14 @@ function epochReading(value: unknown): number | undefined {
 // Dates are indexed as epoch numbers. The residual's Date comparisons are #4151's: a Date there equals
 // no literal and orders against text by `String(date)`, so the index keeps its own date reading.
 function readDate(value: unknown, comparator: Comparator): BoundReading {
-	const epoch = typeof value === 'boolean' && !RANGE.has(comparator) ? undefined : epochReading(value);
-	if (epoch !== undefined) return as(epoch, comparator);
-	return RANGE.has(comparator) ? REFUSED : as(value, comparator);
+	if (RANGE.has(comparator)) {
+		const epoch = epochReading(value);
+		return epoch === undefined ? REFUSED : as(epoch, comparator);
+	}
+	const epoch = typeof value === 'boolean' ? undefined : epochReading(value);
+	return epoch === undefined
+		? as(value, comparator)
+		: { seeks: [{ comparator, value: epoch }], recheck: false, indexOnly: true };
 }
 
 function readUntyped(value: unknown, comparator: Comparator): Reading {
