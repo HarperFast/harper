@@ -164,9 +164,7 @@ export function applySharedStatus(socket, replicationSharedStatus: Float64Array)
 	// in the recovery paths reads it. Omitted entirely for a link where nothing has ever fired.
 	socket.recoveryFires = readFireCounters(replicationSharedStatus);
 	socket.stuckCopy = readStuckCopy(replicationSharedStatus);
-	// Records the sending side of this link deliberately did not send, by reason (harper#4819). A skip still advances
-	// the peer's resume cursor, so a link that is "current" while skipping every record shows up only here. Omitted
-	// for a link that has skipped nothing.
+	// A skip still advances the peer's resume cursor, so only this shows a link that is current but skipping (harper#4819)
 	socket.skippedRecords = readSkipCounters(replicationSharedStatus);
 	socket.path = PATH_NAMES[replicationSharedStatus[CONNECTION_PATH_POSITION]];
 }

@@ -8,8 +8,13 @@ import { SKIP_REASONS, SKIPPED_RECORD_COUNT_BASE_POSITION } from './sharedStatus
 
 export type SkipReason = (typeof SKIP_REASONS)[number];
 
+// resolved once: the send loop looks a position up for every skipped record
+const SKIP_COUNTER_POSITIONS = Object.fromEntries(
+	SKIP_REASONS.map((reason, index) => [reason, SKIPPED_RECORD_COUNT_BASE_POSITION + index])
+) as Record<SkipReason, number>;
+
 export function skipCounterPosition(reason: SkipReason): number {
-	return SKIPPED_RECORD_COUNT_BASE_POSITION + SKIP_REASONS.indexOf(reason);
+	return SKIP_COUNTER_POSITIONS[reason];
 }
 
 /** The per-reason counts of a (database, peer) link, or undefined when it has skipped nothing. */
@@ -47,9 +52,10 @@ export function dropOwnOriginExclusion(
 	nodeSubscriptions: Array<{ name: string }>,
 	ownName: string | undefined
 ): boolean {
-	const index = ownName ? (excludedNodes?.indexOf(ownName) ?? -1) : -1;
-	if (index === -1 || nodeSubscriptions.some(({ name }) => name === ownName)) return false;
-	excludedNodes.splice(index, 1);
+	if (!ownName || !Array.isArray(excludedNodes) || !excludedNodes.includes(ownName)) return false;
+	if (nodeSubscriptions.some(({ name }) => name === ownName)) return false;
+	for (let index = excludedNodes.indexOf(ownName); index !== -1; index = excludedNodes.indexOf(ownName))
+		excludedNodes.splice(index, 1);
 	return true;
 }
 

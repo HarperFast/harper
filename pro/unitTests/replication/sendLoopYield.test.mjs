@@ -34,6 +34,8 @@ function createSender() {
 		ownOriginWarnings: 0,
 		warnOwnOriginSkip: () => state.ownOriginWarnings++,
 		sendSkips_ts_1: sendSkips,
+		auditLogIterable: undefined,
+		ownLogCorruptRange: undefined,
 		yieldSendLoop: replication.yieldSendLoop,
 		msgpackr_1: { encode: (message) => message },
 		setImmediate,
@@ -180,6 +182,14 @@ describe('replication sender yield budget on the main-thread fallback', function
 	it('publishes nothing before the loop has walked past a transaction (harper#4819)', async () => {
 		sender.state.walkedSequenceId = undefined;
 		sender.state.currentSequenceId = 2000;
+		sender.skipAuditRecord('table');
+		await clock.tickAsync(300);
+		assert.deepEqual(sender.sent, []);
+	});
+
+	it('publishes nothing once a corrupt frame has stopped the range (harper#4819)', async () => {
+		sender.state.walkedSequenceId = 1000;
+		sender.state.auditLogIterable = { corruptFrameStop: { breaks: 1 } };
 		sender.skipAuditRecord('table');
 		await clock.tickAsync(300);
 		assert.deepEqual(sender.sent, []);

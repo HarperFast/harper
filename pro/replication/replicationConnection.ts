@@ -6584,6 +6584,10 @@ export function replicateOverWS(
 	let remoteNodeName: string;
 	// the name the peer announced for itself in NODE_NAME, which a configured identity can differ from
 	let announcedRemoteNodeName: string | undefined;
+	// Only the connected node sends its own writes, so excluding it under its configured or announced name drops them
+	// all; a stale hdb_nodes row of a renamed peer puts its new name in the exclusion set (harper#4819).
+	const excludesConnectedNode = (nodeName: string) =>
+		nodeName !== getThisNodeName() && (nodeName === remoteNodeName || nodeName === announcedRemoteNodeName);
 	let residencyIdentityBound = false;
 	const configuredPeerName = options.connection?.tentativeNode
 		? undefined
@@ -11261,6 +11265,8 @@ export function replicateOverWS(
 									skippedMessageSequenceUpdateTimer = setTimeout(() => {
 										skippedMessageSequenceUpdateTimer = undefined;
 										if (closed || wsClosed || copying || currentTransaction.txnLogKey) return;
+										// a log cut short at a corrupt frame may have left a walked-looking key with its remainder unread
+										if ((auditLogIterable as any)?.corruptFrameStop?.breaks > 0 || ownLogCorruptRange) return;
 										// check to see if we are too far behind, but if so, send a sequence update. Only for what the loop
 										// has walked past: the peer resumes after this key, so the key of a transaction still being read
 										// would drop the rest of it on a reconnect (harper#4819).
@@ -11478,6 +11484,14 @@ export function replicateOverWS(
 							}
 							// Add new excluded nodes (remove their logs from the iterator)
 							for (const nodeName of nodesToExclude) {
+								// as at the request: only this node sends its own writes (harper#4819)
+								if (nodeName === getThisNodeName() && !nodeSubscriptions.some(({ name }) => name === nodeName)) {
+									logger.warn?.(
+										connectionId,
+										`${remoteNodeName} asked to exclude this node (${getThisNodeName()}) as an origin of ${databaseName}; still sending this node's writes, as a peer can receive them only from here`
+									);
+									continue;
+								}
 								if (!excludedNodes.includes(nodeName)) {
 									excludedNodes.push(nodeName);
 									delete requestedOriginCursors?.[nodeName];
@@ -12813,8 +12827,16 @@ export function replicateOverWS(
 											if (key > auditSubscription.startTime) auditSubscription.startTime = key; // don't double send
 										}
 										if (closed || wsClosed) return;
-										// the pass read its range to the end, so the last transaction is walked too: as the end-of-pass flush
-										walkedSequenceId = currentSequenceId;
+										// A pass that read its range to the end walked its last transaction too, but not one a corrupt frame or a
+										// failed log stopped, nor one an undrained own slice left unsent.
+										const passRange: any = auditLogIterable;
+										if (
+											!(passRange?.corruptFrameStop?.breaks > 0) &&
+											!(passRange?.failedLogs?.size > 0) &&
+											!ownLogCorruptRange &&
+											!(ownLogSliced && !ownLogSlice.drained)
+										)
+											walkedSequenceId = currentSequenceId;
 										if (
 											ownLogRange &&
 											ownLogRange === auditLogIterable &&
@@ -15159,7 +15181,10 @@ export function replicateOverWS(
 					if (restrictedOrigins) return;
 					const shouldExclude = new Set(
 						[getThisNodeName(), ...(origins || [])].filter(
-							(nodeName) => nodeName && !options.connection?.nodeSubscriptions?.some((sub) => sub.name === nodeName)
+							(nodeName) =>
+								nodeName &&
+								!excludesConnectedNode(nodeName) &&
+								!options.connection?.nodeSubscriptions?.some((sub) => sub.name === nodeName)
 						)
 					);
 					const excludeNodes = [...shouldExclude].filter((nodeName) => !lastSentExcludedNodes.includes(nodeName));
@@ -15784,12 +15809,10 @@ export function replicateOverWS(
 		// silently drops the origin's records.
 		if (nodeSubscriptions && !restrictedOrigins) {
 			const exclusionOrigins: string[] = options.connection?.exclusionOrigins || [];
-			// Never the node this connection reaches, by its configured or its own announced name: only it sends its own
-			// writes, and a stale row of it under another name (a rename) would otherwise exclude them all (harper#4819).
 			excluded = [...new Set([getThisNodeName(), ...exclusionOrigins])].filter(
 				(nodeName) =>
 					nodeName &&
-					(nodeName === getThisNodeName() || (nodeName !== remoteNodeName && nodeName !== announcedRemoteNodeName)) &&
+					!excludesConnectedNode(nodeName) &&
 					!nodeSubscriptions.some((subscription) => nodeName === subscription.name)
 			);
 		}

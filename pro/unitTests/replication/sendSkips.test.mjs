@@ -4,7 +4,7 @@
  * `cluster_status` reads, and the renamed-publisher case: a peer that subscribes to this node under a stale name
  * while excluding its current one, which used to skip every write made here.
  */
-import assert from 'node:assert/strict';
+import assert from 'node:assert';
 import { EventEmitter } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
 import { decode, encode } from 'msgpackr';
@@ -28,6 +28,7 @@ import {
 const SUBSCRIPTION_REQUEST = 129;
 const NODE_NAME = 140;
 const SEQUENCE_ID_UPDATE = 143;
+const SUBSCRIPTION_UPDATE = 147;
 
 describe('send-side skips (harper#4819)', function () {
 	describe('skippedSequenceUpdateTarget', () => {
@@ -59,6 +60,10 @@ describe('send-side skips (harper#4819)', function () {
 			const listed = ['peer', 'this-node'];
 			assert.equal(dropOwnOriginExclusion(listed, [{ name: 'this-node' }], 'this-node'), false);
 			assert.deepEqual(listed, ['peer', 'this-node']);
+			const repeated = ['this-node', 'peer', 'this-node'];
+			assert.equal(dropOwnOriginExclusion(repeated, [], 'this-node'), true);
+			assert.deepEqual(repeated, ['peer']);
+			assert.equal(dropOwnOriginExclusion('this-node', [], 'this-node'), false);
 			const absent = ['peer'];
 			assert.equal(dropOwnOriginExclusion(absent, [{ name: 'x' }], 'this-node'), false);
 			assert.deepEqual(absent, ['peer']);
@@ -99,7 +104,7 @@ describe('send-side skips (harper#4819)', function () {
 	describe('a peer subscribing to this node under a stale name', function () {
 		this.timeout(20_000);
 		const sockets = [];
-		let Records, auditStore, floorStart;
+		let Records, Others, auditStore, floorStart;
 		const database = 'sendSkipsRename';
 		const peer = 'rename-peer';
 		const staleName = 'publisher-before-rename';
@@ -170,6 +175,7 @@ describe('send-side skips (harper#4819)', function () {
 
 		before(async () => {
 			Records = table({ database, table: 'Records', audit: true, attributes: [{ name: 'id', isPrimaryKey: true }] });
+			Others = table({ database, table: 'Others', audit: true, attributes: [{ name: 'id', isPrimaryKey: true }] });
 			setReplicator(database, Records, {});
 			await until(() => databaseSubscriptions.get(database)?.auditStore, 'database subscription');
 			auditStore = Records.auditStore;
@@ -193,9 +199,42 @@ describe('send-side skips (harper#4819)', function () {
 			assert.equal(skipCounters()?.['own-origin'], undefined);
 		});
 
+		it('ignores a live update that excludes this node’s current name', async () => {
+			const socket = await subscribe([peer]);
+			await until(() => rows(socket).includes('first'), 'initial writes reach the peer');
+			socket.emit('message', encode([SUBSCRIPTION_UPDATE, { excludeNodes: [server.hostname] }]));
+			await delay(50);
+			await Records.put('after-update', { id: 'after-update' });
+			await until(() => rows(socket).includes('after-update'), 'a write after the update still reaches the peer');
+		});
+
 		it('sends this node’s writes under a bare rename, which an exclusion list includes by default', async () => {
 			const socket = await subscribe([peer]);
 			await until(() => rows(socket).includes('first') && rows(socket).includes('second'), 'writes reach the peer');
+		});
+
+		it('advertises a skipped run only through keys it walked, and counts it', async () => {
+			const socket = await subscribe([peer]);
+			await until(() => rows(socket).includes('second'), 'covered writes reach the peer');
+			const sentBefore = socket.sent.length;
+			// a table outside the subscription: its records are walked and skipped, past the timer's minimum gap
+			await delay(200);
+			let lastKey;
+			for (let i = 0; i < 5; i++) {
+				await Others.put(`other-${i}`, { id: `other-${i}` });
+			}
+			for (const entry of auditStore.getRange({ start: floorStart, log: 'local' })) lastKey = entry.txnLogKey;
+			await until(
+				() => socket.sent.slice(sentBefore).some((frame) => frame[0] === SEQUENCE_ID_UPDATE),
+				'the skip timer sends a sequence update'
+			);
+			const updates = socket.sent.slice(sentBefore).filter((frame) => frame[0] === SEQUENCE_ID_UPDATE);
+			assert.ok(
+				updates.every((frame) => frame[1] <= lastKey),
+				`an update passed the log: ${updates}, ${lastKey}`
+			);
+			assert.ok(skipCounters()?.table >= 5, `table skips counted: ${JSON.stringify(skipCounters())}`);
+			assert.ok(!rows(socket).some((id) => String(id).startsWith('other-')));
 		});
 
 		it('never lists the node it subscribes to among the origins it excludes, under any name', async () => {
