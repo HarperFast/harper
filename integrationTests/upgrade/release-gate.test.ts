@@ -340,6 +340,73 @@ if (!HAS_PREVIOUS_MINOR) {
 			});
 		}
 	);
+
+	suite(
+		`release gate ${v} with ${SETTING} in HARPER_SET_CONFIG → current (${CURRENT_VERSION}): a node configured only through the variable`,
+		{ skip: skipCrossVersion, timeout: SUITE_TIMEOUT_MS },
+		(ctx: ContextWithHarper) => {
+			const { assertEveryRow, seedOnTarget } = rollbackMatrix(ctx);
+			const { status, fixturesOf, activateDirectly, seenByWorker, written, settingInFile } = gate(ctx);
+			const inVariable = { [SETTING]: PREVIOUS_MINOR };
+
+			before(
+				async () => {
+					await setupHarperWithFixture(ctx, FIXTURE_PATH, {
+						config: {},
+						env: FIRST_BOOT_ENV,
+						harperBinPath: target.binPath,
+					});
+					await seedOnTarget(`${v} before upgrade`);
+				},
+				{ timeout: SUITE_TIMEOUT_MS }
+			);
+
+			after(async () => {
+				await teardownHarper(ctx);
+			});
+
+			test(`${v} starts with the key in the variable, and the current build holds from its first start`, async () => {
+				await killHarper(ctx);
+				await startHarper(ctx, { config: inVariable, harperBinPath: target.binPath });
+				await assertEveryRow(`${v} with ${SETTING} in the variable`);
+
+				await killHarper(ctx);
+				await startHarper(ctx, { config: inVariable, env: WITH_FIXTURE_FEATURE });
+				const current = await status();
+				strictEqual(current.featureActivation.rollbackVersion, PREVIOUS_MINOR);
+				const held = { state: 'held', enabled: false, version: RUNNING_MINOR };
+				deepStrictEqual(fixturesOf(current), { restartBound: held, live: held });
+				deepStrictEqual(await seenByWorker(), { enabled: false, restartBound: false });
+				strictEqual(written(), false, 'the fixture feature wrote while held');
+				await assertEveryRow('current build, held by the variable');
+
+				const refused = await activateDirectly();
+				strictEqual(refused.status, 409, JSON.stringify(refused.body));
+				match(refused.body.error, /HARPER_SET_CONFIG sets rollbackVersion/);
+			});
+
+			test(`rollback: ${v} boots with the same variable on the root the current build wrote`, async () => {
+				await killHarper(ctx);
+				await startHarper(ctx, {
+					config: inVariable,
+					env: { CONFIRM_DOWNGRADE: 'yes' },
+					harperBinPath: target.binPath,
+				});
+				await assertEveryRow(`${v} after rollback`);
+			});
+
+			test('a start of the current build without the key in the variable turns every feature on', async () => {
+				await killHarper(ctx);
+				await startHarper(ctx, { config: {}, env: WITH_FIXTURE_FEATURE });
+
+				const current = await status();
+				strictEqual(current.featureActivation.rollbackVersion, null);
+				strictEqual(settingInFile(), undefined);
+				const active = { state: 'active', enabled: true, version: RUNNING_MINOR };
+				deepStrictEqual(fixturesOf(current), { restartBound: active, live: active });
+			});
+		}
+	);
 }
 
 suite(

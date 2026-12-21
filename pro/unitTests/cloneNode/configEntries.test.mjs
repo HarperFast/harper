@@ -43,6 +43,11 @@ describe('clone root entries', () => {
 			const held = { ...structuredClone(leader), rollbackVersion };
 			assert.strictEqual(Object.hasOwn(cloneRootEntries(held, {}), 'rollbackVersion'), false);
 			assert.strictEqual(Object.hasOwn(flatCopiedRoots(held), 'rollbackVersion'), false);
+			assert.strictEqual(
+				cloneRootEntries(held, { rollbackVersion: '5.3' }).rollbackVersion,
+				'5.3',
+				"the clone's own stays"
+			);
 		}
 	});
 
