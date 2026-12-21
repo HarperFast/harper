@@ -1,5 +1,5 @@
 import assert from 'node:assert';
-import { cloneRootEntries, flatCopiedRoots } from '#src/pro/cloneNode/configEntries';
+import { cloneRootEntries, flatCopiedRoots, withInstalledRollbackVersion } from '#src/pro/cloneNode/configEntries';
 
 const plain = (value) => JSON.parse(JSON.stringify(value));
 
@@ -48,6 +48,25 @@ describe('clone root entries', () => {
 				'5.3',
 				"the clone's own stays"
 			);
+		}
+	});
+
+	it("keeps the rollbackVersion this node's install wrote, under the leader's entries", () => {
+		const held = { ...structuredClone(leader), rollbackVersion: '5.2' };
+		for (const installed of ['5.4', 5.4, { typo: '5.4' }, null]) {
+			const local = withInstalledRollbackVersion({ rest: false }, { rootPath: '/clone', rollbackVersion: installed });
+			assert.deepStrictEqual(plain(local), plain({ rest: false, rollbackVersion: installed }));
+			assert.deepStrictEqual(plain(cloneRootEntries(held, local).rollbackVersion), plain(installed));
+		}
+		assert.strictEqual(
+			withInstalledRollbackVersion({ rollbackVersion: '5.3' }, { rollbackVersion: '5.4' }).rollbackVersion,
+			'5.3',
+			'the file this node had before the install wins'
+		);
+		for (const installed of [undefined, null, { rootPath: '/clone' }]) {
+			const local = withInstalledRollbackVersion(undefined, installed);
+			assert.deepStrictEqual(local, {});
+			assert.strictEqual(Object.hasOwn(cloneRootEntries(held, local), 'rollbackVersion'), false);
 		}
 	});
 

@@ -14,7 +14,7 @@ import { failedClosedInMemory, getWorkerIndex, processIncarnation } from './mana
 import { failClosedReleases, liveDeploymentId, RejectedReleaseError } from '../../components/releaseCertification.ts';
 import { getConfigObj, getConfigPath } from '../../config/configUtils.ts';
 import * as env from '../../utility/environment/environmentManager.ts';
-import { CONFIG_PARAMS } from '../../utility/hdbTerms.ts';
+import { CONFIG_PARAMS, ROLLBACK_VERSION_CONFIG_KEY } from '../../utility/hdbTerms.ts';
 import { isDomainSocketPathTooLong } from '../../utility/domainSocket.ts';
 import { isDedicatedPoolWorker } from './workerPools.ts';
 import { existsSync } from 'node:fs';
@@ -38,6 +38,8 @@ export function isIsolatedApplication(
 	appName: string,
 	config: Record<string, any> | undefined = getConfigObj()
 ): boolean {
+	// A reserved root key, never an application: a mistyped map there must not claim a dedicated worker.
+	if (appName === ROLLBACK_VERSION_CONFIG_KEY) return false;
 	const entry = config?.[appName];
 	return typeof entry === 'object' && entry !== null && entry.isolated === true;
 }

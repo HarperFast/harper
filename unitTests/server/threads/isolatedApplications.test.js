@@ -31,6 +31,12 @@ describe('isolated applications (harper#642 tier 2)', () => {
 			assert.deepStrictEqual(iso().isolatedApplicationNames(undefined), []);
 		});
 
+		it('never reads the reserved rollbackVersion key as an application', () => {
+			const config = { ...CONFIG, rollbackVersion: { isolated: true } };
+			assert.strictEqual(iso().isIsolatedApplication('rollbackVersion', config), false);
+			assert.deepStrictEqual(iso().isolatedApplicationNames(config), ['iso-one', 'iso-two']);
+		});
+
 		it('counts only installed isolated applications as desired capacity', () => {
 			const root = fs.mkdtempSync(path.join(os.tmpdir(), 'harper-isolated-presence-'));
 			const componentsRoot = path.join(root, 'components');
