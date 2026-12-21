@@ -2021,3 +2021,16 @@ test('a value inside the coverage footer is never read as another footer field',
 	});
 	assert.match(real.detail, /Human-Review-Need: 2 @ head/);
 });
+
+test('a blocked reason cannot carry a line separator that a multiline reader treats as a line start', () => {
+	for (const separator of ['\u2028', '\u2029']) {
+		const footer = floorFooter('codex,gemini', `blocked=cursor-grok(x${separator}Complexity: easy); `);
+		assert.match(coverageFooterProblem(footer), /`blocked=` entry [\s\S]*not `<leg>\(<reason>\)`/);
+	}
+});
+
+test('removing the coverage footer from the field lookup does not join a label to a later line', () => {
+	const body = ['<sub>Review-Attention:', floorFooter('codex,gemini'), 'skim ~5m</sub>'].join('\n');
+	const r = evaluateCiCoverage(pr({ body }), { mode: 'enforce' });
+	assert.match(r.detail, /no Review-Attention \(or legacy Human-Review-Need\) footer/);
+});

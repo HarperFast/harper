@@ -4,9 +4,8 @@ import { classifyPullRequest, easyDiffWaiver, isAiAuthored } from './prExemption
 
 // The grammar of `formatReviewCoverage` (HarperFast/skills-internal
 // skills/cross-model-review/bin/prepush-policy.mjs), whose leg names come from REVIEW_LEGS there.
-// A footer that helper could not have written grants no enforceable coverage. A leg name that is in
-// none of these sets is not malformed: coverage is a floor, so a leg this version has not learned
-// counts toward nothing and holds nothing, while the legs it knows still count.
+// A footer that helper could not have written grants no enforceable coverage; a leg in none of these
+// sets is not malformed, since coverage is a floor.
 export const COVERAGE_LEGS = new Set([
 	'codex',
 	'codex2',
@@ -32,9 +31,9 @@ const BLOCKED_LEGS = new Set([...GATING_LEGS, ...NON_COVERAGE_LEGS]);
 const KNOWN_NAMES = new Set([...COVERAGE_LEGS, ...NON_COVERAGE_LEGS, ...ADJUDICATOR_LABELS, 'none']);
 const LEG_NAME = /^[a-z0-9][a-z0-9._-]*(?:\([a-z0-9][a-z0-9._-]*\))?$/;
 // Reasons and extension values exclude Markdown and HTML delimiters, which would mask a later footer
-// from the line selection, and extension values exclude `;`, which dispatch's reader of the raw body
-// splits on without the space.
-const BLOCKED_ENTRY = /^(.+)\(([^(),;@<>`]+)\)$/;
+// from the line selection, and line separators, which multiline readers of the body treat as line
+// starts. Extension values also exclude `;`, which dispatch's reader of the raw body splits on.
+const BLOCKED_ENTRY = /^(.+)\(([^(),;@<>`\u2028\u2029]+)\)$/;
 const EXTENSION_KEY = /^[a-z][a-z0-9-]*$/;
 const EXTENSION_VALUE = /^[a-z0-9._:,()+-]+$/;
 const sortLegs = (key, allowed, legs, unknown) => {
@@ -235,8 +234,9 @@ export function evaluateCiCoverage(pr, { mode = 'report', required = COVERAGE_RE
 	const reported = `${count} cross-model ${plural} reported${families.length ? ` (${families.join(', ')})` : ''}`;
 	const coverage = count >= required ? reported : `${reported} — policy asks for ${required}`;
 
-	// The coverage footer's own values must not read as another field.
-	const fieldText = proseLines.filter((line) => !COVERAGE_LINE.test(line)).join('\n');
+	// The coverage footer's own values must not read as another field; the placeholder keeps a field
+	// label on the line above from joining a value on the line below.
+	const fieldText = proseLines.map((line) => (COVERAGE_LINE.test(line) ? '\0' : line)).join('\n');
 	const lastFooter = (field, value) =>
 		[
 			...fieldText.matchAll(
