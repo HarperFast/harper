@@ -168,6 +168,11 @@ describe('Source fills from search', function () {
 		await waitFor(() => Node.primaryStore.getEntry('t1')?.value?.name === 'node t1');
 	});
 
+	it('a key get() would refuse does not go to the source', async () => {
+		assert.deepEqual(await search({ conditions: [{ attribute: 'id', value: true }] }), []);
+		assert.deepEqual(calls, []);
+	});
+
 	it('a null primary key does not go to the source', async () => {
 		await assert.rejects(search({ conditions: [{ attribute: 'id', value: null }] }), /not indexed for nulls/);
 		assert.deepEqual(calls, []);

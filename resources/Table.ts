@@ -10529,6 +10529,12 @@ export function makeTable(options): TableResourceClass {
 				meetsStandIns &&
 				((standIn: Entry): MaybePromise<Entry | typeof SKIP | undefined> => {
 					if (!ensure_loaded || context?.onlyIfCached || !hasSourceGet) return canSkip ? SKIP : undefined;
+					// a key get() refuses (a boolean, an oversized key) is no row, rather than a source call and a fill
+					try {
+						checkValidId(standIn.key);
+					} catch {
+						return canSkip ? SKIP : undefined;
+					}
 					const localEntry = standIn[UNCACHED_KEY];
 					// the fill, and what the row reads after the origin wait (its relationships), need a live snapshot
 					if (readTxn?.isDone) return canSkip ? SKIP : undefined;
