@@ -113,21 +113,25 @@ function treeSnapshot(paths) {
 	return out;
 }
 
-async function captureWarnings(fn) {
+async function captureLog(level, fn, target = logger) {
 	const lines = [];
-	const original = logger.warn;
-	const foreign = `foreign-warning-${randomUUID()}`;
-	logger.warn = (...args) => {
+	const original = target[level];
+	const foreign = `foreign-${level}-${randomUUID()}`;
+	target[level] = (...args) => {
 		lines.push(args.map(String).join(' '));
-		return original.apply(logger, args);
+		return original.apply(target, args);
 	};
 	try {
-		logger.warn(foreign);
+		target[level](foreign);
 		const result = await fn();
 		return { result, lines, foreign };
 	} finally {
-		logger.warn = original;
+		target[level] = original;
 	}
+}
+
+function captureWarnings(fn) {
+	return captureLog('warn', fn);
 }
 
 const SU = { hdb_user: { username: 'admin', role: { permission: { super_user: true } } } };
@@ -1372,6 +1376,19 @@ describeUnlessLmdb('restore publication', function () {
 					`expected one combined warning naming both restores; matched=${JSON.stringify(matching)} all=${JSON.stringify(lines)}`
 				);
 				assert.ok(matching[0].includes(committed.name) && matching[0].includes(abandoned.name));
+
+				const scanErrors = await captureLog(
+					'error',
+					() => {
+						assert.strictEqual(loadedItems(committed.name), undefined);
+					},
+					logger.forComponent('storage')
+				);
+				assert.ok(scanErrors.lines.includes(scanErrors.foreign), 'positive control: foreign error captured');
+				const committedErrors = scanErrors.lines.filter((line) => line.includes(committed.name));
+				assert.strictEqual(committedErrors.length, 1, `expected one scan error for ${committed.name}`);
+				assert.match(committedErrors[0], /start Harper writable to finish publishing it/);
+				assert.doesNotMatch(committedErrors[0], /rerun the restore/);
 			} finally {
 				__setReadOnlyModeForTest(undefined);
 			}
@@ -1569,7 +1586,7 @@ describe('read-only startup restore hooks (engine-independent)', function () {
 		assert.deepStrictEqual(matching, []);
 	});
 
-	it('warns in finishCommittedRestoresBeforeStartup when a committed system receipt needs a writable boot', async function () {
+	it('logs an error in finishCommittedRestoresBeforeStartup when a committed system receipt needs a writable boot', async function () {
 		const systemDir = join(tempRoot, 'system');
 		const backupDir = join(tempRoot, 'backups');
 		mkdirSync(systemDir, { recursive: true });
@@ -1596,13 +1613,47 @@ describe('read-only startup restore hooks (engine-independent)', function () {
 		const before = treeSnapshot([tempRoot]);
 
 		__setReadOnlyModeForTest(true);
-		const { lines, foreign } = await captureWarnings(() => finishCommittedRestoresBeforeStartup([tempRoot]));
+		const { lines, foreign } = await captureLog('error', () => finishCommittedRestoresBeforeStartup([tempRoot]));
 
 		assert.deepStrictEqual(treeSnapshot([tempRoot]), before);
-		assert.ok(lines.includes(foreign), 'positive control: foreign warning captured');
+		assert.ok(lines.includes(foreign), 'positive control: foreign error captured');
 		const matching = lines.filter((line) => /skipping pre-startup restore settlement for 'system'/i.test(line));
-		assert.strictEqual(matching.length, 1, `expected one system warning; all=${JSON.stringify(lines)}`);
+		assert.strictEqual(matching.length, 1, `expected one system error; all=${JSON.stringify(lines)}`);
 		assert.match(matching[0], /writable boot is required/i);
+	});
+
+	it('still reports restore safe mode for a pending on_restart receipt whose earlier attempt already started', async function () {
+		const dbName = `ro_started_${process.pid}_${Date.now()}`;
+		const dbDir = join(tempRoot, dbName);
+		const backupDir = join(tempRoot, 'backups');
+		mkdirSync(dbDir, { recursive: true });
+		mkdirSync(backupDir, { recursive: true });
+		const lock = acquireRestoreLock(dbDir);
+		try {
+			writeRestoreReceipt(
+				lock,
+				newRestoreReceipt({
+					route: 'on_restart',
+					state: 'pending',
+					database: dbName,
+					database_path: dbDir,
+					source_database: dbName,
+					backup_dir: backupDir,
+					backup_id: 1,
+					pre_restore_started_at: Date.now(),
+					options: {},
+				})
+			);
+		} finally {
+			releaseRestoreLock(lock);
+		}
+		const before = treeSnapshot([tempRoot]);
+
+		__setReadOnlyModeForTest(true);
+		await recoverRestoresAtStartup();
+
+		assert.deepStrictEqual(treeSnapshot([tempRoot]), before);
+		assert.strictEqual(unpublishedRestoreBlocksComponents(), dbName);
 	});
 });
 

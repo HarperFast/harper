@@ -1885,9 +1885,16 @@ function databasesBlockedByRestore(databasePath: string): Set<string> {
 			logger.warn(`A restore of database '${dbName}' is in progress; not loading it`);
 			blocked.add(dbName);
 		} else if (state === 'incomplete') {
-			logger.error(
-				`Incomplete restore of database '${dbName}' detected (a restore started but did not finish); not loading it — rerun the restore to recover`
-			);
+			const receipt = isReadOnlyMode() ? readRestoreReceipt(join(databasePath, dbName)) : undefined;
+			if (receipt?.kind === 'valid' && receipt.receipt.state === 'committed') {
+				logger.error(
+					`Restore of database '${dbName}' committed before a crash and was left unpublished in read-only mode; not loading it — start Harper writable to finish publishing it`
+				);
+			} else {
+				logger.error(
+					`Incomplete restore of database '${dbName}' detected (a restore started but did not finish); not loading it — rerun the restore to recover`
+				);
+			}
 			blocked.add(dbName);
 		} else if (state === 'pending') {
 			// A reservation stops new opens, not a handle this thread holds: on_restart reserves a database every

@@ -823,7 +823,7 @@ export async function finishCommittedRestoresBeforeStartup(roots?: string[]): Pr
 				(read.receipt.state === 'committed' && !read.receipt.job_id) ||
 				claimAbandonedBeforeDestruction(read.receipt)
 			) {
-				logger.warn(
+				logger.error(
 					`Read-only mode: skipping pre-startup restore settlement for 'system' (${read.receipt.route}, ${read.receipt.state}); a writable boot is required before 'system' can load`
 				);
 			}
