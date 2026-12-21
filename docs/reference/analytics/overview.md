@@ -502,7 +502,7 @@ While history is on, the store is the only place an aggregation period is kept:
 
 A query against the table (`search_by_conditions`, SQL, a REST or resource read) and the external [Prometheus exporter](https://github.com/HarperFast/prometheus-exporter), which reads the table, get no new rows from a node with history on. After a plain upgrade to v5.5.0 they still succeed: they return the rows from before the upgrade, until those expire, and nothing newer. Before you upgrade a node to v5.5.0 (or, with `rollbackVersion` set, before you run `activate_features`), and before you put a new v5.5.0 install behind an existing dashboard, do one of these:
 
-- Read with [`get_analytics`](./operations.md#get_analytics), which reads the table and the store. A window that reaches back more than 48 hours returns [rolled-up rows](./operations.md#analytics-history), whose counters are means per aggregation period. It needs permission for that operation.
+- Read with [`get_analytics`](./operations.md#get_analytics), which reads the table and the store. A window that reaches back past the store's finest tier (48 hours by default) returns [rolled-up rows](./operations.md#analytics-history). It needs permission for that operation.
 - Set `analytics.history: false`, which keeps the table written. 5.4 ignores the setting, so you can add it before the upgrade.
 - Scrape Harper's own metrics endpoint, `/metrics`, in place of the exporter. 5.4 does not have it: keep the table written across the upgrade, with `analytics.history: false` or `rollbackVersion: '5.4'`, until the scrape has moved.
 
