@@ -438,7 +438,6 @@ function findAttribute(name: string, attributes: IndexedAttribute[] | undefined)
 	return attributes?.find((attribute) => attribute.name === name);
 }
 
-// the seeks of a reading, or undefined when it withholds or refuses the bound
 function seeksOf(reading: BoundReading): Seek[] | undefined {
 	return reading === WITHHELD || reading === REFUSED ? undefined : reading;
 }

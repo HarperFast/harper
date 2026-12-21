@@ -8,10 +8,11 @@
  */
 
 import { compareValues, isBigintSpelling, stringToNumber } from '../expressions/values.ts';
+import { ISO_DATE } from '../../utility/common_utils.ts';
 
 export type Comparator = 'equals' | 'ne' | 'lt' | 'le' | 'gt' | 'ge';
 type RangeComparator = 'lt' | 'le' | 'gt' | 'ge';
-export type Bound = [value: unknown, comparator: RangeComparator];
+type Bound = [value: unknown, comparator: RangeComparator];
 
 export interface Seek {
 	comparator: string;
@@ -19,14 +20,14 @@ export interface Seek {
 }
 
 /** No index condition selects the residual's rows: the conjunct stays a residual. */
-export const WITHHELD = 'withheld';
+export const WITHHELD = Symbol('withheld');
 /** The residual has no meaningful reading either (a Date against text, #4151): the statement is refused. */
-export const REFUSED = 'refused';
+export const REFUSED = Symbol('refused');
 
 /** The seeks are OR-ed for `equals` and the ranges, AND-ed for `ne`. */
 export type BoundReading = Seek[] | typeof WITHHELD | typeof REFUSED;
 
-export interface ReadAttribute {
+interface ReadAttribute {
 	type?: string;
 	elementType?: string;
 }
@@ -62,12 +63,15 @@ export function readBound(value: unknown, attribute: ReadAttribute | undefined, 
 		case 'Any': {
 			// the residual equates a string with itself and with every number its reading equals
 			const n = typeof value === 'string' ? stringToNumber(value) : Number.NaN;
-			return n === n
-				? [
-						{ comparator, value },
-						{ comparator, value: n },
-					]
-				: [{ comparator, value }];
+			if (n !== n) return [{ comparator, value }];
+			const seeks: Seek[] = [
+				{ comparator, value },
+				{ comparator, value: n },
+			];
+			// a double cannot hold the integer, which a stored bigint can
+			if (!Number.isSafeInteger(n) && isBigintSpelling(value as string))
+				seeks.push({ comparator, value: BigInt((value as string).trim()) });
+			return seeks;
 		}
 	}
 	return [{ comparator, value }];
@@ -136,7 +140,8 @@ interface End {
 /**
  * A range with a quoted bound on an untyped attribute. The residual reads each stored kind its own way: a boolean
  * by 0 or 1, a number by number, a string as text against a quoted bound; so each kind gets its own seek. A string
- * against an unquoted bound is read as the index orders it (after every number), not by its number.
+ * against an unquoted bound is read as the index orders it (after every number), not by its number. ISO date text
+ * bounds numbers (and Dates) by its epoch, as `autoCast` read it, where the residual orders every number below it.
  */
 function readMixedRange(bounds: Bound[]): BoundReading {
 	const seeks = booleanSeeks(bounds) ?? [];
@@ -149,7 +154,7 @@ function readMixedRange(bounds: Bound[]): BoundReading {
 	for (const [value, comparator] of bounds) {
 		const lower = comparator === 'gt' || comparator === 'ge';
 		const inclusive = comparator === 'ge' || comparator === 'le';
-		const n = numericReading(value);
+		const n = typeof value === 'string' && ISO_DATE.test(value) ? new Date(value).getTime() : numericReading(value);
 		if (n === n) {
 			if (lower) numberLow = tighter(numberLow, { value: n, inclusive }, 1);
 			else numberHigh = tighter(numberHigh, { value: n, inclusive }, -1);

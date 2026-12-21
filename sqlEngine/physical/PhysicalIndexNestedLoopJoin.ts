@@ -98,7 +98,7 @@ export function physicalIndexNestedLoopJoin(left: PhysicalOp, opts: IndexNLJoinO
 function probeValues(value: unknown, opts: IndexNLJoinOptions): unknown[] | undefined {
 	if (neverEqual(value)) return undefined;
 	if (typeof value === 'object' && !(value instanceof Date)) {
-		if (opts.innerIsPrimaryKey) return [value];
+		if (opts.innerIsPrimaryKey && (Array.isArray(value) || ArrayBuffer.isView(value))) return [value];
 		throw new EngineRuntimeError(
 			`a join key of "${opts.innerAttribute}" is an array, object or binary value, which its index cannot look up; join on a scalar value`
 		);
@@ -154,12 +154,13 @@ function buildProbeTarget(
 	values: unknown[],
 	innerSelect: unknown[]
 ): Record<string, unknown> {
-	const leaves: ConditionNode[] = values.map((value) => ({
-		attribute: opts.innerAttribute,
-		value,
-		comparator: 'equals',
-	}));
-	const probe: ConditionNode = leaves.length === 1 ? leaves[0] : { conditions: leaves, operator: 'or' };
+	const probe: ConditionNode =
+		values.length === 1
+			? { attribute: opts.innerAttribute, value: values[0], comparator: 'equals' }
+			: {
+					conditions: values.map((value) => ({ attribute: opts.innerAttribute, value, comparator: 'equals' })),
+					operator: 'or',
+				};
 	let conditions: ConditionNode[];
 	if (opts.innerBaseConditions.length === 0) {
 		conditions = [probe];

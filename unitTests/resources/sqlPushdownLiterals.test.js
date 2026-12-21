@@ -160,6 +160,53 @@ describe('SQL v2 reads a pushed literal as SQL, not as URL text', function () {
 		}
 	});
 
+	it('orders and limits a range with a quoted bound', async () => {
+		for (const engine of ['new', 'auto']) {
+			const rows = await sql(`SELECT id FROM test.SqlPushdownLiteralAny WHERE vi > '20' ORDER BY vi LIMIT 2`, engine);
+			assert.deepStrictEqual(
+				rows.map((row) => row.id),
+				[5, 6],
+				engine
+			);
+			const keyed = await sql(`SELECT id FROM test.SqlPushdownLiteralAny WHERE id > '3' ORDER BY id LIMIT 2`, engine);
+			assert.deepStrictEqual(
+				keyed.map((row) => row.id),
+				[4, 5],
+				engine
+			);
+		}
+	});
+
+	it('reads the text of the status a reading returns as text', async () => {
+		for (const literal of ["'withheld'", "'refused'"])
+			for (const type of ['Int', 'Any'])
+				assert.deepStrictEqual(await select(type, `vi < ${literal}`), await mirror(type, `< ${literal}`), literal);
+	});
+
+	it('bounds numbers on an untyped column by the epoch of an ISO date, as before', async () => {
+		const Stamped = table({
+			table: 'SqlPushdownLiteralStamped',
+			database: 'test',
+			attributes: [
+				{ name: 'id', isPrimaryKey: true },
+				{ name: 'at', indexed: true },
+			],
+		});
+		const cutoff = Date.parse('2024-01-01T00:00:00Z');
+		for (const [id, at] of [
+			[1, cutoff - 1000],
+			[2, cutoff + 1000],
+			[3, '2023-06-01'],
+			[4, '2025-06-01'],
+		])
+			await Stamped.put({ id, at });
+		const stamped = async (where) => ids(await sql(`SELECT id FROM test.SqlPushdownLiteralStamped WHERE ${where}`));
+		assert.deepStrictEqual(await stamped(`at < '2024-01-01T00:00:00Z'`), [1, 3]);
+		assert.deepStrictEqual(await stamped(`at > '2024-01-01T00:00:00Z'`), [2, 4]);
+		await sql(`DELETE FROM test.SqlPushdownLiteralStamped WHERE at < '2024-01-01T00:00:00Z'`);
+		assert.deepStrictEqual(await stamped(`id > 0`), [2, 4]);
+	});
+
 	const WRITES = [
 		['Int', `= 'null'`],
 		['Int', `= '$a'`],
@@ -285,6 +332,20 @@ describe('SQL v2 reads a pushed literal as SQL, not as URL text', function () {
 				assert.deepStrictEqual(await pairs('id'), [[91, ['acme', 'eu']]]);
 			} finally {
 				await Keys.delete(91);
+			}
+		});
+
+		it('refuses an object key on a primary key, which no store looks up', async () => {
+			await Keys.put({ id: 92, k: { region: 'eu' } });
+			try {
+				await assert.rejects(
+					sql(
+						`SELECT o.id FROM test.SqlPushdownLiteralKeys o INNER JOIN test.SqlPushdownLiteralInt i ON o.k = i.id WHERE o.id = 92`
+					),
+					{ name: 'EngineRuntimeError', statusCode: 400 }
+				);
+			} finally {
+				await Keys.delete(92);
 			}
 		});
 
