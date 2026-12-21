@@ -706,14 +706,20 @@ if (args[0] === 'view') {
 				assert.strictEqual(readBacks(), 4);
 			});
 
-			it('reads dist-tags it cannot parse whole as unreadable, whichever way npm prints them, and writes no tag', () => {
-				for (const npm12 of [false, true]) {
-					publishedUnder({ latest: '5.4.3' }, { npm12, dirtyViews: '\n{' });
+			it('takes output that is not one whole JSON value as no read, and writes no tag', () => {
+				for (const [npm12, dirtyViews, message] of [
+					[false, '\n{', /unreadable dist-tags/],
+					[true, '\n{', /unreadable dist-tags/],
+					// A second complete value must not be dropped for the first, or the last one read for the tags.
+					[false, '\n{"latest":"5.6.0"}', /more than one JSON value/],
+					[true, '\n{"latest":"5.6.0"}', /more than one JSON value/],
+				]) {
+					publishedUnder({ latest: '5.4.3' }, { npm12, dirtyViews });
 					writeFileSync(`${state}.log`, '');
 					const result = promote();
-					assert.strictEqual(result.status, 1, `npm12: ${npm12}`);
-					assert.match(result.stderr, /unreadable dist-tags/, `npm12: ${npm12}`);
-					assert.deepStrictEqual(writes(), [], `npm12: ${npm12}`);
+					assert.strictEqual(result.status, 1, `npm12: ${npm12}, ${dirtyViews}`);
+					assert.match(result.stderr, message, `npm12: ${npm12}, ${dirtyViews}`);
+					assert.deepStrictEqual(writes(), [], `npm12: ${npm12}, ${dirtyViews}`);
 				}
 			});
 
