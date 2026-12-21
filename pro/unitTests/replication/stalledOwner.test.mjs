@@ -733,9 +733,11 @@ describe('a placed connection’s reports against the retired-owner fence', () =
 
 	function place(assignment) {
 		const id = ++caseId;
+		// A primary subscription: its node is the peer it dials. A different node would make it a proxied one.
+		const url = `wss://fence-${id}:9933`;
 		const request = {
-			url: `wss://fence-a-${id}:9933`,
-			nodes: [{ url: `wss://fence-b-${id}:9933`, name: `fence-b-${id}` }],
+			url,
+			nodes: [{ url, name: `fence-${id}` }],
 			database: 'data',
 			assignment,
 		};
@@ -794,7 +796,7 @@ describe('a placed connection’s reports against the retired-owner fence', () =
 			await once(server, 'listening');
 			const connection = place(6);
 			try {
-				connection.url = `ws://127.0.0.1:${server.address().port}`;
+				connection.url = connection.subscriptionUrl = `ws://127.0.0.1:${server.address().port}`;
 				await realConnect.call(connection);
 				const deadline = Date.now() + 2_000;
 				while (!reports.some(({ handler }) => handler === 'connectedToNode')) {
