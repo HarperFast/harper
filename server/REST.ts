@@ -1268,14 +1268,22 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 					if (failure && !closed && !refused) throw failure;
 				}
 			} catch (error) {
-				if (error instanceof SubscriptionOverflowError) closeForOverflow(error);
-				else if (error?.statusCode) {
-					if (error.statusCode === 500) harperLogger.warn(errorForLog(error));
+				let overflow = false;
+				let statusCode = 0;
+				try {
+					overflow = error instanceof SubscriptionOverflowError;
+					statusCode = Number(error?.statusCode) || 0;
+				} catch {
+					// a resource can throw any object, and one whose reads throw is failed as an internal error
+				}
+				if (overflow) closeForOverflow(error);
+				else if (statusCode) {
+					if (statusCode === 500) harperLogger.warn(errorForLog(error));
 					else harperLogger.info(errorForLog(error));
 				} else harperLogger.error(errorForLog(error));
 				if (!refused && !closed)
 					refuse(
-						HTTP_TO_WEBSOCKET_CLOSE_CODES[error?.statusCode] || // try to return a helpful code
+						HTTP_TO_WEBSOCKET_CLOSE_CODES[statusCode] || // try to return a helpful code
 							1011, // otherwise generic internal error
 						closeReasonForError(error)
 					);

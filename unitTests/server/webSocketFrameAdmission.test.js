@@ -797,6 +797,47 @@ describe('WebSocket frames from a connection the server has not admitted', () =>
 			});
 		}
 
+		for (const [when, respondWith] of [
+			[
+				'connect() throws it',
+				(failure) => () => {
+					throw failure;
+				},
+			],
+			[
+				'the subscription ends with it',
+				(failure) => () => {
+					const queue = new IterableEventQueue();
+					setImmediate(() => queue.close(failure));
+					return queue;
+				},
+			],
+		]) {
+			it(`closes with 1011 when ${when}, an error whose statusCode getter throws`, async () => {
+				const getterFailure = new Error('statusCode getter failed');
+				const failure = new Error('failed at /srv/app');
+				Object.defineProperty(failure, 'statusCode', {
+					get() {
+						throw getterFailure;
+					},
+				});
+				const unhandled = [];
+				const onUnhandled = (reason) => reason === getterFailure && unhandled.push(reason);
+				process.on('unhandledRejection', onUnhandled);
+				let closed;
+				try {
+					const { listener } = restListener({ respond: respondWith(failure) });
+					accept = (ws, request) => listener(ws, request, Promise.resolve());
+					const client = await connectClient();
+					closed = await client.closed.catch((error) => error);
+				} finally {
+					process.off('unhandledRejection', onUnhandled);
+				}
+				assert.deepStrictEqual(unhandled, []);
+				assert.deepStrictEqual(closed, { code: 1011, reason: 'Error: Internal Server Error' });
+			});
+		}
+
 		it('fails the connection, after rows it sent, when the subscription ends with an error', async () => {
 			const { listener } = restListener({
 				respond: () => {
