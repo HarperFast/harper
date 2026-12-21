@@ -351,6 +351,12 @@ export class HistoryStore {
 		return this.#readEntries(tierIndex, start, metric, histograms, end);
 	}
 
+	/** The key of the oldest entry a tier holds; nothing is decoded. */
+	oldestKey(tierIndex: number): number | undefined {
+		for (const entry of this.#readEntries(tierIndex, 0, KEYS)) return entry.key;
+		return undefined;
+	}
+
 	/** Whether a tier holds an entry keyed in [from, to); nothing is decoded. */
 	holds(tierIndex: number, from: number, to: number): boolean {
 		for (const entry of this.#readEntries(tierIndex, from, KEYS)) return entry.key < to;

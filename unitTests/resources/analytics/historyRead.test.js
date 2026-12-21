@@ -28,7 +28,7 @@ const { EventLoopBudget } = require('#src/utility/eventLoopBudget');
 const { activateFeatures, resetFeatureActivationForTests } = require('#src/upgrade/featureActivation');
 const { chooseTier, readHistory } = require('#src/resources/analytics/historyRead');
 const { stateFromRow } = require('#src/resources/analytics/historyBlock');
-const { MAX_SERIES_PER_ENTRY } = require('#src/resources/analytics/historyStore');
+const { HistoryStore, MAX_SERIES_PER_ENTRY } = require('#src/resources/analytics/historyStore');
 const { Histogram, RELATIVE_ERROR, binValues } = require('#src/resources/analytics/historyHistogram');
 const analytics = require('#src/resources/analytics/write');
 const { samples, exactShape, shapeOf } = require('./histogramSamples.cjs');
@@ -320,11 +320,11 @@ describe('analytics history reads', function () {
 		];
 		for (let key = base; key < base + 5000; key += 1000) await store.writeFolded(1, key, new Map([[metric, series]]));
 		store.firstKey = base - 60000;
-		const read = () =>
+		const read = ({ endTime = base + 3500 } = {}) =>
 			collect(
 				readHistory(store, metric, {
 					startTime: base + 500,
-					endTime: base + 3500,
+					endTime,
 					conditions: [],
 					hostname: async () => server.hostname,
 					tableRead: async () => [],
@@ -335,11 +335,16 @@ describe('analytics history reads', function () {
 			(await read()).map((row) => row.id),
 			[base + 1000, base + 2000, base + 3000]
 		);
-		// once tier 1 holds some of that bucket, tier 1 answers its part of the window, here none of it
+		// tier 1 holding only the part after end_time leaves it standing in
 		await store.writeCycle({ min: base + 3700, rows: [{ row: { metric, path: 'p', count: 1, period: 250 } }] });
 		assert.deepStrictEqual(
 			(await read()).map((row) => row.id),
-			[base + 1000, base + 2000]
+			[base + 1000, base + 2000, base + 3000]
+		);
+		// a window that ends after that cycle has tier 1 answer its part
+		assert.deepStrictEqual(
+			(await read({ endTime: base + 3900 })).map((row) => row.id),
+			[base + 1000, base + 2000, base + 3700]
 		);
 	});
 
@@ -934,7 +939,7 @@ describe('analytics history reads', function () {
 		assert.ok(ticks >= 2, `read let the loop turn ${ticks} times`);
 	});
 
-	it('checks a measure condition with bucket_ms on the rows the table path checks, and gives rolled-up rows bucketRows', async () => {
+	it('checks a measure condition with bucket_ms on the rows the table path checks, however far back the window reaches', async () => {
 		const metric = 'history-bucket-condition';
 		const base = Math.floor(Date.now() / 4000) * 4000 - 16000;
 		await cycle(base + 100, rows(metric, 'a', 1), { history: false });
@@ -969,19 +974,72 @@ describe('analytics history reads', function () {
 			]
 		);
 		assert.deepStrictEqual(fromHistory.map(withoutSource), fromTable.map(withoutSource));
-		// a window past tier 1's retention reads tier 2's rows, which carry the periods they hold
-		const rolledUp = await collect(
-			get(metric, {
-				startTime: base - 120000,
-				endTime: base + 4000,
-				bucketMs: 4000,
-				additionalConditions: [{ attribute: 'bucketRows', comparator: 'equals', value: 2 }],
-			})
-		);
-		assert.deepStrictEqual(
-			rolledUp.map((row) => [row.id, row.count, row.bucketRows]),
-			[[base, 4, 4]]
-		);
+		// a window reaching back past tier 1's retention checks the time tier 1 holds on the same rows
+		assert.deepStrictEqual(await collect(getOp({ ...request, start_time: base - 120000 })), fromHistory);
+	});
+
+	it('checks a measure condition on each part of the window in the finest tier that holds it, and on bucketRows', async () => {
+		const directory = fs.mkdtempSync(path.join(path.dirname(historyStorePath()), 'finest-'));
+		const store = new HistoryStore(directory, TIERS);
+		try {
+			const metric = 'history-finest';
+			const base = Math.floor((Date.now() - 200000) / 8000) * 8000;
+			const folded = (count) =>
+				new Map([[metric, [{ labels: { metric, path: 'p' }, state: stateFromRow({ metric, path: 'p', count }) }]]]);
+			store.firstKey = base - 60000;
+			// tier 3 from base, tier 2 from base + 2000, tier 1 from base + 5100: each part goes to the finest tier holding
+			// it, split at the next coarser period, so [base, +4000) is tier 3's, [+4000, +6000) tier 2's, the rest tier 1's
+			for (const key of [base, base + 4000]) await store.writeFolded(2, key, folded(2));
+			for (let key = base + 2000; key < base + 8000; key += 1000) await store.writeFolded(1, key, folded(2));
+			for (const [at, count] of [
+				[5100, 1],
+				[5600, 4],
+				[6100, 1],
+				[6600, 4],
+				[7100, 1],
+				[7600, 4],
+			])
+				await store.writeCycle({ min: base + at, rows: [{ row: { metric, path: 'p', count } }] });
+			const read = (comparator, bucketMs) =>
+				collect(
+					readHistory(store, metric, {
+						startTime: base,
+						endTime: base + 8000,
+						bucketMs,
+						conditions: [{ attribute: 'count', comparator, value: 3 }],
+						hostname: async () => server.hostname,
+						tableRead: async () => [],
+					})
+				).then((rows) => rows.map((row) => [row.id - base, row.count, row.bucketRows]));
+			assert.deepStrictEqual(await read('greater_than'), [
+				[6600, 4, undefined],
+				[7600, 4, undefined],
+			]);
+			assert.deepStrictEqual(await read('less_than'), [
+				[0, 2, 1],
+				[4000, 2, 1],
+				[5000, 2, 1],
+				[6100, 1, undefined],
+				[7100, 1, undefined],
+			]);
+			assert.deepStrictEqual(await read('greater_than', 4000), [[4000, 4, 2]]);
+			// a rolled-up row carries the periods it holds, which a condition can name
+			assert.deepStrictEqual(
+				await collect(
+					readHistory(store, metric, {
+						startTime: base,
+						endTime: base + 8000,
+						conditions: [{ attribute: 'bucketRows', comparator: 'equals', value: 1 }],
+						hostname: async () => server.hostname,
+						tableRead: async () => [],
+					})
+				).then((rows) => rows.map((row) => row.id - base)),
+				[0, 4000, 5000]
+			);
+		} finally {
+			await store.close();
+			fs.rmSync(directory, { recursive: true, force: true });
+		}
 	});
 
 	it('applies a node condition to the table rows before the cutover too', async () => {
