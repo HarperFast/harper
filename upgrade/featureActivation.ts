@@ -350,8 +350,10 @@ function activationResponse(message: string, activated: FeatureStatus[] = []): A
 
 /**
  * The `activate_features` operation: removes `rollbackVersion` from the configuration file, then from the
- * running process. It runs on the main thread (`chooseOperation` forwards it) and under the lock every
- * writer of that file holds, so the read, the durable write and the publication to every thread are one step.
+ * running process. It runs on the main thread (`chooseOperation` forwards it) and under the lock the
+ * operations that write that file hold, so against them the read, the durable write and the publication to
+ * every thread are one step. A config composition in another process (a start, a local CLI command) does not
+ * take that lock.
  */
 export async function activateFeatures(
 	request: { hdb_user?: { username?: string } } = {}
