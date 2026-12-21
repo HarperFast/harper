@@ -289,6 +289,7 @@ describe('@rowAccess (#5166)', () => {
 					id: ID @primaryKey
 					rank: Int @indexed
 					score: Float @indexed
+					since: String @indexed
 				}
 				type RowAccessLibrary @table(database: "row_access_test") {
 					id: ID @primaryKey
@@ -728,6 +729,29 @@ describe('@rowAccess (#5166)', () => {
 				assert.strictEqual(Bound.rowAccessFor({ user: admin }, 'write').allows(row, row), true);
 			});
 
+			it('binds again after a catalog refresh retypes an attribute it compares, and refuses the claim unquoted', async () => {
+				const Ranked = databases.row_access_test.RowAccessRanked;
+				Ranked.setRowAccess({ read: 'since==$user.claims.since' });
+				const attributes = Ranked.attributes;
+				const position = attributes.findIndex((attribute) => attribute.name === 'since');
+				const declared = attributes[position];
+				try {
+					const user = principal('t1', { since: 'private-since' });
+					Ranked.rowAccessFor({ user });
+					// as a worker that did not declare the schema refreshes it from the catalog
+					attributes.splice(position, 1, { ...declared, type: 'Date' });
+					Ranked.updatedAttributes();
+					const refusal = (error) =>
+						error.statusCode === 400 && !error.message.includes('private-since') && error.cause === undefined;
+					assert.throws(() => Ranked.rowAccessFor({ user }), refusal);
+					await assert.rejects(async () => collect(Ranked.search({ conditions: [] }, { user })), refusal);
+				} finally {
+					attributes.splice(position, 1, declared);
+					Ranked.updatedAttributes();
+					Ranked.setRowAccess({ read: 'rank==$user.claims.rank' });
+				}
+			});
+
 			it('keys a non-finite claim apart from a null one', () => {
 				const Ranked = databases.row_access_test.RowAccessRanked;
 				Ranked.setRowAccess({ read: 'score==$user.claims.score' });
@@ -737,6 +761,9 @@ describe('@rowAccess (#5166)', () => {
 					const unscored = { id: 'u', score: null };
 					assert.notStrictEqual(infinite.allows(unscored), none.allows(unscored));
 					assert.notStrictEqual(infinite.key, none.key);
+					const negativeZero = Ranked.rowAccessFor({ user: principal('f3', { score: '-0' }) });
+					const zero = Ranked.rowAccessFor({ user: principal('f4', { score: '0' }) });
+					assert.notStrictEqual(negativeZero.key, zero.key);
 				} finally {
 					Ranked.setRowAccess({ read: 'rank==$user.claims.rank' });
 				}

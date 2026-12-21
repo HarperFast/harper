@@ -688,8 +688,8 @@ function writeAllowed(matches: (record: any) => boolean, existing: any, next: an
 }
 
 /**
- * Coerced values `JSON.stringify` cannot write, or writes as null: a `BigInt`, a non-finite number, and a `Date` (seen
- * here before its `toJSON`), which is null when invalid.
+ * Coerced values `JSON.stringify` cannot write, or writes as another: a `BigInt`, a non-finite number, `-0`, and a
+ * `Date` (seen here before its `toJSON`), which is null when invalid.
  */
 function typedJSONValue(this: any, key: string, value: any): any {
 	const original = this[key];
@@ -697,7 +697,8 @@ function typedJSONValue(this: any, key: string, value: any): any {
 		const time = original.getTime();
 		return { date: Number.isNaN(time) ? 'invalid' : time };
 	}
-	if (typeof value === 'number' && !Number.isFinite(value)) return { number: String(value) };
+	if (typeof value === 'number' && (!Number.isFinite(value) || Object.is(value, -0)))
+		return { number: Object.is(value, -0) ? '-0' : String(value) };
 	return typeof value === 'bigint' ? { bigint: value.toString() } : value;
 }
 
@@ -15411,7 +15412,7 @@ export function makeTable(options): TableResourceClass {
 					.update(
 						// a branch shares its base's database name
 						JSON.stringify(
-							[databaseName, isBranch ? (primaryStore.rootStore?.path ?? null) : null, tableName, kind, prepared],
+							[databaseName, isBranch ? ['branch', primaryStore.rootStore?.path] : null, tableName, kind, prepared],
 							typedJSONValue
 						)
 					)
@@ -15424,7 +15425,9 @@ export function makeTable(options): TableResourceClass {
 		let cached = rowAccessCache.get(key);
 		if (cached) rowAccessCache.delete(key);
 		else if (rowAccessCache.size >= ROW_ACCESS_CACHE_SIZE) rowAccessCache.delete(rowAccessCache.keys().next().value);
-		if (cached?.rowAccess !== rowAccess) cached = { rowAccess };
+		// an attribute's type, which the bound claims are coerced to, can change under the same rules
+		if (cached?.rowAccess !== rowAccess || cached.generation !== rowAccessGeneration)
+			cached = { rowAccess, generation: rowAccessGeneration };
 		// re-inserted, so the least recently used principal is evicted first
 		rowAccessCache.set(key, cached);
 		return cached;
