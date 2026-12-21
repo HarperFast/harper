@@ -7844,13 +7844,16 @@ export function makeTable(options): TableResourceClass {
 					if (options?.residencyId != undefined) residencyId = options.residencyId;
 					// options/context expiresAt are the most specific overrides, except that a source-applied write
 					// skips the context's: the apply loop shares one context (its first event, or the transaction
-					// event) across the whole source transaction. A record @expiresAt field (resolved below, once
+					// event) across the whole source transaction. A source-fill context's expiresAt is the cache
+					// record's, which getFromSource passes as options.expiresAt, so a sibling-table write made through
+					// that context must not inherit it. A record @expiresAt field (resolved below, once
 					// recordToStore is merged) overrides the table default in both directions; the table default is
 					// the final fallback. -1 means no expiration.
 					let expiresAt: number | undefined = options?.expiresAt ?? undefined;
 					if (expiresAt === undefined) {
 						const contextExpiresAt = context?.expiresAt;
-						if (contextExpiresAt != undefined && !options?.isNotification) expiresAt = contextExpiresAt;
+						if (contextExpiresAt != undefined && !options?.isNotification && !(context as any).isSourceFill)
+							expiresAt = contextExpiresAt;
 					}
 					let auditExpiresAt: number | undefined;
 					let additionalAuditRefs: Array<{ version: number; nodeId: number }> = []; // track additional audit refs to store
@@ -16801,6 +16804,7 @@ export function makeTable(options): TableResourceClass {
 		// we create a new context for the source, we want to determine the timestamp and don't want to
 		// attribute this to the current user
 		const sourceContext = {
+			isSourceFill: true,
 			requestContext: context,
 			// provide access to previous data
 			replacingRecord: existingRecord,

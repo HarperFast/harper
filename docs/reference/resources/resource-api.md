@@ -432,6 +432,8 @@ Context properties available inside a source `get()`:
 | `lastModified`     | Set this to propagate the origin's timestamp as Harper's `ETag` / `Last-Modified`             |
 | `expiresAt`        | Set this (milliseconds epoch) to give the record a per-entry TTL overriding the table default |
 
+`expiresAt` applies only to the cached record. Writes the source makes to other tables keep their own expiry.
+
 #### Source `subscribe` — active caching
 
 For data sources that can push change notifications, implement a `subscribe` method returning an async iterable of events. Harper calls `subscribe` once per process and propagates updates to the cache automatically — no polling needed.
