@@ -4,7 +4,8 @@
 //  - v5.1.26 (#2019, backport of #2015): a secure port's per-worker Node UDS mirror gets the port's 'upgrade'
 //    dispatch, and the port's server carries `udsMirror`. v5.1.x has no uWS backend.
 //  - v5.2.0 (#1841, #1858, #2010): TLS listeners carry `appliedCiphers`, `verifiesClientCerts`, `mtlsRequired`.
-//    v5.2.0 also first ships the opt-in uWS mirror (HARPER_UWS_UDS, `udsMirrorUwsConfig`).
+//    v5.2.0 also first ships the opt-in uWS mirror (`udsMirrorUwsConfig`), the default from v5.5.0
+//    (`http.domainSocketServer`).
 
 const testUtils = require('../testUtils.js');
 testUtils.preTestPrep();
@@ -17,6 +18,7 @@ const WebSocket = require('ws');
 const env = require('#src/utility/environment/environmentManager');
 const { CONFIG_PARAMS } = require('#src/utility/hdbTerms');
 const { server } = require('#src/server/Server');
+const { isBun } = require('#src/server/serverHelpers/Request');
 require('#src/server/threads/threadServer'); // side effect: server.socket
 const { uwsServeConfigs } = require('#src/server/http'); // loading it installs server.http / ws / upgrade
 const { SERVERS, portServer } = require('#src/server/serverRegistry');
@@ -31,13 +33,16 @@ const UPGRADE_REQUEST =
 	'GET /impact HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n' +
 	'Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n';
 
-function withUnixDomainSockets(enabled, register) {
+function withUnixDomainSockets(enabled, register, domainSocketServer = 'node') {
 	const before = env.get(CONFIG_PARAMS.TLS_UNIXDOMAINSOCKETS);
+	const serverBefore = env.get(CONFIG_PARAMS.HTTP_DOMAINSOCKETSERVER);
 	env.setProperty(CONFIG_PARAMS.TLS_UNIXDOMAINSOCKETS, enabled);
+	env.setProperty(CONFIG_PARAMS.HTTP_DOMAINSOCKETSERVER, domainSocketServer);
 	try {
 		return register();
 	} finally {
 		env.setProperty(CONFIG_PARAMS.TLS_UNIXDOMAINSOCKETS, before);
+		env.setProperty(CONFIG_PARAMS.HTTP_DOMAINSOCKETSERVER, serverBefore);
 	}
 }
 
@@ -68,14 +73,7 @@ function withDeadline(promise, what, ms = 5000) {
 }
 
 function withUwsUnixDomainSockets(register) {
-	const before = process.env.HARPER_UWS_UDS;
-	process.env.HARPER_UWS_UDS = '1';
-	try {
-		return withUnixDomainSockets(true, register);
-	} finally {
-		if (before === undefined) delete process.env.HARPER_UWS_UDS;
-		else process.env.HARPER_UWS_UDS = before;
-	}
+	return withUnixDomainSockets(true, register, 'uws');
 }
 
 // Raw socket: reports the bytes the server sent before it closed, sent a complete response head, or `ms` elapsed.
@@ -230,17 +228,52 @@ describe('server global caller impact: UDS mirror upgrade dispatch (v5.1.26) and
 			assert.strictEqual(httpServer.listenerCount('upgrade'), 1);
 		});
 
-		it('server.ws(listener, { securePort }) under HARPER_UWS_UDS: the uWS mirror config gets the WebSocket handler', () => {
-			// New with v5.2.0's opt-in uWS backend.
+		it('server.ws(listener, { securePort }) by default: the uWS mirror config gets the WebSocket handler', function () {
+			if (process.platform === 'win32' || isBun) this.skip(); // no uWS mirror there
+			// New with v5.2.0's opt-in uWS backend, the default from v5.5.0. The Node mirror is still built, as its fallback.
 			const securePort = nextPort++;
 			const [httpServer] = withUwsUnixDomainSockets(() => server.ws(() => {}, { securePort }));
-			assert.strictEqual(httpServer.udsMirror, undefined);
 			assert.strictEqual(typeof httpServer.udsMirrorUwsConfig?.wsHandler, 'function');
+			assert.strictEqual(httpServer.udsMirror, httpServer.udsMirrorUwsConfig.fallbackServer);
+			assert.strictEqual(mirrorKeyOf(securePort), undefined);
 		});
 
-		it('server.upgrade(middleware) under HARPER_UWS_UDS: the uWS mirror runs server.ws listeners but not upgrade middleware', async () => {
-			// New with v5.2.0's opt-in uWS backend: uWS accepts the handshake natively, so the upgrade chain is never
-			// consulted (warnIfUpgradeMiddlewareUnreachable only logs).
+		it('the operations API mirror stays on the Node server, and http.domainSocketServer: node keeps every mirror there', () => {
+			const opsPort = nextPort++;
+			const [opsServer] = withUwsUnixDomainSockets(() =>
+				server.http(() => {}, { securePort: opsPort, usageType: 'operations-api' })
+			);
+			assert.strictEqual(opsServer.udsMirrorUwsConfig, undefined);
+			assert.strictEqual(SERVERS[mirrorKeyOf(opsPort)], opsServer.udsMirror);
+			const securePort = nextPort++;
+			const [nodeServer] = withUnixDomainSockets(true, () => server.http(() => {}, { securePort }), 'node');
+			assert.strictEqual(nodeServer.udsMirrorUwsConfig, undefined);
+			assert.strictEqual(SERVERS[mirrorKeyOf(securePort)], nodeServer.udsMirror);
+		});
+
+		it('a port that verifies client certificates is mirrored by uWS, which decodes the forwarded certificate', function () {
+			if (process.platform === 'win32' || isBun) this.skip(); // no uWS mirror there
+			const securePort = nextPort++;
+			const [mtlsServer] = withUwsUnixDomainSockets(() => server.http(() => {}, { securePort, mtls: true }));
+			assert.strictEqual(mtlsServer.verifiesClientCerts, true);
+			assert.strictEqual(mtlsServer.udsMirrorUwsConfig?.proxyProtocol, true);
+			assert.strictEqual(mtlsServer.udsMirrorUwsConfig.fallbackServer.verifiesClientCerts, true);
+			assert.strictEqual(mirrorKeyOf(securePort), undefined);
+		});
+
+		it('a replication listener keeps its mirror on the Node server', () => {
+			const securePort = nextPort++;
+			const [replicationServer] = withUwsUnixDomainSockets(() =>
+				server.ws(() => {}, { securePort, usageType: 'replication', mtls: true })
+			);
+			assert.strictEqual(replicationServer.udsMirrorUwsConfig, undefined);
+			assert.strictEqual(SERVERS[mirrorKeyOf(securePort)], replicationServer.udsMirror);
+		});
+
+		it('server.upgrade(middleware) with the uWS mirror: its wsHandler runs server.ws listeners but not upgrade middleware', async function () {
+			if (process.platform === 'win32' || isBun) this.skip(); // no uWS mirror there
+			// uWS accepts the handshake natively, so the upgrade chain is never consulted there; a mirror whose port
+			// has such middleware is bound with its Node server instead (threadServerListenOnPorts.test.js).
 			const securePort = nextPort++;
 			let middlewareCalls = 0;
 			let reached;

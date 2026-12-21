@@ -616,6 +616,7 @@ export function configValidator(configJson, skipFsValidation = false) {
 			port: portConstraints,
 			securePort: portConstraints,
 			maxHeaderSize: number.optional(),
+			domainSocketServer: string.valid('uws', 'node').optional(),
 			mtls: Joi.alternatives([
 				boolean.optional(),
 				Joi.object({
@@ -753,6 +754,13 @@ export function configValidator(configJson, skipFsValidation = false) {
 		sql: sqlSchema.optional(),
 		ignoreScripts: boolean.optional(),
 		tls: Joi.alternatives([Joi.array().items(tlsConstraints), tlsConstraints]),
+		// open: an application deployed under this name before the section existed keeps its own entry here
+		subscriptions: Joi.object({
+			maxQueuedEvents: Joi.number().integer().min(1000).optional(),
+		})
+			.unknown(true)
+			.allow(null, false)
+			.optional(),
 	});
 
 	// Not using the validation wrapper here because we need the result if validation is successful because

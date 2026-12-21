@@ -193,6 +193,27 @@ describe('Vector search by sort text on an @embed attribute', () => {
 		assert.equal(embed.calls[0].opts.inputType, 'query');
 	});
 
+	it('bills no model call for a principal whose @rowAccess read scope admits no row', async () => {
+		Doc.setRowAccess({ read: 'tag=in=$user.claims.tags' });
+		try {
+			const user = { username: 'acme:u1', id: 'u1', provider: 'acme', claims: { tags: [] }, _identityProvider: true };
+			const rows = await fromAsync(
+				Doc.search({ sort: { attribute: 'embedding', text: 'red fruit' }, limit: 2 }, { user })
+			);
+			assert.deepStrictEqual(rows, []);
+			assert.equal(queryCalls().length, 0);
+			// a scope that admits rows still embeds the text
+			const scoped = { ...user, claims: { tags: ['odd'] } };
+			const ids = (
+				await fromAsync(Doc.search({ sort: { attribute: 'embedding', text: 'red fruit' }, limit: 4 }, { user: scoped }))
+			).map((row) => row.id);
+			assert.equal(queryCalls().length, 1);
+			assert.deepStrictEqual(ids.sort(), [1, 3]);
+		} finally {
+			Doc.setRowAccess(null);
+		}
+	});
+
 	it('ranks and reports $distance exactly as the same search given the embedded vector as target', async () => {
 		for (const text of Object.keys(QUERY_VECTORS)) {
 			const select = ['id', 'content', '$distance'];

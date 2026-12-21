@@ -14,6 +14,10 @@ describe('toCloseReason', () => {
 		assert.strictEqual(toCloseReason('Login failed'), 'Login failed');
 	});
 
+	it('gives no reason for text that is not a string', () => {
+		for (const text of [undefined, 409, { toString: () => 'x' }]) assert.strictEqual(toCloseReason(text), '');
+	});
+
 	it('passes a reason of exactly the limit through unchanged', () => {
 		const exact = 'a'.repeat(LIMIT);
 		assert.strictEqual(toCloseReason(exact), exact);

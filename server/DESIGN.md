@@ -320,7 +320,7 @@ Any layer that establishes Harper owns the route then settles the deferred state
 - `static.ts` — after a static file entry matches
 - `mqtt.ts` WebSocket handler — once the pending HTTP chain settles, before the first packet
 - `components/mcp/adapters/harperHttp.ts` — after the WebSocket hand-off, before the body is read
-- `security/fastifyAuth.ts → authorize()` — when a legacy Fastify route runs `hdbCore.preValidation` (not under uWS or Bun: `injectToFastify()` carries no base request)
+- `security/fastifyAuth.ts → authorize()` — when a legacy Fastify route runs `hdbCore.preValidation` (not under Bun: `injectToFastify()` carries no base request; uWS carries it, see `fastifyInjectContext.ts`)
 
 **Every Harper-owned handler registered `after: 'authentication'` owes this settlement**, because
 declining to call `nextHandler` is precisely the moment ownership is settled. A handler that skips
@@ -589,7 +589,7 @@ With `tls.unixDomainSockets: true`, every secure port gets a per-worker cleartex
 worker. The mirror is a **separate** `http.Server` instance registered in `SERVERS[udsPath]` — it is
 _not_ `httpServers[port]` — so anything wired by port key (upgrade listeners, uWS `wsHandler`,
 mTLS flags, socket options) must be explicitly propagated to it. `getHTTPServer()` exposes the
-mirror as `server.udsMirror` (Node) / `server.udsMirrorUwsConfig` (HARPER_UWS_UDS) for exactly this;
+mirror as `server.udsMirror` (Node) / `server.udsMirrorUwsConfig` (uWS, `http.domainSocketServer`) for exactly this;
 `onWebSocket()` uses those to attach the `'upgrade'` dispatch and uWS `wsHandler`. Two lessons paid
 for in production (WS handshakes died with a zero-byte close on the mirrors while SSE worked):
 
@@ -609,12 +609,22 @@ for in production (WS handshakes died with a zero-byte close on the mirrors whil
 The h2c mirror (`HARPER_H2C_UDS`) is exempt: HTTP/1.1 `Upgrade` doesn't exist in h2, and the
 fronting proxy routes WS to the h1 mirror by ALPN.
 
-Known limitation on uWS-served transports (`HARPER_UWS_HTTP` ports, `HARPER_UWS_UDS` mirrors):
-uWS accepts WebSocket handshakes natively in `app.ws()`, so `server.upgrade()` middleware never
-runs pre-handshake there (auth is unaffected — it runs in the WS connection chain on both paths,
-matching Node's upgrade-then-authorize order). No core component registers custom upgrade
-middleware; `onUpgrade()`/`installUwsWsHandler()` warn when one is registered for a uWS-served
-port so the gap is visible instead of silent.
+The Node mirror is built for every mirror, uWS or not, and `onWebSocket()` wires both: a uWS mirror is
+bound as Node whenever uWS cannot serve it (`listenOnUwsServer`: the binding does not load, the bind
+fails, or `hasUpgradeMiddleware()`), so neither may be wired alone. The last is the contract boundary:
+uWS completes a handshake natively, and `server.upgrade()` middleware receives Node's
+`(request, socket, head)` and may hand the socket to another server (the documented Next.js HMR
+example). The choice is made at bind time, after components register; middleware registered later
+(or on a `HARPER_UWS_HTTP` port, which has no Node server) only gets
+`warnIfUpgradeMiddlewareUnreachable()`'s warning.
+
+A uWS mirror reads PROXY headers as the Node one does: `connectionFromProxyHeader` runs the same
+`applyDefaultPeerCertificate`/`applyProxyHeader` on a socket-shaped object, once per connection. The
+binding keeps that object with the connection (`setConnectionData`) and releases it at close or upgrade,
+so the upgrade handler reads it before `res.upgrade`. Replication listeners stay on Node by `usageType`:
+replication reads the Node socket. The mirror hands the Node mirror's resolved keep-alive, headers and
+request timeouts to the binding, which times them as Node does; the request budget runs through pauses,
+so the adapter's own upload-stall timer is off there.
 
 While an isolated application's mirror is down the proxy falls back to the pool, so a shared worker answers that
 application's root-config host with 503 rather than another application's routes (`server/isolatedHostGuard.ts`).
@@ -635,7 +645,7 @@ GET/HEAD/OPTIONS go through `rejectWhenLoopDelayed`: an admitted read runs synch
 
 A response stream that fails after its first byte has no status left to report the failure with. The only signal HTTP/1.1 has is an incomplete message: the connection closes without the chunked terminator. So each transport sink ends the response for a source `'end'` and aborts the connection for anything else — a source `'error'`, or a `'close'` with no `'end'`. Ending cleanly instead hands the client a truncated body framed as a complete 200; formats that truncate at a record boundary (CSV, NDJSON, a msgpack sequence) then parse as a valid shorter result.
 
-Node gets this from `stream.pipeline` in `pipeBodyToResponse`, except for a body whose head is still unwritten when it reaches the sink (static's `send()`, an unknown-size `Blob`). A failure before its first byte still has a status to report, and `pipeline` would destroy the response instead, even after the error response was ended (a large error body is cut off). So `pipeBeforeHeaders` owns that pipe: a source `'error'` is answered with the error's own 4xx/5xx status (else 500) and its `error.headers` (never a `Content-Length`, which would not describe the replacement body), drops the entity headers the body staged, sets `Cache-Control: no-store`, and sends the message only of a `ClientError` or an error that sets `expose` (a blob or filesystem error can name a path); the connection aborts as above once the head is committed. For these bodies the response outcome is recorded on `'close'` from `nodeResponse.statusCode`, so an aborted request keeps the status it started with. uWS has no Writable to pipe into, so `streamResponse` wires the events itself and calls `res.close()`, which also runs `onAborted` and aborts the request signal. It also checks `source.destroyed`: the uWS handler resolves asynchronously, so a source can be destroyed, and its `'close'` already emitted, before the sink listens for it — the response would stay open forever. The `'error'` listener goes on before that check, because `destroy(error)` emits on a later tick and an `'error'` with no listener is thrown. Under Bun the main port is a `node:http` server and takes the `pipeBodyToResponse` path; the `Bun.serve` fetch handler buffers a stream body before it responds, so a failed source there is an ordinary error response.
+Node gets this from `stream.pipeline` in `pipeBodyToResponse`, except for a body whose head is still unwritten when it reaches the sink (static's `send()`, an unknown-size `Blob`). A failure before its first byte still has a status to report, and `pipeline` would destroy the response instead, even after the error response was ended (a large error body is cut off). So `pipeBeforeHeaders` owns that pipe: a source `'error'` is answered with the error's own 4xx/5xx status (else 500) and its `error.headers` (never a `Content-Length`, which would not describe the replacement body), drops the entity headers the body staged, sets `Cache-Control: no-store`, and sends the message only of a `ClientError` or an error that sets `expose` (a blob or filesystem error can name a path); the connection aborts as above once the head is committed. For these bodies the response outcome is recorded on `'close'` from `nodeResponse.statusCode`, so an aborted request keeps the status it started with. uWS has no Writable to pipe into, so `streamResponse` wires the events itself and calls `res.close()`, which also runs `onAborted` and aborts the request signal. It also checks `source.destroyed`: the uWS handler resolves asynchronously, so a source can be destroyed, and its `'close'` already emitted, before the sink listens for it — the response would stay open forever. The `'error'` listener goes on before that check, because `destroy(error)` emits on a later tick and an `'error'` with no listener is thrown. A uWS body with a declared length (a static file, a `Blob` that knows its size) is the exception: it is complete once `tryEnd` takes its last declared byte, since Content-Length framing already tells the client the message is whole; a source that ends short or runs past the length still aborts. Under Bun the main port is a `node:http` server and takes the `pipeBodyToResponse` path; the `Bun.serve` fetch handler buffers a stream body before it responds, so a failed source there is an ordinary error response.
 
 This is the transport's fallback, not the error contract. SSE and NDJSON GETs hold their first step so an immediate failure is still an HTTP status, and they report later failures in-band ([Streaming startup errors](#streaming-startup-errors)). Every other format commits when the handler returns the stream, so a failure before its first chunk aborts the connection too. Pinned by `unitTests/server/serverHelpers/uwsServer.test.js` ("a response stream that does not end cleanly"), `unitTests/server/static.test.js` for the Node pre-header answer and, end to end on every runtime leg, by `integrationTests/server/response-compression.test.ts`.
 
@@ -643,7 +653,7 @@ This is the transport's fallback, not the error contract. SSE and NDJSON GETs ho
 
 `staticFiles`/`indexEntries` are watcher snapshots: a file can vanish before its unlink event, and a symlink target removed outside the watched tree (`followSymlinks: false`) never emits one. `resolveExisting` turns `ENOENT`/`ENOTDIR` from the handler's `realpathSync` into a miss, which takes the ordinary `fallthrough` / `notFound` / built-in-404 path. A throw there would reach `onError` as a 500 whose body names the absolute path. Other errnos still propagate (a request with deferred failed credentials still gets its 401 first). Entries are deliberately not evicted: a restored symlink target serves again with no event. The deferred credential rejection is settled only after resolution succeeds, so a miss that falls through leaves it for the downstream owner. A missing `notFound` file answers the built-in 404 (not its configured status) and warns once per path until the file reappears.
 
-Not covered: only the finally selected candidate is resolved, so a vanished direct match does not retry `extensions`, and a stale index redirect still answers 301. A file removed after resolution fails inside `send`, where `pipeBeforeHeaders` handles it on the Node stack.
+Not covered: only the finally selected candidate is resolved, so a vanished direct match does not retry `extensions`, and a stale index redirect still answers 301. A file removed after resolution fails inside `send`, where `pipeBeforeHeaders` handles it on the Node stack and `startSendStream` gives the same answer on uWS.
 
 ## A coarse uWS 413 drains a closing upload before ending the response
 

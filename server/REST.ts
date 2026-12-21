@@ -13,7 +13,8 @@ import {
 } from '../server/serverHelpers/contentTypes.ts';
 import { addAnalyticsListener, recordAction, recordActionBinary } from '../resources/analytics/write.ts';
 import * as harperLogger from '../utility/logging/harper_logger.ts';
-import { ServerError, ClientError } from '../utility/errors/hdbError.ts';
+import { ServerError, ClientError, SubscriptionOverflowError } from '../utility/errors/hdbError.ts';
+import { METRIC } from '../resources/analytics/metadata.ts';
 import { Resources } from '../resources/Resources.ts';
 import {
 	Resource,
@@ -23,7 +24,7 @@ import {
 	searchOpening,
 	releaseSearchOpening,
 } from '../resources/Resource.ts';
-import { IterableEventQueue } from '../resources/IterableEventQueue.ts';
+import { BoundedEventQueue, IterableEventQueue } from '../resources/IterableEventQueue.ts';
 import { transaction } from '../resources/transaction.ts';
 import { Headers, mergeHeaders, addVaryHeader } from '../server/serverHelpers/Headers.ts';
 import { generateJsonApi } from '../resources/openApi.ts';
@@ -39,7 +40,10 @@ import {
 import { toCloseReason } from './serverHelpers/webSocketCloseReason.ts';
 import {
 	PRE_VERDICT_LIMIT_REASON,
+	PRE_VERDICT_MAX_BYTES,
 	UNDECODABLE_MESSAGE_REASON,
+	UNREAD_LIMIT_REASON,
+	UNREAD_MAX_FRAMES,
 	WEBSOCKET_INVALID_PAYLOAD,
 	WEBSOCKET_MESSAGE_TOO_BIG,
 	WEBSOCKET_OPEN,
@@ -47,6 +51,7 @@ import {
 	closeAndStopReading,
 } from './serverHelpers/webSocketAdmission.ts';
 import { completeMultipartBody, cancelMultipartBody } from './serverHelpers/multipartForm.ts';
+import { registeredProtocolTokens } from './serverHelpers/webSocketProtocol.ts';
 import {
 	EVENT_STREAM_RESUME_MODES,
 	resumeTableEventStream,
@@ -278,7 +283,7 @@ function pathExtensionContentType(resource, target: RequestTarget, request): str
 }
 
 function logIteratorReturnFailure(error) {
-	harperLogger.warn('Ending the response of a refused WebSocket connection failed:', errorForLog(error));
+	harperLogger.warn('Ending the response of a closed WebSocket connection failed:', errorForLog(error));
 }
 
 function unapplied(writeCondition): boolean {
@@ -1016,6 +1021,8 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 			mountResumeModes.set(mountKey, { mode: eventStreamResume, application: scope.appName });
 	};
 	if (startedMounts.has(mountKey)) return declareResumeMode();
+	// so an invalid token cannot leave the route marked started without its WebSocket handler
+	if ((httpOptions as any).webSocket !== false) registeredProtocolTokens((httpOptions as any).subProtocol);
 	scope.server.http(
 		(request: any, nextHandler) =>
 			request.isWebSocket ? undefined : http(request, nextHandler, resources, httpOptions, mountKey),
@@ -1028,7 +1035,7 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 	scope.server.ws(
 		async (ws, request: any, chainCompletion) => {
 			connectionCount++;
-			const incomingMessages = new IterableEventQueue();
+			const incomingMessages = new BoundedEventQueue(UNREAD_MAX_FRAMES, PRE_VERDICT_MAX_BYTES);
 			if (!addedMetrics) {
 				addedMetrics = true;
 				addAnalyticsListener(reportConnections);
@@ -1051,6 +1058,18 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 				else refuse(WEBSOCKET_MESSAGE_TOO_BIG, PRE_VERDICT_LIMIT_REASON);
 			};
 			const deliver = (body) => {
+				if (!incomingMessages.canAccept(body.length)) {
+					// before the close listeners: one that overflows the response would otherwise answer 1013, not 1009
+					refused = true;
+					try {
+						// first: uWS runs the socket's close listeners inside the close that refuse() sends
+						incomingMessages.close();
+					} catch (error) {
+						harperLogger.warn('A WebSocket close listener failed:', errorForLog(error));
+					}
+					refuse(WEBSOCKET_MESSAGE_TOO_BIG, UNREAD_LIMIT_REASON);
+					return false;
+				}
 				let data;
 				try {
 					if (!deserializer)
@@ -1066,7 +1085,15 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 					return false;
 				}
 				recordAction(body.length, 'bytes-received', request.handlerPath, 'message', 'ws');
-				incomingMessages.push(data);
+				try {
+					incomingMessages.deliver(data, body.length);
+				} catch (error) {
+					// runs inside the transport's callback, where a throw is uncaught
+					harperLogger.error(errorForLog(error));
+					// a listener may already have closed it for an overflow, which keeps its slow reader
+					if (!refused && !closed) refuse(1011, toCloseReason(errorToString(error)));
+					return false;
+				}
 				return true;
 			};
 			let messageListener = holdFrame;
@@ -1075,14 +1102,20 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 				heldFrames = undefined;
 				onDrain();
 				closeAndStopReading(ws, code, reason, messageListener);
+				releaseResponse();
+			};
+			(ws as any).on('message', holdFrame);
+			let iterator;
+			let responseReleased = false;
+			const releaseResponse = () => {
+				if (responseReleased || !iterator) return;
+				responseReleased = true;
 				try {
-					Promise.resolve(iterator?.return?.()).catch(logIteratorReturnFailure);
+					Promise.resolve(iterator.return?.()).catch(logIteratorReturnFailure);
 				} catch (error) {
 					logIteratorReturnFailure(error);
 				}
 			};
-			(ws as any).on('message', holdFrame);
-			let iterator;
 			const socket = (ws as any)._socket;
 			let closed = false;
 			let resolveDrain: (() => void) | undefined;
@@ -1098,10 +1131,38 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 				onDrain();
 				connectionCount--;
 				recordActionBinary(!hasError, 'connection', 'ws', 'disconnect');
-				incomingMessages.emit('close');
-				iterator?.return?.();
-				request._abort?.();
+				try {
+					incomingMessages.endWhenRead();
+				} catch (error) {
+					harperLogger.warn('A WebSocket close listener failed:', errorForLog(error));
+				} finally {
+					releaseResponse();
+					try {
+						request._abort?.();
+					} catch (error) {
+						harperLogger.warn('Aborting a closed WebSocket request failed:', errorForLog(error));
+					}
+				}
 			});
+			// runs from the subscription's 'close', which must reach its other listeners
+			const closeForOverflow = (error: SubscriptionOverflowError) => {
+				if (refused || closed) return;
+				// not refuse(): its drop after two seconds would end a slow reader before it reads the close
+				refused = true;
+				onDrain();
+				(ws as any).removeListener('message', messageListener);
+				try {
+					recordActionBinary(true, METRIC.SUBSCRIPTION_OVERFLOW, 'ws');
+				} catch (error) {
+					harperLogger.warn(errorForLog(error));
+				}
+				try {
+					ws.close(WS_TRY_AGAIN_LATER, toCloseReason(errorToString(error)));
+				} catch (error) {
+					harperLogger.warn(errorForLog(error));
+				}
+				releaseResponse();
+			};
 			try {
 				await chainCompletion;
 				// a shutdown can start the close before the verdict
@@ -1144,16 +1205,32 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 					});
 					iterator = responseStream[Symbol.asyncIterator]();
 					if (closed || refused) {
-						await iterator.return?.();
+						releaseResponse();
 						return;
+					}
+					// this loop can be waiting on 'drain' when the subscription overflows, and would not read it again
+					if (responseStream instanceof IterableEventQueue) {
+						const onSourceClose = () => {
+							if (responseStream.closedWith instanceof SubscriptionOverflowError)
+								closeForOverflow(responseStream.closedWith);
+						};
+						if (responseStream.closed) onSourceClose();
+						// ahead of the resource's own listeners, so one that throws cannot skip it
+						else responseStream.prependOnceListener('close', onSourceClose);
 					}
 
 					while (!closed && !refused) {
 						const result = await iterator.next();
 						if (result.done || closed || refused) break;
+						if (result.value instanceof SubscriptionOverflowError) {
+							closeForOverflow(result.value);
+							break;
+						}
 						const messageBinary = await serializeMessage(result.value, request);
 						if (closed || refused) break;
 						ws.send(messageBinary as string | Buffer<ArrayBuffer>);
+						// a send the transport dropped closed the connection, whenever its 'close' is emitted
+						if (closed || socket?.closed) break;
 						recordAction(messageBinary.length, 'bytes-sent', request.handlerPath, 'message', 'ws');
 						if (socket?.writableNeedDrain && !closed && !refused) {
 							await new Promise<void>((resolve) => {
@@ -1164,7 +1241,8 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 					}
 				}
 			} catch (error) {
-				if (error.statusCode) {
+				if (error instanceof SubscriptionOverflowError) closeForOverflow(error);
+				else if (error.statusCode) {
 					if (error.statusCode === 500) harperLogger.warn(errorForLog(error));
 					else harperLogger.info(errorForLog(error));
 				} else harperLogger.error(errorForLog(error));
@@ -1180,6 +1258,7 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 		{ after: 'authentication', ...(httpOptions as any) }
 	);
 }
+const WS_TRY_AGAIN_LATER = 1013;
 const HTTP_TO_WEBSOCKET_CLOSE_CODES = {
 	401: 3000,
 	403: 3003,

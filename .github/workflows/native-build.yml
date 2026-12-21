@@ -94,7 +94,7 @@ jobs:
       # node-gyp 13.1.0 needs Node ^22.22.2, ^24.15.0 or >=26; check-latest takes the newest 24.x.
       - name: Setup Node.js 24
         if: ${{ !matrix.image }}
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
           check-latest: true
@@ -167,9 +167,9 @@ jobs:
 
       - name: Setup Node.js 22.18.0
         if: ${{ !matrix.image }}
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 22.18.0
+          node-version: 22.24.0
           package-manager-cache: false
 
       - name: Test on Node.js 22.18.0
@@ -178,7 +178,7 @@ jobs:
 
       - name: Setup Node.js 26
         if: ${{ !matrix.image }}
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 26
           check-latest: true

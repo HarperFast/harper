@@ -223,6 +223,7 @@ function afterCompleteResponse(raw) {
 	let server;
 	let socketPath;
 	let onDispatch; // set per-test to observe when the handler is dispatched
+	let lateHints;
 	let failing;
 
 	// Not async: the sink then receives the source in the tick that destroyed it, while the 'error'
@@ -241,6 +242,26 @@ function afterCompleteResponse(raw) {
 		switch (request.pathname) {
 			case '/echo':
 				return { status: 200, body: await readBody(request) };
+			case '/delayed':
+				await new Promise((resolve) => setTimeout(resolve, 30));
+				return { status: 200, body: `delayed ${request.url}` };
+			case '/early-hints':
+				request.sendEarlyHints('</style.css>; rel=preload', { 'x-hint': ['a', 'b'], 'x-latin': 'caf\u00e9' });
+				return { status: 200, body: 'after hints' };
+			case '/late-hints':
+				setImmediate(() => {
+					try {
+						request.sendEarlyHints('</late.css>', {
+							get 'x-late'() {
+								throw new Error('hint headers read after the final response');
+							},
+						});
+						lateHints.resolve('skipped');
+					} catch (error) {
+						lateHints.resolve(error.message);
+					}
+				});
+				return { status: 200, body: 'final' };
 			case '/early':
 				// Signal dispatch synchronously (before draining the body) so a test can prove the handler
 				// runs while the request body is still arriving — i.e. the body streams, not fully buffered.
@@ -452,6 +473,54 @@ function afterCompleteResponse(raw) {
 		assert.strictEqual(res.status, 200);
 		assert.strictEqual(res.body.length, payload.length);
 		assert.ok(res.body.equals(payload), 'echoed body must match sent body exactly');
+	});
+
+	for (const method of ['GET', 'OPTIONS']) {
+		it(`delivers the body of a ${method} request that declares one, as Node does`, async function () {
+			const res = await udsRequest(socketPath, {
+				method,
+				pathName: '/echo',
+				headers: { 'content-length': 5 },
+				body: 'hello',
+			});
+			assert.strictEqual(res.status, 200);
+			assert.strictEqual(res.body.toString(), 'hello');
+		});
+	}
+
+	it('sends a 103 Early Hints response ahead of the response, as Node does', async function () {
+		const { raw } = await rawExchange(socketPath, '/early-hints');
+		assert.ok(
+			raw.startsWith(
+				'HTTP/1.1 103 Early Hints\r\nlink: </style.css>; rel=preload\r\nx-hint: a, b\r\nx-latin: caf\u00e9\r\n\r\nHTTP/1.1 200 OK\r\n'
+			),
+			raw
+		);
+		assert.ok(raw.endsWith('after hints'), raw);
+	});
+
+	it('ignores early hints once the final response is selected, without reading their headers', async function () {
+		lateHints = Promise.withResolvers();
+		const { raw } = await rawExchange(socketPath, '/late-hints');
+		assert.ok(raw.startsWith('HTTP/1.1 200 OK\r\n'), raw);
+		let timer;
+		const timeout = new Promise((resolve) => (timer = setTimeout(resolve, 5000, 'the late hint never ran')));
+		assert.strictEqual(await Promise.race([lateHints.promise, timeout]), 'skipped');
+		clearTimeout(timer);
+	});
+
+	it('answers requests pipelined behind an asynchronous handler, in order', async function () {
+		const { raw } = await rawExchange(socketPath, '/delayed', {
+			request:
+				'GET /delayed?n=1 HTTP/1.1\r\nHost: localhost\r\n\r\n' +
+				'PUT /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\n\r\nhello' +
+				'GET /delayed?n=3 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n',
+		});
+		const bodies = raw
+			.split('HTTP/1.1 ')
+			.slice(1)
+			.map((response) => response.split('\r\n\r\n')[1]);
+		assert.deepStrictEqual(bodies, ['delayed /delayed?n=1', 'hello', 'delayed /delayed?n=3'], raw);
 	});
 
 	it('routes a body-bearing QUERY request through the body path', async function () {
@@ -729,15 +798,13 @@ function afterCompleteResponse(raw) {
 		assert.deepStrictEqual(JSON.parse(res.body.toString()), ['a', 'b']);
 	});
 
-	it('falls back to X-Forwarded-For for request.ip on the UDS path (no socket peer address)', async function () {
-		// On the symphony-fronted UDS path the socket carries no client address, so the trusted proxy's
-		// X-Forwarded-For is the authoritative source of request.ip.
+	it('takes no client address from X-Forwarded-For on a Unix domain socket', async function () {
 		const res = await udsRequest(socketPath, {
 			pathName: '/ip',
-			headers: { 'x-forwarded-for': '203.0.113.7' },
+			headers: { 'x-forwarded-for': '127.0.0.1' },
 		});
 		assert.strictEqual(res.status, 200);
-		assert.strictEqual(res.body.toString(), '203.0.113.7');
+		assert.strictEqual(res.body.toString(), '');
 	});
 
 	function appHeaders(rawHeaders) {
@@ -1287,11 +1354,58 @@ function afterCompleteResponse(raw) {
 		assert.match(bodyError.message, /aborted/);
 	});
 
+	it('keeps a reader that stalled after a sized response paused, then delivers the whole upload', async function () {
+		const size = 8 * 1024 * 1024;
+		let body;
+		let bodyError;
+		let received = 0;
+		server = await createUwsServer({
+			socketPath,
+			handler: (request) => {
+				body = request.body;
+				body.once('data', (chunk) => {
+					received = chunk.length;
+					body.pause();
+				});
+				body.on('error', (error) => (bodyError = error));
+				// a sized stream, which the final tryEnd completes
+				return {
+					status: 202,
+					contentLength: 8,
+					body: Readable.from([Buffer.from('acc'), Buffer.from('epted')]),
+				};
+			},
+		});
+		const socket = net.connect(socketPath, () => {
+			socket.write(`PUT / HTTP/1.1\r\nHost: h\r\nContent-Length: ${size}\r\n\r\n`);
+			socket.write(Buffer.alloc(size, 0x61));
+		});
+		socket.on('error', () => {});
+		let raw = '';
+		socket.on('data', (data) => (raw += data));
+		await waitFor(() => raw.endsWith('accepted'));
+		// the read stays paused: what waits for the reader stops growing at about one socket read
+		let last = -1;
+		await waitFor(async () => {
+			const length = body.readableLength;
+			if (length === last) return true;
+			last = length;
+			await new Promise((resolve) => setTimeout(resolve, 200));
+			return false;
+		}, 10_000);
+		assert.ok(body.readableLength <= 1024 * 1024, `buffered ${body.readableLength}`);
+		body.on('data', (chunk) => (received += chunk.length));
+		body.resume();
+		await once(body, 'end');
+		assert.strictEqual(received, size);
+		assert.strictEqual(bodyError, undefined);
+		socket.destroy();
+	});
+
 	it('resumes when the last chunk arrives while the upload is paused', async function () {
 		// Over loopback TCP the one write below usually reaches the server as one read, so the chunk that
 		// pauses the upload and the terminator that ends it arrive together. The handler outlasts the
-		// stall deadline, which must not close an upload that has finished arriving. uWS closes a
-		// connection that pipelines behind a pending response, so the next request waits for the first.
+		// stall deadline, which must not close an upload that has finished arriving.
 		const port = await getFreeTcpPort();
 		let arrivedTogether;
 		server = await createUwsServer({
@@ -1797,7 +1911,7 @@ function afterCompleteResponse(raw) {
 		await waitFor(() => source && source.listenerCount('error') > 0, 5000);
 		source.emit('error', new Error('source failed'));
 		await waitFor(() => client.closed, 5000);
-		assert.ok(!/\r\n0\r\n\r\n$/.test(client.text), 'not ended as a complete response');
+		assert.ok(!client.text.endsWith('\r\n0\r\n\r\n'), 'not ended as a complete response');
 	});
 
 	it('answers a handler that throws synchronously with a 500 and serves the next request', async function () {
@@ -1847,7 +1961,7 @@ function afterCompleteResponse(raw) {
 		await waitFor(() => stream.destroyed, 5000);
 		client.socket.resume();
 		await waitFor(() => client.closed, 5000);
-		assert.ok(!/\r\n0\r\n\r\n$/.test(client.text), 'not ended as a complete response');
+		assert.ok(!client.text.endsWith('\r\n0\r\n\r\n'), 'not ended as a complete response');
 	});
 
 	it('closes the connection when writing a handler response throws', async function () {
@@ -2258,6 +2372,331 @@ try {
 			} finally {
 				for (const client of clients) client.terminate();
 				pressureServer.close();
+			}
+		});
+
+		it('answers a multi-token offer with exactly one registered protocol, and exposes it', async function () {
+			const selected = [];
+			const protocolPort = await getFreeTcpPort();
+			const protocolServer = await createUwsServer({
+				host: '127.0.0.1',
+				port: protocolPort,
+				handler: () => ({ status: 200, body: 'http' }),
+				wsProtocols: new Set(['harper-v2']),
+				wsHandler: (ws, upgrade) => selected.push({ adapter: ws.protocol, upgrade: upgrade.protocol }),
+			});
+			const clients = [];
+			const connect = async (offer) => {
+				const client = new WebSocket(`ws://127.0.0.1:${protocolPort}/`, offer);
+				clients.push(client);
+				await once(client, 'open', { signal: AbortSignal.timeout(5000) });
+				return client;
+			};
+			try {
+				const matching = await connect(['legacy', 'harper-v2']);
+				assert.strictEqual(matching.protocol, 'harper-v2');
+				await waitFor(() => selected.length === 1);
+				assert.deepStrictEqual(selected[0], { adapter: 'harper-v2', upgrade: 'harper-v2' });
+
+				const unmatched = await connect(['other']);
+				assert.strictEqual(unmatched.protocol, 'other');
+				await waitFor(() => selected.length === 2);
+				assert.deepStrictEqual(selected[1], { adapter: 'other', upgrade: undefined });
+				const unmatchedList = await connect(['x', 'y']);
+				assert.strictEqual(unmatchedList.protocol, 'x');
+				await waitFor(() => selected.length === 3);
+				assert.deepStrictEqual(selected[2], { adapter: 'x', upgrade: undefined });
+
+				for (const offer of ['harper-v2, ,x', 'harper-v2, harper-v2', 'bad token']) {
+					const request = http.get({
+						host: '127.0.0.1',
+						port: protocolPort,
+						path: '/',
+						headers: {
+							'Connection': 'Upgrade',
+							'Upgrade': 'websocket',
+							'Sec-WebSocket-Version': '13',
+							'Sec-WebSocket-Key': 'dGhlIHNhbXBsZSBub25jZQ==',
+							'Sec-WebSocket-Protocol': offer,
+						},
+						signal: AbortSignal.timeout(5000),
+					});
+					const status = await new Promise((resolve, reject) => {
+						request.once('response', (response) => {
+							response.resume();
+							resolve(response.statusCode);
+						});
+						request.once('upgrade', (_response, socket) => {
+							socket.destroy();
+							resolve(101);
+						});
+						request.once('error', reject);
+					});
+					assert.strictEqual(status, 400, offer);
+				}
+				assert.strictEqual(selected.length, 3);
+			} finally {
+				for (const client of clients) client.terminate();
+				protocolServer.close();
+			}
+		});
+
+		it('closes the connection rather than skip a send refused past the backpressure limit', async function () {
+			this.timeout(30000);
+			const connections = [];
+			const droppingPort = await getFreeTcpPort();
+			const droppingServer = await createUwsServer({
+				host: '127.0.0.1',
+				port: droppingPort,
+				handler: () => ({ status: 200, body: 'http' }),
+				wsHandler: (ws) => {
+					const state = { ws, failures: [], closed: false, sent: 0 };
+					connections.push(state);
+					ws.once('close', () => (state.closed = true));
+					ws.once('message', () => {
+						for (let id = 0; id < 512 && state.failures.length === 0; id++) {
+							const message = Buffer.alloc(256 * 1024);
+							message.writeUInt32BE(id);
+							state.sent++;
+							ws.send(message, (error) => error && state.failures.push(error));
+						}
+					});
+				},
+			});
+			const client = new WebSocket(`ws://127.0.0.1:${droppingPort}/`);
+			try {
+				const received = [];
+				client.on('message', (message) => received.push(message.readUInt32BE()));
+				const closed = once(client, 'close', { signal: AbortSignal.timeout(15000) });
+				await once(client, 'open', { signal: AbortSignal.timeout(5000) });
+				client.pause();
+				client.send('go');
+				await waitFor(() => connections[0]?.failures.length > 0, 5000);
+				assert.strictEqual(connections[0].ws._socket.closed, true);
+				assert.strictEqual(connections[0].ws._socket.writableNeedDrain, false);
+				client.resume();
+				const [code] = await closed;
+				// cut off without a close frame, which would reach the client after what it has not read
+				assert.strictEqual(code, 1006);
+				await waitFor(() => connections[0].closed, 5000);
+				assert.deepStrictEqual(
+					received,
+					Array.from({ length: received.length }, (_, id) => id),
+					'what arrived is an unbroken prefix of what was sent'
+				);
+				assert.ok(received.length < connections[0].sent);
+			} finally {
+				client.terminate();
+				droppingServer.close();
+			}
+		});
+	}
+);
+
+(uwsAvailable ? describe : describe.skip)(
+	'uWS adapter: a stream body with a known length (contentLength)',
+	function () {
+		let server;
+		const socketPath = path.join(os.tmpdir(), `uws-sized-test-${process.pid}.sock`);
+		const large = Buffer.alloc(4 * 1024 * 1024, 7);
+		const slices = (buffer, size) => {
+			const out = [];
+			for (let offset = 0; offset < buffer.length; offset += size) out.push(buffer.subarray(offset, offset + size));
+			return out;
+		};
+
+		before(async () => {
+			if (fs.existsSync(socketPath)) fs.unlinkSync(socketPath);
+			server = await createUwsServer({
+				socketPath,
+				handler: (request) => {
+					switch (request.pathname) {
+						case '/whole':
+							return { status: 200, body: chunkStream(slices(large, 64 * 1024)), contentLength: large.length };
+						case '/short':
+							return { status: 200, body: chunkStream([Buffer.from('abc')]), contentLength: 10 };
+						case '/long':
+							return { status: 200, body: chunkStream([Buffer.from('abc'), Buffer.from('def')]), contentLength: 4 };
+						case '/trailing': {
+							// the declared length is reached exactly, then the source sends more and fails
+							let started = false;
+							return {
+								status: 200,
+								body: new Readable({
+									read() {
+										if (started) return;
+										started = true;
+										this.push(Buffer.from('abcd'));
+										setImmediate(() => {
+											this.push(Buffer.from('ef'));
+											this.destroy(new Error('late failure'));
+										});
+									},
+								}),
+								contentLength: 4,
+							};
+						}
+					}
+				},
+			});
+		});
+
+		after(() => {
+			server?.close();
+			fs.rmSync(socketPath, { force: true });
+		});
+
+		/** Everything the server sent until it closed the connection, read slowly enough to back it up. */
+		function exchange(pathName, { slow = false } = {}) {
+			return new Promise((resolve, reject) => {
+				const socket = net.connect(socketPath, () =>
+					socket.write(`GET ${pathName} HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n`)
+				);
+				const chunks = [];
+				socket.on('data', (chunk) => {
+					chunks.push(chunk);
+					if (slow && chunks.length % 8 === 0) {
+						socket.pause();
+						setTimeout(() => socket.resume(), 5);
+					}
+				});
+				socket.on('close', () => {
+					const reply = Buffer.concat(chunks);
+					const headEnd = reply.indexOf('\r\n\r\n');
+					resolve({ head: reply.toString('latin1', 0, headEnd), body: reply.subarray(headEnd + 4) });
+				});
+				socket.on('error', reject);
+			});
+		}
+
+		it('sends it with that Content-Length, under backpressure, byte for byte', async () => {
+			const { head, body } = await exchange('/whole', { slow: true });
+			assert.match(head, new RegExp(`\\r\\ncontent-length: ${large.length}`, 'i'));
+			assert.doesNotMatch(head, /transfer-encoding/i);
+			assert.ok(body.equals(large), `received ${body.length} of ${large.length} bytes`);
+		});
+
+		it('closes the connection short of the declared length when the source ends early', async () => {
+			const { head, body } = await exchange('/short');
+			assert.match(head, /\r\ncontent-length: 10/i);
+			assert.strictEqual(body.toString(), 'abc');
+		});
+
+		it('completes the response at the declared length, whatever the source does after it', async () => {
+			const { head, body } = await exchange('/trailing');
+			assert.match(head, /\r\ncontent-length: 4/i);
+			assert.strictEqual(body.toString(), 'abcd');
+			assert.match((await exchange('/short')).head, /^HTTP\/1\.1 200/);
+		});
+
+		it('closes the connection rather than send past the declared length', async () => {
+			const { head, body } = await exchange('/long');
+			assert.match(head, /\r\ncontent-length: 4/i);
+			assert.ok(body.length < 4, `sent ${body.length} bytes`);
+		});
+
+		it('stays in flight for a drain until the socket takes the last byte of a final chunk it could not take at once', async () => {
+			const drainPath = path.join(os.tmpdir(), `uws-sized-drain-${process.pid}.sock`);
+			fs.rmSync(drainPath, { force: true });
+			// one chunk that is the whole body, so its first tryEnd is the final one and comes up short
+			const drainServer = await createUwsServer({
+				socketPath: drainPath,
+				handler: () => ({ status: 200, body: chunkStream([large]), contentLength: large.length }),
+			});
+			const socket = net.connect(drainPath, () => socket.write('GET / HTTP/1.1\r\nHost: h\r\n\r\n'));
+			const chunks = [];
+			let received = 0;
+			try {
+				await new Promise((resolve, reject) => {
+					socket.once('data', (chunk) => {
+						chunks.push(chunk);
+						received += chunk.length;
+						socket.pause();
+						resolve();
+					});
+					socket.on('error', reject);
+				});
+				let drained = false;
+				drainServer.drain(() => (drained = true));
+				// a non-event: the client is not reading, so the response cannot have finished
+				await new Promise((resolve) => setTimeout(resolve, 200));
+				assert.strictEqual(drained, false, 'drained with the response still unsent');
+				socket.on('data', (chunk) => {
+					chunks.push(chunk);
+					received += chunk.length;
+				});
+				socket.resume();
+				const body = () => {
+					const reply = Buffer.concat(chunks);
+					return reply.subarray(reply.indexOf('\r\n\r\n') + 4);
+				};
+				await waitFor(() => drained && body().length >= large.length, 10000);
+				assert.ok(body().equals(large), `received ${received} bytes`);
+			} finally {
+				socket.destroy();
+				drainServer.close();
+				fs.rmSync(drainPath, { force: true });
+			}
+		});
+
+		it('keeps holding an upload whose reader stalls while the final chunk waits for the socket', async () => {
+			const duplexPath = path.join(os.tmpdir(), `uws-sized-duplex-${process.pid}.sock`);
+			fs.rmSync(duplexPath, { force: true });
+			let requestBody;
+			let consumed = 0;
+			let releaseReader;
+			const readerReleased = new Promise((resolve) => (releaseReader = resolve));
+			// the whole response is one chunk, so its first tryEnd is the final one; the client does not read it
+			const duplexServer = await createUwsServer({
+				socketPath: duplexPath,
+				handler: (request) => {
+					requestBody = request.body;
+					requestBody.once('data', async (chunk) => {
+						consumed += chunk.length;
+						requestBody.pause();
+						await readerReleased;
+						requestBody.on('data', (more) => (consumed += more.length));
+						requestBody.resume();
+					});
+					return { status: 200, body: chunkStream([large]), contentLength: large.length };
+				},
+			});
+			const uploadSize = 32 * 1024 * 1024;
+			const piece = Buffer.alloc(64 * 1024, 3);
+			let sent = 0;
+			const socket = net.connect(duplexPath);
+			const writeUpload = () => {
+				while (sent < uploadSize) {
+					sent += piece.length;
+					if (!socket.write(piece)) return socket.once('drain', writeUpload);
+				}
+			};
+			try {
+				await once(socket, 'connect', { signal: AbortSignal.timeout(5000) });
+				socket.write(`PUT / HTTP/1.1\r\nHost: h\r\nContent-Length: ${uploadSize}\r\n\r\n`);
+				writeUpload();
+				await waitFor(() => requestBody?.readableDidRead, 5000);
+				// a non-event: with the reader stalled, the server must stop reading instead of buffering the upload
+				await new Promise((resolve) => setTimeout(resolve, 500));
+				assert.ok(sent < uploadSize, 'the client sent the whole upload with the reader stalled');
+				assert.ok(
+					requestBody.readableLength <= 2 * 1024 * 1024,
+					`buffered ${requestBody.readableLength} bytes ahead of a stalled reader`
+				);
+				const chunks = [];
+				socket.on('data', (chunk) => chunks.push(chunk));
+				releaseReader();
+				const responseBody = () => {
+					const reply = Buffer.concat(chunks);
+					const headEnd = reply.indexOf('\r\n\r\n');
+					return headEnd === -1 ? Buffer.alloc(0) : reply.subarray(headEnd + 4);
+				};
+				await waitFor(() => responseBody().length >= large.length && consumed === uploadSize, 20000);
+				assert.ok(responseBody().equals(large));
+			} finally {
+				socket.destroy();
+				duplexServer.close();
+				fs.rmSync(duplexPath, { force: true });
 			}
 		});
 	}
