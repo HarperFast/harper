@@ -7,7 +7,7 @@ const { setupTestDBPath } = require('../testUtils');
 const { waitFor } = require('../waitFor.js');
 const { table } = require('#src/resources/databases');
 const { createBlob, getFilePathForBlob } = require('#src/resources/blob');
-const { setMainIsWorker } = require('#js/server/threads/manageThreads');
+const { getWorkerIndex, setMainIsWorker } = require('#js/server/threads/manageThreads');
 
 const CACHE_EXPIRATION_S = 2;
 const SOURCE_DEADLINE_MS = 2000;
@@ -16,12 +16,14 @@ const FAR_FUTURE_MS = 7 * 24 * 3600 * 1000;
 
 describe('A source fill expires only the cache record it resolves', function () {
 	this.timeout(20000);
+	let previousMainIsWorker;
 	let Cache, SourceDeadlineCache, SameKeyCache, Permanent, Longer;
 	const sourceDeadlines = new Map();
 	const explicitDeadlines = new Map();
 
 	before(function () {
 		setupTestDBPath();
+		previousMainIsWorker = getWorkerIndex() === 0;
 		setMainIsWorker(true);
 		const cacheAttributes = [{ name: 'id', isPrimaryKey: true }, { name: 'name' }];
 		Cache = table({
@@ -83,6 +85,10 @@ describe('A source fill expires only the cache record it resolves', function () 
 				return record;
 			},
 		});
+	});
+
+	after(function () {
+		setMainIsWorker(previousMainIsWorker);
 	});
 
 	for (const setsExpiresAt of [false, true]) {
