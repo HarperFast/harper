@@ -28,6 +28,21 @@ function setRootConfigEntry(name, entry) {
 	writeFileSync(getConfigFilePath(), String(doc));
 }
 
+function configSourceRecordPath() {
+	return join(env.get(CONFIG_PARAMS.ROOTPATH), 'backup', '.harper-config-state.json');
+}
+
+/** The run's record of which source set each config key, which every later composition reads; undefined when absent. */
+function readConfigSourceRecord() {
+	return existsSync(configSourceRecordPath()) ? readFileSync(configSourceRecordPath()) : undefined;
+}
+
+/** Put that record back, or with `undefined` remove it: the next composition is then a node's first. */
+function writeConfigSourceRecord(record) {
+	if (record === undefined) rmSync(configSourceRecordPath(), { force: true });
+	else writeFileSync(configSourceRecordPath(), record);
+}
+
 /** Register hooks, inside a `describe`, that put the root config back as each test found it. */
 function preserveRootConfig() {
 	let saved;
@@ -62,4 +77,12 @@ function removeDeployedComponents() {
 	});
 }
 
-module.exports = { readRootConfig, rootConfigEntry, setRootConfigEntry, preserveRootConfig, removeDeployedComponents };
+module.exports = {
+	readRootConfig,
+	rootConfigEntry,
+	setRootConfigEntry,
+	readConfigSourceRecord,
+	writeConfigSourceRecord,
+	preserveRootConfig,
+	removeDeployedComponents,
+};

@@ -1,12 +1,6 @@
 /**
- * Release gate for one-way features (harper#5174), on one data directory per suite.
- *
- * With `rollbackVersion` set before the upgrade: previous minor → this build → previous minor again → this
- * build → `activate_features`. While the setting names the previous minor, this build writes nothing that minor
- * cannot read, so it must boot and read everything this build wrote. A feature that turns itself on under the
- * setting, or a default-on change that leaves data the previous minor cannot read, fails here.
- *
- * Without it, an in-place upgrade and a new install both start with every feature of this build on.
+ * Release gate for one-way features (harper#5174), on one data directory per suite. A feature that turns itself
+ * on under `rollbackVersion`, or a default-on change that leaves data the previous minor cannot read, fails here.
  *
  * The target is the HARPER_PREVIOUS_MINOR_PATH install (see minorVersionFixtures.ts) one minor below
  * `package.json`. HARPER_TEST_REQUIRE_PREVIOUS_MINOR=1, set on the Linux Node job, makes a missing target a
