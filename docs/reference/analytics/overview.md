@@ -500,7 +500,7 @@ While history is on, the store is the only place an aggregation period is kept:
 
 #### Reading `hdb_analytics` directly
 
-A query against the table (`search_by_conditions`, SQL, a REST or resource read) and the external [Prometheus exporter](https://github.com/HarperFast/prometheus-exporter), which reads the table, get no new rows from a node with history on. Before you upgrade a node to v5.5.0 (or, with `rollbackVersion` set, before you run `activate_features`), and before you put a new v5.5.0 install behind an existing dashboard, do one of these:
+A query against the table (`search_by_conditions`, SQL, a REST or resource read) and the external [Prometheus exporter](https://github.com/HarperFast/prometheus-exporter), which reads the table, get no new rows from a node with history on. After a plain upgrade to v5.5.0 they still succeed: they return the rows from before the upgrade, until those expire, and nothing newer. Before you upgrade a node to v5.5.0 (or, with `rollbackVersion` set, before you run `activate_features`), and before you put a new v5.5.0 install behind an existing dashboard, do one of these:
 
 - Read with [`get_analytics`](./operations.md#get_analytics), which returns the same rows from either source. It needs permission for that operation.
 - Set `analytics.history: false`, which keeps the table written. 5.4 ignores the setting, so you can add it before the upgrade.
