@@ -5,7 +5,7 @@ const assert = require('node:assert');
 const { setTimeout: delay } = require('node:timers/promises');
 const { setupTestDBPath } = require('../../testUtils');
 const { waitFor } = require('../../waitFor.js');
-const { setProperty } = require('#src/utility/environment/environmentManager');
+const { get: envGet, setProperty } = require('#src/utility/environment/environmentManager');
 const { CONFIG_PARAMS } = require('#src/utility/hdbTerms');
 const { databases } = require('#src/resources/databases');
 const { getNextMonotonicTime } = require('#src/utility/lmdb/commonUtility');
@@ -205,6 +205,8 @@ describe('analytics aggregation cycle', () => {
 	let stopReceiving;
 	let rejectAggregate = false;
 
+	const savedHistory = envGet(CONFIG_PARAMS.ANALYTICS_HISTORY);
+
 	before(async function () {
 		this.timeout(30000);
 		setupTestDBPath();
@@ -213,6 +215,8 @@ describe('analytics aggregation cycle', () => {
 		// periods and the single-flight flag with the cycles driven here; an hour-long period keeps it
 		// from ticking.
 		setProperty(CONFIG_PARAMS.ANALYTICS_AGGREGATEPERIOD, 3600);
+		// these tests read what a cycle stores from hdb_analytics; historyRead.test.js covers the store
+		setProperty(CONFIG_PARAMS.ANALYTICS_HISTORY, false);
 		analytics.setAnalyticsEnabled(true);
 		analytics.onAnalyticsAggregate((actions) => {
 			const rows = [...actions];
@@ -239,6 +243,7 @@ describe('analytics aggregation cycle', () => {
 	after(() => {
 		stopReceiving?.();
 		analytics.setAnalyticsEnabled(false);
+		setProperty(CONFIG_PARAMS.ANALYTICS_HISTORY, savedHistory);
 	});
 
 	it('keeps the latest exact cumulative sample per worker and logical index without averaging counters', async function () {

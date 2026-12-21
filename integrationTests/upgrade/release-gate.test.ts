@@ -3,7 +3,8 @@
  * on under `rollbackVersion`, or a default-on change that leaves data the previous minor cannot read, fails here.
  *
  * Analytics history is one of them, so its aggregates are followed through both upgrades: in `hdb_analytics` while
- * it is held, in the history store from the cycle after it turns on.
+ * it is held, in the history store from the cycle after it turns on. Drop those steps once this build is 5.6: the
+ * previous minor then keeps history too, and nothing holds it.
  *
  * The target is the HARPER_PREVIOUS_MINOR_PATH install (see minorVersionFixtures.ts) one minor below
  * `package.json`. HARPER_TEST_REQUIRE_PREVIOUS_MINOR=1, set on the Linux Node job, makes a missing target a
