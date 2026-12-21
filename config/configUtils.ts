@@ -33,7 +33,7 @@ import { handleHDBError, ClientError, ServerError } from '../utility/errors/hdbE
 import { HTTP_STATUS_CODES, HDB_ERROR_MSGS } from '../utility/errors/commonErrors.ts';
 import { server } from '../server/Server.ts';
 import { getBackupDirPath } from './configHelpers.ts';
-import { defaultConfigFile } from '../utility/packageUtils.js';
+import { defaultConfigFile, PRODUCT_NAME } from '../utility/packageUtils.js';
 import * as env from '../utility/environment/environmentManager.ts';
 import {
 	prepareRuntimeEnvConfig,
@@ -41,6 +41,7 @@ import {
 	discardConfigState,
 	composeConfigFromEnv,
 	envLayerNaming,
+	envLayerOwning,
 } from './harperConfigEnvVars.ts';
 import { warnComponentEnvConfigVars, resolveConfiguredPath } from './componentEnvPrepass.ts';
 import { formatConfigParseErrorDetails } from './parseConfigFile.ts';
@@ -1547,7 +1548,7 @@ export function updateConfigValue(
 	const nextDocument = String(configDoc);
 	if (previousDocument === nextDocument) {
 		// An earlier identical write can have been renamed in without reaching storage.
-		syncFileToStorageSync(configFilePath);
+		if (options?.fromOperation === true) syncFileToStorageSync(configFilePath);
 		return;
 	}
 	if (createBackup === true) backupConfigFile(configFilePath, hdbRoot);
@@ -1729,9 +1730,14 @@ async function assertStudioSettingsValid(configFields) {
 async function assertRollbackVersionWritable(configFields) {
 	const key = hdbTerms.ROLLBACK_VERSION_CONFIG_KEY;
 	if (!Object.hasOwn(configFields, key)) return;
-	const pinnedBy = envLayerNaming(key);
-	if (pinnedBy && pinnedBy !== 'HARPER_DEFAULT_CONFIG')
-		throw new ClientError(`Cannot set ${key}: ${pinnedBy} defines it. Change that variable first.`, 409);
+	const owner = envLayerOwning(key, env.get(hdbTerms.CONFIG_PARAMS.ROOTPATH) ?? env.getHdbBasePath());
+	if (owner?.pending)
+		throw new ClientError(
+			`Cannot set ${key}: a value ${owner.envVar} set at an earlier start has not been cleared, and the next start would restore it. Restart ${PRODUCT_NAME} first.`,
+			409
+		);
+	if (owner && owner.envVar !== 'HARPER_DEFAULT_CONFIG')
+		throw new ClientError(`Cannot set ${key}: ${owner.envVar} defines it. Change that variable first.`, 409);
 	const value = configFields[key];
 	if (value === null) return;
 	// Imported lazily: it imports this module.

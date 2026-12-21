@@ -19,7 +19,8 @@ const { registerGatedFeature, resetFeatureActivationForTests } = require('#src/u
 const CONFIG_FILE = getRootConfigFilePath();
 const RUNNING_MINOR = packageJson.version.split('.').slice(0, 2).join('.');
 const [RUNNING_MAJOR, RUNNING_MINOR_NUMBER] = RUNNING_MINOR.split('.').map(Number);
-const PREVIOUS_MINOR = `${RUNNING_MAJOR}.${RUNNING_MINOR_NUMBER - 1}`;
+const PREVIOUS_MINOR =
+	RUNNING_MINOR_NUMBER > 0 ? `${RUNNING_MAJOR}.${RUNNING_MINOR_NUMBER - 1}` : `${RUNNING_MAJOR - 1}.0`;
 
 const role = (permission) => ({ active: true, username: 'someone', role: { role: 'a_role', permission } });
 const SUPER_USER = role({ super_user: true });
@@ -51,7 +52,6 @@ describe('activate_features through operation dispatch', () => {
 		return feature;
 	};
 	const settingInFile = () => YAML.parse(fs.readFileSync(CONFIG_FILE, 'utf8')).rollbackVersion;
-	/** This release starting on the root with `rollbackVersion` in its config file, or without the key. */
 	function startProcess(rollbackVersion) {
 		fs.writeFileSync(
 			CONFIG_FILE,

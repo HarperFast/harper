@@ -12,6 +12,7 @@ import {
 	syncFileToStorageSync,
 } from '../config/configUtils.ts';
 import { envLayerOwning } from '../config/harperConfigEnvVars.ts';
+import { formatConfigParseErrorDetails } from '../config/parseConfigFile.ts';
 import { packageJson, PRODUCT_NAME } from '../utility/packageUtils.js';
 import harperLogger from '../utility/logging/harper_logger.ts';
 import { ClientError, ServerError } from '../utility/errors/hdbError.ts';
@@ -212,6 +213,11 @@ export function registerGatedFeature(definition: GatedFeatureDefinition): GatedF
 
 export function getFeatureActivationWorkerData(): InheritedState {
 	load();
+	if (startup === undefined) {
+		harperLogger.error(
+			'A thread is starting before the configuration is composed, so it holds every version-gated feature off'
+		);
+	}
 	const resolved = { ...inheritedResolved };
 	for (const entry of features.values()) {
 		if (entry.restartRequired) resolved[entry.name] = isEnabled(entry);
@@ -274,7 +280,6 @@ function isPreviousMinorOrLater(ceiling: number): boolean {
 	return major > runningMajor || (major === runningMajor - 1 && runningMinor === 0);
 }
 
-/** Says at each start, while `rollbackVersion` is set, what it is holding off. */
 export function logRollbackHold(): void {
 	const { rollbackVersion, features: statuses } = getFeatureActivationStatus();
 	if (rollbackVersion === null) return;
@@ -315,7 +320,11 @@ function readSettingInFile(configFilePath: string) {
 		harperLogger.error(`Could not read ${configFilePath}`, error);
 	}
 	if (!configDoc || configDoc.errors?.length > 0) {
-		if (configDoc) harperLogger.error(`${configFilePath} does not parse: ${configDoc.errors}`);
+		if (configDoc) {
+			harperLogger.error(
+				`${configFilePath} does not parse: ${configDoc.errors.map(formatConfigParseErrorDetails).join('; ')}`
+			);
+		}
 		throw new ServerError('The configuration file could not be read, so nothing was changed; see the log');
 	}
 	const value = configDoc.get(ROLLBACK_VERSION_CONFIG_KEY);
