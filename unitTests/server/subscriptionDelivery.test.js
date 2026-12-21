@@ -87,7 +87,8 @@ describe('MQTT subscription delivery', function () {
 				failures.push(error);
 			}
 		}
-		if (failures.length > 0) throw failures[0];
+		if (failures.length === 1) throw failures[0];
+		if (failures.length > 1) throw new AggregateError(failures, 'afterEach cleanup failed');
 	});
 
 	async function openSession(options) {
