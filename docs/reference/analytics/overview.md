@@ -21,13 +21,13 @@ Analytics data is stored in one system table in the `system` database:
 | --------------- | --------------------------------------------------------------------------------------------------------------------------- |
 | `hdb_analytics` | Aggregate entries recorded once per aggregation period (a minute by default), summarizing what every thread reported in it. |
 
-The table requires `superuser` permission to query. With [`analytics.history`](#analyticshistory) in effect, the aggregate entries go to the node's history store and this table gets no new rows. Before v5.5.0 a second table, `hdb_raw_analytics`, held per-second entries; see [Per-thread reports](#per-thread-reports).
+The table requires `superuser` permission to query. With [`analytics.history`](#analyticshistory) on, which is the default on a new v5.5.0 install, the aggregate entries go to the node's history store and this table gets no new rows. Before v5.5.0 a second table, `hdb_raw_analytics`, held per-second entries; see [Per-thread reports](#per-thread-reports).
 
 ## Per-Thread Reports
 
 <VersionBadge type="changed" version="v5.5.0" />
 
-Each thread reports its activity to the main thread about once per second, when there is any. The main thread adds each report to the current aggregation period in memory, and when the period ends it writes the period's rows to `hdb_analytics` (or, with [`analytics.history`](#analyticshistory) in effect, to the history store only). The reports themselves are not stored, so the finest stored resolution is one row per series per [`analytics.aggregatePeriod`](#analyticsaggregateperiod).
+Each thread reports its activity to the main thread about once per second, when there is any. The main thread adds each report to the current aggregation period in memory, and when the period ends it writes the period's rows to `hdb_analytics` (or, with [`analytics.history`](#analyticshistory) on, to the history store only). The reports themselves are not stored, so the finest stored resolution is one row per series per [`analytics.aggregatePeriod`](#analyticsaggregateperiod).
 
 Before v5.5.0, every report was written to the `hdb_raw_analytics` table, kept for an hour, and read back by the aggregation. From v5.5.0:
 
@@ -41,7 +41,7 @@ A thread reports the samples of a sampled metric (a duration, a size) as counts 
 
 ## Aggregate Analytics (`hdb_analytics`)
 
-Aggregate entries are recorded once per minute, combining what all threads reported in the period into one row for each series. While [`analytics.history`](#analyticshistory) is in effect the table gets no new rows, so read with [`get_analytics`](./operations.md#get_analytics) there. Otherwise, use `search_by_conditions` on the `hdb_analytics` table with a broader time range:
+Aggregate entries are recorded once per minute, combining what all threads reported in the period into one row for each series. While [`analytics.history`](#analyticshistory) is on (the default on a new v5.5.0 install) the table gets no new rows, so read with [`get_analytics`](./operations.md#get_analytics) there. Otherwise, use `search_by_conditions` on the `hdb_analytics` table with a broader time range:
 
 ```http
 POST http://localhost:9925
@@ -294,7 +294,7 @@ Each `hdb_analytics` row names its thread in `thread`, the thread's `worker_thre
 
 `event-loop-delay` comes from Node's [`monitorEventLoopDelay`](https://nodejs.org/api/perf_hooks.html#perf_hooksmonitoreventloopdelayoptions), which fires a timer every 20 ms. `mean` and `maxDelay` are the milliseconds by which it fired late, so an idle thread reads about 0, and `count` is the number of timer firings, not requests. A thread reports an entry only in a second in which it recorded other analytics. The measurement restarts with each report, and again when activity resumes after a quiet gap of more than a second, so a stall during that gap is not reported. A stall that begins in the same loop turn as that restart, or as a report's flush, is not measured either. An `hdb_analytics` row carries the count-weighted `mean`, the largest `maxDelay` in the period, and the summed `count`, with no percentiles. It is not recorded on Bun.
 
-`duration-by-thread` exists only as an aggregate row (in `hdb_analytics`, or in the history store with [`analytics.history`](#analyticshistory) in effect): aggregation combines every `duration` entry a thread recorded in the period into one row for that thread, with the total `count` and the count-weighted `mean`, and keeps no percentiles. The per-path detail for each thread is not kept (before v5.5.0 it was in `hdb_raw_analytics`). The `duration` rows are unchanged, so do not add the two together.
+`duration-by-thread` exists only as an aggregate row (in `hdb_analytics`, or in the history store with [`analytics.history`](#analyticshistory) on): aggregation combines every `duration` entry a thread recorded in the period into one row for that thread, with the total `count` and the count-weighted `mean`, and keeps no percentiles. The per-path detail for each thread is not kept (before v5.5.0 it was in `hdb_raw_analytics`). The `duration` rows are unchanged, so do not add the two together.
 
 ### Resource Usage Metrics
 
@@ -454,7 +454,7 @@ Type: `number` (seconds)
 
 Default: `60`
 
-The length of one aggregation period: how often Harper writes what the threads reported, to the `hdb_analytics` summary table or, with [`analytics.history`](#analyticshistory) in effect, to the history store. Lowering this gives higher-resolution aggregate data at the cost of more frequent aggregation work and more rows in `hdb_analytics` (or more records in the store). With `0`, analytics are collected and never aggregated or stored; `-1` disables analytics.
+The length of one aggregation period: how often Harper writes what the threads reported, to the `hdb_analytics` summary table or, with [`analytics.history`](#analyticshistory) on, to the history store. Lowering this gives higher-resolution aggregate data at the cost of more frequent aggregation work and more rows in `hdb_analytics` (or more records in the store). With `0`, analytics are collected and never aggregated or stored; `-1` disables analytics.
 
 ### `analytics.storageInterval`
 
@@ -478,17 +478,33 @@ When enabled, aggregate analytics entries are replicated across the cluster so a
 
 Type: `boolean`
 
-Default: `false`
+Default: on for a new install; off for a node upgraded in place from an earlier minor, until [`activate_features`](../configuration/upgrades.md#feature-activation) is run on it
 
-Keep analytics history in the node's own store, and answer `get_analytics`, `list_metrics` and `describe_metric` from it (see [Analytics history](./operations.md#analytics-history)). The store sits in the storage directory as `` `analytics`/history ``, holds only this node's history, is not replicated and is not part of database backups. It keeps one wide record per aggregation period in three tiers and rolls each tier up into the next, keeping histograms rather than percentiles so rolled-up percentiles stay accurate. The setting takes effect on restart and is ignored unless `analytics.replicate` is `false` (with a replicated `hdb_analytics`, the table holds every node's rows and stays the source, and is written as before).
+Keep analytics history in the node's own store, and answer `get_analytics`, `list_metrics` and `describe_metric` from it (see [Analytics history](./operations.md#analytics-history)). The store sits in the storage directory as `` `analytics`/history ``, holds only this node's history, is not replicated and is not part of database backups. It keeps one wide record per aggregation period in three tiers and rolls each tier up into the next, keeping histograms rather than percentiles so rolled-up percentiles stay accurate.
 
-While the setting is in effect, the store is the only place an aggregation period is kept:
+Whether history is on:
 
-- **`hdb_analytics` gets no new rows.** The rows already in it stay, answer the time before the store's first record, and expire as before (after a year by default). Anything that reads the table directly (`search_by_conditions`, SQL, an exporter) sees nothing newer: read with [`get_analytics`](./operations.md#get_analytics), which needs permission for that operation.
-- **A period the store does not take is not stored.** That is a period whose write to the store fails, or one that ends while the store cannot be opened (the open is tried again at each period, and logged). It is not written to the table instead. This includes periods before the store's first successful write.
-- **Turning the setting off again** sends the read operations back to `hdb_analytics`, which has no rows for the time the setting was on, so that time reads as empty. The store is kept on disk: with the setting back on, that time is read again, as far as each tier's retention reaches, and the time the setting was off after the store's first record is a gap.
-- **Backups.** The store is not in a database backup, so a node restored from one, or a replacement node, has no analytics for the time the setting was on.
+- **Set to `true` or `false`**, the setting decides, whatever has been activated. A change to it takes effect on restart.
+- **Not set**, the node's activation decides, under the name `analyticsHistory` in [`get_status`](../configuration/upgrades.md#checking-what-is-waiting). An upgraded node keeps writing `hdb_analytics`, which 5.4 reads, until you run `activate_features`. That takes effect without a restart: the next aggregation goes to the store.
+- **History is off in any case** unless `analytics.replicate` is `false` (with a replicated `hdb_analytics`, the table holds every node's rows and stays the source, and is written as before), and while `analytics.aggregatePeriod` stores nothing or the node is in read-only mode.
+
+While history is on, the store is the only place an aggregation period is kept:
+
+- **`hdb_analytics` gets no new rows.** The rows already in it stay, answer the time before the store's first record, and expire as before (after a year by default). Anything that reads the table directly sees nothing newer. See [Reading `hdb_analytics` directly](#reading-hdb_analytics-directly).
+- **A period the store does not take is not stored.** That is a period whose write to the store fails, or, once the store has held a record, one that ends while the store cannot be opened (the open is tried again at each period, and logged). It is not written to the table instead.
+- **A store that cannot be opened and has never held a record** leaves analytics on `hdb_analytics`, written and read as with history off, until Harper restarts. Harper logs one warning. `get_status` still reports the feature as `active`, since it reports what was activated or configured.
+- **Turning history off** (`analytics.history: false`) sends the read operations back to `hdb_analytics`, which has no rows for the time history was on, so that time reads as empty. The store is kept on disk: with history back on, that time is read again, as far as each tier's retention reaches, and the time history was off after the store's first record is a gap.
+- **Going back to 5.4** has the same effect: 5.4 writes and reads `hdb_analytics`, shows no analytics for the time history was on, and leaves the store's directory alone.
+- **Backups.** The store is not in a database backup, so a node restored from one, or a replacement node, has no analytics for the time history was on.
 - **After a restart**, the first aggregation waits out the period that was running, counted from the store's newest record. On the default tiers the store takes about 90 MB a year at 76 series per aggregation period, and about 830 MB at 764, in a measurement where an eighth of the series are latency series whose values spread over three decades.
+
+#### Reading `hdb_analytics` directly
+
+A query against the table (`search_by_conditions`, SQL, a REST or resource read) and the external [Prometheus exporter](https://github.com/HarperFast/prometheus-exporter), which reads the table, get no new rows from a node with history on. Before you activate an upgraded node, or put a new v5.5.0 install behind an existing dashboard, do one of these:
+
+- Read with [`get_analytics`](./operations.md#get_analytics), which returns the same rows from either source. It needs permission for that operation.
+- Scrape Harper's own metrics endpoint, `/metrics`, in place of the exporter.
+- Set `analytics.history: false`, which keeps the table written.
 
 ### `analytics.historyTiers`
 

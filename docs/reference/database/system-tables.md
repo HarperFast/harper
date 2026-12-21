@@ -26,7 +26,7 @@ No longer written. Before v5.5.0 this table held one record per second per activ
 
 ### `hdb_analytics`
 
-Stores per-minute aggregate analytics. Once per minute, Harper writes what all threads reported in that minute as summary records in this table. Query it for longer-term performance trends. From v5.5.0, a node with [`analytics.history`](../analytics/overview.md#analyticshistory) in effect writes those records to its history store and adds none to this table; read them with [`get_analytics`](../analytics/operations.md#get_analytics).
+Stores per-minute aggregate analytics. Once per minute, Harper writes what all threads reported in that minute as summary records in this table. Query it for longer-term performance trends. From v5.5.0, a node with [`analytics.history`](../analytics/overview.md#analyticshistory) on (the default on a new install, and after [`activate_features`](../configuration/upgrades.md#feature-activation) on an upgraded one) writes those records to its history store and adds none to this table; read them with [`get_analytics`](../analytics/operations.md#get_analytics).
 
 ```json
 {

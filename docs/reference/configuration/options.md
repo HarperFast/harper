@@ -420,7 +420,7 @@ analytics:
 - `rawRetentionMs` <VersionBadge type="changed" version="v5.5.0" /> — Ignored: per-thread reports are no longer stored. See [Per-thread reports](../analytics/overview.md#per-thread-reports)
 - `storageInterval` — Aggregation cycles between storage-volume measurements (`0` disables); _Default_: `10`
 - `replicate` — Replicate analytics data across cluster; _Default_: `false`
-- `history` <VersionBadge version="v5.5.0" /> — Keep analytics history in the node's own tiered store, in place of new `hdb_analytics` rows, and answer the analytics read operations from it. See [`analytics.history`](../analytics/overview.md#analyticshistory); _Default_: `false`
+- `history` <VersionBadge version="v5.5.0" /> — Keep analytics history in the node's own tiered store, in place of new `hdb_analytics` rows, and answer the analytics read operations from it. See [`analytics.history`](../analytics/overview.md#analyticshistory); _Default_: on for a new install, off after an in-place upgrade until [`activate_features`](./upgrades.md#feature-activation)
 - `historyTiers` <VersionBadge version="v5.5.0" /> — Retention and bucket length of the history tiers. See [`analytics.historyTiers`](../analytics/overview.md#analyticshistorytiers)
 - `logging` — Per-subsystem logger override for analytics writes. See [Logging Configuration](../logging/configuration.md#analyticslogging)
 - `fullText` <VersionBadge version="v5.4.0" /> — Optional full-text telemetry collection and export; defaults to omitted/off. See [Full-text analytics](../analytics/overview.md#full-text-analytics).
