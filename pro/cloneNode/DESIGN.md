@@ -67,8 +67,7 @@ clone verbatim: components, payload routing entries, plugin settings (`rest`, `s
 Only Harper's own roots (a registered param's path or a leading part of it, such as `http` or
 `operationsApi_network`) and roots holding params in `CONFIG_TO_EXCLUDE_FROM_CLONE` (a v4 leader's `clustering`) go
 through flat params, where the exclusions apply. This node's own entry is laid over the leader's key by key;
-`models` replaces it whole. `rollbackVersion` is the exception: the leader's is never copied, and this node keeps
-its own, from its file or its install template (`withInstalledRollbackVersion`).
+`models` replaces it whole. The leader's `rollbackVersion` is the exception: it is never copied.
 
 **Why.** Flat params cannot carry an entry: `flattenConfig` lowercases names and nested keys (`urlPath`), `_` is
 ambiguous in a name, and `composeInstallConfig` keeps only registered params and `<component>_package`/`_port`,

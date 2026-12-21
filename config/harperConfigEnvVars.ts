@@ -34,7 +34,6 @@ import { getBackupDirPath } from './configHelpers.ts';
 import { atomicWriteFile, renameWithRetry } from './configUtils.ts';
 import * as hdbTerms from '../utility/hdbTerms.ts';
 import { loggerWithTag } from '../utility/logging/harper_logger.ts';
-import { ServerError } from '../utility/errors/hdbError.ts';
 
 const STATE_FILE_NAME = '.harper-config-state.json';
 // Staged beside the confirmed state while a config-file write is in flight, then renamed over it.
@@ -160,15 +159,6 @@ function isPlainObject(value: any): value is Record<string, any> {
  */
 const DIRECTIVE_UNION = '$union';
 const SUPPORTED_DIRECTIVES = [DIRECTIVE_UNION];
-// Carried whole, whatever a layer puts there: the reader of this path holds on any value it cannot read, so a
-// map, an empty object or a malformed directive has to reach it instead of being split, dropped or thrown on.
-// A dotted key beneath one (`rollbackVersion.typo`) is folded into that one value, so the path is tracked,
-// restored and released whole.
-const OPAQUE_LEAF_PATHS: readonly string[] = [hdbTerms.ROLLBACK_VERSION_CONFIG_KEY];
-
-function isOpaqueLeafPath(path: string): boolean {
-	return OPAQUE_LEAF_PATHS.includes(path);
-}
 
 /**
  * True if value is a plain object carrying a supported directive key. Detection is
@@ -253,7 +243,7 @@ function unionArrays(current: any, items: any[]): any[] {
  * path. Plain leaves overwrite (default); directive leaves compose against current.
  */
 function resolveLeafValue(currentValue: any, leafValue: any, path: string): any {
-	if (isDirectiveObject(leafValue) && !isOpaqueLeafPath(path)) {
+	if (isDirectiveObject(leafValue)) {
 		return unionArrays(currentValue, parseDirective(leafValue, path).items);
 	}
 	return leafValue;
@@ -364,7 +354,6 @@ function warnEmptyObjectDropped(path: string): void {
 
 export function flattenObject(obj: ConfigObject, prefix = '', warnOnEmptyDrop = true): Record<string, any> {
 	const result: Record<string, any> = {};
-	const foldedChildren: Record<string, ConfigObject> = {};
 
 	for (const key in obj) {
 		if (!Object.prototype.hasOwnProperty.call(obj, key)) continue;
@@ -372,10 +361,7 @@ export function flattenObject(obj: ConfigObject, prefix = '', warnOnEmptyDrop = 
 		const value = obj[key];
 		const newKey = prefix ? `${prefix}.${key}` : key;
 
-		const opaqueParent = OPAQUE_LEAF_PATHS.find((opaque) => newKey.startsWith(`${opaque}.`));
-		if (opaqueParent) {
-			setNestedValue((foldedChildren[opaqueParent] ??= {}), newKey.slice(opaqueParent.length + 1), value);
-		} else if (isPlainObject(value) && !isDirectiveObject(value) && !isOpaqueLeafPath(newKey)) {
+		if (isPlainObject(value) && !isDirectiveObject(value)) {
 			// Recurse for nested objects. An EMPTY object contributes no leaves — that is
 			// load-bearing for removal semantics (`http: {}` in SET_CONFIG means "no
 			// overrides under http", restoring originals) — but it also means a bare
@@ -390,9 +376,6 @@ export function flattenObject(obj: ConfigObject, prefix = '', warnOnEmptyDrop = 
 			// Store primitive, array, or directive ({ $union: [...] }) as a leaf
 			result[newKey] = value;
 		}
-	}
-	for (const [opaque, children] of Object.entries(foldedChildren)) {
-		result[opaque] = isPlainObject(result[opaque]) ? { ...result[opaque], ...children } : children;
 	}
 
 	return result;
@@ -840,30 +823,40 @@ function applyConfigLayer(
 	}
 }
 
-const CONFIG_ENV_VARS = ['HARPER_DEFAULT_CONFIG', 'HARPER_CONFIG', 'HARPER_SET_CONFIG'] as const;
-
 /**
- * Release the paths `sourceName` owns that its env var no longer names. Ownership is what `state.sources`
- * records: a snapshot flattened again can name a path by another key than the one recorded.
+ * Handle deletions when keys are removed from env var
  */
 function handleDeletions(
 	fileConfig: ConfigObject,
 	state: ConfigState,
+	previousConfig: ConfigObject,
 	currentConfig: ConfigObject,
 	sourceName: ConfigSource
 ): void {
-	const currentPaths = new Set(Object.keys(flattenObject(currentConfig, '', false)));
-	const droppedPaths = Object.keys(state.sources).filter(
-		(path) => state.sources[path] === sourceName && !currentPaths.has(path)
-	);
-	for (const path of droppedPaths) {
-		if (Object.prototype.hasOwnProperty.call(state.originalValues, path)) {
-			setNestedValue(fileConfig, path, state.originalValues[path]);
-			delete state.originalValues[path];
-		} else {
-			restorePrunedEmptyAncestor(fileConfig, state, deleteNestedValue(fileConfig, path));
+	const previousPaths = Object.keys(flattenObject(previousConfig));
+	const currentPaths = Object.keys(flattenObject(currentConfig));
+
+	// Find paths that were in previous but not in current
+	const deletedPaths = previousPaths.filter((p) => !currentPaths.includes(p));
+
+	for (const path of deletedPaths) {
+		// Only handle if this path was set by this source
+		if (state.sources[path] === sourceName) {
+			// For all config env vars, restore original value instead of deleting
+			if (
+				(sourceName === 'HARPER_DEFAULT_CONFIG' ||
+					sourceName === 'HARPER_CONFIG' ||
+					sourceName === 'HARPER_SET_CONFIG') &&
+				Object.prototype.hasOwnProperty.call(state.originalValues, path)
+			) {
+				setNestedValue(fileConfig, path, state.originalValues[path]);
+				delete state.originalValues[path];
+			} else {
+				// For other sources or if no original value, delete
+				restorePrunedEmptyAncestor(fileConfig, state, deleteNestedValue(fileConfig, path));
+			}
+			delete state.sources[path];
 		}
-		delete state.sources[path];
 	}
 }
 
@@ -896,43 +889,27 @@ function buildSnapshot(fileConfig: ConfigObject, state: ConfigState, sourceName:
 }
 
 /**
- * Release the paths a still-set env var named at the last start and no longer names. Runs for every var before
- * any var applies, for the reason a removed var is cleaned up first: a path one var hands to a lower-precedence
- * one would otherwise be skipped by the lower var as still owned, then deleted by the owner, and so be absent
- * for one start.
- */
-function releaseDroppedPaths(fileConfig: ConfigObject, state: ConfigState, layer: EnvLayer): void {
-	const previousSnapshot = state.snapshots[layer.sourceName];
-	if (!previousSnapshot || !layer.parsedConfig || layer.hash === previousSnapshot.hash) return;
-	handleDeletions(fileConfig, state, layer.parsedConfig, layer.sourceName);
-}
-
-interface EnvLayer {
-	sourceName: (typeof CONFIG_ENV_VARS)[number];
-	parsedConfig: ConfigObject | null;
-	hash?: string;
-}
-
-function readEnvLayer(sourceName: EnvLayer['sourceName']): EnvLayer {
-	const parsedConfig = parseConfigEnvVar(process.env[sourceName], sourceName);
-	return { sourceName, parsedConfig, hash: parsedConfig ? hashConfig(parsedConfig) : undefined };
-}
-
-/**
- * Apply a config environment variable's parsed layer and track what it set
+ * Process a config environment variable (parse, apply, track)
  */
 function processEnvVar(
 	fileConfig: ConfigObject,
 	state: ConfigState,
-	{ sourceName, parsedConfig, hash: currentHash }: EnvLayer,
+	envVarName: string,
+	sourceName: ConfigSource,
 	options: {
 		isInstall?: boolean;
 		respectSources?: ConfigSource[];
 	} = {}
 ): void {
-	if (!parsedConfig) return;
+	const envVarValue = process.env[envVarName];
+	if (!envVarValue) return;
 
 	const logger = getLogger();
+	const parsedConfig = parseConfigEnvVar(envVarValue, envVarName);
+	if (!parsedConfig) return;
+
+	const currentHash = hashConfig(parsedConfig);
+	const previousSnapshot = state.snapshots[sourceName];
 
 	// Apply the configuration
 	if (sourceName === 'HARPER_SET_CONFIG') {
@@ -992,6 +969,11 @@ function processEnvVar(
 		}
 	}
 
+	// Handle deletions if config changed
+	if (previousSnapshot && previousSnapshot.hash !== currentHash) {
+		handleDeletions(fileConfig, state, previousSnapshot.config, parsedConfig, sourceName);
+	}
+
 	// Build and store snapshot
 	const actuallySetConfig = buildSnapshot(fileConfig, state, sourceName);
 	state.snapshots[sourceName] = {
@@ -1000,7 +982,7 @@ function processEnvVar(
 	};
 
 	const mode = options.isInstall ? 'installation' : 'runtime';
-	logger.debug?.(`Applied ${sourceName} at ${mode}`);
+	logger.debug?.(`Applied ${envVarName} at ${mode}`);
 }
 
 /**
@@ -1115,46 +1097,6 @@ export function envLayerNaming(path: string): string | undefined {
 		} catch {
 			// Malformed env config is reported by config loading itself.
 		}
-	}
-	return undefined;
-}
-
-/**
- * The sources the next start will act on. A state file that is missing or does not parse is one a start begins
- * afresh from, so it restores nothing; one that cannot be read may hold anything, so this throws.
- */
-function readTrackedSources(rootPath: string): Record<string, ConfigSource> {
-	const statePath = path.join(getBackupDirPath(rootPath), STATE_FILE_NAME);
-	let text: string;
-	try {
-		text = fs.readFileSync(statePath, 'utf8');
-	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code === 'ENOENT') return {};
-		getLogger().error(`Could not read the env config state file ${statePath}`, error);
-		throw new ServerError(
-			'The record of which environment variable set each configuration value could not be read, so nothing was changed; see the log'
-		);
-	}
-	try {
-		return JSON.parse(text)?.sources ?? {};
-	} catch {
-		return {};
-	}
-}
-
-/**
- * The config env var that would put `path` back after it is removed from the config file: one this process was
- * started with, or (`pending`) one whose removal an earlier start could not persist, so the state file still
- * attributes the path to it and the next start restores what the file held before.
- */
-export function envLayerOwning(path: string, rootPath: string): { envVar: string; pending: boolean } | undefined {
-	const named = envLayerNaming(path);
-	if (named) return { envVar: named, pending: false };
-	const sources = readTrackedSources(rootPath);
-	for (const tracked of Object.keys(sources)) {
-		const source = sources[tracked];
-		if (source === 'user' || source === 'default') continue;
-		if (tracked === path || tracked.startsWith(`${path}.`)) return { envVar: source, pending: true };
 	}
 	return undefined;
 }
@@ -1280,12 +1222,11 @@ export function prepareRuntimeEnvConfig(
 		cleanupRemovedEnvVar(fileConfig, state, 'HARPER_SET_CONFIG', 'HARPER_SET_CONFIG');
 	}
 
-	const layers = CONFIG_ENV_VARS.map(readEnvLayer);
-	for (const layer of layers) releaseDroppedPaths(fileConfig, state, layer);
-
 	// Apply present vars in precedence order (later wins):
 	//   HARPER_DEFAULT_CONFIG < config file / user edits < HARPER_CONFIG < HARPER_SET_CONFIG
-	for (const layer of layers) processEnvVar(fileConfig, state, layer, options);
+	processEnvVar(fileConfig, state, 'HARPER_DEFAULT_CONFIG', 'HARPER_DEFAULT_CONFIG', options);
+	processEnvVar(fileConfig, state, 'HARPER_CONFIG', 'HARPER_CONFIG', options);
+	processEnvVar(fileConfig, state, 'HARPER_SET_CONFIG', 'HARPER_SET_CONFIG', options);
 
 	const retireInterruptedCommit = () => {
 		if (options.deferStateCommit && isMainThread) takeInterruptedCommit(rootPath);

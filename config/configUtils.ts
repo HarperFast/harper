@@ -33,7 +33,7 @@ import { handleHDBError, ClientError, ServerError } from '../utility/errors/hdbE
 import { HTTP_STATUS_CODES, HDB_ERROR_MSGS } from '../utility/errors/commonErrors.ts';
 import { server } from '../server/Server.ts';
 import { getBackupDirPath } from './configHelpers.ts';
-import { defaultConfigFile, PRODUCT_NAME } from '../utility/packageUtils.js';
+import { defaultConfigFile } from '../utility/packageUtils.js';
 import * as env from '../utility/environment/environmentManager.ts';
 import {
 	prepareRuntimeEnvConfig,
@@ -41,7 +41,6 @@ import {
 	discardConfigState,
 	composeConfigFromEnv,
 	envLayerNaming,
-	envLayerOwning,
 } from './harperConfigEnvVars.ts';
 import { warnComponentEnvConfigVars, resolveConfiguredPath } from './componentEnvPrepass.ts';
 import { formatConfigParseErrorDetails } from './parseConfigFile.ts';
@@ -1546,14 +1545,9 @@ export function updateConfigValue(
 		);
 	}
 	const nextDocument = String(configDoc);
-	if (previousDocument === nextDocument) {
-		// An earlier identical write can have been renamed in without reaching storage.
-		if (options?.fromOperation === true) syncFileToStorageSync(configFilePath);
-		return;
-	}
+	if (previousDocument === nextDocument) return;
 	if (createBackup === true) backupConfigFile(configFilePath, hdbRoot);
-	// An operation answers that the setting is stored, which a caller acts on (an upgrade after a rollbackVersion).
-	atomicWriteFile(configFilePath, nextDocument, { ownerOnly: true, durable: options?.fromOperation === true });
+	atomicWriteFile(configFilePath, nextDocument, { ownerOnly: true });
 	if (update_config_obj) {
 		flatConfigObj = setActiveConfig(configDoc.toJSON());
 		configGenerationCount++;
@@ -1727,21 +1721,10 @@ async function assertStudioSettingsValid(configFields) {
 
 // Boot holds every version-gated feature on a rollbackVersion it cannot read rather than refusing to start, so this
 // write is where a malformed one is refused.
-async function assertRollbackVersionWritable(configFields) {
+async function assertRollbackVersionValid(configFields) {
 	const key = hdbTerms.ROLLBACK_VERSION_CONFIG_KEY;
-	if (!Object.hasOwn(configFields, key)) return;
-	const owner = envLayerOwning(key, env.get(hdbTerms.CONFIG_PARAMS.ROOTPATH) ?? env.getHdbBasePath());
-	// HARPER_DEFAULT_CONFIG included: a write equal to its value changes nothing, so the key would leave with the variable.
-	if (owner) {
-		throw new ClientError(
-			owner.pending
-				? `Cannot set ${key}: a value ${owner.envVar} set at an earlier start has not been cleared, and the next start would restore it. Restart ${PRODUCT_NAME} first.`
-				: `Cannot set ${key}: ${owner.envVar} defines it. Change that variable first.`,
-			409
-		);
-	}
 	const value = configFields[key];
-	if (value === null) return;
+	if (value === undefined || value === null) return;
 	// Imported lazily: it imports this module.
 	const { packRollbackVersion } = await import('../upgrade/featureActivation.ts');
 	if (!packRollbackVersion(value))
@@ -1840,7 +1823,7 @@ export async function setConfiguration(setConfigJson) {
 	}
 	assertThreadHeapMemoryStartable(configFields);
 	await assertStudioSettingsValid(configFields);
-	await assertRollbackVersionWritable(configFields);
+	await assertRollbackVersionValid(configFields);
 	if (Object.keys(configFields).some((field) => field.toLowerCase() === 'models')) {
 		const { envLayerNamingModels } = await import('../resources/models/bootstrap.ts');
 		const pinnedBy = envLayerNamingModels();

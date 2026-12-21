@@ -299,9 +299,7 @@ describe('rollbackVersion and the features it holds', () => {
 		for (const [title, config] of [
 			['a JSON number, which has already lost 5.10', { rollbackVersion: 5.1 }],
 			['a map', { rollbackVersion: { version: '5.4' } }],
-			['an empty object', { rollbackVersion: {} }],
 			['a $union directive', { rollbackVersion: { $union: ['5.4'] } }],
-			['a malformed directive', { rollbackVersion: { $union: '5.4' } }],
 		]) {
 			it(`holds everything when a layer carries ${title}`, () => {
 				startWithLayer('HARPER_SET_CONFIG', config);
@@ -635,32 +633,8 @@ describe('rollbackVersion and the features it holds', () => {
 			);
 		});
 
-		it('turns nothing on when it cannot read which variable set the key', async () => {
-			startProcess('5.5.0', "'5.4'");
-			const feature = register({ name: 'from55', version: '5.5', restartRequired: false });
-			const statePath = path.join(ROOT, 'backup', '.harper-config-state.json');
-			const kept = fs.existsSync(statePath) ? fs.readFileSync(statePath) : undefined;
-			fs.rmSync(statePath, { force: true });
-			// a path that exists and cannot be read as a file, on every platform
-			fs.mkdirSync(statePath, { recursive: true });
-			try {
-				await assert.rejects(activateFeatures(SUPER_USER), (error) => {
-					assert.strictEqual(error.statusCode, 500);
-					assert.ok(!error.message.includes(ROOT));
-					return true;
-				});
-			} finally {
-				fs.rmdirSync(statePath);
-				if (kept) fs.writeFileSync(statePath, kept);
-			}
-			assert.strictEqual(feature.enabled(), false);
-			assert.strictEqual(settingInFile(), '5.4');
-
-			assert.strictEqual((await activateFeatures(SUPER_USER)).activated.length, 1);
-		});
-
 		for (const layer of ENV_LAYERS) {
-			it(`refuses, naming ${layer}, while that variable sets it, and after the variable is gone until a restart clears it`, async () => {
+			it(`refuses, naming ${layer}, while that variable sets it, and a start without the variable leaves nothing to remove`, async () => {
 				writeConfigFile(undefined);
 				process.env[layer] = JSON.stringify({ rollbackVersion: '5.4' });
 				restartProcess('5.5.0');
@@ -678,12 +652,7 @@ describe('rollbackVersion and the features it holds', () => {
 				assert.strictEqual(settingInFile(), '5.4', 'nothing was changed');
 				assert.strictEqual(status().rollbackVersion, '5.4');
 
-				// the variable was removed, but this process has not restarted: the file and its state still carry the value
 				delete process.env[layer];
-				await assert.rejects(activateFeatures(SUPER_USER), refused(/has not been cleared/));
-				assert.strictEqual(feature.enabled(), false);
-				assert.strictEqual(settingInFile(), '5.4');
-
 				restartProcess('5.5.0');
 				assert.strictEqual(settingInFile(), undefined, 'the restart took the value out with the variable');
 				assert.strictEqual(feature.enabled(), true);
