@@ -134,8 +134,9 @@ sources at one point:
   coarse bucket that began before the cutover holds only cycles from it on, so `plan` splits the table interval at
   that entry; rows stay in time order and each bucket is emitted once.
 - **Overflow is a series.** Series past the per-entry or lifetime caps merge into `path: '(other)'` (`mergeSeries`:
-  per-row measures sum, the rest fold as usual), which the store serves like any series. Conditions on measures are
-  checked on the store's rows, so no read needs the table for time the store covers.
+  per-row measures sum, a cumulative series' counters without dividing by the periods covered, the rest fold as
+  usual), which the store serves like any series. Conditions on measures are checked on the store's rows, so no read
+  needs the table for time the store covers.
 - **The rollup cursor is the data.** `rollup` folds tier n into tier n+1 from the bucket after the newest tier-(n+1)
   entry, and only once tier n holds an entry at or past the bucket's end, so a restart neither skips nor repeats a
   bucket, and what a rollup leaves out is lost for good. So an entry or block that does not decode is folded from

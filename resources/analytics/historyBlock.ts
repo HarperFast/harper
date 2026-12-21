@@ -104,6 +104,42 @@ function percentilesToColumns(state: SeriesState): void {
 	state.histogram = undefined;
 }
 
+/**
+ * Merges the histograms, or brings both to percentile columns when only one side has a histogram. Runs before the counts
+ * merge, since they weigh the columns; returns `source` with the percentile columns that are left to fold.
+ */
+function mergePercentiles(target: SeriesState, source: SeriesState): SeriesState {
+	const targetPercentiles = target.rows > 0 ? percentileSource(target) : 'none';
+	const sourcePercentiles = percentileSource(source);
+	if (targetPercentiles === 'histogram' && sourcePercentiles === 'histogram') {
+		target.histogram.merge(source.histogram);
+		for (const name of PERCENTILE_NAMES) target.numbers.delete(name);
+		source = { ...source, numbers: withoutPercentiles(source.numbers) };
+	} else if (targetPercentiles === 'none' && sourcePercentiles === 'histogram') {
+		target.histogram = new Histogram();
+		target.histogram.merge(source.histogram);
+	} else if (targetPercentiles !== 'none' && sourcePercentiles !== 'none' && targetPercentiles !== sourcePercentiles) {
+		percentilesToColumns(target);
+		if (source.histogram) {
+			source = cloneState(source);
+			percentilesToColumns(source);
+		}
+	}
+	return source;
+}
+
+/** Folds a measure that averages: the mean weighted by what each side covers. */
+function foldMean(existing: Measure, measure: Measure): void {
+	const weight = existing.weight + measure.weight;
+	if (measure.weight > 0)
+		existing.value =
+			existing.weight > 0
+				? (existing.value * existing.weight + measure.value * measure.weight) / weight
+				: measure.value;
+	else if (existing.weight === 0) existing.value = measure.value;
+	existing.weight = weight;
+}
+
 /** Folds `source`, which is newer, into `target` (mutated); returns the target. */
 export function foldState(target: SeriesState, source: SeriesState): SeriesState {
 	if (source.cumulative !== target.cumulative && target.rows > 0) {
@@ -116,24 +152,7 @@ export function foldState(target: SeriesState, source: SeriesState): SeriesState
 		target.rows = rows;
 		return target;
 	}
-	const targetPercentiles = target.rows > 0 ? percentileSource(target) : 'none';
-	const sourcePercentiles = percentileSource(source);
-	let histogram: Histogram | undefined = target.histogram;
-	if (targetPercentiles === 'histogram' && sourcePercentiles === 'histogram') {
-		histogram.merge(source.histogram);
-		for (const name of PERCENTILE_NAMES) target.numbers.delete(name);
-		source = { ...source, numbers: withoutPercentiles(source.numbers) };
-	} else if (targetPercentiles === 'none' && sourcePercentiles === 'histogram') {
-		histogram = new Histogram();
-		histogram.merge(source.histogram);
-	} else if (targetPercentiles !== 'none' && sourcePercentiles !== 'none' && targetPercentiles !== sourcePercentiles) {
-		percentilesToColumns(target);
-		if (source.histogram) {
-			source = cloneState(source);
-			percentilesToColumns(source);
-		}
-		histogram = undefined;
-	}
+	source = mergePercentiles(target, source);
 	for (const [name, measure] of source.numbers) {
 		const existing = target.numbers.get(name);
 		if (!existing) {
@@ -149,16 +168,8 @@ export function foldState(target: SeriesState, source: SeriesState): SeriesState
 			case RATIO:
 				existing.value = measure.value;
 				break;
-			default: {
-				const weight = existing.weight + measure.weight;
-				if (measure.weight > 0)
-					existing.value =
-						existing.weight > 0
-							? (existing.value * existing.weight + measure.value * measure.weight) / weight
-							: measure.value;
-				else if (existing.weight === 0) existing.value = measure.value;
-				existing.weight = weight;
-			}
+			default:
+				foldMean(existing, measure);
 		}
 	}
 	// a period without a number for a measure leaves the numbers of the others
@@ -166,7 +177,6 @@ export function foldState(target: SeriesState, source: SeriesState): SeriesState
 	target.rows += source.rows;
 	target.totalCount += source.totalCount;
 	target.totalSum += source.totalSum;
-	target.histogram = histogram;
 	if (target.rows > 1) target.numbers.delete('ratio');
 	return target;
 }
@@ -174,12 +184,23 @@ export function foldState(target: SeriesState, source: SeriesState): SeriesState
 /**
  * Adds `source`, another series of the same entry, into `target` (mutated): the `(other)` series of a capped metric.
  * Per-row measures are summed and taken per period over the entry's `periods`, so `(other)` reads as one series
- * carrying the others' amounts; the rest fold as `foldState` folds them.
+ * carrying the others' amounts; the rest fold as `foldState` folds them. A cumulative series holds counters since its
+ * start, not an amount per period, so its counters are never divided.
  */
 export function mergeSeries(target: SeriesState, source: SeriesState, periods?: number): SeriesState {
-	if (target.rows === 0 && periods === undefined) return Object.assign(target, cloneState(source));
 	const rows = periods ?? Math.max(target.rows, source.rows);
-	if (target.rows > 0 && target.cumulative && source.cumulative) return mergeCumulative(target, source, rows);
+	if (target.rows === 0 && (periods === undefined || source.cumulative))
+		return Object.assign(target, cloneState(source), { rows });
+	if (target.cumulative && source.cumulative) mergeCumulative(target, source);
+	else mergeSummed(target, source, periods);
+	target.rows = rows;
+	target.numbers.delete('ratio');
+	if (rows === 1 && target.totalCount > 0)
+		target.numbers.set('ratio', { kind: RATIO, value: target.totalSum / target.totalCount, weight: 1 });
+	return target;
+}
+
+function mergeSummed(target: SeriesState, source: SeriesState, periods?: number): void {
 	const sums = new Map<string, { total: number; weight: number }>();
 	for (const state of [target, source]) {
 		for (const [name, measure] of state.numbers) {
@@ -192,29 +213,28 @@ export function mergeSeries(target: SeriesState, source: SeriesState, periods?: 
 		}
 	}
 	foldState(target, source);
-	target.rows = rows;
 	for (const [name, { total, weight }] of sums) {
 		const measure = target.numbers.get(name);
 		if (measure?.kind === PER_ROW && weight > 0) Object.assign(measure, { value: total / weight, weight });
 	}
-	target.numbers.delete('ratio');
-	if (rows === 1 && target.totalCount > 0)
-		target.numbers.set('ratio', { kind: RATIO, value: target.totalSum / target.totalCount, weight: 1 });
-	return target;
 }
 
 const DECIMAL_COUNTER = /^-?\d+$/;
+// a time or an age: the newest sample and the oldest observation stand for the others
+const TIME_OR_AGE = /^sampledAt$|Age(Milli|Nano)seconds$/;
 
 /**
- * Two cumulative series of one period: each holds counters since its start, so `(other)` carries their sum, exact
- * counters (decimal strings) included; the peak of a peak, the newest of anything else.
+ * Two cumulative series of one entry: `(other)` carries the sum of their counters, exact ones (decimal strings)
+ * included. A period, a mean or a percentile is not a counter and folds as in `foldState`.
  */
-function mergeCumulative(target: SeriesState, source: SeriesState, rows: number): SeriesState {
+function mergeCumulative(target: SeriesState, source: SeriesState): void {
+	source = mergePercentiles(target, source);
 	for (const [name, measure] of source.numbers) {
 		const existing = target.numbers.get(name);
 		if (!existing) target.numbers.set(name, { ...measure });
-		else if (measure.kind === MAX) existing.value = Math.max(existing.value, measure.value);
+		else if (measure.kind === MAX || TIME_OR_AGE.test(name)) existing.value = Math.max(existing.value, measure.value);
 		else if (measure.kind === NEWEST || measure.kind === RATIO) existing.value = measure.value;
+		else if (measure.kind === PER_OBSERVATION || name === 'period') foldMean(existing, measure);
 		else existing.value += measure.value;
 	}
 	for (const [name, value] of source.others) {
@@ -229,18 +249,8 @@ function mergeCumulative(target: SeriesState, source: SeriesState, rows: number)
 				: value
 		);
 	}
-	if (source.histogram) {
-		if (target.histogram) target.histogram.merge(source.histogram);
-		else {
-			target.histogram = new Histogram();
-			target.histogram.merge(source.histogram);
-		}
-	}
 	target.totalCount += source.totalCount;
 	target.totalSum += source.totalSum;
-	target.rows = rows;
-	target.numbers.delete('ratio');
-	return target;
 }
 
 function withoutPercentiles(numbers: Map<string, Measure>): Map<string, Measure> {

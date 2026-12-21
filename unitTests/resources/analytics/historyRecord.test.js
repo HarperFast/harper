@@ -6,6 +6,7 @@ const {
 	stateFromRow,
 	foldState,
 	mergeSeries,
+	addPercentileColumns,
 	newState,
 	stateToRow,
 	encodeBlock,
@@ -336,6 +337,59 @@ describe('analytics history fold rules', () => {
 		assert.strictEqual(row.requests, '9007199254741000');
 		assert.strictEqual(row.maxDepth, 5);
 		assert.strictEqual(other.rows, 1);
+	});
+
+	it('takes cumulative series into (other) undivided, whatever number of periods the entry covers', () => {
+		const other = newState();
+		const cumulative = (count) => stateFromRow({ cumulative: true, count, exactDocs: String(count) });
+		mergeSeries(other, cumulative(400), 4);
+		const single = decodeBlock(encodeBlock({ ids: [1], states: [other] })).row(0, {});
+		assert.strictEqual(single.count, 400);
+		assert.strictEqual(single.exactDocs, '400');
+		mergeSeries(other, foldState(cumulative(100), cumulative(200)), 4);
+		assert.strictEqual(other.rows, 4);
+		const row = decodeBlock(encodeBlock({ ids: [1], states: [other] })).row(0, {});
+		assert.strictEqual(row.count, 600);
+		assert.strictEqual(row.exactDocs, '600');
+	});
+
+	for (const periods of [1, 4])
+		it(`sums only the amounts of cumulative series over ${periods} period(s)`, () => {
+			const other = newState();
+			const rows = [
+				{ count: 30, total: 60, ratio: 2, mean: 2, median: 1, p90: 10, period: 60000, sampledAt: 2000 },
+				{ count: 10, total: 60, ratio: 6, mean: 6, median: 5, p90: 50, period: 60000, sampledAt: 1000 },
+			];
+			rows[0].observationAgeMilliseconds = 5;
+			rows[1].observationAgeMilliseconds = 9;
+			for (const row of rows) mergeSeries(other, stateFromRow({ cumulative: true, ...row }), periods);
+			assert.deepStrictEqual(decodeBlock(encodeBlock({ ids: [1], states: [other] })).row(0, {}), {
+				cumulative: true,
+				count: 40,
+				total: 120,
+				ratio: 3,
+				mean: 3,
+				median: 2,
+				p90: 20,
+				period: 60000,
+				sampledAt: 2000,
+				observationAgeMilliseconds: 9,
+			});
+		});
+
+	it('takes the percentiles of cumulative series from their merged histograms', () => {
+		const other = newState();
+		for (const [value, count] of [
+			[2, 3],
+			[600, 1],
+		]) {
+			const state = stateFromRow({ cumulative: true, count }, histogramOf([{ value, count }]));
+			addPercentileColumns(state);
+			mergeSeries(other, state, 4);
+		}
+		const row = stateToRow(other, {});
+		assertWithinBucketError(row.median, 2, 'median');
+		assertWithinBucketError(row.p90, 600, 'p90');
 	});
 
 	it('takes the newest cumulative row whole', () => {
