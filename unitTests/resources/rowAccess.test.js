@@ -6,11 +6,16 @@ const { waitFor } = require('../waitFor');
 const { databases } = require('#src/resources/databases');
 const { loadGQLSchema } = require('#src/resources/graphql');
 const { setMainIsWorker } = require('#src/server/threads/manageThreads');
-const { compileRowAccess, bindRowAccess, rowAccessPrincipalKey } = require('#src/resources/rowAccess');
+const {
+	compileRowAccess,
+	bindRowAccess,
+	rowAccessPrincipalKey,
+	rowAccessRulesVersion,
+} = require('#src/resources/rowAccess');
 const { RequestTarget } = require('#src/resources/RequestTarget');
 const { contextStorage } = require('#src/resources/transaction');
 const { publishedRow } = require('#src/resources/Table');
-const { checkpointScope } = require('#src/resources/subscriptionCheckpoint');
+const { checkpointScope, scopeWithoutRowAccess } = require('#src/resources/subscriptionCheckpoint');
 const { createHash } = require('node:crypto');
 
 const ATTRIBUTES = [
@@ -692,6 +697,19 @@ describe('@rowAccess (#5166)', () => {
 			await Notes.publish('b1', { hello: 'world' }, { user: bob });
 		});
 
+		it("sees an edit to the caller's rule array as a rule change", () => {
+			const read = ['ownerId==$user.id', 'shared==true'];
+			Notes.setRowAccess({ read, write: 'ownerId==$user.id' });
+			try {
+				const before = rowAccessRulesVersion();
+				read[1] = 'shared==false';
+				Notes.setRowAccess({ read, write: 'ownerId==$user.id' });
+				assert.notStrictEqual(rowAccessRulesVersion(), before);
+			} finally {
+				Notes.setRowAccess({ read: ['ownerId==$user.id', 'shared==true'], write: 'ownerId==$user.id' });
+			}
+		});
+
 		it("checks a publish to a key with no record as that key's row", async () => {
 			Notes.setRowAccess({ read: ['ownerId==$user.id', 'shared==true'], write: 'id==$user.id' });
 			try {
@@ -887,6 +905,17 @@ describe('@rowAccess (#5166)', () => {
 				await Notes.delete('r1');
 				await Notes.delete('r2');
 			}
+		});
+
+		it("reads an alpha.1 scope's application key back as it was, an empty one included", () => {
+			const unbound = (filterKey) =>
+				checkpointScope({ database: 'd', table: 't', target: null, collection: true, filterKey });
+			const digest = `rowAccess:${'A'.repeat(43)}`;
+			for (const filterKey of [undefined, '', 'feed'])
+				assert.strictEqual(
+					scopeWithoutRowAccess(unbound([filterKey, digest].filter((key) => key != null).join('|'))),
+					unbound(filterKey)
+				);
 		});
 
 		it('refuses a checkpoint issued under another bound row scope with RowAccessRulesChangedError', async function () {

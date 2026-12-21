@@ -599,6 +599,25 @@ describe('liveSubscriptionAuth.ts registerLiveSubscription', () => {
 			assert.ok(delivered instanceof RowAccessRulesChangedError, `the close delivered ${delivered}`);
 		});
 
+		it('still runs end() when a close given the rule-change error never settles', async () => {
+			const subscription = fakeSubscription();
+			let ended = false;
+			subscription.end = () => {
+				ended = true;
+			};
+			subscription.close = () => new Promise(() => {});
+			register({
+				subscription,
+				username: 'rules-changed-stalled-close',
+				recheck: async () => {
+					throw new RowAccessRulesChangedError();
+				},
+			});
+			handles.pop();
+			await _sweepNow();
+			await waitFor(() => ended, { timeout: 5000, message: 'end() waited on a close that never settles' });
+		});
+
 		it('reports the error a verify ended it with, whatever the subscription keeps', async () => {
 			const subscription = fakeSubscription();
 			const handle = register({

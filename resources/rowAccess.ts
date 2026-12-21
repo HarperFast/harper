@@ -200,7 +200,8 @@ export function compileRowAccess(
 		if (rules.length > MAX_READ_RULES)
 			throw new ClientError(`@rowAccess read may list at most ${MAX_READ_RULES} rules`);
 		compiled.read = rules.map((rule) => compileRule(rule, byName));
-		compiled.definition.read = rules as string[];
+		// a copy, so an edit to the caller's array is seen as a change
+		compiled.definition.read = [...rules] as string[];
 	}
 	if (definition.write != null) {
 		compiled.write = compileRule(definition.write, byName);

@@ -64,7 +64,7 @@ interface LiveSubscription {
 	heapIndex: number;
 	/** Set when re-authorization, rather than its owner, removed it. */
 	revoked?: boolean;
-	/** The error re-authorization ended it with, when it ended it with one. */
+	/** The error re-authorization ended it with. */
 	revokedWith?: Error;
 }
 
@@ -378,25 +378,37 @@ function endSubscription(subscription: any, error?: Error) {
 	// end() removes the subscription from the broadcast loop and closes its iterable queue.
 	if (subscription.end) return subscription.end();
 	if (subscription.close) return subscription.close();
-	return subscription.emit?.('close');
+	if (subscription.emit) return subscription.emit('close');
+	return subscription.return?.();
 }
 
+const CLOSE_GRACE_MS = 1000;
 /**
  * A queue closed with an error delivers it as its last value, which is how its consumer learns why it ended, so end()
  * waits for the close: run together, an end() that closes the queue first discards that value. end() still runs, for
- * a stream that leaves its teardown to it, whether or not the close failed.
+ * a stream that leaves its teardown to it, once the close settles or after CLOSE_GRACE_MS if it does not.
  */
 async function closeThenEnd(subscription: any, error: Error) {
-	let closeFailed = false;
-	let closeFailure: unknown;
+	let closing: Promise<unknown>;
 	try {
-		await subscription.close(error);
+		closing = Promise.resolve(subscription.close(error));
 	} catch (failure) {
-		closeFailed = true;
-		closeFailure = failure;
+		closing = Promise.reject(failure);
 	}
+	let grace: ReturnType<typeof setTimeout>;
+	await Promise.race([
+		closing.then(
+			() => {},
+			() => {}
+		),
+		new Promise<void>((resolve) => {
+			grace = setTimeout(resolve, CLOSE_GRACE_MS);
+			grace.unref?.();
+		}),
+	]);
+	clearTimeout(grace);
 	await subscription.end?.();
-	if (closeFailed) throw closeFailure;
+	await closing;
 }
 
 /** Untrack first: a teardown (`revoke`, or ending the subscription) that hangs or fails must not wedge a pass or be re-entered by a later one. */

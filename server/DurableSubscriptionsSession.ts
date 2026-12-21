@@ -1865,6 +1865,24 @@ export class DurableSubscriptionsSession extends SubscriptionsSession {
 	resume() {
 		return this.inOrder(() => this.resumeTopics());
 	}
+	/** Whether a topic's saved row scope is not the one its table binds this principal to now, which resume() refuses. */
+	savedScopeChanged(): boolean {
+		const context = this.createContext();
+		for (const { entry } of this.topics.values()) {
+			if (entry.rowScope === undefined) continue;
+			const searchIndex = entry.topic.indexOf('?');
+			const Resource = resources.getMatch(searchIndex > -1 ? entry.topic.slice(0, searchIndex) : entry.topic, 'mqtt')
+				?.Resource as any;
+			// a resource that is not a table can subscribe any table, so only resume() can tell
+			if (typeof Resource?._rowScopeKey !== 'function') continue;
+			try {
+				if (Resource._rowScopeKey(context) !== entry.rowScope) return true;
+			} catch {
+				return true;
+			}
+		}
+		return false;
+	}
 	async resumeTopics() {
 		if (this.topics.size > 0) this.startCheckpoints();
 		for (const state of [...this.topics.values()]) {

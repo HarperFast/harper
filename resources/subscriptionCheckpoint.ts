@@ -968,8 +968,9 @@ export function scopeWithoutRowAccess(scope: string): string | undefined {
 	}
 	if (!Array.isArray(parts) || (parts.length !== SCOPE_PARTS && parts.length !== SCOPE_PARTS + 1)) return undefined;
 	const filterKey = parts[FILTER_KEY_PART];
-	if (parts.length === SCOPE_PARTS && typeof filterKey === 'string' && LEGACY_ROW_SCOPE.test(filterKey))
-		parts[FILTER_KEY_PART] = filterKey.replace(LEGACY_ROW_SCOPE, '') || null;
+	const legacy = parts.length === SCOPE_PARTS && typeof filterKey === 'string' && LEGACY_ROW_SCOPE.exec(filterKey);
+	// with no separator before the digest, there was no application key
+	if (legacy) parts[FILTER_KEY_PART] = legacy[0].startsWith('|') ? filterKey.slice(0, legacy.index) : null;
 	return JSON.stringify(parts.slice(0, SCOPE_PARTS));
 }
 

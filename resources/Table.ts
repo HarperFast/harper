@@ -1658,6 +1658,7 @@ interface TableResourceClass {
 	_rowScope(context: any, kind: 'read' | 'write'): BoundRowAccess;
 	_rowPredicate(context: any, kind: 'read' | 'write'): ((record: any) => boolean) | undefined;
 	_rowAccessFor(context: any, kind: 'read' | 'write'): { scope: BoundRowAccess; predicate?: (record: any) => boolean };
+	_rowScopeKey(context: any): string | null;
 	_rowWriteCheck(context: any): ((existing: any, next: any) => void) | undefined;
 	_refuseScopedRelationships(select: any, context: any): void;
 	_refuseScopedConditionPaths(conditions: any[], sort: any, context: any): void;
@@ -2084,6 +2085,12 @@ interface TableResourceClass {
 // `chainedConditions` sub-entries are intentionally left shared: planning only
 // reads them (collapsing into the parent's value/comparator), never writes them.
 // Module-scoped (stateless) so it isn't re-created on every search().
+/** Hashed, since a bound claim can be longer than a checkpoint may carry; null for a principal the rules do not scope. */
+function rowScopeDigest(readScope: BoundRowAccess): string | null {
+	return readScope === true
+		? null
+		: `rowAccess:${createHash('sha256').update(JSON.stringify(readScope)).digest('base64url')}`;
+}
 // `sqlValue` marks each leaf `SQL_VALUE`, for a target the SQL engine built (sqlEngine/DESIGN.md, Pushed values).
 function cloneConditions(conditions: any[], sqlValue = false): any[] {
 	return conditions.map((condition) => {
@@ -3646,6 +3653,10 @@ export function makeTable(options): TableResourceClass {
 				noteRowAccessRulesChanged();
 				recheckLiveSubscriptions();
 			}
+		}
+		/** The digest a subscription's position is bound to for `context`'s principal (`Subscription.rowScope`). */
+		static _rowScopeKey(context: any): string | null {
+			return TableResource.rowAccess ? rowScopeDigest(TableResource._rowAccessFor(context, 'read').scope) : null;
 		}
 		/** `context`'s principal's row scope: `true` unless it is an identity-provider principal on a `@rowAccess` table. */
 		static _rowScope(context: any, kind: 'read' | 'write'): BoundRowAccess {
@@ -11428,14 +11439,11 @@ export function makeTable(options): TableResourceClass {
 					: permissionSelect && permittedScalarAttributes(permissionSelect);
 			const thisId = requestTargetToId(request) ?? null; // treat undefined and null as the root
 			// the principal's @rowAccess read scope filters every delivery, and keys the checkpoint so a position is only
-			// resumed under the same bound rules; hashed, since a bound claim can be longer than a checkpoint may carry
+			// resumed under the same bound rules
 			const { scope: readScope, predicate: inReadScope } = TableResource.rowAccess
 				? TableResource._rowAccessFor(this.getContext(), 'read')
 				: UNSCOPED;
-			const rowScopeKey =
-				readScope === true
-					? undefined
-					: `rowAccess:${createHash('sha256').update(JSON.stringify(readScope)).digest('base64url')}`;
+			const rowScopeKey = rowScopeDigest(readScope) ?? undefined;
 			// a durable consumer's position, taken under another bound row scope, would resume past rows this one excludes
 			if (request.rowScope !== undefined && request.rowScope !== (rowScopeKey ?? null))
 				throw new RowAccessRulesChangedError();

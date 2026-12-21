@@ -1004,15 +1004,16 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 		}
 		return true;
 	}
-	function principalStale(): false | 'principal' | 'rules' {
+	function principalStale(admitting = false): false | 'principal' | 'rules' {
 		if (!isProviderPrincipal(user)) return false;
 		if (!isCurrentProviderPrincipal(user)) return 'principal';
 		const rulesChanged = rowAccessRulesVersion() !== rulesAtAuthentication;
 		const userChanges = userChangeCount();
 		// monotonic, so a wall-clock step back does not postpone the recheck
 		const now = performance.now();
-		// a connection a rule change ends rereads its role only if a user or role change was notified
-		if (userChanges !== seenUserChanges || (!rulesChanged && now >= nextRoleCheck)) {
+		// a connection a rule change ends rereads its role only if a user or role change was notified; a CONNECT still
+		// admitted with a CONNACK rereads it when due
+		if (userChanges !== seenUserChanges || ((admitting || !rulesChanged) && now >= nextRoleCheck)) {
 			let current: boolean;
 			try {
 				current = isCurrentUser(user);
@@ -1030,7 +1031,9 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 	 * alone is admitted, and its first packet or delivery resets the session (`providerChanged`).
 	 */
 	function admissionLapsed(): boolean {
-		return principalStale() === 'principal' || (isProviderPrincipal(user) && user.authExpiresAt * 1000 <= Date.now());
+		return (
+			principalStale(true) === 'principal' || (isProviderPrincipal(user) && user.authExpiresAt * 1000 <= Date.now())
+		);
 	}
 	function armAuthExpiry(expiresAt: number) {
 		clearTimeout(authExpiryTimer);
@@ -1420,10 +1423,17 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 					});
 					session.setListener(listener);
 					if (session.sessionWasPresent) {
+						const releaseOwed = () => {
+							for (const messageId of session.awaitingCompletion?.keys() ?? [])
+								generateAndSendPacket({ cmd: 'pubrel', messageId, reasonCode: 0 });
+						};
+						// a PUBREL releases a row sent under the saved row scope, which resume() resets the session for if the
+						// rules no longer bind it
+						const scopeChanged = (session.awaitingCompletion?.size ?? 0) > 0 && session.savedScopeChanged?.() === true;
 						// [MQTT-4.4.0-1] a PUBREL the client never completed is sent again before anything new
-						for (const messageId of session.awaitingCompletion?.keys() ?? [])
-							generateAndSendPacket({ cmd: 'pubrel', messageId, reasonCode: 0 });
+						if (!scopeChanged) releaseOwed();
 						await session.resume();
+						if (scopeChanged && !session.terminated) releaseOwed();
 					}
 					break;
 				case 'subscribe':

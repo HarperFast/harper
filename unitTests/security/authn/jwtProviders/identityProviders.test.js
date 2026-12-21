@@ -1214,7 +1214,6 @@ describe('identity providers (#5166)', function () {
 					assert.strictEqual(last.event, 'harper-error');
 					assert.strictEqual(last.data.error, 'ROW_ACCESS_RULES_CHANGED');
 					assert.strictEqual(last.data.status, 409);
-					// the application owns the ids of a stream it serves
 					if (delegating) assert.strictEqual(last.id, undefined);
 					else assert.strictEqual(last.id, '', 'the id is void, so a reconnect starts a new subscription');
 				});
@@ -1560,6 +1559,41 @@ describe('identity providers (#5166)', function () {
 						assert.strictEqual(await reconnectsClean(client, clientId), true);
 					});
 				}
+
+				it('withholds the PUBREL it owes at a reconnect that resets it for a rule change', async () => {
+					applyProviderRows([{ id: 'acme', ...providerDefinition() }], { prefetch: false });
+					Durable.setRowAccess({ read: 'id==$user.id' });
+					const clientId = `idp-durable-${++sequence}`;
+					let client = await subscribed(clientId, 2);
+					const id = client.session.user.id;
+					const pubrels = () => client.parse().filter((packet) => packet.cmd === 'pubrel');
+					try {
+						await Durable.put(id, { notes: 'held' });
+						const publish = await waitFor(() => client.parse().find((packet) => packet.cmd === 'publish'), {
+							message: 'no PUBLISH',
+						});
+						assert.strictEqual(publish.qos, 2);
+						client.socket.handlers.message(
+							mqttPacket.generate({ cmd: 'pubrec', messageId: publish.messageId }, { protocolVersion: 5 })
+						);
+						await waitFor(() => pubrels().length > 0, { message: 'no PUBREL' });
+						client.socket.handlers.close?.();
+						await client.session.writes;
+						client = await connect({ username: 'acme', password: sign(), clientId, clean: false });
+						await waitFor(() => pubrels().length > 0, { message: 'no PUBREL owed under the same rules' });
+						client.socket.handlers.close?.();
+						await client.session.writes;
+						Durable.setRowAccess({ read: 'id=sw=$user.id' });
+						client = await connect({ username: 'acme', password: sign(), clientId, clean: false });
+						const disconnect = () => client.parse().find((packet) => packet.cmd === 'disconnect');
+						await waitFor(disconnect, { message: 'no DISCONNECT after resuming under other rules' });
+						assert.strictEqual(disconnect().reasonCode, 0x98);
+						assert.deepStrictEqual(pubrels(), []);
+						assert.strictEqual(await reconnectsClean(client, clientId), true);
+					} finally {
+						await Durable.delete(id);
+					}
+				});
 
 				it('resets it when the connection notices any rule change, so the next CONNECT starts clean', async () => {
 					const { noteRowAccessRulesChanged } = require('#src/resources/rowAccess');
