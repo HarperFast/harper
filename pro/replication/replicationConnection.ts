@@ -11489,7 +11489,7 @@ export function replicateOverWS(
 							}
 							// Add new excluded nodes (remove their logs from the iterator)
 							for (const nodeName of nodesToExclude) {
-								if (nodeName === getThisNodeName() && !nodeSubscriptions.some(({ name }) => name === nodeName)) {
+								if (nodeName === getThisNodeName()) {
 									logger.warn?.(
 										connectionId,
 										`${remoteNodeName} asked to exclude this node (${getThisNodeName()}) as an origin of ${databaseName}; still sending this node's writes, as a peer can receive them only from here`
