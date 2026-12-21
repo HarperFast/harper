@@ -56,6 +56,20 @@ function withoutLeaderLocalPackage(entry: unknown): unknown {
 }
 
 /**
+ * This node's own config for the clone's write, carrying the `rollbackVersion` its install wrote from a config
+ * template: `localConfig` is read before that install, and the clone's write replaces the file.
+ */
+export function withInstalledRollbackVersion(
+	localConfig: Record<string, unknown> | null | undefined,
+	installedConfig: Record<string, unknown> | null | undefined
+): Record<string, unknown> {
+	const local = localConfig ?? {};
+	if (!installedConfig || !Object.hasOwn(installedConfig, ROLLBACK_VERSION_CONFIG_KEY)) return local;
+	if (Object.hasOwn(local, ROLLBACK_VERSION_CONFIG_KEY)) return local;
+	return { ...local, [ROLLBACK_VERSION_CONFIG_KEY]: installedConfig[ROLLBACK_VERSION_CONFIG_KEY] };
+}
+
+/**
  * The root entries a clone writes verbatim: each root of the leader's config that is not copied as flat params,
  * with this node's own entry laid over it key by key, as its flat params are (`models` is replaced whole).
  */
@@ -65,7 +79,7 @@ export function cloneRootEntries(
 ): Record<string, unknown> {
 	const entries: Record<string, unknown> = Object.create(null);
 	for (const [name, value] of Object.entries(leaderConfig ?? {})) {
-		// The leader's rollback hold is its own: this node is new, and has already opened its stores without one.
+		// The leader's rollback hold is its own; this node keeps only one it was given itself.
 		if (isFlatCopiedRoot(name) || name === ROLLBACK_VERSION_CONFIG_KEY) continue;
 		const entry = withoutLeaderLocalPackage(value);
 		if (entry !== undefined) entries[name] = entry;

@@ -163,7 +163,7 @@ const SUPPORTED_DIRECTIVES = [DIRECTIVE_UNION];
 // Carried whole, whatever a layer puts there: the reader of this path holds on any value it cannot read, so a
 // map, an empty object or a malformed directive has to reach it instead of being split, dropped or thrown on.
 // A dotted key beneath one (`rollbackVersion.typo`) is folded into that one value, so the path is tracked,
-// restored and released whole and a child can never replace a value the file already holds.
+// restored and released whole.
 const OPAQUE_LEAF_PATHS: readonly string[] = [hdbTerms.ROLLBACK_VERSION_CONFIG_KEY];
 
 function isOpaqueLeafPath(path: string): boolean {
@@ -852,7 +852,7 @@ function handleDeletions(
 	currentConfig: ConfigObject,
 	sourceName: ConfigSource
 ): void {
-	const currentPaths = new Set(Object.keys(flattenObject(currentConfig)));
+	const currentPaths = new Set(Object.keys(flattenObject(currentConfig, '', false)));
 	const droppedPaths = Object.keys(state.sources).filter(
 		(path) => state.sources[path] === sourceName && !currentPaths.has(path)
 	);
@@ -919,7 +919,7 @@ function readEnvLayer(sourceName: EnvLayer['sourceName']): EnvLayer {
 }
 
 /**
- * Process a config environment variable (parse, apply, track)
+ * Apply a config environment variable's parsed layer and track what it set
  */
 function processEnvVar(
 	fileConfig: ConfigObject,
