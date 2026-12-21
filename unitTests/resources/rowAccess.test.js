@@ -3,7 +3,7 @@
 const assert = require('node:assert');
 const { setupTestDBPath } = require('../testUtils');
 const { waitFor } = require('../waitFor');
-const { databases } = require('#src/resources/databases');
+const { databases, resetDatabases } = require('#src/resources/databases');
 const { loadGQLSchema } = require('#src/resources/graphql');
 const { setMainIsWorker } = require('#src/server/threads/manageThreads');
 const { compileRowAccess, bindRowAccess, rowAccessPrincipalKey } = require('#src/resources/rowAccess');
@@ -818,6 +818,9 @@ describe('@rowAccess (#5166)', () => {
 					[alices, bobs].sort()
 				);
 				assert.strictEqual(Notes.rowAccessFor({ requestContext: { requestContext: { user: bob } } }).key, bobs);
+				let deep = { user: bob };
+				for (let i = 0; i < 100; i++) deep = { requestContext: deep };
+				assert.strictEqual(Notes.rowAccessFor(deep).key, bobs);
 				const looped = {};
 				looped.requestContext = { requestContext: looped };
 				assert.throws(
@@ -845,6 +848,10 @@ describe('@rowAccess (#5166)', () => {
 				const binding = Notes.rowAccessFor({ user: bob });
 				Owners.updatedAttributes();
 				Notes.updatedAttributes();
+				assert.strictEqual(Notes.rowAccessFor({ user: bob }), binding);
+				// as a schema change elsewhere reloads the catalog, refreshing every table it holds
+				resetDatabases();
+				assert.strictEqual(databases.row_access_test.RowAccessNote, Notes);
 				assert.strictEqual(Notes.rowAccessFor({ user: bob }), binding);
 			});
 

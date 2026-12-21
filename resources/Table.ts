@@ -685,14 +685,19 @@ function refuseScopedSourceWrite(tableClass: any, context: any): void {
 
 /** The request a source callback's context, however nested, stands for; any other context is its own. */
 function requestOf(context: any): any {
+	let seen: Set<any> | undefined;
 	for (let depth = 0; context?.user === undefined && context?.requestContext; depth++) {
-		// a component can link a context to itself, which would hold the thread
-		if (depth === MAX_CONTEXT_NESTING) throw new ClientError('A context whose requestContext chain does not end');
+		// a component can link a context back into its chain, which would hold the thread
+		if (depth >= UNCHECKED_CONTEXT_NESTING) {
+			seen ??= new Set();
+			if (seen.has(context)) throw new ClientError('A context whose requestContext chain loops');
+			seen.add(context);
+		}
 		context = context.requestContext;
 	}
 	return context;
 }
-const MAX_CONTEXT_NESTING = 64;
+const UNCHECKED_CONTEXT_NESTING = 16;
 function writeAllowed(matches: (record: any) => boolean, existing: any, next: any): boolean {
 	return (existing == null || matches(existing)) && (next == null || matches(next));
 }
