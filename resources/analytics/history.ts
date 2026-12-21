@@ -63,15 +63,16 @@ export function getHistoryStore(retryNow = false): HistoryStore | undefined {
 	if (!historyActive()) return undefined;
 	if (store) return store;
 	if (!retryNow && Date.now() < retryOpenAt) return undefined;
+	let path: string | undefined;
 	try {
-		const path = historyStorePath();
+		path = historyStorePath();
 		mayHoldCutover ??= hasCutoverEvidence(path);
 		store = new HistoryStore(path, tiersOverride ?? tiersFrom(envGet(CONFIG_PARAMS.ANALYTICS_HISTORYTIERS)));
 	} catch (error) {
 		if (mayHoldCutover === false) {
 			tableOnly = true;
 			log.warn(
-				`Analytics history could not be opened at ${historyStorePath()}, which holds none yet. Analytics stays in the hdb_analytics table while this process runs; the next start with history on tries again`,
+				`Analytics history could not be opened at ${path}, where Harper found no stored history. Analytics stays in the hdb_analytics table while this process runs; the next start with history on tries again`,
 				error
 			);
 			return undefined;
