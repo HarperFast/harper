@@ -1001,7 +1001,7 @@ function getHTTPServer(port: number, secure: boolean, options: ServerOptions) {
 				if (isOperationsServer) {
 					request.isOperationsServer = true;
 					// A credential refusal can precede Fastify. Metrics formats only apply to successful scrapes.
-					if (request.method === 'GET' && request.pathname === '/metrics')
+					if ((request.method === 'GET' || request.method === 'HEAD') && request.pathname === '/metrics')
 						request.requestedContentType = 'application/json';
 				}
 				if (httpOptions.logging?.id) request.requestId = requestId = getRequestId();

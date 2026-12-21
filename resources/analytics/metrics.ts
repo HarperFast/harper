@@ -23,7 +23,7 @@ import {
 } from './metadata.ts';
 import type { Metric } from './write.ts';
 
-// the base keeps the reported shape private; binValues returns it
+// not exported by historyHistogram.ts
 type ReportedHistogram = NonNullable<ReturnType<typeof binValues>>;
 
 export type MetricsFormat = 'openmetrics' | 'prometheus';

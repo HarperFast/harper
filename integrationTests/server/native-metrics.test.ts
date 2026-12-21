@@ -72,6 +72,8 @@ suite('native analytics scrape with history disabled', (ctx: ContextWithHarper) 
 		const invalid = 'Basic ' + Buffer.from('metrics_missing:invalid').toString('base64');
 		const rejected = await fetch(url, { headers: { authorization: invalid, accept: open } });
 		strictEqual(rejected.status, 401, await rejected.text());
+		const rejectedHead = await fetch(url, { method: 'HEAD', headers: { authorization: invalid, accept: open } });
+		strictEqual(rejectedHead.status, 401);
 		const role = 'metrics_disallowed';
 		await operation({ operation: 'add_role', role, permission: { operations: ['describe_all'] } });
 		const password = 'Scrape-probe-123!';
