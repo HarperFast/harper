@@ -15,7 +15,8 @@ const { generate } = mqttPacket;
 const { waitFor } = require('../waitFor');
 require('#src/server/serverHelpers/serverUtilities');
 
-const user = { username: 'subscription-delivery-test', role: { permission: { super_user: true } } };
+// No username: re-authorization (server/liveSubscriptionAuth.ts) would revoke a named user that has no hdb_user record.
+const user = { role: { permission: { super_user: true } } };
 
 /** The MQTT WebSocket listener, as mqtt.ts registers it with a server. */
 function mqttWebSocketListener() {
