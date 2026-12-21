@@ -15,7 +15,17 @@ const { generate } = mqttPacket;
 const { waitFor } = require('../waitFor');
 require('#src/server/serverHelpers/serverUtilities');
 
-const user = { username: 'subscription-delivery-test', role: { permission: { super_user: true } } };
+// No username: re-authorization (server/liveSubscriptionAuth.ts) would revoke a named user that has no hdb_user record.
+const user = { role: { permission: { super_user: true } } };
+const DELIVERY_WAIT_TIMEOUT_MS = 10_000;
+
+function waitForDelivery(condition, message, timeout = DELIVERY_WAIT_TIMEOUT_MS) {
+	return waitFor(condition, { timeout, message });
+}
+
+async function flushDeliveryTurns() {
+	for (let i = 0; i < 3; i++) await new Promise((resolve) => setImmediate(resolve));
+}
 
 /** The MQTT WebSocket listener, as mqtt.ts registers it with a server. */
 function mqttWebSocketListener() {
@@ -62,11 +72,21 @@ function topicTable() {
 
 describe('MQTT subscription delivery', function () {
 	this.timeout(30_000);
+	const cleanups = [];
 	before(() => {
 		setupTestDBPath();
 		setMainIsWorker(true);
 		if (!Resources.resources) Resources.resetResources();
 	});
+	afterEach(() => {
+		while (cleanups.length > 0) cleanups.pop()();
+	});
+
+	async function openSession(options) {
+		const session = await getSession(options);
+		cleanups.push(() => session.disconnect(true));
+		return session;
+	}
 
 	it('yields to the event loop within a bounded number of deliveries, however many subscriptions share a backlog', async () => {
 		const { T, name } = topicTable();
@@ -76,7 +96,7 @@ describe('MQTT subscription delivery', function () {
 		let deliveredWhenOtherWorkRan;
 		const sessions = [];
 		for (let i = 0; i < subscribers; i++) {
-			const session = await getSession({ clientId: `pacing-${name}-${i}`, user, clean: true });
+			const session = await openSession({ clientId: `pacing-${name}-${i}`, user, clean: true });
 			session.setListener(() => {
 				// work queued behind the first delivery must get a turn long before the backlog is gone
 				if (delivered++ === 0) setImmediate(() => (deliveredWhenOtherWorkRan = delivered));
@@ -88,8 +108,10 @@ describe('MQTT subscription delivery', function () {
 		await transaction({}, async (context) => {
 			for (let i = 0; i < records; i++) await T.put(`r${i}`, { value: i }, context);
 		});
-		await waitFor(() => delivered === subscribers * records, 10_000);
-		assert.ok(deliveredWhenOtherWorkRan !== undefined);
+		await waitForDelivery(
+			() => delivered === subscribers * records && deliveredWhenOtherWorkRan !== undefined,
+			() => `delivered ${delivered} of ${subscribers * records} (first turn: ${deliveredWhenOtherWorkRan})`
+		);
 		// one turn's budget, plus at most one more delivery from each subscription already resumed
 		assert.ok(
 			deliveredWhenOtherWorkRan <= 1000 + subscribers,
@@ -111,7 +133,7 @@ describe('MQTT subscription delivery', function () {
 			}
 		}
 		Resources.resources.set(name, ReusedIds, { mqtt: true });
-		const session = await getSession({ clientId: `reused-id-${name}`, user, clean: true });
+		const session = await openSession({ clientId: `reused-id-${name}`, user, clean: true });
 		const topics = [];
 		session.setListener((topic) => {
 			topics.push(topic);
@@ -120,10 +142,16 @@ describe('MQTT subscription delivery', function () {
 		await session.addSubscription({ topic: `${name}/#`, qos: 0, rh: 2 }, false);
 		const id = ['a', '1'];
 		queue.send({ id, value: { n: 1 }, type: 'put' });
-		await waitFor(() => topics.length === 1);
+		await waitForDelivery(
+			() => topics.length === 1,
+			() => `expected 1 topic, received ${topics.length}`
+		);
 		id[1] = '2';
 		queue.send({ id, value: { n: 2 }, type: 'put' });
-		await waitFor(() => topics.length === 2);
+		await waitForDelivery(
+			() => topics.length === 2,
+			() => `expected 2 topics, received ${topics.length}`
+		);
 		assert.deepStrictEqual(topics, [`${name}/a/1`, `${name}/a/2`]);
 		session.disconnect(true);
 	});
@@ -132,13 +160,15 @@ describe('MQTT subscription delivery', function () {
 	it('starts each event turn with the whole delivery budget, whatever an earlier turn left unspent', async () => {
 		const { T, name } = topicTable();
 		let burst = false;
+		let warmed = 0;
 		let delivered = 0;
 		let deliveredWhenOtherWorkRan;
 		const sessions = [];
 		for (const id of ['a', 'b', 'c', 'd']) {
-			const session = await getSession({ clientId: `budget-${name}-${id}`, user, clean: true });
+			const session = await openSession({ clientId: `budget-${name}-${id}`, user, clean: true });
 			session.setListener(() => {
-				if (burst && ++delivered === 1) setImmediate(() => (deliveredWhenOtherWorkRan = delivered));
+				if (!burst) warmed++;
+				else if (++delivered === 1) setImmediate(() => (deliveredWhenOtherWorkRan = delivered));
 				return true;
 			});
 			await session.addSubscription({ topic: `${name}/#`, qos: 0, rh: 2 }, false);
@@ -149,10 +179,15 @@ describe('MQTT subscription delivery', function () {
 		// visits). The count is shared with every earlier test file, and a leftover count that happens to make one
 		// warm-up yield just before the burst does not do so for the other.
 		for (const warmUpRecords of [16, 8]) {
+			warmed = 0;
 			await transaction({}, async (context) => {
 				for (let i = 0; i < warmUpRecords; i++) await T.put(`warm${i}`, { value: i }, context);
 			});
-			for (let i = 0; i < 3; i++) await new Promise((resolve) => setImmediate(resolve));
+			await waitForDelivery(
+				() => warmed === warmUpRecords * sessions.length,
+				() => `warm-up delivered ${warmed} of ${warmUpRecords * sessions.length}`
+			);
+			await flushDeliveryTurns();
 			burst = true;
 			delivered = 0;
 			deliveredWhenOtherWorkRan = undefined;
@@ -161,7 +196,10 @@ describe('MQTT subscription delivery', function () {
 			await transaction({}, async (context) => {
 				for (let i = 0; i < 249; i++) await T.put(`r${i}`, { value: i }, context);
 			});
-			await waitFor(() => deliveredWhenOtherWorkRan !== undefined && delivered === 996);
+			await waitForDelivery(
+				() => deliveredWhenOtherWorkRan !== undefined && delivered === 996,
+				() => `delivered ${delivered} of 996 (first turn: ${deliveredWhenOtherWorkRan})`
+			);
 			burst = false;
 			assert.strictEqual(deliveredWhenOtherWorkRan, 996, 'the turn yielded on an earlier turn’s count');
 		}
@@ -180,7 +218,7 @@ describe('MQTT subscription delivery', function () {
 			let deliveredWhenOtherWorkRan;
 			const sessions = [];
 			for (const id of ['a', 'b', 'c', 'd']) {
-				const session = await getSession({ clientId: `weight-${name}-${qos}-${id}`, user, clean: true });
+				const session = await openSession({ clientId: `weight-${name}-${qos}-${id}`, user, clean: true });
 				session.setListener(() => {
 					if (!burst) warmed++;
 					else if (++delivered === 1) setImmediate(() => (deliveredWhenOtherWorkRan = delivered));
@@ -190,9 +228,12 @@ describe('MQTT subscription delivery', function () {
 				sessions.push(session);
 			}
 			await T.put('warm', { value: -1 });
-			await waitFor(() => warmed === sessions.length);
+			await waitForDelivery(
+				() => warmed === sessions.length,
+				() => `QoS ${qos} warm-up delivered ${warmed} of ${sessions.length}`
+			);
 			// a fresh budget for the burst
-			for (let i = 0; i < 3; i++) await new Promise((resolve) => setImmediate(resolve));
+			await flushDeliveryTurns();
 			burst = true;
 			// 80 deliveries in one notify batch, well under a budget of 1,000 plain deliveries
 			await transaction({}, async (context) => {
@@ -200,7 +241,10 @@ describe('MQTT subscription delivery', function () {
 			});
 			// LMDB live delivery can drop some records of a many-record transaction (on main too), so the count is of
 			// what arrived before other work ran, not of the whole batch
-			await waitFor(() => deliveredWhenOtherWorkRan !== undefined);
+			await waitForDelivery(
+				() => deliveredWhenOtherWorkRan !== undefined,
+				() => `QoS ${qos} burst delivered ${delivered} before other work ran`
+			);
 			for (const session of sessions) session.disconnect(true);
 			return deliveredWhenOtherWorkRan;
 		};
@@ -228,14 +272,19 @@ describe('MQTT subscription delivery', function () {
 		Resources.resources.set(name, PollPhase, { mqtt: true });
 		// an accepted socket reads nothing until resumed
 		const server = net.createServer({ pauseOnConnect: true });
+		cleanups.push(() => server.close());
 		await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-		const accepted = [];
-		server.on('connection', (socket) => accepted.push(socket));
-		const trigger = net.connect(server.address().port, '127.0.0.1');
-		const probe = net.connect(server.address().port, '127.0.0.1');
-		await Promise.all([once(trigger, 'connect'), once(probe, 'connect')]);
-		await waitFor(() => accepted.length === 2);
-		const [triggered, probed] = accepted;
+		const port = server.address().port;
+		const triggeredConnection = once(server, 'connection');
+		const trigger = net.connect(port, '127.0.0.1');
+		cleanups.push(() => trigger.destroy());
+		const [[triggered]] = await Promise.all([triggeredConnection, once(trigger, 'connect')]);
+		cleanups.push(() => triggered.destroy());
+		const probedConnection = once(server, 'connection');
+		const probe = net.connect(port, '127.0.0.1');
+		cleanups.push(() => probe.destroy());
+		const [[probed]] = await Promise.all([probedConnection, once(probe, 'connect')]);
+		cleanups.push(() => probed.destroy());
 		triggered.resume();
 		await new Promise((resolve) => probe.write('x', resolve));
 		// time for loopback to hand the byte to the accepted socket
@@ -245,7 +294,7 @@ describe('MQTT subscription delivery', function () {
 		probed.once('data', () => (deliveredWhenRead = delivered));
 		const sessions = [];
 		for (const id of ['a', 'b', 'c', 'd']) {
-			const session = await getSession({ clientId: `poll-${name}-${id}`, user, clean: true });
+			const session = await openSession({ clientId: `poll-${name}-${id}`, user, clean: true });
 			session.setListener(() => {
 				if (++delivered === 1) probed.resume();
 				return true;
@@ -257,17 +306,12 @@ describe('MQTT subscription delivery', function () {
 			for (let i = 0; i < 20; i++)
 				for (const queue of queues) queue.send({ id: `r${i}`, value: { n: i }, type: 'put' });
 		});
-		try {
-			trigger.write('go');
-			await waitFor(() => deliveredWhenRead !== undefined);
-			assert.ok(deliveredWhenRead <= 16, `${deliveredWhenRead} QoS 2 deliveries before the socket was read`);
-		} finally {
-			for (const session of sessions) session.disconnect(true);
-			trigger.destroy();
-			probe.destroy();
-			for (const socket of accepted) socket.destroy();
-			server.close();
-		}
+		trigger.write('go');
+		await waitForDelivery(
+			() => deliveredWhenRead !== undefined,
+			() => `delivered ${delivered} before probe socket was read`
+		);
+		assert.ok(deliveredWhenRead <= 16, `${deliveredWhenRead} QoS 2 deliveries before the socket was read`);
 	});
 
 	// A send that waits on its socket is issued at once and settles later, so it counts against the budget when issued:
@@ -280,7 +324,7 @@ describe('MQTT subscription delivery', function () {
 		let issuedWhenOtherWorkRan;
 		const sessions = [];
 		for (let i = 0; i < 20; i++) {
-			const session = await getSession({ clientId: `issued-${name}-${i}`, user, clean: true });
+			const session = await openSession({ clientId: `issued-${name}-${i}`, user, clean: true });
 			session.setListener(() => {
 				if (!burst) {
 					warmed++;
@@ -293,17 +337,19 @@ describe('MQTT subscription delivery', function () {
 			await session.addSubscription({ topic: `${name}/#`, qos: 2, rh: 2 }, false);
 			sessions.push(session);
 		}
-		try {
-			await T.put('warm', { value: -1 });
-			await waitFor(() => warmed === sessions.length);
-			for (let i = 0; i < 3; i++) await new Promise((resolve) => setImmediate(resolve));
-			burst = true;
-			await T.put('r0', { value: 0 });
-			await waitFor(() => issuedWhenOtherWorkRan !== undefined);
-			assert.ok(issuedWhenOtherWorkRan <= 16, `${issuedWhenOtherWorkRan} QoS 2 sends issued before other work ran`);
-		} finally {
-			for (const session of sessions) session.disconnect(true);
-		}
+		await T.put('warm', { value: -1 });
+		await waitForDelivery(
+			() => warmed === sessions.length,
+			() => `warm-up delivered ${warmed} of ${sessions.length}`
+		);
+		await flushDeliveryTurns();
+		burst = true;
+		await T.put('r0', { value: 0 });
+		await waitForDelivery(
+			() => issuedWhenOtherWorkRan !== undefined,
+			() => `issued ${issued} sends before other work ran`
+		);
+		assert.ok(issuedWhenOtherWorkRan <= 16, `${issuedWhenOtherWorkRan} QoS 2 sends issued before other work ran`);
 	});
 
 	// The budget is the thread's, so a subscription's batch stops once the ones sent from before it have spent it.
@@ -324,27 +370,29 @@ describe('MQTT subscription delivery', function () {
 			['first', 'a'],
 			['second', 'b'],
 		]) {
-			const session = await getSession({ clientId: `unequal-${name}-${id}`, user, clean: true });
+			const session = await openSession({ clientId: `unequal-${name}-${id}`, user, clean: true });
 			session.setListener(listener);
 			await session.addSubscription({ topic: `${name}/${level}/#`, qos: 2, rh: 2 }, false);
 			sessions.push(session);
 		}
-		try {
-			await T.put('a/warm', { value: -1 });
-			await T.put('b/warm', { value: -1 });
-			await waitFor(() => warmed === sessions.length);
-			for (let i = 0; i < 3; i++) await new Promise((resolve) => setImmediate(resolve));
-			burst = true;
-			// 15 messages for the first subscription, under the budget, then 20 for the second
-			await transaction({}, async (context) => {
-				for (let i = 0; i < 15; i++) await T.put(`a/${i}`, { value: i }, context);
-				for (let i = 0; i < 20; i++) await T.put(`b/${i}`, { value: i }, context);
-			});
-			await waitFor(() => deliveredWhenOtherWorkRan !== undefined);
-			assert.ok(deliveredWhenOtherWorkRan <= 16, `${deliveredWhenOtherWorkRan} QoS 2 deliveries before other work ran`);
-		} finally {
-			for (const session of sessions) session.disconnect(true);
-		}
+		await T.put('a/warm', { value: -1 });
+		await T.put('b/warm', { value: -1 });
+		await waitForDelivery(
+			() => warmed === sessions.length,
+			() => `warm-up delivered ${warmed} of ${sessions.length}`
+		);
+		await flushDeliveryTurns();
+		burst = true;
+		// 15 messages for the first subscription, under the budget, then 20 for the second
+		await transaction({}, async (context) => {
+			for (let i = 0; i < 15; i++) await T.put(`a/${i}`, { value: i }, context);
+			for (let i = 0; i < 20; i++) await T.put(`b/${i}`, { value: i }, context);
+		});
+		await waitForDelivery(
+			() => deliveredWhenOtherWorkRan !== undefined,
+			() => `delivered ${delivered} before other work ran`
+		);
+		assert.ok(deliveredWhenOtherWorkRan <= 16, `${deliveredWhenOtherWorkRan} QoS 2 deliveries before other work ran`);
 	});
 
 	// A computed attribute's resolver can read the async context (getContext()) while a message is
@@ -353,28 +401,31 @@ describe('MQTT subscription delivery', function () {
 	it('sends each message in the async context its subscription was opened in, whatever context wrote it', async () => {
 		const { T, name } = topicTable();
 		const seen = [];
-		const session = await getSession({ clientId: `context-${name}`, user, clean: true });
+		const session = await openSession({ clientId: `context-${name}`, user, clean: true });
 		session.setListener(() => {
 			seen.push(contextStorage.getStore()?.topic);
 			return true;
 		});
 		await session.addSubscription({ topic: `${name}/#`, qos: 0, rh: 2 }, false);
 		await contextStorage.run({ topic: 'the writer’s context' }, () => T.put('r1', { value: 1 }));
-		await waitFor(() => seen.length === 1);
+		await waitForDelivery(
+			() => seen.length === 1,
+			() => `expected 1 context delivery, received ${seen.length}`
+		);
 		assert.deepStrictEqual(seen, [`${name}/#`]);
 		session.disconnect(true);
 	});
 
 	it('fails a subscription that closes with an error while its delivery waits on the socket', async () => {
 		const { T, name } = topicTable();
-		const session = await getSession({ clientId: `closed-parked-${name}`, user, clean: true });
+		const session = await openSession({ clientId: `closed-parked-${name}`, user, clean: true });
 		const closedWith = [];
 		session.closeConnection = (error) => closedWith.push(error);
 		// the first send never drains, so the delivery stays parked and reads nothing more from its queue
 		session.setListener(() => new Promise(() => {}));
 		const subscription = await session.addSubscription({ topic: `${name}/#`, qos: 0, rh: 2 }, false);
 		await T.put('r1', { value: 1 });
-		await waitFor(() => session.parked !== null);
+		await waitForDelivery(() => session.parked !== null, 'delivery did not park on the blocked send');
 		const error = new Error('the subscription ended with an error');
 		subscription.close(error);
 		assert.deepStrictEqual(closedWith, [error], 'the connection is closed with it, without waiting on the socket');
@@ -385,7 +436,7 @@ describe('MQTT subscription delivery', function () {
 	it('gives every subscription of a session a turn while the session waits on acknowledgements', async () => {
 		const busy = topicTable();
 		const rare = topicTable();
-		const session = await getSession({ clientId: `turns-${busy.name}`, user, clean: true });
+		const session = await openSession({ clientId: `turns-${busy.name}`, user, clean: true });
 		const received = [];
 		// never acknowledges, so the session's unacknowledged deliveries pass the high-water mark and stay there
 		session.setListener((topic) => {
@@ -398,13 +449,17 @@ describe('MQTT subscription delivery', function () {
 		await transaction({}, async (context) => {
 			for (let i = 0; i < 300; i++) await busy.T.put(`b${i}`, { value: i }, context);
 		});
-		await waitFor(() => received.length > 110, { message: 'the backlog reached' });
+		await waitForDelivery(
+			() => received.length > 110,
+			() => `the backlog reached (${received.length} received)`
+		);
 		await rare.T.put('command', { value: 1 });
 		// draining the busy queue first would take its 190 remaining waits, about 18 s
-		await waitFor(() => received.includes(`${rare.name}/command`), {
-			timeout: 2000,
-			message: 'the rare subscription got its turn',
-		});
+		await waitForDelivery(
+			() => received.includes(`${rare.name}/command`),
+			() => `the rare subscription got its turn (${received.length} received)`,
+			2000
+		);
 		session.disconnect(true);
 	});
 
@@ -413,7 +468,7 @@ describe('MQTT subscription delivery', function () {
 	it('lets the session send on its other subscriptions while one message waits on its serialization', async () => {
 		const slow = topicTable();
 		const other = topicTable();
-		const session = await getSession({ clientId: `serializing-${slow.name}`, user, clean: true });
+		const session = await openSession({ clientId: `serializing-${slow.name}`, user, clean: true });
 		const sent = [];
 		let serialize;
 		session.setListener((topic) => {
@@ -428,13 +483,19 @@ describe('MQTT subscription delivery', function () {
 		await session.addSubscription({ topic: `${slow.name}/#`, qos: 0, rh: 2 }, false);
 		await session.addSubscription({ topic: `${other.name}/#`, qos: 0, rh: 2 }, false);
 		await slow.T.put('first', { value: 1 });
-		await waitFor(() => serialize !== undefined);
+		await waitForDelivery(() => serialize !== undefined, 'first slow message did not start serializing');
 		await slow.T.put('second', { value: 2 });
 		await other.T.put('meanwhile', { value: 3 });
-		await waitFor(() => sent.includes(`${other.name}/meanwhile`), { message: 'the other subscription sent' });
+		await waitForDelivery(
+			() => sent.includes(`${other.name}/meanwhile`),
+			() => `the other subscription sent (sent: ${sent.join(', ')})`
+		);
 		assert.deepStrictEqual(sent, [`${other.name}/meanwhile`], 'the waiting subscription sent nothing out of order');
 		serialize();
-		await waitFor(() => sent.length === 3);
+		await waitForDelivery(
+			() => sent.length === 3,
+			() => `expected 3 messages sent, got ${sent.length}`
+		);
 		assert.deepStrictEqual(sent.slice(1), [`${slow.name}/first`, `${slow.name}/second`]);
 		session.disconnect(true);
 	});
@@ -442,7 +503,7 @@ describe('MQTT subscription delivery', function () {
 	// Every received packet re-arms the keepalive timer, so a client sending within 1.5 keepalive intervals stays
 	// connected, and one that goes quiet is closed after that long.
 	it('keeps a connection alive while packets arrive, and closes it once they stop', async () => {
-		const session = await getSession({ clientId: `keepalive-${++sequence}`, user, clean: true, keepalive: 0.1 });
+		const session = await openSession({ clientId: `keepalive-${++sequence}`, user, clean: true, keepalive: 0.1 });
 		const destroyed = [];
 		session.socket = { destroy: (error) => destroyed.push(error) };
 		for (let i = 0; i < 20; i++) {
@@ -483,7 +544,7 @@ describe('MQTT subscription delivery', function () {
 			}
 		}
 		Resources.resources.set(name, Throwing, { mqtt: true });
-		const session = await getSession({ clientId: `throwing-${name}`, user, clean: true });
+		const session = await openSession({ clientId: `throwing-${name}`, user, clean: true });
 		const closedWith = [];
 		session.closeConnection = (failure) => closedWith.push(failure);
 		session.setListener(() => true);
@@ -491,18 +552,18 @@ describe('MQTT subscription delivery', function () {
 		// it reads its messages its own way, so it is iterated, not pulled
 		assert.strictEqual(queue.consumer, null);
 		queue.send({ id: 'a', value: { n: 1 }, type: 'put' });
-		await waitFor(() => closedWith.length > 0);
+		await waitForDelivery(() => closedWith.length > 0, 'throwing queue did not close the connection');
 		assert.deepStrictEqual(closedWith, [error]);
 	});
 
 	it('fails the subscription the drain throws over, and drains the others', async () => {
 		const { T, name } = topicTable();
-		const failing = await getSession({ clientId: `drain-throws-${name}`, user, clean: true });
+		const failing = await openSession({ clientId: `drain-throws-${name}`, user, clean: true });
 		const closedWith = [];
 		failing.closeConnection = (failure) => closedWith.push(failure);
 		failing.setListener(() => true);
 		await failing.addSubscription({ topic: `${name}/r1`, qos: 0, rh: 2 }, false);
-		const other = await getSession({ clientId: `drain-other-${name}`, user, clean: true });
+		const other = await openSession({ clientId: `drain-other-${name}`, user, clean: true });
 		const received = [];
 		other.setListener((topic, message) => (received.push(message.n), true));
 		await other.addSubscription({ topic: `${name}/r1`, qos: 0, rh: 2 }, false);
@@ -515,14 +576,17 @@ describe('MQTT subscription delivery', function () {
 		await transaction({}, async (context) => {
 			for (let n = 0; n < 3; n++) await T.publish('r1', { n }, context);
 		});
-		await waitFor(() => closedWith.length > 0 && received.length === 3);
+		await waitForDelivery(
+			() => closedWith.length > 0 && received.length === 3,
+			() => `closedWith=${closedWith.length}, received=${received.length} of 3`
+		);
 		assert.deepStrictEqual(closedWith, [error]);
 		assert.deepStrictEqual(received, [0, 1, 2]);
 	});
 
 	it('fails a pulled subscription when taking a message from it throws', async () => {
 		const { T, name } = topicTable();
-		const session = await getSession({ clientId: `pull-throws-${name}`, user, clean: true });
+		const session = await openSession({ clientId: `pull-throws-${name}`, user, clean: true });
 		const closedWith = [];
 		session.closeConnection = (failure) => closedWith.push(failure);
 		session.setListener(() => true);
@@ -532,14 +596,14 @@ describe('MQTT subscription delivery', function () {
 			throw error;
 		};
 		await T.put('r1', { value: 1 });
-		await waitFor(() => closedWith.length > 0);
+		await waitForDelivery(() => closedWith.length > 0, 'pulled subscription error did not close the connection');
 		assert.deepStrictEqual(closedWith, [error]);
 	});
 
 	it('delivers to a mid-level single-level wildcard only the records whose levels match it', async () => {
 		const { T, name } = topicTable();
 		const delivered = [];
-		const session = await getSession({ clientId: `wildcard-${name}`, user, clean: true });
+		const session = await openSession({ clientId: `wildcard-${name}`, user, clean: true });
 		session.setListener((topic) => {
 			delivered.push(topic);
 			return true;
@@ -549,7 +613,10 @@ describe('MQTT subscription delivery', function () {
 		await T.put('site/b/humidity', { value: 2 });
 		await T.put('site/c/temp/extra', { value: 3 });
 		await T.put('site/d/temp', { value: 4 });
-		await waitFor(() => delivered.includes(`${name}/site/d/temp`));
+		await waitForDelivery(
+			() => delivered.includes(`${name}/site/d/temp`),
+			() => `wildcard delivered: ${delivered.join(', ')}`
+		);
 		assert.deepStrictEqual(delivered, [`${name}/site/a/temp`, `${name}/site/d/temp`]);
 		session.disconnect(true);
 	});
@@ -558,6 +625,7 @@ describe('MQTT subscription delivery', function () {
 		it(`sends each QoS 1 subscriber of a message its own packet identifier around the shared payload (MQTT v${protocolVersion})`, async () => {
 			const { listener, server } = mqttWebSocketListener();
 			const socket = fakeWebSocket();
+			cleanups.push(() => socket.handlers.close?.());
 			listener(socket, mqttUpgradeRequest(), Promise.resolve({ status: 200 }), () => {});
 			socket.handlers.message(
 				generate({
@@ -568,7 +636,7 @@ describe('MQTT subscription delivery', function () {
 					clean: true,
 				})
 			);
-			await waitFor(() => server.mqtt.sessions.size === 1);
+			await waitForDelivery(() => server.mqtt.sessions.size === 1, 'MQTT client session did not connect');
 			const [session] = server.mqtt.sessions;
 			const message = { value: 'shared', reading: [1, 2, 3] };
 			// the first send encodes, the second stores the template, the rest copy it
@@ -582,7 +650,6 @@ describe('MQTT subscription delivery', function () {
 				[11, 12, 13, 14].map((messageId) => ({ messageId, qos: 1, topic: 'Topic/a' }))
 			);
 			for (const publish of publishes) assert.deepStrictEqual(JSON.parse(publish.payload), message);
-			socket.handlers.close?.();
 		});
 	}
 
@@ -590,13 +657,14 @@ describe('MQTT subscription delivery', function () {
 	async function connectedClient(clientId, protocolVersion = 4) {
 		const { listener, server } = mqttWebSocketListener();
 		const socket = fakeWebSocket();
+		cleanups.push(() => socket.handlers.close?.());
 		const acknowledged = [];
 		server.mqtt.events.on('acknowledged', (session, packet) => acknowledged.push(packet));
 		listener(socket, mqttUpgradeRequest(), Promise.resolve({ status: 200 }), () => {});
 		socket.handlers.message(
 			generate({ cmd: 'connect', protocolId: 'MQTT', protocolVersion, clientId, clean: true }, { protocolVersion })
 		);
-		await waitFor(() => server.mqtt.sessions.size === 1);
+		await waitForDelivery(() => server.mqtt.sessions.size === 1, 'MQTT client session did not connect');
 		return { socket, acknowledged };
 	}
 
@@ -616,13 +684,19 @@ describe('MQTT subscription delivery', function () {
 			parser.parse(acknowledgements);
 			const sentBefore = socket.sent.length;
 			socket.handlers.message(acknowledgements);
-			await waitFor(() => acknowledged.length === 2);
+			await waitForDelivery(
+				() => acknowledged.length === 2,
+				() => `expected 2 acknowledgements, received ${acknowledged.length}`
+			);
 			// PUBACK and PUBCOMP complete a delivery; PUBREC is answered with a PUBREL, and PUBREL with a PUBCOMP
 			assert.deepStrictEqual(
 				acknowledged.map((packet) => ({ ...packet })),
 				[parsed[0], parsed[3]]
 			);
-			await waitFor(() => socket.sent.length >= sentBefore + 2);
+			await waitForDelivery(
+				() => socket.sent.length >= sentBefore + 2,
+				() => `expected at least ${sentBefore + 2} sent packets, got ${socket.sent.length}`
+			);
 			// neither identifier is in flight on this session, which v5 reports with a reason code
 			assert.deepStrictEqual(
 				socket.sent.slice(sentBefore).map((packet) => Buffer.from(packet)),
@@ -631,7 +705,6 @@ describe('MQTT subscription delivery', function () {
 					generate({ cmd: 'pubcomp', messageId: 7, reasonCode: 0x92 }, { protocolVersion }),
 				]
 			);
-			socket.handlers.close?.();
 		});
 	}
 
@@ -642,9 +715,8 @@ describe('MQTT subscription delivery', function () {
 		socket.handlers.message(publish.subarray(0, publish.length - 4));
 		socket.handlers.message(publish.subarray(publish.length - 4));
 		socket.handlers.message(generate({ cmd: 'pingreq' }));
-		await waitFor(() => socket.sent.some((packet) => packet[0] >> 4 === 13), { message: 'PINGRESP' });
+		await waitForDelivery(() => socket.sent.some((packet) => packet[0] >> 4 === 13), 'PINGRESP');
 		assert.deepStrictEqual(acknowledged, [], 'the PUBLISH payload is not read as a PUBACK');
-		socket.handlers.close?.();
 	});
 
 	it('parses the body of a packet whose fixed header came alone with the general parser, though it looks like PUBACKs', async () => {
@@ -655,23 +727,23 @@ describe('MQTT subscription delivery', function () {
 		socket.handlers.message(puback.subarray(0, 2));
 		socket.handlers.message(puback.subarray(2));
 		socket.handlers.message(generate({ cmd: 'pingreq' }));
-		await waitFor(() => socket.sent.some((packet) => packet[0] >> 4 === 13), { message: 'PINGRESP' });
+		await waitForDelivery(() => socket.sent.some((packet) => packet[0] >> 4 === 13), 'PINGRESP');
 		assert.deepStrictEqual(
 			acknowledged.map(({ messageId }) => messageId),
 			[0x4002]
 		);
-		socket.handlers.close?.();
 	});
 
 	it('returns from the MQTT delivery listener without a promise unless the socket is backed up', async () => {
 		const { listener, server } = mqttWebSocketListener();
 		const socket = fakeWebSocket();
+		cleanups.push(() => socket.handlers.close?.());
 		const { rawSocket, sent } = socket;
 		listener(socket, mqttUpgradeRequest(), Promise.resolve({ status: 200 }), () => {});
 		socket.handlers.message(
 			generate({ cmd: 'connect', protocolId: 'MQTT', protocolVersion: 4, clientId: 'sync-listener', clean: true })
 		);
-		await waitFor(() => server.mqtt.sessions.size === 1);
+		await waitForDelivery(() => server.mqtt.sessions.size === 1, 'MQTT client session did not connect');
 		const [session] = server.mqtt.sessions;
 		const deliver = (value) => session.listener('Topic/a', { value }, 1, { qos: 0 }, value);
 
@@ -683,6 +755,5 @@ describe('MQTT subscription delivery', function () {
 		rawSocket.emit('drain');
 		await backedUp;
 		assert.strictEqual(sent.filter((packet) => packet[0] >> 4 === 3).length, 2);
-		socket.handlers.close?.();
 	});
 });
