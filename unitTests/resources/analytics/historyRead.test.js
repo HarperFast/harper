@@ -570,7 +570,8 @@ describe('analytics history reads', function () {
 					await readsAs(['one', 'two']);
 				});
 				assert.strictEqual(messages.length, 1, messages.join('\n'));
-				assert.match(messages[0], /stored none yet; analytics stays in the hdb_analytics table until Harper restarts/);
+				assert.ok(messages[0].includes(historyStorePath()), messages[0]);
+				assert.match(messages[0], /while this process runs; the next start with history on tries again$/);
 				assert.ok(!fs.existsSync(container), 'and nothing created it');
 				await closeHistoryStore();
 				await assert.rejects(collect(get(metric, { startTime: before })), (error) => error.statusCode === 503);
