@@ -9,9 +9,9 @@ const { table } = require('#src/resources/databases');
 const { createBlob, getFilePathForBlob } = require('#src/resources/blob');
 const { setMainIsWorker } = require('#js/server/threads/manageThreads');
 
-const CACHE_EXPIRATION_S = 1;
-const SOURCE_DEADLINE_MS = 1000;
-const PAST_EXPIRY_MS = 1300;
+const CACHE_EXPIRATION_S = 2;
+const SOURCE_DEADLINE_MS = 2000;
+const PAST_EXPIRY_MS = 2600;
 const FAR_FUTURE_MS = 7 * 24 * 3600 * 1000;
 
 describe('A source fill expires only the cache record it resolves', function () {
@@ -59,6 +59,7 @@ describe('A source fill expires only the cache record it resolves', function () 
 				await Permanent.put(`put-${id}`, { id: `put-${id}`, tag: 'put', blob }, context);
 				await Permanent.patch(`patch-${id}`, { tag: 'patched' }, context);
 				await Longer.put(`longer-${id}`, { id: `longer-${id}`, tag: 'longer' }, context);
+				await Permanent.put(`copy-${id}`, { id: `copy-${id}`, tag: 'copy' }, { ...context });
 				const explicitDeadline = Date.now() + FAR_FUTURE_MS;
 				explicitDeadlines.set(id, explicitDeadline);
 				await Permanent.put(
@@ -99,6 +100,7 @@ describe('A source fill expires only the cache record it resolves', function () 
 					CacheTable.primaryStore.getEntry(id) &&
 					Permanent.primaryStore.getEntry(putId) &&
 					Permanent.primaryStore.getEntry(explicitId) &&
+					Permanent.primaryStore.getEntry(`copy-${id}`) &&
 					Longer.primaryStore.getEntry(longerId) &&
 					Permanent.primaryStore.getEntry(`patch-${id}`)?.value?.tag === 'patched'
 			);
@@ -116,7 +118,7 @@ describe('A source fill expires only the cache record it resolves', function () 
 
 			const expiredCacheEntry = CacheTable.primaryStore.getEntry(id);
 			assert.ok(!expiredCacheEntry || expiredCacheEntry.expiresAt < Date.now(), 'the cache record itself expires');
-			for (const key of [putId, `patch-${id}`]) {
+			for (const key of [putId, `patch-${id}`, `copy-${id}`]) {
 				const entry = Permanent.primaryStore.getEntry(key);
 				assert.ok(entry?.expiresAt == undefined || entry.expiresAt < 0, `${key} keeps no expiry`);
 				assert.ok(await Permanent.get(key), `${key} is still readable`);

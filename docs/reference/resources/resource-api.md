@@ -432,7 +432,7 @@ Context properties available inside a source `get()`:
 | `lastModified`     | Set this to propagate the origin's timestamp as Harper's `ETag` / `Last-Modified`             |
 | `expiresAt`        | Set this (milliseconds epoch) to give the record a per-entry TTL overriding the table default |
 
-`expiresAt` applies only to the cached record (and to a write of that same key). A write the source makes to another table through the `context` it received keeps that table's own expiry. To give such a write a deadline, pass a new context that keeps the transaction: `{ transaction: context.transaction, expiresAt }`.
+`expiresAt` applies only to the cached record (and to a write of that same key). A write the source makes to another table through the `context` it received, or a copy of it, keeps that table's own expiry. To give such a write a deadline, pass a new context that keeps the transaction: `{ transaction: context.transaction, expiresAt }`.
 
 #### Source `subscribe` — active caching
 
