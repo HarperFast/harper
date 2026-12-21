@@ -480,7 +480,7 @@ export class Metrics {
 		return !count ? 0 : point.threads === 'mean' ? result / count : result;
 	}
 
-	// Keep arrival order across yields. Never delay a raw write to drain a slow scrape accumulator.
+	// Keep arrival order across yields. A slow scrape accumulator never holds up the next report's own aggregation.
 	report(threadId: number, rows: Metric[], exited: (id: number) => boolean): Promise<void> {
 		const previous = this.#folding;
 		const cost = Math.max(1, rows.length);
