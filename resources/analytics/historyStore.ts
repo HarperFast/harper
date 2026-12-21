@@ -493,12 +493,11 @@ export class HistoryStore {
 		for (const { labels, state } of entries) {
 			let id = this.#seriesIdByKey.get(seriesKey(labels)) ?? staged.seriesIdByKey.get(seriesKey(labels));
 			if (id === undefined) {
-				const full =
-					seriesOverflows(info.seriesCount + staged.seriesCountFor(metric))
-						? `series:${metric}`
-						: this.#seriesById.size + staged.series.size >= MAX_SERIES
-							? 'series'
-							: undefined;
+				const full = seriesOverflows(info.seriesCount + staged.seriesCountFor(metric))
+					? `series:${metric}`
+					: this.#seriesById.size + staged.series.size >= MAX_SERIES
+						? 'series'
+						: undefined;
 				if (full) {
 					this.#warnOnce(
 						full,
