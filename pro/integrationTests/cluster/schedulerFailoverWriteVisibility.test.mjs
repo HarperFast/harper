@@ -1,8 +1,7 @@
 /**
- * Post-failover write visibility on the survivor of a 2-node cluster (HarperFast/harper#1846): once the node
- * running a scheduled writer dies and the survivor takes the job over, the survivor's own rows must be in its
- * plain collection scan as well as its indexed query, each with its `@createdTime`. The report saw the scan
- * frozen and the indexed rows missing `firedAt` in about one failover in five, so the stress tier runs eight.
+ * HarperFast/harper#1846: once the node running a scheduled writer dies and the survivor takes the job over,
+ * the survivor's own rows must be in its plain collection scan as well as its indexed query, each with its
+ * `@createdTime`.
  */
 import { suite, test, before, after } from 'node:test';
 import { ok, deepEqual } from 'node:assert';
@@ -27,7 +26,6 @@ const ROUNDS =
 const OBSERVE_MS = 45_000;
 const POLL_MS = 1_000;
 const REQUEST_TIMEOUT_MS = 10_000;
-// survivor writes required inside the window before the round counts as exercised
 const MIN_SURVIVOR_ROWS = 10;
 
 function nodeStartOptions(hostname) {
@@ -46,8 +44,13 @@ function nodeStartOptions(hostname) {
 	};
 }
 
-async function getJson(url, signal = AbortSignal.timeout(REQUEST_TIMEOUT_MS)) {
-	const response = await fetch(url, { headers: { accept: 'application/json' }, signal });
+function requestSignal(signal) {
+	const timeout = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
+	return signal ? AbortSignal.any([signal, timeout]) : timeout;
+}
+
+async function getJson(url, signal) {
+	const response = await fetch(url, { headers: { accept: 'application/json' }, signal: requestSignal(signal) });
 	if (!response.ok) throw new Error(`${url}: ${response.status} ${await response.text()}`);
 	return response.json();
 }
@@ -101,7 +104,6 @@ function diverges(result) {
 	);
 }
 
-/** The node whose freshest stamped row is under 3s old, or undefined while neither is writing. */
 async function findLeaderIndex(nodes, signal) {
 	let newest;
 	for (const node of nodes) {
@@ -148,16 +150,19 @@ suite('scheduler failover: survivor write visibility (#1846)', { timeout: 30 * 6
 		await waitForCondition(
 			async (signal) => {
 				for (const node of ctx.nodes) {
-					const response = await fetch(`${node.httpURL}/WhoAmI`, {
-						headers: { accept: 'application/json' },
-						signal,
-					}).catch(() => undefined);
-					if (!response?.ok) return false;
-					node.writerName = (await response.json()).hostname;
+					const body = await getJson(`${node.httpURL}/WhoAmI`, signal).catch(() => undefined);
+					if (typeof body?.hostname !== 'string') return false;
+					node.writerName = body.hostname;
+					// a table that arrived by replication answers 503 INDEX_REBUILDING until its index is built
+					const indexed = await getJson(
+						`${node.httpURL}/FailoverTick/?node=${encodeURIComponent(body.hostname)}`,
+						signal
+					).catch(() => undefined);
+					if (!indexed) return false;
 				}
 				return true;
 			},
-			{ timeoutMs: 60_000, description: () => 'the component to load on both nodes' }
+			{ timeoutMs: 60_000, description: () => 'the component and its index to load on both nodes' }
 		);
 	});
 
@@ -200,10 +205,14 @@ suite('scheduler failover: survivor write visibility (#1846)', { timeout: 30 * 6
 			);
 
 			if (round < ROUNDS) {
-				ctx.nodes[leaderIndex] = (
-					await startHarper({ name: ctx.name, harper: leader }, nodeStartOptions(leader.hostname))
-				).harper;
-				ctx.nodes[leaderIndex].writerName = leader.writerName;
+				const restarted = { name: ctx.name, harper: leader };
+				try {
+					await startHarper(restarted, nodeStartOptions(leader.hostname));
+				} finally {
+					// a partly started node still needs teardown
+					ctx.nodes[leaderIndex] = restarted.harper ?? leader;
+				}
+				restarted.harper.writerName = leader.writerName;
 				await waitForMesh(ctx.nodes);
 			}
 		}

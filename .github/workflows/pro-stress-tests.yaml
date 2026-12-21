@@ -136,7 +136,6 @@ jobs:
           - name: 'send-log-break-recovery'
             file: 'pro/integrationTests/cluster/sendLogBreakRecovery.test.mjs'
             env_vars: ''
-          # Eight failovers instead of the PR run's one (harper#1846 reproduced in about one in five).
           - name: 'scheduler-failover-write-visibility'
             file: 'pro/integrationTests/cluster/schedulerFailoverWriteVisibility.test.mjs'
             env_vars: ''
