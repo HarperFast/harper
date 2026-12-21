@@ -89,6 +89,8 @@ When a secondary index is still being built — for example, just after a new `@
 
 This is a transient condition — the index finishes building in the background, after which the same query succeeds. Clients should retry (with backoff) rather than treating it as an empty result or a permanent failure. On the operations API the error body includes `code` and `retryable`, so callers can branch on `error.code === 'INDEX_REBUILDING'` or `error.retryable`.
 
+The table stays writable while an index builds. See [Adding an Index to a Table That Has Records](../database/schema.md#adding-an-index-to-a-table-that-has-records) for what a build guarantees, and [Rebuilding an Index](../database/schema.md#rebuilding-an-index) for repairing one.
+
 ## Full-Text Search Work and Paging
 
 <VersionBadge type="changed" version="v5.4.0" />
