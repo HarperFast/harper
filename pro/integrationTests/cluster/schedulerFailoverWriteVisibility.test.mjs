@@ -1,27 +1,15 @@
 /**
- * Post-failover write visibility on the survivor of a 2-node cluster (HarperFast/harper#1846).
- *
- * The report: after the node running a scheduled writer dies, the survivor takes the job over and its own
- * fresh rows show up in an indexed REST query without their `@createdTime`, while a plain collection scan
- * stays frozen at the pre-failure contents. This boots the reported shape — two replicated nodes, a 1s
- * interval job inserting `{ id, node }` into a table with an indexed `node` and a `Date @createdTime` — kills
- * the node running the job, and polls the survivor's two REST plans side by side for the whole failover
- * window. Every row the indexed query returns must also be in the plain scan, and every row must carry its
- * created time. Each further round restarts the dead node and kills the current leader again; the stress tier
- * runs eight, which at the reported ~1-in-5 rate should hit it at least once (20 rounds on aa6ad09b1 did not).
+ * Post-failover write visibility on the survivor of a 2-node cluster (HarperFast/harper#1846): once the node
+ * running a scheduled writer dies and the survivor takes the job over, the survivor's own rows must be in its
+ * plain collection scan as well as its indexed query, each with its `@createdTime`. The report saw the scan
+ * frozen and the indexed rows missing `firedAt` in about one failover in five, so the stress tier runs eight.
  */
 import { suite, test, before, after } from 'node:test';
 import { ok, deepEqual } from 'node:assert';
 import { setTimeout as delay } from 'node:timers/promises';
-import {
-	startHarper,
-	teardownHarper,
-	killHarper,
-	getNextAvailableLoopbackAddress,
-	targz,
-} from '@harperfast/integration-testing';
+import { startHarper, killHarper, getNextAvailableLoopbackAddress, targz } from '@harperfast/integration-testing';
 import { join } from 'node:path';
-import { sendOperation, fetchWithRetry, waitForCondition } from './clusterShared.mjs';
+import { sendOperation, stopAndTeardownNodes, waitForCondition } from './clusterShared.mjs';
 
 process.env.HARPER_INTEGRATION_TEST_INSTALL_SCRIPT = join(
 	import.meta.dirname ?? new URL('.', import.meta.url).pathname,
@@ -34,12 +22,11 @@ process.env.HARPER_INTEGRATION_TEST_INSTALL_SCRIPT = join(
 	'harper.js'
 );
 
-// one round on every PR; the stress tier runs enough rounds to clear the reported ~1-in-5 rate
 const ROUNDS =
 	Number(process.env.SCHEDULER_FAILOVER_VISIBILITY_ROUNDS) || (process.env.HARPER_RUN_STRESS_TESTS === '1' ? 8 : 1);
-// the window the report watched the survivor for, after the kill
 const OBSERVE_MS = 45_000;
 const POLL_MS = 1_000;
+const REQUEST_TIMEOUT_MS = 10_000;
 // survivor writes required inside the window before the round counts as exercised
 const MIN_SURVIVOR_ROWS = 10;
 
@@ -51,7 +38,7 @@ function nodeStartOptions(hostname) {
 			replication: { securePort: hostname + ':9933' },
 		},
 		env: {
-			// shortened so the survivor takes the job over within seconds rather than minutes
+			// the survivor takes the job over within seconds rather than minutes
 			HARPER_SCHEDULER_HEARTBEAT_INTERVAL_MS: '1000',
 			HARPER_SCHEDULER_STALE_THRESHOLD_MS: '4000',
 			HARPER_SCHEDULER_FAILOVER_WATCHER_INTERVAL_MS: '1000',
@@ -59,56 +46,89 @@ function nodeStartOptions(hostname) {
 	};
 }
 
-async function getJson(url) {
-	const response = await fetchWithRetry(url, { retries: 5, headers: { accept: 'application/json' } });
+async function getJson(url, signal = AbortSignal.timeout(REQUEST_TIMEOUT_MS)) {
+	const response = await fetch(url, { headers: { accept: 'application/json' }, signal });
 	if (!response.ok) throw new Error(`${url}: ${response.status} ${await response.text()}`);
 	return response.json();
 }
 
 async function waitForMesh(nodes) {
 	await waitForCondition(
-		async () => {
-			const statuses = await Promise.all(nodes.map((n) => sendOperation(n, { operation: 'cluster_status' })));
+		async (signal) => {
+			const statuses = await Promise.all(
+				nodes.map((n) => sendOperation(n, { operation: 'cluster_status' }, { signal }))
+			);
 			return statuses.every(
 				(s) =>
 					s.connections.length === nodes.length - 1 &&
-					s.connections.every((c) => c.database_sockets.every((sock) => sock.connected))
+					s.connections.every(
+						(c) => c.database_sockets.length > 0 && c.database_sockets.every((sock) => sock.connected)
+					)
 			);
 		},
 		{ timeoutMs: 60_000, description: () => 'the cluster to connect' }
 	);
 }
 
+function createdAt(row) {
+	return Date.parse(row.firedAt);
+}
+
 /**
- * Reads the survivor's two REST plans back to back and reports how they disagree about `name`'s rows. The
- * indexed query goes first: the job keeps writing between the two requests, so only the later scan is bound
- * to hold every row the earlier query returned.
+ * The job keeps writing between the two requests, so the indexed query goes first: only the later scan is
+ * bound to hold every row the earlier query returned.
  */
 async function probe(node, name) {
 	const indexed = await getJson(`${node.httpURL}/FailoverTick/?node=${encodeURIComponent(name)}`);
 	const scan = await getJson(`${node.httpURL}/FailoverTick/`);
 	const scanIds = new Set(scan.map((r) => r.id));
-	const scanOwn = scan.filter((r) => r.node === name);
 	return {
 		scanCount: scan.length,
-		scanOwnCount: scanOwn.length,
+		scanOwnCount: scan.filter((r) => r.node === name).length,
 		indexedCount: indexed.length,
 		inIndexOnly: indexed.filter((r) => !scanIds.has(r.id)).map((r) => r.id),
-		indexedWithoutCreatedTime: indexed.filter((r) => r.firedAt == null).map((r) => r.id),
-		scanWithoutCreatedTime: scan.filter((r) => r.firedAt == null).map((r) => r.id),
+		indexedWithoutCreatedTime: indexed.filter((r) => !Number.isFinite(createdAt(r))).map((r) => r.id),
+		scanWithoutCreatedTime: scan.filter((r) => !Number.isFinite(createdAt(r))).map((r) => r.id),
 	};
+}
+
+function diverges(result) {
+	return (
+		result.inIndexOnly.length > 0 ||
+		result.indexedWithoutCreatedTime.length > 0 ||
+		result.scanWithoutCreatedTime.length > 0 ||
+		result.scanOwnCount < result.indexedCount
+	);
+}
+
+/** The node whose freshest stamped row is under 3s old, or undefined while neither is writing. */
+async function findLeaderIndex(nodes, signal) {
+	let newest;
+	for (const node of nodes) {
+		for (const row of await getJson(`${node.httpURL}/FailoverTick/`, signal)) {
+			const time = createdAt(row);
+			if (Number.isFinite(time) && !(newest && createdAt(newest) >= time)) newest = row;
+		}
+	}
+	if (!newest || !(Date.now() - createdAt(newest) <= 3000)) return undefined;
+	const index = nodes.findIndex((n) => n.writerName === newest.node);
+	return index >= 0 ? index : undefined;
 }
 
 suite('scheduler failover: survivor write visibility (#1846)', { timeout: 30 * 60_000 }, (ctx) => {
 	before(async () => {
 		const hostnames = await Promise.all([getNextAvailableLoopbackAddress(), getNextAvailableLoopbackAddress()]);
-		ctx.nodes = await Promise.all(
-			hostnames.map(async (hostname) => {
+		ctx.nodes = [];
+		const started = await Promise.allSettled(
+			hostnames.map(async (hostname, i) => {
 				const nodeCtx = { name: ctx.name, harper: { hostname } };
+				ctx.nodes[i] = nodeCtx.harper;
 				await startHarper(nodeCtx, nodeStartOptions(hostname));
-				return nodeCtx.harper;
+				ctx.nodes[i] = nodeCtx.harper;
 			})
 		);
+		const failed = started.find((result) => result.status === 'rejected');
+		if (failed) throw failed.reason;
 		await sendOperation(ctx.nodes[1], {
 			operation: 'add_node',
 			hostname: ctx.nodes[0].hostname,
@@ -124,10 +144,16 @@ suite('scheduler failover: survivor write visibility (#1846)', { timeout: 30 * 6
 			replicated: true,
 			restart: true,
 		});
+		// a peer's workers serve the old component set, or refuse connections, until their restart finishes
 		await waitForCondition(
-			async () => {
+			async (signal) => {
 				for (const node of ctx.nodes) {
-					node.writerName = (await getJson(`${node.httpURL}/WhoAmI`)).hostname;
+					const response = await fetch(`${node.httpURL}/WhoAmI`, {
+						headers: { accept: 'application/json' },
+						signal,
+					}).catch(() => undefined);
+					if (!response?.ok) return false;
+					node.writerName = (await response.json()).hostname;
 				}
 				return true;
 			},
@@ -136,60 +162,50 @@ suite('scheduler failover: survivor write visibility (#1846)', { timeout: 30 * 6
 	});
 
 	after(async () => {
-		if (!ctx.nodes) return;
-		await Promise.all(ctx.nodes.map((n) => teardownHarper({ harper: n }).catch(() => null)));
+		if (ctx.nodes) await stopAndTeardownNodes(ctx.nodes);
 	});
 
 	test('the survivor sees its own writes through the scan and the index alike', async () => {
-		const divergences = [];
 		for (let round = 1; round <= ROUNDS; round++) {
-			// the leader is whichever node is writing rows now
-			let leaderIndex = -1;
+			let leaderIndex;
 			await waitForCondition(
-				async () => {
-					const rows = await getJson(`${ctx.nodes[0].httpURL}/FailoverTick/`);
-					const newest = rows.reduce((a, b) => (new Date(a.firedAt) > new Date(b.firedAt) ? a : b), rows[0]);
-					if (!newest || Date.now() - new Date(newest.firedAt).getTime() > 3000) return false;
-					leaderIndex = ctx.nodes.findIndex((n) => n.writerName === newest.node);
-					return leaderIndex >= 0;
-				},
-				{ timeoutMs: 120_000, description: () => `round ${round}: a leader writing fresh rows` }
+				async (signal) => (leaderIndex = await findLeaderIndex(ctx.nodes, signal).catch(() => undefined)) !== undefined,
+				{
+					timeoutMs: 120_000,
+					description: () => `round ${round}: a leader writing fresh rows`,
+				}
 			);
-			const survivorIndex = 1 - leaderIndex;
 			const leader = ctx.nodes[leaderIndex];
-			const survivor = ctx.nodes[survivorIndex];
-			const before = await probe(survivor, survivor.writerName);
-			console.log(`[#1846] round ${round}: killing ${leader.writerName}; survivor ${survivor.writerName}`, before);
+			const survivor = ctx.nodes[1 - leaderIndex];
+			const start = await probe(survivor, survivor.writerName);
+			console.log(`[#1846] round ${round}: killing ${leader.writerName}; survivor ${survivor.writerName}`);
 			await killHarper({ harper: leader }, { graceMs: 0 });
 
+			const divergences = [];
 			const deadline = Date.now() + OBSERVE_MS;
-			let last;
+			let last = start;
 			while (Date.now() < deadline) {
 				await delay(POLL_MS);
 				last = await probe(survivor, survivor.writerName);
-				if (
-					last.inIndexOnly.length ||
-					last.indexedWithoutCreatedTime.length ||
-					last.scanWithoutCreatedTime.length ||
-					last.scanOwnCount < last.indexedCount
-				) {
-					divergences.push({ round, at: new Date().toISOString(), ...last });
+				if (diverges(last)) {
+					divergences.push({ at: new Date().toISOString(), ...last });
 					console.log(`[#1846] round ${round} DIVERGENCE`, JSON.stringify(last));
 				}
 			}
 			console.log(`[#1846] round ${round}: end of window`, JSON.stringify(last));
+			deepEqual(divergences, [], `round ${round}: the survivor answered the scan and the indexed query differently`);
 			ok(
-				last.indexedCount - before.indexedCount >= MIN_SURVIVOR_ROWS,
-				`round ${round}: the survivor took the job over (${before.indexedCount} -> ${last.indexedCount} own rows)`
+				last.indexedCount - start.indexedCount >= MIN_SURVIVOR_ROWS,
+				`round ${round}: the survivor took the job over (${start.indexedCount} -> ${last.indexedCount} own rows)`
 			);
 
-			// bring the dead node back so the next round can kill whichever node leads then
-			ctx.nodes[leaderIndex] = (
-				await startHarper({ name: ctx.name, harper: leader }, nodeStartOptions(leader.hostname))
-			).harper;
-			ctx.nodes[leaderIndex].writerName = leader.writerName;
-			await waitForMesh(ctx.nodes);
+			if (round < ROUNDS) {
+				ctx.nodes[leaderIndex] = (
+					await startHarper({ name: ctx.name, harper: leader }, nodeStartOptions(leader.hostname))
+				).harper;
+				ctx.nodes[leaderIndex].writerName = leader.writerName;
+				await waitForMesh(ctx.nodes);
+			}
 		}
-		deepEqual(divergences, [], 'the survivor answered the scan and the indexed query differently');
 	});
 });
