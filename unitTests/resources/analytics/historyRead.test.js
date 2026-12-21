@@ -4,7 +4,11 @@ const assert = require('node:assert');
 const fs = require('node:fs');
 const path = require('node:path');
 const { setTimeout: delay } = require('node:timers/promises');
-const { ensureSystemTables } = require('../../testUtils');
+const { execFile } = require('node:child_process');
+const { promisify } = require('node:util');
+const YAML = require('yaml');
+const { ensureSystemTables, setupTestDBPath } = require('../../testUtils');
+const { getConfigFilePath } = require('#src/config/configUtils');
 const { waitFor } = require('../../waitFor.js');
 const { setProperty, get: envGet } = require('#src/utility/environment/environmentManager');
 const { CONFIG_PARAMS } = require('#src/utility/hdbTerms');
@@ -745,33 +749,24 @@ describe('analytics history reads', function () {
 	});
 
 	it('closes the store at exit after the cycle in flight has written its entry, and runs no cycle after', async () => {
-		const store = getHistoryStore();
-		// a cycle runs a period after the one before it
-		await delay(350);
-		const { writeCycle } = store;
-		let entered;
-		const inCycle = new Promise((resolve) => (entered = resolve));
-		store.writeCycle = async function (...args) {
-			entered();
-			await delay(100);
-			return writeCycle.apply(this, args);
-		};
-		const start = getNextMonotonicTime();
+		// exit is one-way for a process, so it runs in a child with its own root
+		const root = fs.mkdtempSync(path.join(setupTestDBPath(), 'analytics-history-exit-'));
+		for (const directory of ['database', 'log', 'components', 'keys']) fs.mkdirSync(path.join(root, directory));
+		const config = YAML.parse(fs.readFileSync(getConfigFilePath(), 'utf8'));
+		config.rootPath = root;
+		config.storage.path = path.join(root, 'database');
+		config.analytics = { ...config.analytics, history: true, replicate: false, aggregatePeriod: 3600 };
+		fs.writeFileSync(path.join(root, 'harper-config.yaml'), YAML.stringify(config));
+		const childEnv = { ...process.env, ROOTPATH: root };
+		for (const key of ['HARPER_CONFIG', 'HARPER_DEFAULT_CONFIG', 'HARPER_SET_CONFIG']) delete childEnv[key];
 		try {
-			const cycling = analytics.runAggregationCycle(300, 300);
-			await inCycle;
-			await analytics.flushAnalyticsForExit();
-			assert.ok(store.closing, 'the store is closed once exit has flushed');
-			await cycling;
-			await delay(350);
-			await analytics.runAggregationCycle(300, 300);
-			assert.deepStrictEqual(await tableMetricsSince(start), [], 'no cycle wrote to hdb_analytics after exit');
+			await promisify(execFile)(process.execPath, [require.resolve('../fixtures/analyticsHistoryExit.cjs')], {
+				env: childEnv,
+				timeout: 25_000,
+			});
 		} finally {
-			analytics.resetAnalyticsExitForTests();
+			fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 });
 		}
-		resetHistoryForTests(TIERS);
-		const entries = [...getHistoryStore().entries(0, start, 'resource-usage')];
-		assert.strictEqual(entries.length, 1, 'the cycle in flight wrote its entry, and none ran after exit');
 	});
 
 	it('flushes every cycle and purges hourly although every rollup throws', async function () {

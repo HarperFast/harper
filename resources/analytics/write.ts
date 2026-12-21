@@ -1559,12 +1559,6 @@ export function stopScheduledAggregationForTests(): void {
 	aggregationTimer = undefined;
 }
 
-/** Undoes `flushAnalyticsForExit`, for a test that exercised it in a process that goes on. */
-export function resetAnalyticsExitForTests(): void {
-	analyticsExiting = false;
-	exitAnalyticsFlush = undefined;
-}
-
 let totalBytesProcessed = 0;
 const lastUtilizations = new Map();
 const LOG_ANALYTICS = false; // TODO: Make this a config option if we really want this
