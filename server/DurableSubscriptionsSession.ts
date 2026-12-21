@@ -1722,11 +1722,14 @@ function owesRescopedRelease(owedScopes: Iterable<OwedScope> | undefined, user: 
 }
 /** The database, table and `@rowAccess` row scope a delivery was bound to. */
 type OwedScope = [string, string, string | null];
+/** An owed PUBREL's packet id and its delivery's `OwedScope`, as a session record saves it. */
+type OwedRelease = [number, string, string, string | null];
 /** What each release a saved session owes was bound to, and each one a PUBREC of a QoS 2 delivery in flight would owe. */
 function* savedReleaseScopes(record: any): Iterable<OwedScope> {
 	if (record.owedScopes) {
 		const owed = new Set(record.awaitingCompletion || []);
-		for (const [messageId, ...scope] of record.owedScopes) if (owed.has(messageId)) yield scope as OwedScope;
+		for (const [messageId, databaseName, tableName, rowScope] of record.owedScopes)
+			if (owed.has(messageId)) yield [databaseName, tableName, rowScope];
 	}
 	for (const entry of record.subscriptions || []) if (entry.inFlight && entry.rowScopeTable) yield topicScope(entry);
 }
@@ -1847,8 +1850,8 @@ export class DurableSubscriptionsSession extends SubscriptionsSession {
 	receiptsReclaimedAt?: number;
 	/** Set while the final save waits for inbound publishes; `sealed` follows once it is taken. */
 	sealing = false;
-	/** The binding each owed PUBREL's delivery was sent under, by packet id. */
-	owedScopes: Map<number, OwedScope> | undefined;
+	/** The binding each owed PUBREL's delivery was sent under, by packet id, kept as it is saved. */
+	owedScopes: Map<number, OwedRelease> | undefined;
 	fencedTopics: Set<string> | undefined;
 	/** Packet ids of inbound QoS 2 publishes still waiting behind another publish to their topic. */
 	unstarted: Set<number> | undefined;
@@ -1866,8 +1869,8 @@ export class DurableSubscriptionsSession extends SubscriptionsSession {
 		for (const messageId of record?.awaitingCompletion || []) {
 			(this.awaitingCompletion ??= new Map()).set(messageId, true);
 		}
-		for (const [messageId, ...scope] of record?.owedScopes || []) {
-			if (this.awaitingCompletion?.has(messageId)) (this.owedScopes ??= new Map()).set(messageId, scope as OwedScope);
+		for (const owed of record?.owedScopes || []) {
+			if (this.awaitingCompletion?.has(owed[0])) (this.owedScopes ??= new Map()).set(owed[0], owed);
 		}
 		for (const entry of record?.subscriptions || []) {
 			const { qos, topic, startTime, databaseGeneration, checkpoint } = entry;
@@ -2282,7 +2285,7 @@ export class DurableSubscriptionsSession extends SubscriptionsSession {
 		this.advancePositions(false);
 		// bound when it was sent, so neither an UNSUBSCRIBE since nor a topic not yet resumed loses it
 		const scope = delivery?.owedScope ?? topicScope(state?.entry);
-		if (scope) (this.owedScopes ??= new Map()).set(messageId, scope);
+		if (scope) (this.owedScopes ??= new Map()).set(messageId, [messageId, ...scope]);
 		return this.owePubrel(messageId);
 	}
 	takeResend(messageId: number): { state: TopicState; identity: DeliveryIdentity } | undefined {
@@ -2737,8 +2740,8 @@ export class DurableSubscriptionsSession extends SubscriptionsSession {
 		if (this.awaitingCompletion?.size > 0) {
 			record.awaitingCompletion = [...this.awaitingCompletion.keys()];
 			if (this.owedScopes?.size > 0) {
-				for (const [messageId, scope] of this.owedScopes) {
-					if (this.awaitingCompletion.has(messageId)) (record.owedScopes ??= []).push([messageId, ...scope]);
+				for (const [messageId, owed] of this.owedScopes) {
+					if (this.awaitingCompletion.has(messageId)) (record.owedScopes ??= []).push(owed);
 				}
 			}
 		}
