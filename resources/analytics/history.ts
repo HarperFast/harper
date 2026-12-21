@@ -1,11 +1,11 @@
 import { isMainThread } from 'node:worker_threads';
 import { readdirSync } from 'node:fs';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import harperLogger from '../../utility/logging/harper_logger.ts';
 import { get as envGet } from '../../utility/environment/environmentManager.ts';
 import { CONFIG_PARAMS } from '../../utility/hdbTerms.ts';
 import { resolveDatabaseStorageRoot } from '../databases.ts';
-import { DEFAULT_TIERS, HistoryStore, tiersFrom, type Cycle, type Tier } from './historyStore.ts';
+import { HistoryStore, tiersFrom, type Cycle, type Tier } from './historyStore.ts';
 import { historyConfigured } from './historyConfig.ts';
 import { ServerError } from '../../utility/errors/hdbError.ts';
 
@@ -33,14 +33,14 @@ export function historyStorePath(): string {
 }
 
 /**
- * Whether tier 1 may ever have held an entry, asked without opening the store. The first entry is the cutover, and it
+ * Whether the store may ever have held an entry, asked without opening it. The first entry is the cutover, and it
  * creates a log segment; retention can delete every segment, but leaves the log's `txn.state`. Opening a store writes
- * neither. Only a directory known not to exist counts as no evidence.
+ * neither. Any tier's log counts, and only a directory known not to exist is no evidence.
  */
 function hasCutoverEvidence(path: string): boolean {
 	try {
-		return readdirSync(join(path, 'transaction_logs', DEFAULT_TIERS[0].name)).some(
-			(name) => name.endsWith('.txnlog') || name === 'txn.state'
+		return (readdirSync(join(path, 'transaction_logs'), { recursive: true }) as string[]).some(
+			(name) => name.endsWith('.txnlog') || basename(name) === 'txn.state'
 		);
 	} catch (error) {
 		return error.code !== 'ENOENT' && error.code !== 'ENOTDIR';
@@ -100,7 +100,7 @@ export function historyTakesCycle(): boolean {
 export function historyStoreForRead(): HistoryStore | undefined {
 	if (!historyConfigured()) return undefined;
 	const opened = getHistoryStore();
-	if (!opened && !tableOnly)
+	if (!opened && (unavailable || !tableOnly))
 		throw new ServerError('Analytics history is not available right now; try again shortly', 503);
 	return opened;
 }
@@ -126,12 +126,14 @@ export async function writeHistoryCycle(cycle: Cycle): Promise<void> {
 	} catch (error) {
 		log.warn('Writing analytics history failed; this aggregation period is missing from it', error);
 	}
-	try {
-		for (let tier = 0; tier < history.tiers.length - 1 && !history.stopping; tier++) await history.rollup(tier);
-	} catch (error) {
-		if (!history.closing) log.warn('Rolling up analytics history failed', error);
+	for (let tier = 0; tier < history.tiers.length - 1 && !history.stopping; tier++) {
+		try {
+			await history.rollup(tier);
+		} catch (error) {
+			if (!history.closing) log.warn('Rolling up analytics history failed', error);
+		}
 	}
-	// not inside the rollup's try: a tier expires by age whether or not its rollup works
+	// a tier expires by age whether or not its rollup works
 	if (history.stopping || history.closing) return;
 	try {
 		await history.maintain();

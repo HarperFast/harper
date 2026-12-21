@@ -105,40 +105,45 @@ picks its sink as it starts), a cycle is one tier-1 entry of the store (`History
 `hdb_analytics`: `storeMetric` returns once the cycle's collector (`historyCycle`) has the row. Reads splice the two
 sources at one point:
 
-- **One sink per cycle, chosen before its first row.** `historyCycle` is set from `historyTakesCycle()`. A cycle whose
-  entry the store then refuses (a failed open or write) is a gap and is never put in the table: a row there is
+- **One sink per cycle, chosen before its first row.** `historyCycle` is set from `historyTakesCycle()`. A cycle
+  whose entry the store then refuses (a failed open or write) is a gap and is never put in the table: a row there is
   unreadable from the cutover on, and before the first entry it would sit below a later cutover as a second, partial
-  source. The entry's key is one `getNextMonotonicTime()`, minted for the
-  cycle's first row. What else needed a written row: the restart cadence marker, now also seeded from
-  `newestHistoryCycleTime` (the newest tier-1 key, capped at the clock; a few milliseconds before the stamp a row
-  carried, since the fold and aggregate listeners run between them); `http.logging.id`'s counter, which is a shared
-  buffer on the table's store and needs the table open, not rows. With the setting off again reads are the table's,
-  so the time the store covers reads empty until it is back on.
+  source. The entry's key is one `getNextMonotonicTime()`, minted for the cycle's first row. What else needed a
+  written row: the restart cadence marker, now also seeded from `newestHistoryCycleTime` (the newest tier-1 key,
+  capped at the clock; a few milliseconds before the stamp a row carried, since the fold and aggregate listeners run
+  between them); `http.logging.id`'s counter, which is a shared buffer on the table's store and needs the table
+  open, not rows. With the setting off again reads are the table's, so the time the store covers reads empty until
+  it is back on.
 
-- **A store that never held a cutover and cannot be opened is the table's for the process** (`tableOnly`, one warning);
-  one that may hold it is a 503. `hasCutoverEvidence` decides, before the first open: tier 1's log directory holds a
-  `*.txnlog` or `txn.state`. The first entry creates the segment, and retention can delete every segment but leaves
-  `txn.state`; opening a store writes neither. Only a missing directory is no evidence: any other error counts as
-  evidence. The latch lasts for the process, since a later open would put a cutover above periods the table took.
-- **One cutover.** `firstKey`, the first tier-1 entry's key, read from tier 1 until it is sealed (`#sealCutover`, only in
-  `maintain`): a flush makes the entry durable, then the marker is written and `syncWal()`ed, so a power loss cannot keep
-  the marker and lose the entry. No rollup runs before that, or a coarser tier could hold cycles below a cutover read
-  back from tier 1. A read takes table rows below
-  it and store entries from it on (`plan` in `historyRead.ts`); the first cycle's rows are all at or past it. A cycle the store missed (a failed write, the setting off for a while) is a gap, logged when the write
-  fails and never patched from the table.
+- **A store that never held a cutover and cannot be opened is the table's for the process** (`tableOnly`, one
+  warning); one that may hold it is a 503. `hasCutoverEvidence` decides, before the first open: any tier's log
+  directory holds a `*.txnlog` or `txn.state`. The first entry creates the segment, and retention can delete every
+  segment but leaves `txn.state`; opening a store writes neither. Only a missing directory, or a file in its place,
+  is no evidence: any other error counts as evidence. The latch lasts for the process, since a later open would put
+  a cutover above periods the table took.
+- **One cutover.** `firstKey`, the first tier-1 entry's key, read from tier 1 until it is sealed (`#sealCutover`,
+  only in `maintain`): a flush makes the entry durable, then the marker is written and `syncWal()`ed, so a power
+  loss cannot keep the marker and lose the entry. Whether it is sealed is read from the store at open only: a marker
+  this process wrote is readable before it is synced. No rollup runs before that, or a coarser tier could hold
+  cycles below a cutover read back from tier 1. A read takes table rows below it and store entries from it on
+  (`plan` in `historyRead.ts`); the first cycle's rows are all at or past it. A cycle the store missed (a failed
+  write, the setting off for a while) is a gap, logged when the write fails and never patched from the table.
 - **Timestamps place entries.** An entry is in a window, and in a bucket, by its key, as a table row is by its id; a
   coarse bucket is used only whole inside the window, and `storeEntries` asks the next finer tier for the window's
-  edges and the buckets a tier lacks (a bucket past `end_time` stands in when no finer tier holds any of it). A coarse bucket that began before the cutover holds only cycles from it on, so
-  `plan` splits the table interval at that entry; rows stay in time order and each bucket is emitted once.
+  edges and the buckets a tier lacks (a bucket past `end_time` stands in when no finer tier holds any of it). A
+  coarse bucket that began before the cutover holds only cycles from it on, so `plan` splits the table interval at
+  that entry; rows stay in time order and each bucket is emitted once.
 - **Overflow is a series.** Series past the per-entry or lifetime caps merge into `path: '(other)'` (`mergeSeries`:
   per-row measures sum, the rest fold as usual), which the store serves like any series. Conditions on measures are
   checked on the store's rows, so no read needs the table for time the store covers.
 - **The rollup cursor is the data.** `rollup` folds tier n into tier n+1 from the bucket after the newest tier-(n+1)
   entry, and only once tier n holds an entry at or past the bucket's end, so a restart neither skips nor repeats a
-  bucket, and what a rollup leaves out is lost for good. So an entry or block that does not decode is folded from the
-  next finer tier's entries for its span (`#foldEntries`), what has no finer copy is left out with one warning per bucket,
-  and an unreadable or missing structure dictionary (`DictionaryError`) stops the rollup with the cursor in place. Keys strictly increase within a tier (`#append` clamps them), so readers stop at the first key past the
-  window: `log.query({ end })` filters rather than stops.
+  bucket, and what a rollup leaves out is lost for good. So an entry or block that does not decode is folded from
+  the next finer tier's entries for its span (`#foldEntries`), what has no finer copy is left out with one warning
+  per bucket, and an unreadable or missing structure dictionary (`DictionaryError`) stops the rollup with the cursor
+  in place and makes a read a 503. A read skips an entry whose block for its metric does not decode, so the finer
+  tier answers that span. Keys strictly increase within a tier (`#append` clamps them), so readers stop at the first
+  key past the window: `log.query({ end })` filters rather than stops.
 - **Tiers expire by age alone.** Each tier's log deletes its files by its own recorded retention
   (`transactionLogOptions`, applied at open and by the hourly `purgeLogs()`), whatever the rollup did, so a tier's disk
   is bounded by its retention even with a stalled rollup: `writeHistoryCycle` calls `maintain` outside the rollup's
@@ -149,8 +154,9 @@ sources at one point:
 - **Definitions before references.** New series ids, catalog rows and structon structures are `putSync` and
   `syncWal()`ed before the entry that uses them is appended (`#append`); a failed write reloads the in-memory
   dictionary and encoder from the store. The encoder is given no `structures`: with any, it never loads the stored
-  ones, and the first encode after a reopen replaces them, making every older entry unreadable. The entry's transaction writes nothing else, so `maintain` flushes after
-  each cycle (a log-only log's flushed position moves only on a flush) and purges hourly.
+  ones, and the first encode after a reopen replaces them, making every older entry unreadable. The entry's
+  transaction writes nothing else, so `maintain` flushes after each cycle (a log-only log's flushed position moves
+  only on a flush) and purges hourly.
 
 Per-measure presentation follows `bucketResults`, so a rolled-up or bucketed row means what a bucketed table row
 means (`foldState`): the store cannot tell a per-period delta from a gauge, so no sum over periods is ever presented. Stored
