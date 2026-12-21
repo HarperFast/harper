@@ -93,6 +93,29 @@ describe('the rollbackVersion config key', () => {
 			}
 		});
 
+		it('lets go of a mistyped dotted key when its variable drops it, so a lower variable can set the key', () => {
+			const root = env.get(CONFIG_PARAMS.ROOTPATH);
+			rmSync(join(root, 'backup', '.harper-config-state.json'), { force: true });
+			const unrelated = { http: { compressionThreshold: 1300 } };
+			process.env.HARPER_SET_CONFIG = JSON.stringify({ 'rollbackVersion.typo': {}, ...unrelated });
+			initConfig(true);
+			assert.deepStrictEqual(getComposedRollbackVersion(), { value: { typo: {} } });
+
+			process.env.HARPER_SET_CONFIG = JSON.stringify(unrelated);
+			process.env.HARPER_CONFIG = JSON.stringify({ rollbackVersion: '5.4' });
+			initConfig(true);
+			assert.deepStrictEqual(getComposedRollbackVersion(), { value: '5.4' });
+			assert.deepStrictEqual(envLayerOwning(ROLLBACK_VERSION_CONFIG_KEY, root), {
+				envVar: 'HARPER_CONFIG',
+				pending: false,
+			});
+
+			delete process.env.HARPER_CONFIG;
+			initConfig(true);
+			assert.deepStrictEqual(getComposedRollbackVersion(), { value: undefined });
+			assert.strictEqual(envLayerOwning(ROLLBACK_VERSION_CONFIG_KEY, root), undefined);
+		});
+
 		for (const [from, to] of [
 			['HARPER_SET_CONFIG', 'HARPER_CONFIG'],
 			['HARPER_SET_CONFIG', 'HARPER_DEFAULT_CONFIG'],
