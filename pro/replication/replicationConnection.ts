@@ -2850,7 +2850,8 @@ export async function resolveCopyFrameStoredBlobs(
 			});
 		} catch {}
 		if (count !== 1) storedBlob = undefined;
-		if (saving && storedBlob) return { tie: true, repairTargets: null, storedBlob };
+		// with any blob still saving there is nothing to repair; only a single blob can be aliased (no storedBlob otherwise)
+		if (saving) return { tie: true, repairTargets: null, storedBlob };
 	}
 	if (await isDurableIdentityTie(entry, incomingVersion, sourceNodeId, true, verifyBlobs))
 		return storedBlobSaving ? { tie: true, repairTargets: null, storedBlob } : COPY_FRAME_TIED;
@@ -14144,6 +14145,12 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 			if (frameSettle) endTxnEvent.onSettled = frameSettle;
 			endTxnBorrowHolds = frameBorrowHolds;
 			frameBorrowHolds = undefined;
+			// a held stream commits this frame without either callback; only a copy-tail frame has anything to release
+			if (frameQueuedCopyRows || endTxnBorrowHolds)
+				endTxnEvent.onHeld = () => {
+					if (frameQueuedCopyRows) releaseQueuedCopyRows(frameQueuedCopyRows);
+					releaseBorrowHolds(endTxnBorrowHolds);
+				};
 			sendFrameEndTxn(
 				tableSubscriptionToReplicator,
 				endTxnEvent,

@@ -114,6 +114,16 @@ describe('resolveCopyFrameStoredBlobs', () => {
 		expect(probe.calls + verify.calls).to.equal(0);
 	});
 
+	it('never sends a row with several blobs, one still saving, to repair, and names no blob to alias', async () => {
+		const blobB = new Blob(['b']);
+		const decoder = countingDecoder(() => ({ version: 5, nodeId: 2, value: { x: blobA, y: blobB } }));
+		const probe = countingProbe(true);
+		const verify = countingProbe(false);
+		const result = await resolveCopyFrameStoredBlobs(decoder, 'k', 5, 2, probe, {}, verify, (blob) => blob === blobB);
+		expect(result).to.deep.equal({ tie: true, repairTargets: null, storedBlob: undefined });
+		expect(probe.calls + verify.calls).to.equal(0);
+	});
+
 	it('repairs or skips as usual when no stored blob is saving', async () => {
 		const decoder = countingDecoder(() => ({ version: 5, nodeId: 2, value: { x: blobA } }));
 		const notSaving = () => false;
