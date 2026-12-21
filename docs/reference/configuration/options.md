@@ -563,7 +563,7 @@ The version this node must stay able to roll back to. While it is set, a feature
 rollbackVersion: '5.4'
 ```
 
-- **Quote the value.** Unquoted, `5.10` is the number 5.1. A value that is not a string naming a version is invalid, and an invalid value holds every such feature off until it is corrected or removed; Harper still starts, and logs an error at each start.
+- **Quote the value.** Unquoted, `5.10` is the number 5.1. A value that is not a string naming a version is invalid, and an invalid value holds every such feature off until it is corrected or removed; Harper still starts, and logs an error at each start. From a configuration variable, an empty map is ignored instead and a malformed `$union` stops the start ([Limits](./upgrades.md#limits)).
 - **Read at startup only.** Set it in the configuration file, through `set_configuration` (which refuses an invalid value), or through `HARPER_SET_CONFIG`, `HARPER_CONFIG` or `HARPER_DEFAULT_CONFIG`. There is no `ROLLBACKVERSION` environment variable or CLI flag.
 - **Removed by [`activate_features`](../operations-api/operations.md#activate_features)**, which also turns the held features on in the running process.
 - **Per node.** A cloned node does not copy it. `rollbackVersion` is a reserved component name.
