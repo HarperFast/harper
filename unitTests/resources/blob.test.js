@@ -1055,6 +1055,86 @@ describe('Blob test', () => {
 		assert.ok(existsSync(getFilePathForBlob(retained)));
 		assert.equal((await (await BlobTest.get(721)).blob.bytes())[0], 1);
 	});
+	it('defers replaced blob reclamation until the outer transaction commits', async () => {
+		setDeletionDelay(0);
+		const isLMDB = process.env.HARPER_STORAGE_ENGINE === 'lmdb';
+		const store = BlobTest.primaryStore;
+		const original = createBlob(Buffer.alloc(20000, 11));
+		const failedReplacement = createBlob(Buffer.alloc(20000, 22));
+		const committedReplacement = createBlob(Buffer.alloc(20000, 55));
+		const discarded = createBlob(Buffer.alloc(20000, 33));
+		const sentinel = createBlob(Buffer.alloc(20000, 44));
+		try {
+			await BlobTest.put({ id: 722, blob: original });
+			const originalPath = getFilePathForBlob((await BlobTest.get(722)).blob);
+			assert.ok(originalPath && existsSync(originalPath));
+			await decodeFromDatabase(() => saveBlob(discarded).saving, store.rootStore);
+			await decodeFromDatabase(() => saveBlob(sentinel).saving, store.rootStore);
+			await deleteBlobAndWait(discarded);
+
+			let failedDbTxn;
+			const failedContext = {};
+			await assert.rejects(
+				transaction(failedContext, async (txn) => {
+					await BlobTest.put({ id: 722, blob: failedReplacement }, failedContext);
+					await BlobTest.put({ id: 723, blob: discarded }, failedContext);
+					let current = txn;
+					while (current && current.db?.path !== store.path) current = current.next;
+					failedDbTxn = current;
+					assert.ok(failedDbTxn, 'expected database transaction for BlobTest');
+					failedDbTxn.hasExclusiveWrites = true;
+				}),
+				/Blob was discarded/
+			);
+
+			// Drains the reclamation queue so any erroneously scheduled unlink lands before we read c1.
+			await deleteBlobAndWait(sentinel);
+			assert.ok(existsSync(originalPath), 'original blob file must survive aborted childTransaction');
+			const afterAbort = await BlobTest.get(722);
+			assert.equal(afterAbort.id, 722);
+			assert.equal((await afterAbort.blob.bytes())[0], 11);
+			if (isLMDB) {
+				assert.equal(failedDbTxn.postCommitNotifications, undefined);
+			}
+
+			let committedDbTxn;
+			let notificationsDuringCommit = 0;
+			let originalExistedDuringCommit = false;
+			const successContext = {};
+			await transaction(successContext, async (txn) => {
+				await BlobTest.put({ id: 722, blob: committedReplacement }, successContext);
+				let current = txn;
+				while (current && current.db?.path !== store.path) current = current.next;
+				committedDbTxn = current;
+				assert.ok(committedDbTxn, 'expected database transaction for BlobTest');
+				committedDbTxn.hasExclusiveWrites = true;
+				committedDbTxn.addWrite({
+					key: null,
+					store,
+					commit(_txnTime, _existingEntry, _retry, nativeTransaction, committedBy) {
+						const target = nativeTransaction ?? committedBy;
+						notificationsDuringCommit = target?.postCommitNotifications?.size ?? 0;
+						originalExistedDuringCommit = existsSync(originalPath);
+					},
+				});
+			});
+
+			assert.ok(notificationsDuringCommit > 0, 'postCommitNotifications must be populated during commit');
+			assert.ok(originalExistedDuringCommit, 'superseded blob must not be unlinked before commit settles');
+			if (isLMDB) {
+				assert.equal(committedDbTxn.postCommitNotifications, undefined);
+			}
+			await waitFor(() => !existsSync(originalPath), {
+				message: 'superseded blob should be reclaimed after outer commit succeeds',
+			});
+			const afterCommit = await BlobTest.get(722);
+			assert.equal((await afterCommit.blob.bytes())[0], 55);
+		} finally {
+			setDeletionDelay(500);
+			await BlobTest.delete(722).catch(() => {});
+			await BlobTest.delete(723).catch(() => {});
+		}
+	});
 	it('blob unlink is gated on the removal committing (#1364)', async () => {
 		// removeEntry must only unlink the old blobs once the record removal commits. An
 		// expiration scan whose transaction is force-committed without the delete (or an
