@@ -853,6 +853,11 @@ describe('@rowAccess (#5166)', () => {
 				resetDatabases();
 				assert.strictEqual(databases.row_access_test.RowAccessNote, Notes);
 				assert.strictEqual(Notes.rowAccessFor({ user: bob }), binding);
+				// as a component that declares its tables again on reload
+				const rules = Notes.rowAccess;
+				Notes.setRowAccess(JSON.parse(JSON.stringify(rules.definition)));
+				assert.strictEqual(Notes.rowAccess, rules);
+				assert.strictEqual(Notes.rowAccessFor({ user: bob }), binding);
 			});
 
 			it('refuses a primary-key claim no key can encode without quoting it', () => {

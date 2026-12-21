@@ -3673,14 +3673,14 @@ export function makeTable(options): TableResourceClass {
 		static setRowAccess(definition: RowAccessDefinition | null | undefined) {
 			// validated against this declaration's attributes; a bad rule throws and leaves the previous rules in place
 			const previous = this.rowAccess;
-			this.rowAccess = compileRowAccess(definition, this.attributes);
-			if (Boolean(previous) !== Boolean(this.rowAccess)) rowAccessTableCount += this.rowAccess ? 1 : -1;
+			const compiled = compileRowAccess(definition, this.attributes);
+			// the same rules again keep their compiled form, so open subscriptions and principals' bindings stand
+			if (JSON.stringify(previous?.definition) === JSON.stringify(compiled?.definition)) return;
+			this.rowAccess = compiled;
+			if (Boolean(previous) !== Boolean(compiled)) rowAccessTableCount += compiled ? 1 : -1;
 			rowAccessGeneration++;
-			// a reload that declares the same rules leaves open subscriptions alone; changed rules end those they scope
-			if (JSON.stringify(previous?.definition) !== JSON.stringify(this.rowAccess?.definition)) {
-				noteRowAccessRulesChanged();
-				recheckLiveSubscriptions();
-			}
+			noteRowAccessRulesChanged();
+			recheckLiveSubscriptions();
 		}
 		/** `context`'s principal's row scope: `true` unless it is an identity-provider principal on a `@rowAccess` table. */
 		static _rowScope(context: any, kind: 'read' | 'write'): BoundRowAccess {
