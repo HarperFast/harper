@@ -521,38 +521,72 @@ describe('liveSubscriptionAuth.ts registerLiveSubscription', () => {
 			assert.strictEqual(calls, 1, 'a rejected revoke is best effort: the registry does not retry it');
 		});
 
-		it('ends one whose recheck reports a rule change with that error, containing an async close that rejects', async () => {
+		for (const [label, closeFails, endFails] of [
+			['an async close that rejects', 'reject', false],
+			['a close that throws', 'throw', false],
+			['an async close that rejects and an end that throws', 'reject', true],
+		]) {
+			it(`ends one whose recheck reports a rule change with that error, containing ${label}`, async () => {
+				const subscription = fakeSubscription();
+				const failure = new Error('close failed');
+				const endFailure = new Error('end failed');
+				const closedWith = [];
+				let ended = 0;
+				subscription.end = () => {
+					ended++;
+					if (endFails) throw endFailure;
+				};
+				subscription.close =
+					closeFails === 'throw'
+						? (error) => {
+								closedWith.push(error);
+								throw failure;
+							}
+						: async (error) => {
+								closedWith.push(error);
+								throw failure;
+							};
+				const escaped = [];
+				const onUnhandled = (reason) => escaped.push(reason);
+				process.on('unhandledRejection', onUnhandled);
+				try {
+					register({
+						subscription,
+						username: 'rules-changed-failing-close',
+						recheck: async () => {
+							throw new RowAccessRulesChangedError();
+						},
+					});
+					handles.pop();
+					await _sweepNow();
+					await new Promise((resolveTick) => setImmediate(resolveTick));
+					assert.strictEqual(closedWith.length, 1);
+					assert.ok(closedWith[0] instanceof RowAccessRulesChangedError);
+					assert.strictEqual(ended, 1, 'end() still runs after the close');
+					assert.strictEqual(_liveSubscriptionCount(), 0);
+					assert.deepStrictEqual(
+						escaped.filter((reason) => reason === failure || reason === endFailure),
+						[],
+						'a teardown failure escaped'
+					);
+				} finally {
+					process.off('unhandledRejection', onUnhandled);
+				}
+			});
+		}
+
+		it('reports the error a verify ended it with, whatever the subscription keeps', async () => {
 			const subscription = fakeSubscription();
-			const failure = new Error('close failed');
-			const closedWith = [];
-			let ended = 0;
-			subscription.end = () => ended++;
-			subscription.close = async (error) => {
-				closedWith.push(error);
-				throw failure;
-			};
-			const escaped = [];
-			const onUnhandled = (reason) => escaped.push(reason);
-			process.on('unhandledRejection', onUnhandled);
-			try {
-				register({
-					subscription,
-					username: 'rules-changed-async-close',
-					recheck: async () => {
-						throw new RowAccessRulesChangedError();
-					},
-				});
-				handles.pop();
-				await _sweepNow();
-				await new Promise((resolveTick) => setImmediate(resolveTick));
-				assert.strictEqual(closedWith.length, 1);
-				assert.ok(closedWith[0] instanceof RowAccessRulesChangedError);
-				assert.strictEqual(ended, 1, 'end() still runs after the close');
-				assert.strictEqual(_liveSubscriptionCount(), 0);
-				assert.strictEqual(escaped.includes(failure), false, 'the rejected close escaped');
-			} finally {
-				process.off('unhandledRejection', onUnhandled);
-			}
+			const handle = register({
+				subscription,
+				username: 'rules-changed-verify',
+				recheck: async () => {
+					throw new RowAccessRulesChangedError();
+				},
+			});
+			assert.strictEqual(await handle.verify(), 'revoked');
+			assert.ok(handle.revokedWith() instanceof RowAccessRulesChangedError);
+			assert.strictEqual(subscription.closedWith, undefined);
 		});
 
 		it('a never-settling revoke cannot wedge the sweep or block the entries after it', async () => {

@@ -1410,10 +1410,13 @@ function registerLiveSubscriptionForContext(
 	// Admitted by records that changed before it registered, so the notification for that change may already
 	// have run without it: recheck before any delivery.
 	return handle.verify().then((outcome) => {
-		if (outcome === 'revoked')
-			throw subscription.closedWith instanceof RowAccessRulesChangedError
-				? subscription.closedWith
-				: new AccessViolation(user);
+		if (outcome === 'revoked') throw handle.revokedWith() ?? new AccessViolation(user);
+		// the rules can change after the recheck's last look and before this runs
+		if (outcome === 'authorized' && user._identityProvider === true && rowAccessRulesVersion() !== rulesAtAdmission) {
+			const error = new RowAccessRulesChangedError();
+			handle.terminate(error);
+			throw error;
+		}
 		// closed by its owner meanwhile, perhaps with a terminal error the caller acts on
 		return subscription;
 	});

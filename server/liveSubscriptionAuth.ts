@@ -64,6 +64,8 @@ interface LiveSubscription {
 	heapIndex: number;
 	/** Set when re-authorization, rather than its owner, removed it. */
 	revoked?: boolean;
+	/** The error re-authorization ended it with, when it ended it with one. */
+	revokedWith?: Error;
 }
 
 interface LiveSubscriptionHandle {
@@ -74,6 +76,10 @@ interface LiveSubscriptionHandle {
 	 * pass), and 'closed' when it was never registered or its owner removed it.
 	 */
 	verify: () => Promise<'authorized' | 'revoked' | 'closed'>;
+	/** The error re-authorization ended it with, if any. */
+	revokedWith: () => Error | undefined;
+	/** Ends it with `error` as re-authorization would, unless it has already ended. */
+	terminate: (error: Error) => void;
 }
 
 function errorMessage(error: unknown): string {
@@ -109,7 +115,12 @@ const ANY_ROLE = Symbol('any role');
 /** The notification epoch and start time of the last full pass that completed. */
 let lastFullPass = { epoch: 0, startedAt: 0 };
 
-const NOOP_HANDLE: LiveSubscriptionHandle = { unregister: () => {}, verify: () => Promise.resolve('closed') };
+const NOOP_HANDLE: LiveSubscriptionHandle = {
+	unregister: () => {},
+	verify: () => Promise.resolve('closed'),
+	revokedWith: () => undefined,
+	terminate: () => {},
+};
 
 class Pass implements RecheckPass {
 	sinceYield = 0;
@@ -350,22 +361,37 @@ export function registerLiveSubscription(
 		if (entry.group) return 'authorized';
 		return entry.revoked ? 'revoked' : 'closed';
 	};
-	return { unregister, verify };
+	return {
+		unregister,
+		verify,
+		revokedWith: () => entry.revokedWith,
+		terminate: (error) => void terminateEntry(entry, errorMessage(error), hdbLogger.info, error),
+	};
 }
 
 const REGISTERED_ENTRY = Symbol('liveSubscriptionEntry');
 function untrackOnClose(this: any) {
 	untrack(this[REGISTERED_ENTRY]);
 }
-/** Returns what the teardown returns, so an async one's rejection is caught rather than left unhandled. */
+/** Returns what the teardown returns, so the caller can catch an async one's rejection. */
 function endSubscription(subscription: any, error?: Error) {
 	// a queue closed with an error delivers it as its last value, which is how its consumer learns why it ended; end()
 	// still runs after it, for a stream that leaves its teardown to end()
-	if (error && subscription.close) return Promise.all([subscription.close(error), subscription.end?.()]);
+	if (error && subscription.close)
+		return Promise.all([settled(() => subscription.close(error)), settled(() => subscription.end?.())]);
 	// end() removes the subscription from the broadcast loop and closes its iterable queue.
 	if (subscription.end) return subscription.end();
 	if (subscription.close) return subscription.close();
 	return subscription.emit?.('close');
+}
+
+/** `teardown`'s result as a promise, so one that throws neither skips nor strands another. */
+function settled(teardown: () => unknown): Promise<unknown> {
+	try {
+		return Promise.resolve(teardown());
+	} catch (error) {
+		return Promise.reject(error);
+	}
 }
 
 /** Untrack first: a teardown (`revoke`, or ending the subscription) that hangs or fails must not wedge a pass or be re-entered by a later one. */
@@ -377,6 +403,7 @@ function terminateEntry(
 ): boolean {
 	if (!untrack(entry)) return false;
 	entry.revoked = true;
+	entry.revokedWith = error;
 	safeLog(notice, `liveSubscriptionAuth: revoking subscription for ${entry.username} (${reason})`);
 	const failed = (error: unknown) =>
 		safeLog(
@@ -384,7 +411,6 @@ function terminateEntry(
 			`liveSubscriptionAuth: teardown failed for ${entry.username} (${reason}): ${errorMessage(error)}`
 		);
 	try {
-		// an async teardown's rejection would otherwise surface as an unhandled rejection on the timer's stack
 		Promise.resolve(entry.revoke ? entry.revoke() : endSubscription(entry.subscription, error)).catch(failed);
 	} catch (error) {
 		failed(error);

@@ -786,6 +786,7 @@ class SubscriptionsSession {
 			reportProgress: subscriptionRequest.reportProgress,
 			resume: subscriptionRequest.resume,
 			filterKey: subscriptionRequest.filterKey,
+			rowScope: subscriptionRequest.rowScope,
 			includeSuperseded: this instanceof DurableSubscriptionsSession && subscriptionRequest.qos > 0 ? true : undefined,
 			checkPermission: this.user?.role?.permission ?? {},
 		});
@@ -1481,6 +1482,11 @@ type DurableEntry = {
 	 * as `databaseGeneration` until this node certifies a position of its own, so a reconnect still knows it is foreign.
 	 */
 	foreignGeneration?: string;
+	/**
+	 * The digest of the `@rowAccess` read scope the position was taken under (null: none), which a resume from the
+	 * scalar must match: undefined in a record saved before it was kept, which resumes unchecked.
+	 */
+	rowScope?: string | null;
 };
 function deliveryId(id: unknown) {
 	if (Array.isArray(id)) return keyArrayToString(id);
@@ -1826,6 +1832,7 @@ export class DurableSubscriptionsSession extends SubscriptionsSession {
 							databaseGeneration: boundToCurrentGeneration(entry) ? databaseGeneration : undefined,
 							checkpoint,
 							foreignGeneration: boundToCurrentGeneration(entry) ? undefined : databaseGeneration,
+							rowScope: entry.rowScope,
 						}
 					: { qos, topic }
 			);
@@ -1885,7 +1892,16 @@ export class DurableSubscriptionsSession extends SubscriptionsSession {
 				}
 				await this.resumeSubscription(
 					durable
-						? { topic, qos, rh: 2, startTime, databaseGeneration, reportProgress: true, filterKey: topic }
+						? {
+								topic,
+								qos,
+								rh: 2,
+								startTime,
+								databaseGeneration,
+								reportProgress: true,
+								filterKey: topic,
+								rowScope: state.entry.rowScope,
+							}
 						: { topic, qos, rh: 2 },
 					durable
 				);
@@ -1911,11 +1927,17 @@ export class DurableSubscriptionsSession extends SubscriptionsSession {
 			const startTime = subscription.registeredThrough ?? subscription.localResumeStart ?? getNextMonotonicTime();
 			const databaseGeneration =
 				subscription.registeredThrough === undefined ? undefined : subscription.databaseGeneration;
-			state = newTopicState({ qos: subscription.qos, topic: subscription.topic, startTime, databaseGeneration });
+			state = newTopicState({
+				qos: subscription.qos,
+				topic: subscription.topic,
+				startTime,
+				databaseGeneration,
+				rowScope: subscription.rowScope,
+			});
 			this.topics.set(subscription.topic, state);
 		} else {
 			const replaced = state;
-			state = newTopicState({ ...state.entry, qos: subscription.qos });
+			state = newTopicState({ ...state.entry, qos: subscription.qos, rowScope: subscription.rowScope });
 			this.topics.set(subscription.topic, state);
 			if (subscription.qos === 2) {
 				state.received = replaced.received;
@@ -2335,6 +2357,7 @@ export class DurableSubscriptionsSession extends SubscriptionsSession {
 					request.startTime = existing.entry.startTime;
 					if (boundToCurrentGeneration(existing.entry)) request.databaseGeneration = existing.entry.databaseGeneration;
 				}
+				request.rowScope = existing.entry.rowScope;
 			}
 		}
 		let started;
@@ -2354,6 +2377,7 @@ export class DurableSubscriptionsSession extends SubscriptionsSession {
 					delete request.resume;
 					request.startTime = existing.entry.startTime;
 					if (boundToCurrentGeneration(existing.entry)) request.databaseGeneration = existing.entry.databaseGeneration;
+					request.rowScope = existing.entry.rowScope;
 					started = await this.resumeSubscription(request, needsAck);
 				}
 			} else started = await this.resumeSubscription(request, needsAck);
@@ -2634,6 +2658,7 @@ export class DurableSubscriptionsSession extends SubscriptionsSession {
 			if (saved.received || saved.receivedRuns || saved.receivedThrough !== undefined || saved.inFlight)
 				saved.receiptsGeneration = currentGeneration(topic);
 			if (state.entry.checkpoint !== undefined) saved.checkpoint = state.entry.checkpoint;
+			if (state.entry.rowScope !== undefined) saved.rowScope = state.entry.rowScope;
 			subscriptions.push(saved);
 		}
 		const record: any = { id: this.sessionId, incarnation: this.incarnation, subscriptions };

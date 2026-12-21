@@ -1529,6 +1529,27 @@ describe('identity providers (#5166)', function () {
 					assert.strictEqual(await reconnectsClean(client, clientId), false);
 				});
 
+				it('resets it at reconnect when the rules it was scoped by changed while it was away', async () => {
+					applyProviderRows([{ id: 'acme', ...providerDefinition() }], { prefetch: false });
+					Durable.setRowAccess({ read: 'id==$user.id' });
+					const clientId = `idp-durable-${++sequence}`;
+					let client = await subscribed(clientId);
+					client.socket.handlers.close?.();
+					await client.session.writes;
+					// unchanged rules resume it
+					client = await connect({ username: 'acme', password: sign(), clientId, clean: false });
+					assert.strictEqual(client.connack.sessionPresent, true);
+					await client.session.writes;
+					client.socket.handlers.close?.();
+					await client.session.writes;
+					Durable.setRowAccess({ read: 'id=sw=$user.id' });
+					client = await connect({ username: 'acme', password: sign(), clientId, clean: false });
+					const disconnect = () => client.parse().find((packet) => packet.cmd === 'disconnect');
+					await waitFor(disconnect, { message: 'no DISCONNECT after resuming under other rules' });
+					assert.strictEqual(disconnect().reasonCode, 0x98);
+					assert.strictEqual(await reconnectsClean(client, clientId), true);
+				});
+
 				it('resets it when the connection notices any rule change, so the next CONNECT starts clean', async () => {
 					const { noteRowAccessRulesChanged } = require('#src/resources/rowAccess');
 					applyProviderRows([{ id: 'acme', ...providerDefinition() }], { prefetch: false });

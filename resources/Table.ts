@@ -11436,7 +11436,11 @@ export function makeTable(options): TableResourceClass {
 				readScope === true
 					? undefined
 					: `rowAccess:${createHash('sha256').update(JSON.stringify(readScope)).digest('base64url')}`;
-			const scope = (withRowScope = true) =>
+			// a durable consumer's position, taken under another bound row scope, would resume past rows this one excludes
+			if (request.rowScope !== undefined && request.rowScope !== (rowScopeKey ?? null))
+				throw new RowAccessRulesChangedError();
+			// 'legacy': as 5.5.0-alpha.1 issued it, with the row scope's digest at the end of filterKey
+			const scope = (rowScope: 'bound' | 'unbound' | 'legacy' = 'bound') =>
 				checkpointScope({
 					database: databaseName,
 					table: tableName,
@@ -11446,8 +11450,11 @@ export function makeTable(options): TableResourceClass {
 					rawEvents: request.rawEvents,
 					includeSuperseded: request.includeSuperseded ?? request.rawEvents,
 					onlyChildren: request.onlyChildren,
-					filterKey: request.filterKey,
-					rowScope: withRowScope ? rowScopeKey : undefined,
+					filterKey:
+						rowScope === 'legacy'
+							? [request.filterKey, rowScopeKey].filter((key) => key != null).join('|')
+							: request.filterKey,
+					rowScope: rowScope === 'bound' ? rowScopeKey : undefined,
 				});
 			const portable = request.portablePositions === true;
 			if (
@@ -11484,9 +11491,9 @@ export function makeTable(options): TableResourceClass {
 						'A subscription resumed from a checkpoint with a rowFilter or eventFilter must name its filterKey'
 					);
 				}
-				if (checkpointToken.scope !== scope()) {
+				if (checkpointToken.scope !== scope() && !(rowScopeKey && checkpointToken.scope === scope('legacy'))) {
 					// the same subscription under another bound row scope: rows the client holds may be outside this one
-					if (scopeWithoutRowAccess(checkpointToken.scope) === scope(false)) throw new RowAccessRulesChangedError();
+					if (scopeWithoutRowAccess(checkpointToken.scope) === scope('unbound')) throw new RowAccessRulesChangedError();
 					throw new ClientError('The checkpoint was issued for a different subscription scope', 409);
 				}
 				// read before the admission, so a change that lands during it is seen at the first recheck
@@ -11629,6 +11636,7 @@ export function makeTable(options): TableResourceClass {
 			if (deliveredAttributes) projectDeliveries(subscription, deliveredAttributes);
 			const isActive = () => isSubscriptionActive(subscription);
 			const send = (event: any, alreadyFiltered = false) => sendSubscriptionEvent(state, event, alreadyFiltered);
+			if (request.reportProgress) subscription.rowScope = rowScopeKey ?? null;
 			if (request.reportProgress && subscription.reportsProgress) {
 				state.reportingProgress = state.closesOnGap = true;
 				trackSubscriptionProgress(

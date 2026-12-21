@@ -872,7 +872,6 @@ describe('@rowAccess (#5166)', () => {
 				startTime,
 				listener: (event) => {
 					events.push(event);
-					// between two of the replay's sends
 					if (events.length === 1) Notes.setRowAccess({ read: 'ownerId==$user.id', write: 'ownerId==$user.id' });
 				},
 			});
@@ -913,11 +912,14 @@ describe('@rowAccess (#5166)', () => {
 			const resume = (token) =>
 				Notes.subscribe({ isCollection: true, omitCurrent: true, resume: token }, undefined, { user: bob });
 			const bound = Notes._rowAccessFor({ user: bob }, 'read').scope;
-			// the scope bob binds now passes the scope check, so whatever refuses this token is later
-			await assert.rejects(
-				resume(tokenFor(digest(bound))),
-				(error) => error.code !== 'ROW_ACCESS_RULES_CHANGED' && !/different subscription scope/.test(error.message)
-			);
+			// the scope bob binds now passes the scope check, so whatever refuses this token is later; so does it as
+			// 5.5.0-alpha.1 issued it, at the end of filterKey
+			for (const token of [tokenFor(digest(bound)), tokenFor(undefined, undefined, digest(bound))]) {
+				await assert.rejects(
+					resume(token),
+					(error) => error.code !== 'ROW_ACCESS_RULES_CHANGED' && !/different subscription scope/.test(error.message)
+				);
+			}
 			const other = { attribute: 'ownerId', comparator: 'equals', value: 'alice' };
 			for (const rowScope of [digest(other), undefined]) {
 				await assert.rejects(
@@ -925,7 +927,6 @@ describe('@rowAccess (#5166)', () => {
 					(error) => error.code === 'ROW_ACCESS_RULES_CHANGED' && error.statusCode === 409
 				);
 			}
-			// another table, or an application filterKey that only resembles a row scope's digest, is another scope
 			for (const token of [tokenFor(digest(bound), 'AnotherTable'), tokenFor(undefined, undefined, digest(other))]) {
 				await assert.rejects(
 					resume(token),

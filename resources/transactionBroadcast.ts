@@ -430,6 +430,8 @@ class Subscription extends IterableEventQueue {
 	// set only for a resumed, progress-reporting, checkpointed or transactional subscription, so not defined on every one
 	declare resumeVerified?: Promise<boolean>;
 	declare reportsProgress?: boolean;
+	/** For a progress-reporting subscription: the digest of its bound `@rowAccess` read scope, or null for none. */
+	declare rowScope?: string | null;
 	declare registeredThrough?: number;
 	declare unresumableThrough?: number;
 	/**

@@ -361,6 +361,11 @@ export interface SubscriptionRequest extends RequestTarget {
 	 * resume under another key starts fresh. Required to issue or resume a checkpoint with a filter.
 	 */
 	filterKey?: string;
+	/**
+	 * The digest of the `@rowAccess` read scope a position was taken under, as a progress-reporting subscription
+	 * reports it (null: none): another refuses the subscription with `RowAccessRulesChangedError`.
+	 */
+	rowScope?: string | null;
 	/** The count of previously recorded events to return */
 	previousCount?: number;
 	/** If the current record state should be omitted as the first event */

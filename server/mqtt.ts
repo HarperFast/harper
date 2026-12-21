@@ -1440,7 +1440,6 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 									: 0x8f; // invalid topic indicated
 							if (!grantedSubscription && !subscriberGone()) recordRefusal(MQTT_REASON.TOPIC_INVALID, 'subscribe');
 						} catch (error) {
-							// the rules changed while it opened, which ends the connection as its next packet would
 							if (error instanceof RowAccessRulesChangedError && providerChanged()) break;
 							if (!subscriberGone()) recordRefusal(refusalReasonFor(error), 'subscribe');
 							emitMqttEvent(mqttSettings, 'error', error, socket, subscription, session);
