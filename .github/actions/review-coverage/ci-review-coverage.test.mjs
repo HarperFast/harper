@@ -1679,7 +1679,6 @@ test('qualified adjudication preserves urgency policy without supplying outside 
 	}
 });
 
-// Coverage is a floor: a leg this check has not learned counts toward nothing and holds nothing.
 const floorFooter = (ran, rest = '', tail = '') =>
 	`<sub>Review-Coverage: authored=claude; ran=${ran}; ${rest}rounds=2; full=1${tail} @ ${PIN}</sub>`;
 
@@ -1988,4 +1987,37 @@ test('the CLI scores the known legs and names the unknown ones in one notice', (
 	assert.strictEqual(malformed.status, 1);
 	assert.match(malformed.stderr, /::error::.*whose value is not made of.*counts 0 toward enforcement/);
 	assert.doesNotMatch(malformed.stdout, /::notice::/);
+});
+
+test('a pending second Codex or Gemini pass holds a ready PR like its base leg', () => {
+	for (const rest of ['pending=codex2; ', 'late=gemini2:pending; ', 'pending=codex; ']) {
+		const r = evaluateCiCoverage(pr({ body: floorFooter('codex,gemini', rest) }), { mode: 'enforce' });
+		assert.strictEqual(r.pass, false, rest);
+		assert.strictEqual(r.pendingHeld, true, rest);
+	}
+});
+
+test('a blocked reason cannot open an HTML comment that hides a later footer', () => {
+	for (const reason of ['<!--', '`x`', '<b>']) {
+		for (const leg of ['cursor-grok', 'minimax']) {
+			const footer = floorFooter('codex,gemini', `blocked=${leg}(${reason}); `);
+			assert.match(coverageFooterProblem(footer), /`blocked=` entry .*not `<leg>\(<reason>\)`/, footer);
+		}
+	}
+	const masked = [floorFooter('codex,gemini', 'blocked=minimax(<!--); '), covered('codex'), '-->'].join('\n');
+	const r = evaluateCiCoverage(pr({ body: masked }), { mode: 'enforce' });
+	assert.strictEqual(r.pass, false);
+	assert.match(r.detail, /counts 0 toward enforcement/);
+});
+
+test('a value inside the coverage footer is never read as another footer field', () => {
+	const footer = floorFooter('codex,gemini', 'blocked=minimax(human-review-need:4); ', '; notes=human-review-need:3');
+	assert.strictEqual(coverageFooterProblem(footer), '');
+	const r = evaluateCiCoverage(pr({ body: footer }), { mode: 'enforce' });
+	assert.strictEqual(r.pass, true);
+	assert.match(r.detail, /no Review-Attention \(or legacy Human-Review-Need\) footer/);
+	const real = evaluateCiCoverage(pr({ body: `${footer}\n<sub>Human-Review-Need: 2 @ ${PIN}</sub>` }), {
+		mode: 'enforce',
+	});
+	assert.match(real.detail, /Human-Review-Need: 2 @ head/);
 });

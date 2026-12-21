@@ -55,7 +55,6 @@ const withoutFences = (body) => String(body ?? '').replace(/^[ \t]*```[\s\S]*?^[
  *  Mirrors REVIEW_LEGS in HarperFast/skills-internal skills/cross-model-review/bin/prepush-policy.mjs. */
 const LEG_FAMILY = new Map([
 	['codex', 'openai'],
-	// A second pass of the same model: no second pair of eyes.
 	['codex2', 'openai'],
 	['gemini', 'google'],
 	['gemini2', 'google'],

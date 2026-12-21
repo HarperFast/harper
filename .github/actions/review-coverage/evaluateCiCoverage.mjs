@@ -29,14 +29,12 @@ const ADJUDICATOR_LABELS = new Set(['domain', 'domain(claude)', 'domain(codex)']
 const NON_COVERAGE_LEGS = ['domain', 'conformance'];
 const DECLINED_LEGS = new Set([...COVERAGE_LEGS, ...NON_COVERAGE_LEGS]);
 const BLOCKED_LEGS = new Set([...GATING_LEGS, ...NON_COVERAGE_LEGS]);
-// A name listed here but outside the segment's own set is one the helper never writes there, so it is
-// malformed rather than unknown.
 const KNOWN_NAMES = new Set([...COVERAGE_LEGS, ...NON_COVERAGE_LEGS, ...ADJUDICATOR_LABELS, 'none']);
 const LEG_NAME = /^[a-z0-9][a-z0-9._-]*(?:\([a-z0-9][a-z0-9._-]*\))?$/;
-const BLOCKED_ENTRY = /^(.+)\(([^(),;@]+)\)$/;
-// Segments this check does not know may follow the ones it does. Their values exclude `;`, which the
-// vendored scorer splits on without the space, and Markdown or HTML delimiters, which would mask a
-// later footer from the line selection.
+// Reasons and extension values exclude Markdown and HTML delimiters, which would mask a later footer
+// from the line selection, and extension values exclude `;`, which dispatch's reader of the raw body
+// splits on without the space.
+const BLOCKED_ENTRY = /^(.+)\(([^(),;@<>`]+)\)$/;
 const EXTENSION_KEY = /^[a-z][a-z0-9-]*$/;
 const EXTENSION_VALUE = /^[a-z0-9._:,()+-]+$/;
 const sortLegs = (key, allowed, legs, unknown) => {
@@ -118,6 +116,7 @@ export const PENDING_FIX =
 	'run the pre-push CLI with `--fold-late` (`--wait-late` while the leg still runs), which folds it and updates the PR body, or run another review round and re-materialize the footer with `pr-body-review-need.mjs --write`; a late leg that self-folds updates the PR body itself';
 const ORDER = [...SEGMENTS.keys()];
 const FIELD = 'Review-Coverage: ';
+const COVERAGE_LINE = /^[ \t]*(?:<sub>[ \t]*)?Review-Coverage:/i;
 
 function readCoverageFooter(line) {
 	const fail = (problem) => ({ problem, segments: new Map(), unknown: [] });
@@ -188,7 +187,7 @@ export function evaluateCiCoverage(pr, { mode = 'report', required = COVERAGE_RE
 	// reviewGate.mjs is a vendored byte-identical copy and does not blank fenced blocks.
 	const prose = stripFencedBlocks(body);
 	const proseLines = prose.split('\n');
-	const footerIndex = proseLines.findLastIndex((line) => /^[ \t]*(?:<sub>[ \t]*)?Review-Coverage:/i.test(line));
+	const footerIndex = proseLines.findLastIndex((line) => COVERAGE_LINE.test(line));
 	// The LAST footer, matching the review-need read below: a body that appended a fresh round above
 	// or below an older one must be scored on the current line, and `structuredCoverage` takes a
 	// non-global exec, so it is handed that line rather than the whole body. The grammar reads the
@@ -236,13 +235,17 @@ export function evaluateCiCoverage(pr, { mode = 'report', required = COVERAGE_RE
 	const reported = `${count} cross-model ${plural} reported${families.length ? ` (${families.join(', ')})` : ''}`;
 	const coverage = count >= required ? reported : `${reported} — policy asks for ${required}`;
 
+	// The coverage footer's own values must not read as another field.
+	const fieldText = proseLines.filter((line) => !COVERAGE_LINE.test(line)).join('\n');
 	const lastFooter = (field, value) =>
 		[
-			...prose.matchAll(new RegExp(`${field}:\\s*(${value})(?:(?:(?!${field}:)[^@\\n])*@\\s*([0-9a-f]{6,40}))?`, 'gi')),
+			...fieldText.matchAll(
+				new RegExp(`${field}:\\s*(${value})(?:(?:(?!${field}:)[^@\\n])*@\\s*([0-9a-f]{6,40}))?`, 'gi')
+			),
 		].at(-1);
 	// The format check's grammar (evaluatePrFormat.mjs): `@` may appear inside the `(detail)`.
 	const attention = [
-		...prose.matchAll(
+		...fieldText.matchAll(
 			/Review-Attention:\s*((?:skim|read|study|deep)\s+~\d+m)(?:\s+\([^)\n]*\))?(?:\s*@\s*([0-9a-f]{6,40}))?/gi
 		),
 	].at(-1);
