@@ -6,7 +6,7 @@ sidebar_label: 'Upgrades and Rollback'
 
 # Upgrades and Rollback
 
-Harper is upgraded in place: install the new version and start it on the same root directory. This page covers what a start on another version does, how to go back one minor, and how Harper keeps features that cannot be rolled back from turning on as a side effect of an upgrade.
+Harper is upgraded in place: install the new version and start it on the same root directory. This page covers what a start on another version does, how to go back one minor, and how to keep that way back open across an upgrade with the `rollbackVersion` setting.
 
 ## Upgrading in Place
 
@@ -21,30 +21,59 @@ Starting an older minor on data that a newer minor has run needs confirmation, b
 
 Starting an older patch of the same minor needs no confirmation. Harper refuses to start on data from a newer major version.
 
+A rollback is only as safe as what the newer version wrote. To keep the newer version's one-way features off until you decide, set [`rollbackVersion`](#feature-activation) before you upgrade.
+
 Before rolling back, read the upgrade notes of the release you are leaving. They list what that release changed that an older version cannot read, and what to do first. Going from v5.5.0 back to 5.4, [drain the node's replicas](../database/schema.md#replicaexpiration-and-replicarefreshfraction) first: 5.5 stores a deadline with each local replica that 5.4 misreads.
 
 ## Feature Activation
 
 <VersionBadge version="v5.5.0" />
 
-Some features write data that the previous minor cannot read. Once such a feature has written, the node cannot go back. A feature released behind the activation gate does not turn on because the software was upgraded. Harper keeps it off until you activate, so the upgrade and the point of no return are two separate steps:
+Some features write data that the previous minor cannot read. Once such a feature has written, the node cannot go back to that minor. By default an upgrade turns every feature of the new version on, for an in-place upgrade and a new install alike.
 
-1. Upgrade. The node runs the new version with its gated features off.
-2. Run it for as long as you need to trust it. No gated feature has written, so none of them stands in the way of [rolling back](#rolling-back-one-minor). What the release changed outside the gate still applies.
-3. Activate. The features that were waiting turn on. For those features, this is the step that cannot be undone.
+To keep the way back open, tell Harper which version you want to be able to return to, before you upgrade. The top-level `rollbackVersion` setting names it. While it is set, a _gated_ feature (one released behind this setting because it cannot be rolled back) that arrives in a later version stays off:
 
-Each node keeps one value, its _activated version_: the newest `major.minor` whose features are on by default.
+1. **Set the key.** On the version you are running, add `rollbackVersion` to `harper-config.yaml`, naming that version.
+2. **Upgrade.** Install the new version and start it. It runs with its gated features off, and says so in its log.
+3. **Verify.** Run it for as long as you need to trust it. No gated feature has written, so none of them stands in the way of [rolling back](#rolling-back-one-minor). What the release changed outside the gate still applies.
+4. **Activate.** Run [`activate_features`](#activating). It removes the setting, and the features it held turn on. For those features, this is the step that cannot be undone.
 
-| Node                                          | Activated version                                                                                                                                              |
-| --------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| New install                                   | The installed version. Nothing waits                                                                                                                           |
-| New install that could not record its version | The installed version while that process runs. Unknown from the next start if the record is still missing. See [The Activation Record](#the-activation-record) |
-| Upgraded from a version before v5.5.0         | The version it was upgraded from                                                                                                                               |
-| Upgraded again, or rolled back and upgraded   | Unchanged. Only `activate_features` raises the value                                                                                                           |
+### Setting `rollbackVersion`
+
+```yaml
+rollbackVersion: '5.4'
+```
+
+The value is a quoted `major.minor`. A full version such as `'5.4.6'` is read as its `major.minor`, because a patch release never adds a gated feature.
+
+**Quote it.** YAML and JSON both read an unquoted `5.10` as the number 5.1, which names another release. Harper never guesses what a number meant: any value that is not a string naming a version is [invalid](#values), and an invalid value holds every gated feature off.
+
+Where it can be set:
+
+- **The configuration file**, by hand. This is the way to set it on a version before v5.5.0, which does not know the key and ignores it.
+- **[`set_configuration`](../operations-api/operations.md#set_configuration)** with `"rollbackVersion": "5.4"`, from v5.5.0. It refuses a value that is not a version, with a `400`, and writes the file durably before it answers. `"rollbackVersion": null` clears it for the next start.
+- **`HARPER_SET_CONFIG`, `HARPER_CONFIG` or `HARPER_DEFAULT_CONFIG`**, as `{"rollbackVersion": "5.4"}`. A value from one of these lasts as long as the variable does: [`activate_features` cannot remove it](#when-the-setting-comes-from-an-environment-variable).
+- **An `HDB_CONFIG` template**, for a new install that should start with the setting.
+
+There is no `ROLLBACKVERSION` environment variable and no `--ROLLBACKVERSION` argument. The key is spelled `rollbackVersion` exactly; another spelling is another key and sets nothing. `rollbackVersion` is a reserved component name.
+
+Harper reads the setting once, when its process starts. A change to the file or through `set_configuration` takes effect at the next start of the Harper process ([`restart`](../operations-api/operations.md#restart), or a restart of the service or container). The one change that reaches a running process is `activate_features`.
+
+#### Values
+
+| `rollbackVersion`                                                            | What it does                                                                                                                                                      |
+| ---------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Not set, or `null`                                                           | Nothing. Every feature of the running version is on                                                                                                               |
+| The previous minor, such as `'5.4'` on v5.5                                  | Holds off the gated features that arrive in the running minor                                                                                                     |
+| An earlier minor, such as `'5.3'` on v5.5                                    | Holds off the gated features of every version after it. The log warns at each start that only a rollback to the previous minor is tested                          |
+| The running version or a later one                                           | Holds nothing. The log says so at each start                                                                                                                      |
+| Anything else: a number, a boolean, a list, a map, `'v5.4'`, an empty string | Invalid. Every gated feature is held off, whatever its version, the log reports an error at each start, and `get_status` reports `"invalid"`. Harper still starts |
+
+An invalid value holds everything because Harper cannot tell which version it was meant to protect. Correct it and restart, or run `activate_features` to remove it.
 
 ### Activating
 
-`activate_features` raises the node's activated version to the version it is running. It takes no parameters, needs a `super_user`, and cannot be granted to another role through an `operations` list.
+`activate_features` removes `rollbackVersion` from the configuration file and from the running process, on every thread. It takes no parameters, needs a `super_user`, and cannot be granted to another role through an `operations` list.
 
 ```json
 { "operation": "activate_features" }
@@ -52,11 +81,17 @@ Each node keeps one value, its _activated version_: the newest `major.minor` who
 
 ```json
 {
-	"message": "Activated features through 5.5",
+	"message": "Removed rollbackVersion (5.4) and activated 2 feature(s)",
 	"runningVersion": "5.5.0",
-	"activatedVersion": "5.5",
-	"previousActivatedVersion": "5.4",
 	"activated": [
+		{
+			"name": "exampleLiveFeature",
+			"version": "5.5",
+			"description": "What the feature does",
+			"restartRequired": false,
+			"enabled": true,
+			"state": "active"
+		},
 		{
 			"name": "exampleFeature",
 			"version": "5.5",
@@ -70,21 +105,38 @@ Each node keeps one value, its _activated version_: the newest `major.minor` who
 }
 ```
 
-`activated` lists the features this call turned on. `restartRequired` names the ones that take effect only when the Harper process next starts: run [`restart`](../operations-api/operations.md#restart), or restart the service or container. [`restart_service`](../operations-api/operations.md#restart_service) restarts worker threads inside the same process and is not enough.
+`activated` lists the features this call released. One that needs no restart is on when the response arrives. `restartRequired` names the ones that take effect only when the Harper process next starts: run [`restart`](../operations-api/operations.md#restart), or restart the service or container. [`restart_service`](../operations-api/operations.md#restart_service) restarts worker threads inside the same process and is not enough.
 
-Calling it again is safe: once the activated version is the running version, the response has empty lists and nothing changes. On a node with no feature waiting, the first call still raises the activated version, and its lists are empty. There is no way to lower the activated version, to activate one feature and not another, or to activate on a timer.
+The file is written durably before anything turns on. If the write fails, the response is a `500`, the features stay off in the running process, and the call can be repeated.
 
-The operation acts on the node that receives it. In a cluster, run it on each node.
+With no `rollbackVersion` set, the operation changes nothing and says so:
 
-### Checking What Is Waiting
+```json
+{
+	"message": "Nothing to activate: rollbackVersion is not set",
+	"runningVersion": "5.5.0",
+	"activated": [],
+	"restartRequired": []
+}
+```
 
-[`get_status`](../operations-api/operations.md#set_status--get_status--clear_status) with no `id` reports the running version, the activated version and Harper's gated features. A feature that a component registers only on its worker threads is not listed:
+There is no way to activate one feature and not another through this operation (a feature's own [configuration](#explicit-configuration) does that), or to activate on a timer. The operation acts on the node that receives it. In a cluster, run it on each node.
+
+#### When the Setting Comes From an Environment Variable
+
+Harper writes the values of `HARPER_SET_CONFIG`, `HARPER_CONFIG` and `HARPER_DEFAULT_CONFIG` into the configuration file at each start. If one of them sets `rollbackVersion`, removing the key from the file would last only until the next start. `activate_features` therefore refuses with a `409` that names the variable, and changes nothing. Remove the key from the variable and restart Harper. The restart takes the variable's value back out of the file, so the features are on from that start.
+
+The same `409` is returned after the variable has been changed but before Harper has restarted, because the file still carries the value the variable wrote.
+
+### Checking What Is Held
+
+[`get_status`](../operations-api/operations.md#set_status--get_status--clear_status) with no `id` reports the running version, the `rollbackVersion` in force in the running process and Harper's gated features. A feature that a component registers only on its worker threads is not listed:
 
 ```json
 {
 	"featureActivation": {
 		"runningVersion": "5.5.0",
-		"activatedVersion": "5.4",
+		"rollbackVersion": "5.4",
 		"features": [
 			{
 				"name": "exampleFeature",
@@ -92,44 +144,44 @@ The operation acts on the node that receives it. In a cluster, run it on each no
 				"description": "What the feature does",
 				"restartRequired": true,
 				"enabled": false,
-				"state": "waiting"
+				"state": "held"
 			}
 		]
 	}
 }
 ```
 
-| `state`           | Meaning                                                                                  |
-| ----------------- | ---------------------------------------------------------------------------------------- |
-| `waiting`         | Off until `activate_features` is run                                                     |
-| `restart-pending` | Activated, or its configuration changed, and it takes effect at the next process start   |
-| `active`          | On                                                                                       |
-| `configured`      | Set explicitly in the configuration, which decides `enabled` whatever has been activated |
+`rollbackVersion` is the `major.minor` in force, `"invalid"` for a value that is not a version, or `null` when none is in force. It reflects the process, not the file: after an edit to the file it changes at the next start.
+
+| `state`           | Meaning                                                                                                      |
+| ----------------- | ------------------------------------------------------------------------------------------------------------ |
+| `held`            | Off because of `rollbackVersion`                                                                             |
+| `restart-pending` | Released by `activate_features`, or its configuration changed, and it takes effect at the next process start |
+| `active`          | On                                                                                                           |
+| `configured`      | Set explicitly in the configuration, which decides `enabled` whatever `rollbackVersion` says                 |
 
 While a feature is `restart-pending`, `restartRequired` in the same response is `true`.
 
-A node with features waiting writes one line to its log each time it starts, naming them and the operation.
+While `rollbackVersion` is set, Harper writes one line to its log each time it starts, naming the features it holds off and the operation that releases them.
 
 ### Explicit Configuration
 
-A feature's own configuration setting always wins over activation, in both directions. Setting a feature on before you activate turns it on, and from then on the previous minor may not be able to read that node's data: the choice to give up the rollback for that feature is yours. Setting it off keeps it off after activation.
+A feature's own configuration setting always wins over `rollbackVersion`, in both directions. Setting a feature on while `rollbackVersion` would hold it turns it on, and from then on the version you named may not be able to read that node's data: the choice to give up the rollback for that feature is yours. Setting it off keeps it off after `activate_features`.
+
+### Setting It on a Node That Has Already Used the Features
+
+`rollbackVersion` keeps a rollback open only if it is set before the newer version first starts. Set later, it still takes effect at the next start: the features it names turn off. That does not undo what they wrote.
+
+- The older version still cannot read data a feature wrote while it was on. Rolling back is as unsafe as it was before you set the key.
+- The newer version, with the feature now off, may not show that data either. It is not deleted, and is used again once the feature is back on.
+
+Use it this way only to stop a feature from writing more while you decide what to do.
 
 ### What Is Guaranteed
 
-After an in-place upgrade, no feature released behind the gate writes anything until you run `activate_features` or turn that feature on in the configuration.
+With `rollbackVersion` naming the previous minor from before the upgrade, no gated feature of the new minor writes anything until you run `activate_features` or turn that feature on in its own configuration.
 
-- **Features released behind the gate, and only those.** The gate does not cover a change that ships without it. v5.5.0 has one: local replicas now store a deadline that earlier versions misread, so [drain a node's replicas](../database/schema.md#replicaexpiration-and-replicarefreshfraction) before taking it back to 5.4. No feature of v5.5.0 is behind the gate yet. The upgrade notes of each release list what the gate does not cover.
-- **One minor back.** The guarantee is from a minor to the one before it. A node that skipped minors, such as 5.3 to 5.5, has no guarantee for the version it started from.
-- **Minor releases only.** A patch release does not add a feature that waits for activation.
-- **Per node.** Each node has its own activated version. A new node that joins a cluster is a new install and has every feature on, whatever the other nodes have activated. Features whose data replicates between nodes will state their own rule for mixed clusters when they ship.
-
-### The Activation Record
-
-The activated version is stored in `feature-activation.json` in the root directory. An older Harper ignores the file. Keep it with the root when you move or restore a node: a database backup does not include it.
-
-If the file is missing on a node that has already run v5.5.0 or later, or cannot be read, Harper does not guess. The activated version is reported as `null` with an `unknownReason` of `missing`, `unreadable` (the content is not a version) or `inaccessible` (Harper is not permitted to read the file), every gated feature stays off unless its configuration turns it on, and the node logs an error at each start while a feature is waiting. There are two ways out:
-
-- Stop Harper, put the node's own file back from a copy of its root, and start it. If you have no copy and know the node was never activated, write the file again: its whole content is one line, such as `{ "activatedVersion": "5.4" }`, naming the version the node was upgraded from. Either keeps the rollback as open as it was. It cannot reopen it: a node that had activated has already written what the previous minor cannot read.
-- Run `activate_features`, which sets the value to the running version and turns the waiting features on. It replaces a missing or malformed file. It refuses, with a `503`, to write over a file that exists but that Harper is not permitted to read, since that file may record a later version: restore access to it, or replace it with Harper stopped.
-
-On the first start after an upgrade from a version before v5.5.0, Harper has to record the version the node came from. If it cannot write the file, it stops instead of starting without that record. Make the root directory writable and start it again.
+- **Gated features, and only those.** The setting does not cover a change that ships without the gate. v5.5.0 has one: local replicas now store a deadline that earlier versions misread, so [drain a node's replicas](../database/schema.md#replicaexpiration-and-replicarefreshfraction) before taking it back to 5.4. No feature of v5.5.0 is behind the gate yet. The upgrade notes of each release list what it does not cover.
+- **One minor back.** Only a rollback to the previous minor is tested. A setting that names an earlier minor is honored, with a warning in the log.
+- **Minor releases only.** A patch release does not add a gated feature.
+- **Per node.** Each node reads its own configuration. A node added to a cluster starts with every feature on unless its own configuration sets `rollbackVersion`; a cloned node does not copy the setting from the node it clones. Features whose data replicates between nodes will state their own rule for mixed clusters when they ship.

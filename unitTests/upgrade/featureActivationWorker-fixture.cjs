@@ -1,7 +1,11 @@
 'use strict';
 
 const { parentPort } = require('node:worker_threads');
-const { registerGatedFeature, getFeatureActivationStatus } = require('#src/upgrade/featureActivation');
+const {
+	registerGatedFeature,
+	getFeatureActivationStatus,
+	activateFeatures,
+} = require('#src/upgrade/featureActivation');
 
 const description = 'worker fixture feature';
 const live = registerGatedFeature({ name: 'workerLive', version: '5.5', description, restartRequired: false });
@@ -20,17 +24,24 @@ const overridden = registerGatedFeature({
 	configured: () => true,
 });
 
-function report() {
+function report(extra) {
 	parentPort.postMessage({
 		type: 'feature-activation-report',
-		activatedVersion: getFeatureActivationStatus().activatedVersion,
+		rollbackVersion: getFeatureActivationStatus().rollbackVersion,
 		workerLive: live.enabled(),
 		workerRestartBound: restartBound.enabled(),
 		workerOverridden: overridden.enabled(),
+		...extra,
 	});
 }
 
 parentPort.on('message', (message) => {
 	if (message.type === 'feature-activation-ask') report();
+	if (message.type === 'feature-activation-activate') {
+		activateFeatures().then(
+			() => report({ activateError: 'none' }),
+			(error) => report({ activateError: error.message })
+		);
+	}
 });
 report();

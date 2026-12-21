@@ -286,7 +286,7 @@ export function chooseOperation(json: OperationRequestBody, bypassAuth = false, 
 		);
 	}
 	// a pull's job worker gets its credentials from the main thread's spawn, so the job is created there;
-	// the activated feature version has one writer, the main thread
+	// rollbackVersion is removed where the root config file is written and the process state is owned, the main thread
 	if (
 		!forwarded &&
 		!isMainThread &&

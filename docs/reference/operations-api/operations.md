@@ -2175,15 +2175,15 @@ Returns the Studio settings written with `set_configuration` (`studio_navigation
 
 Operations for restarting Harper and managing system state.
 
-| Operation            | Description                                       | Role Required |
-| -------------------- | ------------------------------------------------- | ------------- |
-| `restart`            | Restarts the Harper instance                      | super_user    |
-| `restart_service`    | Restarts a specific Harper service                | super_user    |
-| `system_information` | Returns detailed host system metrics              | super_user    |
-| `set_status`         | Sets an application-specific status value         | super_user    |
-| `get_status`         | Returns one status value, or the instance summary | super_user    |
-| `clear_status`       | Removes a status entry                            | super_user    |
-| `activate_features`  | Turns on the features waiting since an upgrade    | super_user    |
+| Operation            | Description                                        | Role Required |
+| -------------------- | -------------------------------------------------- | ------------- |
+| `restart`            | Restarts the Harper instance                       | super_user    |
+| `restart_service`    | Restarts a specific Harper service                 | super_user    |
+| `system_information` | Returns detailed host system metrics               | super_user    |
+| `set_status`         | Sets an application-specific status value          | super_user    |
+| `get_status`         | Returns one status value, or the instance summary  | super_user    |
+| `clear_status`       | Removes a status entry                             | super_user    |
+| `activate_features`  | Removes `rollbackVersion`, turning on what it held | super_user    |
 
 ### `restart`
 
@@ -2265,7 +2265,7 @@ Manage application status values. The status types are fixed — `primary`, `mai
 
 Values are **persisted**, stored in the `hdb_status` table in the `system` database, so they survive a restart. That table is declared `replicate: false`, so a status set on one node stays on that node and does not propagate to peers — which is what makes these values usable as node-local coordination markers.
 
-These are a coordination primitive for your own automation: Harper core stores and returns them but does not change its own behavior based on them, so they are not a substitute for a real health check. A `get_status` call with no `id` additionally returns Harper-derived state, including a `restartRequired` flag that tracks pending component and code restarts (not configuration changes) and, from v5.5.0, features that wait for a restart after [`activate_features`](#activate_features).
+These are a coordination primitive for your own automation: Harper core stores and returns them but does not change its own behavior based on them, so they are not a substitute for a real health check. A `get_status` call with no `id` additionally returns Harper-derived state, including a `restartRequired` flag that tracks pending component and code restarts (not configuration changes) and, from v5.5.0, features that wait for a restart after [`activate_features`](#activate_features) released them.
 
 On Harper Fabric, the `status-check` component answers the load balancer from `get_status {id: 'availability'}`, so that value decides whether a node receives traffic; a component that reads the `hdb_status` record directly does not see a drain from `status.drainOnLoadFailure`. See [Load Balancing and Node Availability](/fabric/load-balancing).
 
@@ -2294,7 +2294,7 @@ With an `id`, it returns that one status record:
 | `systemStatus`      | Every status record set with `set_status`                                                                                                                                                                                                                                                                                                                                                                                                                                                |
 | `componentStatus`   | Per-component health, aggregated across threads: `name` plus a `status` of `healthy`, `warning`, `error`, `loading`, or `unknown`. An application reports under its own name, and what it loads under `<application>.<component>`, nesting as packages nest                                                                                                                                                                                                                              |
 | `restartRequired`   | Whether a restart is pending on this node — set by a deploy that did not restart (see [Deploying without a restart](#deploying-without-a-restart)) or by a component install that succeeded after startup stopped waiting for it (v5.3.0; see [`deployment.startupInstallTimeout`](../configuration/options.md#deployment)), and cleared on restart. Also `true` while a feature in `featureActivation` is `restart-pending` (v5.5.0), which only a restart of the Harper process clears |
-| `featureActivation` | The running version, the node's activated version and Harper's features that wait on activation (v5.5.0). See [Feature Activation](../configuration/upgrades.md#feature-activation)                                                                                                                                                                                                                                                                                                      |
+| `featureActivation` | The running version, the `rollbackVersion` in force (`null` when none, `"invalid"` for a value that is not a version) and each of Harper's version-gated features with its state: `held`, `restart-pending`, `active` or `configured` (v5.5.0). See [Feature Activation](../configuration/upgrades.md#checking-what-is-held)                                                                                                                                                             |
 | `middlewareChains`  | The resolved HTTP, upgrade, and WebSocket middleware order (v5.2.0). Present only when the request passes `middleware: true`                                                                                                                                                                                                                                                                                                                                                             |
 | `components`        | The component statuses as a tree (v5.4.0). Present only when the request passes `components: true`; see [Component tree](#component-tree)                                                                                                                                                                                                                                                                                                                                                |
 
@@ -2379,13 +2379,38 @@ A node where a key ends has `status`, `message` (the entry's `latestMessage`), `
 
 <VersionBadge version="v5.5.0" />
 
-Raises this node's activated version to the version it is running, which turns on the features that have been waiting since an in-place upgrade. Until it is run, a feature released behind the activation gate writes nothing, so those features do not stand in the way of going back one minor. It takes no parameters, acts only on the node that receives it, and can be repeated safely. It needs a `super_user`: a role's `operations` list cannot grant it.
+Removes the [`rollbackVersion`](../configuration/options.md#rollbackversion) setting from this node's configuration file and from the running process, which turns on the features it was holding off since an upgrade. It takes no parameters and acts only on the node that receives it. It needs a `super_user`: a role's `operations` list cannot grant it.
 
 ```json
 { "operation": "activate_features" }
 ```
 
-The response lists the features it turned on and which of them need a restart of the Harper process. See [Feature Activation](../configuration/upgrades.md#feature-activation) for the response, for what `get_status` reports before and after, and for what the rollback guarantee covers.
+```json
+{
+	"message": "Removed rollbackVersion (5.4) and activated 1 feature(s)",
+	"runningVersion": "5.5.0",
+	"activated": [
+		{
+			"name": "exampleFeature",
+			"version": "5.5",
+			"description": "What the feature does",
+			"restartRequired": true,
+			"enabled": false,
+			"state": "restart-pending"
+		}
+	],
+	"restartRequired": ["exampleFeature"]
+}
+```
+
+| Field             | Description                                                                                                                             |
+| ----------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
+| `message`         | What was done. With no `rollbackVersion` set: `Nothing to activate: rollbackVersion is not set`, and nothing changes                    |
+| `runningVersion`  | The version of this node                                                                                                                |
+| `activated`       | The features this call released, as `get_status` reports them. One with `restartRequired: false` is already on                          |
+| `restartRequired` | The names of the released features that turn on only when the Harper process next starts ([`restart`](#restart), not `restart_service`) |
+
+It answers `409` and changes nothing when `HARPER_SET_CONFIG`, `HARPER_CONFIG` or `HARPER_DEFAULT_CONFIG` sets `rollbackVersion`, since the next start would put the key back: remove it from the variable and restart. It answers `500` and turns nothing on when the configuration file cannot be read or written. See [Feature Activation](../configuration/upgrades.md#feature-activation) for the whole procedure and for what the rollback guarantee covers.
 
 ---
 

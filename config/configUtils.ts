@@ -74,6 +74,20 @@ export function configGeneration(): number {
 	return configGenerationCount;
 }
 let configObj;
+let composedRollbackVersion: { value: unknown } | undefined;
+
+/**
+ * The root `rollbackVersion` value of the config this thread composed, exactly as the document holds it, or
+ * `undefined` while no config has been composed. Never composes: its reader must tell "not read yet" from "not set".
+ */
+export function getComposedRollbackVersion(): { value: unknown } | undefined {
+	return composedRollbackVersion;
+}
+
+// From the nested document: flattenConfig() keeps only the children of a map under a camel-case key.
+function captureRollbackVersion(config: any): void {
+	composedRollbackVersion = { value: config?.[hdbTerms.ROLLBACK_VERSION_CONFIG_KEY] };
+}
 
 // Canonical param names that live in CONFIG_PARAM_MAP but do NOT correspond to a path in the
 // harper-config.yaml schema (BOOT_PROP_PARAMS is boot-props-file-only bookkeeping — see its own
@@ -639,7 +653,9 @@ function composeInstallConfig(
 // Leaves configObj unset until writeStagedInstallConfig() finishes so pre-file readers still see "uninstalled".
 export function stageInstallConfig(args, baseConfigPath?: string, defaultedArgKeys?: Set<string>): StagedInstallConfig {
 	const staged = composeInstallConfig(args, { baseConfigPath, defaultedArgKeys });
-	flatConfigObj = flattenConfig(staged.configDoc.toJSON());
+	const stagedConfig = staged.configDoc.toJSON();
+	captureRollbackVersion(stagedConfig);
+	flatConfigObj = flattenConfig(stagedConfig);
 	configGenerationCount++;
 	return staged;
 }
@@ -647,7 +663,9 @@ export function stageInstallConfig(args, baseConfigPath?: string, defaultedArgKe
 export function validateStagedInstallConfig(staged: StagedInstallConfig, skipFsValidation = false): void {
 	validateConfig(staged.configDoc, skipFsValidation);
 	staged.validated = true;
-	flatConfigObj = flattenConfig(staged.configDoc.toJSON());
+	const stagedConfig = staged.configDoc.toJSON();
+	captureRollbackVersion(stagedConfig);
+	flatConfigObj = flattenConfig(stagedConfig);
 	configGenerationCount++;
 }
 
@@ -1338,6 +1356,8 @@ const SET_CONFIGURATION_ONLY_PARAMS: ReadonlySet<string> = new Set([
 ]);
 
 function lookupConfigWriteParam(arg: string): string | undefined {
+	// Before the name is lowercased: the key is read by this spelling alone, so another one is another key.
+	if (arg === hdbTerms.ROLLBACK_VERSION_CONFIG_KEY) return arg;
 	const name = arg.toLowerCase();
 	if (SET_CONFIGURATION_ONLY_PARAMS.has(name)) return name;
 	return lookupConfigParam(arg) ?? (isSuffixEscapedParam(arg) ? arg : undefined);
@@ -1525,9 +1545,14 @@ export function updateConfigValue(
 		);
 	}
 	const nextDocument = String(configDoc);
-	if (previousDocument === nextDocument) return;
+	if (previousDocument === nextDocument) {
+		// An earlier identical write can have been renamed in without reaching storage.
+		syncFileToStorageSync(configFilePath);
+		return;
+	}
 	if (createBackup === true) backupConfigFile(configFilePath, hdbRoot);
-	atomicWriteFile(configFilePath, nextDocument, { ownerOnly: true });
+	// An operation answers that the setting is stored, which a caller acts on (an upgrade after a rollbackVersion).
+	atomicWriteFile(configFilePath, nextDocument, { ownerOnly: true, durable: options?.fromOperation === true });
 	if (update_config_obj) {
 		flatConfigObj = setActiveConfig(configDoc.toJSON());
 		configGenerationCount++;
@@ -1562,6 +1587,7 @@ function backupConfigFile(configPath, hdbRoot) {
  * @returns the flattened config
  */
 function setActiveConfig(obj) {
+	captureRollbackVersion(obj);
 	const flatObj = flattenConfig(obj);
 	configObj = obj;
 	return flatObj;
@@ -1614,6 +1640,8 @@ export function flattenConfig(obj) {
  * @returns {*|number|string|string|null|boolean}
  */
 function castConfigValue(param, value) {
+	// A version is text: '5.10' cast to a number is 5.1, which names another release.
+	if (param === hdbTerms.ROLLBACK_VERSION_CONFIG_KEY) return value ?? null;
 	if (isNumber(value)) {
 		return parseFloat(value);
 	}
@@ -1694,6 +1722,25 @@ async function assertStudioSettingsValid(configFields) {
 		else studioConfiguration.validateStudioLanding(value, problems);
 	}
 	if (problems.length > 0) throw new ClientError(`Unable to update config: ${problems.join('; ')}`, 400);
+}
+
+// Boot holds every version-gated feature on a rollbackVersion it cannot read rather than refusing to start, so this
+// write is where a malformed one is refused.
+async function assertRollbackVersionWritable(configFields) {
+	const key = hdbTerms.ROLLBACK_VERSION_CONFIG_KEY;
+	if (!Object.hasOwn(configFields, key)) return;
+	const pinnedBy = envLayerNaming(key);
+	if (pinnedBy && pinnedBy !== 'HARPER_DEFAULT_CONFIG')
+		throw new ClientError(`Cannot set ${key}: ${pinnedBy} defines it. Change that variable first.`, 409);
+	const value = configFields[key];
+	if (value === null) return;
+	// Imported lazily: it imports this module.
+	const { packRollbackVersion } = await import('../upgrade/featureActivation.ts');
+	if (!packRollbackVersion(value))
+		throw new ClientError(
+			`Unable to update config: ${key} must be a string naming a major.minor version, such as "5.4", or null`,
+			400
+		);
 }
 
 // `set_configuration` is the one config writer that also fans out (`replicated: true`), so a value
@@ -1785,6 +1832,7 @@ export async function setConfiguration(setConfigJson) {
 	}
 	assertThreadHeapMemoryStartable(configFields);
 	await assertStudioSettingsValid(configFields);
+	await assertRollbackVersionWritable(configFields);
 	if (Object.keys(configFields).some((field) => field.toLowerCase() === 'models')) {
 		const { envLayerNamingModels } = await import('../resources/models/bootstrap.ts');
 		const pinnedBy = envLayerNamingModels();
@@ -1986,6 +2034,7 @@ function applyRuntimeEnvVarConfig(
 export function initOldConfig(oldConfigPath: string) {
 	const oldHdbProperties = PropertiesReader(oldConfigPath);
 	flatConfigObj = {};
+	captureRollbackVersion(undefined);
 	configGenerationCount++;
 
 	for (const configParam in CONFIG_PARAM_MAP) {

@@ -38,6 +38,14 @@ describe('clone root entries', () => {
 		});
 	});
 
+	it("does not copy the leader's rollbackVersion, in any shape, by either path", () => {
+		for (const rollbackVersion of ['5.4', 5.4, { version: '5.4' }]) {
+			const held = { ...structuredClone(leader), rollbackVersion };
+			assert.strictEqual(Object.hasOwn(cloneRootEntries(held, {}), 'rollbackVersion'), false);
+			assert.strictEqual(Object.hasOwn(flatCopiedRoots(held), 'rollbackVersion'), false);
+		}
+	});
+
 	it('leaves Harper sections, flat params at the root and roots with excluded params to the flat path', () => {
 		assert.deepStrictEqual(Object.keys(flatCopiedRoots(leader)), [
 			'http',

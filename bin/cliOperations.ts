@@ -99,8 +99,9 @@ function transportContext(req: any): any {
 // Values that are opaque strings, never JSON. buildRequest otherwise JSON-parses every value, which
 // silently rewrites a git ref that happens to look numeric: `ref=1.0` becomes the number 1 (and then
 // the string "1"), so a tag named "1.0" would be resolved as "1". Refs can't be anything but strings,
-// and neither can paths: `file=1e3` names the file 1e3, not 1000.
-const RAW_STRING_FIELDS = new Set(['ref', 'file', 'out']);
+// and neither can paths: `file=1e3` names the file 1e3, not 1000. Nor can a version: `rollbackVersion=5.10`
+// names 5.10, not 5.1.
+const RAW_STRING_FIELDS = new Set(['ref', 'file', 'out', 'rollbackVersion']);
 
 // Streaming (multipart upload + SSE progress) deploy was introduced in 5.1.0. A CLI at >=
 // 5.1 talking to a server < 5.1 must not use it: the older server has no multipart body

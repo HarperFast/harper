@@ -953,6 +953,13 @@ export const STUDIO_CONFIG_PARAMS = {
 	LANDING: 'studio_landing',
 } as const;
 
+/**
+ * The root config key naming the `major.minor` a node must stay able to roll back to
+ * (upgrade/featureActivation.ts). Kept out of CONFIG_PARAMS: a bare env var or CLI arg is applied after stores can
+ * open, and the argument parser reads `5.10` as the number 5.1.
+ */
+export const ROLLBACK_VERSION_CONFIG_KEY = 'rollbackVersion';
+
 // storage.restorePull's durations, in ms; the config validator holds a configured value to these bounds
 export const RESTORE_PULL_TIMEOUTS = {
 	timeout: { default: '6h', min: 1000, max: 7 * 24 * 3600_000 },
