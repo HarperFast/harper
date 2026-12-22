@@ -37,9 +37,7 @@ export interface ResumeFence {
 	fenced(): boolean;
 	/** The timer's turn: records that the loop is turning, opening a barrier first if it was held. */
 	tick(): void;
-	/** A barrier reply from the main thread. */
 	release(id: number): void;
-	/** Runs `action` once no barrier is open: now, or when the open one is released or lifted. */
 	afterBarrier(action: () => void): void;
 }
 
@@ -103,6 +101,8 @@ export function createResumeFence({
 			lastTurnAt = at;
 		},
 		release(id) {
+			// A stall that ended with the reply queued opens a new barrier, which this reply does not answer.
+			check(now());
 			if (id === barrier) lift();
 		},
 		afterBarrier(action) {
@@ -112,10 +112,12 @@ export function createResumeFence({
 	};
 }
 
-// Armed by the first write of a session that owns a subscription, so a worker that never owns one (a job or
-// an isolated application's worker) runs no timer and posts no barrier.
 let fence: ResumeFence | undefined;
-function armedFence(): ResumeFence | undefined {
+/**
+ * Starts this worker's fence when a session takes ownership of a subscription, so a stall from then on is
+ * measured, and a worker that never owns one (a job or an isolated application's worker) runs no timer.
+ */
+export function armResumeFence(): ResumeFence | undefined {
 	if (fence || !parentPort) return fence;
 	const port = parentPort;
 	fence = createResumeFence({ post: (message) => port.postMessage(message) });
@@ -130,10 +132,9 @@ function armedFence(): ResumeFence | undefined {
  * barrier. Every owner-class write and the fire classification read this, never the marker alone.
  */
 export function ownsSubscriptionTruth(connection: { nodeSubscriptions?: unknown } | undefined): boolean {
-	return connection?.nodeSubscriptions !== undefined && !armedFence()?.fenced();
+	return connection?.nodeSubscriptions !== undefined && !armResumeFence()?.fenced();
 }
 
-/** Runs `action` once this worker holds no resume barrier (immediately on a thread without one). */
 export function afterResumeBarrier(action: () => void): void {
 	if (fence) fence.afterBarrier(action);
 	else action();

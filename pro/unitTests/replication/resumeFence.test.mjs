@@ -63,7 +63,7 @@ describe('resume fence on subscription-truth writes', () => {
 		const { fence, posted } = fenceAt(clock, { liftAfterMs: 1_000 });
 		clock.now = RESUME_FENCE_GAP_MS;
 		fence.tick();
-		clock.now += 1_000; // the first barrier lifts unanswered
+		clock.now += 1_000;
 		assert.strictEqual(fence.fenced(), false);
 		clock.now += RESUME_FENCE_GAP_MS;
 		assert.strictEqual(fence.fenced(), true);
@@ -82,7 +82,7 @@ describe('resume fence on subscription-truth writes', () => {
 		const { fence, posted } = fenceAt(clock);
 		clock.now = RESUME_FENCE_GAP_MS;
 		fence.tick();
-		clock.now += RESUME_FENCE_GAP_MS; // stalled again before the first reply
+		clock.now += RESUME_FENCE_GAP_MS;
 		fence.tick();
 		assert.deepStrictEqual(
 			posted.map(({ id }) => id),
@@ -105,6 +105,21 @@ describe('resume fence on subscription-truth writes', () => {
 		assert.deepStrictEqual(ran, ['open']);
 		fence.release(1);
 		assert.deepStrictEqual(ran, ['open', 'held']);
+	});
+
+	it('keeps a deferred action for a stall that ended with the reply queued', () => {
+		const clock = { now: 0 };
+		const { fence, posted } = fenceAt(clock);
+		const ran = [];
+		clock.now = RESUME_FENCE_GAP_MS;
+		fence.fenced();
+		fence.afterBarrier(() => ran.push('held'));
+		clock.now += RESUME_FENCE_GAP_MS;
+		fence.release(1);
+		assert.deepStrictEqual(ran, []);
+		assert.strictEqual(posted.length, 2);
+		fence.release(2);
+		assert.deepStrictEqual(ran, ['held']);
 	});
 
 	it('runs a deferred action when an unanswered barrier lifts', () => {
