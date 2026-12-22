@@ -15,6 +15,7 @@ import {
 	WORKER_SILENCE_THRESHOLD_MS,
 } from '#src/pro/replication/replicationWorkers';
 import { setActiveWorkerPools } from '#src/server/threads/workerPools';
+import { answerResumeBarrier } from '#src/pro/replication/resumeFence';
 import {
 	confirmSilentWorkers,
 	createPlacementPool,
@@ -206,6 +207,50 @@ describe('a silent owner on the dedicated replication pool (replication.threads)
 		const pool = poolMinusSilent(liveWorkers, confirmed);
 		assert.deepStrictEqual(pool, [sole]);
 		assert.strictEqual(isSuppressedSilentReDrive(sole, confirmed, pool), true);
+	});
+});
+
+describe('a worker answering its resume barrier', () => {
+	// The sole worker is confirmed silent and kept (nowhere to move to), then resumes and is answered. A sibling
+	// that joins before the next tick must not leave it excluded on that earlier confirmation: the pool would
+	// then retire it behind the reply, after its fence lifted.
+	it('leaves the confirmed set before the reply, so a membership change before the next tick still places on it', () => {
+		const resumed = { ...silent(1), postMessage: () => replies.push(tracking.confirmed().slice()) };
+		const sibling = reporting(2);
+		const replies = [];
+		const tracking = createSilenceTracker();
+		tracking.update([resumed], NOW, true);
+		tracking.update([resumed], NOW + 5_000, true);
+		assert.deepStrictEqual(tracking.confirmed(), [resumed]);
+		const members = [resumed];
+		let membership = 0;
+		const read = createPlacementPool({
+			membership: () => membership,
+			pools: () => [],
+			confirmed: () => tracking.confirmed(),
+			members: () => members.slice(),
+		});
+		assert.deepStrictEqual(read(), [resumed], 'kept while it is the only worker');
+		answerResumeBarrier({ id: 1 }, resumed, (worker) => tracking.forget(worker));
+		assert.deepStrictEqual(replies, [[]], 'forgotten before the reply was posted');
+		members.push(sibling);
+		membership++;
+		assert.deepStrictEqual(read(), [resumed, sibling]);
+	});
+
+	it('restarts its two-tick count, so one later silent reading does not confirm it again', () => {
+		const worker = silent(1);
+		const tracking = createSilenceTracker();
+		tracking.update([worker], NOW, true);
+		tracking.forget(worker);
+		tracking.update([worker], NOW + 5_000, true);
+		assert.deepStrictEqual(tracking.confirmed(), []);
+	});
+
+	it('stamps a worker that has not sent its first resource report', () => {
+		const fresh = { ...unreported(1, WORKER_SILENCE_THRESHOLD_MS), postMessage() {} };
+		answerResumeBarrier({ id: 1 }, fresh, () => {});
+		assert.ok(fresh.resources.receivedAtMonotonic > 0);
 	});
 });
 

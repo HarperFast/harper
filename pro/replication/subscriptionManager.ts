@@ -26,7 +26,7 @@ import {
 } from './replicationWorkers.ts';
 import { activeWorkerPools, isWorkerPoolActive } from '../../server/threads/workerPools.ts';
 import { setSessionHolderReader } from './recordLockRpc.ts';
-import './resumeFence.ts'; // registers the main thread's resume-barrier responder
+import { onWorkerResumed } from './resumeFence.ts';
 import { lastTimeInAuditStore } from '../../resources/nodeIdMapping.ts';
 import {
 	markOwnOriginRecoveryFailed,
@@ -306,6 +306,15 @@ export function createSilenceTracker(isSilent: (worker: any, now: number) => boo
 	let confirmed: any[] = [];
 	return {
 		confirmed: () => confirmed,
+		/**
+		 * A worker answered its resume barrier, so its loop is turning: drop it from both readings at once rather
+		 * than on the next tick. A new array, so placementPool sees the change.
+		 */
+		forget(worker: any): void {
+			if (confirmed.includes(worker)) confirmed = confirmed.filter((candidate) => candidate !== worker);
+			if (previouslySilent.includes(worker))
+				previouslySilent = previouslySilent.filter((candidate) => candidate !== worker);
+		},
 		update(liveWorkers: any[], now: number, onCadence: boolean): any[] {
 			// Only the interval timer advances the two-tick confirmation and its trust clock: two worker exits handled
 			// off cadence before queued reports drain must not confirm healthy workers silent (harper#4923).
@@ -325,6 +334,7 @@ export function createSilenceTracker(isSilent: (worker: any, now: number) => boo
 	};
 }
 const silenceTracking = createSilenceTracker();
+onWorkerResumed((worker) => silenceTracking.forget(worker));
 
 // At most one recycle per this window: a replacement that wedges the same way again (a deterministic native
 // hang) must not churn threads, each of which may never exit.

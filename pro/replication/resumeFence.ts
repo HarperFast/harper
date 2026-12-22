@@ -17,7 +17,8 @@ import * as logger from '../../utility/logging/harper_logger.js';
  * trip to the main thread completes. The request goes up `parentPort` and the reply comes back down the same
  * channel the main thread posted the retirement on, after it, so once the reply arrives every retirement
  * posted while the worker was stalled has run and cleared its session's marker. The main thread counts the
- * request as the worker's report before replying, so no later reconcile relocates it on the stale age.
+ * request as the worker's report, and drops it from the confirmed-silent set, before replying, so no later
+ * placement relocates it on the stale age.
  *
  * A held up-write (CONNECTED, liveness) is dropped; the next pong restores it. A held close is deferred to the
  * release (`afterResumeBarrier`) and applied only if its session still owns the subscription then.
@@ -144,17 +145,28 @@ export function afterResumeBarrier(action: () => void): void {
 	else action();
 }
 
+let workerResumed: ((worker: unknown) => void) | undefined;
+
+/** Main thread: `listener` runs with the worker before each barrier reply (the reconcile's silence tracking). */
+export function onWorkerResumed(listener: (worker: unknown) => void): void {
+	workerResumed = listener;
+}
+
 /**
  * Main thread: answers a worker's resume barrier down the channel its retirements were posted on. The request
- * proves the worker's loop is turning, so it is recorded as a report first: a reconcile after this reply then
- * reads a fresh age rather than the stall's, and cannot post a retirement the reply did not precede.
+ * proves the worker's loop is turning, so it is recorded as a report first, and the worker leaves the confirmed
+ * silent set: a placement after this reply then neither reads the stall's age nor excludes it on an earlier
+ * confirmation, so it cannot post a retirement the reply did not precede.
  */
 export function answerResumeBarrier(
 	message: { id: number },
-	port: { postMessage(message: unknown): void; resources?: { receivedAtMonotonic?: number } }
+	port: { postMessage(message: unknown): void; resources?: { receivedAtMonotonic?: number } },
+	resumed = workerResumed
 ) {
 	if (!port) return;
-	if (port.resources) port.resources.receivedAtMonotonic = performance.now();
+	// A worker that has not sent its first resource report yet would otherwise keep its start time as its age.
+	(port.resources ??= {}).receivedAtMonotonic = performance.now();
+	resumed?.(port);
 	try {
 		port.postMessage({ type: RESUME_BARRIER_MESSAGE, id: message.id });
 	} catch (error) {
