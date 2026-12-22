@@ -406,7 +406,7 @@ export async function refreshOperationToken(tokenObj: TokenObject): Promise<JWTT
  * to this token — nothing here re-checks that.
  */
 export async function createOperationToken(
-	user: { username: string; super_user: boolean; operations?: string[]; createdTime?: number },
+	user: { username: string; super_user: boolean; operations?: string[]; issuedAt?: number },
 	expiresIn: StringValue,
 	deploySource?: Record<string, unknown>
 ): Promise<string> {
@@ -414,7 +414,7 @@ export async function createOperationToken(
 	const payload: { username: string; super_user: boolean; operations?: string[]; [ISSUED_MS_CLAIM]: number } = {
 		username: user.username,
 		super_user: user.super_user,
-		[ISSUED_MS_CLAIM]: Math.max(Date.now(), user.createdTime ?? 0),
+		[ISSUED_MS_CLAIM]: user.issuedAt ?? Date.now(),
 	};
 	if (deploySource) payload[DEPLOY_SOURCE_CLAIM] = deploySource;
 	// A narrowing scope, never a grant: verifyPerms intersects it with the user's role. An empty scope
@@ -437,7 +437,7 @@ export async function createOperationToken(
 	);
 }
 
-/** Whether a token was issued before its user's record was created (security/DESIGN.md, harper#1564). */
+/** Whether a token was issued before its user's record was created (security/DESIGN.md). */
 function issuedBeforeUser(token: JwtPayload, user: User): boolean {
 	const createdTime = userRecordCreatedTime(user);
 	if (createdTime === undefined) return false;

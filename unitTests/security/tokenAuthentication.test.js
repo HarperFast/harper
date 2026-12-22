@@ -1138,7 +1138,6 @@ describe('test validateRefreshToken function', () => {
 
 		const validate_user_stub = sandbox.stub(user, 'findAndValidateUser').callsFake(async (u, _pw) => ({ username: u }));
 
-		// records first: a token minted before its record is refused
 		await testUtils.seedUsers(
 			new Map([
 				['HDB_ADMIN', { username: 'HDB_ADMIN', active: true }],
@@ -1291,7 +1290,6 @@ describe('test refreshOperationToken function', () => {
 
 		let validate_user_stub = sandbox.stub(user, 'findAndValidateUser').callsFake(async (u, _pw) => ({ username: u }));
 
-		// records first: a token minted before its record is refused
 		await testUtils.seedUsers(
 			new Map([
 				['HDB_ADMIN', { username: 'HDB_ADMIN', active: true, role: { permission: { super_user: true } } }],

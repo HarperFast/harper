@@ -691,7 +691,7 @@ interface SessionState {
 	publishAfterWrite?: boolean;
 	/** For the next update, from a login: the user it signs in, not yet `request.user`. */
 	signingIn?: any;
-	/** The session row the request's cookie named, unless it was refused. */
+	/** The user and sign-in of the session row as last committed in this request; none for a refused cookie. */
 	storedSession?: any;
 }
 
@@ -769,7 +769,7 @@ function updateSession(this: SessionState, updatedSession) {
 	}
 	if (updatedSession.user != null)
 		updatedSession.signedInAt = signInTimeOf(this.storedSession, updatedSession, signingIn, request.user);
-	this.storedSession = updatedSession;
+	const committed = { user: updatedSession.user, signedInAt: updatedSession.signedInAt };
 	// trust in the transport must not become a cookie that works from anywhere else
 	const actingUser = signingIn ?? request.user;
 	if (
@@ -797,6 +797,10 @@ function updateSession(this: SessionState, updatedSession) {
 			if (signsOut) this.providerExpiresAt = undefined;
 		});
 	} else written = sessions.put(updatedSession, { expiresAt });
+	written = Promise.resolve(written).then((result) => {
+		this.storedSession = committed;
+		return result;
+	});
 	return publishAfterWrite ? Promise.resolve(written).then(publish) : written;
 }
 
@@ -833,31 +837,35 @@ async function startProviderSession(this: SessionState, user: ProviderPrincipal)
 	return identityPrincipal;
 }
 
+const validTime = (time: unknown): number | undefined =>
+	typeof time === 'number' && Number.isFinite(time) && time > 0 ? time : undefined;
+
+/** When a session row last stored a sign-in: its own `signedInAt`, else (an earlier release's row) its last write. */
+function storedSignInTime(session): number | undefined {
+	return validTime(session?.signedInAt) ?? validTime(session?.getUpdatedTime?.());
+}
+
 /**
  * The `signedInAt` a session write stores. Only a login dates a sign-in by what it supplies; any other write to the same
- * user keeps the earliest date, so rewriting an earlier user's row cannot date it after a recreated user's record.
+ * user keeps the stored date, and a new user gets the current time, so no write can date an earlier user's row after a
+ * recreated user's record.
  */
 function signInTimeOf(stored, updated, signingIn, requestUser): number {
-	const supplied = Number.isFinite(updated.signedInAt) ? updated.signedInAt : undefined;
+	const supplied = validTime(updated.signedInAt);
 	if (signingIn && supplied !== undefined) return supplied;
+	const storedAt = stored?.user === updated.user ? storedSignInTime(stored) : undefined;
+	if (storedAt !== undefined) return storedAt;
 	const actingUser = signingIn ?? requestUser;
-	if (stored?.user === updated.user) {
-		const storedAt = Number.isFinite(stored.signedInAt) ? stored.signedInAt : stored.getUpdatedTime?.();
-		if (Number.isFinite(storedAt)) return supplied === undefined ? storedAt : Math.min(supplied, storedAt);
-	}
-	if (supplied !== undefined) return supplied;
 	const created = actingUser?.username === updated.user ? userRecordCreatedTime(actingUser) : undefined;
 	return Math.max(Date.now(), created ?? 0);
 }
 
-/** Whether a session was signed in before its user's record was created (security/DESIGN.md, harper#1564). */
+/** Whether a session was signed in before its user's record was created (security/DESIGN.md). */
 function signedInBeforeUser(session, user: User | undefined): boolean {
 	const createdTime = userRecordCreatedTime(user);
 	if (createdTime === undefined) return false;
-	if (typeof session.signedInAt === 'number') return session.signedInAt < createdTime;
-	// stored before sessions recorded a sign-in: its last write is no earlier than it
-	const writtenAt = session.getUpdatedTime?.();
-	return typeof writtenAt === 'number' && writtenAt > 0 && writtenAt < createdTime;
+	const signedInAt = storedSignInTime(session);
+	return signedInAt !== undefined && signedInAt < createdTime;
 }
 
 function clearSessionValues(session) {
