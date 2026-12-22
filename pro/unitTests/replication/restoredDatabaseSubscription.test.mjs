@@ -22,6 +22,8 @@ import { retireClosedSubscriptionsOnSchemaEvents, setReplicator } from '#src/pro
 const SUBSCRIPTION_REQUEST = 129;
 const NODE_NAME = 140;
 const SEQUENCE_ID_UPDATE = 143;
+const GET_RECORD = 133;
+const GET_RECORD_RESPONSE = 134;
 
 class Socket extends EventEmitter {
 	readyState = 1;
@@ -230,6 +232,25 @@ describe('replication subscription across an online restore', function () {
 
 		await until(() => socket.closedWith, 'the session to close');
 		assert.match(socket.closedWith.reason, /was retired/);
+	});
+
+	it('binds the audit store of the queue a session without stores waited for', async () => {
+		const database = 'subscriptionFirstStores';
+		const placeholder = createPendingDatabaseSubscription(database, databaseSubscriptions);
+		socket = connectPeer(database);
+		await until(() => socket.sent.some((frame) => frame[0] === NODE_NAME), 'handshake');
+		expirePendingDatabaseSubscription(database, placeholder, databaseSubscriptions);
+
+		socket.emit('message', encode([SEQUENCE_ID_UPDATE, 1000]));
+		socket.emit('message', encode([GET_RECORD, 7, 1, 'missing', 'Rows']));
+		await until(() => databaseSubscriptions.get(database)?.then, 'the frame waits for the registration');
+		setReplicator(database, declare(database, 'Rows'), {});
+
+		await until(
+			() => socket.closedWith || socket.sent.some((frame) => frame[0] === GET_RECORD_RESPONSE),
+			'the next frame is processed'
+		);
+		assert.strictEqual(socket.closedWith, undefined, `the peer was closed: ${JSON.stringify(socket.closedWith)}`);
 	});
 
 	it('closes a session whose first subscription resolves to a queue that has already closed', async () => {

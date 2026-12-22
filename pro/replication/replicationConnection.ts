@@ -8577,9 +8577,12 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 		if (subscription.then) return true;
 		if (closeIfQueueRetired(true)) return false;
 		const held = resolveDatabaseStores(undefined, tables);
-		if (!databaseSubscriptionClosed(held) && !databaseSubscriptionClosed({ auditStore })) return true;
-		closeForRetiredQueue();
-		return false;
+		if (databaseSubscriptionClosed(held) || databaseSubscriptionClosed({ auditStore })) {
+			closeForRetiredQueue();
+			return false;
+		}
+		auditStore ??= subscription.auditStore;
+		return true;
 	}
 	let closedForRetiredQueue = false;
 	function closeIfQueueRetired(checkStores = false): boolean {
