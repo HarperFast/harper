@@ -248,6 +248,7 @@ describeUnlessLmdb('restore_backup on_restart', function () {
 		renameSync(root, target);
 		symlinkSync(target, root, 'junction');
 		return () => {
+			if (!lstatSync(root).isSymbolicLink()) return;
 			unlinkSync(root);
 			renameSync(target, root);
 		};
@@ -1146,22 +1147,24 @@ describeUnlessLmdb('restore_backup on_restart', function () {
 			const unlink = linkBlobRoot(fixture.name);
 			const root = getBlobPathsForDatabaseName(fixture.name)[0];
 
-			await boot(fixture.name);
+			try {
+				await boot(fixture.name);
 
-			const terminal = receiptOf(fixture.dir);
-			assert.strictEqual(terminal.state, 'terminal', 'another boot over the same link would refuse it again');
-			assert.strictEqual(terminal.attempts, 1);
-			assert.match(terminal.last_error, /blob path .* is a symbolic link .*replaced nothing.*resume=true/);
-			assert.strictEqual(restoreMarkerPresent(fixture.dir), false, 'nothing was replaced');
-			assert.ok(lstatSync(root).isSymbolicLink(), 'the link is still there');
-			assert.deepStrictEqual(
-				(await listBackupsInDir(fixture.backupDir)).map((backup) => backup.backupId),
-				fixture.backupIds,
-				'no rollback copy was taken'
-			);
-			assert.strictEqual((await job(jobId)).status, JOB_STATUS_ENUM.ERROR);
-
-			unlink();
+				const terminal = receiptOf(fixture.dir);
+				assert.strictEqual(terminal.state, 'terminal', 'another boot over the same link would refuse it again');
+				assert.strictEqual(terminal.attempts, 1);
+				assert.match(terminal.last_error, /blob path .* is a symbolic link .*replaced nothing.*resume=true/);
+				assert.strictEqual(restoreMarkerPresent(fixture.dir), false, 'nothing was replaced');
+				assert.ok(lstatSync(root).isSymbolicLink(), 'the link is still there');
+				assert.deepStrictEqual(
+					(await listBackupsInDir(fixture.backupDir)).map((backup) => backup.backupId),
+					fixture.backupIds,
+					'no rollback copy was taken'
+				);
+				assert.strictEqual((await job(jobId)).status, JOB_STATUS_ENUM.ERROR);
+			} finally {
+				unlink();
+			}
 			const resumed = await requestRestore(fixture.name, { resume: true });
 			await boot(fixture.name);
 			assert.strictEqual((await job(resumed.jobId)).status, JOB_STATUS_ENUM.COMPLETE);

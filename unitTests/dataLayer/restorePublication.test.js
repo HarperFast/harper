@@ -840,13 +840,21 @@ describeUnlessLmdb('restore publication', function () {
 			};
 		}
 
-		/**
-		 * Leaves a junction on Windows, which needs no privilege. A database directory's target goes outside
-		 * the storage path, which a rescan would otherwise load as a second database.
-		 */
-		function linkInPlace(path, target = `${path}-elsewhere`) {
+		const undoLinks = [];
+		afterEach(async function () {
+			while (undoLinks.length > 0) await undoLinks.pop()();
+		});
+
+		/** Leaves a junction on Windows, which needs no privilege. */
+		function linkInPlace(path, target = `${path}-elsewhere`, { database } = {}) {
 			renameSync(path, target);
 			symlinkSync(target, path, 'junction');
+			undoLinks.push(async () => {
+				if (database) await closeDatabase(database);
+				if (lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink()) unlinkSync(path);
+				if (existsSync(target) && !existsSync(path)) renameSync(target, path);
+				else rmSync(target, { recursive: true, force: true });
+			});
 			return target;
 		}
 
@@ -859,6 +867,7 @@ describeUnlessLmdb('restore publication', function () {
 			return files;
 		}
 
+		/** Outside the storage path, where a rescan would load it as a second database. */
 		const outsideStoragePath = (fixture) => join(fixture.dir, '..', '..', `linked-${fixture.name}`);
 
 		function restoreAs(route, fixture, options = {}) {
@@ -952,7 +961,6 @@ describeUnlessLmdb('restore publication', function () {
 			} finally {
 				env.setProperty(CONFIG_PARAMS.STORAGE_BLOBPATHS, configured);
 				rmSync(secondPath, { recursive: true, force: true });
-				rmSync(`${secondPath}-elsewhere`, { recursive: true, force: true });
 			}
 			assertNothingClaimed(fixture);
 		});
@@ -972,32 +980,28 @@ describeUnlessLmdb('restore publication', function () {
 		it('restores into the target of a live link at the database directory, keeping the link', async function () {
 			const fixture = await unflushedDatabase();
 			await closeDatabase(fixture.name);
-			const target = linkInPlace(fixture.dir, outsideStoragePath(fixture));
+			const target = linkInPlace(fixture.dir, outsideStoragePath(fixture), { database: fixture.name });
 
 			await restoreAs('offline', fixture);
 			assert.ok(lstatSync(fixture.dir).isSymbolicLink());
 			assert.ok(existsSync(join(target, 'CURRENT')));
 			assert.deepStrictEqual(await snapshot(loadedItems(fixture.name)), fixture.backedUp);
-			// the per-file teardown drops what is under the storage path, which a link would leave dangling
-			await closeDatabase(fixture.name);
-			unlinkSync(fixture.dir);
-			renameSync(target, fixture.dir);
 		});
 
 		it('refuses a dangling link at the database directory before marking it, where the restore failed blocked', async function () {
 			const fixture = await unflushedDatabase();
 			await closeDatabase(fixture.name);
-			const target = linkInPlace(fixture.dir, outsideStoragePath(fixture));
+			const target = linkInPlace(fixture.dir, outsideStoragePath(fixture), { database: fixture.name });
 			const kept = `${target}-kept`;
 			renameSync(target, kept);
+			undoLinks.push(() => existsSync(kept) && renameSync(kept, target));
 
 			await assert.rejects(
 				restoreAs('offline', fixture),
 				linkRefusal(/database directory .* is a symbolic link to ".*linked-[^"]*", which does not exist/)
 			);
 			assertNothingClaimed(fixture);
-			unlinkSync(fixture.dir);
-			renameSync(kept, fixture.dir);
+			renameSync(kept, target);
 			assert.deepStrictEqual(await snapshot(loadedItems(fixture.name)), fixture.live);
 		});
 	});
