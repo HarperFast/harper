@@ -15,8 +15,10 @@ const {
 	renameSync,
 	rmSync,
 	statSync,
+	utimesSync,
 	writeFileSync,
 } = require('node:fs');
+const { setTimeout: delay } = require('node:timers/promises');
 const { tmpdir } = require('node:os');
 const { basename, dirname, join, relative } = require('node:path');
 const { Readable } = require('node:stream');
@@ -856,7 +858,10 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 			payload.requestContentLength = 2 ** 60;
 			await assert.rejects(
 				restoreBackupFromUpload({ ...SU, database: fixture.name, payload }, () => assert.fail('nothing is queued')),
-				(error) => error.statusCode === 507 && /more than the \d+ this restore may use/.test(error.message)
+				(error) =>
+					error.statusCode === 507 &&
+					/more than the \d+ this restore may use/.test(error.message) &&
+					/includes the tar and upload framing/.test(error.message)
 			);
 			assert.strictEqual(payload.readableDidRead, false, 'not a byte of it was read');
 			await refusedUploadRemoved(fixture.name);
@@ -992,6 +997,57 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 			} finally {
 				rmSync(quotaReport, { force: true });
 				rmSync(charge, { force: true });
+				for (const area of stagingLeft(fixture.name)) rmSync(area, { recursive: true, force: true });
+			}
+		});
+
+		it('bounds a blob root inside the quota root by the quota when the database directory outside it shares its device', async function () {
+			const fixture = await seededDatabase({ flushed: false });
+			const rootPath = env.get('rootPath');
+			const outside = mkdtempSync(join(dirname(rootPath), 'harper.unit-test.outside-root-'));
+			const quotaReport = join(rootPath, 'quota-status.json');
+			const stage = () =>
+				stageArchive(Readable.from([fixture.archive]), {
+					databaseName: fixture.name,
+					databaseDir: join(outside, fixture.name),
+					blobRoots: getBlobPathsForDatabaseName(fixture.name),
+					acceptIncompatible: false,
+					restoredFrom: 'upload',
+				});
+			const clear = (staged) => removeStagingArea(stagedAreas(staged.record));
+			try {
+				const first = await stage();
+				await clear(first);
+				const { quota_bytes, payload_bytes } = first.record.archive;
+				assert.strictEqual(
+					statSync(first.record.parts[0].staged, { throwIfNoEntry: false }),
+					undefined,
+					'precondition: removed'
+				);
+				assert.strictEqual(
+					statSync(outside).dev,
+					statSync(getBlobPathsForDatabaseName(fixture.name)[0]).dev,
+					'precondition: one device'
+				);
+				const quotaBytes = 64 * 1024 ** 3;
+				const report = (room) =>
+					writeFileSync(
+						quotaReport,
+						JSON.stringify({
+							usedBytes: quotaBytes - Math.floor(quotaBytes * 0.05) - room,
+							quotaBytes,
+							updatedAt: Date.now(),
+						})
+					);
+				// the device has room for the whole archive; the quota has room for less than its blobs
+				report(Math.floor(quota_bytes / 2));
+				await assert.rejects(stage(), (error) => error.statusCode === 507);
+				// room for the blobs alone admits it: the engine part outside the root takes nothing from the quota
+				report(quota_bytes + Math.floor((payload_bytes - quota_bytes) / 2));
+				await clear(await stage());
+			} finally {
+				rmSync(quotaReport, { force: true });
+				rmSync(outside, { recursive: true, force: true });
 				for (const area of stagingLeft(fixture.name)) rmSync(area, { recursive: true, force: true });
 			}
 		});
@@ -1176,6 +1232,164 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 				rmSync(charge, { force: true });
 				for (const area of stagingLeft(fixture.name)) rmSync(area, { recursive: true, force: true });
 			}
+		});
+
+		describe('what a quota report could not have seen (harper#5605)', function () {
+			let fixture, quotaReport, report;
+			const stage = (input = fixture.archive) =>
+				stageArchive(Readable.from(Buffer.isBuffer(input) ? [input] : input), {
+					databaseName: fixture.name,
+					databaseDir: fixture.dir,
+					blobRoots: getBlobPathsForDatabaseName(fixture.name),
+					acceptIncompatible: false,
+					restoredFrom: 'upload',
+				});
+			/** Room for one extraction and a half under the quota, by a report stamped at `updatedAt`. */
+			async function roomForOneAndAHalf() {
+				fixture = await seededDatabase({ gzip: false, flushed: false });
+				const staged = await stage();
+				await removeStagingArea(stagedAreas(staged.record));
+				const payload = staged.record.archive.payload_bytes;
+				assert.strictEqual(staged.record.archive.quota_bytes, payload, 'precondition: all of it under the root');
+				quotaReport = join(env.get('rootPath'), 'quota-status.json');
+				const quotaBytes = 64 * 1024 ** 3;
+				const usedBytes = quotaBytes - Math.floor(quotaBytes * 0.05) - Math.floor(payload * 1.5);
+				report = (updatedAt, fields = {}) =>
+					writeFileSync(quotaReport, JSON.stringify({ usedBytes, quotaBytes, updatedAt, ...fields }));
+				return payload;
+			}
+			async function admitted() {
+				const staged = await stage();
+				await removeStagingArea(stagedAreas(staged.record));
+			}
+			afterEach(function () {
+				if (quotaReport) rmSync(quotaReport, { force: true });
+				if (fixture) for (const area of stagingLeft(fixture.name)) rmSync(area, { recursive: true, force: true });
+			});
+
+			it('samples, while it extracts, the bytes under the quota root whose writes have completed', async function () {
+				fixture = await seededDatabase({ gzip: false, flushed: false });
+				const half = Math.floor(fixture.archive.length / 2);
+				async function* paused() {
+					yield fixture.archive.subarray(0, half);
+					// models elapsed time: samples are taken once a second
+					await delay(2500);
+					yield fixture.archive.subarray(half);
+				}
+				const { record } = await stage(paused());
+				const samples = record.quota_written;
+				assert.ok(Array.isArray(samples) && samples.length > 0, JSON.stringify(record));
+				for (let i = 1; i < samples.length; i++) {
+					assert.ok(samples[i][0] >= samples[i - 1][0] && samples[i][1] > samples[i - 1][1], JSON.stringify(samples));
+				}
+				assert.ok(
+					samples.some(([at, bytes]) => at < record.created_at && bytes > 0 && bytes < record.archive.quota_bytes),
+					`a sample taken in the pause: ${JSON.stringify(samples)} of ${record.archive.quota_bytes}`
+				);
+			});
+
+			it('charges an archive a report measured partway through only for what it wrote after', async function () {
+				const quotaBytes = await roomForOneAndAHalf();
+				const { stagingDir } = await stage();
+				const file = join(stagingDir, 'staged.json');
+				const sampled = (samples) => {
+					const record = JSON.parse(readFileSync(file, 'utf8'));
+					writeFileSync(file, JSON.stringify({ ...record, quota_written: samples, created_at: Date.now() }));
+				};
+				// measured QUOTA_REPORT_LAG_MS ago at the earliest, before the archive was finished
+				report(Date.now());
+				sampled([]);
+				await assert.rejects(stage(), (error) => error.statusCode === 507);
+				// all but 1000 bytes were written before the report measured
+				sampled([
+					[Date.now() - QUOTA_REPORT_LAG_MS - 60000, 10],
+					[Date.now() - QUOTA_REPORT_LAG_MS - 1000, quotaBytes - 1000],
+				]);
+				await admitted();
+				// a sample taken after the measurement says nothing about what it counted
+				sampled([[Date.now() - QUOTA_REPORT_LAG_MS + 30000, quotaBytes - 1000]]);
+				await assert.rejects(stage(), (error) => error.statusCode === 507);
+				// unless host-manager says it measured later than its lag allows for
+				report(Date.now(), { measuredAt: Date.now() - 10000 });
+				sampled([[Date.now() - 20000, quotaBytes - 1000]]);
+				await admitted();
+				// a measurement it stamps later than its report is not one
+				report(Date.now() - 60000, { measuredAt: Date.now() });
+				await assert.rejects(stage(), (error) => error.statusCode === 507);
+				report(Date.now());
+				// nor does one that is not a sample
+				sampled([[Date.now() - QUOTA_REPORT_LAG_MS - 1000, 'all of it']]);
+				await assert.rejects(stage(), (error) => error.statusCode === 507);
+				// a charge an installed archive keeps is judged by the same samples
+				sampled([[Date.now() - QUOTA_REPORT_LAG_MS - 1000, quotaBytes - 1000]]);
+				const charge = join(stagingDir, '..', '..', `${basename(stagingDir)}.charge`);
+				renameSync(file, charge);
+				try {
+					await admitted();
+					const record = JSON.parse(readFileSync(charge, 'utf8'));
+					writeFileSync(charge, JSON.stringify({ ...record, quota_written: [] }));
+					await assert.rejects(stage(), (error) => error.statusCode === 507);
+				} finally {
+					rmSync(charge, { force: true });
+				}
+			});
+
+			it('keeps an installed archive’s charge while the quota report on disk is not one it can trust', async function () {
+				await roomForOneAndAHalf();
+				const name = `${fixture.name}_installed`;
+				databases.push(name);
+				const metaDir = join(fixture.dir, '..', RESTORE_META_DIR);
+				const charges = () => readdirSync(metaDir).filter((entry) => entry.endsWith('.charge'));
+				const earlier = charges();
+				// stamped in the future, so it says nothing about when usage was measured
+				report(Date.now() + 10 * 60000);
+				try {
+					await uploadAndRun(name, fixture.archive);
+					assert.strictEqual(charges().filter((entry) => !earlier.includes(entry)).length, 1);
+					// a fresh report that measured before the install does not count it
+					report(Date.now());
+					await assert.rejects(stage(), (error) => error.statusCode === 507);
+				} finally {
+					for (const entry of charges()) if (!earlier.includes(entry)) rmSync(join(metaDir, entry), { force: true });
+				}
+			});
+
+			it('charges an area left without its record for the files written since the report, until it is removed', async function () {
+				await roomForOneAndAHalf();
+				const { stagingDir, record } = await stage();
+				const areas = stagedAreas(record);
+				// as a removal that took the record and then failed
+				rmSync(join(stagingDir, 'staged.json'));
+				report(Date.now() - 1000);
+				await assert.rejects(stage(), (error) => error.statusCode === 507);
+				// a report that measured well after the files were last written counted them
+				const measuredAt = Date.now() - 1000 - QUOTA_REPORT_LAG_MS;
+				const before = new Date(measuredAt - 5 * 60000);
+				for (const area of areas) for (const path of filesUnder(area, () => true)) utimesSync(path, before, before);
+				await admitted();
+				// one file written since is charged again, and alone
+				const [newest] = filesUnder(areas[0], () => true);
+				writeFileSync(newest, randomBytes(record.archive.payload_bytes));
+				await assert.rejects(stage(), (error) => error.statusCode === 507);
+				// as is one written just before the measurement, whose blocks may have been allocated after it
+				const justBefore = new Date(measuredAt - 5000);
+				utimesSync(newest, justBefore, justBefore);
+				await assert.rejects(stage(), (error) => error.statusCode === 507);
+				// nor is a directory of it that cannot be read an empty one
+				if (process.platform !== 'win32' && process.getuid() !== 0) {
+					utimesSync(newest, before, before);
+					await admitted();
+					const engine = record.parts[0].staged;
+					require('node:fs').chmodSync(engine, 0o000);
+					try {
+						await assert.rejects(stage(), (error) => error.statusCode === 503 && error.message.includes(engine));
+					} finally {
+						require('node:fs').chmodSync(engine, 0o700);
+					}
+				}
+				for (const area of areas) rmSync(area, { recursive: true, force: true });
+				await admitted();
+			});
 		});
 
 		it('refuses a second upload while one is being extracted, before reading it', async function () {

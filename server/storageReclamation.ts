@@ -29,6 +29,8 @@ export type QuotaStatusData = {
 	usedBytes: number;
 	quotaBytes?: number;
 	updatedAt: number;
+	/** When host-manager measured `usedBytes`, at the earliest; older writers omit it. */
+	measuredAt?: number;
 };
 
 /**
@@ -85,6 +87,13 @@ function isValidQuotaStatus(status: QuotaStatusData): boolean {
 		Number.isFinite(status.usedBytes) &&
 		status.usedBytes >= 0
 	);
+}
+
+/** Valid, and young enough to describe the quota now; a negative age (clock skew, a future `updatedAt`) is not fresh. */
+export function isFreshQuotaStatus(status: QuotaStatusData | null | undefined): status is QuotaStatusData {
+	if (!status || !isValidQuotaStatus(status)) return false;
+	const statusAge = Date.now() - status.updatedAt;
+	return statusAge >= 0 && statusAge < QUOTA_STATUS_MAX_AGE_MS;
 }
 
 /**
@@ -168,20 +177,15 @@ export type StorageSpaceStats = {
 /**
  * Get available/free/size storage stats for a path, preferring a fresh quota-status.json (see
  * getQuotaStatus) over statfs. statfs describes the filesystem, which is misleading whenever
- * the data directory is quota-limited on a larger shared volume (#1976).
+ * the data directory is quota-limited on a larger shared volume (#1976). A caller that needs the
+ * report these numbers came from passes it as `status`, read once; null means it found none.
  */
-export async function getStorageSpaceStats(path: string): Promise<StorageSpaceStats> {
+export async function getStorageSpaceStats(path: string, status?: QuotaStatusData | null): Promise<StorageSpaceStats> {
 	const rootPath = envMgr.get(CONFIG_PARAMS.ROOTPATH);
-	const status = await getQuotaStatus();
-	const statusAge = status ? Date.now() - status.updatedAt : undefined;
+	if (status === undefined) status = await getQuotaStatus();
 	if (
-		status &&
-		isValidQuotaStatus(status) &&
+		isFreshQuotaStatus(status) &&
 		rootPath &&
-		// A negative age (clock skew, or a corrupt/future updatedAt) is not "fresh" — treat it the
-		// same as stale rather than trusting quota data indefinitely.
-		statusAge >= 0 &&
-		statusAge < QUOTA_STATUS_MAX_AGE_MS &&
 		// Checked last: it's the only async/IO-bound condition, so short-circuit it behind the
 		// cheap synchronous checks above.
 		(await isPathWithinRoot(rootPath, path))

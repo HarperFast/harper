@@ -9,6 +9,7 @@ const { PassThrough, Readable, Writable } = require('node:stream');
 const { gzipSync } = require('node:zlib');
 const { pack } = require('tar-stream');
 const { extractArchiveStream } = require('#src/dataLayer/archiveExtraction');
+const { waitFor } = require('../waitFor.js');
 const { archiveRouter, createStagingAreas, mintStagingId, planStaging } = require('#src/dataLayer/archiveStaging');
 const {
 	ARCHIVE_MANIFEST_ENTRY,
@@ -520,6 +521,27 @@ describe('archive extraction from a stream', function () {
 			['volume a', 600],
 			['volume b', 600],
 		]);
+	});
+
+	it('reads as completed only the bytes whose writes have returned, partway through a file', async function () {
+		const big = 4 * 1024 ** 2;
+		const archive = await archiveOf([
+			{ name: 'CURRENT', body: 'c'.repeat(100) },
+			{ name: 'big.sst', body: Buffer.alloc(big, 7) },
+		]);
+		const bigData = archive.indexOf(Buffer.alloc(1024, 7));
+		const input = new PassThrough();
+		const progress = { archiveBytes: 0 };
+		const extraction = extract(input, { progress });
+		const device = String(require('node:fs').statSync(engine()).dev);
+		input.write(archive.subarray(0, bigData + big / 2));
+		await waitFor(() => progress.completed?.(device) > 100, { timeout: 10000 });
+		const partway = progress.completed(device);
+		assert.ok(partway < 100 + big / 2 + 1, `${partway} is no more than the bytes sent`);
+		input.end(archive.subarray(bigData + big / 2));
+		const result = await extraction;
+		assert.strictEqual(progress.completed(device), result.charged.get(device));
+		assert.strictEqual(progress.completed('another budget'), 0);
 	});
 
 	it('stops with 507 once a filesystem budget is spent', async function () {

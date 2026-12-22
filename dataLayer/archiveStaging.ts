@@ -20,7 +20,7 @@ import {
 	rmSync,
 	statSync,
 } from 'node:fs';
-import { readdir, readFile, stat, statfs } from 'node:fs/promises';
+import { lstat, readdir, readFile, stat, statfs } from 'node:fs/promises';
 import { basename, dirname, extname, join, relative, resolve, sep } from 'node:path';
 import { threadId } from 'node:worker_threads';
 import { ClientError, ServerError } from '../utility/errors/hdbError.ts';
@@ -33,8 +33,10 @@ import { processIncarnation } from '../server/threads/processIncarnation.ts';
 import {
 	getQuotaStatus,
 	getStorageSpaceStats,
+	isFreshQuotaStatus,
 	isWithinQuotaRoot,
 	QUOTA_STATUS_MAX_AGE_MS,
+	type QuotaStatusData,
 } from '../server/storageReclamation.ts';
 import { databaseRoots } from '../resources/databases.ts';
 import { getBlobPathsForDatabaseName, rimrafSteadily } from '../resources/blob.ts';
@@ -100,6 +102,8 @@ export interface StagedRecord {
 	parts: StagedPart[];
 	generation?: { id: string; epoch: number };
 	evidence?: Record<string, unknown>;
+	/** `[time, bytes]`: by that time, the writes of that many `quota_bytes` had returned (`sampleQuotaWrites`). */
+	quota_written?: [number, number][];
 	created_at: number;
 	proven_at?: number;
 }
@@ -306,11 +310,11 @@ export function stagedAreas(record: Pick<StagedRecord, 'parts'>): string[] {
 }
 
 /**
- * The bytes every archive extracted since the quota report measured usage (`quotaMeasuredAt`) wrote under
- * the quota's root, which the report cannot count; all of them when there is no report. One still staged is read from its `staged.json`, and
- * one installed from the same record where `keepInstalledCharge` moved it. An area with no
- * `staged.json` is still being written or was abandoned mid-extraction, and is skipped: sizing it would
- * mean walking it. A record that is there and cannot be read refuses the admission while it is young
+ * The bytes under the quota's root, written since the report measured usage (`measuredAt`), that it cannot
+ * count; all of them when there is no report. An archive is charged from its `staged.json`, or from the same
+ * record where `keepInstalledCharge` moved it, less what its samples show was written before the
+ * measurement. An archive with neither, left by a removal or extraction that failed, is charged by its
+ * files (`writtenSince`). A record that is there and cannot be read refuses the admission while it is young
  * enough to charge anything.
  */
 async function stagedSinceReport(measuredAt: number | undefined, plan: StagingPlan): Promise<number> {
@@ -319,6 +323,8 @@ async function stagedSinceReport(measuredAt: number | undefined, plan: StagingPl
 	);
 	// by staging id: an installed archive has its charge and its area until the area is removed
 	const charges = new Map<string, number>();
+	const recorded = new Set<string>();
+	const areasOf = new Map<string, string[]>();
 	const count = async (id: string, file: string) => {
 		if (id === plan.stagingId) return;
 		let text: string;
@@ -326,6 +332,7 @@ async function stagedSinceReport(measuredAt: number | undefined, plan: StagingPl
 			text = await readFile(file, 'utf8');
 		} catch (error: any) {
 			if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') return;
+			recorded.add(id);
 			let old = false;
 			try {
 				old = (await stat(file)).mtimeMs < oldestChargeThatMatters();
@@ -335,6 +342,7 @@ async function stagedSinceReport(measuredAt: number | undefined, plan: StagingPl
 			if (old) return;
 			throw unreadForQuota(file, error);
 		}
+		recorded.add(id);
 		let record: any;
 		try {
 			record = JSON.parse(text);
@@ -343,14 +351,16 @@ async function stagedSinceReport(measuredAt: number | undefined, plan: StagingPl
 		}
 		const bytes = record?.archive?.quota_bytes;
 		if (!Number.isFinite(bytes) || bytes <= 0) return;
-		if (Number.isFinite(measuredAt) && Number.isFinite(record.created_at) && record.created_at < measuredAt!) return;
-		charges.set(id, bytes);
+		if (measuredAt === undefined) charges.set(id, bytes);
+		else if (!(record.created_at < measuredAt)) charges.set(id, bytes - writtenBy(record, bytes, measuredAt));
 	};
 	for (const location of locations) {
 		for (const name of await listDirAsync(location)) {
 			if (!name.endsWith(STAGED_SUFFIX)) continue;
 			for (const id of await listDirAsync(join(location, name))) {
-				await count(id, join(location, name, id, STAGED_RECORD));
+				const area = join(location, name, id);
+				areasOf.set(id, [...(areasOf.get(id) ?? []), area]);
+				await count(id, join(area, STAGED_RECORD));
 			}
 		}
 	}
@@ -360,21 +370,108 @@ async function stagedSinceReport(measuredAt: number | undefined, plan: StagingPl
 			if (name.endsWith(CHARGE_SUFFIX)) await count(name.slice(0, -CHARGE_SUFFIX.length), join(location, name));
 		}
 	}
+	// one directory listed under two spellings of a root is walked once
+	const walked = new Set<string>();
+	for (const [id, areas] of areasOf) {
+		if (id === plan.stagingId || recorded.has(id)) continue;
+		let bytes = 0;
+		for (const area of areas) {
+			const identity = await directoryIdentity(area);
+			if (!identity || walked.has(identity) || !(await isWithinQuotaRoot(area))) continue;
+			walked.add(identity);
+			bytes += await writtenSince(area, measuredAt);
+		}
+		if (bytes > 0) charges.set(id, bytes);
+	}
 	let total = 0;
 	for (const bytes of charges.values()) total += bytes;
 	return total;
 }
 
+/** Of `quota_bytes`, what the record's samples show was written by `measuredAt`; 0 without a valid sample. */
+function writtenBy(record: any, quotaBytes: number, measuredAt: number): number {
+	let written = 0;
+	if (!Array.isArray(record.quota_written)) return written;
+	for (const sample of record.quota_written) {
+		if (!Array.isArray(sample)) continue;
+		const [at, bytes] = sample;
+		if (Number.isFinite(at) && at <= measuredAt && Number.isFinite(bytes) && bytes >= 0 && bytes <= quotaBytes)
+			written = Math.max(written, bytes);
+	}
+	return written;
+}
+
+/**
+ * A write stamps a file's time before its blocks are allocated, so a file last written up to this long
+ * before a report measured may hold bytes the report did not count.
+ */
+const WRITE_SETTLE_MS = 60 * 1000;
+
+/**
+ * The size of every file under `directory` last written since `measuredAt` (less the settle margin), which
+ * the report could not count; every file when there is none. A file written before then was counted, wherever
+ * it has moved since, since the quota counts the owner's files and a rename keeps the time; nothing Harper
+ * stages sets a file's time.
+ */
+async function writtenSince(directory: string, measuredAt: number | undefined): Promise<number> {
+	let bytes = 0;
+	for (const name of await listDirAsync(directory)) {
+		const path = join(directory, name);
+		let stats;
+		try {
+			stats = await lstat(path);
+		} catch (error: any) {
+			if (error?.code === 'ENOENT') continue;
+			throw unreadForQuota(path, error);
+		}
+		if (stats.isDirectory()) bytes += await writtenSince(path, measuredAt);
+		else if (stats.isFile() && !(stats.mtimeMs < measuredAt! - WRITE_SETTLE_MS)) bytes += stats.size;
+	}
+	return bytes;
+}
+
+async function directoryIdentity(path: string): Promise<string | undefined> {
+	try {
+		const stats = await lstat(path);
+		return stats.isDirectory() ? `${stats.dev}:${stats.ino}` : undefined;
+	} catch (error: any) {
+		if (error?.code === 'ENOENT') return undefined;
+		throw unreadForQuota(path, error);
+	}
+}
+
 /**
  * host-manager measures usage when its sweep starts and stamps `updatedAt` as it writes each instance's
- * report, which can be most of a sweep later, so a report counts only an archive this much older than it.
+ * report, which can be most of a sweep later, so without its `measuredAt` a report counts only an archive
+ * this much older than it.
  */
 export const QUOTA_REPORT_LAG_MS = 2 * 60 * 1000;
 
-/** When the quota report on disk measured usage, at the latest; undefined with none. */
-async function quotaMeasuredAt(): Promise<number | undefined> {
-	const updatedAt = (await getQuotaStatus())?.updatedAt;
-	return updatedAt === undefined ? undefined : updatedAt - QUOTA_REPORT_LAG_MS;
+/** When a fresh quota report measured usage, at the earliest; undefined without one. */
+function quotaMeasuredAt(status: QuotaStatusData | null | undefined): number | undefined {
+	if (!isFreshQuotaStatus(status)) return undefined;
+	const { measuredAt, updatedAt } = status;
+	return Number.isFinite(measuredAt) && measuredAt! <= updatedAt ? measuredAt : updatedAt - QUOTA_REPORT_LAG_MS;
+}
+
+const QUOTA_SAMPLE_INTERVAL_MS = 1000;
+
+/**
+ * Samples, once a second until stopped, how many bytes under the quota's root an extraction's writes have
+ * completed, for its record's `quota_written`: the samples a report still read could need, and the last one
+ * before them.
+ */
+export function sampleQuotaWrites(completed: () => number): { samples: [number, number][]; stop: () => void } {
+	const samples: [number, number][] = [];
+	const timer = setInterval(() => {
+		// read before the time it is stamped with, so the writes had returned by then
+		const bytes = completed();
+		const at = Date.now();
+		if (bytes > (samples.at(-1)?.[1] ?? 0)) samples.push([at, bytes]);
+		while (samples.length > 1 && samples[1][0] < oldestChargeThatMatters()) samples.shift();
+	}, QUOTA_SAMPLE_INTERVAL_MS);
+	timer.unref();
+	return { samples, stop: () => clearInterval(timer) };
 }
 
 /** Any report still read measured after an archive this old, so a charge that old charges nothing. */
@@ -450,18 +547,21 @@ function recordToCharge(stagingDir: string): StagedRecord | undefined {
 
 /**
  * Before a receipt's staged archive is removed. Where any part was installed, the payload is now live
- * data that no `staged.json` in an area counts, so while the quota report on disk predates the archive,
+ * data that no `staged.json` in an area counts, so unless a fresh quota report measured after the archive,
  * the record itself is moved beside the areas as its charge: a rename, which needs no space, to where
- * `stagedSinceReport` reads charges. Rejects when the record cannot be read or moved, and the caller
- * then leaves the area, whose record still charges.
+ * `stagedSinceReport` reads charges. A stale or malformed report keeps it too: the next one published may have
+ * measured before the archive. Rejects when the record cannot be read or moved, and the caller then leaves
+ * the area, whose record still charges.
  */
 export async function keepInstalledCharge(stagingDir: string): Promise<void> {
 	removeExpiredCharges(dirname(dirname(stagingDir)));
 	const record = recordToCharge(stagingDir);
 	if (!record || !hasInstalledPart(record)) return;
-	// no report, or one taken since: the next report read counts the archive itself
-	const measuredAt = await quotaMeasuredAt();
-	if (measuredAt === undefined || measuredAt > record.created_at) return;
+	const status = await getQuotaStatus();
+	// with no report at all, there is no quota to charge
+	if (!status) return;
+	const measuredAt = quotaMeasuredAt(status);
+	if (measuredAt !== undefined && measuredAt > record.created_at) return;
 	renameDurably(join(stagingDir, STAGED_RECORD), chargePath(stagingDir));
 }
 
@@ -512,10 +612,11 @@ function lessReserve(available: number, size: number): number {
 /**
  * One sample per filesystem, and one of the quota, when staging starts: what is free, less a reserve for
  * the databases it serves. Serialized extraction makes a statfs sample current; the quota sample is charged
- * with the archives staged since its report, whose time is read before the sample so it is no later.
+ * with what was written since the same report measured.
  */
 export async function stagingBudgets(plan: StagingPlan): Promise<StagingBudgets> {
-	const measuredAt = await quotaMeasuredAt();
+	const status = (await getQuotaStatus()) ?? null;
+	const measuredAt = quotaMeasuredAt(status);
 	const remaining = new Map<string, number>();
 	const keys = new Map<StagedPart, readonly string[]>();
 	for (const part of plan.parts) {
@@ -525,7 +626,7 @@ export async function stagingBudgets(plan: StagingPlan): Promise<StagingBudgets>
 			remaining.set(device, lessReserve(fs.bavail * fs.bsize, fs.blocks * fs.bsize));
 		}
 		// per part, not per device: a part inside the quota's root can share a device with one outside it
-		const { available, size, basis } = await getStorageSpaceStats(part.staged);
+		const { available, size, basis } = await getStorageSpaceStats(part.staged, status);
 		if (basis === 'quota') {
 			if (!(remaining.get(QUOTA_BUDGET)! < Infinity)) {
 				const charged = await stagedSinceReport(measuredAt, plan);
@@ -551,7 +652,7 @@ export function assertUploadFits(plan: StagingPlan, budgets: StagingBudgets, con
 	}
 	if (contentLength! > total) {
 		throw new ClientError(
-			`The archive is ${contentLength} bytes, more than the ${total} this restore may use beside database directory ${plan.parts[0].destination} and its blob roots`,
+			`The archive is ${contentLength} bytes as sent, more than the ${total} this restore may use beside database directory ${plan.parts[0].destination} and its blob roots. That length includes the tar and upload framing, so an uncompressed archive of many small files can be refused although its files fit; send it gzip-compressed, as get_backup makes it by default`,
 			HTTP_STATUS_CODES.INSUFFICIENT_STORAGE
 		);
 	}
