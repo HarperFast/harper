@@ -1667,7 +1667,9 @@ function runReclamation(): void {
 		} catch (error) {
 			// Reading shared state can fail on a closed store, and this is a timer callback: throwing
 			// here takes the worker down. A store that never reopens would retry forever, so an
-			// unreadable entry still ages out through the cap.
+			// unreadable entry still ages out through the cap. releaseReclaimClaim cannot throw here: it
+			// reaches shared state only through blobHoldState, which catches, and a claim was taken only
+			// after blobHoldState succeeded for this store, so the table is already cached in holdTables.
 			if (claimed) {
 				releaseReclaimClaim(storageInfo);
 				claimed = false;
