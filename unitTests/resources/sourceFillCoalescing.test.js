@@ -619,10 +619,10 @@ describe('Concurrent source misses on one key', function () {
 			return { id, name: 'inner retried after outer abort' };
 		};
 		holdFirstCall('nested-aborted-inner', 1);
-		const results = await Promise.allSettled([
-			Outer.get('nested-aborted-outer', { signal: controller.signal }),
-			CoalescingTable.get('nested-aborted-inner', {}),
-		]);
+		const outerRead = Outer.get('nested-aborted-outer', { signal: controller.signal });
+		await waitFor(() => sourceCalls === 1);
+		const innerRead = CoalescingTable.get('nested-aborted-inner', {});
+		const results = await Promise.allSettled([outerRead, innerRead]);
 		assert.equal(sourceCalls, 2);
 		assert.equal(results[0].status, 'rejected');
 		assert.match(results[0].reason.message, /outer client disconnected/);
