@@ -425,6 +425,11 @@ describe('archive staging', function () {
 				(error) => error.statusCode === 409 && /storage.blobPaths changed/.test(error.message)
 			);
 			assert.throws(() => verifyStagedSwap(record, databaseDir, [blobRoots[0]]), /storage.blobPaths changed/);
+			// one path holding the newline that would join two others into the same text
+			assert.throws(
+				() => verifyStagedSwap(record, databaseDir, [`${blobRoots[0]}\n${blobRoots[1]}`]),
+				/storage.blobPaths changed/
+			);
 			assert.throws(() => verifyStagedSwap(record, join(root, 'elsewhere', 'orders'), blobRoots), /changed/);
 			const engineOnly = {
 				...record,

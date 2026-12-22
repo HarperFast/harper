@@ -890,7 +890,11 @@ export function assertStagedDestinations(record: StagedRecord, databaseDir: stri
 	const recorded = [record.parts[0].destination, ...blobParts.map((part) => part.destination)].map((path) =>
 		resolve(path)
 	);
-	if (record.parts[0].kind !== 'engine' || expected.join('\n') !== recorded.join('\n')) {
+	if (
+		record.parts[0].kind !== 'engine' ||
+		expected.length !== recorded.length ||
+		expected.some((path, index) => path !== recorded[index])
+	) {
 		throw new ClientError(
 			`The archive was staged for ${recorded.join(', ')}, but this instance now places database '${record.database}' at ${expected.join(', ')} (storage.path or storage.blobPaths changed); put the setting back, then resume the restore if it is still pending, or restore the archive again`,
 			409

@@ -844,8 +844,7 @@ export async function runRestartAttempt(found: RestoreReceipt): Promise<boolean>
 			await assertRestoreDestinationsUsable(receipt.database, receipt.database_path, manifest.blobs ? blobRoots : []);
 		};
 		let staged: { waived?: string[] } | undefined;
-		// A source this instance cannot address is refused ahead of the rollback copy it would waste, and a
-		// staged archive whose destinations moved ahead of a copy that would miss what the swap replaces. A
+		// A source this instance cannot address is refused ahead of the rollback copy it would waste. A
 		// managed manifest that cannot be read yet is left to the full resolution after the copy.
 		if (isStagedReceipt(receipt)) {
 			const { assertStagedDestinations, assertStagedPartsUnlinked, assertStagedRootCount, readStagedRecord } =
