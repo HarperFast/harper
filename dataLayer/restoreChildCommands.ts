@@ -6,7 +6,7 @@ import { initSync, setProperty } from '../utility/environment/environmentManager
 import { CONFIG_PARAMS } from '../utility/hdbTerms.ts';
 import { ClientError } from '../utility/errors/hdbError.ts';
 import { isUnsupportedSyncError } from '../utility/fsync.ts';
-import { getDatabaseGeneration, stampDatabaseDirectory } from '../resources/auditStore.ts';
+import { type DatabaseGeneration, getDatabaseGeneration, stampDatabaseDirectory } from '../resources/auditStore.ts';
 import {
 	openRestoredGeneration,
 	closeRestoredGeneration,
@@ -534,9 +534,10 @@ async function applyStagedAndProve(args: ApplyAndProveArgs): Promise<RestoreEvid
 	});
 	return inPhase('prove', async () => {
 		const generation = openRestoredGeneration(args.databasePath, args.databaseName);
+		let opened: DatabaseGeneration | undefined;
 		try {
 			assertTablesLoaded(generation, provenDatabase(args.databaseName), 'archive');
-			const opened = getDatabaseGeneration((generation.rootStore as any).auditStore);
+			opened = getDatabaseGeneration((generation.rootStore as any).auditStore);
 			if (!opened || opened.id !== record.generation?.id) {
 				throw new Error(
 					`The installed ${args.databaseName} database is not the generation the staged proof stamped (${opened?.id ?? 'none'}, expected ${record.generation?.id})`
@@ -555,6 +556,12 @@ async function applyStagedAndProve(args: ApplyAndProveArgs): Promise<RestoreEvid
 			// resumed after the engine part was installed
 			rechecked = await prove(args, { source: 'archive', engineOnly: true, recheck: true, resumed: true });
 		}
+		// A wall-clock epoch after the swap is past every key the old writer issued while its keys stayed behind the
+		// wall clock; the id must stay the staged proof's, which a retry checks. Keys carry fractional milliseconds.
+		await stampDatabaseDirectory(args.databasePath, {
+			carriesLog: true,
+			generation: { id: opened!.id, epoch: Math.max(opened!.epoch, Date.now() + 1) },
+		});
 		return {
 			...staged,
 			...(rechecked ? { blobs: rechecked.blobs } : {}),
