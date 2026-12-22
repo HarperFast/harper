@@ -257,7 +257,7 @@ describe('sqlEngine phase 1: SELECT pipeline', () => {
 			primaryKey: 'id',
 			attributes: [
 				{ name: 'id', indexed: true },
-				{ name: 'active', indexed: true },
+				{ name: 'active', type: 'Boolean', indexed: true },
 			],
 			rows: [
 				{ id: 1, active: true },
@@ -290,7 +290,7 @@ describe('sqlEngine phase 1: SELECT pipeline', () => {
 			primaryKey: 'id',
 			attributes: [
 				{ name: 'id', indexed: true },
-				{ name: 'active', indexed: true, indexNulls: true },
+				{ name: 'active', type: 'Boolean', indexed: true, indexNulls: true },
 			],
 			rows: [
 				{ id: 1, active: true },
@@ -318,7 +318,7 @@ describe('sqlEngine phase 1: SELECT pipeline', () => {
 			primaryKey: 'id',
 			attributes: [
 				{ name: 'id', indexed: true },
-				{ name: 'b', indexed: true, indexNulls: true },
+				{ name: 'b', type: 'Int', indexed: true, indexNulls: true },
 			],
 			rows: [
 				{ id: 1, b: 1 },
@@ -611,8 +611,8 @@ describe('sqlEngine phase 1: SELECT pipeline', () => {
 			primaryKey: 'id',
 			attributes: [
 				{ name: 'id', indexed: true },
-				{ name: 'name', indexed: true, indexNulls: true },
-				{ name: 'age', indexed: true, indexNulls: true },
+				{ name: 'name', type: 'String', indexed: true, indexNulls: true },
+				{ name: 'age', type: 'Int', indexed: true, indexNulls: true },
 			],
 			rows: [
 				{ id: 1, name: 'alice', age: 30 },

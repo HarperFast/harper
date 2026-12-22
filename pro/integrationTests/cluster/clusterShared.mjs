@@ -21,7 +21,10 @@ export async function sendOperation(node, operation, options) {
 export async function postOperation(node, operation, options) {
 	const response = await fetch(node.operationsAPIURL, {
 		method: 'POST',
-		headers: { 'Content-Type': 'application/json' },
+		headers: {
+			'Content-Type': 'application/json',
+			...(node.operationsAuthorization && { Authorization: node.operationsAuthorization }),
+		},
 		body: JSON.stringify(operation),
 		signal: options?.signal,
 	});
@@ -258,6 +261,16 @@ export function replicationPoolActive() {
  */
 export function workerFaultInjectorThreads(threads) {
 	return { ...threads, preload: [...(threads?.preload ?? []), join(import.meta.dirname, 'workerFaultInjector.mjs')] };
+}
+
+/**
+ * `threads` config that preloads workerStallInjector.mjs on every worker thread so a test can block (and
+ * later release) a chosen worker's event loop. Armed by HARPER_TEST_WORKER_STALL=1; see that module.
+ *
+ * @param {Object} [threads] - other `threads` config to keep
+ */
+export function workerStallInjectorThreads(threads) {
+	return { ...threads, preload: [...(threads?.preload ?? []), join(import.meta.dirname, 'workerStallInjector.mjs')] };
 }
 
 /**

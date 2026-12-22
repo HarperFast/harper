@@ -99,6 +99,9 @@
 				"attribute": "deferred_to"
 			},
 			{
+				"attribute": "staging_id"
+			},
+			{
 				"attribute": "__createdtime__"
 			},
 			{
@@ -625,6 +628,56 @@
 			},
 			{
 				"attribute": "updatedAt"
+			},
+			{
+				"attribute": "__createdtime__"
+			},
+			{
+				"attribute": "__updatedtime__"
+			}
+		]
+	},
+	"hdb_identity_provider": {
+		"hash_attribute": "id",
+		"name": "hdb_identity_provider",
+		"schema": "system",
+		"audit": true,
+		"attributes": [
+			{
+				"attribute": "id"
+			},
+			{
+				"attribute": "issuer"
+			},
+			{
+				"attribute": "audience"
+			},
+			{
+				"attribute": "algorithms"
+			},
+			{
+				"attribute": "jwksUri"
+			},
+			{
+				"attribute": "principal"
+			},
+			{
+				"attribute": "roles"
+			},
+			{
+				"attribute": "clockTolerance"
+			},
+			{
+				"attribute": "enabled"
+			},
+			{
+				"attribute": "trustEpoch"
+			},
+			{
+				"attribute": "description"
+			},
+			{
+				"attribute": "updatedBy"
 			},
 			{
 				"attribute": "__createdtime__"

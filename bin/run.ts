@@ -27,7 +27,7 @@ import minimist from 'minimist';
 import * as keys from '../security/keys.ts';
 import { startHTTPThreads } from '../server/threads/socketRouter.ts';
 import { configuredHttpThreadCount } from '../server/threads/workerPools.ts';
-import { beginProcessShutdown, forceUwsWorkersToExit } from '../server/threads/manageThreads.ts';
+import { beginProcessShutdown } from '../server/threads/manageThreads.ts';
 import { createTerminationHandler, shutdownProcess } from '../server/threads/processShutdown.ts';
 import { getProcessShutdownTimeoutMs } from '../components/shutdownDrain.ts';
 import * as hdbInfoController from '../dataLayer/hdbInfoController.ts';
@@ -39,6 +39,8 @@ import * as hdbTerms from '../utility/hdbTerms.ts';
 import { getHdbPid, isProcessRunning } from '../utility/processManagement/processManagement.ts';
 import { PACKAGE_ROOT } from '../utility/packageUtils.js';
 import { enableCompileCache } from '../server/threads/compileCache.ts';
+// Its imports register onStartup callbacks that runStartup() below must find already registered.
+import '../server/itc/serverHandlers.ts';
 
 let pmUtils;
 let cmdArgs;
@@ -76,7 +78,7 @@ function addExitListeners() {
 		const onSignal = createTerminationHandler({
 			getTimeoutMs: getProcessShutdownTimeoutMs,
 			shutdown: shutdownProcess,
-			exit: () => void forceUwsWorkersToExit().then(() => process.exit(0)),
+			exit: () => process.exit(0),
 		});
 		process.on('SIGINT', onSignal);
 		process.on('SIGQUIT', onSignal);

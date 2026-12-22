@@ -369,12 +369,14 @@ export class ResourceBridge extends BridgeMethods {
 				// write one branch over: `insertUpdateValidate` requires a hash attribute only for
 				// `update`, so such a record takes the `id == undefined → Table.create` path and stored an
 				// auto-keyed record with the named attributes stripped, returning 200.
-				await (id == undefined
-					? Table.create(record, context)
-					: existingRecord && !fullRecord
-						? Table.patch(record, context)
-						: Table.put(record, context));
-				keys.push(record[Table.primaryKey]);
+				if (id == undefined) {
+					// Typed `Promise<Id>`, `create` resolves to the resource, or the record on a `loadAsInstance = false` table.
+					const created: any = await Table.create(record, context);
+					keys.push(Table.loadAsInstance === false ? created?.[Table.primaryKey] : created.getId());
+				} else {
+					await (existingRecord && !fullRecord ? Table.patch(record, context) : Table.put(record, context));
+					keys.push(record[Table.primaryKey]);
+				}
 			}
 			return {
 				txn_time: (transaction as any).timestamp,
@@ -743,6 +745,8 @@ export class ResourceBridge extends BridgeMethods {
 		include_audit?: boolean;
 		gzip?: boolean;
 		exclude_blobs?: boolean;
+		/** Set by a node joining the cluster from this snapshot: refused while a base copy is still arriving. */
+		snapshot_join?: boolean;
 	}): Promise<Readable> {
 		const databaseName = getBackupObj.database || getBackupObj.schema || 'data';
 		const database = getDatabases()[databaseName];
@@ -772,6 +776,9 @@ export class ResourceBridge extends BridgeMethods {
 			if (getBackupObj.exclude_blobs !== undefined && typeof getBackupObj.exclude_blobs !== 'boolean') {
 				throw new ClientError(`'exclude_blobs' must be a boolean`);
 			}
+			if (getBackupObj.snapshot_join !== undefined && typeof getBackupObj.snapshot_join !== 'boolean') {
+				throw new ClientError(`'snapshot_join' must be a boolean`);
+			}
 			const rootStore = resolveSingleRootStore(databaseName);
 			// gzip defaults on (it compresses the snapshot substantially); gzip=false opts out.
 			// blobs are included by default; exclude_blobs=true streams an engine-only tar.
@@ -779,11 +786,17 @@ export class ResourceBridge extends BridgeMethods {
 				rootStore,
 				databaseName,
 				getBackupObj.gzip !== false,
-				getBackupObj.exclude_blobs === true
+				getBackupObj.exclude_blobs === true,
+				getBackupObj.snapshot_join === true
 			);
 		}
 		if (getBackupObj.gzip !== undefined) {
 			throw new ClientError(`'gzip' is a RocksDB-only option; LMDB backups are gzipped per the accept-encoding header`);
+		}
+		if (getBackupObj.snapshot_join !== undefined) {
+			throw new ClientError(
+				`'snapshot_join' is a RocksDB-only option; an LMDB database cannot be joined from a backup`
+			);
 		}
 		return lmdbGetBackup(getBackupObj);
 	}

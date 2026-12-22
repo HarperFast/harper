@@ -2,7 +2,15 @@
 
 const assert = require('node:assert');
 const { generateKeyPairSync, createPublicKey } = require('node:crypto');
-const { getSigningKey, normalizeIssuer, clearJwksCache } = require('#src/security/authn/oidc/jwks');
+const { waitFor } = require('../../../waitFor');
+const {
+	getSigningKey,
+	normalizeIssuer,
+	clearJwksCache,
+	forgetSigningKeys,
+	peekSigningKey,
+	prefetchSigningKeys,
+} = require('#src/security/authn/oidc/jwks');
 
 const ISSUER = 'https://token.actions.githubusercontent.com';
 const JWKS_URI = 'https://token.actions.githubusercontent.com/.well-known/jwks';
@@ -17,6 +25,14 @@ describe('oidc jwks', () => {
 
 		it('keeps a path-qualified issuer', () => {
 			assert.strictEqual(normalizeIssuer('https://gitlab.example.com/oidc/'), 'https://gitlab.example.com/oidc');
+		});
+
+		it('is idempotent, so a normalized issuer names one key set', () => {
+			for (const issuer of ['https://gitlab.example.com/oidc//', 'https://gitlab.example.com///']) {
+				const normalized = normalizeIssuer(issuer);
+				assert.strictEqual(normalizeIssuer(normalized), normalized);
+			}
+			assert.strictEqual(normalizeIssuer('https://gitlab.example.com/oidc//'), 'https://gitlab.example.com/oidc');
 		});
 
 		it('requires https', () => {
@@ -277,6 +293,48 @@ describe('oidc jwks', () => {
 			const key = await getSigningKey(ISSUER, 'key-1');
 			assert.strictEqual(key.type, 'public');
 			assert.ok(requestLog.length > 0, 'expected the recovered issuer to be fetched again');
+		});
+
+		it('leaves the backoff of a cleared cache to the fetches made since', async () => {
+			let fail;
+			respond = () => new Promise((resolve, reject) => (fail = reject));
+			const prefetch = prefetchSigningKeys(ISSUER);
+			await waitFor(() => fail, { message: 'the prefetch never fetched' });
+			clearJwksCache();
+			fail(new Error('issuer is down'));
+			await prefetch;
+			respond = (url) => json(url === DISCOVERY_URI ? discoveryDocument() : jwksDocument([signingJwk]));
+			assert.strictEqual((await getSigningKey(ISSUER, 'key-1')).type, 'public');
+		});
+
+		it('forgets one source without discarding a fetch in flight for another', async () => {
+			const other = { issuer: ISSUER, jwksUri: 'https://keys.example.com/jwks.json' };
+			let release;
+			respond = (url) =>
+				url === other.jwksUri
+					? new Promise((resolve) => (release = () => resolve(json(jwksDocument([signingJwk])))))
+					: json(url === DISCOVERY_URI ? discoveryDocument() : jwksDocument([signingJwk]));
+			const prefetch = prefetchSigningKeys(other);
+			await waitFor(() => release, { message: 'the prefetch never fetched' });
+			forgetSigningKeys(ISSUER);
+			release();
+			await prefetch;
+			assert.strictEqual(peekSigningKey(other, 'key-1')?.type, 'public', 'the other source kept its fetch');
+		});
+
+		it('leaves the backoff of a forgotten source to the lookups made since', async () => {
+			let fail;
+			respond = () => new Promise((resolve, reject) => (fail = reject));
+			const lookup = getSigningKey(ISSUER, 'key-1').then(
+				() => undefined,
+				(error) => error
+			);
+			await waitFor(() => fail, { message: 'the lookup never fetched' });
+			forgetSigningKeys(ISSUER);
+			fail(new Error('issuer is down'));
+			assert.ok(await lookup, 'the lookup in flight fails');
+			respond = (url) => json(url === DISCOVERY_URI ? discoveryDocument() : jwksDocument([signingJwk]));
+			assert.strictEqual((await getSigningKey(ISSUER, 'key-1')).type, 'public');
 		});
 
 		it('requires a key id', async () => {
