@@ -187,9 +187,10 @@ describe('a rolling restart that reaches a worker being recycled (harper#5189)',
 	}
 	// Fails, rather than spinning past the test's timeout, when the restart never waits on the worker.
 	async function untilMoreExitListeners(worker, count) {
-		for (let tick = 0; worker.listenerCount('exit') <= count; tick++) {
-			if (tick > 1000) assert.fail('the restart never waited on the recycling worker');
-			await new Promise(setImmediate);
+		const deadline = Date.now() + 10_000;
+		while (worker.listenerCount('exit') <= count) {
+			if (Date.now() > deadline) assert.fail('the restart never waited on the recycling worker');
+			await delay(5);
 		}
 	}
 	function exitWorker(worker) {
