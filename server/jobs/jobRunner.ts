@@ -5,7 +5,13 @@ import * as hdbTerms from '../../utility/hdbTerms.ts';
 import * as bulkLoad from '../../dataLayer/bulkLoad.ts';
 import log from '../../utility/logging/harper_logger.ts';
 import * as jobs from './jobs.ts';
-import { settleAbandonedJob } from './jobOwnership.ts';
+import {
+	forgetJobWorker,
+	markJobWorkerStarted,
+	releaseStagingOfJobById,
+	settleAbandonedJob,
+	takeJobWithdrawal,
+} from './jobOwnership.ts';
 import * as hdbExport from '../../dataLayer/export.ts';
 import * as hdbDelete from '../../dataLayer/delete.ts';
 import * as rocksdbBackup from '../../dataLayer/rocksdbBackup.ts';
@@ -163,7 +169,10 @@ async function launchJobThread(job_id: any, transient?: unknown) {
 
 function jobWorkerOptions(jobId: any) {
 	const settleOnUnownedExit = () =>
-		settleAbandonedJob(jobId).catch((error) => log.error(`Could not settle abandoned job ${jobId}:`, error));
+		settleAbandonedJob(jobId).then(
+			() => forgetJobWorker(jobId),
+			(error) => log.error(`Could not settle abandoned job ${jobId}:`, error)
+		);
 	return {
 		autoRestart: false,
 		name: hdbTerms.THREAD_TYPES.JOB,
@@ -173,13 +182,19 @@ function jobWorkerOptions(jobId: any) {
 	};
 }
 
+function startJobWorker(jobId: any, transient?: unknown) {
+	const worker = spawnJobWorker(jobId, transient);
+	markJobWorkerStarted(jobId);
+	return worker;
+}
+
 /**
  * With `transient`, the worker is one-shot (`replaceable: false`: a managed restart leaves it to finish
  * rather than re-running the job without it), and `transient` reaches it as `workerData.archiveCredential`
  * through a provider registered for this one synchronous spawn and matched to its options object, so it
  * never enters the options a restart or `startCopy()` would reuse.
  */
-function startJobWorker(jobId: any, transient?: unknown) {
+function spawnJobWorker(jobId: any, transient?: unknown) {
 	const path = join(RUNTIME_SRC_ROOT, `server/jobs/jobProcess${RUNTIME_FILE_EXT}`);
 	if (transient === undefined) return threadsStart.startWorker(path, jobWorkerOptions(jobId));
 	const options = { ...jobWorkerOptions(jobId), replaceable: false };
@@ -194,23 +209,32 @@ function startJobWorker(jobId: any, transient?: unknown) {
 }
 
 if (isMainThread) {
-	onMessageByType(hdbTerms.ITC_EVENT_TYPES.START_JOB, async (message) => {
-		try {
-			startJobWorker(message.jobId);
-		} catch (e) {
-			log.error(`Failed to start worker for job ${message.jobId}:`, e);
-			try {
-				await jobs.updateJob({
-					id: message.jobId,
-					status: hdbTerms.JOB_STATUS_ENUM.ERROR,
-					message: e.message ?? String(e),
-					end_datetime: Date.now(),
-				});
-			} catch (updateErr) {
-				log.error(`Unable to mark job ${message.jobId} as failed:`, updateErr);
-			}
-		}
-	});
+	onMessageByType(hdbTerms.ITC_EVENT_TYPES.START_JOB, (message) =>
+		startRequestedJob(message.jobId).catch((error) => log.error(`Could not start job ${message.jobId}:`, error))
+	);
 }
 
-export { parseMessage, RunnerMessage, jobWorkerOptions, startJobWorker };
+async function startRequestedJob(jobId: any): Promise<void> {
+	if (takeJobWithdrawal(jobId)) {
+		log.warn(`Not starting job ${jobId}: the thread that queued it exited first, and it was settled`);
+		return;
+	}
+	try {
+		startJobWorker(jobId);
+	} catch (e) {
+		log.error(`Failed to start worker for job ${jobId}:`, e);
+		await releaseStagingOfJobById(jobId);
+		try {
+			await jobs.updateJob({
+				id: jobId,
+				status: hdbTerms.JOB_STATUS_ENUM.ERROR,
+				message: e.message ?? String(e),
+				end_datetime: Date.now(),
+			});
+		} catch (updateErr) {
+			log.error(`Unable to mark job ${jobId} as failed:`, updateErr);
+		}
+	}
+}
+
+export { parseMessage, RunnerMessage, jobWorkerOptions, startJobWorker, startRequestedJob };

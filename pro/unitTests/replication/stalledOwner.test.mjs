@@ -353,7 +353,7 @@ describe('findSilentProxies', () => {
 		const entry = { worker: healthy, url: B.url, nodes: [B, proxied('a', stalled)], unsubscribed: true };
 		assert.deepStrictEqual(findSilentProxies(map(entry), [healthy], [healthy, stalled]), []);
 	});
-	it('ignores the primary, proxies on responsive or exited workers, and every proxy while the whole pool is kept', () => {
+	it('ignores the primary, proxies on responsive workers, and every proxy while the whole pool is kept', () => {
 		const entry = { worker: stalled, url: B.url, nodes: [B, proxied('a', healthy)] };
 		assert.deepStrictEqual(findSilentProxies(map(entry), [healthy], [healthy, stalled]), []);
 		const onStalled = { worker: healthy, url: B.url, nodes: [B, proxied('a', stalled)] };
@@ -429,6 +429,20 @@ describe('retireProxy', () => {
 			{ type: 'unsubscribe-from-node', database: 'data', url: B.url, nodes: [A], clearStatus: true },
 		]);
 		assert.strictEqual(A.worker, undefined);
+	});
+	it('unsubscribes on the main thread a proxy with no worker, as a single-threaded node runs it there', () => {
+		const requests = [];
+		const A = { name: 'a', url: 'wss://a:9933' };
+		recordProxyWorker(A, 'main');
+		retireProxy('data', B.url, A, !!A.worker, async (request) => void requests.push(request));
+		assert.deepStrictEqual(requests, [
+			{ type: 'unsubscribe-from-node', database: 'data', url: B.url, nodes: [A], clearStatus: true },
+		]);
+	});
+	it('contains a main-thread unsubscribe that rejects', async () => {
+		const A = { name: 'a', url: 'wss://a:9933' };
+		retireProxy('data', B.url, A, false, () => Promise.reject(new Error('closed')));
+		await new Promise((resolve) => setImmediate(resolve));
 	});
 });
 

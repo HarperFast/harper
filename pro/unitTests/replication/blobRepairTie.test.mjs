@@ -45,6 +45,13 @@ describe('blobRepairTie (harper#2134)', () => {
 		assert.strictEqual(blobRepairTie({ version: 5, originNode: 'C' }, { version: 5, nodeId: 3 }, naming), false);
 	});
 
+	it('treats a stored non-zero own node id as this node (harper#5204)', () => {
+		const own = { ...naming, thisNodeName: 'me', ownNodeId: 7 };
+		assert.strictEqual(blobRepairTie({ version: 5, originNode: 'me' }, { version: 5, nodeId: 7 }, own), true);
+		assert.strictEqual(blobRepairTie({ version: 5, originNode: 'other' }, { version: 5, nodeId: 7 }, own), false);
+		assert.strictEqual(blobRepairTie({ version: 5, originNode: 'me' }, { version: 5, nodeId: 0 }, own), true);
+	});
+
 	it('refuses with no answer or no stored row', () => {
 		assert.strictEqual(blobRepairTie(undefined, { version: 5, nodeId: 3 }, naming), false);
 		assert.strictEqual(blobRepairTie({ version: 5, originNode: 'A' }, undefined, naming), false);

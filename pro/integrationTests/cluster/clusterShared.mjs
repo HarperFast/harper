@@ -21,7 +21,10 @@ export async function sendOperation(node, operation, options) {
 export async function postOperation(node, operation, options) {
 	const response = await fetch(node.operationsAPIURL, {
 		method: 'POST',
-		headers: { 'Content-Type': 'application/json' },
+		headers: {
+			'Content-Type': 'application/json',
+			...(node.operationsAuthorization && { Authorization: node.operationsAuthorization }),
+		},
 		body: JSON.stringify(operation),
 		signal: options?.signal,
 	});

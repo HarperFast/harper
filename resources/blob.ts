@@ -4197,6 +4197,10 @@ function formatKey(key: unknown): string {
 	}
 }
 
+// A restore proof reads every store to its end. On cloud block storage 4 KB reads run near 10 MB/s
+// against ~200 MB/s sequential; a 2 MB read-ahead brought a cold primary-store scan from 15 to 140 MB/s.
+export const BULK_SCAN_READAHEAD_BYTES = 2 * 1024 * 1024;
+
 /**
  * Decodes every record of every table and resolves each file-backed blob reference, for a restore that
  * must not publish a generation it cannot read. Unlike {@link findIncompleteBlobRefs}, a record that
@@ -4205,7 +4209,7 @@ function formatKey(key: unknown): string {
  */
 export async function assessBlobReferences(
 	database: Record<string, any>,
-	{ resolvePath }: { resolvePath?: (path: string) => string } = {}
+	{ resolvePath, inspect }: { resolvePath?: (path: string) => string; inspect?: (entry: any) => void } = {}
 ): Promise<BlobReferenceAssessment> {
 	const { HAS_BLOBS } = await import('./auditStore.ts');
 	const { decodeStrictly } = await import('./RecordEncoder.ts');
@@ -4226,7 +4230,9 @@ export async function assessBlobReferences(
 		let scanned = 0;
 		let entry: any;
 		let inEntry = false;
-		const entries = table.primaryStore.getRange({ versions: true, snapshot: false })[Symbol.iterator]();
+		const entries = table.primaryStore
+			.getRange({ versions: true, snapshot: false, readaheadSize: BULK_SCAN_READAHEAD_BYTES })
+			[Symbol.iterator]();
 		try {
 			// strict only for the synchronous read of each entry: the scan yields between entries, and
 			// reads by anything else on this thread keep the lenient decode
@@ -4234,6 +4240,7 @@ export async function assessBlobReferences(
 				entry = step.value;
 				scanned++;
 				inEntry = true;
+				inspect?.(entry);
 				const value = entry.value;
 				if (entry.metadataFlags & HAS_BLOBS && value) {
 					const references: { path: string; size?: number }[] = [];
@@ -4282,11 +4289,12 @@ export async function assessBlobReferences(
  * does, as the orphan scan recognizes, so a floor from current records alone could let a new blob take the
  * path of one a historical read still returns.
  */
-export async function highestAuditedBlobFileId(auditStore: any): Promise<number> {
+export async function highestAuditedBlobFileId(auditStore: any, inspect?: (auditRecord: any) => void): Promise<number> {
 	let highest = 0;
 	if (!auditStore?.tableStores) return highest;
 	let i = 0;
 	for (const auditRecord of auditStore.getRange({ start: 1, snapshot: false })) {
+		inspect?.(auditRecord);
 		const primaryStore = auditStore.tableStores[auditRecord.tableId];
 		if (primaryStore) {
 			let value: unknown;

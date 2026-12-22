@@ -12,10 +12,18 @@ import {
 	whenThreadsStarted,
 	getWorkerCount,
 	sinceLastWorkerReport,
+	recycleWorker,
+	canRecycleWorker,
+	lastingRecycleRefusal,
 } from '../../server/threads/manageThreads.js';
 import { scheduleBlobBackfill } from './blobRepair.ts';
 import { collectRecordLockStatus } from './recordLockTransport.ts';
-import { isWorkerSilent, replicationWorkers } from './replicationWorkers.ts';
+import {
+	isWorkerSilent,
+	replicationWorkers,
+	WORKER_RECYCLE_SILENCE_MS,
+	WORKER_SILENCE_THRESHOLD_MS,
+} from './replicationWorkers.ts';
 import { isWorkerPoolActive } from '../../server/threads/workerPools.ts';
 import { setSessionHolderReader } from './recordLockRpc.ts';
 import { lastTimeInAuditStore } from '../../resources/nodeIdMapping.ts';
@@ -72,6 +80,7 @@ import {
 	formatFireClassification,
 	type ConnectionTruth,
 	type FireMechanism,
+	AUTH_RETRY_MAX_MS,
 } from './replicationConnection.ts';
 import * as logger from '../../utility/logging/harper_logger.js';
 import { createBackoff, type Backoff } from './backoff.ts';
@@ -106,6 +115,7 @@ type ConnectedWorkerStatus = {
 	// Timestamp (ms) of the most recent transition to connected:false, used by the reconcile to
 	// distinguish a connection that is briefly retrying from one that is wedged. Cleared on connect.
 	disconnectedAt?: number;
+	lastClose?: { code: number; reason?: string; at: number; rejected?: boolean };
 	// Timestamp (ms) the entry was created. A never-connected entry (connected still undefined) never
 	// receives a disconnectedAt — disconnectedFromNode only stamps that on a connected->false transition
 	// — so the wedge reconcile uses disconnectedAt ?? createdAt as its "down since" clock. This lets a
@@ -276,6 +286,84 @@ export function poolMinusSilent(pool: any[], silent: any[]): any[] {
  */
 export function isSuppressedSilentReDrive(worker: any, confirmedSilent: readonly any[], pool: readonly any[]): boolean {
 	return confirmedSilent.includes(worker) && pool.includes(worker);
+}
+
+// At most one recycle per this window: a replacement that wedges the same way again (a deterministic native
+// hang) must not churn threads, each of which may never exit.
+export const WORKER_RECYCLE_COOLDOWN_MS = 10 * 60_000;
+interface RecycleState {
+	lastRecycleAt: number | undefined;
+	refusedReported: Set<any>;
+}
+const recycleState: RecycleState = { lastRecycleAt: undefined, refusedReported: new Set() };
+
+export function recycleOnReconcileTick(args: {
+	state: RecycleState;
+	confirmedSilent: readonly any[];
+	pool: readonly any[];
+	now: number;
+	dedicatedPool: boolean;
+	silenceOf: (worker: any, now: number) => number | undefined;
+	canRecycle: (worker: any) => boolean;
+	lastingRefusal: (worker: any) => string | undefined;
+	recycle: (worker: any, reason: string) => boolean;
+	status: (options: { problem?: string; resolves?: string }) => { error: (...args: any[]) => void } | undefined;
+}): void {
+	const { state, confirmedSilent, pool, now, dedicatedPool, silenceOf, recycle, status } = args;
+	const worker =
+		confirmedSilent.length === 0
+			? undefined
+			: pickWorkerToRecycle({ ...args, lastRecycleAt: state.lastRecycleAt, confirmedSilent, pool });
+	if (worker) {
+		const silence = Math.round((silenceOf(worker, now) ?? 0) / 1000);
+		const reason = `replication worker has not reported for ${silence}s and no responsive sibling can take its subscriptions`;
+		// The cooldown counts attempts: one whose terminate later rejects waits it out too, rather than retrying each tick.
+		if (recycle(worker, reason)) state.lastRecycleAt = now;
+		return;
+	}
+	for (const reported of state.refusedReported) {
+		// Recovered means reporting again, not merely unconfirmed: an untrusted tick (a paused main thread) confirms
+		// nothing while the worker is still silent.
+		const stillStalled =
+			pool.includes(reported) &&
+			(confirmedSilent.includes(reported) || (silenceOf(reported, now) ?? 0) >= WORKER_SILENCE_THRESHOLD_MS);
+		if (!reported.recycled && stillStalled) continue;
+		if (state.refusedReported.size === 1) status({ resolves: 'replication.recycle-refused' });
+		state.refusedReported.delete(reported);
+	}
+	if (!dedicatedPool) return;
+	for (const silent of confirmedSilent) {
+		// A recycled worker that has not exited is reported by the recycle itself (threads.recycle-stuck).
+		if (silent.recycled || !pool.includes(silent) || state.refusedReported.has(silent)) continue;
+		if ((silenceOf(silent, now) ?? 0) < WORKER_RECYCLE_SILENCE_MS) continue;
+		const refusal = args.lastingRefusal(silent);
+		if (!refusal) continue;
+		status({ problem: 'replication.recycle-refused' })?.error(
+			`Replication worker thread ${silent.threadId} stopped yielding and will not be recycled (${refusal}); ` +
+				`only a process restart recovers its subscriptions`
+		);
+		state.refusedReported.add(silent);
+	}
+}
+
+// Only a dedicated replication pool worker qualifies: an HTTP worker carries requests and application code.
+export function pickWorkerToRecycle(args: {
+	confirmedSilent: readonly any[];
+	pool: readonly any[];
+	now: number;
+	lastRecycleAt: number | undefined;
+	dedicatedPool: boolean;
+	silenceOf: (worker: any, now: number) => number | undefined;
+	canRecycle: (worker: any) => boolean;
+}): any {
+	const { confirmedSilent, pool, now, lastRecycleAt, dedicatedPool, silenceOf, canRecycle } = args;
+	if (!dedicatedPool) return undefined;
+	if (lastRecycleAt !== undefined && now - lastRecycleAt < WORKER_RECYCLE_COOLDOWN_MS) return undefined;
+	// A recycled worker that has not exited stays silent in the pool; canRecycle passes over it.
+	return confirmedSilent.find(
+		(worker) =>
+			pool.includes(worker) && canRecycle(worker) && (silenceOf(worker, now) ?? 0) >= WORKER_RECYCLE_SILENCE_MS
+	);
 }
 
 // The workers a subscription may be placed on or dispatched to right now: live membership (read fresh, so an
@@ -954,6 +1042,15 @@ export function findStaleNodeUrls(
 	}
 	return staleNodeUrls;
 }
+// Its retry is armed on the rejection schedule, so a re-drive would only warn; the bound still catches a lost retry.
+export function inRejectionWait(
+	entry: { lastClose?: { at: number; rejected?: boolean } },
+	now: number,
+	thresholdMs: number
+): boolean {
+	const close = entry.lastClose;
+	return close !== undefined && close.rejected === true && now - close.at < AUTH_RETRY_MAX_MS + thresholdMs;
+}
 // Returns the set of node URLs that have a desired replication subscription but have been
 // connected:false on a *live* worker for longer than `thresholdMs`. This is the recovery path for a
 // connection that wedged without a pending retry — most notably the empty-subscription delayed close
@@ -989,6 +1086,7 @@ export function findWedgedNodeUrls(
 				replicationPool.includes(entry.worker) &&
 				downSince != null &&
 				now - downSince >= thresholdMs &&
+				!inRejectionWait(entry, now, thresholdMs) &&
 				isDesired(entry.nodes?.[0], database)
 			) {
 				wedgedNodeUrls.add(url);
@@ -1890,6 +1988,8 @@ export async function startOnMainThread(options) {
 					existingEntry.unsubscribed = false;
 					existingEntry.disconnectedAt = undefined;
 					existingEntry.createdAt = Date.now();
+					if (existingEntry.lastClose?.rejected)
+						existingEntry.lastClose = { ...existingEntry.lastClose, rejected: false };
 				}
 			} else if (shouldSubscribe) {
 				worker = placeSubscription(databaseName, replicationPool);
@@ -2034,6 +2134,13 @@ export async function startOnMainThread(options) {
 			// from one that is briefly mid-retry; don't reset it on repeated disconnect notifications.
 			if (existingWorkerEntry.connected !== false) existingWorkerEntry.disconnectedAt = Date.now();
 			existingWorkerEntry.connected = false;
+			if (typeof connection.closeCode === 'number')
+				existingWorkerEntry.lastClose = {
+					code: connection.closeCode,
+					reason: connection.closeReason,
+					at: Date.now(),
+					rejected: connection.rejected === true,
+				};
 			if (connection.finished) {
 				return;
 			} // intentionally closed connection
@@ -2128,6 +2235,8 @@ export async function startOnMainThread(options) {
 		}
 		noteOwnReport(mainWorkerEntry, connection);
 		mainWorkerEntry.connected = true;
+		if (mainWorkerEntry.lastClose?.rejected)
+			mainWorkerEntry.lastClose = { ...mainWorkerEntry.lastClose, rejected: false };
 		if (connectReportAdvancesGeneration(mainWorkerEntry, connection))
 			advanceConnectGeneration(mainWorkerEntry, Date.now(), RECEIVE_STALL_THRESHOLD_MS);
 		subscribeSetupScheduler.noteConnected(connection.url, connection.database);
@@ -2285,6 +2394,19 @@ export async function startOnMainThread(options) {
 		// Pool members that stopped yielding are absent from replicationPool but still threads to retire.
 		const liveWorkers = replicationWorkers();
 		const replicationPool = updateSilenceTracking(liveWorkers, now, onCadence);
+		if (onCadence)
+			recycleOnReconcileTick({
+				state: recycleState,
+				confirmedSilent: confirmedSilentWorkers,
+				pool: replicationPool,
+				now,
+				dedicatedPool: isWorkerPoolActive(THREAD_TYPES.REPLICATION),
+				silenceOf: sinceLastWorkerReport,
+				canRecycle: canRecycleWorker,
+				lastingRefusal: lastingRecycleRefusal,
+				recycle: recycleWorker,
+				status: (options) => logger.status(options),
+			});
 		// Diagnostics for the two lifecycle corrections below, batched into one line each so a mass worker
 		// exit does not emit one log per (database, peer). Allocated only once something is actually wrong.
 		let stampedDeadOwner: string[] | undefined;
@@ -2497,6 +2619,7 @@ export async function startOnMainThread(options) {
 					if (entry.connected === true) continue;
 					const downSince = entry.disconnectedAt ?? entry.createdAt;
 					if (downSince == null || reconcileNow - downSince < WEDGE_RECONCILE_THRESHOLD_MS) continue;
+					if (inRejectionWait(entry, reconcileNow, WEDGE_RECONCILE_THRESHOLD_MS)) continue;
 					if (!shouldReplicateFromNode(entry.nodes?.[0] as any, databaseName)) continue;
 					// Restart the disconnect clock so this entry is not re-driven on every reconcile
 					// tick until it either connects or exceeds the threshold again. Stamping disconnectedAt
@@ -2555,8 +2678,10 @@ export async function startOnMainThread(options) {
 				if (suppressedSilentNoTarget > 0)
 					logger.warn(
 						`Suppressed ${suppressedSilentNoTarget} wedge re-drive(s) for ${url} to a non-yielding owner with no ` +
-							`responsive worker to relocate to (sole replication worker, or every worker silent) — it recovers ` +
-							`once that worker yields again, or on a restart`
+							`responsive worker to relocate to (sole replication worker, or every worker silent) — a dedicated ` +
+							`replication worker is recycled after ${WORKER_RECYCLE_SILENCE_MS / 1000}s of silence unless that is refused ` +
+							`(restart budget or Bun), or it does not exit; ` +
+							`otherwise only a restart recovers it`
 					);
 			}
 			if (stalledDatabases) {
@@ -2686,7 +2811,7 @@ export async function requestClusterStatus(message?, port?) {
 			if (dbReplicationMap) {
 				for (const [
 					database,
-					{ worker, connected, nodes, latency, backPressureRatio, peerCapabilities, unknownCommandFrames },
+					{ worker, connected, nodes, latency, backPressureRatio, peerCapabilities, unknownCommandFrames, lastClose },
 				] of dbReplicationMap) {
 					databases.push({
 						database,
@@ -2700,6 +2825,7 @@ export async function requestClusterStatus(message?, port?) {
 						peerCapabilities,
 						// Omitted on a healthy link (harper-pro#440), matching blobReplicationFailures.
 						unknownCommandFrames: unknownCommandFrames || undefined,
+						lastClose,
 						nodes: nodes.filter((node) => !(node.endTime < Date.now())).map((node) => node.name),
 					});
 				}
