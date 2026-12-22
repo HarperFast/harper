@@ -2288,8 +2288,10 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 			const staged = stagingLeft(fixture.name);
 			const [blobRoot] = getBlobPathsForDatabaseName(fixture.name);
 			const blobs = statSync(blobRoot).ino;
-			// the blob the live write superseded is reclaimed on a timer, and a copy taken after that lacks it
-			await waitFor(() => filesUnder(blobRoot, () => true).length === 1);
+			await waitFor(() => filesUnder(blobRoot, () => true).length === 1, {
+				timeout: 30000,
+				message: 'the blob the live write superseded was not reclaimed, so a later rollback copy would lack it',
+			});
 			const replaced = filesUnder(blobRoot, () => true).map((path) => relative(blobRoot, path));
 			const configured = env.get(CONFIG_PARAMS.STORAGE_BLOBPATHS);
 			env.setProperty(CONFIG_PARAMS.STORAGE_BLOBPATHS, [join(scratch, `${fixture.name}-moved-blobs`)]);
