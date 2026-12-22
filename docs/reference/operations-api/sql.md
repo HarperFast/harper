@@ -575,7 +575,7 @@ To match regardless of case on both engines, use [`ILIKE`](#case-insensitive-mat
 
 ### Case-Insensitive Matching With ILIKE
 
-<VersionBadge type="changed" version="v5.4.6" /> `value ILIKE pattern` matches like `LIKE`, ignoring case, on both engines and in `SELECT`, `UPDATE` and `DELETE`. `NOT ILIKE` negates it. `~~*` and `!~~*` are other spellings of `ILIKE` and `NOT ILIKE`; `~~` and `!~~` are `LIKE` and `NOT LIKE`. `ESCAPE` works as it does with `LIKE`.
+<VersionBadge type="changed" version="v5.4.7" /> `value ILIKE pattern` matches like `LIKE`, ignoring case, on both engines and in `SELECT`, `UPDATE` and `DELETE`. `NOT ILIKE` negates it. `~~*` and `!~~*` are other spellings of `ILIKE` and `NOT ILIKE`; `~~` and `!~~` are `LIKE` and `NOT LIKE`. `ESCAPE` works as it does with `LIKE`.
 
 ```sql
 SELECT * FROM dev.dog WHERE dog_name ILIKE 'pen%'                 -- "Penny", "PENELOPE", "penguin"
@@ -585,9 +585,9 @@ SELECT * FROM dev.addr WHERE ip ILIKE 't0!%' ESCAPE '!'           -- "t0%" and "
 
 Case is compared one UTF-16 code unit at a time, as a case-insensitive JavaScript regular expression compares it: `'σοφ%'` matches `ΣΟΦΙΑ`, and `σ`, `ς` and `Σ` all match each other, but `'s'` does not match `ſ`, and `'ss'` does not match `ß`. As with `LIKE`, `[...]` is a character class on the legacy engine only, and NULL and omitted values never match `ILIKE` or `NOT ILIKE`.
 
-On the new engine, an `ILIKE` never uses the index: it is checked on each row the rest of the statement selects, as a suffix or substring `LIKE` is. Give the statement an indexed condition joined with `AND`, such as `WHERE status = 'active' AND name ILIKE 'pen%'`, or an `ORDER BY` on the primary key. Without either, `auto` runs it on the legacy engine, where `LIKE` in the same statement also ignores case, and `sql.engine: new` rejects it with a 400 error unless `sql.allowFullScan` is `true`. An `OR` holding an `ILIKE` is checked on each row as a whole, so its other conditions compare as a row filter does, which can differ from the index for numeric strings, booleans and NaN (see [Falsy, Blank and NaN Values](#falsy-blank-and-nan-values)).
+On the new engine, an `ILIKE` never uses the index: it is checked on each row the rest of the statement selects, as a suffix or substring `LIKE` is. Give the statement an indexed condition joined with `AND`, such as `WHERE status = 'active' AND name ILIKE 'pen%'`, or, in a `SELECT`, an `ORDER BY` on the primary key alone. Without either, and with `sql.allowFullScan` off (the default), `auto` runs it on the legacy engine, where `LIKE` in the same statement also ignores case, and `sql.engine: new` rejects it with a 400 error. With `sql.allowFullScan: true`, both modes run it on the new engine as a full scan, where `LIKE` stays case-sensitive. An `OR` holding an `ILIKE` is checked on each row as a whole, so its other conditions compare as a row filter does, which can differ from the index for numeric strings, booleans and NaN (see [Falsy, Blank and NaN Values](#falsy-blank-and-nan-values)).
 
-Before v5.4.6, the new engine matched `ILIKE`, `NOT ILIKE`, `~~*` and `!~~*` case-sensitively, like `LIKE`, while the legacy engine ignored case, so under `auto` the same statement could match different rows depending on its indexes and other conditions. An `UPDATE` or `DELETE` with `NOT ILIKE` could change rows that differed from the pattern only in case.
+Before v5.4.7, the new engine matched `ILIKE`, `NOT ILIKE`, `~~*` and `!~~*` case-sensitively, like `LIKE`, while the legacy engine ignored case, so under `auto` the same statement could match different rows depending on its indexes and other conditions. An `UPDATE` or `DELETE` with `NOT ILIKE` could change rows that differed from the pattern only in case.
 
 ### Character Classes on the Legacy Engine
 
@@ -615,7 +615,7 @@ Each segment of a pattern (the text between `%` wildcards, or the whole pattern 
 
 When the legacy engine checks the pattern, the error message omits the `SQL engine v2: ` prefix (`{"error": "LIKE pattern must not have more than 10000 characters between % wildcards"}`).
 
-On the legacy engine, a pattern with more than 64 `_` wildcards across segments that also contain literal characters or `[...]` classes is also rejected with a 400 error in the rare case that the pattern contains at least one code unit from every consecutive two-code-unit pair in the reserved Unicode noncharacter ranges (`U+FDD0` to `U+FDEF`, `U+FFFE` to `U+FFFF`) and Private Use Area (`U+E000` to `U+F8FF`, about 3,200 pairs in all):
+On the legacy engine, and for `ILIKE` on the new engine, a pattern with more than 64 `_` wildcards across segments that also contain literal characters or `[...]` classes is also rejected with a 400 error in the rare case that the pattern contains at least one code unit from every consecutive two-code-unit pair in the reserved Unicode noncharacter ranges (`U+FDD0` to `U+FDEF`, `U+FFFE` to `U+FFFF`) and Private Use Area (`U+E000` to `U+F8FF`, about 3,200 pairs in all):
 
 ```json
 {
