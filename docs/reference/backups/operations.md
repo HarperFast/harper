@@ -440,7 +440,7 @@ A restore that fails, or whose process dies, after it began replacing the databa
 harper restore_backup database=data resume=true
 ```
 
-With Harper stopped, Harper does not start while the `resume` runs, as for [a restore of an archive file](#with-harper-stopped); if Harper starts first, the `resume` fails, saying Harper is running or starting. A `resume` that fails leaves the restore as it was, to be resumed again or withdrawn. If Harper's process died after the restore began replacing the database, its job ends in `ERROR` at the next startup with a message that names `resume=true` and `cancel=true`.
+With Harper stopped, Harper does not start while the `resume` runs, as for [a restore of an archive file](#with-harper-stopped); if Harper starts first, the `resume` fails, saying Harper is running or starting, and that start withdraws a restore that had not begun replacing the database, as described below. A `resume` that fails leaves the restore as it was, to be resumed again or withdrawn. If Harper's process died after the restore began replacing the database, its job ends in `ERROR` at the next startup with a message that names `resume=true` and `cancel=true`.
 
 A restore that stopped before it began replacing the database is withdrawn when Harper next starts: the database loads as it was, what was extracted is removed, and the archive has to be sent again.
 

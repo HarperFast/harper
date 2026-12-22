@@ -28,12 +28,14 @@ describeUnlessLmdb('offline archive restore and Harper startup', function () {
 	let install;
 	let archive;
 	let gate;
+	let resumeGate;
 	let restoring;
 
 	beforeEach(async function () {
 		install = isolatedInstall();
 		archive = join(install.root, `${NAME}.tar.gz`);
 		gate = join(install.root, 'archive-gate');
+		resumeGate = join(install.root, 'resume-gate');
 		await install.runToReport(`
 			const { pipeline } = require('node:stream/promises');
 			const { createWriteStream } = require('node:fs');
@@ -51,6 +53,7 @@ describeUnlessLmdb('offline archive restore and Harper startup', function () {
 	afterEach(async function () {
 		// a restore left waiting on its archive would hold the install open
 		if (restoring) {
+			writeFileSync(resumeGate, '');
 			writeFileSync(gate, '');
 			await restoring.catch(() => {});
 			restoring = undefined;
@@ -137,24 +140,21 @@ describeUnlessLmdb('offline archive restore and Harper startup', function () {
 		`);
 	}
 
-	/**
-	 * `harper restore_backup resume=true` with Harper stopped, which pauses after its first read of the receipt
-	 * until `${stop}-1` exists, and after its second, inside the publish, until the gate file does.
-	 */
-	function startOfflineResume(stop) {
+	/** `harper restore_backup resume=true` with Harper stopped, held at its first read of the receipt and at one inside the publish. */
+	function startOfflineResume(paused) {
 		return install.run(`
 			const fs = require('node:fs');
 			const receipt = require(paths.restoreReceipt).restoreReceiptPath(
 				require(paths.databases).resolveDatabasePath(${JSON.stringify(NAME)})
 			);
-			const gates = [${JSON.stringify(`${stop}-1`)}, ${JSON.stringify(gate)}];
+			const gates = [${JSON.stringify(resumeGate)}, ${JSON.stringify(gate)}];
 			const readFileSync = fs.readFileSync;
 			let reads = 0;
 			fs.readFileSync = function (path, ...rest) {
 				const content = readFileSync.call(this, path, ...rest);
 				if (path === receipt && reads < gates.length) {
 					const opens = gates[reads++];
-					fs.writeFileSync(${JSON.stringify(stop)} + '-paused-' + reads, '');
+					fs.writeFileSync(${JSON.stringify(paused)} + reads, '');
 					const sleeper = new Int32Array(new SharedArrayBuffer(4));
 					while (!fs.existsSync(opens)) Atomics.wait(sleeper, 0, 0, 20);
 				}
@@ -280,27 +280,43 @@ describeUnlessLmdb('offline archive restore and Harper startup', function () {
 		assert.deepStrictEqual(offlineRestoreRecords(), []);
 	});
 
-	// a claim no marker backs is one startup withdraws, sweeping its staging
-	it('refuses to start while a resume=true runs, leaving the resume its claim and staging', async function () {
+	it('withdraws, at startup, a claim no marker backs, with its staging', async function () {
+		if (!PUBLISHES) this.skip();
 		const { stagingDir } = await claimThenDie();
-		const stop = join(install.root, 'resume');
-		restoring = startOfflineResume(stop);
+
+		assert.strictEqual((await startHarper()).refusal, null);
+
+		assert.strictEqual(existsSync(stagingDir), false);
+		const { report } = await install.run(`
+			try {
+				await require(${JSON.stringify(modules.restoreArchive)}).resumeArchiveRestoreOffline(${JSON.stringify(NAME)});
+				report({});
+			} catch (error) {
+				report({ statusCode: error.statusCode });
+			}
+		`);
+		assert.strictEqual(report.statusCode, 404);
+	});
+
+	it('refuses to start while a resume=true runs, leaving the resume that claim and staging', async function () {
+		if (!PUBLISHES) this.skip();
+		const { stagingDir } = await claimThenDie();
+		const paused = join(install.root, 'resume-paused-');
+		restoring = startOfflineResume(paused);
 		const refused = new RegExp(`offline restore_backup of database '${NAME}'`);
-		await waitFor(() => existsSync(`${stop}-paused-1`), { timeout: 30000 });
+		await waitFor(() => existsSync(`${paused}1`), { timeout: 30000 });
 
 		assert.match((await startHarper()).refusal, refused);
 		assert.ok(existsSync(stagingDir), 'the staging survives the refused start');
-		writeFileSync(`${stop}-1`, '');
-		await waitFor(() => existsSync(`${stop}-paused-2`), { timeout: 30000 });
+		writeFileSync(resumeGate, '');
+		await waitFor(() => existsSync(`${paused}2`), { timeout: 30000 });
 		assert.match((await startHarper()).refusal, refused, 'still held once the publish is under way');
 		writeFileSync(gate, '');
 		const { report } = await restoring;
 		restoring = undefined;
-		if (PUBLISHES) {
-			assert.strictEqual(report.error, undefined, report.error);
-			assert.strictEqual(report.result.restored_from, archive);
-			assert.deepStrictEqual(await readAlpha(), { alpha: { n: 1 }, afterArchive: null });
-		}
+		assert.strictEqual(report.error, undefined, report.error);
+		assert.strictEqual(report.result.restored_from, archive);
+		assert.deepStrictEqual(await readAlpha(), { alpha: { n: 1 }, afterArchive: null });
 		assert.deepStrictEqual(offlineRestoreRecords(), []);
 		assert.strictEqual((await startHarper()).refusal, null);
 	});
