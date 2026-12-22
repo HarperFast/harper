@@ -182,7 +182,7 @@ Previously the restore deleted the database first, so a backup this version coul
 As of v5.4.0, every restore records its decision on disk before it changes anything, does the work in a separate process, and publishes the restored database only after that process has proven it. A crash at any point leaves one of three states:
 
 - **The database as it was**, if the restore stopped before it replaced anything. The next writable start discards the unfinished restore and loads the database normally.
-- **The restored database**, if the restore was proven before the crash. The next writable start, or the next `restore_backup` of that database, finishes publishing it without repeating the work. A read-only start (`HARPER_READONLY`, `--readonly`, or `storage.readOnly`) skips startup restore settlement and leaves restore records on disk until the next writable start. If a restore of `system` still blocks it, a read-only start cannot load `system` and exits; start Harper writable to settle that restore.
+- **The restored database**, if the restore was proven before the crash. The next writable start, or the next `restore_backup` of that database, finishes publishing it without repeating the work. A read-only start (`HARPER_READONLY`, `--readonly`, or `storage.readOnly`) skips startup restore settlement and leaves restore records on disk until the next writable start. If either of these two kinds of restore still blocks `system`, a read-only start exits because it cannot load `system`; start Harper writable to settle the restore.
 - **A blocked database**, if the restore stopped while replacing files. Harper refuses to load it and logs an incomplete-restore error. Recover by rerunning `restore_backup` for the same database and backup; do not try to load or hand-repair the directory. A backup the interrupted restore was using stays protected from `delete_backup` and `purge_backups` until a restore succeeds, unless the restore used `immutable_source`, which pins nothing. As of v5.5.0, a rerun with `immutable_source` keeps protecting the backups earlier attempts were using, and when a rerun succeeds Harper removes their protection from the repository, `immutable_source` included. If Harper cannot remove a protection file, for example on a read-only repository, it logs an error, and that backup is protected again while any later restore of the database is running or stopped. A restore over a database whose drop did not finish fails with status code 409 and asks you to retry `drop_database` first.
 
 ### Replication peers
@@ -252,7 +252,7 @@ If the restore's record was removed but the disk could not confirm the removal d
 
 When `still_blocked` is `true`, recover with an ordinary restore or an `on_restart` restore of the database, or with `resume: true`. If the restore's record could not be read, `resume` fails with status code 404, but the other two still recover it.
 
-Starting Harper would run a pending restore, so to withdraw one while Harper is stopped, run the same command from the CLI:
+Starting Harper writable would run a pending restore, so to withdraw one while Harper is stopped, run the same command from the CLI:
 
 ```bash
 harper restore_backup database=data cancel=true
@@ -440,11 +440,11 @@ A restore that fails, or whose process dies, after it began replacing the databa
 harper restore_backup database=data resume=true
 ```
 
-A `resume` that fails leaves the restore as it was, to be resumed again or withdrawn. If Harper's process died after the restore began replacing the database, its job ends in `ERROR` at the next startup with a message that names `resume=true` and `cancel=true`.
+A `resume` that fails leaves the restore as it was, to be resumed again or withdrawn. If Harper's process died after the restore began replacing the database, its job ends in `ERROR` at the next writable startup with a message that names `resume=true` and `cancel=true`.
 
 A restore that stopped before it began replacing the database is withdrawn when Harper next starts writable: the database loads as it was, what was extracted is removed, and the archive has to be sent again.
 
-A restore requested with `on_restart: true` is instead retried at the next writable startup, as any [restart restore](#failed-attempts) is; `resume: true` for it needs Harper running, and with Harper stopped, starting Harper writable retries it.
+A restore requested with `on_restart: true` is instead retried at the next writable startup while it has attempts left, as any [restart restore](#failed-attempts) is; `resume: true` for it needs Harper running, and with Harper stopped, starting Harper writable retries it.
 
 Until it is finished or withdrawn, another restore of that database is refused with status code 409 naming `resume=true` and `cancel=true`. `cancel: true` withdraws an archive restore that had not begun replacing the database, and removes what it extracted. Once it has begun, `cancel` leaves the database blocked, as for any restore, until a restore of it succeeds.
 

@@ -931,7 +931,12 @@ function describePendingRestores(scanned: ScannedReceipt[]): string[] {
 	const pending: string[] = [];
 	for (const { file, read } of scanned) {
 		if (read.kind === 'absent') continue;
-		if (read.kind === 'unreadable') pending.push(`${file} (unreadable: ${read.reason})`);
+		if (read.kind === 'unreadable')
+			pending.push(`${file} (unreadable, so it needs cancel=true or another restore: ${read.reason})`);
+		else if (read.receipt.state === 'terminal')
+			pending.push(
+				`'${read.receipt.database}' (${read.receipt.route}, terminal, so it needs resume=true, cancel=true or another restore)`
+			);
 		else pending.push(`'${read.receipt.database}' (${read.receipt.route}, ${read.receipt.state})`);
 	}
 	return pending;

@@ -98,12 +98,6 @@ async function initialize(calledByInstall = false, calledByMain = false) {
 	// Check to see if HDB is installed, if it isn't we call install.
 	console.log(chalk.magenta(`Starting ${PRODUCT_NAME}...`));
 
-	// Display read-only mode warning early, before database initialization
-	if (isReadOnlyMode()) {
-		console.log(chalk.yellow('\n*** RUNNING IN READ-ONLY MODE ***'));
-		console.log(chalk.yellow('Database writes are disabled. Analytics collection is disabled.\n'));
-	}
-
 	addUnhandleRejectionListener();
 
 	hdbLogger.suppressLogging?.(() => {
@@ -137,6 +131,12 @@ async function initialize(calledByInstall = false, calledByMain = false) {
 		if (!hdbUtils.isEmpty(parsedArgs) && !hdbUtils.isEmptyOrZeroLength(Object.keys(parsedArgs))) {
 			configUtils.updateConfigValue(undefined, undefined, parsedArgs, true, true);
 		}
+	}
+
+	// The first read caches the mode, so it follows the config update above, which can set storage.readOnly
+	if (isReadOnlyMode()) {
+		console.log(chalk.yellow('\n*** RUNNING IN READ-ONLY MODE ***'));
+		console.log(chalk.yellow('Database writes are disabled. Analytics collection is disabled.\n'));
 	}
 
 	// if this process is Harper restarting, the parent could still be compacting RocksDB on exit,
