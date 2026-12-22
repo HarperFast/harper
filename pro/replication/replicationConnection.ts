@@ -5596,7 +5596,6 @@ export async function createWebSocket(
 
 const INITIAL_RETRY_TIME = 500;
 const MAX_RETRY_TIME = 30_000;
-// Test-only: a value outside [0, 1) leaves the draw random.
 const TEST_RECONNECT_RANDOM = process.env.HARPER_TEST_RECONNECT_RANDOM?.trim()
 	? Number(process.env.HARPER_TEST_RECONNECT_RANDOM)
 	: NaN;
@@ -5674,7 +5673,6 @@ export class NodeReplicationConnection extends EventEmitter implements PrivatePa
 	authRejection?: AuthRejection;
 	// `held`: a copy-stall hold or an auth-rejection floor, which nudgeReconnect leaves alone
 	pendingReconnect?: { cancel: () => void; dueAt: number; held: boolean };
-	// one nudge per failure episode; see nudgeReconnect
 	nudgeSpent = false;
 	socketOpenedAt?: number;
 	acceptanceTimer?: ReturnType<typeof setTimeout>;
@@ -6159,7 +6157,7 @@ export class NodeReplicationConnection extends EventEmitter implements PrivatePa
 		this.quietSessionTimer.unref?.();
 	}
 	resetRetryBackoff() {
-		// a nudge always follows a backoff draw, so this also clears nudgeSpent, off the per-frame path
+		// a nudge always follows a backoff draw, so the guard holds whenever nudgeSpent is set
 		if (this.retries !== 0 || this.retryBackoff?.attempts) {
 			this.nudgeSpent = false;
 			this.retries = 0;

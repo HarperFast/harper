@@ -76,7 +76,6 @@ describe('NodeReplicationConnection.nudgeReconnect', () => {
 		let nudges = 0;
 		for (let second = 0; second < 600; second++) {
 			failedAttempts(connection, 1);
-			// a socket that opens and fails within seconds of identifying
 			connection.socketOpenedAt = timers.now;
 			timers.now += 1_000;
 			connection.noteSocketClosed();

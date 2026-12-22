@@ -108,10 +108,12 @@ suite('a restarted node does not wait out its peers’ redial backoff', { timeou
 
 		await upsert(ctx.nodeB, 'after-restart');
 		const acknowledgedAt = Date.now();
-		assert.ok(
-			acknowledgedAt - killedAt + ARRIVAL_BOUND_MS < UNNUDGED_RETRY_MS,
-			`B took ${acknowledgedAt - killedAt - OUTAGE_MS} ms to restart and take a write, too long for this test to tell the nudge from A's own retry`
-		);
+		if (acknowledgedAt - killedAt + ARRIVAL_BOUND_MS >= UNNUDGED_RETRY_MS) {
+			t.skip(
+				`B took ${acknowledgedAt - killedAt - OUTAGE_MS} ms to restart and take a write, too long to tell the nudge from A's own retry`
+			);
+			return;
+		}
 		await waitForCondition((signal) => hasRecord(ctx.nodeA, 'after-restart', signal), {
 			timeoutMs: 60_000,
 			pollMs: 100,

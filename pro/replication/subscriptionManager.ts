@@ -1411,7 +1411,6 @@ export function removeRestoredNodeFromFailoverEntry(
 }
 export let disconnectedFromNode; // this is set by thread to handle when a node is disconnected (or notify main thread so it can handle)
 export let connectedToNode; // this is set by thread to handle when a node is connected (or notify main thread so it can handle)
-// set by each thread: a peer identified itself on this node's replication server (harper#5382)
 export let peerArrived: ((arrival: { name: string; database: string }) => void) | undefined;
 const nodeMap = new Map(); // this is a map of all nodes that are available to connect to
 const selfCatchupOfDatabase = new Map<string, number>(); // this is a map of databases that need to catch up to themselves, and the time of the last audit entry (to start from)
