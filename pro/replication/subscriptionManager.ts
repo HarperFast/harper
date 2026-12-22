@@ -234,7 +234,6 @@ const connectionReplicationMap = new Map<string, DBReplicationStatusMap>();
 let nextAssignment = 0;
 // Proxies a staggered sweep move is pending for, by proxyOwnerKey, so a later tick does not schedule them twice.
 const pendingProxyMoves = new Set<string>();
-// When the next proxy move may dial, shared by every tick and the primary-move path (paceProxyMove).
 let nextProxyMoveAt = 0;
 
 /**
@@ -531,7 +530,7 @@ export function proxyRetirement(database: string, url: string, node: any): any {
 	return { type: 'unsubscribe-from-node', database, url, nodes: [node], clearStatus: true };
 }
 
-// Whether a failover can move a peer a peer's subscriptions onto this entry: it must be live and not on
+// Whether a failover can move a peer's subscriptions onto this entry: it must be live and not on
 // its way out, since an unsubscribed host reports connected until its close lands.
 export function canRelayFailover(entry: ReplicationConnectionStatus | undefined, shard: any): boolean {
 	return !!entry && !entry.unsubscribed && entry.connected !== false && entry.nodes?.[0]?.shard === shard;
@@ -567,13 +566,15 @@ export function chooseFailoverRelay(args: {
 export function planHostedProxyMoves(
 	hosted: readonly any[],
 	target: { name: string; entry: any } | undefined,
-	now = Date.now()
+	now = Date.now(),
+	originWanted: (node: any) => boolean = () => true
 ): any[] {
 	if (!target) return [];
 	return hosted.filter(
 		(node) =>
 			node &&
 			node.name !== target.name &&
+			originWanted(node) &&
 			!(node.endTime < now) &&
 			!target.entry.nodes?.some((existing) => existing?.name === node.name)
 	);
@@ -2129,9 +2130,8 @@ export async function startOnMainThread(options) {
 				if (hostedProxies) {
 					// Kept in the entry, apart from the primary's payload, so a restored node still tears its proxy down.
 					dbReplicationWorkers.get(databaseName).nodes = withHostedProxies(nodes, hostedProxies);
-					// Placed again through the same paced queue as the reconcile's sweep, which rechecks each when it runs.
-					const replacement = dbReplicationWorkers.get(databaseName);
-					for (const proxied of retiredProxies ?? []) queueProxyMove(replacement, databaseName, proxied);
+					for (const proxied of retiredProxies ?? [])
+						queueProxyMove(dbReplicationWorkers.get(databaseName), databaseName, proxied);
 				}
 			}
 			if (shouldSubscribe) {
@@ -2464,7 +2464,13 @@ export async function startOnMainThread(options) {
 		const target = relay
 			? nextFailoverRelay(database, fromName, shardingFailoverShard(database, entry.nodes[0]?.shard))
 			: undefined;
-		const placed = planHostedProxyMoves(hosted, target);
+		// An origin this node has stopped subscribing to is not relayed onward.
+		const placed = planHostedProxyMoves(
+			hosted,
+			target,
+			Date.now(),
+			(node) => !connectionReplicationMap.get(getNodeURL(node))?.get(database)?.unsubscribed
+		);
 		for (const node of hosted) {
 			try {
 				retireProxy(database, entry.url, node, liveWorkers);
@@ -2572,9 +2578,7 @@ export async function startOnMainThread(options) {
 			/* a failing log sink is not worth the recovery path */
 		}
 	}
-	// Contained per proxy, like the truth pass: this tick's stale and wedge recovery still has to run. Rechecked
-	// when it runs, since a staggered move can find its proxy moved, retired or back on a responsive worker.
-	// Queue a proxy's move on the shared pace, once per proxy until it runs; false when one is already queued.
+	// Once per proxy until its move runs; false when one is already queued.
 	function queueProxyMove(entry: any, database: string, node: any): boolean {
 		const key = proxyOwnerKey(database, entry.url, node);
 		if (pendingProxyMoves.has(key)) return false;
@@ -2582,22 +2586,24 @@ export async function startOnMainThread(options) {
 		// Monotonic, so a clock stepped back cannot push the queue's next slot out by the step.
 		const { delay, nextFreeAt } = paceProxyMove(performance.now(), nextProxyMoveAt);
 		nextProxyMoveAt = nextFreeAt;
-		const move = () => moveSilentProxy(key, entry, database, node);
+		const move = () => moveSilentProxy(key, entry.url, database, node);
 		if (delay === 0) move();
 		else setTimeout(move, delay).unref();
 		return true;
 	}
-	function moveSilentProxy(key: string, entry: any, database: string, node: any) {
+	// Contained per proxy, like the truth pass. Rechecked when it runs, against the relay's entry then: a staggered move
+	// can find its proxy moved, retired, back on a responsive worker, or taken over by a stale owner's replacement.
+	function moveSilentProxy(key: string, url: string, database: string, node: any) {
 		pendingProxyMoves.delete(key);
+		const entry = connectionReplicationMap.get(url)?.get(database);
 		try {
-			if (connectionReplicationMap.get(entry.url)?.get(database) !== entry || entry.unsubscribed) return;
-			if (!entry.nodes?.includes(node)) return;
+			if (!entry || entry.unsubscribed || !entry.nodes?.includes(node)) return;
 			const pool = placementPool();
 			if (pool.length === 0 || pool.includes(proxyWorker(database, entry.url, node))) return;
 			retireProxy(database, entry.url, node, replicationWorkers());
 			connectToNextWorker(node, database, entry.nodes[0]);
 		} catch (error) {
-			logger.warn('Error moving failover subscription', database, node.name, 'via', entry.url, error);
+			logger.warn('Error moving failover subscription', database, node.name, 'via', url, error);
 		}
 	}
 	function reconcileWorkers(onCadence = true) {

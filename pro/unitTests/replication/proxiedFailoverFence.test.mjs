@@ -249,6 +249,15 @@ describe('planHostedProxyMoves', () => {
 		const a = { name: 'a' };
 		assert.deepStrictEqual(planHostedProxyMoves([a], target, 1000), [a]);
 	});
+	it('skips an origin this node no longer wants', () => {
+		const relay = { name: 'r', entry: { nodes: [{ name: 'r' }] } };
+		const kept = { name: 'a' };
+		const dropped = { name: 'b' };
+		assert.deepStrictEqual(
+			planHostedProxyMoves([kept, dropped], relay, Date.now(), (node) => node !== dropped),
+			[kept]
+		);
+	});
 	it('places none when there is no relay to go to', () => {
 		assert.deepStrictEqual(planHostedProxyMoves([{ name: 'a' }], undefined, 1000), []);
 	});
