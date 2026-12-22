@@ -100,7 +100,7 @@ describe('sqlEngine signed numeric literals end-to-end', function () {
 		},
 	];
 
-	let T, originalEngine, originalAllowFullScan;
+	let T, JoinTarget, originalEngine, originalAllowFullScan;
 
 	before(() => {
 		originalEngine = process.env.HARPER_SQL_ENGINE;
@@ -124,12 +124,25 @@ describe('sqlEngine signed numeric literals end-to-end', function () {
 				{ name: 'label', type: 'String' },
 			],
 		});
+		JoinTarget = table({
+			table: 'SqlSignedLiteralJoin',
+			database: 'test',
+			schemaDefined: true,
+			attributes: [
+				{ name: 'id', isPrimaryKey: true, type: 'Int' },
+				{ name: 'refId', type: 'Int', indexed: true },
+				{ name: 'note', type: 'String' },
+			],
+		});
 	});
 
 	after(async () => {
 		if (originalEngine === undefined) delete process.env.HARPER_SQL_ENGINE;
 		else process.env.HARPER_SQL_ENGINE = originalEngine;
-		configUtils.updateConfigObject(CONFIG_PARAMS.SQL_ALLOWFULLSCAN, originalAllowFullScan);
+		if (originalAllowFullScan !== undefined) {
+			configUtils.updateConfigObject(CONFIG_PARAMS.SQL_ALLOWFULLSCAN, originalAllowFullScan);
+		}
+		await JoinTarget?.dropTable();
 		await T?.dropTable();
 	});
 
@@ -355,26 +368,63 @@ describe('sqlEngine signed numeric literals end-to-end', function () {
 		});
 	});
 
-	describe('ORDER BY and HAVING referencing a SELECT alias fall back to legacy', () => {
-		before(reseed);
+	describe('GROUP BY, HAVING, and ORDER BY referencing a SELECT alias fall back to legacy', () => {
+		before(async () => {
+			await reseed();
+			for await (const { id } of JoinTarget.search({ select: ['id'], allowFullScan: true }))
+				await JoinTarget.delete(id);
+			await JoinTarget.put({ id: 1, refId: 2, note: 'b' });
+			await JoinTarget.put({ id: 2, refId: 4, note: 'a' });
+		});
 
-		for (const query of [
-			`SELECT id, i AS s FROM ${TABLE} WHERE cat = 'a' AND i IS NOT NULL ORDER BY s * -1 LIMIT 2`,
-			`SELECT id, i * -1 AS neg FROM ${TABLE} WHERE cat = 'a' AND i IS NOT NULL ORDER BY neg LIMIT 2`,
-			`SELECT id, i * -1 AS i FROM ${TABLE} WHERE cat = 'a' AND i IS NOT NULL ORDER BY i LIMIT 2`,
-			`SELECT t.id, t.i AS s FROM ${TABLE} AS t WHERE t.cat = 'a' AND t.i IS NOT NULL ORDER BY t.s * -1 LIMIT 2`,
-			`SELECT cat, COUNT(*) AS c FROM ${TABLE} WHERE cat = 'a' GROUP BY cat HAVING c > -1`,
-			`SELECT cat, COUNT(*) AS c FROM ${TABLE} WHERE cat = 'a' GROUP BY cat ORDER BY c DESC`,
+		for (const [query, expected] of [
+			[
+				`SELECT id, i AS s FROM ${TABLE} WHERE cat = 'a' AND i IS NOT NULL ORDER BY s * -1 LIMIT 2`,
+				[
+					{ id: 5, s: 10 },
+					{ id: 4, s: 3 },
+				],
+			],
+			[
+				`SELECT id, i * -1 AS neg FROM ${TABLE} WHERE cat = 'a' AND i IS NOT NULL ORDER BY neg LIMIT 2`,
+				[
+					{ id: 5, neg: -10 },
+					{ id: 4, neg: -3 },
+				],
+			],
+			[
+				`SELECT id, i * -1 AS i FROM ${TABLE} WHERE cat = 'a' AND i IS NOT NULL ORDER BY i LIMIT 2`,
+				[
+					{ id: 5, i: -10 },
+					{ id: 4, i: -3 },
+				],
+			],
+			[
+				`SELECT t.id, t.i AS s FROM ${TABLE} AS t WHERE t.cat = 'a' AND t.i IS NOT NULL ORDER BY t.s * -1 LIMIT 2`,
+				[
+					{ id: 5, s: 10 },
+					{ id: 4, s: 3 },
+				],
+			],
+			[`SELECT cat, COUNT(*) AS c FROM ${TABLE} WHERE cat = 'a' GROUP BY cat HAVING c > -1`, [{ cat: 'a', c: 6 }]],
+			[`SELECT cat, COUNT(*) AS c FROM ${TABLE} WHERE cat = 'a' GROUP BY cat ORDER BY c DESC`, [{ cat: 'a', c: 6 }]],
 		]) {
 			it(`falls back to legacy under auto and refuses under new: ${query}`, async () => {
 				await assert.rejects(() => sql(query, 'new'), /unsupported query/);
 				const legacyRows = await sql(query, 'legacy');
 				const autoRows = await sql(query, 'auto');
+				assert.deepStrictEqual(autoRows, expected);
 				assert.deepStrictEqual(autoRows, legacyRows);
 			});
 		}
 
-		it('keeps identity aliases and qualified real columns on v2', async () => {
+		it('refuses GROUP BY on a SELECT alias under new and falls back to legacy under auto', async () => {
+			const query = `SELECT i * -1 AS neg, COUNT(*) AS c FROM ${TABLE} WHERE cat = 'a' GROUP BY neg`;
+			await assert.rejects(() => sql(query, 'new'), /unsupported query/);
+			await assert.rejects(() => sql(query, 'auto'), /unknown column/i);
+		});
+
+		it('keeps identity aliases, aggregate arguments, qualified real columns, and joined identity aliases on v2', async () => {
 			const identity = await sql(`SELECT id, i AS i FROM ${TABLE} WHERE cat = 'a' AND i > -6 ORDER BY i ASC`, 'new');
 			assert.deepStrictEqual(
 				identity.map((r) => r.id),
@@ -388,6 +438,24 @@ describe('sqlEngine signed numeric literals end-to-end', function () {
 				qualified.map((r) => r.id),
 				[2, 3, 4, 5]
 			);
+			const maxLabel = await sql(
+				`SELECT cat, MAX(label) AS label FROM ${TABLE} WHERE cat = 'a' GROUP BY cat HAVING MAX(label) > 'a'`,
+				'new'
+			);
+			assert.deepStrictEqual(maxLabel, [{ cat: 'a', label: 'seed' }]);
+			const sumInt = await sql(
+				`SELECT cat, SUM(i) AS i FROM ${TABLE} WHERE cat = 'a' GROUP BY cat HAVING SUM(i) > -5 ORDER BY SUM(i)`,
+				'new'
+			);
+			assert.deepStrictEqual(sumInt, [{ cat: 'a', i: -2 }]);
+			const joined = await sql(
+				`SELECT a.id, a.i AS i, b.note AS note FROM ${TABLE} AS a INNER JOIN test.SqlSignedLiteralJoin AS b ON a.id = b.refId WHERE a.cat = 'a' ORDER BY note ASC`,
+				'new'
+			);
+			assert.deepStrictEqual(joined, [
+				{ id: 4, i: 3, note: 'a' },
+				{ id: 2, i: -5, note: 'b' },
+			]);
 		});
 	});
 });
