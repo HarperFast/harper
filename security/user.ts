@@ -632,8 +632,8 @@ function provenanceOf(username: string, entries: UserEntries): UserProvenance {
 
 function createdTimeOf(record: any): number | undefined {
 	const created = record?.__createdtime__;
-	const time = created instanceof Date ? created.getTime() : created;
-	return typeof time === 'number' && Number.isFinite(time) && time > 0 ? time : undefined;
+	const time = typeof created === 'number' ? created : created instanceof Date ? created.getTime() : undefined;
+	return Number.isFinite(time) && time > 0 ? time : undefined;
 }
 
 /** The `__createdtime__` of the hdb_user record `user` was resolved from, if it was resolved from one. */

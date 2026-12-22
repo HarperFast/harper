@@ -767,14 +767,9 @@ function updateSession(this: SessionState, updatedSession) {
 			expiresAt = Math.min(expiresAt ?? this.providerExpiresAt, this.providerExpiresAt);
 		}
 	}
-	if (updatedSession.user != null && typeof updatedSession.signedInAt !== 'number') {
-		// a write never moves a sign-in later, or it would date an earlier user's session after a recreated user's record
-		const stored = this.storedSession;
-		updatedSession.signedInAt =
-			stored?.user === updatedSession.user
-				? (stored.signedInAt ?? stored.getUpdatedTime?.() ?? Date.now())
-				: Date.now();
-	}
+	if (updatedSession.user != null)
+		updatedSession.signedInAt = signInTimeOf(this.storedSession, updatedSession, signingIn, request.user);
+	this.storedSession = updatedSession;
 	// trust in the transport must not become a cookie that works from anywhere else
 	const actingUser = signingIn ?? request.user;
 	if (
@@ -838,6 +833,23 @@ async function startProviderSession(this: SessionState, user: ProviderPrincipal)
 	return identityPrincipal;
 }
 
+/**
+ * The `signedInAt` a session write stores. Only a login dates a sign-in by what it supplies; any other write to the same
+ * user keeps the earliest date, so rewriting an earlier user's row cannot date it after a recreated user's record.
+ */
+function signInTimeOf(stored, updated, signingIn, requestUser): number {
+	const supplied = Number.isFinite(updated.signedInAt) ? updated.signedInAt : undefined;
+	if (signingIn && supplied !== undefined) return supplied;
+	const actingUser = signingIn ?? requestUser;
+	if (stored?.user === updated.user) {
+		const storedAt = Number.isFinite(stored.signedInAt) ? stored.signedInAt : stored.getUpdatedTime?.();
+		if (Number.isFinite(storedAt)) return supplied === undefined ? storedAt : Math.min(supplied, storedAt);
+	}
+	if (supplied !== undefined) return supplied;
+	const created = actingUser?.username === updated.user ? userRecordCreatedTime(actingUser) : undefined;
+	return Math.max(Date.now(), created ?? 0);
+}
+
 /** Whether a session was signed in before its user's record was created (security/DESIGN.md, harper#1564). */
 function signedInBeforeUser(session, user: User | undefined): boolean {
 	const createdTime = userRecordCreatedTime(user);
@@ -866,7 +878,7 @@ async function loginWithSession(this: SessionState, username: string, password?:
 		request.user = principalFromStored(stored) ?? providerUser;
 		return;
 	}
-	// before the lookup, so a user recreated during it is not dated before its record
+	// before the lookup, so a user recreated during it does not get a sign-in dated after its record
 	const signInStarted = Date.now();
 	const user: any = token
 		? await validateLoginToken(token)

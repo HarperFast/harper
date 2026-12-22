@@ -1099,7 +1099,7 @@ describe('a token without iat_ms is judged by whole-second iat (harper#1564)', (
 	});
 
 	after(async () => {
-		rw_get_tokens();
+		rw_get_tokens?.();
 		await testUtils.seedUsers();
 	});
 

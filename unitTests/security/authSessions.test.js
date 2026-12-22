@@ -129,7 +129,7 @@ describe('authentication session helpers', function () {
 		const cookieFor = (id) => `example_com-hdb-session=${id}`;
 		let id;
 		beforeEach(() => (id = `recreated-${Math.random().toString(36).slice(2)}`));
-		afterEach(() => databases.system.hdb_session.delete(id));
+		afterEach(() => id && databases.system.hdb_session.delete(id));
 
 		it('refuses a session signed in before its user record was created', async () => {
 			await recreatedUser();
@@ -178,6 +178,20 @@ describe('authentication session helpers', function () {
 			assert.strictEqual(typeof rewritten.signedInAt, 'number');
 			const { user } = await authenticate(remoteRequest({ cookie: cookieFor(id) }));
 			assert.strictEqual(user, undefined);
+		});
+
+		it('keeps the date of a login through a later write in the same request that does not spread it', async () => {
+			await databases.system.hdb_session.put({ id, user: 'admin', signedInAt: 1 });
+			const basicAdmin = `Basic ${Buffer.from('admin:password').toString('base64')}`;
+			await authenticate(remoteRequest({ cookie: cookieFor(id), authorization: basicAdmin }), async (request) => {
+				await request.login('admin', 'password');
+				await request.session.update({ user: 'admin', step: 1 });
+			});
+			const stored = await databases.system.hdb_session.get(id);
+			assert.strictEqual(stored.step, 1);
+			assert.ok(stored.signedInAt > 1, 'the stale row date came back');
+			const { user } = await authenticate(remoteRequest({ cookie: cookieFor(id) }));
+			assert.strictEqual(user?.username, 'admin');
 		});
 
 		it('accepts a session stored without signedInAt after its user record was created', async () => {
