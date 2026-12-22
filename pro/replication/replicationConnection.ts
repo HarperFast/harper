@@ -175,6 +175,8 @@ import {
 } from './sharedStatusSlots.ts';
 import {
 	dropOwnOriginExclusion,
+	servesFailoverProxy,
+	subscribesThisNode,
 	ownOriginCoverage,
 	skipCounterPosition,
 	skippedSequenceUpdateTarget,
@@ -5064,6 +5066,11 @@ export function findOwnOriginRecoveryRange(
 	);
 }
 
+/** The address `hdb_nodes` holds for a node; getSync, since a get() on a cache miss is a Promise. */
+function nodeRowUrl(name: string): string | undefined {
+	return getHDBNodeTable().primaryStore.getSync(name)?.url;
+}
+
 /**
  * `timeRange` is `false` for an excluded origin, `{ startTime, endTime }` for a listed one, and `undefined` for
  * neither, which matches only under an exclusion list (a multi-log range) and only above the origin's `floor`.
@@ -6582,12 +6589,15 @@ export function replicateOverWS(
 		);
 	}
 	let remoteNodeName: string;
-	// the name the peer announced for itself in NODE_NAME, which a configured identity can differ from
 	let announcedRemoteNodeName: string | undefined;
-	// Only the connected node sends its own writes, so excluding it under its configured or announced name drops them
-	// all; a stale hdb_nodes row of a renamed peer puts its new name in the exclusion set (harper#4819).
+	// A subscription to the connected node's own data receives its writes only here, so excluding it under its configured
+	// or announced name drops them all; a stale hdb_nodes row of a renamed peer puts its new name in the exclusion set
+	// (harper#4819). A failover proxy, dialed under the relay's name for another node's data, keeps that exclusion: the
+	// relay's own writes arrive on its direct socket.
 	const excludesConnectedNode = (nodeName: string) =>
-		nodeName !== getThisNodeName() && (nodeName === remoteNodeName || nodeName === announcedRemoteNodeName);
+		nodeName !== getThisNodeName() &&
+		(nodeName === remoteNodeName || nodeName === announcedRemoteNodeName) &&
+		!servesFailoverProxy(options.connection);
 	let residencyIdentityBound = false;
 	const configuredPeerName = options.connection?.tentativeNode
 		? undefined
@@ -10685,12 +10695,16 @@ export function replicateOverWS(
 							? data.filter((node) => node.name === getThisNodeName())
 							: data;
 						const excludedNodes: string[] | undefined = restrictedSendingOrigins ? undefined : message[2]; // use the third argument for exclusion list
-						// A peer receives this node's writes from this node and nowhere else, so an exclusion of this node's own
-						// name is never a redundant path but a stale view of it: a node renamed since, which the peer still
-						// subscribes to under the old name while excluding the new one (computeExclusionOrigins walks every
-						// hdb_nodes row). Honored, it skips every local write while the peer's cursor advances past them
-						// (harper#4819). Redundant delivery is recoverable; a wrong exclusion is not.
-						if (dropOwnOriginExclusion(excludedNodes, nodeSubscriptions, getThisNodeName()))
+						// A subscription to this node's own data excluding this node's current name is a stale view of it: a node
+						// renamed since, which the peer still subscribes to under the old name while excluding the new one
+						// (computeExclusionOrigins walks every hdb_nodes row). Honored, it skips every local write while the peer's
+						// cursor advances past them (harper#4819). A failover proxy for another member legitimately excludes it.
+						const subscribesOwnData = subscribesThisNode(
+							nodeSubscriptions.map(({ name }) => name).filter((name) => name !== remoteNodeName),
+							getThisNodeName(),
+							nodeRowUrl
+						);
+						if (subscribesOwnData && dropOwnOriginExclusion(excludedNodes, nodeSubscriptions, getThisNodeName()))
 							logger.warn?.(
 								connectionId,
 								`${remoteNodeName} excluded this node (${getThisNodeName()}) as an origin of ${databaseName} while subscribing to it as`,
@@ -10978,7 +10992,7 @@ export function replicateOverWS(
 						let currentSequenceId = Infinity; // the last sequence number in the audit log that we have processed, set this with a finite number from the subscriptions
 						let sentSequenceId; // the last sequence number we have sent
 						// Every record at or below it was framed or skipped: the skip timer advertises only this (harper#4819).
-						let walkedSequenceId: number | undefined;
+						let walkedSequenceId = 0;
 						// this node's id in the database's mapping, read once the subscription resolves
 						let ownSendNodeId: number | undefined;
 						let ownOriginSkipWarnedAt = 0;
@@ -10986,7 +11000,8 @@ export function replicateOverWS(
 						// Every skip still advances the peer's cursor, so a write made here that this subscription does not cover
 						// is gone for that peer unless someone sees this: warn, throttled, at the first skip and then once a minute.
 						const warnOwnOriginSkip = () => {
-							ownOriginSkipsSinceWarn++;
+							// the clock is read at the first skip and then once per 256, not per record
+							if (++ownOriginSkipsSinceWarn % 256 !== 1 && ownOriginSkipWarnedAt) return;
 							const now = Date.now();
 							if (now - ownOriginSkipWarnedAt < OWN_ORIGIN_SKIP_WARN_INTERVAL) return;
 							logger.warn?.(
@@ -11138,7 +11153,8 @@ export function replicateOverWS(
 									typeof timeRange !== 'object' &&
 										subscriptionNodeId === ownSendNodeId &&
 										!ownLogRangeFailed &&
-										!restrictedSendingOrigins
+										!restrictedSendingOrigins &&
+										subscribesOwnData
 										? 'own-origin'
 										: 'origin'
 								);
@@ -11489,7 +11505,7 @@ export function replicateOverWS(
 							}
 							// Add new excluded nodes (remove their logs from the iterator)
 							for (const nodeName of nodesToExclude) {
-								if (nodeName === getThisNodeName()) {
+								if (nodeName === getThisNodeName() && subscribesOwnData) {
 									logger.warn?.(
 										connectionId,
 										`${remoteNodeName} asked to exclude this node (${getThisNodeName()}) as an origin of ${databaseName}; still sending this node's writes, as a peer can receive them only from here`
@@ -12823,7 +12839,11 @@ export function replicateOverWS(
 											// The frame carries the real key; this cursor only climbs. Append order is not key order, so a
 											// late-committed older entry would otherwise drag the resume point back over records sent.
 											if (key > passKey) {
-												if (passKey > (walkedSequenceId ?? 0) && !(ownLogSliced && !ownLogSlice.drained))
+												if (
+													passKey > walkedSequenceId &&
+													ownLogRange !== auditLogIterable &&
+													!(ownLogSliced && !ownLogSlice.drained)
+												)
 													walkedSequenceId = passKey;
 												passKey = key;
 											}

@@ -59,6 +59,31 @@ export function dropOwnOriginExclusion(
 }
 
 /**
+ * Whether a subscription asks for this node's own data rather than relaying another member's, as a failover proxy
+ * does: it names this node, or only names with no address of their own apart from this node's, as a stale name has.
+ */
+export function subscribesThisNode(
+	names: string[],
+	ownName: string | undefined,
+	urlOf: (name: string) => string | undefined
+): boolean {
+	if (!ownName || names.includes(ownName)) return true;
+	const ownUrl = urlOf(ownName);
+	return names.every((name) => {
+		const url = urlOf(name);
+		return !url || url === ownUrl;
+	});
+}
+
+/** An outbound session dialed under one node's name to subscribe to another's data: a failover proxy. */
+export function servesFailoverProxy(
+	connection: { configuredNodeName?: string; nodeSubscriptions?: Array<{ name?: string }> } | undefined
+): boolean {
+	const subscribed = connection?.nodeSubscriptions?.[0]?.name;
+	return !!connection?.configuredNodeName && !!subscribed && subscribed !== connection.configuredNodeName;
+}
+
+/**
  * Whether a peer's subscription covers writes that originate on this node. `false` in `subscribedNodeIds` is an
  * excluded origin, an object a listed one, and undefined an unlisted one, which only an exclusion list sends.
  */
