@@ -15,85 +15,33 @@ Harper collects real-time telemetry and statistics across all operations, URL en
 
 ## Storage Tables
 
-Analytics data is stored in two system tables in the `system` database:
+Analytics data is stored in one system table in the `system` database:
 
-| Table               | Description                                                                                 |
-| ------------------- | ------------------------------------------------------------------------------------------- |
-| `hdb_raw_analytics` | Per-second raw entries recorded by each thread. One record per second per active thread.    |
-| `hdb_analytics`     | Aggregate entries recorded once per minute, summarizing all per-second data across threads. |
+| Table           | Description                                                                                                                 |
+| --------------- | --------------------------------------------------------------------------------------------------------------------------- |
+| `hdb_analytics` | Aggregate entries recorded once per aggregation period (a minute by default), summarizing what every thread reported in it. |
 
-Both tables require `superuser` permission to query.
+The table requires `superuser` permission to query. With [`analytics.history`](#analyticshistory) on, which is the default from v5.5.0 unless [`rollbackVersion`](../configuration/upgrades.md#feature-activation) holds it off, the aggregate entries go to the node's history store and this table gets no new rows. Before v5.5.0 a second table, `hdb_raw_analytics`, held per-second entries; see [Per-thread reports](#per-thread-reports).
 
-## Raw Analytics (`hdb_raw_analytics`)
+## Per-Thread Reports
 
-Raw entries are recorded once per second (when there is activity) by each thread. Each record captures all activity in the last second along with system resource information. Records use the timestamp in milliseconds since epoch as the primary key.
+<VersionBadge type="changed" version="v5.5.0" />
 
-Query raw analytics using `search_by_conditions` on the `hdb_raw_analytics` table. The example below fetches 10 seconds of raw entries:
+Each thread reports its activity to the main thread about once per second, when there is any. The main thread adds each report to the current aggregation period in memory, and when the period ends it writes the period's rows to `hdb_analytics` (or, with [`analytics.history`](#analyticshistory) on, to the history store only). The reports themselves are not stored, so the finest stored resolution is one row per series per [`analytics.aggregatePeriod`](#analyticsaggregateperiod).
 
-```http
-POST http://localhost:9925
-Content-Type: application/json
+Before v5.5.0, every report was written to the `hdb_raw_analytics` table, kept for an hour, and read back by the aggregation. From v5.5.0:
 
-{
-    "operation": "search_by_conditions",
-    "schema": "system",
-    "table": "hdb_raw_analytics",
-    "conditions": [{
-        "search_attribute": "id",
-        "search_type": "between",
-        "search_value": [1688594000000, 1688594010000]
-    }]
-}
-```
+- **`hdb_raw_analytics` is no longer written.** The table is still present in the `system` database. Harper removes the entries an earlier version left in it when the main thread receives its first analytics report after a start, if that is before it begins to shut down, so a node with analytics disabled, or in read-only mode, keeps them, as does a node that stops before any thread has reported; if the removal fails it is logged and tried again at the next start. Once the entries are removed a query against the table returns no rows, and anything that polls it for new entries sees none. Read analytics with [`get_analytics`](./operations.md#get_analytics); for values at a finer resolution than a minute, lower `analytics.aggregatePeriod`.
+- **Periods not yet written are held in memory only.** Stopping or restarting Harper loses the reports not yet written: the period in progress, and a finished period still waiting for its aggregation. Together that is up to about one and a half aggregation periods, a minute and a half by default. If aggregation had fallen behind, it also loses the other finished periods that were waiting, up to ten.
+- **Memory follows the number of series, not the request rate.** A period holds one row for each series, however many reports arrive. If aggregation falls behind, finished periods wait in memory to be written. Once more than ten wait, or they hold more than 50,000 rows between them, the main thread drops the oldest and logs a warning with the number of reports dropped. It never drops the period in progress or the newest finished period, whatever their size.
+- **`analytics.aggregatePeriod: 0` stores nothing.** Threads still report, but no period is aggregated and no row is written. Before v5.5.0 that setting still wrote every report to `hdb_raw_analytics`.
+- **`analytics.rawRetentionMs` is ignored.** The setting is still accepted, so an existing configuration loads.
 
-Example raw entry:
-
-```json
-{
-	"time": 1688594390708,
-	"period": 1000.8336279988289,
-	"metrics": [
-		{
-			"metric": "bytes-sent",
-			"path": "search_by_conditions",
-			"type": "operation",
-			"mean": 201,
-			"distribution": [198, { "value": 202, "count": 3 }],
-			"count": 4
-		},
-		{
-			"metric": "memory",
-			"threadId": 2,
-			"rss": 1492664320,
-			"heapTotal": 124596224,
-			"heapUsed": 119563120,
-			"external": 3469790,
-			"arrayBuffers": 798721
-		},
-		{
-			"metric": "utilization",
-			"idle": 138227.52767700003,
-			"active": 70.5066209952347,
-			"utilization": 0.0005098165086230495
-		}
-	],
-	"threadId": 2,
-	"totalBytesProcessed": 12182820,
-	"id": 1688594390708.6853
-}
-```
-
-Metrics that record sampled values carry `mean`, `distribution`, and `count`. `distribution` is a
-percentile-bucket summary of the period's samples rather than every sample: at most ten entries, one
-per percentile boundary (`p1`, `p10`, `p25`, `median`, `p75`, `p90`, `p95`, `p99`, `p999`, and the
-maximum). An entry is a bare number when its bucket covers a single sample, or
-`{ "value": <sample>, "count": <samples> }` when it covers several, so a consumer reading raw
-entries must handle both shapes. The aggregate table's percentile fields are rolled up from these
-buckets.
+A thread reports the samples of a sampled metric (a duration, a size) as counts in fixed buckets, with their exact sum and their smallest and largest value. Bucket `i` holds the samples greater than 2<sup>i/16</sup> and at most 2<sup>(i+1)/16</sup>, so there are 16 buckets for each doubling, covering magnitudes from 2<sup>-64</sup> to 2<sup>64</sup>; a smaller or larger magnitude is counted in the first or last bucket, and a sample that is not a finite number is counted in `count` and the sum and in no bucket. Bucket counts add: the counts of several reports, summed bucket by bucket, are exactly the counts of all their samples taken together. The percentile fields of an aggregate row are read from those sums (see [percentile accuracy](#percentile-accuracy)).
 
 ## Aggregate Analytics (`hdb_analytics`)
 
-Aggregate entries are recorded once per minute, combining per-second raw entries from all threads into a single summary record. Use `search_by_conditions` on the `hdb_analytics` table with a broader time range:
+Aggregate entries are recorded once per minute, combining what all threads reported in the period into one row for each series. While [`analytics.history`](#analyticshistory) is on (the default, unless `rollbackVersion` holds it off) the table gets no new rows, so read with [`get_analytics`](./operations.md#get_analytics) there. Otherwise, use `search_by_conditions` on the `hdb_analytics` table with a broader time range:
 
 ```http
 POST http://localhost:9925
@@ -137,7 +85,15 @@ Example aggregate entry:
 
 <VersionBadge type="changed" version="v5.4.0" />
 
-Gauges that each thread reports and aggregation sums across threads (`memory`, `read-transaction-queue-depth`, `write-transaction-queue-depth`, `mqtt-connections`, and `ws-connections`) carry the aggregation `period` on their aggregate rows; before v5.4.0 it read `0`. Aggregate `memory` and queue-depth rows also no longer carry `threadId`, which held the sum of the reporting threads' ids. Raw entries keep their `threadId`.
+Gauges that each thread reports and aggregation sums across threads (`memory`, `read-transaction-queue-depth`, `write-transaction-queue-depth`, `mqtt-connections`, and `ws-connections`) carry the aggregation `period` on their aggregate rows; before v5.4.0 it read `0`. Aggregate `memory` and queue-depth rows also no longer carry `threadId`, which held the sum of the reporting threads' ids.
+
+### Percentile accuracy
+
+<VersionBadge type="changed" version="v5.5.0" />
+
+The percentile fields of an aggregate row (`p1`, `p10`, `p25`, `median`, `p75`, `p90`, `p95`, `p99`, `p999`) are read from the summed [bucket counts](#per-thread-reports) of every sample that all threads recorded in the period. Each one is the value of the bucket that holds the sample at that rank, kept within the period's smallest and largest sample, so it is within 2.17% of that sample. A series whose samples are all equal reads that value at every percentile. The bound holds for magnitudes from 2<sup>-64</sup> to 2<sup>64</sup>, and the ranks are taken over the finite samples.
+
+Before v5.5.0, each thread reported at most ten points a second and the aggregate interpolated between the points of all reports, which read high: by 10% to 40% at most percentiles in Harper's own measurements of skewed series, and by more at `p1` and at the tail of a heavy-tailed one. The percentile values of an unchanged workload are therefore different from v5.5.0 on, and mostly lower. `mean`, `count` and the field names are unchanged.
 
 ## Standard Metrics
 
@@ -145,35 +101,35 @@ Harper automatically tracks the following metrics for all services. Applications
 
 ### HTTP Metrics
 
-| `metric`             | `path`        | `method`       | `type`                      | Unit  | Description                                                                                                                   |
-| -------------------- | ------------- | -------------- | --------------------------- | ----- | ----------------------------------------------------------------------------------------------------------------------------- |
-| `duration`           | resource path | request method | `cache-hit` or `cache-miss` | ms    | Duration of request handler                                                                                                   |
-| `duration`           | route path    | request method | `fastify-route`             | ms    | Duration of Fastify route handler                                                                                             |
-| `duration`           | operation     |                | `operation`                 | ms    | Duration of Operations API operation                                                                                          |
-| `request-time`       | resource path | request method | `cache-hit` or `cache-miss` | ms    | Time from dispatch to response ready, request queue wait included (see [`request-time`](#request-time))                       |
-| `request-time`       | route path    | request method | `fastify-route`             | ms    |                                                                                                                               |
-| `request-time`       | operation     |                | `operation`                 | ms    |                                                                                                                               |
-| `duration-by-thread` |               |                |                             | ms    | `duration` per worker thread across all its requests, in `hdb_analytics` only (see [per-thread metrics](#per-thread-metrics)) |
-| `success`            | resource path | request method |                             | %     | Percentage of successful requests                                                                                             |
-| `success`            | route path    | request method | `fastify-route`             | %     |                                                                                                                               |
-| `success`            | operation     |                | `operation`                 | %     |                                                                                                                               |
-| `bytes-sent`         | resource path | request method |                             | bytes | Response bytes sent                                                                                                           |
-| `bytes-sent`         | route path    | request method | `fastify-route`             | bytes |                                                                                                                               |
-| `bytes-sent`         | operation     |                | `operation`                 | bytes |                                                                                                                               |
-| `transfer`           | resource path | request method | `operation`                 | ms    | Duration of response transfer                                                                                                 |
-| `transfer`           | route path    | request method | `fastify-route`             | ms    |                                                                                                                               |
-| `transfer`           | operation     |                | `operation`                 | ms    |                                                                                                                               |
-| `socket-routed`      |               |                |                             | %     | Percentage of sockets immediately routed                                                                                      |
-| `tls-handshake`      |               |                |                             | ms    | TLS handshake duration                                                                                                        |
-| `tls-reused`         |               |                |                             | %     | Percentage of TLS sessions reused                                                                                             |
-| `cache-hit`          | table name    |                |                             | %     | Percentage of cache hits                                                                                                      |
-| `cache-resolution`   | table name    |                |                             | ms    | Duration of resolving uncached entries                                                                                        |
+| `metric`             | `path`        | `method`       | `type`                      | Unit  | Description                                                                                                                  |
+| -------------------- | ------------- | -------------- | --------------------------- | ----- | ---------------------------------------------------------------------------------------------------------------------------- |
+| `duration`           | resource path | request method | `cache-hit` or `cache-miss` | ms    | Duration of request handler                                                                                                  |
+| `duration`           | route path    | request method | `fastify-route`             | ms    | Duration of Fastify route handler                                                                                            |
+| `duration`           | operation     |                | `operation`                 | ms    | Duration of Operations API operation                                                                                         |
+| `request-time`       | resource path | request method | `cache-hit` or `cache-miss` | ms    | Time from dispatch to response ready, request queue wait included (see [`request-time`](#request-time))                      |
+| `request-time`       | route path    | request method | `fastify-route`             | ms    |                                                                                                                              |
+| `request-time`       | operation     |                | `operation`                 | ms    |                                                                                                                              |
+| `duration-by-thread` |               |                |                             | ms    | `duration` per worker thread across all its requests, in aggregate rows only (see [per-thread metrics](#per-thread-metrics)) |
+| `success`            | resource path | request method |                             | %     | Percentage of successful requests                                                                                            |
+| `success`            | route path    | request method | `fastify-route`             | %     |                                                                                                                              |
+| `success`            | operation     |                | `operation`                 | %     |                                                                                                                              |
+| `bytes-sent`         | resource path | request method |                             | bytes | Response bytes sent                                                                                                          |
+| `bytes-sent`         | route path    | request method | `fastify-route`             | bytes |                                                                                                                              |
+| `bytes-sent`         | operation     |                | `operation`                 | bytes |                                                                                                                              |
+| `transfer`           | resource path | request method | `operation`                 | ms    | Duration of response transfer                                                                                                |
+| `transfer`           | route path    | request method | `fastify-route`             | ms    |                                                                                                                              |
+| `transfer`           | operation     |                | `operation`                 | ms    |                                                                                                                              |
+| `socket-routed`      |               |                |                             | %     | Percentage of sockets immediately routed                                                                                     |
+| `tls-handshake`      |               |                |                             | ms    | TLS handshake duration                                                                                                       |
+| `tls-reused`         |               |                |                             | %     | Percentage of TLS sessions reused                                                                                            |
+| `cache-hit`          | table name    |                |                             | %     | Percentage of cache hits                                                                                                     |
+| `cache-resolution`   | table name    |                |                             | ms    | Duration of resolving uncached entries                                                                                       |
 
 #### `request-time`
 
 <VersionBadge version="v5.4.0" />
 
-`request-time` measures from when Harper dispatches a request to when its response is ready, before the body is sent: the handler time that `duration` records, plus any wait in the HTTP request queue that [`http.requestQueueLimit`](../http/configuration.md#httprequestqueuelimit) bounds. It is recorded only for requests that pass through that queue, which are those with a method other than `GET`, `HEAD`, and `OPTIONS`, and only when analytics is enabled as the request arrives. It does not include the TLS handshake, request parsing, or any wait for the event loop before dispatch; [`event-loop-delay`](#per-thread-metrics) covers that wait. For a request that Node's HTTP server hands to a Fastify route, it also includes the Harper request chain that ran first, such as authentication; a request the uWS backend hands to Fastify records no `request-time`. Raw entries carry `mean` and `distribution` in milliseconds and a `count` of requests, and aggregate rows add percentiles. It is not recorded on Bun.
+`request-time` measures from when Harper dispatches a request to when its response is ready, before the body is sent: the handler time that `duration` records, plus any wait in the HTTP request queue that [`http.requestQueueLimit`](../http/configuration.md#httprequestqueuelimit) bounds. It is recorded only for requests that pass through that queue, which are those with a method other than `GET`, `HEAD`, and `OPTIONS`, and only when analytics is enabled as the request arrives. It does not include the TLS handshake, request parsing, or any wait for the event loop before dispatch; [`event-loop-delay`](#per-thread-metrics) covers that wait. For a request that Node's HTTP server hands to a Fastify route, it also includes the Harper request chain that ran first, such as authentication; a request the uWS backend hands to Fastify records no `request-time`. An aggregate row carries `mean` and percentiles in milliseconds and a `count` of requests. It is not recorded on Bun.
 
 ### MQTT / WebSocket Metrics
 
@@ -295,11 +251,9 @@ emitted for LMDB-backed databases, and not for the synchronous `commitSync()` pa
 transaction-log replay. Each sample covers one commit attempt, not one logical write transaction — a
 sample is recorded whether the attempt succeeds or fails, and a transient-conflict retry records its
 own sample, so `count` can exceed the number of logical writes. A sample is only recorded once an
-attempt settles, so a commit that is still outstanding contributes nothing yet. Raw entries
-(`hdb_raw_analytics`) carry `mean`,
-`distribution`, and `count`; percentiles (`p1`, `p10`, `p25`, `median`, `p75`, `p90`, `p95`, `p99`,
-`p999`) are only available on the aggregate (`hdb_analytics`) once raw entries are rolled up. Query
-the aggregate table for percentile-based alerting. With the default
+attempt settles, so a commit that is still outstanding contributes nothing yet. Its percentiles
+(`p1`, `p10`, `p25`, `median`, `p75`, `p90`, `p95`, `p99`, `p999`) are on the aggregate rows,
+written once per aggregation period. With the default
 [`analytics.aggregatePeriod`](#analyticsaggregateperiod) of 60 seconds, those alerts can observe new
 aggregate values no more than once per minute.
 
@@ -331,16 +285,16 @@ signal when the guard trips. Tune the threshold against a baseline for your work
 
 <VersionBadge version="v5.4.0" />
 
-| `metric`             | Key attributes              | Other    | Unit | Description                                                                                |
-| -------------------- | --------------------------- | -------- | ---- | ------------------------------------------------------------------------------------------ |
-| `event-loop-delay`   | `mean`, `maxDelay`, `count` | `thread` | ms   | How late the thread's event loop ran a 20 ms timer, on average and at worst                |
-| `duration-by-thread` | `mean`, `count`             | `thread` | ms   | Handler `duration` across every request one worker thread handled, in `hdb_analytics` only |
+| `metric`             | Key attributes              | Other    | Unit | Description                                                                               |
+| -------------------- | --------------------------- | -------- | ---- | ----------------------------------------------------------------------------------------- |
+| `event-loop-delay`   | `mean`, `maxDelay`, `count` | `thread` | ms   | How late the thread's event loop ran a 20 ms timer, on average and at worst               |
+| `duration-by-thread` | `mean`, `count`             | `thread` | ms   | Handler `duration` across every request one worker thread handled, in aggregate rows only |
 
-Each `hdb_analytics` row names its thread in `thread`, the thread's `worker_threads` `threadId`, which changes when a worker is replaced. In `hdb_raw_analytics` the same id is the entry's `threadId`.
+Each aggregate row names its thread in `thread`, the thread's `worker_threads` `threadId`, which changes when a worker is replaced.
 
-`event-loop-delay` comes from Node's [`monitorEventLoopDelay`](https://nodejs.org/api/perf_hooks.html#perf_hooksmonitoreventloopdelayoptions), which fires a timer every 20 ms. `mean` and `maxDelay` are the milliseconds by which it fired late, so an idle thread reads about 0, and `count` is the number of timer firings, not requests. A thread writes an entry only in a second in which it recorded other analytics. The measurement restarts with each report, and again when activity resumes after a quiet gap of more than a second, so a stall during that gap is not reported. A stall that begins in the same loop turn as that restart, or as a report's flush, is not measured either. An `hdb_analytics` row carries the count-weighted `mean`, the largest `maxDelay` in the period, and the summed `count`, with no percentiles. It is not recorded on Bun.
+`event-loop-delay` comes from Node's [`monitorEventLoopDelay`](https://nodejs.org/api/perf_hooks.html#perf_hooksmonitoreventloopdelayoptions), which fires a timer every 20 ms. `mean` and `maxDelay` are the milliseconds by which it fired late, so an idle thread reads about 0, and `count` is the number of timer firings, not requests. A thread reports an entry only in a second in which it recorded other analytics. The measurement restarts with each report, and again when activity resumes after a quiet gap of more than a second, so a stall during that gap is not reported. A stall that begins in the same loop turn as that restart, or as a report's flush, is not measured either. An aggregate row carries the count-weighted `mean`, the largest `maxDelay` in the period, and the summed `count`, with no percentiles. It is not recorded on Bun.
 
-`duration-by-thread` exists only in `hdb_analytics`: aggregation combines every `duration` entry a thread recorded in the period into one row for that thread, with the total `count` and the count-weighted `mean`, and keeps no percentiles. The per-path detail for each thread stays in `hdb_raw_analytics`, whose raw entries carry their `threadId`. The `duration` rows are unchanged, so do not add the two together.
+`duration-by-thread` exists only as an aggregate row (in `hdb_analytics`, or in the history store with [`analytics.history`](#analyticshistory) on): aggregation combines every `duration` entry a thread recorded in the period into one row for that thread, with the total `count` and the count-weighted `mean`, and keeps no percentiles. The per-path detail for each thread is not kept (before v5.5.0 it was in `hdb_raw_analytics`). The `duration` rows are unchanged, so do not add the two together.
 
 ### Resource Usage Metrics
 
@@ -404,15 +358,16 @@ thread with no recordable activity in a given second emits no row at all rather 
 `depth: 0`. Absence of a sample is not the same as a healthy reading, particularly for
 `read-transaction-queue-depth` on an otherwise-quiet thread holding a single long-lived read.
 
-The raw per-thread entries in `hdb_raw_analytics` retain each thread's true instantaneous `depth` and
-per-period `maxDepth`; treat those as the reliable source for spike detection. The aggregate
-`hdb_analytics` table is not a sum of per-thread peaks — each thread's `maxDepth` is first averaged
-across its raw samples for the period, then those per-thread averages are summed — so a brief
-single-thread spike is diluted rather than preserved. Always alert on the `maxDepth` field of each
-queue-depth entry in an `hdb_raw_analytics` record's `metrics` array (or lower the
-sampling/aggregation period) rather than relying on the aggregate table to catch short spikes. Tune
-the concrete alert threshold against a baseline for your workload, since absolute depth scales with
-worker-thread count and per-transaction size.
+<VersionBadge type="changed" version="v5.5.0" />
+
+An aggregate row sums, across threads, each thread's highest `maxDepth` in the period and each
+thread's mean `depth`. The per-thread peaks need not have happened at the same moment, so the summed
+`maxDepth` is an upper bound on the node's concurrent depth, and one thread's brief spike shows as that
+thread's share of it. For a finer view, lower [`analytics.aggregatePeriod`](#analyticsaggregateperiod).
+Before v5.5.0 the per-second, per-thread values could be read from `hdb_raw_analytics`, which is no
+longer written (see [Per-thread reports](#per-thread-reports)). Tune the concrete alert threshold
+against a baseline for your workload, since absolute depth scales with worker-thread count and
+per-transaction size.
 
 #### `resource-usage` Metric
 
@@ -430,7 +385,7 @@ Includes everything returned by Node.js [`process.resourceUsage()`](https://node
 
 Harper Pro's CPU profiler (see [`analytics.profiling`](#analyticsprofiling)) samples a worker's stack with a timer signal, and while it runs the worker's event-loop idle time is under-counted, so `utilization` reads high: an idle worker can report 70%. The profiler captures one and two `aggregatePeriod`s after application load and then every thousand periods, about 16.7 hours at the default 60 seconds. It now samples only for one period before each capture: from application load until the second capture, and then for one period in every thousand.
 
-A `hdb_raw_analytics` entry whose `metrics` include `profiler-sampling` is one whose `utilization` sample overlapped sampling. Its `total` is the milliseconds sampled since that worker's previous entry, and its `count` is 1. In `hdb_analytics`, the period's `total` is summed over the node's workers, and `count` is the number of entries that overlapped sampling. When using `utilization` as a load signal, set the flagged raw entries aside. An aggregate `utilization` row already includes them, so discard a period whose `profiler-sampling` row has a `count` above 0, or set `analytics.profiling: false`.
+A worker's report carries a `profiler-sampling` entry when its `utilization` sample overlapped sampling. The period's aggregate `profiler-sampling` row has the milliseconds sampled, summed over the node's workers, in `total`, and the number of reports that overlapped sampling in `count`. An aggregate `utilization` row includes those reports, so when using `utilization` as a load signal, discard a period whose `profiler-sampling` row has a `count` above 0, or set `analytics.profiling: false`. Before v5.5.0 the flagged per-second entries could be set aside one by one in `hdb_raw_analytics`.
 
 ## Full-text Analytics
 
@@ -438,7 +393,7 @@ A `hdb_raw_analytics` entry whose `metrics` include `profiler-sampling` is one w
 
 The optional `fulltext` metric reports native search/indexing operations, queues and phases, wrapper logical batches and preparation failures, and cached reader observations. [Configure `analytics.fullText`](../configuration/options.md#analyticsfulltext) to enable it. The omitted block creates no polling timer or full-text export; native accounting still accumulates. Operator collection and persistence also require Harper analytics to be enabled on a writable node: `analytics.aggregatePeriod: -1` disables analytics, and read-only mode (`storage.readOnly`, `HARPER_READONLY` or the `--readonly` flag) disables it. Collection uses already-open handles and never opens a cold index.
 
-The implied cadence is 60 seconds per handle, staggered across writers and readers. Rows use the existing raw/aggregate analytics pipeline, retention and protected [analytics operations](./operations.md). Synchronous snapshots and export have measurable cost; qualify your index count and cadence before enabling them broadly. No production overhead bound is implied.
+The implied cadence is 60 seconds per handle, staggered across writers and readers. Rows use the existing analytics pipeline, retention and protected [analytics operations](./operations.md). Synchronous snapshots and export have measurable cost; qualify your index count and cadence before enabling them broadly. No production overhead bound is implied.
 
 Read the metric with:
 
@@ -499,7 +454,7 @@ Type: `number` (seconds)
 
 Default: `60`
 
-How frequently Harper aggregates raw per-second entries into the `hdb_analytics` summary table. Lowering this gives higher-resolution aggregate data at the cost of more frequent aggregation work and more rows in `hdb_analytics`.
+The length of one aggregation period: how often Harper writes what the threads reported, to the `hdb_analytics` summary table or, with [`analytics.history`](#analyticshistory) on, to the history store. Lowering this gives higher-resolution aggregate data at the cost of more frequent aggregation work and more rows in `hdb_analytics` (or more records in the store). With `0`, analytics are collected and never aggregated or stored; `-1` disables analytics.
 
 ### `analytics.storageInterval`
 
@@ -507,7 +462,7 @@ Type: `number`
 
 Default: `10`
 
-Number of aggregation cycles between disk-volume measurements. With the default `aggregatePeriod` of `60` and `storageInterval` of `10`, Harper records `database-size`, `table-size`, and `storage-volume` metrics every 10 minutes. Set to `0` to disable storage-volume sampling entirely — useful when running on systems where `statfs` is expensive or unavailable (e.g., some FUSE mounts).
+Number of aggregation cycles between disk-volume measurements. With the default `aggregatePeriod` of `60` and `storageInterval` of `10`, Harper records `database-size`, `table-size`, and `storage-volume` metrics every 10 minutes. Set to `0` to disable storage-volume sampling entirely — useful when running on systems where `statfs` is expensive or unavailable (e.g., some FUSE mounts). The `node-storage` metric walks the whole root directory, so a cycle starts that walk and does not wait for it: the size is stored by the first cycle after the walk finishes.
 
 ### `analytics.replicate`
 
@@ -515,7 +470,65 @@ Type: `boolean`
 
 Default: `false`
 
-When enabled, aggregate analytics entries are replicated across the cluster so a single peer can answer aggregate queries for the whole topology. Raw per-thread entries (`hdb_raw_analytics`) are always node-local. Enable when running a centralized analytics consumer; leave disabled in large clusters to avoid replication overhead for high-cardinality metrics.
+When enabled, aggregate analytics entries are replicated across the cluster so a single peer can answer aggregate queries for the whole topology. Enable when running a centralized analytics consumer; leave disabled in large clusters to avoid replication overhead for high-cardinality metrics. Set it on every node, and restart Harper right after changing it (a config reload before the restart can stop history without starting replication): a node without it neither sends its entries nor takes those of others. While it is `true`, [`analytics.history`](#analyticshistory) stays off.
+
+Before v5.5.0, a configuration without the key replicated, which is possible on a node first installed on 4.5 or earlier. Such a node stops replicating `hdb_analytics` when it is upgraded to v5.5.0, whatever `rollbackVersion` says; set the key to `true` before the upgrade to keep it replicating. See [what a cluster sees during a rolling upgrade](/release-notes/v5-lincoln/5.5#queries-on-the-analytics-tables-see-no-new-rows-after-the-upgrade).
+
+### `analytics.history`
+
+<VersionBadge version="v5.5.0" />
+
+Type: `boolean`
+
+Default: on, for a new install and for a node upgraded in place; off while [`rollbackVersion`](../configuration/upgrades.md#feature-activation) names a version before 5.5, until `activate_features` removes that key
+
+Keep analytics history in the node's own store, and answer `get_analytics`, `list_metrics` and `describe_metric` from it (see [Analytics history](./operations.md#analytics-history)). The store sits in the storage directory as `` `analytics`/history ``, holds only this node's history, is not replicated and is not part of database backups. It keeps one wide record per aggregation period in three tiers and rolls each tier up into the next, keeping histograms rather than percentiles so rolled-up percentiles stay accurate.
+
+Whether history is on:
+
+- **Set to `true` or `false`**, the setting decides, whatever `rollbackVersion` says. Restart Harper after changing it. If the running process reads its configuration again before that, as it does when a component is deployed, the change applies from the next aggregation.
+- **Not set**, history is on. A node upgraded in place moves to the store at its first start on v5.5.0, so a rollback to 5.4 after that has no analytics for the time spent on v5.5.0. To keep that time readable by 5.4, set `rollbackVersion: '5.4'` before you upgrade: the node then keeps writing `hdb_analytics` until you run [`activate_features`](../configuration/upgrades.md#feature-activation), which takes effect without a restart (the next aggregation goes to the store). [`get_status`](../configuration/upgrades.md#checking-what-is-held) lists the feature as `analyticsHistory`.
+- **History is off in any case** while [`analytics.replicate`](#analyticsreplicate) is `true` (the table then holds every node's rows and stays the source, and is written as before), and none is written while `analytics.aggregatePeriod` stores nothing or the node is in read-only mode (the read operations still read a store that holds history). `get_status` shows what `rollbackVersion` and the configuration decide, not whether the store is in use, so it can report the feature as enabled while one of these keeps the store out of use.
+
+While history is on, the store is the only place an aggregation period is kept:
+
+- **`hdb_analytics` gets no new rows.** The rows already in it stay, answer the time before the store's first record, and expire as before (after a year by default). Anything that reads the table directly sees nothing newer. See [Reading `hdb_analytics` directly](#reading-hdb_analytics-directly).
+- **A period the store does not take is not stored.** That is a period whose write to the store fails, or one that ends while a store that holds history, or may hold it, cannot be opened (the open is tried again at each period, and logged). It is not written to the table instead. While Harper has no permission to write the store's directory, or the disk is full, each period is lost with a warning, and recording resumes without a restart once it can write again. If permission is lost, or the disk reports an error, during a write or flush, recording may resume only after a restart.
+- **A metric the store cannot encode is left out of that period,** with a warning that names it (up to five metrics a period), and the period's other metrics are stored. Examples are a metric name over about 4,000 bytes and a `BigInt` value or label beyond 64 bits.
+- **A store that cannot be opened, and in which Harper finds no stored history,** leaves analytics on `hdb_analytics`, written and read as with history off, for as long as that Harper process runs. Harper looks for a tier's log files under the store's `transaction_logs` directory, so a store restored without that directory counts as having none, and one whose directory it cannot read counts as having some. Harper logs one warning, which names the store's path and the error. Each later start with history on looks and tries again.
+- **Turning history off** (`analytics.history: false`, or `rollbackVersion: '5.4'` set on a node that already has history) sends the read operations back to `hdb_analytics`, which has no rows for the time history was on, so that time reads as empty. The store is kept on disk: with history back on, that time is read again, as far as each tier's retention reaches, and the time history was off after the store's first record is a gap.
+- **Going back to 5.4** has the same effect, with or without `rollbackVersion` set after history was on: 5.4 writes and reads `hdb_analytics`, shows no analytics for the time history was on, and leaves the store's directory alone.
+- **Backups.** The store is not in a database backup, so a node restored from one, or a replacement node, has no analytics for the time history was on.
+- **After a restart**, the first aggregation waits out the period that was running, counted from the store's newest record. On the default tiers the store takes about 90 MB a year at 76 series per aggregation period, and about 830 MB at 764, in a measurement where an eighth of the series are latency series whose values spread over three decades.
+
+#### Reading `hdb_analytics` directly
+
+A query against the table (`search_by_conditions`, SQL, a REST or resource read) and the external [Prometheus exporter](https://github.com/HarperFast/prometheus-exporter), which reads the table, get no new rows from a node with history on. After a plain upgrade to v5.5.0 they still succeed: they return the rows from before the upgrade, until those expire, and nothing newer. Before you upgrade a node to v5.5.0 (or, with `rollbackVersion` set, before you run `activate_features`), and before you put a new v5.5.0 install behind an existing dashboard, do one of these:
+
+- Read with [`get_analytics`](./operations.md#get_analytics), which reads the table and the store. Depending on how far back `start_time` is, the store answers with [rolled-up rows](./operations.md#analytics-history). It needs permission for that operation.
+- Set `analytics.history: false`, which keeps the table written. 5.4 ignores the setting, so you can add it before the upgrade.
+- Scrape Harper's own metrics endpoint, `/metrics`, in place of the exporter. 5.4 does not have it: keep the table written across the upgrade, with `analytics.history: false` or `rollbackVersion: '5.4'`, until the scrape has moved.
+
+### `analytics.historyTiers`
+
+<VersionBadge version="v5.5.0" />
+
+Type: `array`
+
+Default: `[{ retention: '48h' }, { period: 600, retention: '30d' }, { period: 3600, retention: '365d' }]`
+
+Retention of the three history tiers, and the bucket length of tiers 2 and 3 in seconds. Tier 1 holds one record per aggregation period and takes no `period`; tier 3's `period` must be a larger whole multiple of tier 2's, and tiers 1 and 2 must each keep at least twice the next tier's `period`. A tier's records expire by age alone, whether or not they were rolled up, so its disk use stays within its retention. A node that was down longer than a tier's retention loses the part of one coarser bucket that tier had not rolled up yet (at most 10 minutes of tier-1 records, on the default tiers), and a tier whose rollup keeps failing for longer than its retention loses the records that were not rolled up; each failure is logged as a warning. `retention` is a duration (`'30d'`, `'12h'`) or a number of seconds. Changing a tier's `period` starts that tier empty; until it fills, a read that would use it reads the finer tiers, which reach back only as far as their own retention. The records it held at the old `period` are not read, but they stay on disk until they pass the retention that tier had. If you set the old `period` back on the same tier before then, those within the `retention` you set with it are read again. The setting is read when the store opens, so a change takes effect at the next restart. While history is in use, these retentions bound what is kept, and `analytics.aggregateRetentionMs` applies only to the rows `hdb_analytics` still holds.
+
+```yaml
+analytics:
+  history: true
+  historyTiers:
+    - retention: 72h
+    - period: 300
+      retention: 14d
+    - period: 3600
+      retention: 180d
+```
 
 ### `analytics.profiling`
 

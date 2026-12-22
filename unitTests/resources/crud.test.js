@@ -1,7 +1,7 @@
 require('../testUtils');
 const assert = require('assert');
 const { setupTestDBPath } = require('../testUtils');
-const { table, databases } = require('#src/resources/databases');
+const { table } = require('#src/resources/databases');
 const { transaction } = require('#src/resources/transaction');
 const { setMainIsWorker } = require('#src/server/threads/manageThreads');
 const { RequestTarget } = require('#src/resources/RequestTarget');
@@ -14,10 +14,15 @@ describe('CRUD operations with the Resource API', () => {
 	const PUBLISHED_MESSAGE_BYTES = 2048;
 	const FLUSH_RACE_BYTES = 987654;
 	let publishIteration = 0;
+	const receivedReports = [];
+	let stopReceiving;
 
 	before(async function () {
 		setupTestDBPath();
 		setMainIsWorker(true);
+		stopReceiving = analytics.onAnalyticsReport((threadId, metrics) =>
+			receivedReports.push({ time: Date.now(), metrics })
+		);
 		let relationship_attribute = {
 			name: 'related',
 			type: 'CRUDRelatedTable',
@@ -122,15 +127,9 @@ describe('CRUD operations with the Resource API', () => {
 		registerTests();
 	});
 	// These assertions mean "one operation recorded more than N bytes", which the window MEAN does not
-	// answer. The percentile distribution runs to the 100th, so it always carries that value.
+	// answer. A sampled series reports the exact largest value it recorded.
 	function largestRecordedValue(metric) {
-		if (!Array.isArray(metric?.distribution)) return undefined;
-		let largest = -Infinity;
-		for (const entry of metric.distribution) {
-			const value = typeof entry === 'number' ? entry : entry?.value;
-			if (typeof value === 'number' && value > largest) largest = value;
-		}
-		return largest === -Infinity ? undefined : largest;
+		return metric?.histogram?.max;
 	}
 	it('names only the computed indexes whose resolver this thread lacks', function () {
 		assert.deepStrictEqual(CRUDTable.unresolvedComputedIndexes(), []);
@@ -148,13 +147,20 @@ describe('CRUD operations with the Resource API', () => {
 		Unresolved.setComputedAttribute('upper', (record) => record.name?.toUpperCase());
 		assert.deepStrictEqual(Unresolved.unresolvedComputedIndexes(), []);
 	});
-	it('reads the largest single write from a distribution rather than the window mean', function () {
-		const diluted = { mean: 8.333333333333334, count: 3, distribution: [{ value: 1, count: 2 }, 23] };
+	it('reads the largest single write from the reported maximum rather than the window mean', async function () {
+		const reported = [];
+		const removeListener = analytics.addAnalyticsListener((metrics) => {
+			for (const entry of metrics) if (entry?.metric === 'largest-write-probe') reported.push(entry);
+		});
+		try {
+			for (const bytes of [1, 1, 23]) analytics.recordAction(bytes, 'largest-write-probe');
+			await waitFor(() => reported.length > 0, { timeout: 5000, message: 'the probe was reported' });
+		} finally {
+			removeListener();
+		}
+		const [diluted] = reported;
 		assert(!(diluted.mean > 20));
 		assert.equal(largestRecordedValue(diluted), 23);
-		assert.equal(largestRecordedValue({ distribution: [28] }), 28);
-		assert.equal(largestRecordedValue({ distribution: [44, { value: 78, count: 65 }, 79] }), 79);
-		assert.equal(largestRecordedValue({ distribution: [] }), undefined);
 		assert.equal(largestRecordedValue({ mean: 12 }), undefined);
 	});
 	it('keeps an analytics sample recorded while its window is being flushed', async function () {
@@ -178,15 +184,11 @@ describe('CRUD operations with the Resource API', () => {
 		const observed = [];
 		try {
 			return await waitFor(
-				async () => {
-					if (!databases.system?.hdb_raw_analytics) return undefined;
-					const analyticsResults = await databases.system.hdb_raw_analytics.search({
-						conditions: [{ attribute: 'id', comparator: 'greater_than_equal', value: start }],
-					});
+				() => {
 					const recorded = new Set();
 					observed.length = 0;
-					for await (let { metrics } of analyticsResults) {
-						if (!Array.isArray(metrics)) continue;
+					for (const { time, metrics } of receivedReports) {
+						if (!(time >= start) || !Array.isArray(metrics)) continue;
 						for (const entry of metrics) {
 							if (entry?.path !== 'CRUDTable' || !metricNames.includes(entry.metric)) continue;
 							const largest = largestRecordedValue(entry);
@@ -357,6 +359,7 @@ describe('CRUD operations with the Resource API', () => {
 		});
 	}
 	after(() => {
+		stopReceiving?.();
 		analytics.setAnalyticsEnabled(false); // restore to normal unit test behavior
 	});
 });

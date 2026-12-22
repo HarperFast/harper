@@ -85,6 +85,8 @@ export interface Context {
 	user?: User;
 	/** The `Last-Event-ID` header an event-stream client sends when it reconnects (HTTP requests only). */
 	lastEventId?: string;
+	/** The WebSocket subprotocol the handshake answered, when a handler on the port registered it (WebSocket requests only). */
+	webSocketProtocol?: string;
 	/** Check the username and password against the core user table to verify user identity */
 	/** Signs in with a password, or with a Harper or identity-provider token as `token`, and stores the session. */
 	login?: (username: string | undefined, password?: string, token?: string) => Promise<void>;

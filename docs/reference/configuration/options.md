@@ -416,9 +416,12 @@ analytics:
   replicate: false
 ```
 
-- `aggregatePeriod` — Aggregation interval (seconds); _Default_: `60` (Added in: v4.5.0)
+- `aggregatePeriod` — Aggregation interval (seconds); `0` collects analytics without aggregating or storing them; _Default_: `60` (Added in: v4.5.0)
+- `rawRetentionMs` <VersionBadge type="changed" version="v5.5.0" /> — Ignored: per-thread reports are no longer stored. See [Per-thread reports](../analytics/overview.md#per-thread-reports)
 - `storageInterval` — Aggregation cycles between storage-volume measurements (`0` disables); _Default_: `10`
-- `replicate` — Replicate analytics data across cluster; _Default_: `false`
+- `replicate` — Replicate analytics data across cluster; _Default_: `false` (before v5.5.0, a configuration without the key replicated)
+- `history` <VersionBadge version="v5.5.0" /> — Keep analytics history in the node's own tiered store, in place of new `hdb_analytics` rows, and answer the analytics read operations from it. See [`analytics.history`](../analytics/overview.md#analyticshistory); _Default_: on, or off while [`rollbackVersion`](./upgrades.md#feature-activation) names a version before 5.5
+- `historyTiers` <VersionBadge version="v5.5.0" /> — Retention and bucket length of the history tiers. See [`analytics.historyTiers`](../analytics/overview.md#analyticshistorytiers)
 - `logging` — Per-subsystem logger override for analytics writes. See [Logging Configuration](../logging/configuration.md#analyticslogging)
 - `fullText` <VersionBadge version="v5.4.0" /> — Optional full-text telemetry collection and export; defaults to omitted/off. See [Full-text analytics](../analytics/overview.md#full-text-analytics).
 - `profiling` <VersionBadge type="changed" version="v5.4.0" /> — Harper Pro only. Run the CPU profiler that records `cpu-usage`; it samples only in short windows and flags the `utilization` samples it affects. See [`analytics.profiling`](../analytics/overview.md#analyticsprofiling); _Default_: `true`
@@ -546,6 +549,27 @@ Root directory for all Harper persistent data, config, logs, and components.
 ```yaml
 rootPath: /var/lib/harper
 ```
+
+---
+
+## `rollbackVersion`
+
+<VersionBadge version="v5.5.0" />
+
+Type: `string` (a quoted `major.minor`)
+
+Default: unset
+
+The version this node must stay able to roll back to. While it is set, a feature that arrives in a later version and cannot be rolled back stays off, unless that feature's own setting turns it on. Set it on the version you are running, before you upgrade; see [Feature Activation](./upgrades.md#feature-activation) for the steps.
+
+```yaml
+rollbackVersion: '5.4'
+```
+
+- **Quote the value.** Unquoted, `5.10` is the number 5.1. A value that is not a string naming a version is invalid, and an invalid value holds every such feature off until it is corrected or removed; Harper still starts, and logs an error at each start. From a configuration variable, an empty map is ignored instead and a malformed `$union` stops the start ([Limits](./upgrades.md#limits)).
+- **Read at startup only.** Set it in the configuration file, through `set_configuration` (which refuses an invalid value), or through `HARPER_SET_CONFIG`, `HARPER_CONFIG` or `HARPER_DEFAULT_CONFIG`. There is no `ROLLBACKVERSION` environment variable or CLI flag.
+- **Removed by [`activate_features`](../operations-api/operations.md#activate_features)**, which also turns the held features on in the running process.
+- **Per node.** A cloned node does not copy it. `rollbackVersion` is a reserved component name.
 
 ---
 

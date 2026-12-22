@@ -2374,6 +2374,122 @@ try {
 				pressureServer.close();
 			}
 		});
+
+		it('answers a multi-token offer with exactly one registered protocol, and exposes it', async function () {
+			const selected = [];
+			const protocolPort = await getFreeTcpPort();
+			const protocolServer = await createUwsServer({
+				host: '127.0.0.1',
+				port: protocolPort,
+				handler: () => ({ status: 200, body: 'http' }),
+				wsProtocols: new Set(['harper-v2']),
+				wsHandler: (ws, upgrade) => selected.push({ adapter: ws.protocol, upgrade: upgrade.protocol }),
+			});
+			const clients = [];
+			const connect = async (offer) => {
+				const client = new WebSocket(`ws://127.0.0.1:${protocolPort}/`, offer);
+				clients.push(client);
+				await once(client, 'open', { signal: AbortSignal.timeout(5000) });
+				return client;
+			};
+			try {
+				const matching = await connect(['legacy', 'harper-v2']);
+				assert.strictEqual(matching.protocol, 'harper-v2');
+				await waitFor(() => selected.length === 1);
+				assert.deepStrictEqual(selected[0], { adapter: 'harper-v2', upgrade: 'harper-v2' });
+
+				const unmatched = await connect(['other']);
+				assert.strictEqual(unmatched.protocol, 'other');
+				await waitFor(() => selected.length === 2);
+				assert.deepStrictEqual(selected[1], { adapter: 'other', upgrade: undefined });
+				const unmatchedList = await connect(['x', 'y']);
+				assert.strictEqual(unmatchedList.protocol, 'x');
+				await waitFor(() => selected.length === 3);
+				assert.deepStrictEqual(selected[2], { adapter: 'x', upgrade: undefined });
+
+				for (const offer of ['harper-v2, ,x', 'harper-v2, harper-v2', 'bad token']) {
+					const request = http.get({
+						host: '127.0.0.1',
+						port: protocolPort,
+						path: '/',
+						headers: {
+							'Connection': 'Upgrade',
+							'Upgrade': 'websocket',
+							'Sec-WebSocket-Version': '13',
+							'Sec-WebSocket-Key': 'dGhlIHNhbXBsZSBub25jZQ==',
+							'Sec-WebSocket-Protocol': offer,
+						},
+						signal: AbortSignal.timeout(5000),
+					});
+					const status = await new Promise((resolve, reject) => {
+						request.once('response', (response) => {
+							response.resume();
+							resolve(response.statusCode);
+						});
+						request.once('upgrade', (_response, socket) => {
+							socket.destroy();
+							resolve(101);
+						});
+						request.once('error', reject);
+					});
+					assert.strictEqual(status, 400, offer);
+				}
+				assert.strictEqual(selected.length, 3);
+			} finally {
+				for (const client of clients) client.terminate();
+				protocolServer.close();
+			}
+		});
+
+		it('closes the connection rather than skip a send refused past the backpressure limit', async function () {
+			this.timeout(30000);
+			const connections = [];
+			const droppingPort = await getFreeTcpPort();
+			const droppingServer = await createUwsServer({
+				host: '127.0.0.1',
+				port: droppingPort,
+				handler: () => ({ status: 200, body: 'http' }),
+				wsHandler: (ws) => {
+					const state = { ws, failures: [], closed: false, sent: 0 };
+					connections.push(state);
+					ws.once('close', () => (state.closed = true));
+					ws.once('message', () => {
+						for (let id = 0; id < 512 && state.failures.length === 0; id++) {
+							const message = Buffer.alloc(256 * 1024);
+							message.writeUInt32BE(id);
+							state.sent++;
+							ws.send(message, (error) => error && state.failures.push(error));
+						}
+					});
+				},
+			});
+			const client = new WebSocket(`ws://127.0.0.1:${droppingPort}/`);
+			try {
+				const received = [];
+				client.on('message', (message) => received.push(message.readUInt32BE()));
+				const closed = once(client, 'close', { signal: AbortSignal.timeout(15000) });
+				await once(client, 'open', { signal: AbortSignal.timeout(5000) });
+				client.pause();
+				client.send('go');
+				await waitFor(() => connections[0]?.failures.length > 0, 5000);
+				assert.strictEqual(connections[0].ws._socket.closed, true);
+				assert.strictEqual(connections[0].ws._socket.writableNeedDrain, false);
+				client.resume();
+				const [code] = await closed;
+				// cut off without a close frame, which would reach the client after what it has not read
+				assert.strictEqual(code, 1006);
+				await waitFor(() => connections[0].closed, 5000);
+				assert.deepStrictEqual(
+					received,
+					Array.from({ length: received.length }, (_, id) => id),
+					'what arrived is an unbroken prefix of what was sent'
+				);
+				assert.ok(received.length < connections[0].sent);
+			} finally {
+				client.terminate();
+				droppingServer.close();
+			}
+		});
 	}
 );
 
