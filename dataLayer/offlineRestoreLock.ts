@@ -6,7 +6,7 @@
  * The kernel releases it when its holder dies, so a reused process id never reads as a running restore.
  */
 import { randomUUID } from 'node:crypto';
-import { readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { chownSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileLockRelease, tryFileLock } from '@harperfast/rocksdb-js';
 import { ClientError } from '../utility/errors/hdbError.ts';
@@ -17,7 +17,8 @@ import logger from '../utility/logging/harper_logger.ts';
 const LOCK_FILE = '.restore-offline.lock';
 // who holds it shared, for the refusal; beside the lock, whose bytes a Windows lock can make unreadable
 const OWNER_PREFIX = '.restore-offline.';
-const OWNER_RECORD = /^\.restore-offline\.\d+-[0-9a-f-]{36}\.json(\.tmp)?$/;
+const OWNER_RECORD =
+	/^\.restore-offline\.\d+-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.json(\.tmp)?$/;
 
 let serverToken = 0;
 
@@ -25,15 +26,30 @@ function isOwnerRecord(name: string): boolean {
 	return OWNER_RECORD.test(name) && !name.endsWith('.tmp');
 }
 
-function lockFile(path: string, shared: boolean): number {
+function lockFile(base: string, shared: boolean): number {
+	const path = join(base, LOCK_FILE);
+	let token: number;
 	try {
-		return tryFileLock(path, shared);
+		token = tryFileLock(path, shared);
 	} catch (error: any) {
+		const advice = ['EACCES', 'EPERM', 'EROFS'].includes(error?.code)
+			? '; make it readable and writable by the account that runs Harper'
+			: '';
 		throw new Error(
-			`Cannot open ${path}, which keeps Harper and offline archive restores from running at once (${error?.code ?? error?.message}); make it readable and writable by the account that runs Harper`,
+			`Cannot open ${path}, which keeps Harper and offline archive restores from running at once (${error?.code ?? error?.message})${advice}`,
 			{ cause: error }
 		);
 	}
+	// one created by root, as by `sudo harper restore_backup`, must still open for the account that owns the instance
+	if (token !== 0 && process.getuid?.() === 0) {
+		try {
+			const { uid, gid } = statSync(base);
+			chownSync(path, uid, gid);
+		} catch (error) {
+			logger.warn(`Could not give ${path} to the owner of ${base}`, error);
+		}
+	}
+	return token;
 }
 
 function listDir(directory: string): string[] {
@@ -76,9 +92,9 @@ export function holdServerAdmission(): string | undefined {
 	if (serverToken !== 0) return;
 	const base = getHdbBasePath();
 	if (!base) return;
-	const path = join(base, LOCK_FILE);
-	const token = lockFile(path, false);
+	const token = lockFile(base, false);
 	if (token === 0) {
+		const path = join(base, LOCK_FILE);
 		const running = runningRestores(base);
 		return running.length > 0
 			? `An offline restore_backup of ${running.join(', ')} is running on this instance; start Harper once it has finished`
@@ -98,17 +114,18 @@ export function holdServerAdmission(): string | undefined {
 
 export function holdOfflineArchiveRestore(databaseName: string): () => void {
 	const base = getHdbBasePath();
-	const token = lockFile(join(base, LOCK_FILE), true);
+	const record = join(base, `${OWNER_PREFIX}${process.pid}-${randomUUID()}.json`);
+	const temp = `${record}.tmp`;
+	const token = lockFile(base, true);
 	if (token === 0) {
 		throw new ClientError(
 			'Harper is running or starting on this instance; stop it and run restore_backup again, or, except for the system database, run it again once Harper has started, which restores through it',
 			409
 		);
 	}
-	const record = join(base, `${OWNER_PREFIX}${process.pid}-${randomUUID()}.json`);
-	const temp = `${record}.tmp`;
 	try {
-		writeFileSync(temp, JSON.stringify({ pid: process.pid, database: databaseName }), { mode: 0o600 });
+		// readable by a Harper that runs as another account than the restore
+		writeFileSync(temp, JSON.stringify({ pid: process.pid, database: databaseName }), { mode: 0o644 });
 		renameSync(temp, record);
 	} catch (error) {
 		logger.warn('Could not record this offline restore for the refusal a starting Harper prints', error);

@@ -83,7 +83,6 @@ describeUnlessLmdb('offline archive restore and Harper startup', function () {
 		`);
 	}
 
-	/** bin/run.ts's admission, then the staging cleanup of a startup it admits. */
 	function startHarper() {
 		return install.runToReport(`
 			const refusal = require(${JSON.stringify(modules.offlineRestoreLock)}).holdServerAdmission();
@@ -160,7 +159,8 @@ describeUnlessLmdb('offline archive restore and Harper startup', function () {
 		harper.stderr.on('data', (data) => (output += data));
 		const code = await new Promise((resolve, reject) => {
 			harper.once('error', reject);
-			harper.once('exit', (exitCode, signal) => resolve(exitCode ?? signal));
+			// after its output has all arrived
+			harper.once('close', (exitCode, signal) => resolve(exitCode ?? signal));
 		});
 
 		const text = stripVTControlCharacters(output).slice(-2000);
