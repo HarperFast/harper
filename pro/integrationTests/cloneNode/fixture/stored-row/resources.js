@@ -3,7 +3,7 @@ import { createRequire } from 'node:module';
 const FULL_WRITE_HEAD = 0x40000;
 
 function originName(auditStore, nodeId) {
-	if (!nodeId) return null;
+	if (nodeId == null) return null;
 	const { unpack } = createRequire(process.argv[1])('msgpackr');
 	const mapping = unpack(auditStore.getBinary(Symbol.for('remote-ids'))).remoteNameToId;
 	return Object.keys(mapping).find((name) => mapping[name] === nodeId) ?? null;

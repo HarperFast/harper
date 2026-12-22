@@ -5,7 +5,7 @@ const FULL_WRITE_HEAD = 0x40000;
 // The name a replicated entry's origin id stands for: its log's, else the node id mapping the copy delivered
 // (a node that never connected to an origin has no log for it).
 function originName(auditStore, nodeId) {
-	if (!nodeId) return null;
+	if (nodeId == null) return null;
 	const logs = auditStore.loadLogs();
 	for (const [name, log] of auditStore.logByName) if (log === logs[nodeId]) return name;
 	try {
@@ -48,7 +48,6 @@ export class StoredRow extends Resource {
 	}
 }
 
-// Writes committed in one transaction, so a peer applies them in one frame.
 export class WriteTogether extends Resource {
 	static loadAsInstance = false;
 

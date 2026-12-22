@@ -131,6 +131,7 @@ import {
 	exportIdMapping,
 	getIdOfRemoteNode,
 	getNodeNameForId,
+	invalidateNodeNames,
 	remoteToLocalNodeId,
 	getThisNodeId,
 } from '../../resources/nodeIdMapping.ts';
@@ -1316,11 +1317,15 @@ export function boundaryOutranksHead(
 	const boundaryId = boundary.nodeId ?? 0;
 	const headId = head.nodeId ?? 0;
 	if (boundaryId === headId) return false;
-	// Cached because the copy walk reaches this on every tied row. A cached miss can be stale, and core ranks
-	// against the live mapping, so a miss reads it.
-	const nameOf = (id: number) =>
-		getNodeNameForId(auditStore, id, true) ??
-		Object.entries(exportIdMapping(auditStore) ?? {}).find(([, mapped]) => mapped === id)?.[0];
+	// Cached because the copy walk reaches this on every tied row. Core ranks against the live mapping, so a
+	// miss reads it, and drops a cache that turns out to be behind.
+	const nameOf = (id: number) => {
+		const cached = getNodeNameForId(auditStore, id, true);
+		if (cached !== undefined) return cached;
+		const live = Object.entries(exportIdMapping(auditStore) ?? {}).find(([, mapped]) => mapped === id)?.[0];
+		if (live !== undefined) invalidateNodeNames(auditStore);
+		return live;
+	};
 	const boundaryName = nameOf(boundaryId);
 	const headName = nameOf(headId);
 	if (boundaryName !== undefined && headName !== undefined) return boundaryName > headName;

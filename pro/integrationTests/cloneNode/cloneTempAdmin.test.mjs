@@ -1,4 +1,3 @@
-// harper-pro#1451
 import { suite, test, after } from 'node:test';
 import assert from 'node:assert';
 import { cp, mkdtemp } from 'node:fs/promises';

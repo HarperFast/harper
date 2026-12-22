@@ -138,7 +138,12 @@ suite('a base copy carries deletions', { timeout: 900_000, skip: isLMDB && 'copy
 	const tombstones = {};
 
 	before(async () => {
-		[A, B, D] = await Promise.all([nodes.startFresh(), nodes.startFresh(), nodes.startFresh()]);
+		// settled, so teardown never runs while a sibling node is still launching
+		const started = await Promise.allSettled([nodes.startFresh(), nodes.startFresh(), nodes.startFresh()]);
+		[A, B, D] = started.map(({ value, reason }) => {
+			if (reason) throw reason;
+			return value;
+		});
 		await nodes.join(B, A);
 		await nodes.join(D, A);
 		await nodes.waitForMesh([A, B, D]);

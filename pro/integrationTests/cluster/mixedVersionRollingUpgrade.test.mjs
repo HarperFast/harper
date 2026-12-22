@@ -507,7 +507,6 @@ for (const previousInstall of PREVIOUS_INSTALLS) {
 		}
 	);
 
-	// harper-pro#1449 and #1433
 	suite(
 		`a populated ${previousVersion} node rejoining by base copy drops a row deleted while it was away`,
 		{ concurrency: false, skip: isLMDB && 'an LMDB copy source does not flag deletes (harper-pro#1333)' },

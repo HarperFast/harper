@@ -1,6 +1,6 @@
 import assert from 'node:assert';
 import { EventEmitter } from 'node:events';
-import { decode, encode, pack } from 'msgpackr';
+import { decode, encode, pack, unpack } from 'msgpackr';
 import { setHdbBasePath } from '#src/utility/environment/environmentManager';
 import { table } from '#src/resources/databases';
 import { transaction } from '#src/resources/transaction';
@@ -72,7 +72,6 @@ describe('delete tombstones in a base copy', function () {
 		await Records.put('deleted', { id: 'deleted', name: 'gone' });
 		await Records.delete('deleted');
 		await Records.publish('published', { message: 'no record' });
-		// what a node that itself joined by copy holds: an audit-less tombstone
 		const takeCopiedDelete = async (key, version) => {
 			const context = { source: {}, sourceApply: true, timestamp: version };
 			await transaction(context, async () => {
@@ -342,7 +341,8 @@ describe('delete tombstones in a base copy', function () {
 	});
 
 	it('orders a retained boundary against a head by version, then origin name', () => {
-		const [low, high] = ['copy-tombstone-tie-a', 'copy-tombstone-tie-z'].map((name) =>
+		// minted z first, so id order disagrees with name order
+		const [high, low] = ['copy-tombstone-tie-z', 'copy-tombstone-tie-a'].map((name) =>
 			getIdOfRemoteNode(name, Records.auditStore)
 		);
 		const store = Records.auditStore;
@@ -351,5 +351,17 @@ describe('delete tombstones in a base copy', function () {
 		assert.equal(boundaryOutranksHead(store, { version: 1, nodeId: high }, { version: 1, nodeId: low }), true);
 		assert.equal(boundaryOutranksHead(store, { version: 1, nodeId: low }, { version: 1, nodeId: high }), false);
 		assert.equal(boundaryOutranksHead(store, { version: 1, nodeId: low }, { version: 1, nodeId: low }), false);
+	});
+
+	it('ranks a name another thread added since the cached lookup', () => {
+		const store = Records.auditStore;
+		const known = getIdOfRemoteNode('copy-tombstone-tie-z', store);
+		const added = 1000;
+		// fills the cache, then maps the new id without invalidating it, as another worker's mint would
+		boundaryOutranksHead(store, { version: 1, nodeId: known }, { version: 1, nodeId: added });
+		const record = unpack(store.getBinary(Symbol.for('remote-ids')));
+		record.remoteNameToId['copy-tombstone-tie-zz'] = added;
+		commitAuditMetadata(store, () => [[Symbol.for('remote-ids'), pack(record)]], 'node id mapping');
+		assert.equal(boundaryOutranksHead(store, { version: 1, nodeId: known }, { version: 1, nodeId: added }), false);
 	});
 });
