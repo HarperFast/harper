@@ -1316,9 +1316,13 @@ export function boundaryOutranksHead(
 	const boundaryId = boundary.nodeId ?? 0;
 	const headId = head.nodeId ?? 0;
 	if (boundaryId === headId) return false;
-	// cached: the copy walk reaches this on every row where the two tie on version
-	const boundaryName = getNodeNameForId(auditStore, boundaryId, true);
-	const headName = getNodeNameForId(auditStore, headId, true);
+	// Cached because the copy walk reaches this on every tied row. A cached miss can be stale, and core ranks
+	// against the live mapping, so a miss reads it.
+	const nameOf = (id: number) =>
+		getNodeNameForId(auditStore, id, true) ??
+		Object.entries(exportIdMapping(auditStore) ?? {}).find(([, mapped]) => mapped === id)?.[0];
+	const boundaryName = nameOf(boundaryId);
+	const headName = nameOf(headId);
 	if (boundaryName !== undefined && headName !== undefined) return boundaryName > headName;
 	if (boundaryName !== undefined) return true;
 	if (headName !== undefined) return false;
