@@ -26,7 +26,7 @@ Choose a format with the HTTP `Accept` header.
 | `application/openmetrics-text; version=1.0.0` | OpenMetrics, ending in `# EOF`. This is the default. |
 | `text/plain; version=0.0.4`                   | Prometheus text                                      |
 
-The first scrape starts the running totals, whether it is authorized on the operations server or arrives on the [metrics listener](#scraping-without-credentials). A `HEAD /metrics` on the operations server counts as a scrape; one on the metrics listener does not. Harper includes each report received after that point in full.
+The first scrape starts the running totals, whether it is authorized on the operations server or arrives on the [metrics listener](#scraping-without-credentials). A `HEAD /metrics` on the operations server counts as a scrape; one on the metrics listener does not. Harper includes each report received after that point, within the series limits in [Names and labels](#names-and-labels).
 The first reporting window can include earlier activity, especially for process and database counters. Use the first reading as a baseline.
 Every collector sees the same totals. Scrapes never clear them. A worker restart keeps them, and a process restart clears them.
 Use `rate()` or `increase()` for changes between scrapes. `harper_process_start_time_seconds` gives the process start time in Unix seconds.

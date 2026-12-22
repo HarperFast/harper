@@ -46,16 +46,17 @@ describe('native metrics', () => {
 					'assert.ok(writer.metricsArmedForTests());',
 					"writer.scrapeMetrics('prometheus', () => true);",
 					'assert.ok(writer.metricsArmedForTests());',
-					// exits 1 unless the scrape below finishes and matches
+					// exits 1 unless the header below is read and matches
 					'process.exitCode = 1;',
-					"const metrics = Array.from({ length: 200000 }, () => ({ metric: 'served', count: 1 }));",
-					'writer.addAnalyticsReport({ threadId: 3, metrics });',
-					'(async () => {',
-					"\tlet text = '';",
-					"\tfor await (const chunk of writer.scrapeMetrics('prometheus', () => true)) text += chunk;",
-					'\tassert.match(text, /^harper_served_total 200000$/m);',
+					"const row = { metric: 'served', count: 1, total: Number.MAX_VALUE };",
+					'writer.addAnalyticsReport({ threadId: 3, metrics: [row] });',
+					'writer.addAnalyticsReport({ threadId: 3, metrics: [row] });',
+					// next() runs the render up to its first chunk, the header, before any later turn could fold
+					"const header = writer.scrapeMetrics('prometheus', () => true)[Symbol.asyncIterator]().next();",
+					'header.then(({ value }) => {',
+					'\tassert.match(value, /^harper_metrics_dropped_total 1$/m);',
 					'\tprocess.exit(0);',
-					'})();',
+					'});',
 				].join('\n'),
 			],
 			{ timeout: 20000 }
