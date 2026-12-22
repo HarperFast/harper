@@ -251,7 +251,7 @@ describe('archive staging', function () {
 				(error) =>
 					error.statusCode === 409 &&
 					error.message.includes(`${blobRoots[0]} is a symbolic link to `) &&
-					error.message.includes(target) &&
+					error.message.includes(JSON.stringify(target)) &&
 					/which does not exist/.test(error.message)
 			);
 			assert.strictEqual(statSync(databaseDir).ino, engine, 'the database directory was not moved aside');
@@ -275,7 +275,7 @@ describe('archive staging', function () {
 					(error) =>
 						error.statusCode === 409 &&
 						error.message.includes(`${destination} is a symbolic link to `) &&
-						error.message.includes(target) &&
+						error.message.includes(JSON.stringify(target)) &&
 						!/does not exist/.test(error.message)
 				);
 				assert.strictEqual(readFileSync(join(target, 'content'), 'utf8'), 'live');
@@ -347,7 +347,6 @@ describe('archive staging', function () {
 			for (const target of [join(root, 'volume', 'orders'), join(root, 'lost-volume', 'orders')]) {
 				symlinkSync(target, blobRoot, 'junction');
 				const plan = planStaging(dir, [blobRoot], mintStagingId());
-				// the link's own filesystem is the one a rename meets
 				createStagingAreas(plan);
 				const withBlobs = archiveRouter(plan, { acceptIncompatible: true, allowEngineOnly: false, onManifest() {} });
 				assert.throws(
@@ -375,7 +374,9 @@ describe('archive staging', function () {
 				const withBlobs = archiveRouter(plan, { acceptIncompatible: true, allowEngineOnly: false, onManifest() {} });
 				assert.throws(
 					() => withBlobs.admitManifest(null),
-					(error) => error.statusCode === 409 && error.message.includes(`${blobRoot} is a symbolic link to ${volume}`)
+					(error) =>
+						error.statusCode === 409 &&
+						error.message.includes(`${blobRoot} is a symbolic link to ${JSON.stringify(volume)}`)
 				);
 				archiveRouter(plan, { acceptIncompatible: true, allowEngineOnly: true, onManifest() {} }).admitManifest(null);
 			} finally {
@@ -474,7 +475,6 @@ describe('archive staging', function () {
 				() => createStagingAreas(planStaging(dir, [join(dir, 'blobs')], mintStagingId())),
 				(error) => error.statusCode === 400 && error.message.includes(`${join(dir, 'blobs')} is inside ${dir}`)
 			);
-			// and one reached through such a link
 			assert.throws(
 				() => createStagingAreas(planStaging(dir, [join(dir, 'blobs', 'orders')], mintStagingId())),
 				(error) =>

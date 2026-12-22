@@ -2257,7 +2257,7 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 				assert.strictEqual(receipt.state, 'terminal');
 				assert.ok(
 					receipt.last_error.includes(`${blobRoot} is a symbolic link to `) &&
-						receipt.last_error.includes(target) &&
+						receipt.last_error.includes(JSON.stringify(target)) &&
 						receipt.last_error.includes('which does not exist') &&
 						receipt.last_error.includes('This attempt replaced nothing'),
 					receipt.last_error
