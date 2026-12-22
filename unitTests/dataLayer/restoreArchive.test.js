@@ -73,7 +73,6 @@ const { CONFIG_PARAMS } = require('#src/utility/hdbTerms');
 const {
 	RESTORE_META_DIR,
 	acquireRestoreLock,
-	markRestoreDestructive,
 	releaseRestoreLock,
 	restoreMarkerPresent,
 	restoringMarkerPath,
@@ -1407,6 +1406,8 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 		}
 
 		it('keeps its record and staging when a resume stops before replacing anything, so it can be resumed again', async function () {
+			// the fault is a directory the test process cannot read, which neither Windows nor root can make
+			if (process.platform === 'win32' || process.getuid?.() === 0) this.skip();
 			const fixture = await seededDatabase();
 			const jobId = await claimThenDie(fixture);
 			assert.strictEqual(restoreMarkerPresent(fixture.dir), false);
@@ -1420,33 +1421,47 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 				job.message
 			);
 
-			const restoreRunner = replaceExport(
-				restoreChildRunnerModule,
-				'runRestoreChild',
-				async (command, args, options) => {
-					if (command !== 'apply-and-prove') return runRestoreChild(command, args, options);
-					// the marker reaches the disk and its flush fails, so destruction is never announced
-					markRestoreDestructive({ dbPath: fixture.dir });
-					throw new Error('refused before the purge');
-				}
-			);
+			// the child announces the purge, the parent's marker lands, and the flush of its directory fails, so
+			// the runner kills the child without letting it proceed
+			const markerDir = dirname(restoringMarkerPath(fixture.dir));
+			const mode = statSync(markerDir).mode & 0o777;
+			// readable again once the child is gone, before the runner hears of it: only the marker's flush fails
+			const restoreMode = () => require('node:fs').chmodSync(markerDir, mode);
+			const onChild = ({ process: child }) => child.once('exit', restoreMode);
+			require('node:diagnostics_channel').subscribe('child_process', onChild);
+			const savedExecArgv = process.execArgv;
+			process.execArgv = [
+				...savedExecArgv,
+				'--require',
+				require.resolve('./fixtures/unflushableMarkerRestoreChild.cjs'),
+			];
+			process.env.HARPER_UNFLUSHABLE_MARKER_DIR = markerDir;
+			const refusal = 'Could not mark the target before apply-and-prove destroyed it';
 			try {
-				await assert.rejects(
-					requestRestore(fixture.name, { resume: true }),
-					(error) =>
-						error.statusCode === 500 &&
-						error.message.endsWith(
-							'resume=true tries again, and the next Harper startup withdraws it): refused before the purge'
-						)
-				);
+				await assert.rejects(requestRestore(fixture.name, { resume: true }), (error) => {
+					assert.strictEqual(error.statusCode, 500);
+					assert.ok(
+						error.message.endsWith(`resume=true tries again, and the next Harper startup withdraws it): ${refusal}`),
+						error.message
+					);
+					const flush = error.cause.cause;
+					assert.deepStrictEqual(
+						{ code: flush.code, syscall: flush.syscall, path: flush.path },
+						{ code: 'EACCES', syscall: 'open', path: markerDir }
+					);
+					return true;
+				});
 			} finally {
-				restoreRunner();
+				process.execArgv = savedExecArgv;
+				delete process.env.HARPER_UNFLUSHABLE_MARKER_DIR;
+				require('node:diagnostics_channel').unsubscribe('child_process', onChild);
+				restoreMode();
 			}
 
 			const kept = receiptOf(fixture.dir);
 			assert.deepStrictEqual(
 				{ state: kept.state, attempts: kept.attempts, last_error: kept.last_error },
-				{ state: 'applying', attempts: 2, last_error: 'refused before the purge' }
+				{ state: 'applying', attempts: 2, last_error: refusal }
 			);
 			assert.strictEqual(restoreMarkerPresent(fixture.dir), false);
 			assert.notDeepStrictEqual(stagingLeft(fixture.name), [], 'the record keeps its staging');
