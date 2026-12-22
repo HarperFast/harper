@@ -1059,9 +1059,6 @@ function transactional(
 				const result = action(resource, query, context, data);
 				if (!isSubscribeAction) return result;
 				return when(result, (subscription: any) =>
-<<<<<<< HEAD
-					registerLiveSubscriptionForContext(subscription, resource, admittedTarget, selectedByCaller, context)
-=======
 					registerLiveSubscriptionForContext(
 						subscription,
 						resource,
@@ -1069,10 +1066,8 @@ function transactional(
 						selectedByCaller,
 						context,
 						// a handler may authenticate a request that arrived with no user; no sibling can have advanced that one
-						admittedUser ?? context?.user,
-						rulesAtAdmission
+						admittedUser ?? context?.user
 					)
->>>>>>> 9b53799f2 (Snapshot the admitted principal before subscribe yields)
 				);
 			};
 			let checkPermission = false;
@@ -1239,13 +1234,8 @@ function registerLiveSubscriptionForContext(
 	resource: any,
 	admittedTarget: any,
 	selectedByCaller: boolean,
-<<<<<<< HEAD
-	context: Context
-=======
 	context: Context,
-	user: any,
-	rulesAtAdmission = rowAccessRulesVersion()
->>>>>>> 9b53799f2 (Snapshot the admitted principal before subscribe yields)
+	user: any
 ) {
 	const username = user?.username;
 	securityUser ??= userRuntimeModule;
@@ -1287,31 +1277,13 @@ function registerLiveSubscriptionForContext(
 	const evaluate = sharedDecision
 		? readEvaluator(resource.allowRead, undefined, admittedTarget, context)
 		: readEvaluator(resource.allowRead, resource, admittedTarget, context);
-<<<<<<< HEAD
-=======
-	let providerPrincipal = user;
 	// allowRead narrows rather than denies an attribute the role lost, so the recheck compares the role's readable sets
-<<<<<<< HEAD
-<<<<<<< HEAD
-	const watchesAttributes = typeof resourceClass._readableAttributes === 'function';
-	const admittedAttributes: ReadonlySet<string> | undefined = watchesAttributes
-		? resourceClass._readableAttributes(user)
-		: undefined;
-<<<<<<< HEAD
->>>>>>> 746afe0ca (End a live subscription once its role can no longer read an attribute it could at admission)
-=======
-=======
-	const admittedAttributes: ReadonlySet<string> | undefined | typeof UNWATCHED_ATTRIBUTES =
-=======
 	const admittedAttributes: ReadonlySet<string> | null | undefined | typeof UNWATCHED_ATTRIBUTES =
->>>>>>> f82e38b96 (End an override-admitted subscription once its role loses read on the table)
 		typeof resourceClass._readableAttributes === 'function'
 			? resourceClass._readableAttributes(user)
 			: UNWATCHED_ATTRIBUTES;
->>>>>>> 9b53799f2 (Snapshot the admitted principal before subscribe yields)
 	// the last current set found to hold every admitted attribute; the sets are shared and never mutated
 	let verifiedAttributes = admittedAttributes;
->>>>>>> 5c36b230f (Skip the attribute subset walk once a recheck has verified the current set)
 	const handle = registerLiveSubscription({
 		subscription,
 		username,
