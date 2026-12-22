@@ -221,6 +221,9 @@ describe('archive staging', function () {
 				{ kind: 'blobs', index: 0, ino: record.parts[1].ino },
 				{ kind: 'blobs', index: 1, ino: record.parts[2].ino },
 			]);
+			symlinkSync(join(root, 'nowhere'), record.parts[0].staged, 'junction');
+			assert.throws(() => assertStagedSwapInstalled(record), /unexpected entry is at .* where the database directory/);
+			rmSync(record.parts[0].staged);
 
 			const [, , second] = record.parts;
 			const elsewhere = join(root, 'elsewhere');

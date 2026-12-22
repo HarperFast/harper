@@ -739,9 +739,15 @@ export interface InstalledPart {
 export function assertStagedSwapInstalled(record: StagedRecord): InstalledPart[] {
 	return record.parts.map((part) => {
 		const name = part.kind === 'engine' ? 'the database directory' : `blob root ${part.index}`;
+		if (isRecordedDirectory(part.staged, part)) {
+			throw new Error(
+				`The swap did not install ${name} (${part.destination}): the proven directory is still staged at ${part.staged}`
+			);
+		}
 		if (statIfPresent(part.staged, false)) {
-			const left = isRecordedDirectory(part.staged, part) ? 'the proven directory is still staged' : 'an entry remains';
-			throw new Error(`The swap did not install ${name} (${part.destination}): ${left} at ${part.staged}`);
+			throw new Error(
+				`After the swap, an unexpected entry is at ${part.staged}, where ${name} (${part.destination}) was staged`
+			);
 		}
 		const ino = installedIdentity(part);
 		if (ino === undefined) {
