@@ -71,7 +71,6 @@ function prepareTableSubscription(resource: any, target: any, request: any, mode
 		target.reportProgress = true;
 		target.checkpointInterval = checkpointInterval;
 		target[RESENDS_RELOAD_IN_BAND] = true;
-		target[MARKS_KEYS_AHEAD_OF_CLOCK] = true;
 	}
 	if (request.lastEventId) {
 		const id = parseEventId(request.lastEventId);
@@ -96,6 +95,8 @@ function prepareTableSubscription(resource: any, target: any, request: any, mode
 			else target.checkRetention = true;
 		}
 	}
+	// a stream that issues log keys withholds those a reload marker can be below
+	if (!portable && !cursor.holdsToken) target[MARKS_KEYS_AHEAD_OF_CLOCK] = true;
 	request[EVENT_STREAM_CURSOR] = cursor;
 }
 

@@ -1404,24 +1404,40 @@ function selectOwnAttributes(value: any, names: readonly string[]): any {
 	}
 	return selected;
 }
-// The wrapper a subscription keeps holds only these two arguments; a closure in subscribe() would hold its scope.
 /**
- * Marks each event keyed above this node's clock as it is queued, for an event stream that issues no id for one. Such
- * a key was minted by a node whose clock runs ahead, and a reload marker appended here after the event is queued can
- * take a key below it, which a replay from the key never reads (harper#4648). A key at or below the clock is below
- * any marker appended later. Installed before any wrapper that copies the event, so it marks the copy that is queued.
+ * For an event stream that issues no log-key id for a marked event (harper#4648). A reload marker can take a key below
+ * an id the stream issues, and a replay from that id never reads it, in two ways: a node whose clock runs ahead minted
+ * the key, and the marker is appended after the event is queued; or the marker reserved its key before the event was
+ * queued and reaches the stream after it. The first is an event keyed above this node's clock, the second one queued
+ * while a marker reserved since the stream sampled `unresumableThrough` is still on its way. Installed before any
+ * wrapper that copies the event, so it marks the copy that is queued; the serializer drops the set at its first token.
  */
 function markKeysAheadOfClock(subscription: any, rootStore: any) {
 	const sendMarked = subscription.send;
-	const ahead = (subscription.keysAheadOfClock = new WeakSet<object>());
+	const sampled = unresumableThrough(rootStore);
+	subscription.keysAheadOfClock = new WeakSet<object>();
 	subscription.send = function (event) {
 		const key = event?.localTime;
-		// the clock is at or above the wall clock, so only a key above that needs a sample of it
-		if (typeof key === 'number' && key > Date.now() && key > rootStore.getMonotonicTimestamp()) ahead.add(event);
+		const marked = this.keysAheadOfClock;
+		if (marked && typeof key === 'number' && !event.fromScan) {
+			if (unresumableThrough(rootStore) > (this.unresumableThrough ?? sampled) || aheadOfClock(rootStore, key))
+				marked.add(event);
+		}
 		return sendMarked.call(this, event);
 	};
 }
 
+// getMonotonicTimestamp() mints a key, so one sample serves every subscriber until a key passes it
+const clockSamples = new WeakMap<object, number>();
+function aheadOfClock(rootStore: any, key: number): boolean {
+	// the clock is at or above the wall clock, so a key below that is below it too
+	if (key <= Date.now() || key <= (clockSamples.get(rootStore) ?? 0)) return false;
+	const sample = rootStore.getMonotonicTimestamp();
+	clockSamples.set(rootStore, sample);
+	return key > sample;
+}
+
+// The wrapper a subscription keeps holds only these two arguments; a closure in subscribe() would hold its scope.
 function projectDeliveries(subscription: any, deliveredAttributes: readonly string[]) {
 	const sendSelected = subscription.send;
 	subscription.send = function (event) {
