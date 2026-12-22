@@ -286,7 +286,10 @@ database directory and next to each blob root), and installed by rename (harper#
   inherited in `superseded_staging_dirs`, and every area of a key whose receipt is unreadable, or that
   has a marker and no readable receipt. A serving thread removes an area one entry at a time
   (`rimrafSteadily`), holding the extraction lock until it is gone; a refused upload is answered without
-  waiting for it. A staged receipt is version 2,
+  waiting for it. An offline archive restore's area, which nothing names while it is proven, is held
+  by its process instead: that process holds `.restore-offline.lock` shared, and Harper's holds it
+  exclusively from `initialize` to exit (`offlineRestoreLock.ts`), so the sweep never runs beside a live
+  one and the kernel frees a dead one's hold, whatever became of its pid. On a filesystem without `flock` (the FUSE mounts behind Docker Desktop bind mounts) the binding's lock is a no-op, so the two are not kept apart there, as with Harper's other restore locks. A staged receipt is version 2,
   which an older Harper reads as unreadable, blocking the database rather than reading the area as a
   repository.
 - **One extraction at a time** (`archiveExtractionLock.ts`), so a statfs sample excludes every earlier
