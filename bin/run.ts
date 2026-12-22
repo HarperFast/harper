@@ -107,6 +107,8 @@ async function initialize(calledByInstall = false, calledByMain = false) {
 	let installedDuringInit = false;
 	if (installation.isHdbInstalled(env, hdbLogger) === false) {
 		console.log(HDB_NOT_FOUND_MSG);
+		// caches the mode now: the install applies storage.readOnly, but has to create the system database
+		isReadOnlyMode();
 		try {
 			await install();
 			installedDuringInit = true;

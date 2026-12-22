@@ -1364,6 +1364,12 @@ describeUnlessLmdb('restore publication', function () {
 					await recoverRestoresAtStartup();
 				});
 
+				const hookErrors = await captureLog('error', () => finishCommittedRestoresBeforeStartup());
+				assert.ok(hookErrors.lines.includes(hookErrors.foreign), 'positive control: foreign error captured');
+				const abandonedErrors = hookErrors.lines.filter((line) => line.includes(abandoned.name));
+				assert.strictEqual(abandonedErrors.length, 1, `all=${JSON.stringify(hookErrors.lines)}`);
+				assert.match(abandonedErrors[0], /a writable boot is required/);
+
 				assert.deepStrictEqual(treeSnapshot(watchedPaths), before);
 				assert.strictEqual(receiptOf(committed.dir).state, 'committed');
 				assert.strictEqual(restoreMarkerPresent(committed.dir), true);

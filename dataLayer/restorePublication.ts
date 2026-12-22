@@ -818,13 +818,14 @@ export function interruptedArchiveRestoreJobs(scanned: ScannedReceipt[] = scanRe
 export async function finishCommittedRestoresBeforeStartup(roots?: string[]): Promise<void> {
 	if (isReadOnlyMode()) {
 		for (const { read } of scanRestoreReceipts(roots)) {
-			if (read.kind !== 'valid' || read.receipt.database !== 'system') continue;
+			if (read.kind !== 'valid') continue;
+			const { database, database_path, route, state } = read.receipt;
 			if (
-				(read.receipt.state === 'committed' && restoreMarkerPresent(read.receipt.database_path)) ||
+				(database === 'system' && state === 'committed' && restoreMarkerPresent(database_path)) ||
 				claimAbandonedBeforeDestruction(read.receipt)
 			) {
 				logger.error(
-					`Read-only mode: skipping pre-startup restore settlement for 'system' (${read.receipt.route}, ${read.receipt.state}); a writable boot is required before 'system' can load`
+					`Read-only mode: skipping pre-startup restore settlement for '${database}' (${route}, ${state}); a writable boot is required before '${database}' can load`
 				);
 			}
 		}
@@ -931,11 +932,10 @@ function describePendingRestores(scanned: ScannedReceipt[]): string[] {
 	const pending: string[] = [];
 	for (const { file, read } of scanned) {
 		if (read.kind === 'absent') continue;
-		if (read.kind === 'unreadable')
-			pending.push(`${file} (unreadable, so it needs cancel=true or another restore: ${read.reason})`);
+		if (read.kind === 'unreadable') pending.push(`${file} (unreadable, so it needs cancel=true: ${read.reason})`);
 		else if (read.receipt.state === 'terminal')
 			pending.push(
-				`'${read.receipt.database}' (${read.receipt.route}, terminal, so it needs resume=true, cancel=true or another restore)`
+				`'${read.receipt.database}' (${read.receipt.route}, terminal, so it needs another restore or cancel=true)`
 			);
 		else pending.push(`'${read.receipt.database}' (${read.receipt.route}, ${read.receipt.state})`);
 	}

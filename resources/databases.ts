@@ -3474,7 +3474,7 @@ function throwBlockedByRestore(databaseName: string, restoreState: BlockedRestor
 			: restoreState === 'pending'
 				? `Database '${databaseName}' is reserved by a restore that has not finished; it loads once that restore completes or is cancelled`
 				: isReadOnlyMode()
-					? `Database '${databaseName}' has an unfinished restore; start Harper writable to finish it or to rerun restore_backup`
+					? `Database '${databaseName}' has an unfinished restore; start Harper writable, then rerun restore_backup if it is still blocked`
 					: `Database '${databaseName}' has an incomplete restore; rerun restore_backup to recover it`
 	);
 	error.statusCode = 409;
