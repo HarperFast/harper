@@ -175,4 +175,4 @@ export function answerResumeBarrier(
 }
 
 // At load: a barrier replayed from the queue arrives without its port and gets no reply.
-if (isMainThread) onMessageByType(RESUME_BARRIER_MESSAGE, answerResumeBarrier);
+if (isMainThread) onMessageByType(RESUME_BARRIER_MESSAGE, (message, port) => answerResumeBarrier(message, port));
