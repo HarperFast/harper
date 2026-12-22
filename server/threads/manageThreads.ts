@@ -2350,7 +2350,15 @@ async function replaceWorkers(
 				);
 				workersKeptOnOldCode += untouched;
 				for (const other of restarting.slice(index + 1))
-					if ((!name || typeMatches(name, other.name)) && leftToRecycle(other) && workers.includes(other))
+					if (
+						(!name || typeMatches(name, other.name)) &&
+						!other.wasShutdown &&
+						other.replaceable !== false &&
+						workers.includes(other) &&
+						(application === '*' || other.application === application || (withPool && !other.application)) &&
+						!(other.application && freshlyStarted.has(other.application)) &&
+						leftToRecycle(other)
+					)
 						leftToCrashRestart.add(other);
 				break;
 			}
@@ -2367,6 +2375,7 @@ async function replaceWorkers(
 		// replacements that could only be started once their predecessor released its exclusive ports.
 		replacementsNotStarted =
 			(await Promise.all(replacementsStarting)).filter((started) => !started).length + heldReplacementsNotStarted;
+		if (processShuttingDown || (certification?.decision && refusesRelease(certification.decision))) endedEarly = true;
 		if (!endedEarly) {
 			for (const worker of leftToCrashRestart) await recycledWorkerExits(worker);
 			for (const worker of leftToCrashRestart) {

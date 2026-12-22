@@ -185,6 +185,13 @@ describe('a rolling restart that reaches a worker being recycled (harper#5189)',
 		tracked.push(worker);
 		return worker;
 	}
+	// Fails, rather than spinning past the test's timeout, when the restart never waits on the worker.
+	async function untilMoreExitListeners(worker, count) {
+		for (let tick = 0; worker.listenerCount('exit') <= count; tick++) {
+			if (tick > 1000) assert.fail('the restart never waited on the recycling worker');
+			await new Promise(setImmediate);
+		}
+	}
 	function exitWorker(worker) {
 		const index = workers.indexOf(worker);
 		if (index !== -1) workers.splice(index, 1);
@@ -203,7 +210,7 @@ describe('a rolling restart that reaches a worker being recycled (harper#5189)',
 		const listening = worker.listenerCount('exit');
 		const restarting = restartWorkers(TYPE, 1, true);
 		// Exits only once the restart waits on it, so the case covers that wait.
-		while (worker.listenerCount('exit') === listening) await new Promise(setImmediate);
+		await untilMoreExitListeners(worker, listening);
 		exitWorker(worker);
 		const result = await restarting;
 		assert.notStrictEqual(worker.wasShutdown, true, 'its exit must still count as unexpected');
@@ -236,7 +243,7 @@ describe('a rolling restart that reaches a worker being recycled (harper#5189)',
 		try {
 			const restarting = restartWorkers(TYPE, 1, true);
 			const listening = worker.listenerCount('exit');
-			while (worker.listenerCount('exit') <= listening) await new Promise(setImmediate);
+			await untilMoreExitListeners(worker, listening);
 			rejectTerminate(new Error('terminate failed'));
 			assert.deepStrictEqual(await restarting, { workersKeptOnOldCode: 1, replacementsNotStarted: 0 });
 		} finally {
