@@ -116,7 +116,7 @@ The commit encodes the shared record after the fill resolves, so **copy a resolv
 
 ## getFromSource() waiters share a fill that stored nothing
 
-Same-thread waiters reuse committed, kept, plain-data fills (`isSharableRecord`); source `noCacheStore` never shares, request's only with `noCacheStore` waiters. Native Errors share (`staleOnError` per waiter); source/preset `noCacheStore` (read-only, drop, issuance), `signal.aborted`, and active fills (`unsharedFailures`) share no failure; cross-thread never shares (`sourceFillCoalescing.test.js`). `cleanup` sets terminal `unavailableResource` on drop/unload (waiters 404, no warnings across close); unretired classes get `closedResource` (`closing: true`).
+Same-thread waiters reuse committed, kept, plain-data fills (`isSharableRecord`); source `noCacheStore` never shares, request's only with `noCacheStore` waiters. Native Errors share (`staleOnError` per waiter); source/preset `noCacheStore` (read-only, drop, issuance), aborted chains (`isRequestAborted`), active fills (`unsharedFailures`) share no failure; cross-thread never shares (`sourceFillCoalescing.test.js`). `cleanup` sets terminal `unavailableResource` on drop/unload (waiters 404, no warnings across close); unretired classes get `closedResource` (`closing: true`).
 
 ## getFromSource() keeps source versions separate from fill ordering
 
@@ -124,7 +124,7 @@ A source's `lastModified` caps at local time: the version is the last-writer-win
 
 ## getFromSource() record locks outlive neither their handle nor a close
 
-Closing the handle frees the lock (`releaseRecordLock` ignores closed stores); else `releaseFill` frees it at commit or hold end (`timeout`, else `LOCK_TIMEOUT`). Past deadline with nothing published, `expireFill` publishes 504 before release (even post-resolve), halts publication, drops queued calls (`sourceFillTimeout.test.js`); time decides expiry. Cross-thread waits cap at `timeout` (`waitingSince`); same-thread fills led/joined keep full `timeout` (`parkedAt`). Waiters never unlock, rechecking on timeout (`cacheFillClose.test.js`, `sourceFillLockTenure.test.js`).
+Handle close frees the lock (`releaseRecordLock` ignores closed stores); else `releaseFill` frees it at commit or hold end (`timeout`, else `LOCK_TIMEOUT`). Past deadline without publication, `expireFill` publishes 504 before release (even post-resolve), halts publication, drops queued calls (`sourceFillTimeout.test.js`); time decides expiry. Cross-thread waits cap at `timeout` (`waitingSince`); same-thread fills led/joined keep full `timeout` (`parkedAt`). Waiters never unlock; recheck on timeout (`cacheFillClose.test.js`, `sourceFillLockTenure.test.js`).
 
 ## Blob orphan cleanup: pre-saved files outlive cancelled commits
 
