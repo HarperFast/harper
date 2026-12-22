@@ -624,7 +624,8 @@ describe('Transaction-log abort markers (storage.rocks.transactionLogAbortMarker
 			restores.push(() => (store.abortMarkedHistory = prior));
 			assert.equal(auditHistoryAbortMarked(store, undefined), true, 'a log created in this process');
 			await Audited.put({ id: id('history'), writer: 'logged' });
-			establishAbortMarkedHistory(store); // as a restart would
+			forgetAbortMarkedHistoryForTests(store); // as a restart would
+			establishAbortMarkedHistory(store);
 			const local = store.rootStore.useLog('local').getStats();
 			assert.equal(store.abortMarkedHistory.baseline.get('local'), local.currentSequenceNumber);
 			assert.equal(auditHistoryAbortMarked(store, undefined), false, 'earlier files may hold unmarked orphans');
