@@ -498,20 +498,19 @@ suite('analytics history after aggregatePeriod changes', (ctx: ContextWithHarper
 	});
 
 	test('reads the time before the change from tier 2, and the time after it from the new tier 1', async () => {
-		const since = Date.now();
-		const isBucket = (row: any) => row.bucketRows > 1;
-		const rolledUp = (
-			await readUntil({}, (rows) => rows.filter(isBucket).length >= 2, 'tier 2 took two buckets')
-		).filter(isBucket);
+		const start = Math.ceil(Date.now() / 5000) * 5000;
+		// each bucket is in tier 2 once a later one has begun
+		const enough = (found: any[]) => found.length >= 4;
+		const before = (await readUntil({ start_time: start, bucket_ms: 5000 }, enough, 'four buckets')).slice(0, 2);
 		await killHarper(ctx);
 		await startHarper(ctx, { config: configWith(2) });
 		const rows = await readUntil(
-			{ start_time: since - 10_000 },
+			{ start_time: start },
 			(found) => found.some((row) => row.period === 2000 && !row.bucketRows),
 			'a row of the new period'
 		);
 		const shape = ({ id, count, bucketRows }: any) => ({ id, count, bucketRows });
-		deepStrictEqual(rows.slice(0, rolledUp.length).map(shape), rolledUp.map(shape));
+		deepStrictEqual(rows.slice(0, 2).map(shape), before.map(shape));
 		const ids = rows.map(({ id }) => id);
 		deepStrictEqual(
 			ids,

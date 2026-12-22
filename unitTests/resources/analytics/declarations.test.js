@@ -313,12 +313,22 @@ describe('analytics metric declarations', () => {
 			names.sort()
 		);
 
-		// nor does a name that is a built-in's once sanitized
-		metrics.report(1, [histogram('cache_hit', [5]), { metric: 'mqtt_backlog', count: 1 }], live);
-		const after = await scrape(metrics);
+		const aliased = new Metrics(live, new MetricDeclarations(() => {}));
+		aliased.report(1, [histogram('cache_hit', [5]), histogram('mqtt_backlog_queued', [5])], live);
+		aliased.report(
+			1,
+			[
+				{ metric: 'cache-hit', count: 2, total: 1 },
+				{ metric: 'mqtt-backlog', byThread: true, queued: 7 },
+				{ metric: 'mqtt_backlog', count: 3, total: 1 },
+			],
+			live
+		);
+		const after = await scrape(aliased);
 		assert.strictEqual(value(parse(after), 'harper_cache_hit_total'), 2);
-		assert.doesNotMatch(after, /_bucket|harper_mqtt_backlog_total/);
-		assert.match(warnings.at(-1), /'mqtt_backlog' .* writes harper_mqtt_backlog$/);
+		assert.strictEqual(value(parse(after), 'harper_mqtt_backlog_queued'), 7);
+		assert.strictEqual(value(parse(after), 'harper_mqtt_backlog_total'), 3, 'a name no built-in writes stays free');
+		assert.doesNotMatch(after, /_bucket/);
 	});
 
 	it('keeps a callback gauge named sum in recorded units, and gives the connections snapshot no sum', async () => {

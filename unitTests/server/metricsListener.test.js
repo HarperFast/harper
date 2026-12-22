@@ -185,10 +185,7 @@ describe('metrics listener', function () {
 			assert.strictEqual(response.status, 200);
 			assert.strictEqual(response.headers['content-encoding'], 'gzip');
 			assert.strictEqual(response.headers['vary'], 'Accept, accept-encoding');
-			assert.strictEqual(
-				gunzipSync(response.body).toString(),
-				'# TYPE harper_a counter\nharper_a_total 1\n# EOF\n'
-			);
+			assert.strictEqual(gunzipSync(response.body).toString(), '# TYPE harper_a counter\nharper_a_total 1\n# EOF\n');
 		});
 
 		it('answers HEAD with the GET headers without starting a scrape', async () => {
@@ -506,7 +503,8 @@ describe('metrics listener', function () {
 				const port = await listen(server);
 				try {
 					for (let i = 0; i < MAX_CONCURRENT_SCRAPES + 1; i++) {
-						await assert.rejects(send(port), { code: 'ECONNRESET' }, `scrape ${i}`);
+						const headers = i ? { 'Accept-Encoding': 'gzip' } : {};
+						await assert.rejects(send(port, { headers }), { code: 'ECONNRESET' }, `scrape ${i}`);
 					}
 					assert.deepStrictEqual(thrown, []);
 					await waitFor(() => returned.length === MAX_CONCURRENT_SCRAPES + 1);

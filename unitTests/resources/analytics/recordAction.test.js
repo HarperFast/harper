@@ -193,7 +193,10 @@ describe('recordAction', () => {
 			['number-first', [4, true, 6, false, true]],
 			['count-first', [true, 4, false, 6, true]],
 		])
-			for (const value of values) analytics.recordAction(value, metric, path);
+			for (const value of values) {
+				analytics.recordAction(value, metric, path);
+				analytics.recordAction(true, metric, path + '\0');
+			}
 		const rows = await nextReport(metric, (row) => row);
 		for (const path of ['number-first', 'count-first'])
 			assert.deepStrictEqual(
@@ -207,5 +210,12 @@ describe('recordAction', () => {
 				],
 				path
 			);
+		assert.deepStrictEqual(
+			rows.filter((row) => row.path.endsWith('\0')).map(({ count, total }) => [count, total]),
+			[
+				[5, 5],
+				[5, 5],
+			]
+		);
 	});
 });

@@ -1587,7 +1587,6 @@ describe('analytics history reads', function () {
 			fs.rmSync(directory, { recursive: true, force: true });
 		});
 
-		/** An entry each `period` in [from, to) of a tier, each a mean row of `periods` aggregation periods. */
 		async function fill(tier, from, to, periods) {
 			const { period } = store.tiers[tier];
 			for (let key = from; key < to; key += period) {
@@ -1611,7 +1610,6 @@ describe('analytics history reads', function () {
 			return found.map((row) => [row.id, row.bucketRows]);
 		}
 
-		/** The ids of a row each `period` in [from, to), with the aggregation periods each holds. */
 		function every(period, from, to, periods) {
 			return Array.from({ length: (to - from) / period }, (_, i) => [from + i * period, periods]);
 		}
@@ -1683,6 +1681,12 @@ describe('analytics history reads', function () {
 			const expected = [...every(HOUR, top - 4 * HOUR, top - HOUR, 60), ...every(MINUTE, top - HOUR, top, undefined)];
 			assert.deepStrictEqual(await read(top - 4 * HOUR), expected);
 			assert.deepStrictEqual(await read(top - 4 * HOUR, { endTime: top - HOUR }), expected.slice(0, 3));
+			// tier 3 has no bucket that starts between here and tier 2's first, so tier 1 answers from where it is whole
+			const inside = top - 2 * HOUR + 15 * MINUTE;
+			assert.deepStrictEqual(await read(inside), [
+				[inside + 5 * MINUTE, 10],
+				...every(MINUTE, inside + 15 * MINUTE, top, undefined),
+			]);
 		});
 
 		it('keeps what finer tiers hold of the time a tier whose period changed does not', async () => {

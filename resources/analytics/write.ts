@@ -75,7 +75,8 @@ interface Action {
 	};
 }
 
-let activeActions = new Map<string, Action>();
+// by actionKey, or by the action that holds the key's other kind (recordOtherKind)
+let activeActions = new Map<string | Action, Action>();
 // activeActions by recordAction's arguments as given. A tuple enters only once activeActions already holds
 // its action, so an action recorded once in a window is never indexed.
 let actionIndex = new Map<string, Map<string | undefined, Map<string | undefined, Map<string | undefined, Action>>>>();
@@ -145,14 +146,23 @@ function recordExistingAction(value: Value, action: Action) {
 }
 
 /** Numbers and counts recorded under one key are two actions, reported as two rows: neither can hold the other's. */
-function recordOtherKind(value: Value, { description: { metric, path, method, type } }: Action) {
-	const key = actionKey(metric, path, method, type) + '\0';
-	const action = activeActions.get(key);
-	if (action) recordExistingAction(value, action);
-	else recordNewAction(key, value, metric, path, method, type);
+function recordOtherKind(value: Value, action: Action) {
+	const other = activeActions.get(action);
+	if (other) recordExistingAction(value, other);
+	else {
+		const { metric, path, method, type } = action.description;
+		recordNewAction(action, value, metric, path, method, type);
+	}
 }
 
-function recordNewAction(key: string, value: Value, metric?: string, path?: string, method?: string, type?: string) {
+function recordNewAction(
+	key: string | Action,
+	value: Value,
+	metric?: string,
+	path?: string,
+	method?: string,
+	type?: string
+) {
 	const action: Action = {};
 	if (typeof value === 'number') {
 		action.total = value;
@@ -181,7 +191,7 @@ function recordNewAction(key: string, value: Value, metric?: string, path?: stri
 // the least number that rounds to Infinity as a float32
 const FLOAT32_OVERFLOW = 2 ** 128 - 2 ** 103;
 
-/** Whether this thread records, and can: a number no bucket holds would report a row that does not look sampled. */
+/** A number no bucket holds is refused: its row would have no histogram, and look like a count. */
 function accepts(value: Value): boolean {
 	return (
 		checkAnalyticsEnabled() && !analyticsExiting && (typeof value !== 'number' || Math.abs(value) < FLOAT32_OVERFLOW)

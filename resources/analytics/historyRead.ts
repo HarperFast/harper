@@ -93,8 +93,8 @@ function tiersFor(
 ): { usable: number[]; startIndex: number } {
 	const dividing = usableTiers(store, bucketMs);
 	const startIndex = chooseTier(store, dividing, startTime, bucketMs, now);
-	if (!bucketMs) return { usable: dividing, startIndex };
 	const startTier = dividing[startIndex];
+	if (!bucketMs || (startTime == null && startTier >= store.periodTier)) return { usable: dividing, startIndex };
 	// the period tier too, whatever its length: it is the finest that keeps more than the last hour
 	const fitting = [];
 	store.tiers.forEach(
@@ -103,7 +103,7 @@ function tiersFor(
 			fitting.push(index)
 	);
 	// a read from the start, or from before the chosen tier's reach, falls back to the period tier too
-	if (startTime == null ? startTier < store.periodTier : startTime < now - store.tiers[startTier].retention)
+	if (startTime == null || startTime < now - store.tiers[startTier].retention)
 		return { usable: fitting, startIndex: chooseTier(store, fitting, startTime, bucketMs, now) };
 	return {
 		usable: [...dividing.slice(0, startIndex + 1), ...fitting.filter((tier) => tier > startTier)],
@@ -330,6 +330,7 @@ async function* heldEntries(
 	budget: EventLoopBudget
 ): AsyncGenerator<Piece> {
 	const { store, usable } = context;
+	if (usableIndex === usable.length - 1) return yield* storeEntries(context, start, end, usableIndex, budget);
 	// a tier that has expired nothing since the cutover holds every cycle of its oldest bucket
 	const reach = Math.max(start, store.firstKey);
 	let oldest = Infinity;
@@ -337,9 +338,11 @@ async function* heldEntries(
 		oldest = Math.min(oldest, store.oldestKey(usable[index]) ?? Infinity);
 	const parts = [{ index: usableIndex, from: start }];
 	for (let index = usableIndex + 1; index < usable.length && oldest > reach; index++) {
+		const span = entrySpan(store, usable[index]);
+		// none of its buckets starts in that time
+		if (Math.ceil(start / span) * span >= oldest) continue;
 		const older = store.oldestKey(usable[index]);
 		if (!(older < oldest)) continue;
-		const span = entrySpan(store, usable[index]);
 		parts[parts.length - 1].from = Math.ceil(oldest / span) * span;
 		parts.push({ index, from: start });
 		oldest = older;
