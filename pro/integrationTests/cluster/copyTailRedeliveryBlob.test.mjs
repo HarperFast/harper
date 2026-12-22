@@ -70,7 +70,10 @@ async function missingReferencedPayloadIds(node, totalRecords) {
 	const missing = [];
 	for (let id = 0; id < totalRecords; id++) {
 		try {
-			const response = await fetchWithRetry(node.httpURL + '/LargeLocationImage/' + id, { retries: 3 });
+			const response = await fetchWithRetry(node.httpURL + '/LargeLocationImage/' + id, {
+				retries: 3,
+				signal: AbortSignal.timeout(30000),
+			});
 			if (!response.ok) {
 				missing.push(`${id}:status=${response.status}`);
 				continue;
@@ -99,6 +102,8 @@ async function startPair(ctx, { failSaves, slowMs, gapReconnectMs, blobRetention
 	ctx.faultDir = await mkdtemp(join(tmpdir(), 'harper-copy-tail-'));
 	const nodeA = { name: ctx.name, harper: { hostname: await getNextAvailableLoopbackAddress() } };
 	const nodeB = { name: ctx.name, harper: { hostname: await getNextAvailableLoopbackAddress() } };
+	// listed as each node starts, so the teardown reaches the first when the second fails to
+	ctx.nodes = [];
 	await startHarper(nodeA, {
 		config: {
 			...sharedConfig(nodeA.harper.hostname),
@@ -106,6 +111,7 @@ async function startPair(ctx, { failSaves, slowMs, gapReconnectMs, blobRetention
 		},
 		env: { HARPER_NO_FLUSH_ON_EXIT: true },
 	});
+	ctx.nodes.push(nodeA.harper);
 	await setupHarperWithFixture(nodeB, join(import.meta.dirname, 'fixture-large-location-image'), {
 		config: {
 			...sharedConfig(nodeB.harper.hostname, 'trace'),
@@ -121,7 +127,7 @@ async function startPair(ctx, { failSaves, slowMs, gapReconnectMs, blobRetention
 			HARPER_TEST_BLOB_SLOW_MS: String(slowMs),
 		},
 	});
-	ctx.nodes = [nodeA.harper, nodeB.harper];
+	ctx.nodes.push(nodeB.harper);
 	const payload = await targz(join(import.meta.dirname, 'fixture-large-blob-deterministic'));
 	await sendOperation(ctx.nodes[0], {
 		operation: 'deploy_component',
@@ -146,7 +152,7 @@ async function startPair(ctx, { failSaves, slowMs, gapReconnectMs, blobRetention
 }
 
 async function stopPair(ctx) {
-	if (ctx.nodes) {
+	if (ctx.nodes?.length) {
 		await stopNodeProcess(ctx.nodes[0]).catch(() => null);
 		await Promise.all(ctx.nodes.map((n) => teardownHarper({ harper: n }).catch(() => null)));
 	}
@@ -205,7 +211,10 @@ async function holdWrite(ctx, A, id, table = 'LargeLocation') {
 /** Asserts A's log appended an entry for `id` after its highest key, which is what the copy's tail delivers. */
 async function assertAppendedAfterAnchor(A, id, table = 'LargeLocation') {
 	const logOrder = await (
-		await fetchWithRetry(`${A.httpURL}/LargeLocationLogOrder?table=${table}`, { retries: 3 })
+		await fetchWithRetry(`${A.httpURL}/LargeLocationLogOrder?table=${table}`, {
+			retries: 3,
+			signal: AbortSignal.timeout(30000),
+		})
 	).json();
 	const maxKeyAt = logOrder.reduce((best, entry, index) => (entry[1] > logOrder[best][1] ? index : best), 0);
 	const appendedAfterAnchor = logOrder.slice(maxKeyAt + 1).map(([recordId]) => recordId);
@@ -345,7 +354,9 @@ suite(
 
 		test('B receives a publication, and a later write of its source record keeps that record its bytes', async () => {
 			const [A, B] = ctx.nodes;
-			const types = await (await fetchWithRetry(B.httpURL + '/LocationLogTypes', { retries: 3 })).json();
+			const types = await (
+				await fetchWithRetry(B.httpURL + '/LocationLogTypes', { retries: 3, signal: AbortSignal.timeout(30000) })
+			).json();
 			strictEqual(
 				types.filter(([id, type]) => id === HELD_ID && type === 'message').length,
 				1,
@@ -527,7 +538,9 @@ suite(
 				pollMs: 2000,
 				description: () => `every record to serve its payload on B (missing: ${missing})`,
 			});
-			const response = await fetch(`${B.httpURL}/RouteHoles?peer=${encodeURIComponent(A.hostname)}`);
+			const response = await fetch(`${B.httpURL}/RouteHoles?peer=${encodeURIComponent(A.hostname)}`, {
+				signal: AbortSignal.timeout(30000),
+			});
 			ok(response.ok, `RouteHoles on B failed: HTTP ${response.status} ${await response.clone().text()}`);
 			const holed = await response.json();
 			ok(Array.isArray(holed), `RouteHoles on B returned no list: ${JSON.stringify(holed)}`);

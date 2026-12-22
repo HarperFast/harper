@@ -57,8 +57,7 @@ export class HeldLocationWrite extends Resource {
 	}
 }
 
-// POST { id, from, stagedFile, releaseFile }: publishes to `id` a message carrying record `from`'s stored image, in a
-// transaction held open like HeldLocationWrite's.
+// POST { id, from, stagedFile, releaseFile }
 export class HeldLocationPublish extends Resource {
 	static loadAsInstance = false;
 	async post(target, { id, from, stagedFile, releaseFile }) {
@@ -75,9 +74,7 @@ export class HeldLocationPublish extends Resource {
 	}
 }
 
-// POST { id, otherImage, stagedFile, releaseFile, restoreFile }: one held transaction writes record `id` with its own
-// image and then with record `otherImage`'s; once `restoreFile` exists, writes the first Blob to `id` again and
-// answers the hash of the image the record then holds.
+// POST { id, otherImage, stagedFile, releaseFile, restoreFile }
 export class HeldLocationRewrite extends Resource {
 	static loadAsInstance = false;
 	async post(target, { id, otherImage, stagedFile, releaseFile, restoreFile }) {

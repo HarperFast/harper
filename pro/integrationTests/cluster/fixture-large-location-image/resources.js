@@ -28,7 +28,6 @@ export class RouteHoles extends Resource {
 	}
 }
 
-/** The entry type of every record entry in this node's logs, to assert what replication delivered. */
 export class LocationLogTypes extends Resource {
 	static loadAsInstance = false;
 	get() {

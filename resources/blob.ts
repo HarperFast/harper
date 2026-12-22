@@ -3549,16 +3549,14 @@ addExtension({
 		let storageInfo = storageInfoForBlob.get(blob);
 		if (encodeForStorageForRecordId !== undefined) {
 			blobsWereEncoded = true;
-			if (
-				storageInfo?.recordId !== undefined &&
-				storageInfo.recordId !== encodeForStorageForRecordId &&
-				!(
-					storageInfo.recordStore === currentRecordStore &&
-					storageInfo.recordKey !== undefined &&
-					storageInfo.recordKey === objectKeyBytes(encodeForStorageForRecordId)
-				)
-			) {
-				throw new Error('Cannot use the same blob in two different records');
+			if (storageInfo?.recordId !== undefined) {
+				// a caller can mutate or reuse an object key, so it is judged by its bytes and table even when identical
+				const sameRecord =
+					storageInfo.recordKey === undefined
+						? storageInfo.recordId === encodeForStorageForRecordId
+						: storageInfo.recordStore === currentRecordStore &&
+							storageInfo.recordKey === objectKeyBytes(encodeForStorageForRecordId);
+				if (!sameRecord) throw new Error('Cannot use the same blob in two different records');
 			}
 		}
 		// saveBeforeCommit/saveInRecord are origin-local write instructions, not blob data;

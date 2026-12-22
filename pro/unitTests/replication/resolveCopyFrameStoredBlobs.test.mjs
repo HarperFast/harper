@@ -1,5 +1,6 @@
 import { expect } from 'chai';
 import { resolveCopyFrameStoredBlobs } from '#src/pro/replication/replicationConnection';
+import { createBlob } from '#src/resources/blob';
 
 const blobA = new Blob(['a']);
 
@@ -112,6 +113,23 @@ describe('resolveCopyFrameStoredBlobs', () => {
 		expect(result).to.deep.equal({ tie: true, repairTargets: null, storedBlob: blobA });
 		expect(saving).to.deep.equal([blobA]);
 		expect(probe.calls + verify.calls).to.equal(0);
+	});
+
+	it('does not count an inline blob against the one blob a log frame can alias', async () => {
+		const value = { x: blobA, y: createBlob(Buffer.from('inline')) };
+		const decoder = countingDecoder(() => ({ version: 5, nodeId: 2, value }));
+		expect(
+			await resolveCopyFrameStoredBlobs(
+				decoder,
+				'k',
+				5,
+				2,
+				async () => true,
+				{},
+				whole,
+				() => false
+			)
+		).to.deep.equal({ tie: true, repairTargets: null, storedBlob: blobA });
 	});
 
 	it('never sends a row with several blobs, one still saving, to repair, and names no blob to alias', async () => {

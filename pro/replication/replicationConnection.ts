@@ -653,8 +653,15 @@ export function claimCopyTailAlias(
 	id: any,
 	logKey: number | undefined,
 	holdFile: (blob: any) => (() => void) | null,
-	storedFilePresent: (blob: any) => boolean
+	storedFilePresent: (blob: any) => boolean,
+	incomingType?: string
 ): { release: () => void; borrow: boolean } | undefined {
+	// a borrow returns the stored descriptor, so an update that changes the type has to copy
+	const borrow =
+		logKey !== undefined &&
+		alias.table === tableName &&
+		alias.keyId === writeKeyId(id) &&
+		alias.blob.type === incomingType;
 	const release = holdFile(alias.blob);
 	if (release === null) return undefined;
 	let present = false;
@@ -664,7 +671,7 @@ export function claimCopyTailAlias(
 		if (!present) release();
 	}
 	if (!present) return undefined;
-	return { release, borrow: logKey !== undefined && alias.table === tableName && alias.keyId === writeKeyId(id) };
+	return { release, borrow };
 }
 
 /** Where each row's last write starts in a log frame. A frame holds one transaction, whose writes share a version. */
@@ -688,7 +695,6 @@ function lastWriteStarts(body: Uint8Array, decoder: any): Map<string, number> {
 const rowWriteKey = (nodeId: number, tableId: number, id: any): string =>
 	`${nodeId}\0${tableId}\0${String(writeKeyId(id))}`;
 
-/** Releases a frame's copy-tail borrow holds. */
 export function releaseBorrowHolds(holds: (() => void)[] | undefined): void {
 	if (holds) for (const release of holds) release();
 }
@@ -2995,6 +3001,8 @@ export async function resolveCopyFrameStoredBlobs(
 		let count = 0;
 		try {
 			findBlobsInObject(entry.value, (blob: any) => {
+				// an inline blob has no transfer of its own
+				if (getFileId(blob) === null) return;
 				storedBlob = blob;
 				count++;
 				if (storedBlobSaving(blob)) saving = true;
@@ -7831,7 +7839,7 @@ export function replicateOverWS(
 	// getEntry would be a pure miss tax.
 	const repairWindowMissRunByNode = new Map<number | undefined, number>();
 	const repairDeclines: Record<string, number> = {};
-	// replication/DESIGN.md note 8; 0 when closed
+	// replication/DESIGN.md note 8
 	let copyTailTieBelowKey = 0;
 	let copySourceOriginId: number | undefined;
 	// the source's last committed key when it sent COPY_COMPLETE; older senders send none
@@ -7859,6 +7867,8 @@ export function replicateOverWS(
 	}
 	const blobSavesInFlight = new Map<string, number>();
 	const blobSaveInFlight = (blob: any) => blobSavesInFlight.has(getFileId(blob));
+	// a save can fail while the record loop still holds a tie resolved on it
+	const failedCopySaves = new Set<string>();
 	function releaseBlobSaveInFlight(fileId: string) {
 		const saves = blobSavesInFlight.get(fileId);
 		if (saves > 1) blobSavesInFlight.set(fileId, saves - 1);
@@ -10499,9 +10509,11 @@ export function replicateOverWS(
 						copyCompleteReceived = true;
 						if (copyTailTieBelowKey) {
 							copyTailTieBelowKey = Date.now() + COPY_TAIL_CLOCK_SKEW_MS;
-							// the receive loop's frame-key predicate: ownLogResumeStart reads the bound only behind
-							// certifiesOriginFloors, which is gated on STORAGE_IS_ROCKSDB as well
-							copyTailSourceBound = STORAGE_IS_ROCKSDB && isValidFrameTxnLogKey(data) ? data : undefined;
+							// the log store itself, not the STORAGE_IS_ROCKSDB snapshot, which can misreport the engine in a worker
+							copyTailSourceBound =
+								(auditStore ?? getDatabaseStores().auditStore)?.reusableIterable === true && isValidFrameTxnLogKey(data)
+									? data
+									: undefined;
 							copyTailSourceOpen = copyTailSourceBound !== undefined;
 						}
 						if (currentCopyPass && currentCopyPass.passId === copyWatermark.currentPass)
@@ -13743,7 +13755,6 @@ export function replicateOverWS(
 						if (copyTailSourceOpen && frameTxnLogKey > copyTailSourceBound) copyTailSourceOpen = false;
 					} else if (copyTailTieBelowKey !== 0 && frameTxnLogKey >= copyTailTieBelowKey) copyTailTieBelowKey = 0;
 				}
-				// a publication stamps its version on the row, which keeps its own value
 				const inCopyTail =
 					!messageIsCopyFrame &&
 					auditRecord.type !== 'message' &&
@@ -13844,7 +13855,9 @@ export function replicateOverWS(
 						: undefined;
 				if (
 					superseded ||
-					(tiedStoredBlob && discardTiedRecordBlobs(auditRecord, tableDecoder, id, false, tiedStoredBlob))
+					(tiedStoredBlob &&
+						!failedCopySaves.has(getFileId(tiedStoredBlob)) &&
+						discardTiedRecordBlobs(auditRecord, tableDecoder, id, false, tiedStoredBlob))
 				) {
 					if (!inCopyMode && !recordedFrameTxnLogKey && !fromThisNode) {
 						recordedFrameTxnLogKey = true;
@@ -14381,12 +14394,16 @@ export function replicateOverWS(
 			if (frameSettle) endTxnEvent.onSettled = frameSettle;
 			endTxnBorrowHolds = frameBorrowHolds;
 			frameBorrowHolds = undefined;
-			// a held stream commits this frame without either callback; only a copy-tail frame has anything to release
-			if (frameQueuedCopyRows || endTxnBorrowHolds)
-				endTxnEvent.onHeld = () => {
+			// a held stream runs neither onCommit nor onFailure, and a queue closed with this event in it runs only onDropped
+			if (frameQueuedCopyRows || endTxnBorrowHolds) {
+				const release = () => {
 					if (frameQueuedCopyRows) releaseQueuedCopyRows(frameQueuedCopyRows);
 					releaseBorrowHolds(endTxnBorrowHolds);
 				};
+				const settle = frameSettle;
+				endTxnEvent.onSettled = settle ? () => (settle(), release()) : release;
+				endTxnEvent.onDropped = release;
+			}
 			sendFrameEndTxn(
 				tableSubscriptionToReplicator,
 				endTxnEvent,
@@ -15119,7 +15136,15 @@ export function replicateOverWS(
 			// The sent bytes are discarded only once the stored file is held (a borrow, until its frame commits or
 			// fails) or open (a copy), so a fault falls back to them.
 			try {
-				const claim = claimCopyTailAlias(tiedAlias, tableName, id, logKey, holdBlobFile, aliasFilePresent);
+				const claim = claimCopyTailAlias(
+					tiedAlias,
+					tableName,
+					id,
+					logKey,
+					holdBlobFile,
+					aliasFilePresent,
+					remoteBlob.type
+				);
 				if (claim?.borrow) borrowHold = claim.release;
 				else if (claim) {
 					// stream() takes its own hold as it is built, so the claim's is released only after it
@@ -15149,7 +15174,12 @@ export function replicateOverWS(
 		if (aliasCopySource) {
 			stream = createBlobReceiveStream(blobTimeout);
 			stream.fileId = blobId;
-			registerBlobReceiveInFlight(blobId, auditStore?.rootStore);
+			try {
+				registerBlobReceiveInFlight(blobId, auditStore?.rootStore);
+			} catch (error) {
+				aliasSource.destroy();
+				throw error;
+			}
 			pipeline(aliasSource, stream, (error) => {
 				if (error) logger.debug?.(connectionId, 'copy tail alias copy ended early', 'id', id, error);
 			});
@@ -15309,6 +15339,7 @@ export function replicateOverWS(
 						savingCounted = false;
 						releaseBlobSaveInFlight(savingFileId);
 					}
+					if (savingFileId) failedCopySaves.add(savingFileId);
 					retireFailedCopyTieTargets(getFileId(localBlob), tiedLogBlobAliases, queuedCopyRows, getFileId);
 					if (isReplicationConnectionClosedError(err)) {
 						// The connection closed mid-blob (e.g. a peer worker restart in the deploy_component

@@ -3054,10 +3054,11 @@ describe('Blob record ownership by key value (#5261)', () => {
 		const id = ['d', 1];
 		await CompositeBlobTest.put({ id, blob });
 		id[1] = 2;
-		await assert.rejects(
-			async () => CompositeBlobTest.put({ id: ['d', 2], blob }),
-			/same blob in two different records/
-		);
+		for (const reused of [id, ['d', 2]])
+			await assert.rejects(
+				async () => CompositeBlobTest.put({ id: reused, blob }),
+				/same blob in two different records/
+			);
 	});
 	for (const [where, database] of [
 		['another table', 'test'],
@@ -3073,8 +3074,10 @@ describe('Blob record ownership by key value (#5261)', () => {
 				],
 			});
 			const blob = await createBlob(randomBytes(20000));
-			await CompositeBlobTest.put({ id: ['c', 1], blob });
-			await assert.rejects(async () => Other.put({ id: ['c', 1], blob }), /same blob in two different records/);
+			const id = ['c', 1];
+			await CompositeBlobTest.put({ id, blob });
+			for (const reused of [id, ['c', 1]])
+				await assert.rejects(async () => Other.put({ id: reused, blob }), /same blob in two different records/);
 		});
 	}
 });

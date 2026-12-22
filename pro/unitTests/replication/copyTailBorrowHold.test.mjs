@@ -8,7 +8,6 @@ function aliasFor(table, id) {
 	return { blob: { fileId: 'stored' }, table, keyId: writeKeyId(id) };
 }
 
-// a file hold like holdBlobFile's: a count that each release drops once
 function fileHolds(steps = []) {
 	const state = { held: 0, steps };
 	state.hold = () => {
@@ -104,6 +103,14 @@ describe('claimCopyTailAlias', () => {
 			claimCopyTailAlias(aliasFor('t', 'k1'), 'u', 'k1', LOG_KEY, files.hold, probe(true)).borrow,
 			false
 		);
+	});
+
+	it('copies for the same row when the incoming blob has another content type', () => {
+		const alias = { ...aliasFor('t', 'k1'), blob: { type: 'image/png' } };
+		const files = fileHolds();
+		const claim = (type) => claimCopyTailAlias(alias, 't', 'k1', LOG_KEY, files.hold, probe(true), type);
+		assert.strictEqual(claim('image/png').borrow, true);
+		assert.strictEqual(claim('image/webp').borrow, false);
 	});
 
 	it('matches a composite key by value, not by identity', () => {
