@@ -12,6 +12,7 @@ import {
 	whenThreadsStarted,
 	getWorkerCount,
 	sinceLastWorkerReport,
+	workerMembershipGeneration,
 	recycleWorker,
 	canRecycleWorker,
 	lastingRecycleRefusal,
@@ -23,7 +24,7 @@ import {
 	WORKER_RECYCLE_SILENCE_MS,
 	WORKER_SILENCE_THRESHOLD_MS,
 } from './replicationWorkers.ts';
-import { isWorkerPoolActive } from '../../server/threads/workerPools.ts';
+import { activeWorkerPools, isWorkerPoolActive } from '../../server/threads/workerPools.ts';
 import { setSessionHolderReader } from './recordLockRpc.ts';
 import { lastTimeInAuditStore } from '../../resources/nodeIdMapping.ts';
 import {
@@ -233,13 +234,16 @@ let nextAssignment = 0;
 
 /**
  * Whether a worker's report silence says anything about that worker. A gap longer than two reconcile
- * intervals means the main thread itself missed ticks (the process was paused, or its clock jumped), so every
- * report is stale by that gap; one on-cadence tick later every live worker has reported again and silence is
- * readable. Bounded by the cadence, not the silence threshold: a ~29 s gap is under the 30 s threshold yet
- * still leaves healthy workers reading silent, so the threshold would wrongly trust it.
+ * intervals means the main thread itself missed ticks (the process was paused), so every report is stale by
+ * that gap; one on-cadence tick later every live worker has reported again and silence is readable. Bounded by
+ * the cadence, not the silence threshold: a ~29 s gap is under the 30 s threshold yet still leaves healthy
+ * workers reading silent, so the threshold would wrongly trust it. Ticks are on the monotonic clock, so a
+ * negative gap can only come from a caller mixing clocks, and is not trusted either.
  */
 export function trustWorkerSilence(lastTickAt: number | undefined, now: number): boolean {
-	return lastTickAt === undefined || now - lastTickAt <= 2 * RECONCILE_INTERVAL_MS;
+	if (lastTickAt === undefined) return true;
+	const gap = now - lastTickAt;
+	return gap >= 0 && gap <= 2 * RECONCILE_INTERVAL_MS;
 }
 
 /**
@@ -387,11 +391,44 @@ export function pickWorkerToRecycle(args: {
 	);
 }
 
-// The workers a subscription may be placed on or dispatched to right now: live membership (read fresh, so an
-// exited worker is never a target) minus the reconcile's confirmed non-yielding set (harper#4923).
-function placementPool(): any[] {
-	return poolMinusSilent(replicationWorkers(), silenceTracking.confirmed());
+/**
+ * The workers a subscription may be placed on or dispatched to right now: live membership minus the
+ * reconcile's confirmed non-yielding set (harper#4923). The session-holder reader runs this for every
+ * forwarded record-lock RPC, so the result is kept until one of its inputs changes: worker membership (so an
+ * exited worker is never a target), the active pools, or the confirmed set, which the tracker replaces rather
+ * than mutates. A hit scans and allocates nothing. Callers must not mutate the returned array.
+ */
+export function createPlacementPool(
+	inputs: {
+		membership: () => number;
+		pools: () => readonly string[];
+		confirmed: () => readonly any[];
+		members: () => any[];
+	} = {
+		membership: workerMembershipGeneration,
+		pools: activeWorkerPools,
+		confirmed: () => silenceTracking.confirmed(),
+		members: () => replicationWorkers(),
+	}
+): () => any[] {
+	let membership: number | undefined;
+	let pools: readonly string[] | undefined;
+	let confirmed: readonly any[] | undefined;
+	let pool: any[] = [];
+	return () => {
+		const nextMembership = inputs.membership();
+		const nextPools = inputs.pools();
+		const nextConfirmed = inputs.confirmed();
+		if (nextMembership !== membership || nextPools !== pools || nextConfirmed !== confirmed) {
+			pool = poolMinusSilent(inputs.members(), nextConfirmed as any[]);
+			membership = nextMembership;
+			pools = nextPools;
+			confirmed = nextConfirmed;
+		}
+		return pool;
+	};
 }
+const placementPool = createPlacementPool();
 
 /**
  * A connect or disconnect report from the connection a previous owner of this entry still holds. It is
@@ -2391,15 +2428,18 @@ export async function startOnMainThread(options) {
 	}
 	function reconcileWorkers(onCadence = true) {
 		const now = Date.now();
+		// Worker silence is measured on the monotonic clock (sinceLastWorkerReport), so a wall-clock step
+		// neither evicts a healthy worker nor holds a stalled one; `now` stays wall-clock for the shared buffer.
+		const tickAt = performance.now();
 		// Pool members that stopped yielding are absent from replicationPool but still threads to retire.
 		const liveWorkers = replicationWorkers();
-		const replicationPool = silenceTracking.update(liveWorkers, now, onCadence);
+		const replicationPool = silenceTracking.update(liveWorkers, tickAt, onCadence);
 		if (onCadence)
 			recycleOnReconcileTick({
 				state: recycleState,
 				confirmedSilent: silenceTracking.confirmed(),
 				pool: replicationPool,
-				now,
+				now: tickAt,
 				dedicatedPool: isWorkerPoolActive(THREAD_TYPES.REPLICATION),
 				silenceOf: sinceLastWorkerReport,
 				canRecycle: canRecycleWorker,
@@ -2462,7 +2502,7 @@ export async function startOnMainThread(options) {
 						else if (liveWorkers.includes(entry.worker)) {
 							if (stampWorkerExitDown(status, now, WORKER_STALLED_ERROR_CODE))
 								(stampedStalledOwner ??= []).push(
-									`${key} (worker ${entry.worker.threadId}, no report for ${Math.round((sinceLastWorkerReport(entry.worker, now) ?? 0) / 1000)}s)`
+									`${key} (worker ${entry.worker.threadId}, no report for ${Math.round((sinceLastWorkerReport(entry.worker, tickAt) ?? 0) / 1000)}s)`
 								);
 							reportedUnstampedDeadOwner.delete(key);
 						} else if (stampWorkerExitDown(status, now)) {
@@ -2637,8 +2677,8 @@ export async function startOnMainThread(options) {
 					}
 					if (!claimRecovery(entry, 'disconnectedAt', reconcileNow)) continue;
 					// W1 T1 (#431): record the fire and what the truth + earlier layers said at this moment.
-					const ownerSilence = isWorkerSilent(worker, reconcileNow)
-						? ` owner=no report for ${Math.round((sinceLastWorkerReport(worker, reconcileNow) ?? 0) / 1000)}s`
+					const ownerSilence = isWorkerSilent(worker)
+						? ` owner=no report for ${Math.round((sinceLastWorkerReport(worker) ?? 0) / 1000)}s`
 						: '';
 					fireDetails.push(
 						recordMainThreadFire('wedge-reconcile', databaseName, entry.nodes?.[0]?.name, entry, reconcileNow) +
@@ -2781,7 +2821,17 @@ export async function requestClusterStatus(message?, port?) {
 			if (dbReplicationMap) {
 				for (const [
 					database,
-					{ worker, connected, nodes, latency, backPressureRatio, peerCapabilities, unknownCommandFrames, lastClose },
+					{
+						worker,
+						connected,
+						nodes,
+						latency,
+						backPressureRatio,
+						peerCapabilities,
+						unknownCommandFrames,
+						lastClose,
+						awaitingOwnReport,
+					},
 				] of dbReplicationMap) {
 					databases.push({
 						database,
@@ -2796,6 +2846,8 @@ export async function requestClusterStatus(message?, port?) {
 						// Omitted on a healthy link (harper-pro#440), matching blobReplicationFailures.
 						unknownCommandFrames: unknownCommandFrames || undefined,
 						lastClose,
+						// Read and removed by clusterStatus.ts, like lastClose (see reportedConnected).
+						awaitingOwnReport,
 						nodes: nodes.filter((node) => !(node.endTime < Date.now())).map((node) => node.name),
 					});
 				}
