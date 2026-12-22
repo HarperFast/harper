@@ -18,22 +18,36 @@
 
 import type { ExprNode } from '../parser/ast.ts';
 import { tokenizeLike } from '../expressions/like.ts';
-import { isBigintSpelling } from '../expressions/values.ts';
-import { autoCast } from '../../utility/common_utils.ts';
 import { SCALAR_TYPES, WHOLE_NULL } from '../../resources/search.ts';
+import { stringToNumber } from '../expressions/values.ts';
+import {
+	isAmbiguousKey,
+	readBound,
+	readRange,
+	REFUSED,
+	WITHHELD,
+	type BoundReading,
+	type Comparator,
+	type Seek,
+} from './indexValue.ts';
 
 export interface DirectCondition {
 	attribute?: string;
 	value?: unknown;
 	comparator?: string;
 	negated?: boolean;
+	descending?: boolean;
 	[WHOLE_NULL]?: boolean;
 }
 
 export interface CompoundCondition {
 	conditions: ConditionNode[];
 	operator: 'and' | 'or';
+	[SPLIT_RANGE]?: boolean;
 }
+
+/** Marks the `or` of seeks `readRange` reads one range on an untyped attribute as. */
+const SPLIT_RANGE = Symbol('splitRange');
 
 export type ConditionNode = DirectCondition | CompoundCondition;
 
@@ -43,7 +57,7 @@ export interface ConvertResult {
 	residual?: ExprNode;
 }
 
-const BINARY_TO_COMPARATOR: Record<string, string> = {
+const BINARY_TO_COMPARATOR: Record<string, Comparator> = {
 	'=': 'equals',
 	'!=': 'ne',
 	'<>': 'ne',
@@ -53,7 +67,7 @@ const BINARY_TO_COMPARATOR: Record<string, string> = {
 	'>=': 'ge',
 };
 
-const REVERSED_COMPARATOR: Record<string, string> = {
+const REVERSED_COMPARATOR: Record<string, Comparator> = {
 	lt: 'gt',
 	le: 'ge',
 	gt: 'lt',
@@ -66,6 +80,8 @@ export type IndexedAttribute = {
 	indexed: boolean;
 	isPrimaryKey?: boolean;
 	indexNulls?: boolean;
+	/** a list attribute's element type: its index holds one entry per element */
+	elementType?: string;
 };
 
 // Single-sided range comparators, split by which bound they set, and the fused
@@ -78,11 +94,11 @@ export function whereToConditions(predicate: ExprNode | undefined, attributes?: 
 	if (!predicate) {
 		return { conditions: [], operator: 'and' };
 	}
-	const conjuncts = flattenAnd(predicate);
+	const conjuncts = fuseQuotedRanges(flattenAnd(predicate), attributes);
 	const conditions: ConditionNode[] = [];
 	const residuals: ExprNode[] = [];
 	for (const e of conjuncts) {
-		const cond = leafToCondition(e, attributes);
+		const cond = convertLeaf(e, attributes);
 		if (cond && attributes) markWholeNull(cond, attributes);
 		// Only push a conjunct into the Resource API condition tree when every
 		// attribute it references is indexed: Table.search runs searchByIndex on
@@ -236,6 +252,40 @@ export function conditionUsesIndex(
 	return false;
 }
 
+/** The column a scan's pushed sort orders it by. */
+export function sortedBy(scan: { pushedSort?: { expr: ExprNode }[] }): string | undefined {
+	const key = scan.pushedSort?.[0]?.expr;
+	return key?.kind === 'column' ? key.name : undefined;
+}
+
+/**
+ * The attribute of the `or` `readRange` splits a quoted range on an untyped attribute into (`SPLIT_RANGE`): its seeks
+ * are disjoint and in key order, which `Table.search` cannot align a sort with, but streams in the order given.
+ */
+export function rangeUnionOn(condition: ConditionNode): string | undefined {
+	if (!('conditions' in condition) || !condition[SPLIT_RANGE]) return undefined;
+	const [first] = condition.conditions;
+	return 'attribute' in first ? first.attribute : undefined;
+}
+
+/** Whether a condition holds such a union anywhere. */
+export function holdsRangeUnion(condition: ConditionNode): boolean {
+	return (
+		rangeUnionOn(condition) !== undefined || ('conditions' in condition && condition.conditions.some(holdsRangeUnion))
+	);
+}
+
+/** The union's seeks as one condition that streams in the order of `sortedBy`'s attribute, ascending or not. */
+export function orderedUnion(condition: CompoundCondition, descending: boolean): CompoundCondition {
+	if (!descending) return condition;
+	const leaves = condition.conditions as DirectCondition[];
+	return {
+		operator: 'or',
+		conditions: leaves.map((leaf) => ({ ...leaf, descending: true })).reverse(),
+		[SPLIT_RANGE]: true,
+	};
+}
+
 /**
  * Whether a pushed sort can itself drive an index-ordered scan: its primary key
  * is a single column on the table's PRIMARY KEY. Table.search aligns such a sort
@@ -268,6 +318,51 @@ export function sortDrivesIndex(
 	return attr?.indexed === true && attr.isPrimaryKey === true;
 }
 
+// a quoted range leaf on an indexed untyped attribute, whose two bounds `readRange` reads together
+function quotedRange(
+	e: ExprNode,
+	attributes: IndexedAttribute[] | undefined
+): { column: string; value: string; comparator: 'lt' | 'le' | 'gt' | 'ge' } | undefined {
+	if (e.kind !== 'binop') return undefined;
+	const base = BINARY_TO_COMPARATOR[e.op];
+	const colLit = base && pickColumnAndLiteral(e.left, e.right);
+	if (!colLit || typeof colLit.value !== 'string') return undefined;
+	const attribute = findAttribute(colLit.column, attributes);
+	if (!attribute?.indexed || attribute.elementType !== undefined) return undefined;
+	if (attribute.type !== undefined && attribute.type !== 'Any') return undefined;
+	const comparator = colLit.reversed ? (REVERSED_COMPARATOR[base] ?? base) : base;
+	if (comparator === 'equals' || comparator === 'ne') return undefined;
+	return { column: colLit.column, value: colLit.value, comparator };
+}
+
+// `v >= 'a' AND v <= 'b'` on an untyped attribute is one split range, as `v BETWEEN 'a' AND 'b'` is
+function fuseQuotedRanges(conjuncts: ExprNode[], attributes: IndexedAttribute[] | undefined): ExprNode[] {
+	if (conjuncts.length < 2) return conjuncts;
+	let sides: Map<string, { lower: ExprNode[]; upper: ExprNode[] }> | undefined;
+	for (const e of conjuncts) {
+		const range = quotedRange(e, attributes);
+		if (!range) continue;
+		sides ??= new Map();
+		const entry = sides.get(range.column) ?? { lower: [], upper: [] };
+		entry[LOWER_COMPARATORS[range.comparator] ? 'lower' : 'upper'].push(e);
+		sides.set(range.column, entry);
+	}
+	if (!sides) return conjuncts;
+	const fused = new Map<ExprNode, ExprNode | undefined>();
+	for (const { lower, upper } of sides.values()) {
+		if (lower.length !== 1 || upper.length !== 1) continue;
+		fused.set(lower[0], { kind: 'logical', op: 'and', args: [lower[0], upper[0]] });
+		fused.set(upper[0], undefined);
+	}
+	if (fused.size === 0) return conjuncts;
+	const out: ExprNode[] = [];
+	for (const e of conjuncts) {
+		if (!fused.has(e)) out.push(e);
+		else if (fused.get(e)) out.push(fused.get(e)!);
+	}
+	return out;
+}
+
 function flattenAnd(expr: ExprNode): ExprNode[] {
 	if (expr.kind === 'logical' && expr.op === 'and') {
 		const out: ExprNode[] = [];
@@ -297,13 +392,8 @@ function isRangeLeafOn(cond: ConditionNode, attribute: string): cond is DirectCo
  * O(window). (A SQL `BETWEEN` already maps directly to a single `between`
  * condition upstream, so it never needed fusing.)
  *
- * Deliberately limited to the primary key. The PK is always typed, so
- * Table.search's prepareConditions coerces the fused bounds to the key type and
- * the single seek's start/end always match stored-key ordering. A non-PK indexed
- * attribute may be UNTYPED (e.g. system `hdb_job.start_datetime`): coercion is
- * skipped, so a string literal against numeric storage would make the fused seek
- * return nothing. The two-condition path tolerates that mismatch via its
- * in-memory filter (JS type-juggling), so we leave non-PK ranges unfused.
+ * Deliberately limited to the primary key, the attribute #1822 measured; other
+ * ranges keep their two seeks.
  *
  * Only the unambiguous case is fused: exactly one lower bound (ge/gt) and one
  * upper bound (le/lt) on the PK within this AND group. Extra bounds (rare, e.g.
@@ -342,10 +432,6 @@ function fuseRangeBounds(conditions: ConditionNode[], attributes?: IndexedAttrib
 	return fused;
 }
 
-function leafToCondition(expr: ExprNode, attributes: IndexedAttribute[] | undefined): ConditionNode | undefined {
-	return withheldBigintBound(expr, attributes) === undefined ? convertLeaf(expr, attributes) : undefined;
-}
-
 function markWholeNull(condition: ConditionNode, attributes: IndexedAttribute[]): void {
 	if ('conditions' in condition) {
 		for (const child of condition.conditions) markWholeNull(child, attributes);
@@ -357,57 +443,102 @@ function markWholeNull(condition: ConditionNode, attributes: IndexedAttribute[])
 	}
 }
 
-// the indexed BigInt attribute whose withheld bound (sqlEngine/DESIGN.md) would have let an index drive a scan
+// the indexed attribute whose withheld bound (sqlEngine/DESIGN.md) would have let an index drive a scan
 export function findWithheldBound(
 	predicate: ExprNode | undefined,
 	attributes: IndexedAttribute[] | undefined
 ): string | undefined {
+	return findBound(predicate, attributes, WITHHELD, false);
+}
+
+// an indexed attribute compared with a bound neither its index nor the residual reads (a Date against text)
+export function findRefusedBound(
+	predicate: ExprNode | undefined,
+	attributes: IndexedAttribute[] | undefined
+): string | undefined {
+	return findBound(predicate, attributes, REFUSED, true);
+}
+
+function findBound(
+	predicate: ExprNode | undefined,
+	attributes: IndexedAttribute[] | undefined,
+	outcome: typeof WITHHELD | typeof REFUSED,
+	underNot: boolean
+): string | undefined {
 	if (!predicate) return undefined;
 	if (predicate.kind === 'logical') {
-		if (predicate.op === 'not') return undefined;
+		if (predicate.op === 'not' && !underNot) return undefined;
 		for (const arg of predicate.args) {
-			const found = findWithheldBound(arg, attributes);
+			const found = findBound(arg, attributes, outcome, underNot);
 			if (found !== undefined) return found;
 		}
 		return undefined;
 	}
-	const name = withheldBigintBound(predicate, attributes);
-	return name !== undefined && attributes?.find((attribute) => attribute.name === name)?.indexed ? name : undefined;
+	const bound = boundOutcome(predicate, attributes);
+	return bound?.outcome === outcome && findAttribute(bound.name, attributes)?.indexed ? bound.name : undefined;
 }
 
-function withheldBigintBound(expr: ExprNode, attributes: IndexedAttribute[] | undefined): string | undefined {
+// a leaf with a literal bound `readBound` withholds or refuses
+function boundOutcome(
+	expr: ExprNode,
+	attributes: IndexedAttribute[] | undefined
+): { name: string; outcome: typeof WITHHELD | typeof REFUSED } | undefined {
 	let name: string;
-	let bounds: ExprNode[];
-	let nullable = false;
+	let bounds: [unknown, Comparator][];
 	if (expr.kind === 'binop') {
-		const column = expr.left.kind === 'column' ? expr.left : expr.right;
-		if (column.kind !== 'column' || !BINARY_TO_COMPARATOR[expr.op]) return undefined;
-		name = column.name;
-		bounds = [column === expr.left ? expr.right : expr.left];
-		nullable = true;
+		const comparator = BINARY_TO_COMPARATOR[expr.op];
+		const colLit = comparator && pickColumnAndLiteral(expr.left, expr.right);
+		if (!colLit) return undefined;
+		name = colLit.column;
+		bounds = [[colLit.value, colLit.reversed ? (REVERSED_COMPARATOR[comparator] ?? comparator) : comparator]];
 	} else if (expr.kind === 'in') {
 		if (expr.expr.kind !== 'column' || !Array.isArray(expr.list)) return undefined;
 		name = expr.expr.name;
-		bounds = expr.list;
+		bounds = [];
+		const comparator = expr.negated ? 'ne' : 'equals';
+		const attribute = findAttribute(name, attributes);
+		for (const item of expr.list) {
+			if (item.kind !== 'literal') return undefined;
+			if (item.value == null && typeOfAttribute(name, attributes) === 'BigInt') return { name, outcome: WITHHELD };
+			const variants = item.value == null ? [item.value] : inVariants(item.value, attribute);
+			if (variants === WITHHELD) return { name, outcome: WITHHELD };
+			for (const variant of variants) bounds.push([variant, comparator]);
+		}
 	} else if (expr.kind === 'between') {
-		if (expr.expr.kind !== 'column') return undefined;
-		name = expr.expr.name;
-		bounds = [expr.low, expr.high];
-		nullable = true;
+		if (expr.expr.kind !== 'column' || expr.low.kind !== 'literal' || expr.high.kind !== 'literal') return undefined;
+		if (expr.low.value == null || expr.high.value == null) return undefined;
+		const reading = readRange(
+			[
+				[expr.low.value, 'ge'],
+				[expr.high.value, 'le'],
+			],
+			findAttribute(expr.expr.name, attributes)
+		);
+		return reading === WITHHELD || reading === REFUSED ? { name: expr.expr.name, outcome: reading } : undefined;
 	} else return undefined;
-	if (typeOf(name, attributes) !== 'BigInt') return undefined;
-	let withheld = false;
-	for (const bound of bounds) {
-		if (bound.kind !== 'literal') return undefined;
-		const { value } = bound;
-		if (value == null ? nullable : typeof value === 'number' ? Number.isInteger(value) : isIntegerText(value)) continue;
-		withheld = true;
+	const attribute = findAttribute(name, attributes);
+	for (const [value, comparator] of bounds) {
+		const reading = readBound(value, attribute, comparator);
+		if (reading === WITHHELD || reading === REFUSED) return { name, outcome: reading };
 	}
-	return withheld ? name : undefined;
+	return undefined;
 }
 
-function isIntegerText(value: unknown): boolean {
-	return typeof value === 'string' && isBigintSpelling(value);
+function findAttribute(name: string, attributes: IndexedAttribute[] | undefined): IndexedAttribute | undefined {
+	return attributes?.find((attribute) => attribute.name === name);
+}
+
+function seeksOf(reading: BoundReading): Seek[] | undefined {
+	return reading === WITHHELD || reading === REFUSED ? undefined : reading;
+}
+
+function splitRange(attribute: string, seeks: Seek[]): ConditionNode {
+	const leaves = seekLeaves(attribute, seeks);
+	return leaves.length === 1 ? leaves[0] : { conditions: leaves, operator: 'or', [SPLIT_RANGE]: true };
+}
+
+function seekLeaves(attribute: string, seeks: Seek[]): DirectCondition[] {
+	return seeks.map(({ comparator, value }) => ({ attribute, comparator, value }));
 }
 
 function convertLeaf(expr: ExprNode, attributes: IndexedAttribute[] | undefined): ConditionNode | undefined {
@@ -418,53 +549,54 @@ function convertLeaf(expr: ExprNode, attributes: IndexedAttribute[] | undefined)
 			const colLit = pickColumnAndLiteral(expr.left, expr.right);
 			if (!colLit) return undefined;
 			const comparator = colLit.reversed ? (REVERSED_COMPARATOR[baseComparator] ?? baseComparator) : baseComparator;
-			// a range against NULL is UNKNOWN for every row, where a pushed null bound would open the range; the
-			// residual's three-valued logic answers it (a NULL literal normalizes to `undefined`)
-			if (colLit.value == null && comparator !== 'equals' && comparator !== 'ne') return undefined;
+			// a comparison with NULL is UNKNOWN for every row, where a pushed null bound would open a range or match
+			// every other value; the residual's three-valued logic answers it (a NULL literal normalizes to `undefined`)
+			if (colLit.value == null) return undefined;
 			const attribute = colLit.column;
+			const seeks = seeksOf(readBound(colLit.value, findAttribute(attribute, attributes), comparator));
+			if (!seeks) return undefined;
 			// `=` matches either form (OR); `!=` must NOT match either form, and (SQL
 			// three-valued logic / legacy AlaSQL) must also exclude NULLs, so it's an
 			// AND that includes an explicit not-null guard.
-			if (comparator === 'ne' && colLit.value !== null) {
-				const conditions: ConditionNode[] = equalityBranches(attribute, colLit.value, 'ne');
+			if (comparator === 'ne') {
+				const conditions: ConditionNode[] = equalityBranches(attribute, colLit.value, seeks);
 				// `col != X` is UNKNOWN (not true) for a NULL col, so NULL rows are
 				// excluded — match legacy by AND-ing an `IS NOT NULL` guard.
 				conditions.push({ attribute, comparator: 'ne', value: null });
 				return { conditions, operator: 'and' };
 			}
 			if (comparator === 'equals') {
-				const branches = equalityBranches(attribute, colLit.value, 'equals');
-				if (branches.length > 1) return { conditions: branches, operator: 'or' };
+				const branches = equalityBranches(attribute, colLit.value, seeks);
+				return branches.length > 1 ? { conditions: branches, operator: 'or' } : branches[0];
 			}
-			return { attribute, comparator, value: colLit.value };
+			return splitRange(attribute, seeks);
 		}
 		case 'in': {
 			if (expr.expr.kind !== 'column') return undefined;
 			if (!Array.isArray(expr.list)) return undefined;
+			if (expr.list.length === 0) return undefined;
 			const attribute = expr.expr.name;
-			const variants: unknown[] = [];
+			const info = findAttribute(attribute, attributes);
+			const comparator = expr.negated ? 'ne' : 'equals';
+			const values: unknown[] = [];
 			const seen = new Set<unknown>();
-			const type = typeOf(attribute, attributes);
-			// Table.search reads either form with BigInt(), and beyond 2^53 the other form spells another integer
-			const asWritten = type === 'BigInt';
 			for (const item of expr.list) {
-				if (item.kind !== 'literal') return undefined;
-				// Legacy AlaSQL evaluates IN with loose (`==`) membership, so a quoted
-				// numeric (`id IN ('5')`) matches a numeric value (and vice versa).
-				// Single `=` is NOT loose in legacy, so this coercion is IN-only.
-				// Expanding to both forms keeps each branch an indexed equality lookup.
-				for (const variant of asWritten ? [item.value] : looseEqualVariants(item.value)) {
-					if (!seen.has(variant)) {
-						seen.add(variant);
-						variants.push(variant);
+				// an item that is NULL makes the membership UNKNOWN, which the residual's three-valued logic answers
+				if (item.kind !== 'literal' || item.value == null) return undefined;
+				const variants = inVariants(item.value, info);
+				if (variants === WITHHELD) return undefined;
+				for (const variant of variants) {
+					const seeks = seeksOf(readBound(variant, info, comparator));
+					if (!seeks) return undefined;
+					for (const seek of seeks) {
+						if (!seen.has(seek.value)) {
+							seen.add(seek.value);
+							values.push(seek.value);
+						}
 					}
 				}
 			}
-			const conditions: ConditionNode[] = variants.map((v) => ({
-				attribute,
-				comparator: expr.negated ? 'ne' : 'equals',
-				value: v,
-			}));
+			const conditions: ConditionNode[] = values.map((value) => ({ attribute, comparator, value }));
 			if (expr.negated) {
 				// `col NOT IN (a, b)` is `col != a AND col != b AND col IS NOT NULL`:
 				// a NULL col yields UNKNOWN (excluded), matching legacy AlaSQL 3VL.
@@ -474,18 +606,25 @@ function convertLeaf(expr: ExprNode, attributes: IndexedAttribute[] | undefined)
 				conditions.push({ attribute, comparator: 'ne', value: null });
 			}
 			// Table.search refuses an `or` of one condition
-			if (conditions.length === 1) return isReadAsWritten(variants[0], type) ? conditions[0] : undefined;
+			if (conditions.length === 1) return conditions[0];
 			return { conditions, operator: expr.negated ? 'and' : 'or' };
 		}
 		case 'between': {
 			if (expr.expr.kind !== 'column') return undefined;
 			if (expr.low.kind !== 'literal' || expr.high.kind !== 'literal') return undefined;
 			if (expr.negated || expr.low.value == null || expr.high.value == null) return undefined;
-			return {
-				attribute: expr.expr.name,
-				comparator: 'between',
-				value: [expr.low.value, expr.high.value],
-			};
+			const attribute = expr.expr.name;
+			const seeks = seeksOf(
+				readRange(
+					[
+						[expr.low.value, 'ge'],
+						[expr.high.value, 'le'],
+					],
+					findAttribute(attribute, attributes)
+				)
+			);
+			if (!seeks) return undefined;
+			return splitRange(attribute, seeks);
 		}
 		case 'like': {
 			if (expr.expr.kind !== 'column') return undefined;
@@ -523,9 +662,29 @@ function convertLeaf(expr: ExprNode, attributes: IndexedAttribute[] | undefined)
 		}
 		case 'logical': {
 			if (expr.op !== 'or' && expr.op !== 'and') return undefined;
+			if (expr.op === 'and' && expr.args.length === 2) {
+				const [low, high] = expr.args.map((arg) => quotedRange(arg, attributes));
+				if (
+					low &&
+					high &&
+					low.column === high.column &&
+					Boolean(LOWER_COMPARATORS[low.comparator]) !== Boolean(LOWER_COMPARATORS[high.comparator])
+				) {
+					const seeks = seeksOf(
+						readRange(
+							[
+								[low.value, low.comparator],
+								[high.value, high.comparator],
+							],
+							findAttribute(low.column, attributes)
+						)
+					);
+					return seeks && splitRange(low.column, seeks);
+				}
+			}
 			const sub: ConditionNode[] = [];
 			for (const a of expr.args) {
-				const c = leafToCondition(a, attributes);
+				const c = convertLeaf(a, attributes);
 				if (!c) return undefined;
 				sub.push(c);
 			}
@@ -545,41 +704,29 @@ function pickColumnAndLiteral(
 	return undefined;
 }
 
-// whether Table.search reads a lone IN item as the residual does: it casts a literal of another kind than the
-// attribute's (`coerceType`), and on an untyped attribute a string such as 'null' or 'true' (`autoCast`)
-function isReadAsWritten(value: unknown, type: string | undefined): boolean {
-	const untyped = type === undefined || type === 'Any';
-	switch (typeof value) {
-		case 'number':
-			return untyped || type === 'Int' || type === 'Long' || type === 'Float' || type === 'BigInt' || type === 'ID';
-		case 'string':
-			if (untyped) return autoCast(value) === value;
-			return type === 'String' || type === 'BigInt' || (type === 'ID' && value !== '');
-		case 'boolean':
-			return untyped || type === 'Boolean';
-	}
-	return false;
-}
-
 function typeOf(name: string, attributes: IndexedAttribute[] | undefined): string | undefined {
 	return attributes?.find((attribute) => attribute.name === name)?.type;
 }
 
-/**
- * Values an IN literal should match under legacy AlaSQL's loose (`==`) IN
- * semantics: a numeric string also matches the equivalent number and vice versa
- * (so `id IN ('5')` finds a numeric 5). Returns the original value plus any
- * cross-type form; each becomes its own indexed equality branch. The exact
- * round-trip guard (`String(Number(v)) === v`) avoids spurious variants for
- * non-canonical strings like '05' or '5px'.
- */
-function looseEqualVariants(value: unknown): unknown[] {
-	if (typeof value === 'string') {
-		if (value.trim() !== '' && String(Number(value)) === value) return [value, Number(value)];
-		return [value];
+function typeOfAttribute(name: string, attributes: IndexedAttribute[] | undefined): string | undefined {
+	const attribute = findAttribute(name, attributes);
+	return attribute?.elementType ?? attribute?.type;
+}
+
+// An IN item also matches the other form of a number (legacy AlaSQL's loose `==` membership): `id IN (5)` finds '5',
+// and on an untyped attribute, an ID or a list with no element type `v IN ('5')` finds 5. A BigInt item is read by
+// BigInt(). An item whose other form keys several values (`isAmbiguousKey`) leaves the IN to the residual.
+const NUMERIC_TYPES = new Set(['Int', 'Long', 'Float']);
+function inVariants(value: unknown, attribute: IndexedAttribute | undefined): unknown[] | typeof WITHHELD {
+	const type = attribute?.elementType ?? attribute?.type;
+	if (type === 'BigInt') return [value];
+	if (typeof value === 'number') {
+		if (Number.isSafeInteger(value) || !Number.isInteger(value)) return [value, String(value)];
+		return NUMERIC_TYPES.has(type as string) ? [value] : WITHHELD;
 	}
-	if (typeof value === 'number' && Number.isFinite(value)) {
-		return [value, String(value)];
+	if (typeof value === 'string' && (type === undefined || type === 'Any' || type === 'ID' || type === 'array')) {
+		const n = stringToNumber(value);
+		if (n === n) return isAmbiguousKey(value, n) ? WITHHELD : [value, n];
 	}
 	return [value];
 }
@@ -599,16 +746,14 @@ function booleanVariant(value: unknown): boolean | undefined {
 }
 
 /**
- * Equality/inequality branches for `col = X` / `col != X`, expanding a quoted
- * boolean literal to also cover the real boolean (legacy AlaSQL coercion). Each
- * branch stays an indexed equality lookup. The string branch is kept so a genuine
- * string column still matches; the boolean branch is added only when the literal
- * is `'true'`/`'false'`. (Numeric strings are NOT expanded for single `=`/`!=` —
- * legacy keeps those strict — so this is boolean-only, unlike the IN path.)
+ * Equality/inequality branches for `col = X` / `col != X`: the value(s) `readBound` read, plus the real
+ * boolean a quoted boolean literal also covers (legacy AlaSQL coercion). Each branch stays an indexed
+ * equality lookup.
  */
-function equalityBranches(attribute: string, value: unknown, comparator: 'equals' | 'ne'): DirectCondition[] {
-	const branches: DirectCondition[] = [{ attribute, comparator, value }];
-	const boolValue = booleanVariant(value);
-	if (boolValue !== undefined) branches.push({ attribute, comparator, value: boolValue });
+function equalityBranches(attribute: string, literal: unknown, seeks: Seek[]): DirectCondition[] {
+	const branches = seekLeaves(attribute, seeks);
+	const boolValue = booleanVariant(literal);
+	if (boolValue !== undefined && !seeks.some((seek) => seek.value === boolValue))
+		branches.push({ attribute, comparator: seeks[0].comparator, value: boolValue });
 	return branches;
 }
