@@ -548,7 +548,9 @@ export async function authentication(request, nextHandler) {
 			sessionState = {
 				request,
 				headers,
-				sessionId,
+				// a refused session's id names no one again: the next write, a login included, starts a fresh one, so no
+				// other copy of the earlier user's cookie is signed in by it
+				sessionId: sessionRefused ? undefined : sessionId,
 				origin,
 				responseHeaders,
 				response: undefined,

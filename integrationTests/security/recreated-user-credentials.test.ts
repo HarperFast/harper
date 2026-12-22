@@ -106,6 +106,9 @@ suite(
 			strictEqual(byCookie.status, 401, `the earlier user's session cookie: ${byCookie.text}`);
 			const replaced = await operation({ operation: 'login', username: USERNAME, password }, { Cookie: cookie });
 			strictEqual(replaced.status, 200, `a login carrying the earlier user's cookie: ${replaced.text}`);
+			const replacement = replaced.headers.getSetCookie().find((value) => value.includes('-hdb-session='));
+			ok(replacement && replacement.split(';')[0] !== cookie, 'the login started a fresh session');
+			strictEqual((await userInfoWithCookie(cookie)).status, 401, 'the earlier cookie stays refused after the login');
 			const byLoginToken = await operation({ operation: 'login', token: login });
 			strictEqual(byLoginToken.status, 401, `the earlier user's login token: ${byLoginToken.text}`);
 			const refreshed = await operation({ operation: 'refresh_operation_token', refresh_token });

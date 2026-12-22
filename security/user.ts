@@ -642,7 +642,7 @@ function credentialsSinceOf(record: any): number | undefined {
 
 /** The `credentials_since` of the hdb_user record `user` was resolved from, if it was resolved from one. */
 function userCredentialsSince(user: User | undefined): number | undefined {
-	return (user as any)?.[PROVENANCE]?.credentialsSince;
+	return user ? recordedProvenance(user)?.credentialsSince : undefined;
 }
 
 function userView(username: string, entries: UserEntries): User {

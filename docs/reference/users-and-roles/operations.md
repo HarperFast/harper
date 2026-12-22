@@ -181,7 +181,7 @@ _Restricted to `super_user` roles._
 }
 ```
 
-A user added again under a dropped user's name does not inherit the dropped user's credentials: `add_user` records when it ran as the user's `credentials_since` (shown by `list_users`), and an operation token, refresh token, login token or session cookie issued before it is refused.
+A user added again under a dropped user's name does not inherit the dropped user's credentials: `add_user` records when it ran as the user's `credentials_since` (shown by `list_users`), and an operation token, refresh token, login token or session cookie issued before it is refused. One exception: the admin user an install creates carries no `credentials_since`, so if a newly installed node joins a cluster using the same admin name after that admin was dropped and added again, its record can replace the stamped one and the earlier admin's credentials are accepted again.
 
 ## Related
 

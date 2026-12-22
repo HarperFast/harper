@@ -160,12 +160,32 @@ describe('authentication session helpers', function () {
 			await databases.system.hdb_session.put({ id, user: USERNAME });
 			await new Promise((resolve) => setTimeout(resolve, 5));
 			await recreatedUser();
-			await authenticate(remoteRequest({ cookie: cookieFor(id) }), (request) =>
+			const refused = await authenticate(remoteRequest({ cookie: cookieFor(id) }), (request) =>
 				request.session.update({ ...request.session, cart: ['widget'] })
 			);
-			assert.strictEqual((await databases.system.hdb_session.get(id))?.user, undefined);
+			const fresh = sessionIdOf(sessionCookie(refused.response));
+			assert.notStrictEqual(fresh, id, 'the write started a fresh session');
+			assert.strictEqual((await databases.system.hdb_session.get(fresh))?.user, undefined);
+			await databases.system.hdb_session.delete(fresh);
 			const { user } = await authenticate(remoteRequest({ cookie: cookieFor(id) }));
 			assert.strictEqual(user, undefined);
+		});
+
+		it('signs a login on a refused session into a fresh session, leaving the old cookie refused', async () => {
+			await databases.system.hdb_session.put({ id, user: 'admin', signedInAt: 1 });
+			await databases.system.hdb_user.patch('admin', { credentials_since: 2 });
+			try {
+				const login = await authenticate(remoteRequest({ cookie: cookieFor(id) }), (request) =>
+					request.login('admin', 'password')
+				);
+				const fresh = sessionIdOf(sessionCookie(login.response));
+				assert.notStrictEqual(fresh, id);
+				assert.strictEqual((await authenticate(remoteRequest({ cookie: cookieFor(fresh) }))).user?.username, 'admin');
+				assert.strictEqual((await authenticate(remoteRequest({ cookie: cookieFor(id) }))).user, undefined);
+				await databases.system.hdb_session.delete(fresh);
+			} finally {
+				await databases.system.hdb_user.patch('admin', { credentials_since: null });
+			}
 		});
 
 		it('does not re-date a session that a request authenticated another way rewrites', async () => {
