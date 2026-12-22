@@ -597,6 +597,39 @@ describe('Concurrent source misses on one key', function () {
 		assert.equal(results[1].value.name, 'retried after abort');
 	});
 
+	it('do not share an abort error across a nested caching table with waiting inner reads', async function () {
+		const Outer = table({
+			table: 'SourceFillCoalescingAbortOuter',
+			database: 'test',
+			attributes: [{ name: 'id', isPrimaryKey: true }, { name: 'name' }],
+		});
+		Outer.sourcedFrom({
+			get(id, outerSourceContext) {
+				return CoalescingTable.get('nested-aborted-inner', outerSourceContext);
+			},
+		});
+		const controller = new AbortController();
+		respond = (id, attempt, innerSourceContext) => {
+			if (attempt === 1) {
+				const signal = innerSourceContext.requestContext?.requestContext?.signal;
+				assert.ok(signal, 'expected outer leader signal on nested requestContext');
+				controller.abort(new Error('outer client disconnected'));
+				throw signal.reason;
+			}
+			return { id, name: 'inner retried after outer abort' };
+		};
+		holdFirstCall('nested-aborted-inner', 1);
+		const results = await Promise.allSettled([
+			Outer.get('nested-aborted-outer', { signal: controller.signal }),
+			CoalescingTable.get('nested-aborted-inner', {}),
+		]);
+		assert.equal(sourceCalls, 2);
+		assert.equal(results[0].status, 'rejected');
+		assert.match(results[0].reason.message, /outer client disconnected/);
+		assert.equal(results[1].status, 'fulfilled');
+		assert.equal(results[1].value.name, 'inner retried after outer abort');
+	});
+
 	it('share a fill that failed after the source answered, and never its record', async function () {
 		respond = (id, attempt) => {
 			const record = { id, name: 'attempt ' + attempt };

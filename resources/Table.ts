@@ -15953,7 +15953,7 @@ export function makeTable(options): TableResourceClass {
 						const annotate = !(annotatedBy && (annotatedBy.table !== TableResource || annotatedBy.start > start));
 						// Not a thrown Response: REST serves it as the response, reading its body once and merging into its headers.
 						if (utilTypes.isNativeError(error)) {
-							if (presetNoCacheStore || sourceContext.noCacheStore || context?.signal?.aborted)
+							if (presetNoCacheStore || sourceContext.noCacheStore || isRequestAborted(context))
 								unsharedFailures.set(error, performance.now());
 							else if (TableResource.getResource !== unavailableResource && !(unsharedFailures.get(error) >= start)) {
 								fill.failure = error;
@@ -16209,6 +16209,12 @@ export function makeTable(options): TableResourceClass {
 		});
 	}
 
+	function isRequestAborted(context: any): boolean {
+		for (let current = context, depth = 0; current && depth < 16; current = current.requestContext, depth++) {
+			if (current.signal?.aborted) return true;
+		}
+		return false;
+	}
 	function recheckDelay(waitUntil: number | undefined, now: number): number {
 		return waitUntil === undefined
 			? sourceFillLockTimeout
