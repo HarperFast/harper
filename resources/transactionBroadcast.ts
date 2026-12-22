@@ -615,29 +615,24 @@ export function routeByIdPattern(subscription: unknown, pattern: string): boolea
  * so a subscription's replay and current-scope reads cover the records its live delivery does (harper#3481).
  */
 export function subscriptionScopeLevel(subscriptionKey: unknown, recordId: Id): number {
-	let key = keyArrayToString(recordId);
+	const key = keyArrayToString(recordId);
 	if (key === subscriptionKey) return 0;
-	// any other key steps straight to the root
+	// a key with no '/' levels steps straight to the root
 	if (typeof key !== 'string') return subscriptionKey === null ? 1 : -1;
-	if (typeof subscriptionKey === 'string') {
-		// the walk passes each '/'-terminated prefix of the key, one level per '/' before its last character
-		if (!subscriptionKey.endsWith('/') || !key.startsWith(subscriptionKey)) return -1;
-		let level = 1;
-		for (let slash = key.indexOf('/', subscriptionKey.length); slash > -1 && slash < key.length - 1;) {
-			level++;
-			slash = key.indexOf('/', slash + 1);
-		}
-		return level;
+	let from: number;
+	if (subscriptionKey === null) {
+		// '' and '/' step to the root without a level; from '/a' the walk reaches '/', then the root, at level 1
+		if (key === '' || key === '/') return 0;
+		from = 1;
+	} else if (typeof subscriptionKey === 'string' && subscriptionKey.endsWith('/') && key.startsWith(subscriptionKey)) {
+		from = subscriptionKey.length;
+	} else return -1;
+	// each step up reaches the prefix ending at the next '/' before the key's last character
+	let level = 1;
+	for (let slash = key.indexOf('/', from); slash > -1 && slash < key.length - 1; slash = key.indexOf('/', slash + 1)) {
+		level++;
 	}
-	if (subscriptionKey !== null) return -1;
-	let level = 0;
-	for (;;) {
-		if (key === null) return level;
-		const lastSlash = key.lastIndexOf('/', key.length - 2);
-		if (lastSlash !== key.length - 1) level++;
-		const parentKey = lastSlash > -1 ? key.slice(0, lastSlash + 1) : null;
-		key = parentKey === key ? null : parentKey;
-	}
+	return level;
 }
 
 function patternPrefixKey(pattern: string): string | null | undefined {

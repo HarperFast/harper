@@ -11545,7 +11545,7 @@ export function makeTable(options): TableResourceClass {
 				subscription: undefined,
 				thisId,
 				isCollection,
-				inScope: collectionScope(thisId, Boolean(request.onlyChildren)),
+				inScope: isCollection ? collectionScope(thisId, Boolean(request.onlyChildren)) : undefined,
 				rawEvents: Boolean(request.rawEvents),
 				getFullRecord: !request.rawEvents,
 				includeSuperseded: request.includeSuperseded ?? request.rawEvents ?? false,
@@ -18897,16 +18897,16 @@ function collectionScanRanges(thisId: Id): Array<{ start: any; end: any }> {
 	const scopeKey = keyArrayToString(thisId);
 	if (typeof scopeKey !== 'string' || !scopeKey.endsWith('/')) return [{ start: thisId, end: [thisId, MAXIMUM_KEY] }];
 	const levels = scopeKey.slice(0, -1).split('/');
-	if (levels.length > MAX_SCAN_SPLIT_LEVELS) return firstElementRanges(scopeKey);
 	const ranges: Array<{ start: any; end: any }> = [];
 	// an array key joins under the prefix by splitting its levels across its elements ('team/a/' is ['team', 'a', …] or
 	// ['team/a', …]); its last split element is followed by more, or is a string the rest continues ('0' follows '/')
-	const split = (elements: unknown[], from: number) => {
+	const split = (elements: unknown[], from: number): boolean => {
 		for (let to = from + 1; to <= levels.length; to++) {
 			const group = levels.slice(from, to).join('/');
 			for (const element of joinedAs(group)) {
-				if (to < levels.length) split([...elements, element], to);
-				else ranges.push({ start: [...elements, element], end: [...elements, element, MAXIMUM_KEY] });
+				if (to < levels.length) {
+					if (!split([...elements, element], to)) return false;
+				} else ranges.push({ start: [...elements, element], end: [...elements, element, MAXIMUM_KEY] });
 			}
 		}
 		const rest = levels.slice(from).join('/');
@@ -18915,17 +18915,30 @@ function collectionScanRanges(thisId: Id): Array<{ start: any; end: any }> {
 				? { start: rest + '/', end: rest + '0' }
 				: { start: [...elements, rest + '/'], end: [...elements, rest + '0'] }
 		);
+		return ranges.length <= MAX_SCAN_RANGES;
 	};
-	split([], 0);
-	return ranges;
+	return split([], 0) ? ranges : pairRanges(levels);
 }
-// 2^(levels - 1) splits, so a deeper prefix reads every array under each of its levels instead
-const MAX_SCAN_SPLIT_LEVELS = 6;
-function firstElementRanges(scopeKey: string): Array<{ start: any; end: any }> {
-	const ranges: Array<{ start: any; end: any }> = [{ start: scopeKey, end: scopeKey.slice(0, -1) + '0' }];
-	for (let slash = scopeKey.indexOf('/'); slash > -1; slash = scopeKey.indexOf('/', slash + 1)) {
-		for (const element of joinedAs(scopeKey.slice(0, slash))) {
-			ranges.push({ start: [element], end: [element, MAXIMUM_KEY] });
+// each range is a seek, mostly empty: past this many (about six plain levels), the splits are bounded by two elements
+const MAX_SCAN_RANGES = 64;
+/** The ranges of every array under the prefix, by its first element and the level that follows it */
+function pairRanges(levels: string[]): Array<{ start: any; end: any }> {
+	const prefix = levels.join('/');
+	const ranges: Array<{ start: any; end: any }> = [{ start: prefix + '/', end: prefix + '0' }];
+	for (let to = 1; to <= levels.length; to++) {
+		for (const first of joinedAs(levels.slice(0, to).join('/'))) {
+			if (to === levels.length) {
+				ranges.push({ start: [first], end: [first, MAXIMUM_KEY] });
+				continue;
+			}
+			// the next element is the next level, or a string that starts with it
+			for (const next of joinedAs(levels[to])) {
+				ranges.push(
+					typeof next === 'string'
+						? { start: [first, next], end: [first, next + '0'] }
+						: { start: [first, next], end: [first, next, MAXIMUM_KEY] }
+				);
+			}
 		}
 	}
 	return ranges;
@@ -18938,7 +18951,9 @@ function joinedAs(level: string): unknown[] {
 	else if (level === 'false') elements.push(false);
 	else {
 		const number = Number(level);
-		if (Number.isFinite(number) && String(number) === level) elements.push(number);
+		if (Number.isSafeInteger(number) || !/^-?[1-9][0-9]*$/.test(level)) {
+			if (Number.isFinite(number) && String(number) === level) elements.push(number);
+		} else if (BigInt(level) < 2n ** 64n && BigInt(level) > -(2n ** 64n)) elements.push(BigInt(level));
 	}
 	return elements;
 }

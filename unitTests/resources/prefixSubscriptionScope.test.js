@@ -34,6 +34,15 @@ describe('a string-path prefix subscription reads one scope on every path', () =
 		'7/b',
 		7,
 		[true, 'a'],
+		[9007199254740993n, 'a'],
+		// past the split budget, the ranges are bounded by two elements
+		[1, 2, 3, 4, 5, 6, 'x'],
+		'1/2/3/4/5/6/y',
+		[1, '2/3/4/5/6/z'],
+		[1, 2, 'other'],
+		// the root walk's edges: '/a' is a direct child, 'a//b' is not
+		'/a',
+		'a//b',
 	];
 	const underTeam = ['team/', 'team/a', 'team/a/', 'team/a/b', 'team/x', 'team/x/y', 'team/a/z', 'team/a/w'];
 	const scopes = [
@@ -43,7 +52,13 @@ describe('a string-path prefix subscription reads one scope on every path', () =
 		['T/team/a/#', { id: 'team/a/', isCollection: true }, ['team/a/', 'team/a/b', 'team/a/z', 'team/a/w']],
 		['T/7/#', { id: '7/', isCollection: true }, ['7/a', '7/b']],
 		['T/true/#', { id: 'true/', isCollection: true }, ['true/a']],
-		['T/+', { isCollection: true, onlyChildren: true }, ['team/', 'team', 'teamx', 'team0', 7]],
+		['a BigInt level', { id: '9007199254740993/', isCollection: true }, ['9007199254740993/a']],
+		[
+			'T/1/2/3/4/5/6/#',
+			{ id: '1/2/3/4/5/6/', isCollection: true },
+			['1/2/3/4/5/6/x', '1/2/3/4/5/6/y', '1/2/3/4/5/6/z'],
+		],
+		['T/+', { isCollection: true, onlyChildren: true }, ['team/', 'team', 'teamx', 'team0', 7, '/a']],
 	];
 
 	let sequence = 0;
