@@ -342,10 +342,7 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 		return gzipSync(Buffer.concat(chunks));
 	}
 
-	/**
-	 * A plain-tar archive with a long-named (pax) blob file ending in zeros added before its final README.md,
-	 * and the offset just past that file: an archive cut there ends in zeros, as a whole one does.
-	 */
+	/** The archive with a pax-named blob file added before README.md, and where that file's zeros end: a cut there reads as a trailer. */
 	async function withLongNamedEntry(archive) {
 		const marker = 'long-named entry';
 		const out = tarStream.pack();

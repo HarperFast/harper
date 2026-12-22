@@ -151,7 +151,7 @@ export async function extractArchiveStream(
 				);
 				return;
 			}
-			// only a byte past the last entry's end decides anything; one before it is that entry's
+			// entriesEnd only grows, so a byte before it is never past the last entry
 			const scanFrom = Math.max(0, entriesEnd - (result.inflatedBytes - chunk.length));
 			for (let index = chunk.length - 1; index >= scanFrom; index--) {
 				if (chunk[index] !== 0) {
@@ -327,8 +327,8 @@ export async function extractArchiveStream(
 		throw classify(error);
 	}
 	if (result.entries === 0) throw new ClientError('The archive contains no entries');
-	// a whole tar has nothing after its last entry but zeros, at least its two-block end-of-archive marker;
-	// a record the reader consumed without surfacing an entry, such as a dangling pax header, is not zero
+	// not only the last 1024 bytes: a record the reader consumes without surfacing an entry, such as a
+	// dangling pax header whose contents are zeros, can end in them
 	if (nonZeroEnd > entriesEnd || result.inflatedBytes < entriesEnd + TAR_TRAILER_BYTES) {
 		throw new ClientError(
 			'The archive ends without the tar end-of-archive marker, so it was cut short; download it again'

@@ -45,7 +45,6 @@ function archiveOf(entries, { manifest = {} } = {}) {
 	return tarOf(manifest === null ? entries : [manifestEntry(manifest), ...entries]);
 }
 
-/** Edits the tar header block at `offset` with `edit(block)`, then recomputes its checksum. */
 function rewriteHeader(tar, offset, edit) {
 	const block = tar.subarray(offset, offset + 512);
 	edit(block);
@@ -55,7 +54,6 @@ function rewriteHeader(tar, offset, edit) {
 	block.write(`${sum.toString(8).padStart(6, '0')}\0 `, 148, 'latin1');
 }
 
-/** A tar header and contents for one record of typeflag `type`, with no end-of-archive marker. */
 async function recordOf(type, name, body) {
 	const record = (await tarOf([{ name, body }])).subarray(0, -1024);
 	rewriteHeader(record, 0, (block) => block.write(type, 156, 'latin1'));
