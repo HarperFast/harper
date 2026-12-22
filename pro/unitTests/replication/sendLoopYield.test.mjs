@@ -36,6 +36,8 @@ function createSender() {
 		sendSkips_ts_1: sendSkips,
 		auditLogIterable: undefined,
 		ownLogCorruptRange: undefined,
+		skipCursorHeld: false,
+		boundaryLogName: undefined,
 		yieldSendLoop: replication.yieldSendLoop,
 		msgpackr_1: { encode: (message) => message },
 		setImmediate,
@@ -198,6 +200,23 @@ describe('replication sender yield budget on the main-thread fallback', function
 	it('publishes nothing once a log of the range failed (harper#4819)', async () => {
 		sender.state.walkedSequenceId = 1000;
 		sender.state.auditLogIterable = { failedLogs: new Set(['peer']) };
+		sender.skipAuditRecord('table');
+		await clock.tickAsync(300);
+		assert.deepEqual(sender.sent, []);
+	});
+
+	it('publishes nothing while the cursor is held after a dropped range (harper#4819)', async () => {
+		sender.state.walkedSequenceId = 1000;
+		sender.state.skipCursorHeld = true;
+		sender.skipAuditRecord('table');
+		await clock.tickAsync(300);
+		assert.deepEqual(sender.sent, []);
+	});
+
+	it('publishes nothing once a boundary range reports a failed exact start (harper#4819)', async () => {
+		sender.state.walkedSequenceId = 1000;
+		sender.state.boundaryLogName = 'peer';
+		sender.state.auditLogIterable = { exactStartFailures: new Map([['peer', 'missing']]) };
 		sender.skipAuditRecord('table');
 		await clock.tickAsync(300);
 		assert.deepEqual(sender.sent, []);

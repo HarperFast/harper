@@ -95,6 +95,7 @@ describe('send-side skips (harper#4819)', function () {
 			assert.equal(subscribesThisNode(['stale'], 'self', onlyStale, 'wss://elsewhere:9933'), false);
 			// the same host spelled with another scheme or a trailing path is still this node
 			assert.equal(subscribesThisNode(['stale'], 'self', onlyStale, 'https://self:9933/'), true);
+			assert.equal(subscribesThisNode(['stale'], 'self', onlyStale, 'self:9933'), true);
 		});
 
 		it('tells a failover proxy session from a direct one', () => {

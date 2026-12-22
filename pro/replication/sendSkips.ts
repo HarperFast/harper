@@ -81,7 +81,7 @@ export function subscribesThisNode(
 function hostOf(url: string | undefined): string | undefined {
 	if (!url) return;
 	try {
-		return new URL(url).host;
+		return new URL(url.includes('://') ? url : `wss://${url}`).host;
 	} catch {
 		return url;
 	}

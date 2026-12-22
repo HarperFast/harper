@@ -10994,6 +10994,8 @@ export function replicateOverWS(
 						let sentSequenceId; // the last sequence number we have sent
 						// Every record at or below it was framed or skipped: the skip timer advertises only this (harper#4819).
 						let walkedSequenceId = 0;
+						// set when the boundary backstop drops a failed range; cleared by a clean pass that walked a record
+						let skipCursorHeld = false;
 						let ownSendNodeId: number | undefined;
 						let ownOriginSkipsSinceWarn = 0;
 						let ownOriginWarnHeld: ReturnType<typeof setTimeout> | undefined;
@@ -11287,7 +11289,13 @@ export function replicateOverWS(
 										if (closed || wsClosed || copying || currentTransaction.txnLogKey) return;
 										// a log cut short at a corrupt frame or a failed read may have left a walked-looking key with its rest unread
 										const range: any = auditLogIterable;
-										if (range?.corruptFrameStop?.breaks > 0 || range?.failedLogs?.size > 0 || ownLogCorruptRange)
+										if (
+											skipCursorHeld ||
+											range?.corruptFrameStop?.breaks > 0 ||
+											range?.failedLogs?.size > 0 ||
+											(boundaryLogName && range?.exactStartFailures?.size > 0) ||
+											ownLogCorruptRange
+										)
 											return;
 										// check to see if we are too far behind, but if so, send a sequence update. Only for what the loop
 										// has walked past: the peer resumes after this key, so the key of a transaction still being read
@@ -11663,6 +11671,7 @@ export function replicateOverWS(
 								ownSendNodeId = getThisNodeId(auditStore);
 								if (
 									!restrictedSendingOrigins &&
+									subscribesOwnData &&
 									ownOriginCoverage(subscribedNodeIds, ownSendNodeId, !!excludedNodes) === 'unlisted'
 								)
 									logger.warn?.(
@@ -12844,6 +12853,7 @@ export function replicateOverWS(
 												if (
 													passKey > walkedSequenceId &&
 													ownLogRange !== auditLogIterable &&
+													!(boundaryLogName && (auditLogIterable as any)?.exactStartFailures?.size > 0) &&
 													!(ownLogSliced && !ownLogSlice.drained)
 												)
 													walkedSequenceId = passKey;
@@ -12861,10 +12871,13 @@ export function replicateOverWS(
 										if (
 											!(passRange?.corruptFrameStop?.breaks > 0) &&
 											!(passRange?.failedLogs?.size > 0) &&
+											!(boundaryLogName && passRange?.exactStartFailures?.size > 0) &&
 											!ownLogCorruptRange &&
 											!(ownLogSliced && !ownLogSlice.drained)
-										)
+										) {
 											walkedSequenceId = currentSequenceId;
+											if (passKey > 0) skipCursorHeld = false;
+										}
 										if (
 											ownLogRange &&
 											ownLogRange === auditLogIterable &&
@@ -12917,8 +12930,8 @@ export function replicateOverWS(
 											if (currentTransaction.txnLogKey) dropTransactionCutByCorruptFrame();
 											boundaryLogName = undefined;
 											auditLogIterable = undefined;
-											// the dropped range held the evidence that silenced the skip timer; walk again before reporting
-											walkedSequenceId = 0;
+											// the dropped range held the evidence that silenced the skip timer
+											skipCursorHeld = true;
 											stopMarkers();
 											withdrawRouteWhole();
 											if (originFloors?.size) {
