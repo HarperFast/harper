@@ -10977,7 +10977,7 @@ export function replicateOverWS(
 						let tableById;
 						let currentSequenceId = Infinity; // the last sequence number in the audit log that we have processed, set this with a finite number from the subscriptions
 						let sentSequenceId; // the last sequence number we have sent
-						// Every record at or below it was framed or skipped; the skip timer advertises only this (harper#4819).
+						// Every record at or below it was framed or skipped: the skip timer advertises only this (harper#4819).
 						let walkedSequenceId: number | undefined;
 						// this node's id in the database's mapping, read once the subscription resolves
 						let ownSendNodeId: number | undefined;
@@ -12793,10 +12793,7 @@ export function replicateOverWS(
 												const key: number = next.value.txnLogKey;
 												const status = getSharedStatus();
 												if (key > status[SENDING_TIME_POSITION]) status[SENDING_TIME_POSITION] = key;
-												if (key > currentSequenceId) {
-													walkedSequenceId = currentSequenceId;
-													currentSequenceId = key;
-												}
+												if (key > currentSequenceId) currentSequenceId = key;
 												if (key > ownLogMaxKeySent) ownLogMaxKeySent = key;
 												await sendAuditRecord(next.value, key);
 												if (closed || wsClosed) return;
@@ -12805,6 +12802,9 @@ export function replicateOverWS(
 											// before a record of another log can flush the frame a failure cut short
 											if (ownLogReadFailed(ownLogRange) && failOwnLogRead()) return;
 										}
+										// The highest key this pass's range has read past. Own keys a cut slice left unread can sit below it,
+										// and the slice reads in append order, so neither advances the walked key until the slice drains.
+										let passKey = 0;
 										for (const auditRecord of auditLogIterable) {
 											const key: number = auditRecord.txnLogKey;
 											if (closed || wsClosed) return;
@@ -12822,10 +12822,12 @@ export function replicateOverWS(
 											if (key > status[SENDING_TIME_POSITION]) status[SENDING_TIME_POSITION] = key;
 											// The frame carries the real key; this cursor only climbs. Append order is not key order, so a
 											// late-committed older entry would otherwise drag the resume point back over records sent.
-											if (key > currentSequenceId) {
-												walkedSequenceId = currentSequenceId;
-												currentSequenceId = key;
+											if (key > passKey) {
+												if (passKey > (walkedSequenceId ?? 0) && !(ownLogSliced && !ownLogSlice.drained))
+													walkedSequenceId = passKey;
+												passKey = key;
 											}
+											if (key > currentSequenceId) currentSequenceId = key;
 											await sendAuditRecord(auditRecord, key);
 											if (closed || wsClosed) return;
 											if (key > auditSubscription.startTime) auditSubscription.startTime = key; // don't double send

@@ -155,15 +155,34 @@ describe('send-side skips (harper#4819)', function () {
 		}
 
 		// `excluded` undefined sends a request without an exclusion list, as a peer that only lists origins does
-		async function subscribe(excluded) {
+		// The resume cursor a subscriber persists from this socket: the highest key of a sequence update, whether sent
+		// on its own (SEQUENCE_ID_UPDATE) or at the end of a record frame (REMOTE_SEQUENCE_UPDATE).
+		function resumeCursor(socket) {
+			let cursor = 0;
+			for (const frame of socket.sent) {
+				if (!Buffer.isBuffer(frame)) {
+					if (frame[0] === SEQUENCE_ID_UPDATE && frame[1] > cursor) cursor = frame[1];
+					continue;
+				}
+				const decoder = new Decoder(frame.buffer, frame.byteOffset, frame.byteLength);
+				decoder.position = 8;
+				while (decoder.position < frame.length) {
+					const length = decoder.readInt();
+					const offset = decoder.position;
+					decoder.position += length;
+					if (length === 9 && frame[offset] === 11) cursor = Math.max(cursor, frame.readDoubleBE(offset + 1));
+				}
+			}
+			return cursor;
+		}
+
+		async function subscribe(excluded, startTime = floorStart) {
 			const socket = new Socket();
 			sockets.push(socket);
 			replicateOverWS(socket, {}, { name: peer, replicates: true });
 			socket.emit('message', encode([NODE_NAME, peer, database, [], buildLocalCapabilities(90_000, false, true)]));
 			await until(() => socket.sent.some((frame) => frame[0] === NODE_NAME), 'handshake');
-			const subscriptions = [
-				{ name: staleName, startTime: floorStart, tables: ['Records'], replicateByDefault: false },
-			];
+			const subscriptions = [{ name: staleName, startTime, tables: ['Records'], replicateByDefault: false }];
 			socket.emit(
 				'message',
 				encode(excluded ? [SUBSCRIPTION_REQUEST, subscriptions, excluded] : [SUBSCRIPTION_REQUEST, subscriptions])
@@ -197,6 +216,22 @@ describe('send-side skips (harper#4819)', function () {
 				'writes made here reach the peer despite the stale exclusion'
 			);
 			assert.equal(skipCounters()?.['own-origin'], undefined);
+		});
+
+		it('loses nothing across a reconnect that resumes from the cursor the peer persisted', async () => {
+			// the incident's shape: a stale exclusion, then a restart that resumes from the persisted cursor
+			const first = await subscribe([peer, server.hostname]);
+			await until(() => resumeCursor(first) > floorStart, 'the peer is given a resume cursor');
+			await delay(400); // past a skip-timer period
+			const cursor = resumeCursor(first);
+			const delivered = new Set(rows(first));
+			first.close(1006);
+			await Records.put('after-restart', { id: 'after-restart' });
+			const second = await subscribe([peer, server.hostname], cursor);
+			await until(() => rows(second).includes('after-restart'), 'the resumed session replicates new writes');
+			for (const id of rows(second)) delivered.add(id);
+			for (const id of ['first', 'second', 'after-restart'])
+				assert.ok(delivered.has(id), `${id} was skipped past: cursor ${cursor}, delivered ${[...delivered]}`);
 		});
 
 		it('ignores a live update that excludes this node’s current name', async () => {
