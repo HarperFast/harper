@@ -180,6 +180,15 @@ describe('SQL UPDATE SET evaluation on the v2 engine', function () {
 			assert.strictEqual(await concurrently(Untyped, { id: 1, qty: new Date(0) }, 'qty = qty + 1'), CONCURRENT);
 		});
 
+		it('validates a quoted increment of a number as the value it evaluates to', async () => {
+			await seed(Typed, { id: 1, qty: 2147483647 });
+			await assert.rejects(
+				sql("UPDATE test.SqlSetFoldTyped SET qty = qty + '1' WHERE id = 1"),
+				(error) => error.statusCode === 400
+			);
+			assert.strictEqual((await Typed.get(1)).qty, 2147483647);
+		});
+
 		it('does not apply an add operation to a String attribute', async () => {
 			assert.strictEqual((await updated(Typed, { id: 1, name: null }, 'name = name + 5')).name, null);
 			await seed(Typed, { id: 1, name: 'abc' });
