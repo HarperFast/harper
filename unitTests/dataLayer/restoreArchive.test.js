@@ -2199,10 +2199,14 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 			const moved = join(scratch, `${fixture.name}-moved-root`);
 			const configured = env.get(CONFIG_PARAMS.DATABASES);
 			env.setProperty(CONFIG_PARAMS.DATABASES, { ...configured, [fixture.name]: { path: moved } });
+			// the moved database may be using the blob directories that the LMDB refusal says to move
+			const lmdb = `${fixture.dir}.mdb`;
+			writeFileSync(lmdb, 'an LMDB environment');
 			try {
 				assert.notStrictEqual(resolveDatabasePath(fixture.name), fixture.dir, 'precondition: configuration moved it');
 				await boot(fixture.name);
 			} finally {
+				rmSync(lmdb, { force: true });
 				env.setProperty(CONFIG_PARAMS.DATABASES, configured);
 			}
 			const receipt = receiptOf(fixture.dir);

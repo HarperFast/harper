@@ -1,7 +1,7 @@
 'use strict';
 
 import { randomUUID } from 'node:crypto';
-import { createReadStream, existsSync, opendirSync, type Dir } from 'node:fs';
+import { createReadStream, existsSync, lstatSync, opendirSync, type Dir } from 'node:fs';
 import { open, writeFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { join, relative, resolve, sep } from 'node:path';
@@ -1665,11 +1665,18 @@ export async function verifyBackupFiles(
 }
 
 function lmdbSiblingPresent(databaseDir: string): boolean {
+	const path = `${resolve(databaseDir)}.mdb`;
 	try {
-		return pathPresent(`${resolve(databaseDir)}.mdb`);
+		return pathPresent(path);
 	} catch (error: any) {
-		// the directory's name can fit the filesystem's limit when no file can have it with .mdb appended
-		if (error?.code === 'ENAMETOOLONG') return false;
+		if (error?.code !== 'ENAMETOOLONG') throw error;
+		// the directory's name can fit the filesystem's limit when no entry can have it with .mdb appended;
+		// an entry that does exist is a link whose target's name is too long
+		try {
+			lstatSync(path);
+		} catch {
+			return false;
+		}
 		throw error;
 	}
 }

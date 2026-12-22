@@ -2029,6 +2029,21 @@ describe('rocksdbBackup', function () {
 			});
 		});
 
+		it('refuses beside an .mdb link whose target has a name too long to look up', async function () {
+			if (process.platform === 'win32') this.skip(); // symlink creation needs a privilege there
+			const databaseDir = join(storageDir, 'long-link');
+			symlinkSync('n'.repeat(256), `${databaseDir}.mdb`);
+			try {
+				assert.throws(
+					() =>
+						assertTargetClaimable({ databaseDir, databaseName: 'long-link', inPlace: true, blobRoots: [] }, '', false),
+					{ code: 'ENAMETOOLONG' }
+				);
+			} finally {
+				rmSync(`${databaseDir}.mdb`, { force: true });
+			}
+		});
+
 		it('checks the loaded RocksDB directory rather than a different computed path', async function () {
 			await fixture(async ({ source, backupId, backupDir }) => {
 				const actualDir = harperDatabase.recordsTable(source).primaryStore.rootStore.path;

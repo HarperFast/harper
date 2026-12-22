@@ -807,14 +807,6 @@ export async function runRestartAttempt(found: RestoreReceipt): Promise<boolean>
 	try {
 		releaseMembership = await acquireMembershipFence();
 		try {
-			assertRestoreTargetNotLmdb(receipt.database_path, receipt.database);
-		} catch (error: any) {
-			// a fault reading the sibling path is not a refusal
-			if (error?.syscall) throw error;
-			await failAttempt(lock, receipt, error.message, true);
-			return false;
-		}
-		try {
 			assertNoReplicationPeers(receipt.database);
 		} catch (error: any) {
 			await failAttempt(lock, receipt, error.message, true);
@@ -830,6 +822,14 @@ export async function runRestartAttempt(found: RestoreReceipt): Promise<boolean>
 				`it was scheduled for ${receipt.database_path}, but this instance now places database '${receipt.database}' at ${configured} (storage.path or databases.${receipt.database}.path changed). This attempt replaced nothing; put the setting back, then finish it with restore_backup resume=true or withdraw it with restore_backup cancel=true`,
 				true
 			);
+			return false;
+		}
+		try {
+			assertRestoreTargetNotLmdb(receipt.database_path, receipt.database);
+		} catch (error: any) {
+			// a fault reading the sibling path is not a refusal
+			if (error?.syscall) throw error;
+			await failAttempt(lock, receipt, error.message, true);
 			return false;
 		}
 		const blobRoots = getBlobPathsForDatabaseName(receipt.database);
