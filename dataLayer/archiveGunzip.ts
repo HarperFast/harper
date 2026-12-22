@@ -7,8 +7,12 @@ import { createGunzip } from 'node:zlib';
  * a premature close once the last of its input is buffered, because that stream never records the error.
  */
 export class ArchiveGunzip extends Duplex {
-	#head: Buffer = Buffer.alloc(0);
+	#firstByte: number | undefined;
 	#decoder: Duplex | undefined;
+
+	#withFirstByte(chunk: Buffer): Buffer {
+		return this.#firstByte === undefined ? chunk : Buffer.concat([Buffer.of(this.#firstByte), chunk]);
+	}
 
 	#startDecoder(head: Buffer): Duplex {
 		const decoder = head[0] === 0x1f && head[1] === 0x8b ? createGunzip() : new PassThrough();
@@ -27,19 +31,20 @@ export class ArchiveGunzip extends Duplex {
 			this.#decoder.write(chunk, callback);
 			return;
 		}
-		const head = this.#head.length > 0 ? Buffer.concat([this.#head, chunk]) : chunk;
+		const head = this.#withFirstByte(chunk);
 		if (head.length < 2) {
-			this.#head = head;
+			this.#firstByte = head[0];
 			callback();
-			return;
-		}
-		this.#head = Buffer.alloc(0);
-		this.#startDecoder(head).write(head, callback);
+		} else this.#startDecoder(head).write(head, callback);
 	}
 
 	override _final(callback: (error?: Error | null) => void) {
-		if (this.#decoder) this.#decoder.end(callback);
-		else this.#startDecoder(this.#head).end(this.#head, callback);
+		if (this.#decoder) {
+			this.#decoder.end(callback);
+			return;
+		}
+		const head = this.#withFirstByte(Buffer.alloc(0));
+		this.#startDecoder(head).end(head, callback);
 	}
 
 	override _read() {

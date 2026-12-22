@@ -621,7 +621,7 @@ describe('archive extraction from a stream', function () {
 		async function assertSettles(archive, chunkSize, options, expected) {
 			const input = inChunks(archive, chunkSize);
 			await assert.rejects(extract(input, options), expected);
-			assert.strictEqual(input.destroyed, true);
+			assert.strictEqual(input.readableEnded, true, 'precondition: the whole archive was read before the refusal');
 			for (const part of plan.parts) rmSync(part.staged, { recursive: true, force: true });
 			createStagingAreas(plan);
 			await extract(gzipSync(await archiveOf([{ name: 'CURRENT', body: 'x' }])));
