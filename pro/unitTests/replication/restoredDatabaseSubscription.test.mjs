@@ -12,6 +12,7 @@ import { buildLocalCapabilities } from '#src/pro/replication/protocolCapabilitie
 import {
 	createPendingDatabaseSubscription,
 	databaseSubscriptions,
+	expirePendingDatabaseSubscription,
 	registeredDatabaseSubscription,
 	replicateOverWS,
 	subscriptionForDatabase,
@@ -197,7 +198,7 @@ describe('replication subscription across an online restore', function () {
 		resetDatabases();
 	});
 
-	it('streams to a session that waited across the restore for its subscription', async () => {
+	it('closes a session that waited across the restore for its subscription', async () => {
 		const database = 'restoredSubscriptionWaitedSender';
 		const Rows = declare(database, 'Rows');
 		await Rows.put('before', { id: 'before' });
@@ -208,8 +209,27 @@ describe('replication subscription across an online restore', function () {
 		const reloaded = await restoreInPlace(database, Rows);
 		setReplicator(database, reloaded.Rows, {});
 
-		await until(() => streamedIds(socket).includes('before') || socket.closedWith, 'the peer is streamed rows');
-		assert.strictEqual(socket.closedWith, undefined, `the peer was closed: ${JSON.stringify(socket.closedWith)}`);
+		await until(() => socket.closedWith, 'the session to close');
+		assert.match(socket.closedWith.reason, /was retired/);
+		assert.strictEqual(databaseSubscriptions.get(database).retired, undefined, 'the new queue stays');
+	});
+
+	it('closes a session that replaces an expired placeholder after the restore without waiting', async () => {
+		const database = 'restoredSubscriptionReplacedPlaceholder';
+		const Rows = declare(database, 'Rows');
+		await Rows.put('before', { id: 'before' });
+		const placeholder = createPendingDatabaseSubscription(database, databaseSubscriptions);
+		socket = connectPeer(database);
+		await until(() => socket.sent.some((frame) => frame[0] === NODE_NAME), 'handshake');
+		expirePendingDatabaseSubscription(database, placeholder, databaseSubscriptions);
+
+		const reloaded = await restoreInPlace(database, Rows);
+		setReplicator(database, reloaded.Rows, {});
+		await until(() => databaseSubscriptions.get(database)?.auditStore, 'the reloaded subscription');
+		socket.emit('message', encode([SEQUENCE_ID_UPDATE, 1000]));
+
+		await until(() => socket.closedWith, 'the session to close');
+		assert.match(socket.closedWith.reason, /was retired/);
 	});
 
 	it('closes a session whose first subscription resolves to a queue that has already closed', async () => {
@@ -309,14 +329,14 @@ describe('replication subscription wait timeout', () => {
 			socket.readyState = 2;
 			socket.closedWith ??= { code, reason };
 		};
-		replicateOverWS(socket, { databaseSubscriptions: subscriptions }, { name: `${database}-peer`, replicates: true });
-		socket.emit(
-			'message',
-			encode([NODE_NAME, `${database}-peer`, database, [], buildLocalCapabilities(90_000, false, true)])
-		);
-		await until(() => socket.sent.some((frame) => frame[0] === NODE_NAME), 'handshake');
-
 		try {
+			replicateOverWS(socket, { databaseSubscriptions: subscriptions }, { name: `${database}-peer`, replicates: true });
+			socket.emit(
+				'message',
+				encode([NODE_NAME, `${database}-peer`, database, [], buildLocalCapabilities(90_000, false, true)])
+			);
+			await until(() => socket.sent.some((frame) => frame[0] === NODE_NAME), 'handshake');
+
 			mock.timers.enable({ apis: ['setTimeout'] });
 			socket.emit('message', encode([SEQUENCE_ID_UPDATE, 1000]));
 			socket.emit('message', encode([SEQUENCE_ID_UPDATE, 2000]));
@@ -334,7 +354,6 @@ describe('replication subscription wait timeout', () => {
 
 			assert.deepStrictEqual(delivered, [], 'a later position would move the resume cursor past the abandoned one');
 		} finally {
-			// the peer's close reply arrives, which tears the session down
 			Socket.prototype.close.call(socket, 1011);
 		}
 	});
