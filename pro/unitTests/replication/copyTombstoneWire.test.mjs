@@ -1,12 +1,12 @@
 import assert from 'node:assert';
 import { EventEmitter } from 'node:events';
-import { decode, encode } from 'msgpackr';
+import { decode, encode, pack } from 'msgpackr';
 import { setHdbBasePath } from '#src/utility/environment/environmentManager';
 import { table } from '#src/resources/databases';
 import { transaction } from '#src/resources/transaction';
-import { getIdOfRemoteNode } from '#src/resources/nodeIdMapping';
+import { getIdOfRemoteNode, getThisNodeId, invalidateNodeNames } from '#src/resources/nodeIdMapping';
 import { getThisNodeName } from '#src/server/nodeName';
-import { Decoder, readAuditEntry } from '#src/resources/auditStore';
+import { commitAuditMetadata, Decoder, readAuditEntry } from '#src/resources/auditStore';
 import { FULL_WRITE_HEAD } from '#src/resources/Table';
 import { buildLocalCapabilities } from '#src/pro/replication/protocolCapabilities';
 import {
@@ -23,6 +23,7 @@ const OPERATION_RESPONSE = 137;
 const COPY_START = 148;
 const COPY_COMPLETE = 149;
 const DATABASE = 'copyTombstoneWire';
+const OWN_ID_DATABASE = 'copyTombstoneWireOwnId';
 const PEER = 'copy-tombstone-wire-peer';
 
 class Socket extends EventEmitter {
@@ -148,16 +149,16 @@ describe('delete tombstones in a base copy', function () {
 
 	afterEach(() => socket?.close());
 
-	async function connect(bag) {
+	async function connect(bag, database = DATABASE) {
 		socket = new Socket();
-		replicateOverWS(socket, bag ? {} : { database: DATABASE }, { name: PEER, replicates: true });
+		replicateOverWS(socket, bag ? {} : { database }, { name: PEER, replicates: true });
 		if (bag) {
-			socket.emit('message', encode([NODE_NAME, PEER, DATABASE, [], bag]));
+			socket.emit('message', encode([NODE_NAME, PEER, database, [], bag]));
 			await until(() => socket.sent.some((frame) => frame[0] === NODE_NAME));
 		}
 	}
 
-	async function copiedRecords(unlearned = false, subscriptions = []) {
+	async function copiedRecords(unlearned = false, subscriptions = [], Table = Records) {
 		socket.emit(
 			'message',
 			encode([
@@ -190,9 +191,9 @@ describe('delete tombstones in a base copy', function () {
 				decoder.position += length;
 				if (length === 9 && frame[offset] === 11) continue;
 				const entry = readAuditEntry(frame, offset, offset + length);
-				if (entry.tableId === Records.tableId)
+				if (entry.tableId === Table.tableId)
 					records.sent.set(entry.recordId, (records.sent.get(entry.recordId) ?? 0) + 1);
-				if (entry.tableId === Records.tableId)
+				if (entry.tableId === Table.tableId)
 					records.set(entry.recordId, {
 						entry,
 						frameKey,
@@ -310,6 +311,35 @@ describe('delete tombstones in a base copy', function () {
 			assert.equal(native.version, nativeDeleteVersion);
 		});
 	}
+
+	it('keeps node 0 as the origin of a retained delete on a sender whose own id is not 0', async () => {
+		const Copied = table({
+			database: OWN_ID_DATABASE,
+			table: 'Records',
+			attributes: [{ name: 'id', isPrimaryKey: true }, { name: 'name' }],
+			audit: true,
+		});
+		const source = 'copy-tombstone-own-id-source';
+		const mapping = { remoteNameToId: { [source]: 0, [getThisNodeName()]: 5 }, ownNodeId: 5 };
+		commitAuditMetadata(Copied.auditStore, () => [[Symbol.for('remote-ids'), pack(mapping)]], 'node id mapping');
+		invalidateNodeNames(Copied.auditStore);
+		assert.equal(getThisNodeId(Copied.auditStore), 5, 'premise: this node is not id 0');
+		const version = Date.now() - 1000;
+		const context = { source: {}, sourceApply: true, timestamp: version };
+		await transaction(context, async () => {
+			const row = await Copied.getResource('theirs', context, { ensureLoaded: false });
+			await row._writeDelete('theirs', { isNotification: true, isCopyApply: true, nodeId: 0, version });
+		});
+		await Copied.publish('theirs', { message: 'no record' });
+		assert.deepEqual(Copied.primaryStore.getEntry('theirs').copiedDeleteBoundary, { version, nodeId: 0 });
+		setReplicator(OWN_ID_DATABASE, Copied, {});
+		await until(() => databaseSubscriptions.get(OWN_ID_DATABASE)?.auditStore);
+
+		await connect(buildLocalCapabilities(90_000, false, true), OWN_ID_DATABASE);
+		const copied = (await copiedRecords(false, [], Copied)).get('theirs')?.entry;
+		assert.equal(copied?.type, 'delete');
+		assert.equal(copied.nodeId, 0, "the source's id, not this node's");
+	});
 
 	it('orders a retained boundary against a head by version, then origin name', () => {
 		const [low, high] = ['copy-tombstone-tie-a', 'copy-tombstone-tie-z'].map((name) =>
