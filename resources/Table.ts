@@ -4059,9 +4059,8 @@ export function makeTable(options): TableResourceClass {
 						) => {
 							const originCursors: [number, number][] | undefined = event.originCursors;
 							// only a stream whose failures this loop can see may certify a floor (resources/DESIGN.md)
-							const originFloors: [number, number, boolean, string?, boolean?][] | undefined = admitsOriginFloors(event)
-								? event.originFloors
-								: undefined;
+							const originFloors: [number, number, boolean, string?, boolean?, number?][] | undefined =
+								admitsOriginFloors(event) ? event.originFloors : undefined;
 							const certifyingStream = Boolean(event.onFailure) && event.txnStream !== undefined;
 							const originFloorRevocations: (number | [number, string?])[] | undefined = certifyingStream
 								? event.originFloorRevocations
@@ -4115,7 +4114,14 @@ export function makeTable(options): TableResourceClass {
 									}
 								}
 							if (originFloors)
-								for (const [nodeId, closedFloor, relayable, originGeneration, fullCoverage] of originFloors) {
+								for (const [
+									nodeId,
+									closedFloor,
+									relayable,
+									originGeneration,
+									fullCoverage,
+									certifiedFrom,
+								] of originFloors) {
 									if (!(typeof closedFloor === 'number' && Number.isFinite(closedFloor) && closedFloor > 0)) continue;
 									const nodeState = nodeStateIn(nodeStates, nodeId);
 									const previousGeneration = nodeState.originGeneration ?? nodeState.lastGeneration;
@@ -4178,6 +4184,22 @@ export function makeTable(options): TableResourceClass {
 									const covers = fullCoverage === true;
 									if (typeof originGeneration === 'string' && nodeState.fullCoverage !== covers) {
 										nodeState.fullCoverage = covers;
+										qualifiersChanged = true;
+									}
+									// the start this certificate's own request proved: a mark sent ahead of the certificate would name
+									// a generation the row does not hold yet, and one sent after it can land without it. A row that
+									// was ever marked partial, or cleared, has been asked for from somewhere else since
+									if (
+										covers &&
+										typeof originGeneration === 'string' &&
+										typeof certifiedFrom === 'number' &&
+										certifiedFrom >= 0 &&
+										certifiedFrom < closedFloor &&
+										nodeState.partialHistory == null &&
+										nodeState.hole !== true &&
+										!(nodeState.certifiedFrom <= certifiedFrom)
+									) {
+										nodeState.certifiedFrom = certifiedFrom;
 										qualifiersChanged = true;
 									}
 								}
