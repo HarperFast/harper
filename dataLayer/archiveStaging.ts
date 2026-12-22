@@ -36,6 +36,7 @@ import {
 	isFreshQuotaStatus,
 	isWithinQuotaRoot,
 	QUOTA_STATUS_MAX_AGE_MS,
+	quotaStatusPath,
 	type QuotaStatusData,
 } from '../server/storageReclamation.ts';
 import { databaseRoots } from '../resources/databases.ts';
@@ -342,7 +343,6 @@ async function stagedSinceReport(measuredAt: number | undefined, plan: StagingPl
 			if (old) return;
 			throw unreadForQuota(file, error);
 		}
-		recorded.add(id);
 		let record: any;
 		try {
 			record = JSON.parse(text);
@@ -350,7 +350,9 @@ async function stagedSinceReport(measuredAt: number | undefined, plan: StagingPl
 			return;
 		}
 		const bytes = record?.archive?.quota_bytes;
-		if (!Number.isFinite(bytes) || bytes <= 0) return;
+		if (!Number.isFinite(bytes) || bytes < 0) return;
+		recorded.add(id);
+		if (bytes === 0) return;
 		if (measuredAt === undefined) charges.set(id, bytes);
 		else if (!(record.created_at < measuredAt)) charges.set(id, bytes - writtenBy(record, bytes, measuredAt));
 	};
@@ -370,7 +372,6 @@ async function stagedSinceReport(measuredAt: number | undefined, plan: StagingPl
 			if (name.endsWith(CHARGE_SUFFIX)) await count(name.slice(0, -CHARGE_SUFFIX.length), join(location, name));
 		}
 	}
-	// one directory listed under two spellings of a root is walked once
 	const walked = new Set<string>();
 	for (const [id, areas] of areasOf) {
 		if (id === plan.stagingId || recorded.has(id)) continue;
@@ -388,14 +389,14 @@ async function stagedSinceReport(measuredAt: number | undefined, plan: StagingPl
 	return total;
 }
 
-/** Of `quota_bytes`, what the record's samples show was written by `measuredAt`; 0 without a valid sample. */
+/** Of `quota_bytes`, what the record's samples show was written before `measuredAt`; 0 without a valid sample. */
 function writtenBy(record: any, quotaBytes: number, measuredAt: number): number {
 	let written = 0;
 	if (!Array.isArray(record.quota_written)) return written;
 	for (const sample of record.quota_written) {
 		if (!Array.isArray(sample)) continue;
 		const [at, bytes] = sample;
-		if (Number.isFinite(at) && at <= measuredAt && Number.isFinite(bytes) && bytes >= 0 && bytes <= quotaBytes)
+		if (Number.isFinite(at) && at < measuredAt && Number.isFinite(bytes) && bytes >= 0 && bytes <= quotaBytes)
 			written = Math.max(written, bytes);
 	}
 	return written;
@@ -432,7 +433,7 @@ async function writtenSince(directory: string, measuredAt: number | undefined): 
 
 async function directoryIdentity(path: string): Promise<string | undefined> {
 	try {
-		const stats = await lstat(path);
+		const stats = await lstat(path, { bigint: true });
 		return stats.isDirectory() ? `${stats.dev}:${stats.ino}` : undefined;
 	} catch (error: any) {
 		if (error?.code === 'ENOENT') return undefined;
@@ -447,11 +448,18 @@ async function directoryIdentity(path: string): Promise<string | undefined> {
  */
 export const QUOTA_REPORT_LAG_MS = 2 * 60 * 1000;
 
-/** When a fresh quota report measured usage, at the earliest; undefined without one. */
+/** How long before its `updatedAt` a report may say it measured; charges and samples are kept that long. */
+const QUOTA_MEASUREMENT_MAX_LAG_MS = QUOTA_STATUS_MAX_AGE_MS;
+
+/**
+ * When a fresh quota report measured usage, at the earliest; undefined without one. A report whose own
+ * `measuredAt` is outside what `QUOTA_MEASUREMENT_MAX_LAG_MS` allows is as stale.
+ */
 function quotaMeasuredAt(status: QuotaStatusData | null | undefined): number | undefined {
 	if (!isFreshQuotaStatus(status)) return undefined;
 	const { measuredAt, updatedAt } = status;
-	return Number.isFinite(measuredAt) && measuredAt! <= updatedAt ? measuredAt : updatedAt - QUOTA_REPORT_LAG_MS;
+	if (measuredAt === undefined) return updatedAt - QUOTA_REPORT_LAG_MS;
+	return measuredAt >= updatedAt - QUOTA_MEASUREMENT_MAX_LAG_MS && measuredAt <= updatedAt ? measuredAt : undefined;
 }
 
 const QUOTA_SAMPLE_INTERVAL_MS = 1000;
@@ -476,7 +484,7 @@ export function sampleQuotaWrites(completed: () => number): { samples: [number, 
 
 /** Any report still read measured after an archive this old, so a charge that old charges nothing. */
 function oldestChargeThatMatters(): number {
-	return Date.now() - QUOTA_STATUS_MAX_AGE_MS - QUOTA_REPORT_LAG_MS;
+	return Date.now() - QUOTA_STATUS_MAX_AGE_MS - Math.max(QUOTA_REPORT_LAG_MS, QUOTA_MEASUREMENT_MAX_LAG_MS);
 }
 
 /**
@@ -549,18 +557,17 @@ function recordToCharge(stagingDir: string): StagedRecord | undefined {
  * Before a receipt's staged archive is removed. Where any part was installed, the payload is now live
  * data that no `staged.json` in an area counts, so unless a fresh quota report measured after the archive,
  * the record itself is moved beside the areas as its charge: a rename, which needs no space, to where
- * `stagedSinceReport` reads charges. A stale or malformed report keeps it too: the next one published may have
- * measured before the archive. Rejects when the record cannot be read or moved, and the caller then leaves
+ * `stagedSinceReport` reads charges. A report that is stale or cannot be read keeps it too: the next one
+ * published may have measured before the archive. Rejects when the record cannot be read or moved, and the caller then leaves
  * the area, whose record still charges.
  */
 export async function keepInstalledCharge(stagingDir: string): Promise<void> {
 	removeExpiredCharges(dirname(dirname(stagingDir)));
 	const record = recordToCharge(stagingDir);
 	if (!record || !hasInstalledPart(record)) return;
-	const status = await getQuotaStatus();
-	// with no report at all, there is no quota to charge
-	if (!status) return;
-	const measuredAt = quotaMeasuredAt(status);
+	const reportPath = quotaStatusPath();
+	if (!reportPath || !pathPresent(reportPath)) return;
+	const measuredAt = quotaMeasuredAt(await getQuotaStatus());
 	if (measuredAt !== undefined && measuredAt > record.created_at) return;
 	renameDurably(join(stagingDir, STAGED_RECORD), chargePath(stagingDir));
 }
@@ -615,8 +622,9 @@ function lessReserve(available: number, size: number): number {
  * with what was written since the same report measured.
  */
 export async function stagingBudgets(plan: StagingPlan): Promise<StagingBudgets> {
-	const status = (await getQuotaStatus()) ?? null;
-	const measuredAt = quotaMeasuredAt(status);
+	const report = await getQuotaStatus();
+	const measuredAt = quotaMeasuredAt(report);
+	const status = measuredAt === undefined ? null : report!;
 	const remaining = new Map<string, number>();
 	const keys = new Map<StagedPart, readonly string[]>();
 	for (const part of plan.parts) {

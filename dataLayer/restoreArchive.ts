@@ -224,15 +224,14 @@ export async function stageArchive(
 				},
 				budgetKeys: budgets.keys,
 			});
-			const progress: { archiveBytes: number; completed?: (budget: string) => number } = target.progress ?? {
-				archiveBytes: 0,
-			};
-			const quotaWrites = sampleQuotaWrites(() => progress.completed?.(QUOTA_BUDGET) ?? 0);
+			let completed: ((budget: string) => number) | undefined;
+			const quotaWrites = sampleQuotaWrites(() => completed?.(QUOTA_BUDGET) ?? 0);
 			const extracted = await extractArchiveStream(stream, {
 				router,
 				budgets: budgets.remaining,
 				allowMissingManifest: target.acceptIncompatible,
-				progress,
+				progress: target.progress,
+				onCompleted: (read) => (completed = read),
 			}).finally(quotaWrites.stop);
 			await scope?.settle();
 			if (target.sha256 && extracted.sha256 !== target.sha256) {

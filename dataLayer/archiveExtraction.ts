@@ -63,11 +63,10 @@ interface ExtractStreamOptions {
 	allowMissingManifest?: boolean;
 	/** Writer for a file already created exclusively; replaceable to simulate a failing device. */
 	createWriteStream?: (handle: FileHandle) => Writable;
-	/**
-	 * Kept current with the archive bytes read, for a caller that samples progress. `completed` is set to
-	 * read the bytes charged to a budget whose writes have returned, which a usage report taken now counts.
-	 */
-	progress?: { archiveBytes: number; completed?: (budget: string) => number };
+	/** Kept current with the archive bytes read, for a caller that samples progress. */
+	progress?: { archiveBytes: number };
+	/** Given, before any entry is written, a reader of the bytes charged to a budget whose writes have returned. */
+	onCompleted?: (completed: (budget: string) => number) => void;
 }
 
 interface ExtractStreamResult {
@@ -128,12 +127,14 @@ export async function extractArchiveStream(
 	};
 
 	let active: { budgets: readonly string[]; unwritten: () => number } | undefined;
-	if (options.progress) {
-		options.progress.completed = (key) => {
-			const charged = result.charged.get(key) ?? 0;
-			return active?.budgets.includes(key) ? charged - active.unwritten() : charged;
-		};
-	}
+	const trackUnwritten =
+		options.onCompleted &&
+		((budgets: readonly string[], unwritten: (() => number) | undefined) =>
+			(active = unwritten && { budgets, unwritten }));
+	options.onCompleted?.((key) => {
+		const charged = result.charged.get(key) ?? 0;
+		return active?.budgets.includes(key) ? charged - active.unwritten() : charged;
+	});
 
 	const hash = createHash('sha256');
 	const tap = new Transform({
@@ -328,7 +329,7 @@ export async function extractArchiveStream(
 				charge,
 				openWriter,
 				untilFeedFails,
-				(unwritten) => (active = unwritten && { budgets: destination.budgets, unwritten })
+				trackUnwritten
 			);
 			result.files++;
 		}
@@ -359,7 +360,7 @@ async function writeEntry(
 	charge: (budgets: readonly string[], bytes: number) => void,
 	openWriter: (handle: FileHandle) => Writable,
 	untilFeedFails: <T>(work: Promise<T>) => Promise<T>,
-	trackUnwritten: (unwritten: (() => number) | undefined) => void
+	trackUnwritten?: (budgets: readonly string[], unwritten: (() => number) | undefined) => void
 ): Promise<number> {
 	let handle: FileHandle;
 	try {
@@ -382,11 +383,12 @@ async function writeEntry(
 		},
 	});
 	const writer = openWriter(handle);
-	// a substituted writer that does not count is taken to have written nothing until it finishes
-	trackUnwritten(() => written - (Number((writer as { bytesWritten?: number }).bytesWritten) || 0));
+	// a writer that does not count what it wrote has written nothing until it finishes
+	trackUnwritten?.(budgets, () => written - (Number((writer as { bytesWritten?: number }).bytesWritten) || 0));
 	const writing = pipeline(stream, counter, writer);
 	try {
 		await untilFeedFails(writing);
+		trackUnwritten?.(budgets, undefined);
 	} catch (error) {
 		// settled before the caller cleans up: nothing may still write into what it removes
 		counter.destroy();
@@ -394,7 +396,6 @@ async function writeEntry(
 		await finished(writer).catch(() => {});
 		throw writeFailure(error, name);
 	} finally {
-		trackUnwritten(undefined);
 		// the default writer owns and has closed the handle; a substituted one may not
 		await handle.close().catch(() => {});
 	}

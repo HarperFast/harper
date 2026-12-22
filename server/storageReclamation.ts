@@ -96,15 +96,21 @@ export function isFreshQuotaStatus(status: QuotaStatusData | null | undefined): 
 	return statusAge >= 0 && statusAge < QUOTA_STATUS_MAX_AGE_MS;
 }
 
+/** Where host-manager writes quota-status.json; undefined without a root path. */
+export function quotaStatusPath(): string | undefined {
+	const rootPath = envMgr.get(CONFIG_PARAMS.ROOTPATH);
+	return rootPath ? join(rootPath, QUOTA_STATUS_FILE) : undefined;
+}
+
 /**
  * Reads the quota-status.json file written by host-manager.
  * Returns undefined if the file is absent or malformed; does not apply age filtering.
  */
 export async function getQuotaStatus(): Promise<QuotaStatusData | undefined> {
-	const rootPath = envMgr.get(CONFIG_PARAMS.ROOTPATH);
-	if (!rootPath) return undefined;
+	const path = quotaStatusPath();
+	if (!path) return undefined;
 	try {
-		const raw = await readFile(join(rootPath, QUOTA_STATUS_FILE), 'utf8');
+		const raw = await readFile(path, 'utf8');
 		return JSON.parse(raw) as QuotaStatusData;
 	} catch {
 		return undefined;

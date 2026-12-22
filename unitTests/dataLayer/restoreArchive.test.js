@@ -1313,8 +1313,9 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 				report(Date.now(), { measuredAt: Date.now() - 10000 });
 				sampled([[Date.now() - 20000, quotaBytes - 1000]]);
 				await admitted();
-				// a measurement it stamps later than its report is not one
-				report(Date.now() - 60000, { measuredAt: Date.now() });
+				// or earlier: then a sample taken since is not credited, though it is older than the lag allows for
+				report(Date.now(), { measuredAt: Date.now() - QUOTA_REPORT_LAG_MS - 60000 });
+				sampled([[Date.now() - QUOTA_REPORT_LAG_MS - 30000, quotaBytes - 1000]]);
 				await assert.rejects(stage(), (error) => error.statusCode === 507);
 				report(Date.now());
 				// nor does one that is not a sample
@@ -1341,12 +1342,17 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 				const metaDir = join(fixture.dir, '..', RESTORE_META_DIR);
 				const charges = () => readdirSync(metaDir).filter((entry) => entry.endsWith('.charge'));
 				const earlier = charges();
-				// stamped in the future, so it says nothing about when usage was measured
-				report(Date.now() + 10 * 60000);
+				const kept = () => charges().filter((entry) => !earlier.includes(entry)).length;
 				try {
+					// stamped in the future, so it says nothing about when usage was measured
+					report(Date.now() + 10 * 60000);
 					await uploadAndRun(name, fixture.archive);
-					assert.strictEqual(charges().filter((entry) => !earlier.includes(entry)).length, 1);
-					// a fresh report that measured before the install does not count it
+					assert.strictEqual(kept(), 1);
+					// one that cannot be read says nothing either
+					writeFileSync(quotaReport, '{"usedBytes":');
+					await uploadAndRun(name, fixture.archive);
+					assert.strictEqual(kept(), 2);
+					// a fresh report that measured before the installs does not count them
 					report(Date.now());
 					await assert.rejects(stage(), (error) => error.statusCode === 507);
 				} finally {
@@ -1387,6 +1393,10 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 						require('node:fs').chmodSync(engine, 0o700);
 					}
 				}
+				// nor is a record that cannot be parsed one that charges nothing
+				writeFileSync(join(stagingDir, 'staged.json'), '{"archive":');
+				utimesSync(newest, new Date(), new Date());
+				await assert.rejects(stage(), (error) => error.statusCode === 507);
 				for (const area of areas) rmSync(area, { recursive: true, force: true });
 				await admitted();
 			});
