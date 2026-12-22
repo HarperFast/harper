@@ -2,8 +2,9 @@ const assert = require('node:assert');
 const { setupTestDBPath } = require('../testUtils');
 const { table } = require('#src/resources/databases');
 const { getDatabaseGeneration } = require('#src/resources/auditStore');
-const { getIdOfRemoteNode } = require('#src/resources/nodeIdMapping');
-const { getThisNodeName } = require('#src/server/nodeName');
+const { getIdOfRemoteNode, invalidateNodeNames } = require('#src/resources/nodeIdMapping');
+const { getThisNodeName, clearThisNodeName } = require('#src/server/nodeName');
+const env = require('#src/utility/environment/environmentManager');
 const { transaction } = require('#src/resources/transaction');
 const { LogPositionUnusableError, ResumeHistoryUnavailableError } = require('#src/utility/errors/hdbError');
 const { waitFor } = require('../waitFor');
@@ -1292,6 +1293,27 @@ describe('Transaction-log positions for plugins (harper#4516)', function () {
 				...T.readLogEvents({ from: { ...from, positions: new Map([[peerName, from.positions.get(peerName)]]) } }),
 			];
 			assert.deepStrictEqual(values(events), ['p2']);
+		});
+
+		it('reads a named log after this node took the name of the peer it holds', async () => {
+			const T = tableInOwnDatabase();
+			const peerName = 'former-peer';
+			await applyFromOrigin(T, getIdOfRemoteNode(peerName, T.auditStore), Date.now(), 'p1');
+			const reload = () => {
+				clearThisNodeName();
+				invalidateNodeNames(T.auditStore);
+				T.auditStore.nodeLogs = undefined;
+			};
+			const configured = env.get('node_hostname');
+			try {
+				env.setProperty('node_hostname', peerName);
+				reload();
+				const from = { ...T.getLogHeads(), positions: new Map([[peerName, [0, 0, 0]]]) };
+				assert.deepStrictEqual(values(read(T, { from }).events), ['p1']);
+			} finally {
+				env.setProperty('node_hostname', configured);
+				reload();
+			}
 		});
 
 		it('refuses to read on past a transaction whose end was lost, whichever table follows it', async () => {

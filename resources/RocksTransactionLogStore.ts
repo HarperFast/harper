@@ -615,11 +615,11 @@ export class RocksTransactionLogStore extends EventEmitter {
 			const syncLogs = () => {
 				if (latestUpdates !== this.updates || excludeLogsChanged) {
 					excludeLogsChanged = false;
-					const latestLogs = (this.nodeLogs || this.loadLogs()).filter(
-						(log) =>
-							!options.excludeLogs?.includes(log.name) &&
-							(!options.onlyNamedLogs || options.startPositions!.has(log.name))
-					);
+					// named logs come from the name map: the id array holds one log per id, and `local` can take a named log's slot
+					let candidates = this.nodeLogs || this.loadLogs();
+					if (options.onlyNamedLogs)
+						candidates = Array.from(options.startPositions!.keys(), (name) => this.logByName.get(name)).filter(Boolean);
+					const latestLogs = candidates.filter((log) => !options.excludeLogs?.includes(log.name));
 					for (let log of latestLogs) {
 						if (!logs.includes(log)) {
 							logs.push(log);
