@@ -1316,6 +1316,16 @@
 						}
 					}
 				},
+				"metricsPort": {
+					"type": ["integer", "null"],
+					"minimum": 1,
+					"maximum": 65535,
+					"description": "Port of a plain-HTTP listener on the main thread that answers GET /metrics with no credentials. Anyone who can connect can read the metrics; do not publish or proxy it. Takes effect on restart. Unset: no listener"
+				},
+				"metricsHost": {
+					"type": ["string", "null"],
+					"description": "Address the metricsPort listener binds. Takes effect on restart. Default: 127.0.0.1"
+				},
 				"storageInterval": {
 					"type": "number",
 					"description": "Number of aggregation cycles between node storage measurements. 0 to disable. Default: 10"

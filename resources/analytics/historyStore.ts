@@ -8,7 +8,8 @@ import { EventLoopBudget } from '../../utility/eventLoopBudget.ts';
 import { parseDurationMs } from '../../utility/common_utils.ts';
 import { ServerError } from '../../utility/errors/hdbError.ts';
 import { isReadOnlyMode } from '../readOnlyMode.ts';
-import { SERIES_ATTRIBUTES } from './metadata.ts';
+import { MAX_METRICS, MAX_SERIES_PER_METRIC, OVERFLOW_PATH, SERIES_ATTRIBUTES, seriesOverflows } from './metadata.ts';
+export { MAX_SERIES_PER_METRIC, OVERFLOW_PATH } from './metadata.ts';
 import type { Histogram } from './historyHistogram.ts';
 import {
 	type Block,
@@ -67,12 +68,8 @@ export function tiersFrom(config: unknown): Tier[] {
 
 // Per metric, per entry; the rest fold into the metric's overflow series
 export const MAX_SERIES_PER_ENTRY = MAX_BLOCK_SERIES;
-// Over the store's life; ids are never reclaimed in this release
-export const MAX_SERIES_PER_METRIC = 10000;
 // Over the store's life, every metric together: the dictionary lives on the main thread, and is rebuilt there at open
 export const MAX_SERIES = 100000;
-const MAX_METRICS = 4096;
-export const OVERFLOW_PATH = '(other)';
 const LOG_MAX_SIZE = 4 * 1024 * 1024;
 // a rollup call folds at most this many buckets; the rest continue on the next cycle
 export const MAX_BUCKETS_PER_ROLLUP = 64;
@@ -496,12 +493,11 @@ export class HistoryStore {
 		for (const { labels, state } of entries) {
 			let id = this.#seriesIdByKey.get(seriesKey(labels)) ?? staged.seriesIdByKey.get(seriesKey(labels));
 			if (id === undefined) {
-				const full =
-					info.seriesCount + staged.seriesCountFor(metric) >= MAX_SERIES_PER_METRIC
-						? `series:${metric}`
-						: this.#seriesById.size + staged.series.size >= MAX_SERIES
-							? 'series'
-							: undefined;
+				const full = seriesOverflows(info.seriesCount + staged.seriesCountFor(metric))
+					? `series:${metric}`
+					: this.#seriesById.size + staged.series.size >= MAX_SERIES
+						? 'series'
+						: undefined;
 				if (full) {
 					this.#warnOnce(
 						full,

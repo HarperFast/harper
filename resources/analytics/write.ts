@@ -1,6 +1,6 @@
-import { parentPort, threadId } from 'node:worker_threads';
+import { parentPort, threadId, workerData } from 'node:worker_threads';
 import { onStartup } from '../../utility/lifecycle.ts';
-import { hasThreadExited, onMessageByType } from '../../server/threads/manageThreads.ts';
+import { hasThreadExited, onMessageByType, onThreadExit } from '../../server/threads/manageThreads.ts';
 import { getDatabases, table, isReadOnlyMode } from '../databases.ts';
 import type { Databases, Table, Tables } from '../databases.ts';
 import harperLogger from '../../utility/logging/harper_logger.ts';
@@ -29,6 +29,14 @@ import { RocksDatabase, type TransactionLogStats } from '@harperfast/rocksdb-js'
 import { closeHistoryStore, historyTakesCycle, newestHistoryCycleTime, writeHistoryCycle } from './history.ts';
 import type { Cycle } from './historyStore.ts';
 import { type Histogram, HistogramSum, PERCENTILES, PERCENTILE_FRACTIONS, binValues } from './historyHistogram.ts';
+import { Metrics, type MetricsFormat } from './metrics.ts';
+import {
+	metricDeclarations,
+	normalizeDeclaration,
+	type AnalyticsDeclaration,
+	type BuiltInShape,
+	type MetricDeclaration,
+} from './declarations.ts';
 
 const log = forComponent('analytics').conditional;
 const isBun = typeof globalThis.Bun !== 'undefined';
@@ -420,6 +428,17 @@ function getHostNodeId(hostname: string) {
 	return nodeId;
 }
 
+function storeCollectedMetric(table: Table, metric: Metric, counters?: readonly string[]) {
+	storeMetric(table, metric);
+	if (activeMetrics && !isReadOnlyMode()) {
+		try {
+			activeMetrics.collect(metric, counters);
+		} catch (error) {
+			log.warn?.('Unable to update scrape metrics', error);
+		}
+	}
+}
+
 function storeMetric(table: Table, metric: Metric, histogram?: Histogram) {
 	// Skip writes in read-only mode
 	if (isReadOnlyMode()) return;
@@ -500,7 +519,7 @@ function storeTableSizeMetrics(analyticsTable: Table, dbName: string, tables: Ta
 			size: tableSize,
 		};
 		log.trace?.(`table ${fullTableName} size metric: ${JSON.stringify(metric)}`);
-		storeMetric(analyticsTable, metric);
+		storeCollectedMetric(analyticsTable, metric);
 		dbUsedSize += tableSize;
 	}
 	return dbUsedSize;
@@ -529,7 +548,7 @@ export function storeDBSizeMetrics(analyticsTable: Table, databases: Databases) 
 					size: dbSize,
 					transactionLog: dbAuditSize,
 				};
-				storeMetric(analyticsTable, metric);
+				storeCollectedMetric(analyticsTable, metric);
 			} else {
 				const dbTotalSize = fs.statSync(firstTable.primaryStore.path).size;
 				const dbUsedSize = storeTableSizeMetrics(analyticsTable, db, tables);
@@ -542,7 +561,7 @@ export function storeDBSizeMetrics(analyticsTable: Table, databases: Databases) 
 					free: dbFree,
 					audit: dbAuditSize,
 				};
-				storeMetric(analyticsTable, metric);
+				storeCollectedMetric(analyticsTable, metric);
 			}
 		} catch (error) {
 			// a table or db was deleted, could get an error here
@@ -565,7 +584,7 @@ export async function storeVolumeMetrics(analyticsTable: Table, databases: Datab
 					database: db,
 					...storageStats,
 				};
-				storeMetric(analyticsTable, metric);
+				storeCollectedMetric(analyticsTable, metric);
 				log.trace?.(`db ${db} storage volume metrics: ${JSON.stringify(metric)}`);
 			} catch (error) {
 				// a table or db was deleted, could get an error here
@@ -840,7 +859,7 @@ export function storeRocksDBStatsMetrics(
 				const tableStats = normalizeRocksDBStats(tbl.primaryStore.getStats());
 				if (!firstNormalizedStats) firstNormalizedStats = tableStats;
 				const tableMetric = buildRocksDBTableMetric(db, tableName, tableStats, now, period);
-				storeMetric(analyticsTable, tableMetric);
+				storeCollectedMetric(analyticsTable, tableMetric);
 			} catch (error) {
 				// A table may be removed mid-collection — keep iterating siblings.
 				log.warn?.(`Error getting RocksDB stats for table ${db}.${tableName}`, error);
@@ -854,7 +873,7 @@ export function storeRocksDBStatsMetrics(
 			// so reporting them as a delta would produce a misleading spike.
 			if (lastDbStats !== undefined) {
 				const dbMetric = buildRocksDBDbMetric(db, firstNormalizedStats, lastDbStats, now, period);
-				storeMetric(analyticsTable, dbMetric);
+				storeCollectedMetric(analyticsTable, dbMetric, ROCKSDB_DB_COUNTERS);
 				log.trace?.(`db ${db} rocksdb stats metric: ${JSON.stringify(dbMetric)}`);
 			}
 			lastRocksDBDbStats.set(db, firstNormalizedStats);
@@ -883,7 +902,7 @@ export function storeRocksDBStatsMetrics(
 				// DB-level skip above).
 				if (lastLogStats !== undefined) {
 					const logMetric = buildRocksDBTxnLogMetric(db, logName, logStats, lastLogStats, now, period);
-					storeMetric(analyticsTable, logMetric);
+					storeCollectedMetric(analyticsTable, logMetric, ROCKSDB_TXNLOG_COUNTERS);
 					log.trace?.(`db ${db} log ${logName} rocksdb txnlog metric: ${JSON.stringify(logMetric)}`);
 				}
 				if (!logStatsByName) {
@@ -1005,7 +1024,7 @@ let nodeStorageSize: number | undefined;
 
 function storeNodeStorageMetric(analyticsTable: Table) {
 	if (nodeStorageSize !== undefined) {
-		storeMetric(analyticsTable, { metric: METRIC.NODE_STORAGE, size: nodeStorageSize });
+		storeCollectedMetric(analyticsTable, { metric: METRIC.NODE_STORAGE, size: nodeStorageSize });
 		nodeStorageSize = undefined;
 	}
 	if (nodeStorageInterval <= 0 || ++nodeStorageCycleCount % nodeStorageInterval !== 1) return;
@@ -1334,6 +1353,7 @@ export function waitingAnalytics(): { periods: number; rows: number; droppedRepo
 }
 
 async function aggregation(fromPeriod, toPeriod = 60000) {
+	activeMetrics?.beginCollection();
 	const analyticsTable = getAnalyticsTable();
 	const taskQueueLatency = (async () => {
 		const start = performance.now();
@@ -1405,7 +1425,7 @@ async function aggregation(fromPeriod, toPeriod = 60000) {
 			time: now,
 			...process.memoryUsage(),
 		};
-		storeMetric(analyticsTable, value);
+		storeCollectedMetric(analyticsTable, value);
 	}
 	lastIdle = idle;
 	lastActive = active;
@@ -1426,7 +1446,7 @@ async function aggregation(fromPeriod, toPeriod = 60000) {
 		metric: METRIC.RESOURCE_USAGE,
 		...currentResourceUsage,
 	};
-	storeMetric(analyticsTable, cruMetric);
+	storeCollectedMetric(analyticsTable, cruMetric);
 	lastResourceUsage = resourceUsage;
 	lastAggregationMark = performance.now();
 
@@ -1443,6 +1463,7 @@ async function aggregation(fromPeriod, toPeriod = 60000) {
 	// rocksdb engine stats (only for RocksDB-backed databases)
 	const rocksDBPeriod = lastRocksDBStatsTime ? now - lastRocksDBStatsTime : undefined;
 	storeRocksDBStatsMetrics(analyticsTable, databases, now, rocksDBPeriod);
+	activeMetrics?.endCollection();
 	pruneRocksDBStatsCache(databases);
 	lastRocksDBStatsTime = now;
 
@@ -1521,7 +1542,63 @@ function getAnalyticsTable() {
 	);
 }
 
-if (!parentPort) onMessageByType(ANALYTICS_REPORT_TYPE, recordAnalytics);
+const DESCRIBE_ANALYTICS_TYPE = 'analytics-describe';
+
+/**
+ * Declares a metric's label names, unit and description for `/metrics` and `describe_metric`. Throws a `TypeError` for
+ * an invalid declaration. The main thread decides, and logs a warning for a declaration it refuses: the metric was
+ * declared differently first, or `/metrics` already reported it.
+ */
+export function describeAnalytics(metric: string, declaration: AnalyticsDeclaration): void {
+	declareMetric(metric, declaration);
+}
+
+/**
+ * `describeAnalytics` for a metric Harper records in `shape`, whose unit-suffixed names are then reserved like core
+ * built-ins'.
+ */
+export function describeBuiltInAnalytics(
+	metric: string,
+	declaration: AnalyticsDeclaration,
+	shape: BuiltInShape = 'histogram'
+): void {
+	declareMetric(metric, declaration, shape);
+}
+
+// The test registeredOperations.ts's mainThreadReachable() makes, inlined: importing that module here changes when
+// config loads relative to analyticsEnabled.
+const spawnedByMain = Array.isArray(workerData?.mainThreadOperations);
+let unreachableLogged = false;
+function declareMetric(metric: string, declaration: AnalyticsDeclaration, builtIn?: BuiltInShape) {
+	const normalized = normalizeDeclaration(metric, declaration);
+	if (!parentPort) declareOnMain(metric, normalized, builtIn);
+	// on the port analytics reports use, so it reaches main before this thread's next report
+	else if (spawnedByMain)
+		parentPort.postMessage({ type: DESCRIBE_ANALYTICS_TYPE, metric, declaration: normalized.declaration, builtIn });
+	else if (!unreachableLogged) {
+		unreachableLogged = true;
+		log.debug?.(`Analytics declarations from thread ${threadId} do not reach /metrics: main did not start this thread`);
+	}
+}
+
+function declareOnMain(metric: string, declaration: MetricDeclaration, builtIn?: BuiltInShape) {
+	metricDeclarations.declare(metric, declaration, activeMetrics, builtIn);
+}
+
+if (!parentPort) {
+	onMessageByType(ANALYTICS_REPORT_TYPE, recordAnalytics);
+	onMessageByType(DESCRIBE_ANALYTICS_TYPE, ({ metric, declaration, builtIn }) => {
+		try {
+			declareOnMain(
+				metric,
+				normalizeDeclaration(metric, declaration),
+				builtIn === 'histogram' || builtIn === 'sum' ? builtIn : undefined
+			);
+		} catch (error) {
+			log.warn?.(`Analytics metric '${metric}' could not be declared:`, error);
+		}
+	});
+}
 let scheduledTasksRunning;
 let aggregationTimer: ReturnType<typeof setInterval> | undefined;
 function startScheduledTasks() {
@@ -1562,6 +1639,25 @@ export function stopScheduledAggregationForTests(): void {
 let totalBytesProcessed = 0;
 const lastUtilizations = new Map();
 const LOG_ANALYTICS = false; // TODO: Make this a config option if we really want this
+let activeMetrics: Metrics | undefined;
+
+export function metricsArmedForTests() {
+	return activeMetrics !== undefined;
+}
+
+export function clearFullTextMetrics() {
+	activeMetrics?.clearFullText();
+}
+
+export function scrapeMetrics(format: MetricsFormat, knownOperation: (name: string) => boolean) {
+	if (!activeMetrics) {
+		activeMetrics = new Metrics(knownOperation, metricDeclarations);
+		onThreadExit((id: number) => activeMetrics.removeThread(id));
+		onAnalyticsReport((threadId, rows, exited) => activeMetrics.report(threadId, rows, exited));
+	}
+	return activeMetrics.scrape(format);
+}
+
 function recordAnalytics(message, worker?) {
 	// Skip writes in read-only mode
 	if (isReadOnlyMode()) return;
@@ -1753,3 +1849,4 @@ function rebalance({ counts, values, totalCount }, resetCounts: boolean) {
 */
 
 server.recordAnalytics = recordAction;
+server.describeAnalytics = describeAnalytics;

@@ -277,7 +277,7 @@ import {
 import * as process from 'node:process';
 import { setTimeout as delay } from 'node:timers/promises';
 import { isIP, type Socket } from 'node:net';
-import { recordAction } from '../../resources/analytics/write.ts';
+import { describeBuiltInAnalytics, recordAction } from '../../resources/analytics/write.ts';
 import {
 	createBlob,
 	createBlobFromStoredBody,
@@ -3479,6 +3479,8 @@ export const DECODE_MISSING_STRUCTURE_METRIC = 'decode-missing-structure';
 export const DECODE_DROP_METRIC = 'decode-drop';
 export const DECODE_HOLD_METRIC = 'decode-hold';
 export const FAILED_FRAME_SKIP_METRIC = 'failed-frame-skip';
+const REPLICATION_LATENCY_METRIC = 'replication-latency';
+describeBuiltInAnalytics(REPLICATION_LATENCY_METRIC, { unit: 'milliseconds' });
 
 /**
  * Classify a decode error thrown while applying a received copy/audit record, choosing how loudly to
@@ -13875,7 +13877,7 @@ export function replicateOverWS(
 						if (databaseName !== 'system') {
 							recordAction(
 								latency,
-								'replication-latency',
+								REPLICATION_LATENCY_METRIC,
 								remoteNodeName + '.' + databaseName + '.' + event.table,
 								event.type,
 								'ingest'

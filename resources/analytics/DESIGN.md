@@ -28,7 +28,8 @@ produce the same rows, and keep it bounded:
   sealed period is dropped with one warning and its reports are added to `droppedReports`. The open period and the
   newest sealed one are kept whatever their size.
 - **Arrival listeners run after the fold.** `onAnalyticsReport` hands each report on in its own `try`, so a listener
-  neither changes what is aggregated nor waits for the period.
+  neither changes what is aggregated nor waits for the period. A listener must not change the rows it is handed; the
+  scrape fold reads them only during its call.
 - **A restart loses what waits:** the open period and any sealed ones. The exit flush's reports reach the arrival
   listeners; a first report at exit starts no scheduler, and a tick after exit began runs no cycle. The cadence marker is seeded from `hdb_analytics`
   (`findLastAggregationTime`) or, with history on, the store's newest tier-1 key, never from reports. With `aggregatePeriod: 0` no cycle runs, so nothing is folded.
@@ -171,6 +172,73 @@ as cycles when the store cannot be consulted (`historyStoreForRead`). It stands 
 (`historyReadable`, asking the `analyticsReplicates` that `databases.ts` asks); a node that writes none (`historyConfigured`: read-only, or no aggregation) still reads a store
 that may hold a cutover, and creates none, and its directory is nested under `` `analytics` `` so no database scan opens it. Pinned by
 `historyRead.test.js`, `historyStore.test.js` and `historyRecord.test.js`.
+
+### Process metrics outlive worker windows
+
+`scrapeMetrics` arms one main-thread accumulator on the first scrape: after `chooseOperation` authorizes
+`get_analytics`, or on a `GET` to the metrics listener, which authorizes nothing.
+On the operations path, only the internal dispatch argument and ITC envelope select that iterable; the HTTP body
+cannot select it.
+The accumulator is an `onAnalyticsReport` listener, so it is offered each new report once, including a period that straddles activation.
+`Metrics.report` folds a whole report before the listener call returns, as the history fold does, so a scrape
+never lags stored analytics; only validation and the admission limits below skip samples. It keeps no queue and no copy of the rows.
+`storeCollectedMetric` adds the main thread's own measurements. A cycle's period rows reach `storeMetric`
+directly, because their reports already reached the accumulator or predate the first scrape. A sampled row adds the
+worker's scale-4 bucket counts, regrouped by `coarsenBuckets` into powers of four, which holds them exactly.
+
+A lifetime counter cannot move between paths. `Metrics` uses the history dictionary's `seriesOverflows`
+rule without the saved entry's popularity ranking. The live limits are 1,000 keys per metric and 4,096
+points overall, charging each field separately. An extra overflow point per family can still grow
+after both limits. Only accepted samples reserve families and names. Group missing points after
+validation, suffix collisions and the per-metric overflow check. If a new identity cannot fit as a
+group, that metric stops admitting new identities so narrower reports cannot leave overflow.
+Registration is checked only for unseen labels, so worker turnover cannot reroute a pinned counter; counts an
+operation reports before it registers stay in `(other)`, and its own series starts at registration.
+A pinned identity keeps its points. Reject a whole group of additions if the family budget runs
+out or the group cannot fit on a pinned identity.
+The drop counter counts those refusals and losses at the family limit.
+Only gauges lose a worker's contribution on exit. Recompute them from live snapshots to avoid
+subtraction error. An overflow gauge peaks over the latest reports or the latest collection.
+Worker snapshots replace ordinary gauges on each report. Sparse full-text readings survive
+intervening windows and clear on disable or worker exit. A close retires a named reading.
+In overflow it cannot prove that all peers closed, so retain the last reported live peak.
+Only a completed storage sweep can hide an absent database, table or log gauge. An omitted
+measurement can mean a failed read as well as removal. The next successful reading restores it.
+A scrape can span reports, but `formatSample` reads a histogram's buckets, count and sum without yielding.
+Pinned by `metrics.test.js` and `native-metrics.test.ts`.
+
+### A metric's exported names are fixed at its first admission
+
+A collector identifies a series by its name and labels, so they cannot change within a process. `Metrics` reads a
+metric's declaration (`MetricDeclarations`) only until its first row creates its dictionary, which then keeps the label
+names, the overflow label (`Shape`), the unit and the help text. `declare()` refuses any declaration that differs from
+the first, and one for a metric `admitted()` already. A worker's declaration is a one-way message on the port its
+reports use, so declaring before recording reaches main before the first report folds; a worker main did not spawn
+(`spawnedByMain`) sends none, since nothing there would apply it; `write.ts` inlines that check because importing
+`registeredOperations.ts` would load config before `analyticsEnabled` is read. Units convert only when
+rendering (`formatSample`): folding stays in recorded units, and `le` strings are exact decimal shifts of the powers of
+four (`shiftDecimal`), never float quotients, so alert rules can match them. Each `response_<status>` keeps its own
+dictionary and cap and feeds the reserved `harper_response` family; a response histogram row is ignored, since a family
+has one kind. Built-in families' unit-suffixed names (core's `BUILT_IN`, Pro's `describeBuiltInAnalytics`), and the
+unitless `UNITLESS_HISTOGRAMS`' names, are reserved
+(`ownerOf`) unless `/metrics` already reports the metric: the histogram's names, or the count and sum counters', as the
+built-in records (`shapeOf`, whose other shape is refused, so a component's row cannot fix a built-in's kind), and each
+measure's counter names, which cover its gauge's, since a measure's kind is known only from its rows (only core's table
+has measures). A custom declaration reserves nothing, so between custom
+metrics the first admitted keeps a name and the other's family is left out with a warning (`collided`). Pinned by `declarations.test.js`.
+
+### A credential-free scrape is granted by its listener, never by an address
+
+`analytics.metricsPort` opens `server/metricsListener.ts`, a main-thread `node:http` server that calls
+`scrapeRegisteredMetrics` directly. The socket a request arrived on is its only access control. A collector
+outside the container is not a loopback peer, and a same-host TCP proxy makes any client look local, so an
+address rule (`isLocalPeerAddress`, an allow-list) would fail open (harper#1879). The listener reads no
+credentials, attaches no user and serves only `/metrics`. `main()` starts it, unawaited, after `startHTTPThreads`
+returns, so every Harper listener, pool-owned ones included, wins a port collision. It closes through a shutdown
+drain, since `closeServers` never sees it. A connection holds at most one scrape (`scraping`), until its response
+settles, so pipelining cannot take every slot. A scrape slot (`MAX_CONCURRENT_SCRAPES`) frees when the source closes,
+after the iterator's `return()` settles, not on the response: a response pipelined behind another has no socket, so
+its close and `destroy()` are unreliable, and the connection's close or the deadline destroys the source directly. Pinned by `metricsListener.test.js` and `native-metrics-listener.test.ts`.
 
 ## A reset ends the window that was being flushed too (`resources/analytics/write.ts`)
 

@@ -568,6 +568,8 @@ export const CONFIG_PARAMS = {
 	ANALYTICS_AGGREGATERETENTIONMS: 'analytics_aggregateRetentionMs',
 	ANALYTICS_HISTORY: 'analytics_history',
 	ANALYTICS_HISTORYTIERS: 'analytics_historyTiers',
+	ANALYTICS_METRICSHOST: 'analytics_metricsHost',
+	ANALYTICS_METRICSPORT: 'analytics_metricsPort',
 	ANALYTICS_RAWRETENTIONMS: 'analytics_rawRetentionMs',
 	ANALYTICS_REPLICATE: 'analytics_replicate',
 	ANALYTICS_STORAGEINTERVAL: 'analytics_storageInterval',
