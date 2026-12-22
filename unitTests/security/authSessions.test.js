@@ -109,9 +109,58 @@ describe('authentication session helpers', function () {
 		const cookie = sessionCookie(response);
 		await waitFor(async () => (await storedSession(cookie))?.theme === 'dark');
 		assert.strictEqual((await storedSession(cookie)).user, 'admin');
+		const stored = await storedSession(cookie);
+		assert.strictEqual(stored.user, 'admin');
+		assert.strictEqual(typeof stored.signedInAt, 'number', 'the spread keeps when the login signed in');
 		const { user } = await authenticate(remoteRequest({ cookie }));
 		assert.strictEqual(user?.username, 'admin');
 		await databases.system.hdb_session.delete(sessionIdOf(cookie));
+	});
+
+	describe('a session of an earlier user of its user name (harper#1564)', () => {
+		const USERNAME = 'recreated_session_user';
+		const recreatedUser = () =>
+			testUtils.seedUsers([
+				{
+					username: USERNAME,
+					active: true,
+					role: { role: 'recreated_session_role', permission: { super_user: false } },
+				},
+			]);
+		const cookieFor = (id) => `example_com-hdb-session=${id}`;
+		let id;
+		beforeEach(() => (id = `recreated-${Math.random().toString(36).slice(2)}`));
+		afterEach(() => databases.system.hdb_session.delete(id));
+
+		it('refuses a session signed in before its user record was created', async () => {
+			await recreatedUser();
+			const createdTime = databases.system.hdb_user.primaryStore.getEntry(USERNAME).value.__createdtime__;
+			await databases.system.hdb_session.put({ id, user: USERNAME, signedInAt: createdTime - 1 });
+			const { user } = await authenticate(remoteRequest({ cookie: cookieFor(id) }));
+			assert.strictEqual(user, undefined);
+		});
+
+		it('accepts a session signed in when or after its user record was created', async () => {
+			await recreatedUser();
+			const createdTime = databases.system.hdb_user.primaryStore.getEntry(USERNAME).value.__createdtime__;
+			await databases.system.hdb_session.put({ id, user: USERNAME, signedInAt: createdTime });
+			const { user } = await authenticate(remoteRequest({ cookie: cookieFor(id) }));
+			assert.strictEqual(user?.username, USERNAME);
+		});
+
+		it('refuses a session stored without signedInAt before its user record was created', async () => {
+			await databases.system.hdb_session.put({ id, user: USERNAME });
+			await recreatedUser();
+			const { user } = await authenticate(remoteRequest({ cookie: cookieFor(id) }));
+			assert.strictEqual(user, undefined);
+		});
+
+		it('accepts a session stored without signedInAt after its user record was created', async () => {
+			await recreatedUser();
+			await databases.system.hdb_session.put({ id, user: USERNAME });
+			const { user } = await authenticate(remoteRequest({ cookie: cookieFor(id) }));
+			assert.strictEqual(user?.username, USERNAME);
+		});
 	});
 
 	it('fails a login whose session cannot be stored', async () => {

@@ -21,6 +21,7 @@ export {
 	listUsers,
 	listUsersExternal,
 	findAndValidateUser,
+	userRecordCreatedTime,
 	getUserImpl,
 	getUserWithRole,
 	providerPrincipal,
@@ -605,6 +606,8 @@ export interface UserProvenance {
 	recordless?: boolean;
 	/** An identity-provider principal: its `provider:id` name is not an hdb_user's, so only its role is checked. */
 	identityProvider?: true;
+	/** The hdb_user record's `__createdtime__`, which a recreated user under the same name replaces. */
+	createdTime?: number;
 }
 
 // An own property of a user this module built, so a spread copy carries it without a WeakMap write
@@ -623,7 +626,23 @@ function provenanceOf(username: string, entries: UserEntries): UserProvenance {
 		userStamp: stampOf(entries.user),
 		roleId: entries.user?.value.role,
 		roleStamp: stampOf(entries.role),
+		createdTime: createdTimeOf(entries.user?.value),
 	};
+}
+
+function createdTimeOf(record: any): number | undefined {
+	const created = record?.__createdtime__;
+	const time = created instanceof Date ? created.getTime() : created;
+	return typeof time === 'number' && Number.isFinite(time) && time > 0 ? time : undefined;
+}
+
+/**
+ * The creation time of the hdb_user record `user` was resolved from, undefined when it was resolved from none (a
+ * scoped token, a component's server.getUser) or the record has no creation time. A credential issued before it was
+ * issued to an earlier user of the same name (harper#1564).
+ */
+function userRecordCreatedTime(user: User | undefined): number | undefined {
+	return (user as any)?.[PROVENANCE]?.createdTime;
 }
 
 function userView(username: string, entries: UserEntries): User {

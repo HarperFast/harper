@@ -15,7 +15,7 @@ const { HTTP_STATUS_CODES, AUTHENTICATION_ERROR_MSGS } = hdbErrors;
 import logger from '../utility/logging/harper_logger.ts';
 import { withoutSystemGrants } from './systemRolePermissions.ts';
 import * as password from '../utility/password.ts';
-import { findAndValidateUser, getSuperUser, isLocalPrincipal, type User } from './user.ts';
+import { findAndValidateUser, getSuperUser, isLocalPrincipal, userRecordCreatedTime, type User } from './user.ts';
 import { attachScopeToToken, attachScopeToUser, hasOperationScope } from './operationScope.ts';
 import {
 	WORKLOAD_IDENTITY_CLAIM,
@@ -46,6 +46,9 @@ const refreshTokenTimeout = (): StringValue => env.get(CONFIG_PARAMS.AUTHENTICAT
 // still override via expires_in.
 const LOGIN_TOKEN_TIMEOUT: StringValue = '1m';
 const RSA_ALGORITHM: Algorithm = 'RS256';
+// When a token was issued, in milliseconds: `iat` has whole seconds, too coarse to order the token against a user
+// record created in the same second
+const ISSUED_MS_CLAIM = 'iat_ms';
 
 const TOKEN_TYPE = {
 	OPERATION: 'operation',
@@ -233,7 +236,13 @@ export async function createTokens(authObj: AuthObject): Promise<JWTTokens> {
 		username: string;
 		super_user: boolean;
 		role?: any;
-	} = { username: authObj.username, super_user: superUser };
+		[ISSUED_MS_CLAIM]: number;
+	} = {
+		username: authObj.username,
+		super_user: superUser,
+		// no earlier than its user's record, so a clock behind the node that created the record cannot date it before it
+		[ISSUED_MS_CLAIM]: Math.max(Date.now(), userRecordCreatedTime(user) ?? 0),
+	};
 	if (authObj.role) payload.role = authObj.role;
 
 	const keys: JWTRSAKeys = await getJWTRSAKeys();
@@ -242,7 +251,7 @@ export async function createTokens(authObj: AuthObject): Promise<JWTTokens> {
 		// Login-scoped exchange token: no refresh token, no user record update — it's a one-shot
 		// ticket for the `login` operation to trade for a session cookie, not a standing credential.
 		const loginToken = jwt.sign(
-			{ username: authObj.username },
+			{ username: authObj.username, [ISSUED_MS_CLAIM]: payload[ISSUED_MS_CLAIM] },
 			{ key: keys.privateKey, passphrase: keys.passphrase } satisfies Secret,
 			{
 				expiresIn: (authObj.expires_in ?? LOGIN_TOKEN_TIMEOUT) as StringValue,
@@ -359,10 +368,12 @@ export async function refreshOperationToken(tokenObj: TokenObject): Promise<JWTT
 
 	const keys: JWTRSAKeys = await getJWTRSAKeys();
 	const decodedJWT = jwt.decode(refresh_token, { json: true });
-	const refreshedPayload: { username: string; super_user: boolean; operations?: string[] } = {
-		username: decodedJWT.username,
-		super_user: decodedJWT.super_user,
-	};
+	const refreshedPayload: { username: string; super_user: boolean; operations?: string[]; [ISSUED_MS_CLAIM]: number } =
+		{
+			username: decodedJWT.username,
+			super_user: decodedJWT.super_user,
+			[ISSUED_MS_CLAIM]: Date.now(),
+		};
 	// Refreshing a scoped refresh token must not widen back to the full role.
 	attachScopeToToken(refreshedPayload, decodedJWT.operations);
 	const operationToken = jwt.sign(
@@ -394,9 +405,10 @@ export async function createOperationToken(
 	deploySource?: Record<string, unknown>
 ): Promise<string> {
 	const keys: JWTRSAKeys = await getJWTRSAKeys();
-	const payload: { username: string; super_user: boolean; operations?: string[] } = {
+	const payload: { username: string; super_user: boolean; operations?: string[]; [ISSUED_MS_CLAIM]: number } = {
 		username: user.username,
 		super_user: user.super_user,
+		[ISSUED_MS_CLAIM]: Date.now(),
 	};
 	if (deploySource) payload[DEPLOY_SOURCE_CLAIM] = deploySource;
 	// A narrowing scope, never a grant: verifyPerms intersects it with the user's role. An empty scope
@@ -417,6 +429,19 @@ export async function createOperationToken(
 			subject: TOKEN_TYPE.OPERATION,
 		} satisfies SignOptions
 	);
+}
+
+/**
+ * Whether a token was issued to an earlier user of its user's name: before the hdb_user record it now resolves to was
+ * created, so `drop_user` then `add_user` with the same name does not hand it the new user (harper#1564). A token
+ * without the millisecond claim is judged by `iat`, whose whole seconds cannot order a record created in the same second.
+ */
+function issuedBeforeUser(token: JwtPayload, user: User): boolean {
+	const createdTime = userRecordCreatedTime(user);
+	if (createdTime === undefined) return false;
+	const issuedMs = token[ISSUED_MS_CLAIM];
+	if (typeof issuedMs === 'number') return issuedMs < createdTime;
+	return typeof token.iat === 'number' && (token.iat + 1) * 1000 <= createdTime;
 }
 
 const DEFERRED_WARN_CAUSE = Symbol('deferredWarnCause');
@@ -473,6 +498,9 @@ async function validateToken(token: string, tokenType: string, deferInvalidToken
 		}
 
 		const user: any = await findAndValidateUser(tokenVerified.username, undefined, false);
+		if (issuedBeforeUser(tokenVerified, user)) {
+			throw credentialRejectionError(AUTHENTICATION_ERROR_MSGS.INVALID_TOKEN, HTTP_STATUS_CODES.UNAUTHORIZED);
+		}
 		if (tokenType === TOKEN_TYPE.REFRESH && !password.validate(user.refresh_token, token)) {
 			throw credentialRejectionError(AUTHENTICATION_ERROR_MSGS.INVALID_TOKEN, HTTP_STATUS_CODES.UNAUTHORIZED);
 		}

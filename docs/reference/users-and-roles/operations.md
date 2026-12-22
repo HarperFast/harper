@@ -181,6 +181,8 @@ _Restricted to `super_user` roles._
 }
 ```
 
+A user added again under a dropped user's name does not inherit the dropped user's credentials: an operation token, refresh token, login token or session cookie issued before the new user was created is refused.
+
 ## Related
 
 - [Overview](./overview)

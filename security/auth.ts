@@ -8,6 +8,7 @@ import {
 	isLocalPrincipal,
 	localPrincipal,
 	trackUserRecords,
+	userRecordCreatedTime,
 	userRecordVersions,
 	type User,
 	type UserRole,
@@ -520,7 +521,10 @@ export async function authentication(request, nextHandler) {
 		} else if (session?.user) {
 			try {
 				// or should this be cached in the session?
-				request.user = await server.getUser(session.user, null, request);
+				const sessionUser = await server.getUser(session.user, null, request);
+				if (signedInBeforeUser(session, sessionId, sessionUser))
+					throw credentialRejectionError(AUTHENTICATION_ERROR_MSGS.GENERIC_AUTH_FAIL, HTTP_STATUS_CODES.UNAUTHORIZED);
+				request.user = sessionUser;
 			} catch (error) {
 				if (LOG_AUTH_FAILED) authAuditLog(request, sessionId, session.user, AUTH_AUDIT_STATUS.FAILURE, 'Session');
 				const failureResponse = settleAuthFailure(request, error, 'Session');
@@ -818,6 +822,20 @@ async function startProviderSession(this: SessionState, user: ProviderPrincipal)
 	return identityPrincipal;
 }
 
+/**
+ * Whether a session names an earlier user of its user's name: it was signed in before the hdb_user record it now
+ * resolves to was created, so `drop_user` then `add_user` with the same name does not hand it the new user
+ * (harper#1564). A session stored before sessions recorded `signedInAt` is judged by its row's last write, which is no
+ * earlier than its sign-in.
+ */
+function signedInBeforeUser(session, sessionId: string, user: User | undefined): boolean {
+	const createdTime = userRecordCreatedTime(user);
+	if (createdTime === undefined) return false;
+	if (typeof session.signedInAt === 'number') return session.signedInAt < createdTime;
+	const writtenAt = (getSessionTable() as any).primaryStore?.getEntry?.(sessionId)?.version;
+	return typeof writtenAt === 'number' && writtenAt > 0 && writtenAt < createdTime;
+}
+
 function clearSessionValues(session) {
 	for (const key of Object.keys(session)) if (typeof session[key] !== 'function') delete session[key];
 }
@@ -850,7 +868,9 @@ async function loginWithSession(this: SessionState, username: string, password?:
 	}
 	this.publishAfterWrite = true;
 	this.signingIn = user;
-	const stored = { user: user && (user.getId?.() ?? user.username) };
+	const stored: { user: unknown; signedInAt?: number } = { user: user && (user.getId?.() ?? user.username) };
+	// no earlier than its user's record, so a clock behind the node that created the record cannot date it before it
+	if (stored.user != null) stored.signedInAt = Math.max(Date.now(), userRecordCreatedTime(user) ?? 0);
 	try {
 		// a login whose session was not stored has not signed anyone in
 		await request.session.update(stored);
@@ -864,6 +884,7 @@ async function loginWithSession(this: SessionState, username: string, password?:
 	// session it ended
 	if (isProviderSessionId(previousSessionId)) clearSessionValues(request.session);
 	request.session.user = stored.user;
+	request.session.signedInAt = stored.signedInAt;
 	request.session.id = this.sessionId;
 }
 
