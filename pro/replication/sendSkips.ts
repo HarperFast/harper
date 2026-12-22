@@ -43,6 +43,60 @@ export function skippedSequenceUpdateTarget(
 }
 
 /**
+ * Whether a range's scan stopped short: at a corrupt frame, at a failed log, or (on a boundary range, the only one
+ * where the start is checked) at a failed exact start. A key read from such a range may belong to a cut transaction.
+ */
+export function scanFailed(range: any, boundary: boolean): boolean {
+	return (
+		range?.corruptFrameStop?.breaks > 0 ||
+		range?.failedLogs?.size > 0 ||
+		(boundary && range?.exactStartFailures?.size > 0)
+	);
+}
+
+/**
+ * The highest key the send loop has read past, which is all a skip-driven `SEQUENCE_ID_UPDATE` may advertise
+ * (harper#4819). It is built only from keys a pass actually read: mid-pass from a key-ordered range, where a greater
+ * key proves every lower one was read, and at the end of a clean pass from the highest key that pass read. A pass
+ * that stops short gives back what it promoted, and a dropped range holds the cursor until a clean pass reads again.
+ */
+export class WalkedCursor {
+	walked = 0;
+	held = false;
+	private passKey = 0;
+	private passMax = 0;
+	private atPassStart = 0;
+
+	startPass(): void {
+		this.passKey = 0;
+		this.passMax = 0;
+		this.atPassStart = this.walked;
+	}
+
+	read(key: number, keyOrdered: boolean): void {
+		if (key > this.passKey) {
+			if (keyOrdered && this.passKey > this.walked) this.walked = this.passKey;
+			this.passKey = key;
+		}
+		if (key > this.passMax) this.passMax = key;
+	}
+
+	endPass(clean: boolean): void {
+		if (!clean) {
+			this.walked = this.atPassStart;
+			return;
+		}
+		if (this.passMax > this.walked) this.walked = this.passMax;
+		if (this.passMax > 0) this.held = false;
+	}
+
+	dropRange(): void {
+		this.walked = this.atPassStart;
+		this.held = true;
+	}
+}
+
+/**
  * Removes this node's own name from a peer's exclusion list unless the peer also lists it, which wins anyway. Returns
  * whether it was there: only this node sends its own writes, so excluding it can only come from a stale name.
  */

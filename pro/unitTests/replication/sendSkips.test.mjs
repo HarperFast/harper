@@ -21,10 +21,12 @@ import {
 	dropOwnOriginExclusion,
 	ownOriginCoverage,
 	readSkipCounters,
+	scanFailed,
 	servesFailoverProxy,
 	subscribesThisNode,
 	skipCounterPosition,
 	skippedSequenceUpdateTarget,
+	WalkedCursor,
 } from '#src/pro/replication/sendSkips';
 
 const SUBSCRIPTION_REQUEST = 129;
@@ -48,6 +50,95 @@ describe('send-side skips (harper#4819)', function () {
 			for (const walked of [undefined, 0, Infinity, NaN]) {
 				assert.equal(skippedSequenceUpdateTarget(undefined, walked, 150), undefined);
 			}
+		});
+	});
+
+	describe('WalkedCursor', () => {
+		it('promotes mid-pass only from a key-ordered range, and only keys read past', () => {
+			const cursor = new WalkedCursor();
+			cursor.startPass();
+			cursor.read(1000, true);
+			assert.equal(cursor.walked, 0, 'the transaction being read is not walked');
+			cursor.read(1000, true);
+			cursor.read(2000, true);
+			assert.equal(cursor.walked, 1000);
+		});
+
+		it('does not carry a key a failed pass read into a later clean pass', () => {
+			// pass 1 reads the first record of transaction 3000, then the scan fails and the range is dropped
+			const cursor = new WalkedCursor();
+			cursor.startPass();
+			cursor.read(3000, true);
+			cursor.endPass(false);
+			cursor.dropRange();
+			assert.equal(cursor.held, true);
+			// the rebuilt range's clean pass reads only 2500
+			cursor.startPass();
+			cursor.read(2500, true);
+			cursor.endPass(true);
+			assert.equal(cursor.walked, 2500, 'never 3000, whose rest was not read');
+			assert.equal(cursor.held, false);
+		});
+
+		it('gives back a pass’s mid-pass promotions when the scan stops short', () => {
+			const cursor = new WalkedCursor();
+			cursor.startPass();
+			cursor.read(500, true);
+			cursor.endPass(true);
+			cursor.startPass();
+			cursor.read(1000, true);
+			cursor.read(2000, true);
+			assert.equal(cursor.walked, 1000);
+			// log A then stops at a corrupt frame inside transaction 1000's log: the pass proves nothing
+			cursor.endPass(false);
+			assert.equal(cursor.walked, 500);
+		});
+
+		it('does not promote mid-pass once the scan has failed', () => {
+			const cursor = new WalkedCursor();
+			cursor.startPass();
+			cursor.read(1000, true);
+			// log A failed after its first record of 1000; log B still yields 2000
+			cursor.read(2000, false);
+			assert.equal(cursor.walked, 0);
+		});
+
+		it('walks an append-order range only at the end of a clean pass', () => {
+			const cursor = new WalkedCursor();
+			cursor.startPass();
+			cursor.read(2000, false);
+			cursor.read(2100, false);
+			assert.equal(cursor.walked, 0, 'a later-appended 1500 may still be unread');
+			cursor.read(1500, false);
+			cursor.endPass(true);
+			assert.equal(cursor.walked, 2100);
+		});
+
+		it('holds after a dropped range until a clean pass reads a record', () => {
+			const cursor = new WalkedCursor();
+			cursor.startPass();
+			cursor.read(1000, true);
+			cursor.endPass(true);
+			cursor.startPass();
+			cursor.dropRange();
+			cursor.startPass();
+			cursor.endPass(true);
+			assert.equal(cursor.held, true, 'an empty pass proves nothing');
+			cursor.startPass();
+			cursor.read(1200, true);
+			cursor.endPass(true);
+			assert.equal(cursor.held, false);
+			assert.equal(cursor.walked, 1200);
+		});
+	});
+
+	describe('scanFailed', () => {
+		it('counts a corrupt stop and a failed log on any range, a failed exact start only on a boundary range', () => {
+			assert.equal(scanFailed(undefined, false), false);
+			assert.equal(scanFailed({ corruptFrameStop: { breaks: 1 } }, false), true);
+			assert.equal(scanFailed({ failedLogs: new Set(['a']) }, false), true);
+			assert.equal(scanFailed({ exactStartFailures: new Map([['a', 'missing']]) }, false), false);
+			assert.equal(scanFailed({ exactStartFailures: new Map([['a', 'missing']]) }, true), true);
 		});
 	});
 

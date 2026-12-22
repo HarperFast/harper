@@ -175,8 +175,10 @@ import {
 } from './sharedStatusSlots.ts';
 import {
 	dropOwnOriginExclusion,
+	scanFailed,
 	servesFailoverProxy,
 	subscribesThisNode,
+	WalkedCursor,
 	ownOriginCoverage,
 	skipCounterPosition,
 	skippedSequenceUpdateTarget,
@@ -10992,10 +10994,7 @@ export function replicateOverWS(
 						let tableById;
 						let currentSequenceId = Infinity; // the last sequence number in the audit log that we have processed, set this with a finite number from the subscriptions
 						let sentSequenceId; // the last sequence number we have sent
-						// Every record at or below it was framed or skipped: the skip timer advertises only this (harper#4819).
-						let walkedSequenceId = 0;
-						// set when the boundary backstop drops a failed range; cleared by a clean pass that walked a record
-						let skipCursorHeld = false;
+						const walkedCursor = new WalkedCursor();
 						let ownSendNodeId: number | undefined;
 						let ownOriginSkipsSinceWarn = 0;
 						let ownOriginWarnHeld: ReturnType<typeof setTimeout> | undefined;
@@ -11288,21 +11287,14 @@ export function replicateOverWS(
 										skippedMessageSequenceUpdateTimer = undefined;
 										if (closed || wsClosed || copying || currentTransaction.txnLogKey) return;
 										// a log cut short at a corrupt frame or a failed read may have left a walked-looking key with its rest unread
-										const range: any = auditLogIterable;
-										if (
-											skipCursorHeld ||
-											range?.corruptFrameStop?.breaks > 0 ||
-											range?.failedLogs?.size > 0 ||
-											(boundaryLogName && range?.exactStartFailures?.size > 0) ||
-											ownLogCorruptRange
-										)
+										if (walkedCursor.held || scanFailed(auditLogIterable, !!boundaryLogName) || ownLogCorruptRange)
 											return;
 										// check to see if we are too far behind, but if so, send a sequence update. Only for what the loop
 										// has walked past: the peer resumes after this key, so the key of a transaction still being read
 										// would drop the rest of it on a reconnect (harper#4819).
 										const target = skippedSequenceUpdateTarget(
 											sentSequenceId,
-											walkedSequenceId,
+											walkedCursor.walked,
 											SKIPPED_MESSAGE_SEQUENCE_UPDATE_DELAY / 2
 										);
 										if (target !== undefined) {
@@ -12803,6 +12795,7 @@ export function replicateOverWS(
 											}
 										}
 										const ownLogSliced = ownLogRange !== undefined && ownLogRange !== auditLogIterable;
+										walkedCursor.startPass();
 										// read before the scan: every own key below it has settled, so a drained slice delivered them
 										const ownFloorAtPassStart = ownLogSliced ? readOriginClosedFloor(auditStore) : undefined;
 										if (ownLogSliced) {
@@ -12821,6 +12814,8 @@ export function replicateOverWS(
 												const status = getSharedStatus();
 												if (key > status[SENDING_TIME_POSITION]) status[SENDING_TIME_POSITION] = key;
 												if (key > currentSequenceId) currentSequenceId = key;
+												// the slice reads in append order, so it counts only toward a clean pass's end
+												walkedCursor.read(key, false);
 												if (key > ownLogMaxKeySent) ownLogMaxKeySent = key;
 												await sendAuditRecord(next.value, key);
 												if (closed || wsClosed) return;
@@ -12829,9 +12824,9 @@ export function replicateOverWS(
 											// before a record of another log can flush the frame a failure cut short
 											if (ownLogReadFailed(ownLogRange) && failOwnLogRead()) return;
 										}
-										// The highest key this pass's range has read past. Own keys a cut slice left unread can sit below it,
-										// and the slice reads in append order, so neither advances the walked key until the slice drains.
-										let passKey = 0;
+										// A greater key proves every lower one read only on a key-ordered range: not an append-order own or
+										// boundary range, not past a cut own slice, and not once the scan has stopped short.
+										const keyOrderedRange = !boundaryLogName && ownLogRange !== auditLogIterable;
 										for (const auditRecord of auditLogIterable) {
 											const key: number = auditRecord.txnLogKey;
 											if (closed || wsClosed) return;
@@ -12849,35 +12844,26 @@ export function replicateOverWS(
 											if (key > status[SENDING_TIME_POSITION]) status[SENDING_TIME_POSITION] = key;
 											// The frame carries the real key; this cursor only climbs. Append order is not key order, so a
 											// late-committed older entry would otherwise drag the resume point back over records sent.
-											if (key > passKey) {
-												if (
-													passKey > walkedSequenceId &&
-													ownLogRange !== auditLogIterable &&
-													!(boundaryLogName && (auditLogIterable as any)?.exactStartFailures?.size > 0) &&
-													!(ownLogSliced && !ownLogSlice.drained)
-												)
-													walkedSequenceId = passKey;
-												passKey = key;
-											}
+											walkedCursor.read(
+												key,
+												keyOrderedRange &&
+													!(ownLogSliced && !ownLogSlice.drained) &&
+													!ownLogCorruptRange &&
+													!scanFailed(auditLogIterable, false)
+											);
 											if (key > currentSequenceId) currentSequenceId = key;
 											await sendAuditRecord(auditRecord, key);
 											if (closed || wsClosed) return;
 											if (key > auditSubscription.startTime) auditSubscription.startTime = key; // don't double send
 										}
 										if (closed || wsClosed) return;
-										// A pass that read its range to the end walked its last transaction too, but not one a corrupt frame or a
-										// failed log stopped, nor one an undrained own slice left unsent.
-										const passRange: any = auditLogIterable;
-										if (
-											!(passRange?.corruptFrameStop?.breaks > 0) &&
-											!(passRange?.failedLogs?.size > 0) &&
-											!(boundaryLogName && passRange?.exactStartFailures?.size > 0) &&
-											!ownLogCorruptRange &&
-											!(ownLogSliced && !ownLogSlice.drained)
-										) {
-											walkedSequenceId = currentSequenceId;
-											if (passKey > 0) skipCursorHeld = false;
-										}
+										// A pass that read its range to the end walked every key it read; one that stopped short walked none.
+										walkedCursor.endPass(
+											!scanFailed(auditLogIterable, !!boundaryLogName) &&
+												!ownLogCorruptRange &&
+												!(ownLogRange && ownLogReadFailed(ownLogRange)) &&
+												!(ownLogSliced && !ownLogSlice.drained)
+										);
 										if (
 											ownLogRange &&
 											ownLogRange === auditLogIterable &&
@@ -12931,7 +12917,7 @@ export function replicateOverWS(
 											boundaryLogName = undefined;
 											auditLogIterable = undefined;
 											// the dropped range held the evidence that silenced the skip timer
-											skipCursorHeld = true;
+											walkedCursor.dropRange();
 											stopMarkers();
 											withdrawRouteWhole();
 											if (originFloors?.size) {

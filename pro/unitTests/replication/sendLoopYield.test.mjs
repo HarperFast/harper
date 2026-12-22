@@ -36,7 +36,6 @@ function createSender() {
 		sendSkips_ts_1: sendSkips,
 		auditLogIterable: undefined,
 		ownLogCorruptRange: undefined,
-		skipCursorHeld: false,
 		boundaryLogName: undefined,
 		yieldSendLoop: replication.yieldSendLoop,
 		msgpackr_1: { encode: (message) => message },
@@ -54,7 +53,7 @@ function createSender() {
 		currentTransaction: { txnLogKey: 0 },
 		isPausedForBackPressure: false,
 		currentSequenceId: 1000,
-		walkedSequenceId: 999,
+		walkedCursor: { walked: 999, held: false },
 		sentSequenceId: 0,
 		skippedMessageSequenceUpdateTimer: null,
 		updateBackPressureRatio() {},
@@ -141,7 +140,7 @@ describe('replication sender yield budget on the main-thread fallback', function
 		let yields = 0;
 		for (let record = 0; record < 1600; record++) {
 			// one record per transaction: the previous one is walked
-			sender.state.walkedSequenceId = sender.state.currentSequenceId++;
+			sender.state.walkedCursor.walked = sender.state.currentSequenceId++;
 			now = anchor + record * 0.25;
 			const result = sender.skipAuditRecord();
 			if (result) {
@@ -174,7 +173,7 @@ describe('replication sender yield budget on the main-thread fallback', function
 	it('publishes only the walked key while a transaction it skipped into is still being read (harper#4819)', async () => {
 		// the leading records of transaction 2000 were skipped; the rest are not framed yet, so no txnLogKey either
 		sender.state.sentSequenceId = 800;
-		sender.state.walkedSequenceId = 1000;
+		sender.state.walkedCursor.walked = 1000;
 		sender.state.currentSequenceId = 2000;
 		sender.skipAuditRecord('table');
 		await clock.tickAsync(300);
@@ -182,7 +181,7 @@ describe('replication sender yield budget on the main-thread fallback', function
 	});
 
 	it('publishes nothing before the loop has walked past a transaction (harper#4819)', async () => {
-		sender.state.walkedSequenceId = undefined;
+		sender.state.walkedCursor.walked = undefined;
 		sender.state.currentSequenceId = 2000;
 		sender.skipAuditRecord('table');
 		await clock.tickAsync(300);
@@ -190,7 +189,7 @@ describe('replication sender yield budget on the main-thread fallback', function
 	});
 
 	it('publishes nothing once a corrupt frame has stopped the range (harper#4819)', async () => {
-		sender.state.walkedSequenceId = 1000;
+		sender.state.walkedCursor.walked = 1000;
 		sender.state.auditLogIterable = { corruptFrameStop: { breaks: 1 } };
 		sender.skipAuditRecord('table');
 		await clock.tickAsync(300);
@@ -198,7 +197,7 @@ describe('replication sender yield budget on the main-thread fallback', function
 	});
 
 	it('publishes nothing once a log of the range failed (harper#4819)', async () => {
-		sender.state.walkedSequenceId = 1000;
+		sender.state.walkedCursor.walked = 1000;
 		sender.state.auditLogIterable = { failedLogs: new Set(['peer']) };
 		sender.skipAuditRecord('table');
 		await clock.tickAsync(300);
@@ -206,15 +205,15 @@ describe('replication sender yield budget on the main-thread fallback', function
 	});
 
 	it('publishes nothing while the cursor is held after a dropped range (harper#4819)', async () => {
-		sender.state.walkedSequenceId = 1000;
-		sender.state.skipCursorHeld = true;
+		sender.state.walkedCursor.walked = 1000;
+		sender.state.walkedCursor.held = true;
 		sender.skipAuditRecord('table');
 		await clock.tickAsync(300);
 		assert.deepEqual(sender.sent, []);
 	});
 
 	it('publishes nothing once a boundary range reports a failed exact start (harper#4819)', async () => {
-		sender.state.walkedSequenceId = 1000;
+		sender.state.walkedCursor.walked = 1000;
 		sender.state.boundaryLogName = 'peer';
 		sender.state.auditLogIterable = { exactStartFailures: new Map([['peer', 'missing']]) };
 		sender.skipAuditRecord('table');
