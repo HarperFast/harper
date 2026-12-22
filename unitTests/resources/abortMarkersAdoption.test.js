@@ -8,7 +8,11 @@ const { setMainIsWorker } = require('#js/server/threads/manageThreads');
 const { transaction } = require('#src/resources/transaction');
 const { setMaxOutstandingTxnDuration, setMaxRetryDelayMs } = require('#src/resources/DatabaseTransaction');
 const { DERIVED_INDEX_ACCEPTED, DerivedIndexRuntime } = require('#src/resources/derivedIndexRuntime');
-const { auditHistoryAbortMarked, establishAbortMarkedHistory } = require('#src/resources/auditStore');
+const {
+	auditHistoryAbortMarked,
+	establishAbortMarkedHistory,
+	forgetAbortMarkedHistoryForTests,
+} = require('#src/resources/auditStore');
 const {
 	abortMarkersEnabled,
 	resolveAbortMarkersSetting,
@@ -596,6 +600,8 @@ describe('Transaction-log abort markers (storage.rocks.transactionLogAbortMarker
 					},
 				};
 			};
+			// the open position is shared by every open in the process: start from this one
+			forgetAbortMarkedHistoryForTests(store);
 			try {
 				establishAbortMarkedHistory(store);
 			} finally {

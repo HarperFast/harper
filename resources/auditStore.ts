@@ -1975,7 +1975,7 @@ export function establishAbortMarkedHistory(auditStore: any): void {
 	}
 }
 
-// Node id 0 is a peer like any other: only an unnamed origin falls back to `local`
+// 0 is a real node id: only an undefined id, or one with no log, uses `local`
 function historyLogName(auditStore: any, nodeId: number | undefined): string {
 	return ((nodeId !== undefined && auditStore.logById(nodeId)) || auditStore.log).name;
 }
