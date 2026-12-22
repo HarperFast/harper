@@ -28,7 +28,7 @@ Adds a new Harper instance to the cluster. If `subscriptions` are provided, it c
 - `retain_authorization` _(optional)_ — if `true`, stores credentials and uses them on every reconnect. Generally not recommended; prefer certificate-based authentication. Defaults to `false`
 - `revoked_certificates` _(optional)_ — array of revoked certificate serial numbers that will not be accepted for any connections
 - `shard` _(optional)_ — shard number for this node. Only needed when using sharding
-- `start_time` _(optional)_ — ISO 8601 UTC datetime. If set, only data after this time is downloaded during initial synchronization instead of the entire database
+- `start_time` _(optional)_ — ISO 8601 UTC datetime. If set, only data after this time is downloaded during initial synchronization instead of the entire database. A delete from before that time is still sent when the same key received a publish after it
 - `isLeader` _(optional)_ — identify the added node as a bootstrap source for this node. This does not grant primary ownership or write authority, or prevent full-copy requests to other peers for which this node has no resume cursor. Subsequent replication still follows the configured routes
 - `subscriptions` _(optional)_ — explicit table-level replication relationships. This is optional (and discouraged). Each subscription is an object with:
   - `database` — database name
