@@ -93,7 +93,7 @@ export async function getOp(req: GetAnalyticsRequest): Promise<GetAnalyticsRespo
 	//  - `hdb_analytics` already replicates across the cluster, in which case a local
 	//    query already holds every node's rows and fanning out would double-count.
 	//    The DB layer marks the table `replicate === false` only when it is *not*
-	//    replicated (`analytics_replicate: false`), which is exactly when fan-out helps.
+	//    replicated (`analytics.replicate` is not `true`), which is exactly when fan-out helps.
 	const analyticsReplicatedByDb = databases.system.hdb_analytics.replicate !== false;
 	const peers = req.replicated && !analyticsReplicatedByDb && server.nodes?.length ? server.nodes : undefined;
 

@@ -5,7 +5,7 @@ order: 25
 
 ### Queries on the Analytics Tables See No New Rows After the Upgrade
 
-From the first start of 5.5, on an upgraded node as on a new one, Harper keeps analytics in the node's own [history store](/reference/v5/analytics/overview#analyticshistory) by default. (Some settings [keep it off](/reference/v5/analytics/overview#analyticshistory). In particular, a node whose configuration does not set `analytics.replicate: false` replicates `hdb_analytics` and keeps writing it as before: check for the key if the node was first installed on 4.5 or earlier.) A query that reads the `system` tables itself (`search_by_conditions` and the other search operations, SQL, or the external [Prometheus exporter](https://github.com/HarperFast/prometheus-exporter)) gets no error. It sees this:
+From the first start of 5.5, on an upgraded node as on a new one, Harper keeps analytics in the node's own [history store](/reference/v5/analytics/overview#analyticshistory) by default. (Some settings [keep it off](/reference/v5/analytics/overview#analyticshistory).) A query that reads the `system` tables itself (`search_by_conditions` and the other search operations, SQL, or the external [Prometheus exporter](https://github.com/HarperFast/prometheus-exporter)) gets no error. It sees this:
 
 - **`hdb_analytics`** keeps the rows from before the upgrade, until they expire, and gets no new ones.
 - **`hdb_raw_analytics`**, which the exporter's raw-table mode reads, [is no longer written](/reference/v5/analytics/overview#per-thread-reports), and Harper clears its old entries after the start. No setting brings it back. Read per-period values with `get_analytics` instead.
@@ -20,5 +20,16 @@ For anything that reads `hdb_analytics` itself, choose one before you upgrade:
 - Set [`rollbackVersion: '5.4'`](/reference/v5/configuration/upgrades#feature-activation), which keeps `hdb_analytics` written until you run `activate_features`.
 
 If you go back to 5.4, it has no analytics for the time history was on. The last two keep it off, for as long as they are in force.
+
+**A node with no `analytics.replicate` key stops replicating `hdb_analytics` when it upgrades to 5.5.** Before 5.5 a configuration without [the key](/reference/v5/analytics/overview#analyticsreplicate) replicated the table, and now it does not. Every v5 install has the key, set to `false`; a node first installed on 4.5 or earlier may not. To keep the old behavior, set `analytics.replicate: true` on every node before you upgrade it: the node keeps replicating and writing `hdb_analytics`, and does not use the history store. `rollbackVersion` does not keep the table replicating: a node it holds, with no key, writes `hdb_analytics` for itself only.
+
+During a rolling upgrade of a cluster whose nodes have no key:
+
+- **An upgraded node** sends no more analytics rows to the others and takes none from them: it no longer asks for the table, and drops a row that arrives anyway. The rows it already has from other nodes stay until they expire.
+- **A node still on 5.4** gets no new rows from the upgraded nodes, so its `get_analytics` shows them only up to their upgrade. The nodes on 5.4 go on replicating to each other.
+- **`get_analytics` with `replicated: true`**, sent to an upgraded node, asks every node and so covers the cluster. It returns a row once from each node that has a copy, so rows from the time the table replicated come back more than once, also after the last node is upgraded. Sent to a node still on 5.4, it reads only that node's own table.
+- **A node that goes back to 5.4** replicates again. The rows it and the others wrote to `hdb_analytics` in the meantime are then sent too.
+
+These were checked with one 5.4.6 node and one 5.5 node. The nodes on 5.4 replicating to each other, and the drop of a row that arrives anyway, are read from the code and were not tested.
 
 See [Reading `hdb_analytics` directly](/reference/v5/analytics/overview#reading-hdb_analytics-directly) ([harper#5438](https://github.com/HarperFast/harper/issues/5438)).

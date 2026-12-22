@@ -57,6 +57,27 @@ async function collect(result) {
 	return rows;
 }
 
+/** Runs a fixture in a child with its own root, whose config file has these settings and only these under `analytics`. */
+async function runFixture(name, settings) {
+	const root = fs.mkdtempSync(path.join(setupTestDBPath(), 'analytics-history-child-'));
+	for (const directory of ['database', 'log', 'components', 'keys']) fs.mkdirSync(path.join(root, directory));
+	const config = YAML.parse(fs.readFileSync(getConfigFilePath(), 'utf8'));
+	config.rootPath = root;
+	config.storage.path = path.join(root, 'database');
+	Object.assign(config, settings);
+	fs.writeFileSync(path.join(root, 'harper-config.yaml'), YAML.stringify(config));
+	const childEnv = { ...process.env, ROOTPATH: root };
+	for (const key of ['HARPER_CONFIG', 'HARPER_DEFAULT_CONFIG', 'HARPER_SET_CONFIG']) delete childEnv[key];
+	try {
+		return await promisify(execFile)(process.execPath, [require.resolve(`../fixtures/${name}`)], {
+			env: childEnv,
+			timeout: 25_000,
+		});
+	} finally {
+		fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 });
+	}
+}
+
 function withoutSource({ src: _src, ...row }) {
 	return row;
 }
@@ -671,12 +692,21 @@ describe('analytics history reads', function () {
 			}
 		});
 
-		it('follows whether hdb_analytics replicates when analytics.replicate is absent, as a config upgraded from before 4.6 has it', async () => {
+		it('is off only for analytics.replicate: true, the one value that replicates hdb_analytics', async () => {
 			startAs(undefined);
-			assert.deepStrictEqual([analyticsReplicates(), historyReadable()], [false, true]);
-			await withSetting(CONFIG_PARAMS.ANALYTICS_REPLICATE, undefined, () =>
-				assert.deepStrictEqual([analyticsReplicates(), historyReadable(), historyConfigured()], [true, false, false])
-			);
+			for (const [value, replicates] of [
+				[undefined, false],
+				[false, false],
+				[true, true],
+			]) {
+				await withSetting(CONFIG_PARAMS.ANALYTICS_REPLICATE, value, () =>
+					assert.deepStrictEqual(
+						[analyticsReplicates(), historyReadable(), historyConfigured()],
+						[replicates, !replicates, !replicates],
+						String(value)
+					)
+				);
+			}
 		});
 
 		it('held by rollbackVersion, leaves analytics on the table until activate_features, then takes over from the next cycle without a restart', async () => {
@@ -749,26 +779,47 @@ describe('analytics history reads', function () {
 	});
 
 	it('closes the store at exit after the cycle in flight has written its entry, and runs no cycle after', async () => {
-		// exit is one-way for a process, so it runs in a child with its own root
-		const root = fs.mkdtempSync(path.join(setupTestDBPath(), 'analytics-history-exit-'));
-		for (const directory of ['database', 'log', 'components', 'keys']) fs.mkdirSync(path.join(root, directory));
-		const config = YAML.parse(fs.readFileSync(getConfigFilePath(), 'utf8'));
-		config.rootPath = root;
-		config.storage.path = path.join(root, 'database');
-		config.analytics = { ...config.analytics, history: true, replicate: false, aggregatePeriod: 3600 };
-		fs.writeFileSync(path.join(root, 'harper-config.yaml'), YAML.stringify(config));
-		const childEnv = { ...process.env, ROOTPATH: root };
-		for (const key of ['HARPER_CONFIG', 'HARPER_DEFAULT_CONFIG', 'HARPER_SET_CONFIG']) delete childEnv[key];
-		try {
-			const { stdout } = await promisify(execFile)(
-				process.execPath,
-				[require.resolve('../fixtures/analyticsHistoryExit.cjs')],
-				{ env: childEnv, timeout: 25_000 }
-			);
-			assert.match(stdout, /analytics history exit test passed/);
-		} finally {
-			fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 });
-		}
+		// exit is one-way for a process
+		const { stdout } = await runFixture('analyticsHistoryExit.cjs', {
+			analytics: { history: true, replicate: false, aggregatePeriod: 3600 },
+		});
+		assert.match(stdout, /analytics history exit test passed/);
+	});
+
+	describe('analytics.replicate, as a started node applies it', () => {
+		const started = async (settings) => {
+			const { stdout } = await runFixture('analyticsReplicateKey.cjs', settings);
+			const { entries, ...result } = JSON.parse(/^RESULT (.*)$/m.exec(stdout)[1]);
+			assert.strictEqual(entries, result.history ? 2 : 0, 'both cycles are in the store, or none');
+			return result;
+		};
+		const analyticsWith = (replicate) => ({ aggregatePeriod: 3600, ...replicate });
+
+		it('without the key, hdb_analytics does not replicate and history is in use, as with false', async () => {
+			for (const replicate of [{}, { replicate: false }]) {
+				assert.deepStrictEqual(
+					await started({ analytics: analyticsWith(replicate) }),
+					{ replicates: false, history: true, writesTable: false },
+					JSON.stringify(replicate)
+				);
+			}
+		});
+
+		it('with true, hdb_analytics replicates and is written, and history stays off', async () => {
+			assert.deepStrictEqual(await started({ analytics: analyticsWith({ replicate: true }) }), {
+				replicates: true,
+				history: false,
+				writesTable: true,
+			});
+		});
+
+		it('without the key and held by rollbackVersion, hdb_analytics is written and does not replicate', async () => {
+			assert.deepStrictEqual(await started({ analytics: analyticsWith({}), rollbackVersion: '5.4' }), {
+				replicates: false,
+				history: false,
+				writesTable: true,
+			});
+		});
 	});
 
 	it('flushes every cycle and purges hourly although every rollup throws', async function () {

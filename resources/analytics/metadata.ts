@@ -2,12 +2,11 @@ import { get as envGet } from '../../utility/environment/environmentManager.ts';
 import { CONFIG_PARAMS } from '../../utility/hdbTerms.ts';
 
 /**
- * Whether `hdb_analytics` replicates: unless `analytics.replicate` is `false`. A config without the key replicates;
- * 4.6 added it to new installs as `false`, but an in-place upgrade whose config already had an `analytics` block keeps
- * the block as it was.
+ * Whether `hdb_analytics` replicates: only when `analytics.replicate` is `true`. A config without the key, as an
+ * upgrade from before 4.6 can leave it, does not replicate.
  */
 export function analyticsReplicates(): boolean {
-	return envGet(CONFIG_PARAMS.ANALYTICS_REPLICATE) !== false;
+	return envGet(CONFIG_PARAMS.ANALYTICS_REPLICATE) === true;
 }
 
 export const METRIC = {

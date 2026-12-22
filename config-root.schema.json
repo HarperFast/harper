@@ -1294,11 +1294,11 @@
 				},
 				"replicate": {
 					"type": "boolean",
-					"description": "Replicate aggregated analytics across cluster. Default: false, as the default configuration sets it; a configuration without the key replicates, and analytics.history then stays off"
+					"description": "Replicate aggregated analytics across cluster. While true, analytics.history stays off. Default: false"
 				},
 				"history": {
 					"type": "boolean",
-					"description": "Keep analytics history in the node's own tiered store, in place of new hdb_analytics rows, and answer get_analytics, list_metrics and describe_metric from it. Inactive unless replicate is false, as hdb_analytics then replicates; a config upgraded from before 4.6 may not set it. Restart Harper after changing it. Default: on, or off while rollbackVersion names a version before 5.5"
+					"description": "Keep analytics history in the node's own tiered store, in place of new hdb_analytics rows, and answer get_analytics, list_metrics and describe_metric from it. Inactive while replicate is true. Restart Harper after changing it. Default: on, or off while rollbackVersion names a version before 5.5"
 				},
 				"historyTiers": {
 					"type": "array",

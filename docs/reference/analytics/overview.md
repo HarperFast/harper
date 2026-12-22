@@ -468,9 +468,11 @@ Number of aggregation cycles between disk-volume measurements. With the default 
 
 Type: `boolean`
 
-Default: `false`, as the default configuration sets it. A configuration without the key, possible on a node first installed on 4.5 or earlier, replicates, and [`analytics.history`](#analyticshistory) then stays off.
+Default: `false`
 
-When enabled, aggregate analytics entries are replicated across the cluster so a single peer can answer aggregate queries for the whole topology. Enable when running a centralized analytics consumer; leave disabled in large clusters to avoid replication overhead for high-cardinality metrics.
+When enabled, aggregate analytics entries are replicated across the cluster so a single peer can answer aggregate queries for the whole topology. Enable when running a centralized analytics consumer; leave disabled in large clusters to avoid replication overhead for high-cardinality metrics. Set it on every node: a node without it neither sends its entries nor takes those of others. While it is `true`, [`analytics.history`](#analyticshistory) stays off.
+
+Before v5.5.0, a configuration without the key replicated, which is possible on a node first installed on 4.5 or earlier. Such a node stops replicating `hdb_analytics` when it is upgraded to v5.5.0, whatever `rollbackVersion` says; set the key to `true` before the upgrade to keep it replicating. See [what a cluster sees during a rolling upgrade](/release-notes/v5-lincoln/5.5#queries-on-the-analytics-tables-see-no-new-rows-after-the-upgrade).
 
 ### `analytics.history`
 
@@ -486,7 +488,7 @@ Whether history is on:
 
 - **Set to `true` or `false`**, the setting decides, whatever `rollbackVersion` says. Restart Harper after changing it. If the running process reads its configuration again before that, as it does when a component is deployed, the change applies from the next aggregation.
 - **Not set**, history is on. A node upgraded in place moves to the store at its first start on v5.5.0, so a rollback to 5.4 after that has no analytics for the time spent on v5.5.0. To keep that time readable by 5.4, set `rollbackVersion: '5.4'` before you upgrade: the node then keeps writing `hdb_analytics` until you run [`activate_features`](../configuration/upgrades.md#feature-activation), which takes effect without a restart (the next aggregation goes to the store). [`get_status`](../configuration/upgrades.md#checking-what-is-held) lists the feature as `analyticsHistory`.
-- **History is off in any case** unless the configuration sets `analytics.replicate` to `false`, as the file of every v5 install does and that of a node first installed on v4 may not (with a replicated `hdb_analytics`, the table holds every node's rows and stays the source, and is written as before), and none is written while `analytics.aggregatePeriod` stores nothing or the node is in read-only mode (the read operations still read a store that holds history). `get_status` shows what `rollbackVersion` and the configuration decide, not whether the store is in use, so it can report the feature as enabled while one of these keeps the store out of use.
+- **History is off in any case** while [`analytics.replicate`](#analyticsreplicate) is `true` (the table then holds every node's rows and stays the source, and is written as before), and none is written while `analytics.aggregatePeriod` stores nothing or the node is in read-only mode (the read operations still read a store that holds history). `get_status` shows what `rollbackVersion` and the configuration decide, not whether the store is in use, so it can report the feature as enabled while one of these keeps the store out of use.
 
 While history is on, the store is the only place an aggregation period is kept:
 

@@ -18,7 +18,7 @@ import { deepStrictEqual, match, ok, strictEqual } from 'node:assert';
 import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { parse as parseYaml } from 'yaml';
+import { parse as parseYaml, stringify as stringifyYaml } from 'yaml';
 import {
 	killHarper,
 	sendOperation,
@@ -130,6 +130,7 @@ function gate(ctx: ContextWithHarper) {
 		activateDirectly,
 		seenByWorker,
 		written,
+		configFile,
 		settingInFile,
 		writeSetting,
 		log,
@@ -361,9 +362,16 @@ if (!HAS_PREVIOUS_MINOR) {
 		{ skip: skipCrossVersion, timeout: SUITE_TIMEOUT_MS },
 		(ctx: ContextWithHarper) => {
 			const { assertEveryRow, seedOnTarget } = rollbackMatrix(ctx);
-			const { status, fixturesOf, seenByWorker, written, settingInFile, log } = gate(ctx);
+			const { status, fixturesOf, seenByWorker, written, settingInFile, configFile, log } = gate(ctx);
 			const analytics = analyticsProbe(ctx);
 			const startCurrent = () => startHarper(ctx, { config: ANALYTICS_CONFIG, env: WITH_FIXTURE_FEATURE });
+			const analyticsReplicateInFile = () => parseYaml(readFileSync(configFile(), 'utf8')).analytics.replicate;
+			/** Leaves the file as a node first installed before 4.6 has it. */
+			const removeAnalyticsReplicate = () => {
+				const config = parseYaml(readFileSync(configFile(), 'utf8'));
+				delete config.analytics.replicate;
+				writeFileSync(configFile(), stringifyYaml(config));
+			};
 
 			before(
 				async () => {
@@ -384,7 +392,9 @@ if (!HAS_PREVIOUS_MINOR) {
 
 			test('an in-place upgrade turns every registered feature on, and reads every row', async () => {
 				await killHarper(ctx);
+				removeAnalyticsReplicate();
 				await startCurrent();
+				strictEqual(analyticsReplicateInFile(), undefined, 'the upgrade leaves the key out');
 
 				const current = await status();
 				strictEqual(current.featureActivation.runningVersion, CURRENT_VERSION);
