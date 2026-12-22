@@ -1930,6 +1930,54 @@ function earliestOpenedAt(auditStore: any, name: string, sequence: number, offse
 	return { sequence: Number(current >> 32n) - 1, offset: low === OFFSET_BITS ? Infinity : Number(low) };
 }
 
+const APPLIED_KEY_PREFIX = 'messageAppliedMax:';
+const KEY_BITS = new DataView(new ArrayBuffer(8));
+
+// A positive double's bits order like the double, so an unsigned word can hold the maximum
+function keyBits(key: number): bigint {
+	KEY_BITS.setFloat64(0, key);
+	return KEY_BITS.getBigUint64(0);
+}
+
+function appliedKeyWord(auditStore: any, nodeId: number): BigUint64Array | undefined {
+	let words: Map<number, BigUint64Array> = auditStore.appliedKeyWords;
+	if (!words) auditStore.appliedKeyWords = words = new Map();
+	let word = words.get(nodeId);
+	if (!word) {
+		const rootStore = auditStore.rootStore;
+		if (typeof rootStore?.getUserSharedBuffer !== 'function') return;
+		const key = `${APPLIED_KEY_PREFIX}${auditStore.databaseGeneration?.id ?? ''}:${nodeId}`;
+		words.set(nodeId, (word = new BigUint64Array(rootStore.getUserSharedBuffer(key, new ArrayBuffer(8)))));
+	}
+	return word;
+}
+
+/**
+ * Raises, before a publish from `nodeId` at origin key `key` is logged, the highest key any thread of this
+ * process logged a publish at for that origin; raising first means a concurrent reader can only over-count.
+ */
+export function raiseAppliedMessageKey(auditStore: any, nodeId: number, key: number): void {
+	if (!(key > 0)) return;
+	const word = appliedKeyWord(auditStore, nodeId);
+	if (!word) return;
+	const bits = keyBits(key);
+	let current = Atomics.load(word, 0);
+	while (bits > current) {
+		const prior = Atomics.compareExchange(word, 0, current, bits);
+		if (prior === current) return;
+		current = prior;
+	}
+}
+
+/**
+ * Whether this process can have logged a publish from `nodeId` at `key`: only entries it wrote are trusted
+ * without a record, so one above everything it logged for that origin cannot be found, and needs no read.
+ */
+export function mayHaveLoggedMessage(auditStore: any, nodeId: number, key: number): boolean {
+	const word = appliedKeyWord(auditStore, nodeId);
+	return !word || !(key > 0) || keyBits(key) <= Atomics.load(word, 0);
+}
+
 /** A log this process creates holds nothing an earlier process wrote, so a thread that opens it later trusts it all. */
 export function recordCreatedLog(auditStore: any, name: string, log: any): void {
 	if (!abortMarkersEnabled()) return;

@@ -548,29 +548,36 @@ describe('Re-delivered replicated publishes', function () {
 			assert.deepEqual(deliveries, ['expiring/6:1', 'expiring/6:1']);
 		});
 
-		it('reads the log once for a first delivery of many new topics', async () => {
+		it('reads no log for publishes above every key this process applied, and once for a late transaction', async () => {
 			restartedAt(writeHead());
+			const lateKey = originClock();
 			const log = Topics.auditStore.logById(peer);
 			const originalQuery = log.query;
-			let probes = 0;
+			const probes = [];
 			Object.defineProperty(log, 'query', {
 				configurable: true,
 				value(...args) {
-					probes++;
+					probes.push(args[0]?.start);
 					return originalQuery.apply(this, args);
 				},
 			});
 			try {
+				const forward = originClock();
 				await apply(
-					originClock(),
+					forward,
 					Array.from({ length: 20 }, (_, n) => ({ id: `expiring/wide/${n}`, n: 1 }))
+				);
+				await apply(originClock(), [{ id: 'expiring/wide/0', n: 2 }]);
+				await apply(
+					lateKey,
+					Array.from({ length: 20 }, (_, n) => ({ id: `expiring/late/${n}`, n: 1 }))
 				);
 			} finally {
 				delete log.query;
 			}
 			await drainExpiring();
-			assert.equal(probes, 1);
-			assert.equal(deliveries.length, 20);
+			assert.deepEqual(probes, [lateKey]);
+			assert.equal(deliveries.length, 41);
 		});
 
 		it('skips a re-sent publish after a replayed earlier put recreated its evicted record', async () => {

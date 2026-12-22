@@ -263,6 +263,8 @@ import {
 	auditHistoryAbortMarked,
 	abortMarkedFrom,
 	endsAfter,
+	raiseAppliedMessageKey,
+	mayHaveLoggedMessage,
 	type AuditRecord,
 	revokeOwnLogWhole,
 } from './auditStore.ts';
@@ -428,6 +430,7 @@ type LogPosition = { sequence: number; offset: number };
 const NULL_WITH_TIMESTAMP = new Uint8Array(9);
 NULL_WITH_TIMESTAMP[8] = 0xc0; // null
 const sourceWriteTypes = new Set(['put', 'patch', 'delete', 'publish', 'message', 'invalidate', 'relocate']);
+const aboveAppliedByTransaction = new WeakMap<object, Map<string, boolean>>();
 const loggedMessagesByTransaction = new WeakMap<
 	object,
 	Map<string, { logged: Map<string, LogPosition | undefined> | null; markedFrom: LogPosition | null | undefined }>
@@ -12457,6 +12460,8 @@ export function makeTable(options): TableResourceClass {
 						write.skipped = true;
 						return;
 					}
+					if (committedBy?.sourceApply && isRocksDB && options?.nodeId != null)
+						raiseAppliedMessageKey(auditStore, options.nodeId, (context as any)?.timestamp);
 					if (rowWriteCheck) {
 						const existing = existingEntry?.value;
 						rowWriteCheck(existing, existing == null ? publishedRow(message, id, primaryKey) : null);
@@ -16703,9 +16708,16 @@ export function makeTable(options): TableResourceClass {
 		// an unnamed origin's entries sit in `local` under minted keys, never at its received key
 		if (!auditStore.logById(nodeId) || nodeId === getThisNodeId(auditStore)) return false;
 		if (unvouched && !auditStore.abortMarkedHistory) return false;
+		const originKey = `${nodeId}:${txnLogKey}`;
+		// asked on the origin transaction's first message, before its own publishes raise the key
+		let aboveApplied = aboveAppliedByTransaction.get(applying);
+		if (!aboveApplied) aboveAppliedByTransaction.set(applying, (aboveApplied = new Map()));
+		let above = aboveApplied.get(originKey);
+		if (above === undefined)
+			aboveApplied.set(originKey, (above = !mayHaveLoggedMessage(auditStore, nodeId, txnLogKey)));
+		if (unvouched && above) return false;
 		let byOriginKey = loggedMessagesByTransaction.get(applying);
 		if (!byOriginKey) loggedMessagesByTransaction.set(applying, (byOriginKey = new Map()));
-		const originKey = `${nodeId}:${txnLogKey}`;
 		let read = byOriginKey.get(originKey);
 		if (!read) {
 			const markedFrom = abortMarkedFrom(auditStore, nodeId);
