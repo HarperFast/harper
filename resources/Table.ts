@@ -430,7 +430,8 @@ type LogPosition = { sequence: number; offset: number };
 const NULL_WITH_TIMESTAMP = new Uint8Array(9);
 NULL_WITH_TIMESTAMP[8] = 0xc0; // null
 const sourceWriteTypes = new Set(['put', 'patch', 'delete', 'publish', 'message', 'invalidate', 'relocate']);
-const aboveAppliedByTransaction = new WeakMap<object, Map<string, boolean>>();
+type AppliedOrigin = { nodeId: number; key: number; above: boolean; raised: boolean; next?: AppliedOrigin };
+const appliedOriginsByTransaction = new WeakMap<object, AppliedOrigin>();
 const loggedMessagesByTransaction = new WeakMap<
 	object,
 	Map<string, { logged: Map<string, LogPosition | undefined> | null; markedFrom: LogPosition | null | undefined }>
@@ -12460,16 +12461,20 @@ export function makeTable(options): TableResourceClass {
 						write.skipped = true;
 						return;
 					}
+					// only a table that can drop records looks a message up without a record, so only its publishes count
 					if (
 						committedBy?.sourceApply &&
 						!committedBy.isReplay &&
 						isRocksDB &&
 						abortMarkersEnabled() &&
-						options?.nodeId != null
+						options?.nodeId != null &&
+						(evictsRecords() || !audit)
 					) {
-						// settled first, so this transaction's own publish does not make its key look applied
-						aboveAppliedKey(committedBy, options.nodeId, (context as any)?.timestamp);
-						raiseAppliedMessageKey(auditStore, options.nodeId, (context as any)?.timestamp);
+						const origin = appliedOrigin(committedBy, options.nodeId, (context as any)?.timestamp);
+						if (!origin.raised) {
+							origin.raised = true;
+							raiseAppliedMessageKey(auditStore, options.nodeId, (context as any)?.timestamp);
+						}
 					}
 					if (rowWriteCheck) {
 						const existing = existingEntry?.value;
@@ -16702,17 +16707,23 @@ export function makeTable(options): TableResourceClass {
 	}
 
 	/**
-	 * Whether the origin transaction's key is above every key the process logged a publish at for that origin,
-	 * settled once per applying transaction, before its own publishes raise the maximum.
+	 * The applying transaction's record of an origin transaction: whether its key is above every key the process
+	 * logged a publish at for that origin, settled before its own publishes raise the maximum. One per origin key,
+	 * usually the only one, so later messages match it without allocating.
 	 */
-	function aboveAppliedKey(applying: DatabaseTransaction, nodeId: number, txnLogKey: number): boolean {
-		let aboveApplied = aboveAppliedByTransaction.get(applying);
-		if (!aboveApplied) aboveAppliedByTransaction.set(applying, (aboveApplied = new Map()));
-		const originKey = `${nodeId}:${txnLogKey}`;
-		let above = aboveApplied.get(originKey);
-		if (above === undefined)
-			aboveApplied.set(originKey, (above = !mayHaveLoggedMessage(auditStore, nodeId, txnLogKey)));
-		return above;
+	function appliedOrigin(applying: DatabaseTransaction, nodeId: number, key: number): AppliedOrigin {
+		const first = appliedOriginsByTransaction.get(applying);
+		for (let origin = first; origin; origin = origin.next)
+			if (origin.key === key && origin.nodeId === nodeId) return origin;
+		const origin: AppliedOrigin = {
+			nodeId,
+			key,
+			above: !mayHaveLoggedMessage(auditStore, nodeId, key),
+			raised: false,
+			next: first,
+		};
+		appliedOriginsByTransaction.set(applying, origin);
+		return origin;
 	}
 
 	/**
@@ -16731,7 +16742,7 @@ export function makeTable(options): TableResourceClass {
 		// an unnamed origin's entries sit in `local` under minted keys, never at its received key
 		if (!auditStore.logById(nodeId) || nodeId === getThisNodeId(auditStore)) return false;
 		if (unvouched && !auditStore.abortMarkedHistory) return false;
-		if (unvouched && aboveAppliedKey(applying, nodeId, txnLogKey)) return false;
+		if (unvouched && appliedOrigin(applying, nodeId, txnLogKey).above) return false;
 		const originKey = `${nodeId}:${txnLogKey}`;
 		let byOriginKey = loggedMessagesByTransaction.get(applying);
 		if (!byOriginKey) loggedMessagesByTransaction.set(applying, (byOriginKey = new Map()));
