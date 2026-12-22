@@ -190,10 +190,16 @@ describe('send-side skips (harper#4819)', function () {
 		});
 
 		it('tells a failover proxy session from a direct one', () => {
-			assert.equal(servesFailoverProxy({ configuredNodeName: 'a', nodeSubscriptions: [{ name: 'b' }] }), true);
-			assert.equal(servesFailoverProxy({ configuredNodeName: 'a', nodeSubscriptions: [{ name: 'a' }] }), false);
-			assert.equal(servesFailoverProxy({ nodeSubscriptions: [{ name: 'b' }] }), false);
-			assert.equal(servesFailoverProxy(undefined), false);
+			const rows = { b: 'wss://b:9933', stale: 'wss://a:9933' };
+			const rowUrl = (name) => rows[name];
+			const dialed = { url: 'wss://a:9933', configuredNodeName: 'a' };
+			assert.equal(servesFailoverProxy({ ...dialed, nodeSubscriptions: [{ name: 'b' }] }, rowUrl), true);
+			assert.equal(servesFailoverProxy({ ...dialed, nodeSubscriptions: [{ name: 'a' }] }, rowUrl), false);
+			// a stale name of the dialed node, or one with no address of its own, is not another member
+			assert.equal(servesFailoverProxy({ ...dialed, nodeSubscriptions: [{ name: 'stale' }] }, rowUrl), false);
+			assert.equal(servesFailoverProxy({ ...dialed, nodeSubscriptions: [{ name: 'unknown' }] }, rowUrl), false);
+			assert.equal(servesFailoverProxy({ nodeSubscriptions: [{ name: 'b' }] }, rowUrl), false);
+			assert.equal(servesFailoverProxy(undefined, rowUrl), false);
 		});
 	});
 
@@ -212,11 +218,11 @@ describe('send-side skips (harper#4819)', function () {
 			const status = new Float64Array(64);
 			assert.equal(readSkipCounters(status), undefined);
 			status[skipCounterPosition('origin')] = 12;
-			status[skipCounterPosition('own-origin')] = 3;
-			assert.deepEqual(readSkipCounters(status), { 'origin': 12, 'own-origin': 3 });
+			status[skipCounterPosition('uncovered-own-write')] = 3;
+			assert.deepEqual(readSkipCounters(status), { 'origin': 12, 'uncovered-own-write': 3 });
 			const socket = {};
 			applySharedStatus(socket, status);
-			assert.deepEqual(socket.skippedRecords, { 'origin': 12, 'own-origin': 3 });
+			assert.deepEqual(socket.skippedRecords, { 'origin': 12, 'uncovered-own-write': 3 });
 		});
 
 		it('occupy one distinct slot per reason', () => {
@@ -340,7 +346,7 @@ describe('send-side skips (harper#4819)', function () {
 				() => rows(socket).includes('first') && rows(socket).includes('second'),
 				'writes made here reach the peer despite the stale exclusion'
 			);
-			assert.equal(skipCounters()?.['own-origin'], undefined);
+			assert.equal(skipCounters()?.['uncovered-own-write'], undefined);
 		});
 
 		it('loses nothing across a reconnect that resumes from the cursor the peer persisted', async () => {
@@ -430,7 +436,11 @@ describe('send-side skips (harper#4819)', function () {
 				const socket = await subscribe([peer, server.hostname], floorStart, failedNode);
 				await delay(1000);
 				assert.deepEqual(rows(socket), [], 'this node’s writes stay off the proxy');
-				assert.equal(skipCounters()?.['own-origin'], undefined, 'a proxy’s exclusion is not an own-origin skip');
+				assert.equal(
+					skipCounters()?.['uncovered-own-write'],
+					undefined,
+					'a proxy’s exclusion is not an own-origin skip'
+				);
 			} finally {
 				await getHDBNodeTable().delete(failedNode);
 			}
@@ -442,15 +452,21 @@ describe('send-side skips (harper#4819)', function () {
 			sockets.push(socket);
 			const connection = new EventEmitter();
 			connection.socket = socket;
-			// dialed under the relay's name for the data of a node that went down
+			// dialed under the relay's name for the data of a node that went down, which has an address of its own
+			connection.url = 'wss://failover-relay.test:9933';
 			connection.configuredNodeName = relay;
 			connection.nodeSubscriptions = [{ name: 'failed-node', replicateByDefault: true }];
 			connection.exclusionOrigins = [relay];
-			replicateOverWS(socket, { connection }, { name: relay, replicates: true });
-			socket.emit('message', encode([NODE_NAME, relay, database, [], buildLocalCapabilities(90_000, false, true)]));
-			await until(() => socket.sent.some((frame) => frame[0] === SUBSCRIPTION_REQUEST), 'subscription request');
-			const [, , excluded] = socket.sent.find((frame) => frame[0] === SUBSCRIPTION_REQUEST);
-			assert.ok(excluded.includes(relay), `the relay must stay excluded: ${excluded}`);
+			await getHDBNodeTable().put('failed-node', { name: 'failed-node', url: 'wss://failed-node.test:9933' });
+			try {
+				replicateOverWS(socket, { connection }, { name: relay, replicates: true });
+				socket.emit('message', encode([NODE_NAME, relay, database, [], buildLocalCapabilities(90_000, false, true)]));
+				await until(() => socket.sent.some((frame) => frame[0] === SUBSCRIPTION_REQUEST), 'subscription request');
+				const [, , excluded] = socket.sent.find((frame) => frame[0] === SUBSCRIPTION_REQUEST);
+				assert.ok(excluded.includes(relay), `the relay must stay excluded: ${excluded}`);
+			} finally {
+				await getHDBNodeTable().delete('failed-node');
+			}
 		});
 
 		it('never advances the cursor over a listing-only subscription that leaves this node out without counting it', async () => {
@@ -462,9 +478,10 @@ describe('send-side skips (harper#4819)', function () {
 			// (LMDB) sender walks this node's writes and skips them, and then the skips that advance the cursor show.
 			if (socket.sent.some((frame) => frame[0] === SEQUENCE_ID_UPDATE))
 				assert.ok(
-					skipCounters()?.['own-origin'] >= 2,
-					`own-origin skips must be counted: ${JSON.stringify(skipCounters())}`
+					skipCounters()?.['uncovered-own-write'] >= 2,
+					`uncovered-own-write skips must be counted: ${JSON.stringify(skipCounters())}`
 				);
+			else assert.equal(skipCounters()?.['uncovered-own-write'], undefined, 'nothing walked, nothing skipped');
 		});
 	});
 });

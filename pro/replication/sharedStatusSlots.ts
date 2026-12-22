@@ -71,8 +71,15 @@ export const CONFIRMATION_MARKERS_UNSUPPORTED = 1;
 export const CONFIRMATION_MARKERS_SUPPORTED = 2;
 export const RECORD_LOCK_HOMES_DIGEST_CHANGES_POSITION = allocate();
 // Records the send loop skipped for this peer, one count per reason (sendSkips.ts, harper#4819). Append-only, as
-// FIRE_MECHANISMS. `own-origin` is a write made on this node skipped because the peer's subscription does not cover it.
-export const SKIP_REASONS = ['local-only', 'capability', 'table', 'origin', 'residency', 'own-origin'] as const;
+// FIRE_MECHANISMS. `uncovered-own-write` is a write made on this node skipped because the peer's subscription does not cover it.
+export const SKIP_REASONS = [
+	'local-only',
+	'capability',
+	'table',
+	'origin',
+	'residency',
+	'uncovered-own-write',
+] as const;
 export const SKIPPED_RECORD_COUNT_BASE_POSITION = allocate(SKIP_REASONS.length);
 
 export const REPLICATION_SHARED_STATUS_SLOTS = 64;

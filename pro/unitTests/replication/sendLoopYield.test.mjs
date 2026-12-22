@@ -224,9 +224,9 @@ describe('replication sender yield budget on the main-thread fallback', function
 	it('counts each skip by reason and reports skipped writes made on this node (harper#4819)', () => {
 		sender.state.skipStatus = new Float64Array(64);
 		sender.skipAuditRecord('origin');
-		sender.skipAuditRecord('own-origin');
-		sender.skipAuditRecord('own-origin');
-		assert.deepEqual(sendSkips.readSkipCounters(sender.state.skipStatus), { 'origin': 1, 'own-origin': 2 });
+		sender.skipAuditRecord('uncovered-own-write');
+		sender.skipAuditRecord('uncovered-own-write');
+		assert.deepEqual(sendSkips.readSkipCounters(sender.state.skipStatus), { 'origin': 1, 'uncovered-own-write': 2 });
 		assert.equal(sender.state.ownOriginWarnings, 2);
 	});
 

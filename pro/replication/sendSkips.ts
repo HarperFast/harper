@@ -64,12 +64,10 @@ export class WalkedCursor {
 	walked = 0;
 	held = false;
 	private passKey = 0;
-	private passMax = 0;
 	private atPassStart = 0;
 
 	startPass(): void {
 		this.passKey = 0;
-		this.passMax = 0;
 		this.atPassStart = this.walked;
 	}
 
@@ -78,7 +76,6 @@ export class WalkedCursor {
 			if (keyOrdered && this.passKey > this.walked) this.walked = this.passKey;
 			this.passKey = key;
 		}
-		if (key > this.passMax) this.passMax = key;
 	}
 
 	endPass(clean: boolean): void {
@@ -86,8 +83,8 @@ export class WalkedCursor {
 			this.walked = this.atPassStart;
 			return;
 		}
-		if (this.passMax > this.walked) this.walked = this.passMax;
-		if (this.passMax > 0) this.held = false;
+		if (this.passKey > this.walked) this.walked = this.passKey;
+		if (this.passKey > 0) this.held = false;
 	}
 
 	dropRange(): void {
@@ -141,12 +138,18 @@ function hostOf(url: string | undefined): string | undefined {
 	}
 }
 
-/** An outbound session dialed under one node's name to subscribe to another's data: a failover proxy. */
+/**
+ * An outbound session dialed under one node's name to subscribe to another member's data: a failover proxy. The member
+ * must have an address of its own, so a session whose subscription names a stale name of the dialed node is not one.
+ */
 export function servesFailoverProxy(
-	connection: { configuredNodeName?: string; nodeSubscriptions?: Array<{ name?: string }> } | undefined
+	connection: { url?: string; configuredNodeName?: string; nodeSubscriptions?: Array<{ name?: string }> } | undefined,
+	urlOf: (name: string) => string | undefined
 ): boolean {
 	const subscribed = connection?.nodeSubscriptions?.[0]?.name;
-	return !!connection?.configuredNodeName && !!subscribed && subscribed !== connection.configuredNodeName;
+	if (!connection?.configuredNodeName || !subscribed || subscribed === connection.configuredNodeName) return false;
+	const subscribedHost = hostOf(urlOf(subscribed));
+	return !!subscribedHost && subscribedHost !== hostOf(connection.url);
 }
 
 /**

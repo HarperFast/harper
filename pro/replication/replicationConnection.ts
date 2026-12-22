@@ -6599,7 +6599,7 @@ export function replicateOverWS(
 	const excludesConnectedNode = (nodeName: string) =>
 		nodeName !== getThisNodeName() &&
 		(nodeName === remoteNodeName || nodeName === announcedRemoteNodeName) &&
-		!servesFailoverProxy(options.connection);
+		!servesFailoverProxy(options.connection, nodeRowUrl);
 	let residencyIdentityBound = false;
 	const configuredPeerName = options.connection?.tentativeNode
 		? undefined
@@ -11157,7 +11157,7 @@ export function replicateOverWS(
 										!ownLogRangeFailed &&
 										!restrictedSendingOrigins &&
 										subscribesOwnData
-										? 'own-origin'
+										? 'uncovered-own-write'
 										: 'origin'
 								);
 							}
@@ -11281,7 +11281,7 @@ export function replicateOverWS(
 								logger.trace?.(connectionId, 'skipping audit record', auditRecord.recordId, reason);
 								const status = getSharedStatus();
 								if (status) status[skipCounterPosition(reason)]++;
-								if (reason === 'own-origin') warnOwnOriginSkip();
+								if (reason === 'uncovered-own-write') warnOwnOriginSkip();
 								if (!skippedMessageSequenceUpdateTimer) {
 									skippedMessageSequenceUpdateTimer = setTimeout(() => {
 										skippedMessageSequenceUpdateTimer = undefined;

@@ -250,14 +250,14 @@ A peer can refuse a connection as a matter of policy rather than because of a fa
 
 A `database_sockets` entry has a `skippedRecords` object once this node has skipped records it sends that peer on that database, counted by reason. The field is absent while nothing has been skipped. The sending node reports it, so run `cluster_status` on the node the data comes from. A skipped record still advances the peer's resume point the same way a sent one does, which is why the peer's `lastReceivedRemoteTime` stays current. If the peer is current but missing data while the sender's counts grow, the sender is skipping records for it:
 
-| Reason       | Records skipped                                                                                                       |
-| ------------ | --------------------------------------------------------------------------------------------------------------------- |
-| `local-only` | Records that stay on this node by design                                                                              |
-| `capability` | Control entries the peer has not said it supports                                                                     |
-| `table`      | Records of a table that does not replicate, or that the peer's subscription does not include                          |
-| `origin`     | Records that originated on another node the peer receives directly, or that fall outside its subscription's range     |
-| `residency`  | Records of a sharded table that the peer does not hold                                                                |
-| `own-origin` | Writes made on this node that the peer's subscription does not cover. This node also logs a warning; check node names |
+| Reason                | Records skipped                                                                                                       |
+| --------------------- | --------------------------------------------------------------------------------------------------------------------- |
+| `local-only`          | Records that stay on this node by design                                                                              |
+| `capability`          | Control entries the peer has not said it supports                                                                     |
+| `table`               | Records of a table that does not replicate, or that the peer's subscription does not include                          |
+| `origin`              | Records that originated on another node the peer receives directly, or that fall outside its subscription's range     |
+| `residency`           | Records of a sharded table that the peer does not hold                                                                |
+| `uncovered-own-write` | Writes made on this node that the peer's subscription does not cover. This node also logs a warning; check node names |
 
 Counts reset when the node restarts or the peer is removed from the cluster.
 
