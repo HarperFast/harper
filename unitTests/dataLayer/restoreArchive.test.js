@@ -52,6 +52,7 @@ const {
 	validateRestoreBackup,
 } = require('#src/dataLayer/rocksdbBackup');
 const {
+	releaseUnclaimedStaging,
 	restoreArchiveOffline,
 	restoreBackupFromUpload,
 	resumeArchiveRestoreOffline,
@@ -2462,6 +2463,28 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 				}
 			}
 			assert.deepStrictEqual(await snapshot(loadedItems(fixture.name)), fixture.live);
+		});
+
+		it('removes the staging of a job that will not run while an LMDB file sits beside the database', async function () {
+			const fixture = await seededDatabase();
+			const lmdb = `${fixture.dir}.mdb`;
+			let queued;
+			await restoreBackupFromUpload(
+				{ ...SU, operation: 'restore_backup', database: fixture.name, payload: Readable.from([fixture.archive]) },
+				async (json) => {
+					queued = json;
+					return { message: 'Starting job with id never-started', job_id: 'never-started' };
+				}
+			);
+			assert.notDeepStrictEqual(stagingLeft(fixture.name), [], 'precondition: the archive is staged');
+			writeFileSync(lmdb, 'an LMDB environment');
+			try {
+				await releaseUnclaimedStaging(queued, queued.staging_id);
+				assert.deepStrictEqual(stagingLeft(fixture.name), []);
+				assert.strictEqual(readFileSync(lmdb, 'utf8'), 'an LMDB environment');
+			} finally {
+				rmSync(lmdb, { force: true });
+			}
 		});
 
 		it('refuses a database in the legacy LMDB layout, a directory of per-table files, online and offline', async function () {

@@ -332,7 +332,7 @@ export async function restoreBackupFromUpload(
 export async function releaseUnclaimedStaging(request: any, stagingId: string): Promise<void> {
 	// an archive restore takes no target_database
 	const databaseName = getDatabaseName(request);
-	const databaseDir = restoreTargetDir(databaseName, databaseName);
+	const databaseDir = restoreTargetDir(databaseName, databaseName, { archiveJob: true });
 	const stagingDir = stagingDirFor(databaseDir, stagingId);
 	if (receiptHoldsStaging(stagingDir)) return;
 	await removeStagingArea(
