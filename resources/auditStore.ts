@@ -1975,6 +1975,11 @@ export function establishAbortMarkedHistory(auditStore: any): void {
 	}
 }
 
+// Node id 0 is a peer like any other: only an unnamed origin falls back to `local`
+function historyLogName(auditStore: any, nodeId: number | undefined): string {
+	return ((nodeId !== undefined && auditStore.logById(nodeId)) || auditStore.log).name;
+}
+
 /**
  * Whether every batch a committed reader can return from the log holding `nodeId`'s entries was written
  * with abort markers on: the files that predate this process have been purged. Rechecked at most once a
@@ -1983,7 +1988,7 @@ export function establishAbortMarkedHistory(auditStore: any): void {
 export function auditHistoryAbortMarked(auditStore: any, nodeId: number | undefined): boolean {
 	const history = auditStore?.abortMarkedHistory;
 	if (!history) return false;
-	const name: string = ((nodeId !== undefined && auditStore.logById(nodeId)) || auditStore.log).name;
+	const name = historyLogName(auditStore, nodeId);
 	const sequence = history.baseline.get(name);
 	if (sequence === undefined) return true;
 	const now = performance.now();
@@ -2017,7 +2022,7 @@ export function abortMarkedFrom(
 	if (auditHistoryAbortMarked(auditStore, nodeId)) return undefined;
 	const history = auditStore?.abortMarkedHistory;
 	if (!history) return null;
-	return history.from?.get(((nodeId && auditStore.logById(nodeId)) || auditStore.log).name) ?? null;
+	return history.from?.get(historyLogName(auditStore, nodeId)) ?? null;
 }
 
 export function endsAfter(

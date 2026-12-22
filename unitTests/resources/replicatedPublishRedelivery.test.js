@@ -11,6 +11,7 @@ const {
 	establishAbortMarkedHistory,
 	endsAfter,
 	forgetAbortMarkedHistoryForTests,
+	abortMarkedFrom,
 } = require('#src/resources/auditStore');
 const { mkdtempSync, rmSync } = require('node:fs');
 const { tmpdir } = require('node:os');
@@ -750,6 +751,29 @@ describe('Re-delivered replicated publishes', function () {
 			db?.close();
 			rmSync(path, { recursive: true, force: true });
 		}
+	});
+
+	it('bounds a peer with node id 0 by its own log, not the local one', () => {
+		const store = {
+			log: { name: 'local' },
+			logById: (id) => (id === 0 ? { name: 'peer-zero' } : undefined),
+			abortMarkedHistory: {
+				baseline: new Map([
+					['peer-zero', 2],
+					['local', 9],
+				]),
+				from: new Map([
+					['peer-zero', { sequence: 2, offset: 100 }],
+					['local', { sequence: 9, offset: 5 }],
+				]),
+				recheckAt: new Map([
+					['peer-zero', Infinity],
+					['local', Infinity],
+				]),
+			},
+		};
+		assert.deepEqual(abortMarkedFrom(store, 0), { sequence: 2, offset: 100 });
+		assert.deepEqual(abortMarkedFrom(store, undefined), { sequence: 9, offset: 5 });
 	});
 
 	it('delivers a re-delivered publish to a table without an audit log once', async () => {
