@@ -1,8 +1,8 @@
 'use strict';
 
 // Preloaded (--require) into a real restore child. Just before it announces the purge, it takes read
-// permission off the directory the parent publishes its restoring marker into: creating and renaming
-// entries there still works, but flushing the directory, which opens it for reading, fails.
+// permission off the marker's directory: renaming an entry into it still works, but flushing it, which
+// opens it for reading, fails.
 const { chmodSync } = require('node:fs');
 
 if (process.env.HARPER_RESTORE_CHILD_SPEC && process.send) {

@@ -1406,7 +1406,6 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 		}
 
 		it('keeps its record and staging when a resume stops before replacing anything, so it can be resumed again', async function () {
-			// the fault is a directory the test process cannot read, which neither Windows nor root can make
 			if (process.platform === 'win32' || process.getuid?.() === 0) this.skip();
 			const fixture = await seededDatabase();
 			const jobId = await claimThenDie(fixture);
@@ -1421,23 +1420,26 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 				job.message
 			);
 
-			// the child announces the purge, the parent's marker lands, and the flush of its directory fails, so
-			// the runner kills the child without letting it proceed
 			const markerDir = dirname(restoringMarkerPath(fixture.dir));
 			const mode = statSync(markerDir).mode & 0o777;
+			const [blobRoot] = getBlobPathsForDatabaseName(fixture.name);
+			const engine = statSync(fixture.dir).ino;
+			const blobs = statSync(blobRoot).ino;
+			const preload = require.resolve('./fixtures/unflushableMarkerRestoreChild.cjs');
+			const channel = require('node:diagnostics_channel');
+			let markerLanded = false;
 			// readable again once the child is gone, before the runner hears of it: only the marker's flush fails
-			const restoreMode = () => require('node:fs').chmodSync(markerDir, mode);
-			const onChild = ({ process: child }) => child.once('exit', restoreMode);
-			require('node:diagnostics_channel').subscribe('child_process', onChild);
+			const onChild = ({ process: child }) =>
+				child.once('exit', () => {
+					require('node:fs').chmodSync(markerDir, mode);
+					markerLanded ||= restoreMarkerPresent(fixture.dir);
+				});
 			const savedExecArgv = process.execArgv;
-			process.execArgv = [
-				...savedExecArgv,
-				'--require',
-				require.resolve('./fixtures/unflushableMarkerRestoreChild.cjs'),
-			];
-			process.env.HARPER_UNFLUSHABLE_MARKER_DIR = markerDir;
 			const refusal = 'Could not mark the target before apply-and-prove destroyed it';
 			try {
+				channel.subscribe('child_process', onChild);
+				process.execArgv = [...savedExecArgv, '--require', preload];
+				process.env.HARPER_UNFLUSHABLE_MARKER_DIR = markerDir;
 				await assert.rejects(requestRestore(fixture.name, { resume: true }), (error) => {
 					assert.strictEqual(error.statusCode, 500);
 					assert.ok(
@@ -1452,11 +1454,14 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 					return true;
 				});
 			} finally {
+				channel.unsubscribe('child_process', onChild);
 				process.execArgv = savedExecArgv;
 				delete process.env.HARPER_UNFLUSHABLE_MARKER_DIR;
-				require('node:diagnostics_channel').unsubscribe('child_process', onChild);
-				restoreMode();
+				require('node:fs').chmodSync(markerDir, mode);
 			}
+			assert.strictEqual(markerLanded, true, 'the marker was in place when the child was killed');
+			assert.strictEqual(statSync(fixture.dir).ino, engine, 'the database directory was not moved aside');
+			assert.strictEqual(statSync(blobRoot).ino, blobs);
 
 			const kept = receiptOf(fixture.dir);
 			assert.deepStrictEqual(
