@@ -3468,7 +3468,7 @@ export function makeTable(options): TableResourceClass {
 		 * source of data (or source of truth) is provided here in the Resource argument. Additional options
 		 * can be provided to indicate how the caching should be handled.
 		 * @param source
-		 * @param options
+		 * @param options Caching options (`expiration`, `eviction`, `scanInterval`, `timeout` in seconds: default 30, 0 for no limit)
 		 * @returns
 		 */
 		// #section: resource-registry
@@ -3492,7 +3492,7 @@ export function makeTable(options): TableResourceClass {
 					throw new Error('Can not have multiple sources');
 				}
 				this.source = source;
-				sourceTimeouts.set(source, timeoutMs);
+				if (options?.timeout !== undefined || !sourceTimeouts.has(source)) sourceTimeouts.set(source, timeoutMs);
 			}
 			hasSourceGet = hasSourceGet || (source.get && (!source.get.reliesOnPrototype || source.prototype.get));
 			sourceLoad = sourceLoad || source.load;
@@ -13332,8 +13332,7 @@ export function makeTable(options): TableResourceClass {
 	const defaultGetResidency = TableResource.getResidency;
 	const throttledCallToSource = throttle(
 		async (source, id, sourceContext, existingEntry, fill: SourceFill) => {
-			// a call queued past its fill's deadline has no request left to answer; the queue can dispatch it before
-			// the deadline's timer runs
+			// the queue can dispatch a call before the deadline's timer runs
 			if (fill.expired || (fill.deadline !== undefined && performance.now() >= fill.deadline))
 				throw DROPPED_SOURCE_CALL;
 			// call the data source if it exists and will fulfill our request for data
@@ -15716,7 +15715,6 @@ export function makeTable(options): TableResourceClass {
 						}
 					}
 				: undefined;
-			// without a deadline, a fill that outlives its tenure lets the next request have the key
 			tenure = setTimeout(expireFill ?? releaseFill, deadline || sourceFillLockTimeout);
 			tenure.unref?.();
 			try {
@@ -15921,7 +15919,6 @@ export function makeTable(options): TableResourceClass {
 						entryMap.set(updatedRecord, resolvedEntry);
 					}
 					const resolveDuration = performance.now() - start;
-					// an answer past the deadline is the deadline's, even if its timer has not run yet
 					if (deadline && resolveDuration >= deadline) expireFill(true);
 					if (!settled) {
 						try {
@@ -15941,6 +15938,8 @@ export function makeTable(options): TableResourceClass {
 				} catch (error) {
 					if (error === DROPPED_SOURCE_CALL || (deadline && performance.now() - start >= deadline)) expireFill(true);
 					if (settled) {
+						if (error !== DROPPED_SOURCE_CALL)
+							logger.warn?.(`Source fill for ${tableName} failed after timing out`, error);
 						sourceContext.transaction.abort();
 						return;
 					}
@@ -15954,7 +15953,8 @@ export function makeTable(options): TableResourceClass {
 						const annotate = !(annotatedBy && (annotatedBy.table !== TableResource || annotatedBy.start > start));
 						// Not a thrown Response: REST serves it as the response, reading its body once and merging into its headers.
 						if (utilTypes.isNativeError(error)) {
-							if (presetNoCacheStore || sourceContext.noCacheStore) unsharedFailures.set(error, performance.now());
+							if (presetNoCacheStore || sourceContext.noCacheStore || context?.signal?.aborted)
+								unsharedFailures.set(error, performance.now());
 							else if (TableResource.getResource !== unavailableResource && !(unsharedFailures.get(error) >= start)) {
 								fill.failure = error;
 							}
@@ -16217,7 +16217,7 @@ export function makeTable(options): TableResourceClass {
 	function appendRecordContext(error: unknown, id: Id): void {
 		try {
 			appendErrorContext(error, ` while resolving record ${id} for ${tableName}`);
-		} catch {} // a key that cannot be stringified leaves the message as it is
+		} catch {}
 	}
 	function staleOnError(
 		error: any,

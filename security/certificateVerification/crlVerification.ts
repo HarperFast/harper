@@ -49,8 +49,8 @@ let certCacheTable: ReturnType<typeof getSharedCertificateCacheTable>;
 function getCertificateCacheTable() {
 	if (!certCacheTable) {
 		certCacheTable = getSharedCertificateCacheTable();
-		// Configure the caching source using the shared CertificateVerificationSource class
-		(certCacheTable as any).sourcedFrom(CertificateVerificationSource);
+		// Configure the caching source using the shared CertificateVerificationSource class; CRL/OCSP sources enforce their own timeouts
+		(certCacheTable as any).sourcedFrom(CertificateVerificationSource, { timeout: 0 });
 	}
 	return certCacheTable;
 }
@@ -134,8 +134,8 @@ let revokedCertificateTable: ReturnType<typeof declareRevokedCertificatesTable>;
 function getCRLCacheTable() {
 	if (!crlCacheTable) {
 		crlCacheTable = declareCRLCacheTable();
-		// Configure the caching source
-		(crlCacheTable as any).sourcedFrom(CertificateRevocationListSource);
+		// Configure the caching source; downloadAndParseCRLOnce enforces crl.timeout itself
+		(crlCacheTable as any).sourcedFrom(CertificateRevocationListSource, { timeout: 0 });
 	}
 	return crlCacheTable;
 }

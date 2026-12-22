@@ -45,8 +45,10 @@ suite('sourcedFrom origin failures over REST', (ctx: ContextWithHarper) => {
 		try {
 			await teardownHarper(ctx);
 		} finally {
-			origin.closeAllConnections();
-			await new Promise((closed) => origin.close(closed));
+			if (origin) {
+				origin.closeAllConnections();
+				await new Promise((closed) => origin.close(closed));
+			}
 		}
 	});
 
