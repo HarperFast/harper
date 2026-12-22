@@ -104,6 +104,8 @@ suite(
 			strictEqual(byToken.status, 401, `the earlier user's operation token: ${byToken.text}`);
 			const byCookie = await userInfoWithCookie(cookie);
 			strictEqual(byCookie.status, 401, `the earlier user's session cookie: ${byCookie.text}`);
+			const replaced = await operation({ operation: 'login', username: USERNAME, password }, { Cookie: cookie });
+			strictEqual(replaced.status, 200, `a login carrying the earlier user's cookie: ${replaced.text}`);
 			const byLoginToken = await operation({ operation: 'login', token: login });
 			strictEqual(byLoginToken.status, 401, `the earlier user's login token: ${byLoginToken.text}`);
 			const refreshed = await operation({ operation: 'refresh_operation_token', refresh_token });

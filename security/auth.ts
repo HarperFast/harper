@@ -524,12 +524,12 @@ export async function authentication(request, nextHandler) {
 				// or should this be cached in the session?
 				const sessionUser = await server.getUser(session.user, null, request);
 				if (signedInBeforeUser(session, sessionUser)) {
-					// so no write later in this request carries the earlier user forward
+					// an earlier user's session is no credential, so `login` can replace it, and no later write in this
+					// request carries that user forward
 					sessionRefused = true;
 					clearSessionValues(request.session);
-					throw credentialRejectionError(AUTHENTICATION_ERROR_MSGS.GENERIC_AUTH_FAIL, HTTP_STATUS_CODES.UNAUTHORIZED);
-				}
-				request.user = sessionUser;
+					if (LOG_AUTH_FAILED) authAuditLog(request, sessionId, session.user, AUTH_AUDIT_STATUS.FAILURE, 'Session');
+				} else request.user = sessionUser;
 			} catch (error) {
 				if (LOG_AUTH_FAILED) authAuditLog(request, sessionId, session.user, AUTH_AUDIT_STATUS.FAILURE, 'Session');
 				const failureResponse = settleAuthFailure(request, error, 'Session');
@@ -775,7 +775,8 @@ function updateSession(this: SessionState, updatedSession) {
 	)
 		delete updatedSession.user;
 	const storedUser = this.storedSession?.user ?? null;
-	const storedAt = storedUser === null ? undefined : storedSignInTime(this.storedSession);
+	const storedAt =
+		storedUser !== null && updatedSession.user === storedUser ? storedSignInTime(this.storedSession) : undefined;
 	if (updatedSession.user != null)
 		updatedSession.signedInAt = signInTimeOf(storedUser, storedAt, updatedSession, signingIn, request.user);
 	const signInChanged =
