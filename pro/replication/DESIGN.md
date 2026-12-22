@@ -42,7 +42,7 @@ Real-time, peer-to-peer replication of table data across cluster nodes via persi
 
 A persistent connection to one remote node. Owns the WebSocket lifecycle, reconnection (initial delay `INITIAL_RETRY_TIME`), latency tracking, and per-subscription state. **Inspect this when debugging connection drops or auth failures.**
 
-### `replicateOverWS(ws, options, authorization, mode?)` (`replicationConnection.ts`)
+### `replicateOverWS(ws, options, authorization, mode?, identifyPeer?)` (`replicationConnection.ts`)
 
 The protocol decoder. Reads incoming binary commands — each is a top-level named const in the same file:
 
