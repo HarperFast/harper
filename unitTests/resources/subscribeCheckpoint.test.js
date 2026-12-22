@@ -16,6 +16,7 @@ const {
 	positionBefore,
 	readCopyBounds,
 	readOriginStateEpoch,
+	receivedCopiesMark,
 	resolveMembership,
 	sameCertifiedFloors,
 	validateCheckpoint,
@@ -1013,6 +1014,48 @@ describe('Per-origin subscription checkpoints (harper-pro#922 items 3–4)', fun
 			await writeCopyBounds(rootStore, 9, { release: [[]] });
 			assert.strictEqual(row(9), undefined);
 			assert.strictEqual(await writeCopyBounds(rootStore, 7, { raise: new Map([[6, 1]]) }), true);
+		});
+
+		it('records a pass as the latest received in the commit that reserves it, and keeps it once the pass settles', async () => {
+			const T = tableInOwnDatabase();
+			const rootStore = T.primaryStore.rootStore;
+			const mark = () => receivedCopiesMark(T.dbisDB);
+			const none = mark();
+			assert.ok(typeof none === 'string' && none.length > 0, 'a database that received nothing has a mark of its own');
+			const reserve = (peer, pass, begins = pass) =>
+				writeCopyBounds(rootStore, peer, { raise: new Map([[3, 500]]), at: ['reserved', pass], fence: 400, begins });
+			assert.strictEqual(await reserve(7, 'pass-1'), true);
+			const first = mark();
+			assert.notStrictEqual(first, none);
+			// the pass's later commits name no beginning, and one that repeats it changes nothing
+			assert.strictEqual(await reserve(7, 'pass-1'), false);
+			await writeCopyBounds(rootStore, 7, { raise: new Map([[3, 900]]), at: ['reserved', 'pass-1'] });
+			assert.strictEqual(mark(), first);
+			// settled bounds and the fence stay as they were when a later pass brings older rows
+			await writeCopyBounds(rootStore, 7, { raise: new Map([[3, 500]]), release: [['reserved', 'pass-1']] });
+			assert.strictEqual(mark(), first, 'settling a pass keeps its mark');
+			const bounds = readCopyBounds(T.dbisDB);
+			assert.strictEqual(await reserve(7, 'pass-2'), true);
+			await writeCopyBounds(rootStore, 7, { raise: new Map([[3, 100]]), release: [['reserved', 'pass-2']] });
+			assert.deepStrictEqual(readCopyBounds(T.dbisDB), bounds, 'precondition: the bounds cannot tell the passes apart');
+			const second = mark();
+			assert.ok(second !== first && second !== none);
+			// passes beginning from two peers at once both commit, and leave a mark no earlier state held
+			assert.deepStrictEqual(await Promise.all([reserve(8, 'pass-3'), reserve(9, 'pass-4')]), [true, true]);
+			assert.ok(![none, first, second].includes(mark()));
+			const beforeRefusals = mark();
+			for (const invalid of ['', 5, null])
+				await assert.rejects(reserve(7, 'pass-5', invalid), /Invalid copy pass/, String(invalid));
+			const suspension = suspendDatabaseCommits([rootStore]);
+			try {
+				await assert.rejects(reserve(7, 'pass-6'));
+			} finally {
+				suspension.release();
+			}
+			assert.strictEqual(mark(), beforeRefusals);
+			// read as absent, a malformed row would equal the mark of a database that received nothing
+			T.dbisDB.putSync([Symbol.for('copyPass')], { pass: 7 });
+			assert.throws(mark, (error) => error.statusCode === 410);
 		});
 
 		describe('an origin two routes certify under different generations', () => {

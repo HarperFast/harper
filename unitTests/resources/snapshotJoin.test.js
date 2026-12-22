@@ -25,7 +25,12 @@ const {
 	SnapshotJoinRefused,
 } = require('#src/resources/auditStore');
 const { certifyOriginFloor } = require('#src/resources/originClosedFloor');
-const { positionBefore, captureCertifiedFloors } = require('#src/resources/subscriptionCheckpoint');
+const {
+	positionBefore,
+	captureCertifiedFloors,
+	receivedCopiesMark,
+	writeCopyBounds,
+} = require('#src/resources/subscriptionCheckpoint');
 
 const isRocksDB = process.env.HARPER_STORAGE_ENGINE !== 'lmdb';
 const SOURCE = 'join-source';
@@ -149,6 +154,7 @@ describe('Joining a cluster from a copy of another node’s database', function 
 			ownNodeId: copy.peerId + 1,
 			floor: copy.floor,
 			sourceGeneration: copy.generation,
+			sourceCopies: '-',
 		});
 		assert.deepStrictEqual(logNames(copy.name), [PEER, SOURCE]);
 		await stampDatabaseDirectory(copy.path, { carriesLog: true });
@@ -451,6 +457,27 @@ describe('Joining a cluster from a copy of another node’s database', function 
 		assert.deepStrictEqual({ ...Node.auditStore.rootStore.dbisDb.getSync(cursorKey) }, cursor);
 	});
 
+	it('keeps the mark of the base copies the copy holds, whatever this node receives afterwards', async () => {
+		const PASS = [Symbol.for('copyPass')];
+		const received = await sourceCopy({ prepare: (Node, dbis) => dbis.put(PASS, { pass: 'before-the-snapshot' }) });
+		const joined = await stampSnapshotJoin(received.path, identity());
+		assert.deepStrictEqual(await stampSnapshotJoin(received.path, identity()), joined);
+		await stampDatabaseDirectory(received.path, { carriesLog: true });
+		useNodeName(JOINER);
+		const Node = openTable(received.name);
+		const { rootStore } = Node.auditStore;
+		assert.strictEqual(joined.sourceCopies, receivedCopiesMark(rootStore.dbisDb));
+		// a pass this node receives rewrites the row it inherited, and the stamp still names the snapshot
+		await writeCopyBounds(rootStore, 1, { raise: new Map([[1, 5]]), at: ['reserved', 'own'], begins: 'own' });
+		assert.notStrictEqual(receivedCopiesMark(rootStore.dbisDb), joined.sourceCopies);
+		assert.strictEqual(readSnapshotJoin(Node.auditStore).sourceCopies, joined.sourceCopies);
+
+		const untouched = await sourceCopy();
+		const plain = await stampSnapshotJoin(untouched.path, identity());
+		assert.ok(typeof plain.sourceCopies === 'string' && plain.sourceCopies.length > 0);
+		assert.notStrictEqual(plain.sourceCopies, joined.sourceCopies);
+	});
+
 	describe('refuses, leaving the copy as it was', () => {
 		it('a copy with no origin-closed floor', async () => {
 			await refused(await sourceCopy({ floor: false }), {}, /no origin-closed floor/, true);
@@ -558,6 +585,10 @@ describe('Joining a cluster from a copy of another node’s database', function 
 			});
 			await refused(copy, { deadCopyReservations: [[1, 'other-pass']] }, /began a base copy/, true);
 			await refused(copy, { deadCopyReservations: [] }, /began a base copy/, true);
+		});
+		it('a record of the base copies the source received that cannot be read', async () => {
+			const copy = await sourceCopy({ prepare: (Node, dbis) => dbis.put([Symbol.for('copyPass')], { pass: 7 }) });
+			await refused(copy, {}, /unreadable record of the base copies/);
 		});
 		it('a base copy cursor from a source that did not say which copies were dead', async () => {
 			const copy = await sourceCopy({

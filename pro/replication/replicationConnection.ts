@@ -115,6 +115,8 @@ import {
 	COPY_BOUND_KEY,
 	type CopyBoundChange,
 	copyPassLockKey,
+	copyReservations,
+	receivedCopiesMark,
 	requesterHoldsOwnWrites,
 	generationsNamedFor,
 	originsHeldWhole,
@@ -938,6 +940,59 @@ export function logAnswerRefusal(state: {
 			return `this node holds rows of ${name} by copy that the requester's whole history does not reach`;
 	}
 	return undefined;
+}
+
+/**
+ * The mark a request to `sourceName` presents while this node's route to the source of its snapshot join still
+ * stands on the join start: nothing has arrived on it, so what this node holds of the source is the snapshot, and
+ * the source compares the base copy passes the snapshot holds with its own (`snapshotCopyGap`). A join stamped by a
+ * build that kept no mark presents an empty one, which matches nothing.
+ */
+export function snapshotCopiesToPresent(
+	joined: SnapshotJoin | undefined,
+	thisNodeName: string,
+	sourceName: string,
+	sourceId: number | undefined,
+	row: { seqId?: number } | undefined,
+	copyCursor: unknown
+): string | undefined {
+	if (copyCursor || joined?.node !== thisNodeName || joined.source !== sourceName || joined.sourceId !== sourceId)
+		return undefined;
+	if (!isValidFloor(joined.floor) || row?.seqId !== positionBefore(joined.floor)) return undefined;
+	return typeof joined.sourceCopies === 'string' ? joined.sourceCopies : '';
+}
+
+/**
+ * Why a requester resuming from a snapshot of this node's database cannot be replayed to, or undefined. `presented`
+ * is the mark of the base copy passes its snapshot holds; a pass this node began receiving since wrote rows with no
+ * log entry, which no replay from the snapshot's start delivers. Undefined without a mark: the request is not from a
+ * snapshot, and nothing is read.
+ */
+export function snapshotCopyGap(
+	presented: unknown,
+	recordsPasses: boolean,
+	readMark: () => string
+): string | undefined {
+	if (presented === undefined) return undefined;
+	if (!recordsPasses) return 'this node keeps no record of the base copies it receives';
+	let current: string;
+	try {
+		current = readMark();
+	} catch {
+		return 'its record of the base copies it received cannot be read';
+	}
+	return presented === current ? undefined : 'this node began receiving a base copy after that snapshot was taken';
+}
+
+/** Waits, up to `timeoutMs` or until `stop()`, while this database is receiving a base copy pass; resolves whether none is live. */
+export async function awaitNoLiveCopyPass(rootStore: any, timeoutMs: number, stop?: () => boolean): Promise<boolean> {
+	const live = () => copyReservations(rootStore).some((reservation) => reservation.live);
+	const deadline = performance.now() + timeoutMs;
+	while (live()) {
+		if (performance.now() >= deadline || stop?.()) return false;
+		await delay(COPY_PASS_POLL_MS);
+	}
+	return true;
 }
 
 interface CopyPassHold {
@@ -3741,6 +3796,9 @@ export function collectLastTxnTimes(seqEntries: Iterable<{ value: any }>): Map<a
 export const ORIGIN_CURSOR_OVERLAP_MS = 60_000;
 /** How long a node still cloning holds a peer's request for the proof that follows its restore. */
 const OWN_LOG_PROOF_WAIT_MS = Number(process.env.HARPER_TEST_OWN_LOG_PROOF_WAIT_MS) || 60_000;
+// How long a snapshot joiner owed a copy is held while this node is still receiving one, before it is asked to return.
+const COPY_PASS_SETTLE_WAIT_MS = Number(process.env.HARPER_TEST_COPY_PASS_SETTLE_WAIT_MS) || 60_000;
+const COPY_PASS_POLL_MS = 500;
 // Test-only: holds a peer's request for this node's log, so an inbound copy can start before it is answered.
 const LOG_ANSWER_DELAY_MS_FOR_TEST = Number(process.env.HARPER_TEST_LOG_ANSWER_DELAY_MS) || 0;
 
@@ -4814,7 +4872,7 @@ async function writeCopyBoundRows(
 
 /**
  * Reserves `bounds` for a pass in progress, and raises the peer's copy fence to `fence`, in one commit; resolves true
- * once a raised reservation or fence is committed.
+ * once a raised reservation or fence is committed. `begins` records the pass as the latest this database received.
  */
 export function persistMergedCopyBounds(
 	dbisDB: DbisStore | undefined,
@@ -4822,10 +4880,16 @@ export function persistMergedCopyBounds(
 	peerId = 0,
 	rootStore?: any,
 	pass: number | string = 0,
-	fence?: number
+	fence?: number,
+	begins = false
 ): Promise<boolean> {
-	if (!dbisDB?.put || (bounds.size === 0 && fence === undefined)) return Promise.resolve(false);
-	return writeCopyBoundRows(dbisDB, peerId, rootStore, { raise: validBounds(bounds), at: ['reserved', pass], fence });
+	if (!dbisDB?.put || (bounds.size === 0 && fence === undefined && !begins)) return Promise.resolve(false);
+	return writeCopyBoundRows(dbisDB, peerId, rootStore, {
+		raise: validBounds(bounds),
+		at: ['reserved', pass],
+		fence,
+		begins: begins ? String(pass) : undefined,
+	});
 }
 
 /**
@@ -8972,7 +9036,9 @@ export function replicateOverWS(
 						peerId,
 						store?.rootStore ?? (dbisDB as any).rootStore,
 						pass,
-						fence > 0 ? fence : undefined
+						fence > 0 ? fence : undefined,
+						// with the pass's first commit, which lands before any of its rows
+						!passOwnReservationWritten
 					);
 					if (advanced) logger.debug?.(connectionId, 'committed copy bounds for', databaseName, reserved);
 					if (pass !== copyPassToken || connectionSuperseded() || wsClosed) continue;
@@ -12170,6 +12236,7 @@ export function replicateOverWS(
 																getAuditFloor(auditStore)
 															));
 												const forceCopy = forceRetentionCopyForTest(databaseName);
+												const presentedCopies = ownSubscription?.snapshotCopies;
 												const coversRetained = (
 													oldest: number | undefined,
 													bounds: Map<string, number> | undefined,
@@ -12189,6 +12256,7 @@ export function replicateOverWS(
 													retentionGap &&
 													!otherGeneration &&
 													!forceCopy &&
+													presentedCopies === undefined &&
 													coversRetained(oldestRetainedTime, purgeBounds, trackedFrom)
 												) {
 													const legacyPeer = await probeLegacyCopy();
@@ -12202,14 +12270,43 @@ export function replicateOverWS(
 															boundsAfterProbe && getLogPurgeTrackedFrom(auditStore)
 														);
 												}
+												// read last: a pass that begins after this is one the requester follows as any peer does
+												const snapshotGap = snapshotCopyGap(presentedCopies, supportsCheckpointFloors(), () =>
+													receivedCopiesMark(getDatabaseStores().dbisDB)
+												);
 												const decision = retentionResumeDecision(
 													forceCopy,
-													otherGeneration,
+													otherGeneration || snapshotGap !== undefined,
 													retentionGap,
 													refusesCopies,
 													retainedForLegacyCopy
 												);
-												if (decision === 'replay-retained') {
+												if (snapshotGap !== undefined) {
+													const asked = `Peer ${remoteNodeName} requested replication of database ${databaseName} from its snapshot join, and ${snapshotGap}`;
+													if (decision === 'copy') {
+														// a copy walked now would miss the rows a live pass applies behind the walk
+														const settled = await awaitNoLiveCopyPass(
+															auditStore.rootStore,
+															COPY_PASS_SETTLE_WAIT_MS,
+															() => closed || wsClosed || connectionSuperseded()
+														);
+														if (closed || wsClosed || connectionSuperseded()) return;
+														if (!settled) {
+															logger.warn?.(
+																connectionId,
+																`${asked}, which it is still receiving; closing so the peer asks again once that copy has ended.`
+															);
+															wsClosed = true;
+															close(1013, 'Receiving a base copy');
+															return;
+														}
+														logger.warn?.(`${asked}; forcing a bounded base-copy resync.`);
+														currentSequenceId = 0;
+													} else if (shouldWarnUnvouchedReplay(databaseName, remoteNodeName, snapshotGap))
+														logger.warn?.(
+															`${asked}; it owns sharding slots this node cannot copy, so replay continues, and rows that copy wrote here may be missing there.`
+														);
+												} else if (decision === 'replay-retained') {
 													if (shouldWarnUnvouchedReplay(databaseName, remoteNodeName, 'retained before tracking'))
 														logger.warn?.(
 															`Peer ${remoteNodeName} requested replication of database ${databaseName} from ${new Date(currentSequenceId).toISOString()}, before ${new Date(trackedFrom).toISOString()} where this node began accounting for its transaction-log history; the retained log reaches back to that start and the peer cannot take an unverified copy, so replay continues from there.`
@@ -15402,6 +15499,23 @@ export function replicateOverWS(
 				);
 				loadPersistedCopyBounds(copyCursor);
 				mergeCopyBoundRecordInto(copiedVersionByOrigin, copyCursor?.maxCopiedVersionByOrigin);
+				let snapshotCopies: string | undefined;
+				if (connectedNode === node && typeof sequenceEntry?.seqId === 'number' && auditStore) {
+					let joined: SnapshotJoin | undefined;
+					try {
+						joined = readSnapshotJoin(auditStore);
+					} catch {
+						// an unreadable stamp names no join, so the route resumes as any other
+					}
+					snapshotCopies = snapshotCopiesToPresent(
+						joined,
+						getThisNodeName(),
+						node.name,
+						nodeId,
+						sequenceEntry,
+						copyCursor
+					);
+				}
 				const cloneAttempt = process.env.HARPER_CLONE_ATTEMPT;
 				const copyCompletion = cloneAttempt ? readDbisCursorSync(dbisDB, 'cloneCopyComplete', nodeId) : undefined;
 				if (!copyCursor && matchesCloneCopyCompletion(copyCompletion, cloneAttempt)) {
@@ -15850,6 +15964,8 @@ export function replicateOverWS(
 						!shardingProjection && { resumeAfter: ownLogResumeAfter }),
 					// carried on its own, so a copy the sender forces still honors it
 					...(startCutoff !== undefined && { startCutoff }),
+					// an older sender ignores it and replays from `startTime`
+					...(snapshotCopies !== undefined && { snapshotCopies }),
 					...(asksLogAnswer && {
 						noCursor: true,
 						wholeOrigins: wholeOriginsOrNone(auditStore, dbisDB),

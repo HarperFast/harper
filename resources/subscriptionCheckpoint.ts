@@ -28,6 +28,8 @@ export const ORIGIN_ID = Symbol.for('subscription-origin');
 const SEQ_KEY = Symbol.for('seq');
 export const COPY_BOUND_KEY = Symbol.for('copyBound');
 const COPY_FENCE_KEY = Symbol.for('copyFence');
+const COPY_PASS_KEY = Symbol.for('copyPass');
+const NO_COPIES_RECEIVED = '-';
 const EPOCH_BUFFER = 'origin-state-epoch';
 const epochWords = new WeakMap<object, Int32Array>();
 
@@ -182,6 +184,21 @@ export interface CopyBoundChange {
 	 * holds no complete log. Settling a pass never lowers it.
 	 */
 	fence?: number;
+	/** The pass this change begins, recorded as the latest this database received (`receivedCopiesMark`). */
+	begins?: string;
+}
+
+/**
+ * Names the base copy passes this database has begun receiving: the token of the latest, which no earlier state of
+ * the database held. A pass's rows carry no log entry, so a copy of this database holding another mark (a snapshot
+ * taken before the pass) lacks rows that no replay of this node's log delivers. A malformed row throws: read as
+ * absent, it would equal the mark of a database that received nothing.
+ */
+export function receivedCopiesMark(dbisDb: any): string {
+	const row = dbisDb.getSync([COPY_PASS_KEY]);
+	if (row === undefined) return NO_COPIES_RECEIVED;
+	if (typeof row?.pass !== 'string' || row.pass.length === 0) throw unreadableCopyBound();
+	return '+' + row.pass;
 }
 
 /**
@@ -193,7 +210,7 @@ export interface CopyBoundChange {
 export async function writeCopyBounds(
 	rootStore: any,
 	peerId: number,
-	{ raise, at = [], release = [], fence }: CopyBoundChange
+	{ raise, at = [], release = [], fence, begins }: CopyBoundChange
 ): Promise<boolean> {
 	const epoch = epochWord(rootStore);
 	if (!epoch) {
@@ -216,9 +233,12 @@ export async function writeCopyBounds(
 		}
 	}
 	if (fence !== undefined && !isCopyBound(fence)) throw new Error(`Invalid copy fence: ${fence}`);
+	if (begins !== undefined && !(typeof begins === 'string' && begins.length > 0))
+		throw new Error(`Invalid copy pass: ${begins}`);
 	const dbisDb = rootStore.dbisDb;
 	const rowKey = [COPY_BOUND_KEY, peerId, ...at];
 	const fenceKey = [COPY_FENCE_KEY, peerId];
+	const passKey = [COPY_PASS_KEY];
 	const plan = () => {
 		let row: { [originId: number]: number } | undefined;
 		if (raise && raise.size > 0) {
@@ -244,35 +264,44 @@ export async function writeCopyBounds(
 			if (existing !== undefined && !isCopyBound(existing?.fence)) throw unreadableCopyBound();
 			if (!(existing?.fence >= fence)) fenceRow = { fence };
 		}
-		return { row, removals, fenceRow };
+		const passRow = begins !== undefined && dbisDb.getSync(passKey)?.pass !== begins ? { pass: begins } : undefined;
+		return { row, removals, fenceRow, passRow };
 	};
 	let changed = false;
 	if (rootStore instanceof RocksDatabase) {
 		let committed = false;
-		try {
-			await dbisDb.withLock([COPY_BOUND_KEY, peerId], async () => {
-				const { row, removals, fenceRow } = plan();
-				if (row || removals.length > 0 || fenceRow) {
-					const transaction = new RocksTransaction(dbisDb.store);
+		const commit = async () => {
+			const { row, removals, fenceRow, passRow } = plan();
+			if (row || removals.length > 0 || fenceRow || passRow) {
+				const transaction = new RocksTransaction(dbisDb.store);
+				try {
+					if (row) dbisDb.putSync(rowKey, row, { transaction });
+					if (fenceRow) dbisDb.putSync(fenceKey, fenceRow, { transaction });
+					if (passRow) dbisDb.putSync(passKey, passRow, { transaction });
+					for (const key of removals) dbisDb.removeSync(key, { transaction });
+					await commitTrackedRocksTransaction(transaction, dbisDb, rootStore);
+					committed = true;
+				} catch (error) {
+					// a staged or rejected transaction stays open and would pin a snapshot
 					try {
-						if (row) dbisDb.putSync(rowKey, row, { transaction });
-						if (fenceRow) dbisDb.putSync(fenceKey, fenceRow, { transaction });
-						for (const key of removals) dbisDb.removeSync(key, { transaction });
-						await commitTrackedRocksTransaction(transaction, dbisDb, rootStore);
-						committed = true;
-					} catch (error) {
-						// a staged or rejected transaction stays open and would pin a snapshot
-						try {
-							transaction.abort();
-						} catch {}
-						throw error;
-					}
-					changed = true;
+						transaction.abort();
+					} catch {}
+					throw error;
 				}
-				// copied rows are applied once this resolves and must not outlast the fence that refuses their gap; a
-				// fence an earlier write committed and failed to sync is synced here
-				if (fence !== undefined && typeof rootStore.syncWal === 'function') await rootStore.syncWal();
-			});
+				changed = true;
+			}
+			// copied rows are applied once this resolves and must not outlast the fence that refuses their gap or the
+			// pass row that tells a snapshot from before them apart; one an earlier write committed and failed to
+			// sync is synced here
+			if ((fence !== undefined || begins !== undefined) && typeof rootStore.syncWal === 'function')
+				await rootStore.syncWal();
+		};
+		try {
+			// the pass row is one for the database, so passes beginning from two peers write it in turn
+			await dbisDb.withLock(
+				[COPY_BOUND_KEY, peerId],
+				begins === undefined ? commit : () => dbisDb.withLock(passKey, commit)
+			);
 		} catch (error) {
 			// a commit whose sync then failed is still visible, so its readers recheck
 			if (committed) Atomics.add(epoch, 0, 1);
@@ -286,11 +315,12 @@ export async function writeCopyBounds(
 		if (rootStore.env?.writeTxn)
 			throw new Error('A copy bound commits in a transaction of its own, never inside another');
 		changed = await rootStore.transactionAsync(() => {
-			const { row, removals, fenceRow } = plan();
+			const { row, removals, fenceRow, passRow } = plan();
 			if (row) dbisDb.putSync(rowKey, row);
 			if (fenceRow) dbisDb.putSync(fenceKey, fenceRow);
+			if (passRow) dbisDb.putSync(passKey, passRow);
 			for (const key of removals) dbisDb.removeSync(key);
-			return Boolean(row) || Boolean(fenceRow) || removals.length > 0;
+			return Boolean(row) || Boolean(fenceRow) || Boolean(passRow) || removals.length > 0;
 		});
 	}
 	Atomics.add(epoch, 0, 1);
