@@ -12826,7 +12826,8 @@ export function replicateOverWS(
 										}
 										// A greater key proves every lower one read only on a key-ordered range: not an append-order own or
 										// boundary range, not past a cut own slice, and not once the scan has stopped short.
-										const keyOrderedRange = !boundaryLogName && ownLogRange !== auditLogIterable;
+										const keyOrderedRange =
+											!boundaryLogName && ownLogRange !== auditLogIterable && !(ownLogSliced && !ownLogSlice.drained);
 										for (const auditRecord of auditLogIterable) {
 											const key: number = auditRecord.txnLogKey;
 											if (closed || wsClosed) return;
@@ -12846,10 +12847,7 @@ export function replicateOverWS(
 											// late-committed older entry would otherwise drag the resume point back over records sent.
 											walkedCursor.read(
 												key,
-												keyOrderedRange &&
-													!(ownLogSliced && !ownLogSlice.drained) &&
-													!ownLogCorruptRange &&
-													!scanFailed(auditLogIterable, false)
+												keyOrderedRange && !ownLogCorruptRange && !scanFailed(auditLogIterable, false)
 											);
 											if (key > currentSequenceId) currentSequenceId = key;
 											await sendAuditRecord(auditRecord, key);

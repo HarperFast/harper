@@ -474,14 +474,19 @@ describe('send-side skips (harper#4819)', function () {
 			// past several skip-timer periods
 			await delay(1500);
 			assert.deepEqual(rows(socket), [], 'nothing this subscription does not cover is sent');
-			// A RocksDB sender reads only the stale name's log, so it walks nothing and the cursor holds; a single-log
-			// (LMDB) sender walks this node's writes and skips them, and then the skips that advance the cursor show.
-			if (socket.sent.some((frame) => frame[0] === SEQUENCE_ID_UPDATE))
+			// A multi-log (RocksDB) sender reads only the stale name's log, so it walks nothing and the cursor holds; a
+			// single-log (LMDB) sender walks this node's writes and skips them, and the skips that advance the cursor show.
+			const updates = socket.sent.filter((frame) => frame[0] === SEQUENCE_ID_UPDATE);
+			if (auditStore.reusableIterable === true) {
+				assert.deepEqual(updates, [], 'nothing walked, so no cursor advance');
+				assert.equal(skipCounters()?.['uncovered-own-write'], undefined, 'nothing walked, nothing skipped');
+			} else {
+				assert.ok(updates.length > 0, 'the skips advance the cursor');
 				assert.ok(
 					skipCounters()?.['uncovered-own-write'] >= 2,
 					`uncovered-own-write skips must be counted: ${JSON.stringify(skipCounters())}`
 				);
-			else assert.equal(skipCounters()?.['uncovered-own-write'], undefined, 'nothing walked, nothing skipped');
+			}
 		});
 	});
 });
