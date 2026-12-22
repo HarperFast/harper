@@ -17550,10 +17550,11 @@ export function makeTable(options): TableResourceClass {
 	}
 
 	function isRequestAborted(context: any): boolean {
-		for (let current = context, depth = 0; current && depth < 16; current = current.requestContext, depth++) {
+		let current = context;
+		for (let depth = 0; current && depth < 16; current = current.requestContext, depth++) {
 			if (current.signal?.aborted) return true;
 		}
-		return false;
+		return Boolean(current);
 	}
 	function recheckDelay(waitUntil: number | undefined, now: number): number {
 		return waitUntil === undefined
