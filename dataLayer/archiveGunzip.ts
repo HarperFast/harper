@@ -10,8 +10,8 @@ export class ArchiveGunzip extends Duplex {
 	#head: Buffer = Buffer.alloc(0);
 	#decoder: Duplex | undefined;
 
-	#startDecoder(): Duplex {
-		const decoder = this.#head[0] === 0x1f && this.#head[1] === 0x8b ? createGunzip() : new PassThrough();
+	#startDecoder(head: Buffer): Duplex {
+		const decoder = head[0] === 0x1f && head[1] === 0x8b ? createGunzip() : new PassThrough();
 		decoder.on('data', (chunk) => {
 			if (!this.push(chunk)) decoder.pause();
 		});
@@ -27,14 +27,16 @@ export class ArchiveGunzip extends Duplex {
 			this.#decoder.write(chunk, callback);
 			return;
 		}
-		this.#head = Buffer.concat([this.#head, chunk]);
-		if (this.#head.length < 2) callback();
-		else this.#startDecoder().write(this.#head, callback);
+		const head = this.#head.length > 0 ? Buffer.concat([this.#head, chunk]) : chunk;
+		if (head.length < 2) {
+			this.#head = head;
+			callback();
+		} else this.#startDecoder(head).write(head, callback);
 	}
 
 	override _final(callback: (error?: Error | null) => void) {
 		if (this.#decoder) this.#decoder.end(callback);
-		else this.#startDecoder().end(this.#head, callback);
+		else this.#startDecoder(this.#head).end(this.#head, callback);
 	}
 
 	override _read() {

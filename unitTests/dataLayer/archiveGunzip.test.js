@@ -89,9 +89,10 @@ describe('the decompression stage of an archive extraction', function () {
 		await assert.rejects(through([gzipped, Buffer.from('garbage')]), { code: 'Z_DATA_ERROR' });
 	});
 
+	const large = Buffer.concat([Buffer.alloc(8 * 1024 * 1024, 1), randomBytes(8 * 1024 * 1024)]);
 	for (const [form, archive] of [
-		['a plain archive', Buffer.alloc(16 * 1024 * 1024, 1)],
-		['gzip that inflates a thousandfold', gzipSync(Buffer.alloc(16 * 1024 * 1024, 1))],
+		['a plain archive', large],
+		['gzip whose first bytes inflate a thousandfold', gzipSync(large)],
 	]) {
 		it(`stops taking ${form} while nothing reads it, and resumes when something does`, async function () {
 			const stage = new ArchiveGunzip();
@@ -108,7 +109,7 @@ describe('the decompression stage of an archive extraction', function () {
 			let read = 0;
 			for await (const chunk of stage) read += chunk.length;
 			await piped;
-			assert.strictEqual(read, 16 * 1024 * 1024);
+			assert.strictEqual(read, large.length);
 		});
 	}
 
@@ -120,8 +121,8 @@ describe('the decompression stage of an archive extraction', function () {
 			'holding one byte': { chunks: [Buffer.from([0x1f])], ends: false },
 			'with a write waiting for its reader': { chunks: [plain, plain], ends: false },
 			'with a gzip write waiting for its reader': { chunks: [gzipSync(Buffer.alloc(4 * 1024 * 1024))], ends: false },
-			'with a whole plain archive buffered': { chunks: [tail], ends: true },
-			'with a whole gzip archive buffered': { chunks: [gzipSync(tail)], ends: true },
+			'with the rest of a plain archive buffered': { chunks: [tail, tail], ends: true },
+			'with the rest of a gzip archive buffered': { chunks: [gzipSync(Buffer.alloc(24 * 1024))], ends: true },
 		};
 		for (const [state, { chunks, ends }] of Object.entries(states)) {
 			it(state, async function () {
@@ -130,10 +131,10 @@ describe('the decompression stage of an archive extraction', function () {
 					for (const chunk of chunks) source.push(chunk);
 					if (ends) source.push(null);
 					const stage = new ArchiveGunzip();
-					// never calls back, so what follows the first chunk stays buffered in the stage
+					// takes one chunk and never calls back
 					const sink = new Writable({ highWaterMark: 1, write() {} });
 					const settled = assert.rejects(pipeline(source, stage, sink));
-					if (ends) await waitFor(() => stage.writableFinished);
+					if (ends) await waitFor(() => stage.writableFinished && stage.readableLength > 0);
 					else for (let turns = 0; turns < 10; turns++) await turn();
 					sink.destroy(reason);
 					await settled;

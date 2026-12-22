@@ -1500,7 +1500,7 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 			this.timeout(60000);
 			const fixture = await engineOnlyDatabase();
 			const Items = getDatabases()[fixture.name].Items;
-			// sized so that the refusal at the manifest finds the whole of it read: the case that once never settled
+			// small enough that the refusal at the manifest finds the whole archive read
 			await Items.put({ id: 'fill', label: randomBytes(80 * 1024).toString('hex') });
 			const archived = await snapshot(Items);
 			const archive = await archiveOf(Items, fixture.name, { gzip: false, excludeBlobs: true });
