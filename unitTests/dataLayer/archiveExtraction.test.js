@@ -5,7 +5,7 @@ const { createHash } = require('node:crypto');
 const { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } = require('node:fs');
 const { tmpdir } = require('node:os');
 const { join } = require('node:path');
-const { PassThrough, Readable, Writable } = require('node:stream');
+const { getDefaultHighWaterMark, PassThrough, Readable, setDefaultHighWaterMark, Writable } = require('node:stream');
 const { gzipSync } = require('node:zlib');
 const { pack } = require('tar-stream');
 const { extractArchiveStream } = require('#src/dataLayer/archiveExtraction');
@@ -606,6 +606,11 @@ describe('archive extraction from a stream', function () {
 	});
 
 	describe('settles when it fails with the rest of the archive already buffered', function () {
+		// the archives below are sized for this default; Windows has a smaller one
+		const platformDefault = getDefaultHighWaterMark(false);
+		before(() => setDefaultHighWaterMark(false, 64 * 1024));
+		after(() => setDefaultHighWaterMark(false, platformDefault));
+
 		const inChunks = (bytes, size) =>
 			Readable.from(
 				(function* () {
