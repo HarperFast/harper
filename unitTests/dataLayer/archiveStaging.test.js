@@ -4,6 +4,7 @@ const assert = require('node:assert');
 const {
 	chmodSync,
 	existsSync,
+	lstatSync,
 	mkdirSync,
 	mkdtempSync,
 	readFileSync,
@@ -21,6 +22,7 @@ const { dirname, join } = require('node:path');
 const { threadId } = require('node:worker_threads');
 const {
 	applyStagedSwap,
+	archiveRouter,
 	assertStagedSwapInstalled,
 	assertUploadFits,
 	createStagingAreas,
@@ -236,6 +238,136 @@ describe('archive staging', function () {
 			rmSync(second.destination);
 			mkdirSync(second.destination);
 			assert.throws(() => assertStagedSwapInstalled(record), /blob root 1 .* is not the directory the staged proof/);
+		});
+
+		it('refuses before renaming anything a blob root that is a dangling link, naming the link and its target', function () {
+			stage();
+			const engine = statSync(databaseDir).ino;
+			// what a lost volume leaves where storage.blobPaths linked the blob root to it
+			const target = join(root, 'lost-volume', 'orders');
+			rmSync(blobRoots[0], { recursive: true });
+			symlinkSync(target, blobRoots[0], 'junction');
+			assert.throws(
+				() => verifyStagedSwap(record, databaseDir, blobRoots),
+				(error) =>
+					error.statusCode === 409 &&
+					error.message.includes(`${blobRoots[0]} is a symbolic link to `) &&
+					error.message.includes(target) &&
+					/which does not exist/.test(error.message)
+			);
+			assert.strictEqual(statSync(databaseDir).ino, engine, 'the database directory was not moved aside');
+			assert.strictEqual(readFileSync(join(databaseDir, 'content'), 'utf8'), 'live');
+			for (const part of record.parts) assert.ok(existsSync(part.staged), `${part.staged} is still staged`);
+
+			// with the link removed, the swap installs a directory there
+			rmSync(blobRoots[0]);
+			verifyStagedSwap(record, databaseDir, blobRoots);
+			applyStagedSwap(record);
+			assert.strictEqual(readFileSync(join(blobRoots[0], 'content'), 'utf8'), 'staged blobs');
+		});
+
+		it('refuses a destination that is a link to a directory, which a rename would replace rather than restore', function () {
+			stage();
+			for (const destination of [databaseDir, blobRoots[0]]) {
+				const target = `${destination}-elsewhere`;
+				renameSync(destination, target);
+				symlinkSync(target, destination, 'junction');
+				assert.throws(
+					() => verifyStagedSwap(record, databaseDir, blobRoots),
+					(error) =>
+						error.statusCode === 409 &&
+						error.message.includes(`${destination} is a symbolic link to `) &&
+						error.message.includes(target) &&
+						!/does not exist/.test(error.message)
+				);
+				assert.strictEqual(readFileSync(join(target, 'content'), 'utf8'), 'live');
+				assert.strictEqual(lstatSync(destination).isSymbolicLink(), true, 'the link was not moved aside');
+				rmSync(destination);
+				renameSync(target, destination);
+			}
+			for (const part of record.parts) assert.ok(existsSync(part.staged), `${part.staged} is still staged`);
+		});
+
+		it('refuses a link where a present destination would be moved aside, and resumes past one already moved there', function () {
+			stage();
+			const engine = statSync(databaseDir).ino;
+			symlinkSync(join(root, 'nowhere'), record.parts[1].previous, 'junction');
+			assert.throws(
+				() => verifyStagedSwap(record, databaseDir, blobRoots),
+				(error) => error.statusCode === 409 && error.message.includes(`${record.parts[1].previous} is a symbolic link`)
+			);
+			assert.strictEqual(statSync(databaseDir).ino, engine, 'the database directory was not moved aside');
+			rmSync(record.parts[1].previous);
+
+			// a swap by an earlier build moved a linked blob root aside, then stopped before installing it
+			const target = `${blobRoots[0]}-elsewhere`;
+			renameSync(blobRoots[0], target);
+			symlinkSync(target, record.parts[1].previous, 'junction');
+			verifyStagedSwap(record, databaseDir, blobRoots);
+			applyStagedSwap(record);
+			assert.strictEqual(readFileSync(join(blobRoots[0], 'content'), 'utf8'), 'staged blobs');
+			assert.deepStrictEqual(assertStagedSwapInstalled(record).length, record.parts.length);
+		});
+
+		it('refuses at admission a database directory that is a link, before creating anything', function () {
+			const dir = join(root, 'database', 'orders');
+			mkdirSync(dirname(dir), { recursive: true });
+			mkdirSync(join(root, 'volume', 'orders'), { recursive: true });
+			for (const target of [join(root, 'volume', 'orders'), join(root, 'lost-volume', 'orders')]) {
+				symlinkSync(target, dir, 'junction');
+				const plan = planStaging(dir, [join(root, 'blobs', 'orders')], mintStagingId());
+				assert.throws(
+					() => createStagingAreas(plan),
+					(error) => error.statusCode === 409 && error.message.includes(`${dir} is a symbolic link to `)
+				);
+				for (const area of plan.areas) assert.strictEqual(existsSync(area), false, `${area} was not created`);
+				rmSync(dir);
+			}
+		});
+
+		it('refuses a linked blob root once the archive carries blobs, but not for an engine-only archive', function () {
+			const dir = join(root, 'database', 'orders');
+			const blobRoot = join(root, 'blobs', 'orders');
+			mkdirSync(dirname(blobRoot), { recursive: true });
+			mkdirSync(join(root, 'volume', 'orders'), { recursive: true });
+			for (const target of [join(root, 'volume', 'orders'), join(root, 'lost-volume', 'orders')]) {
+				symlinkSync(target, blobRoot, 'junction');
+				const plan = planStaging(dir, [blobRoot], mintStagingId());
+				// the link's own filesystem is the one a rename meets
+				createStagingAreas(plan);
+				const withBlobs = archiveRouter(plan, { acceptIncompatible: true, allowEngineOnly: false, onManifest() {} });
+				assert.throws(
+					() => withBlobs.admitManifest(null),
+					(error) => error.statusCode === 409 && error.message.includes(`${blobRoot} is a symbolic link to `)
+				);
+				// an engine-only restore keeps the blob roots as they are and renames none
+				const engineOnly = archiveRouter(plan, { acceptIncompatible: true, allowEngineOnly: true, onManifest() {} });
+				engineOnly.admitManifest(null);
+				assert.strictEqual(engineOnly.engineOnly, true);
+				rmSync(blobRoot);
+			}
+		});
+
+		it('admits a blob root linked to another filesystem by the link, refusing it only for an archive with blobs', function () {
+			// a second writable filesystem: tmpfs on Linux; elsewhere there is none to mount without privileges
+			const other = '/dev/shm';
+			if (!existsSync(other) || statSync(other).dev === statSync(root).dev) this.skip();
+			const volume = mkdtempSync(join(other, 'harper-linked-root-'));
+			try {
+				const blobRoot = join(root, 'blobs', 'orders');
+				mkdirSync(dirname(blobRoot), { recursive: true });
+				symlinkSync(volume, blobRoot, 'junction');
+				const plan = planStaging(join(root, 'database', 'orders'), [blobRoot], mintStagingId());
+				createStagingAreas(plan);
+				const withBlobs = archiveRouter(plan, { acceptIncompatible: true, allowEngineOnly: false, onManifest() {} });
+				assert.throws(
+					() => withBlobs.admitManifest(null),
+					(error) => error.statusCode === 409 && error.message.includes(`${blobRoot} is a symbolic link to ${volume}`)
+				);
+				archiveRouter(plan, { acceptIncompatible: true, allowEngineOnly: true, onManifest() {} }).admitManifest(null);
+			} finally {
+				rmSync(volume, { recursive: true, force: true });
+			}
 		});
 
 		it('flushes the parents of a rename a retry finds already done, which the failed attempt never flushed', function () {

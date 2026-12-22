@@ -8,6 +8,7 @@ const { ClientError } = require('#src/utility/errors/hdbError');
 const { createHash, randomBytes, randomUUID } = require('node:crypto');
 const {
 	existsSync,
+	lstatSync,
 	mkdirSync,
 	mkdtempSync,
 	readdirSync,
@@ -15,6 +16,7 @@ const {
 	renameSync,
 	rmSync,
 	statSync,
+	symlinkSync,
 	writeFileSync,
 } = require('node:fs');
 const { tmpdir } = require('node:os');
@@ -2234,6 +2236,38 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 			assert.strictEqual(statSync(fixture.dir).ino, engine, 'the first part was not touched');
 			assert.strictEqual(statSync(blobRoot).ino, blobs);
 			assert.deepStrictEqual(stagingLeft(fixture.name), staged, 'the archive stays staged');
+
+			await boot(fixture.name);
+			assert.strictEqual(readRestoreReceipt(fixture.dir).kind, 'absent');
+			assert.deepStrictEqual(await snapshot(loadedItems(fixture.name)), fixture.archived);
+		});
+
+		it('stops at startup before renaming anything when a blob root became a dangling link, and runs once it is removed', async function () {
+			const fixture = await seededDatabase({ flushed: false });
+			await requestRestoreOnRestart(fixture, { retain_previous: false });
+			const staged = stagingLeft(fixture.name);
+			const [blobRoot] = getBlobPathsForDatabaseName(fixture.name);
+			// a blob root linked to a volume that is gone by the restart
+			const target = join(scratch, `${fixture.name}-lost-volume`);
+			rmSync(blobRoot, { recursive: true });
+			symlinkSync(target, blobRoot, 'junction');
+			const engine = statSync(fixture.dir).ino;
+			try {
+				await boot(fixture.name);
+				const receipt = receiptOf(fixture.dir);
+				assert.notStrictEqual(receipt.state, 'committed');
+				assert.ok(
+					receipt.last_error.includes(`${blobRoot} is a symbolic link to `) &&
+						receipt.last_error.includes(target) &&
+						receipt.last_error.includes('which does not exist'),
+					receipt.last_error
+				);
+				assert.strictEqual(statSync(fixture.dir).ino, engine, 'the database directory was not moved aside');
+				assert.strictEqual(lstatSync(blobRoot).isSymbolicLink(), true);
+				assert.deepStrictEqual(stagingLeft(fixture.name), staged, 'the archive stays staged');
+			} finally {
+				if (lstatSync(blobRoot, { throwIfNoEntry: false })?.isSymbolicLink()) rmSync(blobRoot);
+			}
 
 			await boot(fixture.name);
 			assert.strictEqual(readRestoreReceipt(fixture.dir).kind, 'absent');

@@ -14,6 +14,7 @@ import {
 	mkdirSync,
 	readdirSync,
 	readFileSync,
+	readlinkSync,
 	realpathSync,
 	renameSync,
 	rmdirSync,
@@ -188,8 +189,9 @@ export function assertRocksDestination(databaseName: string, databaseDir: string
 	}
 }
 
+/** Of the entry itself, as a rename meets it: a link's own filesystem, not its target's. */
 function deviceOf(path: string): number {
-	return statSync(existsSync(path) ? path : nearestExistingAncestor(path)).dev;
+	return (lstatSync(path, { throwIfNoEntry: false }) ?? statSync(nearestExistingAncestor(path))).dev;
 }
 
 /**
@@ -216,9 +218,11 @@ function assertDestinationsApart(destinations: string[]): void {
 
 /**
  * Creates every part empty; refuses, naming both paths, a part not on its destination's filesystem, and
- * destinations that overlap.
+ * destinations that overlap. A link at a blob root is refused once the archive is known to carry blobs
+ * (`admitManifest`), since an engine-only restore never renames one.
  */
 export function createStagingAreas(plan: StagingPlan): void {
+	assertNotLink(plan.parts[0].destination);
 	assertDestinationsApart(plan.parts.map((part) => part.destination));
 	for (const part of plan.parts) {
 		mkdirAgainstRemoval(part.staged);
@@ -612,6 +616,7 @@ export function archiveRouter(
 				engineOnly = true;
 				excludedBy = 'allow_engine_only restores an archive with no manifest without its blobs';
 			}
+			if (!engineOnly) for (const part of blobParts) assertNotLink(part.destination);
 			options.onManifest(manifest, waived);
 		},
 		route(segments, kind): EntryDestination | null {
@@ -704,6 +709,25 @@ function statIfPresent(path: string, followLink = true) {
 	}
 }
 
+/**
+ * A rename replaces a link at its destination rather than following it, so restoring over one would leave
+ * the directory it names on its old files. Refused whether or not that directory exists.
+ */
+function assertNotLink(path: string): void {
+	if (!statIfPresent(path, false)?.isSymbolicLink()) return;
+	let described = '';
+	try {
+		described = ` to ${readlinkSync(path)}`;
+		if (!pathPresent(path)) described += ', which does not exist';
+	} catch {
+		// only the description is lost (a link removed since, a loop); the lstat decided the refusal
+	}
+	throw new ClientError(
+		`Cannot restore the archive while ${path} is a symbolic link${described}: a restore installs each directory by renaming it into place, which would replace the link rather than what it points to. Replace the link with the directory itself, or remove a link whose target is gone, then retry`,
+		409
+	);
+}
+
 /** The recorded directory itself, never a link to it, which a rename would install as a link. */
 function isRecordedDirectory(path: string, part: StagedPart): boolean {
 	const found = statIfPresent(path, false);
@@ -764,8 +788,10 @@ export function assertStagedSwapInstalled(record: StagedRecord): InstalledPart[]
 /** Decided from the disk alone, so a retry after any crash runs the same table. */
 function partAction(part: StagedPart): PartAction {
 	const staged = statIfPresent(part.staged, false) !== undefined;
-	const destination = pathPresent(part.destination);
-	const previous = pathPresent(part.previous);
+	// the entries the renames meet, not what a link there names
+	assertNotLink(part.destination);
+	const destination = statIfPresent(part.destination, false) !== undefined;
+	const previous = statIfPresent(part.previous, false) !== undefined;
 	if (!staged) {
 		if (destination && installedHere(part)) return 'installed';
 		throw new Error(
@@ -777,6 +803,8 @@ function partAction(part: StagedPart): PartAction {
 	}
 	if (!destination) return 'install';
 	if (previous) {
+		// only here: with the destination gone, a link here is one an earlier swap moved aside, which removing the staging unlinks
+		assertNotLink(part.previous);
 		throw new Error(
 			`${part.destination} exists although its replaced generation was already moved to ${part.previous}; the swap stops rather than replace it`
 		);
@@ -868,7 +896,7 @@ export function applyStagedSwap(record: StagedRecord): void {
 		const action = partAction(part);
 		// a rename found already done may be one whose parent directories were never flushed
 		if (action === 'move-aside-and-install') renameDurably(part.destination, part.previous);
-		else if (pathPresent(part.previous)) syncRenameParents(part.destination, part.previous);
+		else if (statIfPresent(part.previous, false)) syncRenameParents(part.destination, part.previous);
 		if (action === 'installed') syncRenameParents(part.staged, part.destination);
 		else renameDurably(part.staged, part.destination);
 	}

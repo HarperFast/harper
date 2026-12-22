@@ -249,7 +249,10 @@ database directory and next to each blob root), and installed by rename (harper#
 - **The swap table is decided from the disk.** Per part, whether the staged directory, the destination
   and `previous/` exist, and whether the destination is the staged directory's recorded inode, decide
   the action (`partAction`); a retry after any crash, on any route, runs the same table, and every
-  other combination fails closed. `previous/` sits in the part's own area so the move aside never
+  other combination fails closed. Each entry is read as the rename meets it (`lstat`): a link at a
+  destination, live or dangling, is refused before anything is renamed (`assertNotLink`), since the
+  rename would replace it and leave its target on the old files; at `previous/` only while the
+  destination is present, so a swap stopped after moving a link aside still resumes. `previous/` sits in the part's own area so the move aside never
   crosses a filesystem; a part on another filesystem than its destination is refused, never copied. Destinations
   at or inside one another are refused too (`assertDestinationsApart`): moving one aside would carry
   another's installed part away after destruction began.
