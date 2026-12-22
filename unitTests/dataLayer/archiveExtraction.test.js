@@ -45,6 +45,24 @@ function archiveOf(entries, { manifest = {} } = {}) {
 	return tarOf(manifest === null ? entries : [manifestEntry(manifest), ...entries]);
 }
 
+/** As {@link tarOf}, but a name over 100 bytes is carried by a GNU long-name ('L') record, as GNU tar writes it. */
+async function gnuLongNameTarOf(entries) {
+	const parts = [];
+	for (const { name, body } of entries) {
+		if (Buffer.byteLength(name) > 100) {
+			const record = (await tarOf([{ name: '././@LongLink', body: Buffer.from(`${name}\0`) }])).subarray(0, -1024);
+			record[156] = 0x4c; // typeflag 'L', so the header checksum is recomputed below
+			record.fill(0x20, 148, 156);
+			let sum = 0;
+			for (let index = 0; index < 512; index++) sum += record[index];
+			record.write(`${sum.toString(8).padStart(6, '0')}\0 `, 148, 'latin1');
+			parts.push(record);
+		}
+		parts.push((await tarOf([{ name: name.slice(-100), body }])).subarray(0, -1024));
+	}
+	return Buffer.concat([...parts, Buffer.alloc(1024)]);
+}
+
 function listTree(root) {
 	const found = [];
 	const visit = (directory, prefix) => {
@@ -112,6 +130,13 @@ describe('archive extraction from a stream', function () {
 
 	const engine = () => plan.parts[0].staged;
 	const blobRoot = () => plan.parts[1].staged;
+
+	function restage() {
+		rmSync(root, { recursive: true, force: true });
+		root = mkdtempSync(join(tmpdir(), 'harper.unit-test.archive-extraction-'));
+		plan = planStaging(join(root, 'database', 'orders'), [join(root, 'blobs', 'orders')], mintStagingId());
+		createStagingAreas(plan);
+	}
 
 	it('writes engine files and blob trees to their parts, drops the READMEs, and hashes the bytes as received', async function () {
 		const archive = gzipSync(
@@ -335,6 +360,43 @@ describe('archive extraction from a stream', function () {
 		);
 		await assert.rejects(extract(tar.subarray(0, boundary)), /end-of-archive marker/);
 	});
+
+	for (const encoding of ['pax', 'gnu']) {
+		it(`refuses a plain tar with ${encoding} long-name entries cut after one ending in zeros, and extracts it whole`, async function () {
+			const longName = `transaction_logs/${'l'.repeat(150)}`;
+			const body = Buffer.concat([Buffer.from('cut after me'), Buffer.alloc(4000)]);
+			const entries = [
+				manifestEntry(),
+				{ name: longName, body },
+				{ name: `blobs/0/${'b'.repeat(150)}`, body: 'after' },
+			];
+			const tar = encoding === 'pax' ? await tarOf(entries) : await gnuLongNameTarOf(entries);
+			assert.ok(
+				tar.includes(encoding === 'pax' ? `path=${longName}` : '././@LongLink'),
+				'precondition: long-name records'
+			);
+			const boundary = tar.indexOf('cut after me') + Math.ceil(body.length / 512) * 512;
+			assert.ok(
+				tar.subarray(boundary - 1024, boundary).every((byte) => byte === 0),
+				'precondition: the cut ends in zeros'
+			);
+			// cut between the entries, and that cut with one zero block appended: half a trailer
+			const cut = tar.subarray(0, boundary);
+			for (const truncated of [cut, Buffer.concat([cut, Buffer.alloc(512)])]) {
+				restage();
+				await assert.rejects(extract(truncated), (error) => {
+					assert.strictEqual(error.statusCode, 400);
+					assert.match(error.message, /end-of-archive marker/);
+					return true;
+				});
+			}
+			restage();
+			const whole = await extract(tar);
+			assert.strictEqual(whole.files, 2);
+			assert.deepStrictEqual(listTree(engine()), ['transaction_logs/', longName]);
+			assert.deepStrictEqual(listTree(blobRoot()), ['b'.repeat(150)]);
+		});
+	}
 
 	it('refuses a stream that inflates past what its entries account for', async function () {
 		const tar = await archiveOf([{ name: 'CURRENT', body: 'x' }]);

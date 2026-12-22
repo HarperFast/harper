@@ -342,6 +342,40 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 		return gzipSync(Buffer.concat(chunks));
 	}
 
+	/**
+	 * A plain-tar archive with a long-named (pax) blob file ending in zeros added before its final README.md,
+	 * and the offset just past that file: an archive cut there ends in zeros, as a whole one does.
+	 */
+	async function withLongNamedEntry(archive) {
+		const marker = 'long-named entry';
+		const out = tarStream.pack();
+		const chunks = [];
+		out.on('data', (chunk) => chunks.push(chunk));
+		const packed = new Promise((resolve, reject) => {
+			out.on('end', resolve);
+			out.on('error', reject);
+		});
+		const body = Buffer.concat([Buffer.from(marker), Buffer.alloc(4096)]);
+		const entries = tarStream.extract();
+		entries.on('entry', (header, stream, next) => {
+			if (header.name === 'README.md') {
+				out.entry({ name: `blobs/0/${'n'.repeat(150)}`, size: body.length }, body, (error) => {
+					if (error) return next(error);
+					stream.pipe(out.entry(header, next));
+				});
+			} else stream.pipe(out.entry(header, next));
+		});
+		await new Promise((resolve, reject) => {
+			entries.on('finish', resolve);
+			entries.on('error', reject);
+			entries.end(archive);
+		});
+		out.finalize();
+		await packed;
+		const rewritten = Buffer.concat(chunks);
+		return { archive: rewritten, cut: rewritten.indexOf(marker) + Math.ceil(body.length / 512) * 512 };
+	}
+
 	/** Moves an archive's time back past the quota report's lag, so a report stamped now measured it. */
 	function predateReport(file) {
 		const record = JSON.parse(readFileSync(file, 'utf8'));
@@ -599,6 +633,30 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 			const fixture = await seededDatabase({ gzip: false });
 			assert.notDeepStrictEqual(fixture.archive.subarray(0, 2), Buffer.from([0x1f, 0x8b]), 'precondition: not gzipped');
 			const outcome = await uploadAndRun(fixture.name, fixture.archive);
+			assert.strictEqual(outcome.result.blob_integrity, 'verified');
+			assert.deepStrictEqual(await snapshot(loadedItems(fixture.name)), fixture.archived);
+			assert.deepStrictEqual(stagingLeft(fixture.name), []);
+		});
+
+		it('restores a plain tar with long-named entries whole, and refuses it cut between two entries after zeros', async function () {
+			// unflushed: the archived records are in its transaction logs alone
+			const fixture = await seededDatabase({ gzip: false, flushed: false });
+			const Items = getDatabases()[fixture.name].Items;
+			const { archive, cut } = await withLongNamedEntry(fixture.archive);
+			const truncated = archive.subarray(0, cut);
+			assert.ok(
+				truncated.subarray(-1024).every((byte) => byte === 0),
+				'precondition: the cut archive ends in zeros'
+			);
+			await assert.rejects(uploadAndRun(fixture.name, truncated), (error) => {
+				assert.strictEqual(error.statusCode, 400);
+				assert.match(error.message, /end-of-archive marker/);
+				return true;
+			});
+			await refusedUploadRemoved(fixture.name);
+			assert.deepStrictEqual(await snapshot(Items), fixture.live);
+			assert.strictEqual(readRestoreReceipt(fixture.dir).kind, 'absent');
+			const outcome = await uploadAndRun(fixture.name, archive);
 			assert.strictEqual(outcome.result.blob_integrity, 'verified');
 			assert.deepStrictEqual(await snapshot(loadedItems(fixture.name)), fixture.archived);
 			assert.deepStrictEqual(stagingLeft(fixture.name), []);

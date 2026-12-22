@@ -11,7 +11,7 @@ import { Transform, type Readable, type Writable } from 'node:stream';
 import { finished, pipeline } from 'node:stream/promises';
 import gunzip from 'gunzip-maybe';
 import { extract as tarExtract, type Headers } from 'tar-stream';
-import { ClientError } from '../utility/errors/hdbError.ts';
+import { ClientError, ServerError } from '../utility/errors/hdbError.ts';
 import { HTTP_STATUS_CODES } from '../utility/errors/commonErrors.ts';
 import { ARCHIVE_MANIFEST_ENTRY, parseArchiveManifest, type BackupArchiveManifest } from './backupArchiveManifest.ts';
 
@@ -222,15 +222,21 @@ export async function extractArchiveStream(
 	};
 
 	let manifestDecided = false;
-	// a lower bound: pax and long-name records are consumed by tar-stream, not surfaced as entries
-	let entryBlockBytes = 0;
+	let entriesEnd = 0;
 	try {
 		for await (const entry of extract) {
 			const stream = entry as Readable;
 			// a dropped entry has no consumer to hear it fail, and a failed archive is reported once, below
 			stream.on('error', () => {});
-			const header: Headers = (entry as any).header;
-			entryBlockBytes += TAR_BLOCK + Math.ceil(Math.max(0, header.size || 0) / TAR_BLOCK) * TAR_BLOCK;
+			const header: Headers & { byteOffset?: number } = (entry as any).header;
+			// tar-stream (pinned) stamps where the entry's header block ends, counting the pax and long-name
+			// records it consumes without surfacing them; a directory's size is never read as contents
+			const offset = header.byteOffset;
+			if (!Number.isSafeInteger(offset) || offset! % TAR_BLOCK !== 0 || offset! < entriesEnd + TAR_BLOCK) {
+				throw new ServerError(`The tar reader reported no usable offset for archive entry ${quote(header.name)}`);
+			}
+			entriesEnd =
+				offset! + (header.type === 'directory' ? 0 : Math.ceil(Math.max(0, header.size || 0) / TAR_BLOCK) * TAR_BLOCK);
 			const index = result.entries++;
 			if (result.entries > limits.maxEntries) {
 				throw new ClientError(`The archive has more than ${limits.maxEntries} entries`);
@@ -317,7 +323,7 @@ export async function extractArchiveStream(
 	if (
 		tailFilled !== TAR_TRAILER_BYTES ||
 		tail.some((byte) => byte !== 0) ||
-		result.inflatedBytes < entryBlockBytes + TAR_TRAILER_BYTES
+		result.inflatedBytes < entriesEnd + TAR_TRAILER_BYTES
 	) {
 		throw new ClientError(
 			'The archive ends without the tar end-of-archive marker, so it was cut short; download it again'
