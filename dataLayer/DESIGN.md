@@ -2,7 +2,7 @@
 
 Backup and restore, version gating, system-table bootstrap, storage migration and the legacy SQL executor.
 
-**Read this when:** touching `rocksdbBackup.ts`, `restoreMarker.ts`, `blobBackup.ts`, `restoreArchive.ts`, `archiveStaging.ts`, `restorePull.ts`, `archiveSources/`, `hdbInfoController.ts`, `bin/copyDb.ts`, `json/systemSchema.json` or `SQLSearch.ts`.
+**Read this when:** touching `rocksdbBackup.ts`, `restoreMarker.ts`, `blobBackup.ts`, `restoreArchive.ts`, `archiveStaging.ts`, `restorePull.ts`, `archiveSources/`, `hdbInfoController.ts`, `upgrade/featureActivation.ts`, `bin/copyDb.ts`, `json/systemSchema.json` or `SQLSearch.ts`.
 
 Index of every design note: [DESIGN.md](../DESIGN.md).
 
@@ -15,6 +15,14 @@ Index of every design note: [DESIGN.md](../DESIGN.md).
 - `CONFIRM_DOWNGRADE` (env var or `--CONFIRM_DOWNGRADE`; argv wins, `assignCMDENVVariables`) answers non-interactively. With no override and no TTY the prompt throws rather than blocking (#2046). `upgradeCertsPrompt()` has the same guard, honoring `GENERATE_CERTS` first. Upgrades never prompt (`bin/upgrade.ts`).
 - Enforced by `integrationTests/upgrade/minor-downgrade.test.ts` against each release in `HARPER_PREVIOUS_MINOR_PATH`. Known exception (#3102): a table created on 5.3.0+ reads as empty on 5.2.x, and rows 5.2.x writes to it vanish on re-upgrade. Before a downgrade from 5.5, [drain replicas](../docs/reference/database/schema.md#replicaexpiration-and-replicarefreshfraction) on each node. Older builds misread the deadline field in their row headers.
 - A suite that sets the override through `process.argv` leaks it to later files in the same mocha process; save and restore it (`unitTests/dataLayer/hdbInfoController.test.js`).
+
+### `rollbackVersion` holds one-way features off (`upgrade/featureActivation.ts`)
+
+A feature the previous minor cannot read registers with `registerGatedFeature`: off by default while `rollbackVersion` names an earlier version, until `activate_features` (restart-bound: the next start). Symbol comments state the rules, except:
+
+- A feature tolerates being off over its own data: the key or a `false` can arrive later.
+- Per node: a replicated format must not register until senders write for the lowest peer's `rollbackVersion`.
+- Each minor, re-pin `integrationTests/upgrade/previous-minor` and its `integration-tests.yml` step.
 
 ## Opening a source LMDB DBI for migration must thread through `compression`
 
@@ -205,7 +213,8 @@ restore and the next startup applies it, before anything can open the target.
   any). A `pending` receipt with `retain_previous` takes the pre-restore backup in the restore child
   (`createPreRestoreBackup`, the one backup allowed past the reservation; `pre_restore_for` lets a
   retry, or this attempt once its child fails after the manifest, adopt it) and pins it. Only the copy's
-  own failure, a conflict aside, is terminal (`preRestoreBackupFailed`); a pin failure uses the budget. Then `applyProveAndCommit`, the step online and offline restores share,
+  own failure, a conflict aside, is terminal (`preRestoreBackupFailed`); a pin failure uses the budget. A
+  staged archive's linked destination is refused before the copy, terminally (`assertStagedPartsUnlinked`). Then `applyProveAndCommit`, the step online and offline restores share,
   with the engine-lock probe on: it aborts only on a lock conflict, so a corrupt old directory stays
   replaceable.
 - **Failure never exits.** The receipt keeps its error and the target stays blocked; the next restart
@@ -249,10 +258,13 @@ database directory and next to each blob root), and installed by rename (harper#
 - **The swap table is decided from the disk.** Per part, whether the staged directory, the destination
   and `previous/` exist, and whether the destination is the staged directory's recorded inode, decide
   the action (`partAction`); a retry after any crash, on any route, runs the same table, and every
-  other combination fails closed. `previous/` sits in the part's own area so the move aside never
+  other combination fails closed. Each entry is read as the rename meets it (`lstat`): a link at a
+  destination, live or dangling, is refused before anything is renamed (`unlinkedEntry`), since the
+  rename would replace it and leave its target on the old files; at `previous/` only while the
+  destination is present, so a swap stopped after moving a link aside still resumes. `previous/` sits in the part's own area so the move aside never
   crosses a filesystem; a part on another filesystem than its destination is refused, never copied. Destinations
-  at or inside one another are refused too (`assertDestinationsApart`): moving one aside would carry
-  another's installed part away after destruction began.
+  at or inside one another are refused too (`assertDestinationsApart`), as configured, by target and by entry: moving one
+  aside would carry another's installed part, or a link to it, away after destruction began.
 - **An engine-only archive is checked on both sides of the close (`isEngineOnly`).** Each proof
   replays over placeholder roots and reads the referenced files in the live roots (each header, and a
   compressed body in full, as any blob assessment does), so nothing the child runs (audit cleanup included) can remove a live
@@ -278,7 +290,10 @@ database directory and next to each blob root), and installed by rename (harper#
   inherited in `superseded_staging_dirs`, and every area of a key whose receipt is unreadable, or that
   has a marker and no readable receipt. A serving thread removes an area one entry at a time
   (`rimrafSteadily`), holding the extraction lock until it is gone; a refused upload is answered without
-  waiting for it. A staged receipt is version 2,
+  waiting for it. An offline archive restore's area, which nothing names while it is proven, is held
+  by its process instead: that process holds `.restore-offline.lock` shared, and Harper's holds it
+  exclusively from `initialize` to exit (`offlineRestoreLock.ts`), so the sweep never runs beside a live
+  one and the kernel frees a dead one's hold, whatever became of its pid. On a filesystem without `flock` (the FUSE mounts behind Docker Desktop bind mounts) the binding's lock is a no-op, so the two are not kept apart there, as with Harper's other restore locks. A staged receipt is version 2,
   which an older Harper reads as unreadable, blocking the database rather than reading the area as a
   repository.
 - **One extraction at a time** (`archiveExtractionLock.ts`), so a statfs sample excludes every earlier

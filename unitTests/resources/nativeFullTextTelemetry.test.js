@@ -550,6 +550,7 @@ describe('Harper full-text analytics lifecycle and persistence', function () {
 			Object.getOwnPropertyDescriptor(global, name),
 		]);
 		let Product;
+		const started = Math.floor(Date.now() / 5000) * 5000;
 		const label = `telemetry-live-${Date.now()}`;
 		function change(enabled) {
 			fs.writeFileSync(
@@ -560,13 +561,16 @@ describe('Harper full-text analytics lifecycle and persistence', function () {
 				})
 			);
 		}
+		// Every report the main thread recorded, after its own full-text policy filtered it.
+		const receivedReports = [];
+		const stopReceiving = analytics.onAnalyticsReport((threadId, metrics) =>
+			receivedReports.push({ threadId, metrics })
+		);
 		function rows() {
 			const found = [];
-			const raw = databases.system?.hdb_raw_analytics;
-			if (raw)
-				for (const { value } of raw.primaryStore.getRange({ start: false, end: Infinity }))
-					for (const row of value?.metrics ?? [])
-						if (row.metric === 'fulltext' && row.path.includes(label)) found.push(row);
+			for (const report of receivedReports)
+				for (const row of report.metrics ?? [])
+					if (row.metric === 'fulltext' && row.path.includes(label)) found.push(row);
 			return found;
 		}
 		async function search() {
@@ -642,12 +646,13 @@ describe('Harper full-text analytics lifecycle and persistence', function () {
 			assert.strictEqual(writer.native_histogramsEnabled, false);
 			assert.strictEqual(writer.native_snapshotBytesEnabled, false);
 			await waitFor(async () => {
-				await analytics.runAggregationCycle(1000, 1);
-				// Runs only when the 1 ms cycle stopped at its window edge (`aggregationBehind`), and then drains the rest.
-				await analytics.runAggregationCycle(1000, Number.MAX_SAFE_INTEGER);
+				await analytics.runAggregationCycle(1000, 1000);
 				const found = [];
+				// the store's minute is still running, so its windows are read
 				for await (const row of await analyticsRead.getOp({
 					metric: 'fulltext',
+					start_time: started,
+					bucket_ms: 5000,
 					conditions: [{ attribute: 'path', comparator: 'equals', value: writer.path }],
 				}))
 					found.push(row);
@@ -690,6 +695,7 @@ describe('Harper full-text analytics lifecycle and persistence', function () {
 				removeReaderConsumer();
 			}
 		} finally {
+			stopReceiving();
 			try {
 				fs.writeFileSync(file, original);
 				await waitFor(() => !live.collecting, 5000);

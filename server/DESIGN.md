@@ -44,6 +44,7 @@ A request entering `http.ts` does **not** go through Fastify unless no Harper ha
 - `serverHelpers/JSONStream.ts` — Streaming JSON output for large responses.
 - `nodeName.ts` — Resolves this node's name (config → hostname).
 - `static.ts` — Static file serving for component-bundled assets.
+- `metricsListener.ts` — The optional `analytics.metricsPort` listener: `GET /metrics` with no credentials, on the main thread. Why a listener: [resources/analytics/DESIGN.md](../resources/analytics/DESIGN.md#a-credential-free-scrape-is-granted-by-its-listener-never-by-an-address).
 - `throttle.ts` — Event-loop backpressure: runs a caller's calls one per `setImmediate` cycle and hands a call to the caller's limit handler (HTTP request queues, cache-source resolution) once queue depth × average cycle time passes the limit.
 - `storageReclamation.ts` — Disk-pressure signals to downstream consumers; `getStorageSpaceStats()` is the shared quota-aware (falls back to `statfs`) source of available/free/size storage numbers — used by `Table.getStorageStats()` (#1976). NOT used for blob storage path weighting (`resources/blob.ts`): quota-status.json is a single instance-wide figure, so it can't distinguish between multiple `STORAGE_BLOBPATHS` disks — that still needs raw per-path `statfs`.
 - `serverRegistry.ts` — Trivial registry export.

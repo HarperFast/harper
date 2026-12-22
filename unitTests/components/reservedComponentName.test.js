@@ -40,7 +40,13 @@ describe('reserved component names', () => {
 		assert.ok(!isReservedComponentName('Studio'));
 	});
 
-	for (const name of ['sql', 'studio']) {
+	it("reserves 'rollbackVersion', the root config key that holds later versions' features off", () => {
+		assert.ok(isReservedComponentName('rollbackVersion'));
+		assert.ok(!isReservedComponentName('rollbackversion'), 'the setting is read by one spelling alone');
+		assert.ok(!isReservedComponentName('rollback-version'));
+	});
+
+	for (const name of ['sql', 'studio', 'rollbackVersion']) {
 		it(`add_component refuses to create a project named '${name}'`, () => {
 			const error = validator.addComponentValidator({ project: name });
 			assert.ok(error);
@@ -110,6 +116,19 @@ describe('reserved component names', () => {
 		['a payload deploy, which writes no root config entry', { project: 'sql', payload: 'ZmFrZQ==' }],
 		['force, which cannot buy a reserved name', { project: 'sql', package: '@org/sql-app', force: true }],
 	];
+
+	it('deploy_component rejects rollbackVersion, whose root entry is the setting', async () => {
+		for (const request of [
+			{ project: 'rollbackVersion', package: '@org/app' },
+			{ project: 'rollbackVersion', payload: 'ZmFrZQ==' },
+		]) {
+			await assert.rejects(operations.deployComponent(request), (error) => {
+				assert.match(error.message, /Component name 'rollbackVersion' is reserved/);
+				assert.strictEqual(error.statusCode, 400);
+				return true;
+			});
+		}
+	});
 
 	for (const [description, request] of deployRequests) {
 		it(`deploy_component rejects ${description}`, async () => {

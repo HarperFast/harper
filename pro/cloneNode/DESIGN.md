@@ -67,7 +67,7 @@ clone verbatim: components, payload routing entries, plugin settings (`rest`, `s
 Only Harper's own roots (a registered param's path or a leading part of it, such as `http` or
 `operationsApi_network`) and roots holding params in `CONFIG_TO_EXCLUDE_FROM_CLONE` (a v4 leader's `clustering`) go
 through flat params, where the exclusions apply. This node's own entry is laid over the leader's key by key;
-`models` replaces it whole.
+`models` replaces it whole. The leader's `rollbackVersion` is the exception: it is never copied.
 
 **Why.** Flat params cannot carry an entry: `flattenConfig` lowercases names and nested keys (`urlPath`), `_` is
 ambiguous in a name, and `composeInstallConfig` keeps only registered params and `<component>_package`/`_port`,
@@ -139,7 +139,8 @@ database's restore lock from its existence check to the publish, which refuses a
 (harper#5119). A snapshot carries `replicate: false` tables and the leader's own state as a node, which a
 copy never sends, so those refuse or are cleared (`LEADER_OWN_KEYS`, `SHARDING_KEYS`). A base copy of the
 new node would resend every origin's rows to nodes that already hold them, mark their routes partial, and
-cannot carry a delete (harper#4860); its log can. A cluster can name a joining node to it before it clones (Fabric does), and its
+would carry a delete only while the source still holds its tombstone (harper#4860); its log carries every delete it
+still retains. A cluster can name a joining node to it before it clones (Fabric does), and its
 workers then replicate at once: a row copy that created the database first would have the restore replace
 it under open sessions.
 
