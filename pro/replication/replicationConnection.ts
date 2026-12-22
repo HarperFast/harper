@@ -12410,7 +12410,7 @@ export function replicateOverWS(
 												typeof passRoot?.hasLock === 'function'
 											) {
 												// A copy walked now would miss the rows a live pass applies behind the walk. A request can carry the
-												// mark with a start of 0, as a repair interrupted before its first cursor does.
+												// mark with a start of 0, so this is not only for a start the decision above zeroed.
 												const passes = await awaitNoLiveCopyPass(
 													passRoot,
 													COPY_PASS_SETTLE_WAIT_MS,
