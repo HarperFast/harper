@@ -67,14 +67,22 @@ This is the inverse of the entries below — a dependency we took deliberate ste
 - Can be deferred: Yes, this only loaded when secure sand-boxing is enabled and modules are loaded.
 - Eventual removal: Same as above
 
-## uWebSockets.js
+## @harperfast/harper-\* platform packages (optional dependencies of the published packages)
 
-- Need for usage: Optional high-performance HTTP/WebSocket backend (#914), gated default-off behind HARPER_UWS_UDS (plaintext UDS behind symphony) / HARPER_UWS_HTTP (direct plaintext TCP). Loaded lazily only when a flag is set.
-- Size/memory cost: Prebuilt native V8 addon (~1MB per platform binary; the GitHub tarball contains all platform binaries).
-- Security: Actively maintained C++ HTTP server; no npm advisory registry entry (installed from a pinned GitHub tarball, not from npm).
-- Binary compilation: Yes — ABI-locked, platform-specific prebuilt `.node` binaries committed in the repo. No musl/Alpine (glibc only). Harper declares version 20.68.0 as an optional peer; operators enabling the backend must install the pinned GitHub tarball separately. It remains a devDependency so Harper's uWS test jobs install it without adding the GitHub tarball to consumers' production locks.
+- Need for usage: Harper's native addon, `harper.node`, built in this repository from `native/` (below). Its only part today is the uWS HTTP/WebSocket backend (#914): it serves the per-worker Unix domain sockets (plaintext UDS behind a TLS-terminating proxy) by default (`http.domainSocketServer`), and a direct plaintext TCP port behind HARPER_UWS_HTTP. It is loaded only when `tls.unixDomainSockets` or HARPER_UWS_HTTP is set; Harper serves with Node's server where it does not load.
+- Size/memory cost: One platform package per install: 0.1–0.5 MB to download, 0.3–1.3 MB installed. The JavaScript ships in Harper's own package.
+- Security: First-party Apache-2.0 packages published by Harper's own release, at Harper's version, from the release's commit. The release manifest pins all seven exactly; they are absent from the source `package.json` and lockfile, since a version is published only by its release (`build-tools/bundleDependencies.ts` adds them when it stages the published manifest).
+- Transitive dependencies: None.
 - Overlap: Overlaps `ws` (WebSockets) and the Node/Bun HTTP paths; this is an alternative transport, not an addition.
-- Eventual removal: Kept as long as it demonstrates a meaningful throughput/latency win over the Node path; the flags let it be dropped without touching the default path.
+- Eventual removal: The uWS part is kept as long as it demonstrates a meaningful throughput/latency win over the Node path; the flags let it be dropped without touching the default path. The packages stay while any native part does.
+
+## uWebSockets and uSockets (vendored in `native/deps`), node-gyp (devDependency)
+
+- Need for usage: `native/` builds `harper.node`, whose uWS part binds the uWebSockets C++ server. uWebSockets and the uSockets commit it pins are copied in as plain files, only their `src` directories and both licenses; `native/deps/VERSION` names both commits and `native/scripts/updateUWebSockets.sh` reproduces the tree from a release tag. uWebSockets is not published to npm on its own, at its authors' request: it ships only inside Harper's addon. node-gyp 13.1.0, already in the lock through `re2`, builds it.
+- Size/memory cost: ~750 KB of C and C++ source in the repository, none of it in harper's npm package (`build-tools/check-harper-pack.mts` forbids `native/` and any addon outside `node_modules`).
+- Security: The same library uWebSockets.js wraps, built without TLS (`LIBUS_NO_SSL`), with PROXY protocol framing that an app opts into.
+- Binary compilation: Only in CI (`.github/workflows/native-build.yml`) and in the Docker images' build stage, published as the seven `@harperfast/harper-<target>` packages (macOS arm64 and x64, Linux arm64 and x64 on glibc 2.31+ and on musl, Windows x64; no Windows arm64); nothing compiles on install. A checkout builds it with `npm run build:native`.
+- Eventual removal: With the last native part.
 
 ## ws
 
@@ -115,7 +123,7 @@ This is the inverse of the entries below — a dependency we took deliberate ste
 
 ## tar-stream
 
-- Need for usage: The low-level USTAR pack/extract streams underneath `tar-fs`. Used directly by the RocksDB backup path (`dataLayer/rocksdbBackup.ts`) to append the database's file-backed blobs (and the generated READMEs) into the `get_backup` archive: the native engine backup emits a plain tar, and its entries are streamed on while blob/README entries are packed and appended before the single end-of-archive trailer. Its extract stream reads that archive back for `restore_backup file=` (`dataLayer/archiveExtraction.ts`), which routes each entry to the database directory or a blob root as it is uploaded. Declared as a direct dependency (rather than relied on transitively via `tar-fs`) so the import contract is stable across package-manager layouts.
+- Need for usage: The low-level USTAR pack/extract streams underneath `tar-fs`. Used directly by the RocksDB backup path (`dataLayer/rocksdbBackup.ts`) to append the database's file-backed blobs (and the generated READMEs) into the `get_backup` archive: the native engine backup emits a plain tar, and its entries are streamed on while blob/README entries are packed and appended before the single end-of-archive trailer. Its extract stream reads that archive back for `restore_backup file=` (`dataLayer/archiveExtraction.ts`), which routes each entry to the database directory or a blob root as it is uploaded. The restore's end-of-archive check reads the extractor's undocumented `header.byteOffset`, which counts the pax and long-name records it consumes; the version is pinned exactly, and a bump must keep it (the long-name cut tests in `unitTests/dataLayer/archiveExtraction.test.js` fail otherwise). Declared as a direct dependency (rather than relied on transitively via `tar-fs`) so the import contract is stable across package-manager layouts.
 - Size/memory cost: Approximately 30KB
 - Security: None known
 - Overlap: Pulled in transitively by `tar-fs` already; declaring it direct only pins the contract, no new tree.

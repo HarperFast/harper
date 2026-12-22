@@ -13,11 +13,16 @@ const status = require('#src/server/status/index');
 
 describe('server.status', function () {
 	let getAggregatedStub;
+	let getReportStub;
+	let reportComplete;
 	let restartNeededStub;
 
 	before(function () {
 		// Create stubs for this test suite
-		getAggregatedStub = sinon.stub(ComponentStatusRegistry, 'getAggregatedFromAllThreads').resolves(new Map());
+		getAggregatedStub = sinon.stub().resolves(new Map());
+		getReportStub = sinon
+			.stub(ComponentStatusRegistry, 'getAggregatedReportFromAllThreads')
+			.callsFake(async () => ({ statuses: await getAggregatedStub(), complete: reportComplete }));
 		restartNeededStub = sinon.stub(requestRestartModule, 'restartNeeded').returns(false);
 	});
 
@@ -27,6 +32,7 @@ describe('server.status', function () {
 		internal.componentStatusRegistry.reset();
 
 		// Reset stub behaviors
+		reportComplete = true;
 		getAggregatedStub.resetHistory();
 		getAggregatedStub.resolves(new Map());
 		restartNeededStub.resetHistory();
@@ -43,7 +49,7 @@ describe('server.status', function () {
 
 	after(function () {
 		// Restore original functions
-		getAggregatedStub.restore();
+		getReportStub.restore();
 		restartNeededStub.restore();
 
 		// Clear component status registry
@@ -278,6 +284,12 @@ describe('server.status', function () {
 
 			assert.ok(!('components' in result), 'components should be absent by default');
 			assert.ok(!('hierarchy' in result), 'hierarchy should not be returned');
+		});
+
+		it('says whether every thread answered the collection componentStatus came from', async function () {
+			assert.strictEqual((await status.get({})).componentStatusComplete, true);
+			reportComplete = false;
+			assert.strictEqual((await status.get({})).componentStatusComplete, false);
 		});
 
 		it('includes middlewareChains only when middleware:true is requested (#1573)', async function () {

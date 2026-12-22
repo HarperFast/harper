@@ -3,10 +3,20 @@
  * already excludes every earlier upload's bytes. A file created exclusively, not an flock: an flock
  * taken on an HTTP worker would be stranded by the worker restarts a deploy performs.
  */
-import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, linkSync, readdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import {
+	existsSync,
+	linkSync,
+	readdirSync,
+	readFileSync,
+	renameSync,
+	rmSync,
+	unlinkSync,
+	writeFileSync,
+} from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { threadId } from 'node:worker_threads';
+import { fileLockRelease, tryFileLock } from '@harperfast/rocksdb-js';
 import { ClientError } from '../utility/errors/hdbError.ts';
 import { getHdbBasePath } from '../utility/environment/environmentManager.ts';
 import { processIncarnation } from '../server/threads/processIncarnation.ts';
@@ -14,7 +24,10 @@ import logger from '../utility/logging/harper_logger.ts';
 import { RESTORE_RECEIPT_SUFFIX, readRestoreReceiptFile } from './restoreReceipt.ts';
 
 const EXTRACTION_LOCK_FILE = '.restore-extraction.lock';
-const RECLAIM_MARKER_INFIX = '.reclaim-';
+// never removed: removing an OS-locked file lets two contenders lock different files of one name
+const TAKEOVER_LOCK_FILE = '.restore-extraction.reclaim.lock';
+// what a version before the takeover lock serialized takeovers with; only startup removes one
+const LEGACY_RECLAIM_MARKER_INFIX = '.reclaim-';
 const TEMP_SUFFIX = '.tmp';
 /** The suffix of the directory holding a database's staging areas, beside its receipt; see archiveStaging.ts. */
 const STAGED_SUFFIX = '.staged';
@@ -26,15 +39,22 @@ interface ExtractionLockOwner {
 	staging_id: string;
 	/** Every directory this extraction may create, the engine's first, so whoever finds it abandoned can remove them. */
 	areas: string[];
+	/** The areas of abandoned extractions this one took over, each judged and removed like `areas`. */
+	abandoned?: string[][];
 }
 
 export function extractionLockPath(): string {
 	return join(getHdbBasePath(), EXTRACTION_LOCK_FILE);
 }
 
+function takeoverLockPath(path: string): string {
+	return join(dirname(path), TAKEOVER_LOCK_FILE);
+}
+
 function readOwner(path: string): ExtractionLockOwner | undefined {
 	try {
-		return JSON.parse(readFileSync(path, 'utf8'));
+		const owner = JSON.parse(readFileSync(path, 'utf8'));
+		return owner !== null && typeof owner === 'object' ? owner : undefined;
 	} catch {
 		return undefined;
 	}
@@ -55,50 +75,41 @@ function staleOwner(owner: ExtractionLockOwner | undefined): boolean {
 }
 
 function sameOwner(a: ExtractionLockOwner | undefined, b: ExtractionLockOwner): boolean {
-	return a?.staging_id === b.staging_id && a.incarnation === b.incarnation && a.pid === b.pid;
+	return a != null && a.staging_id === b.staging_id && a.incarnation === b.incarnation && a.pid === b.pid;
 }
 
-/** Linked into place whole, so the lock never exists without its owner in it. */
-function createLock(path: string, owner: ExtractionLockOwner): void {
+/** Written whole beside the lock first, so the lock never exists without its owner in it. */
+function placeLock(path: string, owner: ExtractionLockOwner, place: (temp: string, path: string) => void): void {
 	const temp = `${path}.${process.pid}-${threadId}-${randomUUID()}${TEMP_SUFFIX}`;
 	try {
 		writeFileSync(temp, JSON.stringify(owner), { flag: 'wx', mode: 0o600 });
-		linkSync(temp, path);
+		place(temp, path);
 	} finally {
 		rmSync(temp, { force: true });
 	}
 }
 
-function reclaimMarkerPath(path: string, stale: ExtractionLockOwner): string {
-	const id = createHash('sha256')
-		.update(JSON.stringify([stale.incarnation, stale.pid, stale.staging_id]))
-		.digest('hex')
-		.slice(0, 32);
-	return path + RECLAIM_MARKER_INFIX + id;
-}
-
 /**
- * Takes over a stale lock. Only the contender that creates the reclaim marker named for that owner may
- * remove it, and only if the lock still names that owner once the marker is held: removal by a second
- * contender would delete the first one's new lock.
+ * Replaces a stale lock with `owner`'s, which inherits the stale owner's areas, so they stay named by a
+ * lock until they are gone. The OS lock makes the check and the replacement one step no other contender
+ * interleaves. It is held only across synchronous code, so a process that dies releases it; a worker
+ * terminated inside it leaves it held until the process exits. False when the lock no longer names `stale`.
  */
-async function reclaimStaleLock(path: string, stale: ExtractionLockOwner): Promise<void> {
-	const marker = reclaimMarkerPath(path, stale);
-	try {
-		writeFileSync(marker, String(process.pid), { flag: 'wx', mode: 0o600 });
-	} catch (error: any) {
-		if (error?.code !== 'EEXIST') throw error;
+function takeOverStaleLock(path: string, stale: ExtractionLockOwner, owner: ExtractionLockOwner): boolean {
+	const token = tryFileLock(takeoverLockPath(path));
+	if (token === 0) {
 		throw new ClientError(
-			'Another restore is clearing an abandoned archive extraction on this instance; retry shortly. If no restore is running, starting Harper clears it',
+			'Another restore is taking over an abandoned archive extraction on this instance; retry shortly',
 			409
 		);
 	}
 	try {
-		if (!sameOwner(readOwner(path), stale)) return;
-		await removeAbandonedAreas(stale);
-		rmSync(path, { force: true });
+		if (!sameOwner(readOwner(path), stale)) return false;
+		owner.abandoned = areaGroups(stale);
+		placeLock(path, owner, renameSync);
+		return true;
 	} finally {
-		rmSync(marker, { force: true });
+		fileLockRelease(token);
 	}
 }
 
@@ -111,20 +122,27 @@ export async function acquireExtractionLock(stagingId: string, areas: string[]):
 		staging_id: stagingId,
 		areas,
 	};
+	const release = () => {
+		if (readOwner(path)?.staging_id === stagingId) rmSync(path, { force: true });
+	};
 	for (let attempt = 0; ; attempt++) {
 		try {
-			createLock(path, owner);
-			break;
+			placeLock(path, owner, linkSync);
+			return release;
 		} catch (error: any) {
 			if (error?.code !== 'EEXIST' || attempt > 0) throw refusal(error);
 			const held = readOwner(path);
 			if (!staleOwner(held)) throw refusal(error);
-			await reclaimStaleLock(path, held!);
+			if (takeOverStaleLock(path, held!, owner)) break;
 		}
 	}
-	return () => {
-		if (readOwner(path)?.staging_id === stagingId) rmSync(path, { force: true });
-	};
+	try {
+		await removeAbandonedAreas({ ...owner, areas: [] });
+	} catch (error) {
+		release();
+		throw error;
+	}
+	return release;
 }
 
 function refusal(error: any): Error {
@@ -136,7 +154,7 @@ function refusal(error: any): Error {
 }
 
 /** Whether a restore receipt names the staging, or cannot be read and so might. */
-function receiptHolds(engineArea: string): boolean {
+export function receiptHoldsStaging(engineArea: string): boolean {
 	const stagedDir = dirname(engineArea);
 	if (!basename(stagedDir).endsWith(STAGED_SUFFIX)) return false;
 	const receiptPath = join(
@@ -149,24 +167,66 @@ function receiptHolds(engineArea: string): boolean {
 	return [read.receipt.staging_dir, ...(read.receipt.superseded_staging_dirs ?? [])].includes(engineArea);
 }
 
-/** Every part of the extraction, or none: only the engine area holds the record, so parts are never judged alone. */
+function areaGroups(owner: ExtractionLockOwner | undefined): string[][] {
+	const groups = [owner?.areas, ...(Array.isArray(owner?.abandoned) ? owner.abandoned : [])];
+	return groups
+		.filter((group) => Array.isArray(group))
+		.map((group) => group!.filter((area) => typeof area === 'string'))
+		.filter((group) => group.length > 0);
+}
+
+/** Every part of an extraction, or none: only the engine area holds the record, so parts are never judged alone. */
 async function removeAbandonedAreas(owner: ExtractionLockOwner | undefined): Promise<void> {
-	const areas = (owner?.areas ?? []).filter((area) => typeof area === 'string');
-	if (areas.length === 0 || receiptHolds(areas[0])) return;
 	const { removeStagingArea } = await import('./archiveStaging.ts');
-	await removeStagingArea(areas);
+	for (const areas of areaGroups(owner)) {
+		if (!receiptHoldsStaging(areas[0])) await removeStagingArea(areas);
+	}
 }
 
 /**
- * On the main thread, when a thread exits: the extraction it held, and the areas that extraction left.
- * The lock is released only once they are gone, so no new extraction samples space they still hold.
+ * Whether the exited thread handed its extraction to a job before dying: it queues the job while holding
+ * the lock. A job no worker was started for is withdrawn, so a start it asked for that arrives later is
+ * dropped, and its row is settled and the areas removed. Undecidable, the areas stay for the startup sweep.
+ */
+async function handedToJob(owner: ExtractionLockOwner): Promise<boolean> {
+	try {
+		const { jobStagingId, settleUndispatchedJob, unfinishedJobsOwnedHere, withdrawUnstartedJob } =
+			await import('../server/jobs/jobOwnership.ts');
+		let handed = false;
+		for await (const job of unfinishedJobsOwnedHere()) {
+			if (jobStagingId(job) !== owner.staging_id) continue;
+			// a deferred row ran: its worker armed a restart restore and exited
+			if (job.deferred_to != null || !withdrawUnstartedJob(job.id)) handed = true;
+			else {
+				// the area is removed either way, so the row it leaves unfinished refuses nothing
+				await settleUndispatchedJob(job.id).catch((error) =>
+					logger.error(`Could not settle job ${job.id}, withdrawn when its queuing thread exited`, error)
+				);
+			}
+		}
+		return handed;
+	} catch (error) {
+		logger.error(
+			`Could not tell whether a job holds the archive staged as ${owner.staging_id}; the next startup removes it if none does`,
+			error
+		);
+		return true;
+	}
+}
+
+/**
+ * On the main thread, when a thread exits: the extraction it held, and the areas that extraction left
+ * unless a running job holds them. The lock is released only once they are gone, so no new extraction
+ * samples space they still hold.
  */
 export async function releaseExtractionOfExitedThread(exitedThreadId: number): Promise<void> {
 	const path = extractionLockPath();
 	if (!existsSync(path)) return;
 	const owner = readOwner(path);
 	if (owner?.incarnation !== processIncarnation || owner.thread_id !== exitedThreadId) return;
-	await removeAbandonedAreas(owner);
+	// its own areas only: those it took over were never a job's
+	if (await handedToJob(owner)) await removeAbandonedAreas({ ...owner, areas: [] });
+	else await removeAbandonedAreas(owner);
 	try {
 		unlinkSync(path);
 	} catch (error: any) {
@@ -176,13 +236,13 @@ export async function releaseExtractionOfExitedThread(exitedThreadId: number): P
 
 /**
  * At startup, where the server owns the instance: a lock an earlier process left, with whatever its
- * extraction left, and any reclaim marker a contender died holding. Its process id may since have been
- * reused, so it is not consulted.
+ * extraction left, and any reclaim marker an earlier version's contender died holding. Its process id may
+ * since have been reused, so it is not consulted.
  */
 export async function releaseStaleExtractionLock(): Promise<void> {
 	const path = extractionLockPath();
 	for (const name of listBaseDir(dirname(path))) {
-		const marker = name.startsWith(EXTRACTION_LOCK_FILE + RECLAIM_MARKER_INFIX);
+		const marker = name.startsWith(EXTRACTION_LOCK_FILE + LEGACY_RECLAIM_MARKER_INFIX);
 		// a temp names its creator's pid; this process's threads may be creating one now
 		const strayTemp =
 			name.startsWith(`${EXTRACTION_LOCK_FILE}.`) &&
@@ -194,7 +254,15 @@ export async function releaseStaleExtractionLock(): Promise<void> {
 	const owner = readOwner(path);
 	if (owner?.incarnation === processIncarnation) return;
 	await removeAbandonedAreas(owner);
-	rmSync(path, { force: true });
+	// a contender may have taken it over meanwhile
+	const token = tryFileLock(takeoverLockPath(path));
+	if (token === 0) return;
+	try {
+		const current = readOwner(path);
+		if (owner === undefined ? current === undefined : sameOwner(current, owner)) rmSync(path, { force: true });
+	} finally {
+		fileLockRelease(token);
+	}
 }
 
 function listBaseDir(directory: string): string[] {

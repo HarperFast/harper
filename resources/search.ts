@@ -2839,6 +2839,9 @@ function relationshipScanRuns(table, path: any[], offset: number, comparator, va
 // SQL's reading of `ne`: an array or object is a value, so it is not NULL, and an empty array equals no value
 export const WHOLE_NULL = Symbol('wholeNull');
 
+// a condition value SQL already read as a typed literal, which `_prepareQueryConditions` must not re-read as URL text
+export const SQL_VALUE = Symbol('sqlValue');
+
 // declared types `validate` holds to one value on validated writes: `ID` admits an array of strings
 export const SCALAR_TYPES = new Set(['String', 'Int', 'Long', 'Float', 'Boolean', 'Date', 'BigInt']);
 

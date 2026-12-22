@@ -95,6 +95,12 @@ Durable subscriptions with QoS 1 or 2 explicitly include superseded record versi
 
 **Distributed durable sessions** — Harper does not currently maintain a single logical durable session across multiple cluster nodes; a durable session record lives on the node where it was created. Clients that may reconnect to different nodes (e.g., behind a load balancer with round-robin DNS) should use sticky routing or terminate on a fixed node.
 
+### When a Subscriber Falls Behind
+
+<VersionBadge version="v5.4.4" />
+
+When one of a connection's subscriptions falls more than [`subscriptions.maxQueuedEvents`](../configuration/options.md#subscriptions) messages behind, because the client is not reading or acknowledging them, or reads more slowly than the topic is written, Harper closes the whole connection: MQTT has no way to tell a client that one of its subscriptions ended. An MQTT 5 client is first sent `DISCONNECT` with reason code `0x97` (Quota exceeded), and a reason string unless it asked for no problem information or its maximum packet size leaves no room for one; an MQTT 3.1.1 connection is closed. A connection whose client does not read the `DISCONNECT` is dropped ten seconds later. Other connections are unaffected. A topic with a single-level wildcard before its last level (`sensors/+/alarm`) counts only the changes it matches. On a resource that overrides `subscribe()`, and on every resource before v5.5.0, such a topic is matched as its messages are sent, so every change under its first wildcard's prefix counts toward the limit, including ones the pattern then skips. A durable session keeps its saved position, so when the client reconnects with the same client ID it receives every message after the last one it acknowledged. A subscription still receiving its retained messages resumes from where it subscribed, so the retained messages it had not yet received are not sent again, as after any dropped connection. A clean session's subscriptions end with the connection, so the messages that were waiting are not delivered. See [When a Subscriber Falls Behind](../rest/server-sent-events.md#when-a-subscriber-falls-behind).
+
 ### Last Will
 
 <VersionBadge version="v4.3.0" />
@@ -130,9 +136,10 @@ In a distributed cluster, messages may arrive out of order due to network topolo
 
 ## Authentication
 
-MQTT connections support two authentication methods:
+MQTT connections support these authentication methods:
 
 - **Credential-based** — Standard MQTT username/password in the CONNECT packet.
+- **Identity-provider token** — Added in v5.5.0. A JSON Web Token from a trusted [external identity provider](../security/identity-providers.md#mqtt) as the CONNECT password, with any user name. The connection is closed when the token expires.
 - **mTLS** — Added in v4.3.0. Mutual TLS authentication using client certificates. The `CN` (common name) from the client certificate subject is used as the Harper username by default.
 
 On raw-TCP loopback connections, [`authentication.authorizeLocal`](../security/configuration.md#authorizelocal) also permits access without CONNECT credentials, even when `requireAuthentication` is `true`. From v5.4.0, these locally trusted connections run as the built-in [`local` super user](../security/configuration.md#local-request-identity).

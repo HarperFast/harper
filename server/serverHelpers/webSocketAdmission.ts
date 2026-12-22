@@ -1,7 +1,12 @@
-// Both pairs count complete messages: the transport assembles a fragmented one first, bounded by its
-// own maxPayload (server/http.ts).
+// These count complete messages: the transport assembles a fragmented one first, bounded by its own maxPayload
+// (server/http.ts).
 export const PRE_VERDICT_MAX_BYTES = 4 * 1024 * 1024;
 export const PRE_VERDICT_MAX_FRAMES = 1024;
+// An admitted connection's unread messages: above what Node's ws emits from one read before a reader can resume
+// (10,923 empty masked frames in a 64 KiB TCP read, about 13,650 when TLS completes a buffered record), after the
+// 1,024 held before admission. Its unread bytes are bounded by PRE_VERDICT_MAX_BYTES, except that one unread message
+// is held whatever its size.
+export const UNREAD_MAX_FRAMES = 16 * PRE_VERDICT_MAX_FRAMES;
 export const REFUSED_CLOSE_GRACE_MS = 2000;
 export const REFUSED_MAX_DISCARDED_BYTES = 64 * 1024;
 
@@ -9,6 +14,7 @@ export const WEBSOCKET_INVALID_PAYLOAD = 1007;
 export const WEBSOCKET_MESSAGE_TOO_BIG = 1009;
 export const PRE_VERDICT_LIMIT_REASON = 'Too much data was sent before the connection was accepted';
 export const UNDECODABLE_MESSAGE_REASON = 'A message could not be decoded';
+export const UNREAD_LIMIT_REASON = 'Too much data was sent that the server has not read';
 
 export const WEBSOCKET_OPEN = 1;
 const WEBSOCKET_CLOSED = 3;

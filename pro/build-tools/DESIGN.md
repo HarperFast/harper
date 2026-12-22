@@ -18,7 +18,6 @@ A package harper-pro ships must not also be a devDependency. npm resolves the ro
 
 - the ranged transitives of every unbundled root: pro's `re2` (`node-gyp`, `nan`, `install-artifact-from-github`) and `@datadog/pprof` (`node-gyp-build`, `p-limit`, `pprof-format`, `source-map`, `delay`), and core's, such as `tar-stream`'s `streamx` and `argon2`'s `@phc/format`;
 - the binary `re2` downloads at install;
-- optional peers, including `uWebSockets.js`, which the images copy from the build stage;
 - Studio, built from HarperFast/studio's `prod` branch at package time.
 
 npm 12 skips dependency install scripts unless allowed. Without `--allow-scripts=re2` (global) or `allowScripts: { "re2": true }` (project), Harper Pro boots with the `waf` component failing to load. The Dockerfiles pass the flag; npm 10 ignores it and npm 11 warns about it.

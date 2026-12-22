@@ -210,6 +210,8 @@ describe('isHeldOwnWrite', () => {
 		assert.strictEqual(isHeldOwnWrite({ version: 5, nodeId: 3 }, 5), false, "another node's write at the same version");
 		assert.strictEqual(isHeldOwnWrite({ version: 6 }, 5), false, 'an older own write core may merge out of order');
 		assert.strictEqual(isHeldOwnWrite({ version: 4 }, 5), false, 'a lost write');
+		assert.strictEqual(isHeldOwnWrite({ version: 5, nodeId: 3 }, 5, 3), true, 'this node holds id 3');
+		assert.strictEqual(isHeldOwnWrite({ version: 5 }, 5, 3), false, 'id 0 is another node there');
 		assert.strictEqual(isHeldOwnWrite(undefined, 5), false);
 	});
 });
@@ -408,6 +410,10 @@ describe('a returned own message', () => {
 				);
 			assert.strictEqual(held('put'), true, 'the put is held by its row');
 			assert.strictEqual(held('message'), false, 'the message the log lost is not');
+			const ownedBy = (nodeId, ownId) =>
+				heldReturnedOwnEntry('put', { ...row, nodeId }, row.version, undefined, Topics.tableId, 'shared', ownId);
+			assert.strictEqual(ownedBy(7, 7), true, 'a row written under a non-zero own id is held by that id');
+			assert.strictEqual(ownedBy(7, 0), false, "another node's row is not");
 			assert.strictEqual(
 				heldReturnedOwnEntry(
 					'message',

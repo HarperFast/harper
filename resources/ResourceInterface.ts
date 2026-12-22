@@ -85,8 +85,11 @@ export interface Context {
 	user?: User;
 	/** The `Last-Event-ID` header an event-stream client sends when it reconnects (HTTP requests only). */
 	lastEventId?: string;
+	/** The WebSocket subprotocol the handshake answered, when a handler on the port registered it (WebSocket requests only). */
+	webSocketProtocol?: string;
 	/** Check the username and password against the core user table to verify user identity */
-	login?: (username: string, password: string) => Promise<string>;
+	/** Signs in with a password, or with a Harper or identity-provider token as `token`, and stores the session. */
+	login?: (username: string | undefined, password?: string, token?: string) => Promise<void>;
 	/** Describes the current cookie-based session if it is present and grants the capacity to delete it. authentication.enableSessions must be turned on in the harperdb-config.yaml  */
 	session?: Session;
 	/**
