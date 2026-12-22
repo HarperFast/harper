@@ -181,12 +181,11 @@ restored generation is usable.
   receipt, which is its request). `recoverRestoresAtStartup` runs once, first on the main thread in
   `loadRootComponents` (before secret custody, application install or any component, never from a
   worker-replacing reload), settling the rest and running restart restores. In read-only mode
-  (`isReadOnlyMode`), both hooks skip without mutating receipts, markers, pins or staging:
-  `finishCommittedRestoresBeforeStartup` logs an error when `system` itself needs a writable boot to
-  finish, `recoverRestoresOnce` logs one warning naming the pending restores so recovery waits for
-  the next writable boot, and `unpublishedRestoreBlocksComponents` still evaluates existing markers
-  and prior-attempt receipts unchanged. Without directory fsync (Windows) the evidence says
-  `durability: 'no-directory-fsync'`.
+  (`isReadOnlyMode`) both hooks leave receipts, markers, pins and staging untouched for the next
+  writable boot: `finishCommittedRestoresBeforeStartup` logs an error when `system` itself needs that
+  boot, `recoverRestoresOnce` logs one warning naming the pending restores, and
+  `unpublishedRestoreBlocksComponents` still applies. Without directory fsync (Windows) the evidence
+  says `durability: 'no-directory-fsync'`.
 
 ### Restart restores (`dataLayer/restoreIntent.ts`)
 
