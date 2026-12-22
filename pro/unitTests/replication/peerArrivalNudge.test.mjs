@@ -1,17 +1,25 @@
 import assert from 'node:assert';
 import { NodeReplicationConnection } from '#src/pro/replication/replicationConnection';
 
-// A peer that dials in to this node is up; the armed retry of our own leg to it is pulled forward (harper#5382).
+// harper#5382
 describe('NodeReplicationConnection.nudgeReconnect', () => {
+	const realClearTimeout = globalThis.clearTimeout;
+	afterEach(() => {
+		globalThis.clearTimeout = realClearTimeout;
+	});
 	function connectionWithClock({ random = () => 0, holdMs = 0 } = {}) {
 		const connection = new NodeReplicationConnection(null, null, 'db', 'peer');
-		const timers = { armed: [], cleared: 0, connects: 0, now: 1_000_000 };
+		const timers = { armed: [], connects: 0, now: 1_000_000 };
 		connection.now = () => timers.now;
 		connection.random = random;
 		connection.setReconnectTimer = (fire, ms) => {
-			const timer = { fire, ms, unref: () => timer };
+			const timer = { fire, ms, cleared: false, unref: () => timer };
 			timers.armed.push(timer);
 			return timer;
+		};
+		globalThis.clearTimeout = (timer) => {
+			if (timers.armed.includes(timer)) timer.cleared = true;
+			else realClearTimeout(timer);
 		};
 		connection.copyStall.noteClosed = () => ({ holdMs });
 		connection.connect = () => timers.connects++;
@@ -31,7 +39,9 @@ describe('NodeReplicationConnection.nudgeReconnect', () => {
 		assert.ok(escalated > 10_000, `escalated delay ${escalated}`);
 
 		connection.random = () => 0.5;
+		const escalatedTimer = timers.armed.at(-1);
 		assert.equal(connection.nudgeReconnect(), true);
+		assert.equal(escalatedTimer.cleared, true, 'the escalated retry must not also fire');
 		const nudged = timers.armed.at(-1);
 		assert.equal(nudged.ms, 750);
 		assert.equal(connection.pendingReconnect.dueAt, timers.now + 750);

@@ -5596,9 +5596,10 @@ export async function createWebSocket(
 
 const INITIAL_RETRY_TIME = 500;
 const MAX_RETRY_TIME = 30_000;
-// Test-only: a fixed reconnect jitter draw in [0, 1), so a cluster test can make a peer wait out the top of its
-// escalated backoff instead of a lucky short draw (harper#5382).
-const TEST_RECONNECT_RANDOM = Number(process.env.HARPER_TEST_RECONNECT_RANDOM);
+// Test-only: a fixed reconnect jitter draw in [0, 1). An empty value must not pin the draw at 0.
+const TEST_RECONNECT_RANDOM = process.env.HARPER_TEST_RECONNECT_RANDOM?.trim()
+	? Number(process.env.HARPER_TEST_RECONNECT_RANDOM)
+	: NaN;
 const reconnectRandom =
 	TEST_RECONNECT_RANDOM >= 0 && TEST_RECONNECT_RANDOM < 1 ? () => TEST_RECONNECT_RANDOM : Math.random;
 const AUTH_REJECTION_PERSISTENCE_MS = 30_000;
@@ -5671,8 +5672,7 @@ export class NodeReplicationConnection extends EventEmitter implements PrivatePa
 	retryBackoff?: Backoff;
 	authBackoff?: Backoff;
 	authRejection?: AuthRejection;
-	// `dueAt` is when the armed retry fires; `held` marks a copy-stall hold or an auth-rejection floor, and
-	// `nudged` that a peer arrival already pulled this retry forward (nudgeReconnect).
+	// `held`: a copy-stall hold or an auth-rejection floor, which nudgeReconnect leaves alone
 	pendingReconnect?: { cancel: () => void; dueAt: number; held: boolean; nudged?: boolean };
 	acceptanceTimer?: ReturnType<typeof setTimeout>;
 	// past the peer's own authorization re-probe budget, which starts after the subscription request
@@ -6046,12 +6046,8 @@ export class NodeReplicationConnection extends EventEmitter implements PrivatePa
 			held: holdMs > 0 || floorMs > 0,
 		};
 	}
-	// The peer has just connected in to this node, so it is up: a retry armed while it was down need not wait out
-	// the rest of a backoff that its outage escalated toward 30 s. Until this leg redials, this node's writes do
-	// not reach that peer (harper#5382). Pulls the armed retry forward to a jittered draw just above the floor,
-	// once per armed retry, so a flapping peer at most doubles the attempt rate its own arrivals are paced by.
-	// The backoff itself is not reset (that still waits for progress), and a copy-stall hold or an auth-rejection
-	// floor keeps its schedule.
+	// The peer just connected in, so it is up (harper#5382). Once per armed retry, so a flapping peer at most doubles
+	// the attempt rate its own arrivals are paced by; the backoff still resets only on progress. See DESIGN.md.
 	nudgeReconnect(): boolean {
 		const pending = this.pendingReconnect;
 		if (!pending || pending.held || pending.nudged || this.intentionallyUnsubscribed || this.isFinished) return false;
@@ -9529,8 +9525,7 @@ export function replicateOverWS(
 							// connected-to-node message does.
 							if (databaseName) refreshShardingAdmission();
 							postConnectionMetadata();
-							// A peer dialing in to our server is up, so our own leg to it need not wait out its backoff
-							// (harper#5382): its writes reach us over this socket, ours reach it only over that leg.
+							// our writes reach this peer only over our own leg to it (harper#5382)
 							if (!options.connection && (options.port || options.securePort))
 								peerArrived?.({ name: remoteNodeName, database: announcedDatabase });
 							// Mark the link connected as soon as the handshake identifies the peer, so the main thread's

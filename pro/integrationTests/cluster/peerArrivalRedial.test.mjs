@@ -33,6 +33,8 @@ process.env.HARPER_INTEGRATION_TEST_INSTALL_SCRIPT = join(
 // With A's draw pinned at 0.95, its retries to B fire about 0.5, 1.5, 3.4, 7.2, 14.9 and 30.1 s after B goes down.
 // B is back about 3 s after a 15 s outage, so without the nudge A's next retry is ~12 s off.
 const OUTAGE_MS = 15_000;
+// A's first retry after the outage, less some slack for the time its failed dials take.
+const UNNUDGED_RETRY_MS = 29_000;
 // The nudged retry fires 0.5-1 s after the restarted node dials in; the rest is the handshake and the poll.
 const ARRIVAL_BOUND_MS = 5_000;
 const TABLE = 'peer_arrival_redial';
@@ -107,6 +109,7 @@ suite('a restarted node does not wait out its peers’ redial backoff', { timeou
 	test('writes on the restarted node reach its peer within seconds of its start', async (t) => {
 		const { nodeB } = ctx;
 		await killHarper({ harper: nodeB });
+		const killedAt = Date.now();
 		await delay(OUTAGE_MS);
 
 		const relaunchB = { name: ctx.name, harper: { dataRootDir: nodeB.dataRootDir, hostname: nodeB.hostname } };
@@ -115,6 +118,11 @@ suite('a restarted node does not wait out its peers’ redial backoff', { timeou
 
 		await upsert(ctx.nodeB, 'after-restart');
 		const acknowledgedAt = Date.now();
+		// otherwise A's own retry could deliver the write inside the bound, and the test would pass without the nudge
+		ok(
+			acknowledgedAt - killedAt + ARRIVAL_BOUND_MS < UNNUDGED_RETRY_MS,
+			`B took ${acknowledgedAt - killedAt - OUTAGE_MS} ms to restart and take a write, too long for this test to tell the nudge from A's own retry`
+		);
 		await waitForCondition((signal) => hasRecord(ctx.nodeA, 'after-restart', signal), {
 			timeoutMs: 60_000,
 			pollMs: 100,

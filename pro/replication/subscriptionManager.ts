@@ -2392,15 +2392,14 @@ export async function startOnMainThread(options) {
 			}
 		}
 	};
-	// A peer that dials in to this node is up, while our own leg to it for that database may still be waiting out a
-	// backoff its outage escalated toward 30 s, holding back every write this node takes from reaching it (harper#5382).
-	// Ask the owning worker to pull that retry forward; nudgeReconnect bounds how often.
+	// Our leg to a peer that just dialed in may still be waiting out a backoff its outage escalated (harper#5382).
 	peerArrived = function ({ name, database }) {
 		const node = nodeMap.get(name);
 		if (!node || !database) return;
-		const entry = connectionReplicationMap.get(getNodeURL(node))?.get(database);
+		const url = getNodeURL(node);
+		const entry = connectionReplicationMap.get(url)?.get(database);
 		if (!entry || entry.connected === true || entry.unsubscribed || !entry.nodes?.[0]) return;
-		const request = { type: 'nudge-reconnect-node', url: getNodeURL(node), database, nodes: [entry.nodes[0]] };
+		const request = { type: 'nudge-reconnect-node', url, database, nodes: [{ url: entry.nodes[0].url }] };
 		if (entry.worker) entry.worker.postMessage(request);
 		else nudgeReconnectToNode(request);
 	};
@@ -3197,7 +3196,6 @@ if (parentPort) {
 		// than through the component-load gate; if the connection isn't found it is a no-op.
 		forceReconnectToNode(message);
 	});
-	// Like force-reconnect-node, acts only on an existing connection, and a missing one is a no-op.
 	onMessageByType('nudge-reconnect-node', nudgeReconnectToNode);
 }
 
