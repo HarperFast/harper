@@ -148,6 +148,7 @@ import {
 	readOriginStateEpoch,
 	resumeBoundary,
 	validateCheckpoint,
+	wholeByCopyCurrent,
 	withReplacedGeneration,
 	type CertifiedFloors,
 	type MemberBoundary,

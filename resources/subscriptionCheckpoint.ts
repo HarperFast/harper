@@ -183,6 +183,8 @@ export interface OriginState {
 	partialHistory?: boolean;
 	hole?: boolean;
 	floorRevoked?: boolean;
+	/** The floor of a direct route whose rows began with every row the origin had of itself (`wholeByCopy`). */
+	wholeByCopyThrough?: number;
 }
 
 export interface MemberBoundary {
@@ -969,7 +971,8 @@ export function admitCheckpoint(
 	{ checkRetention = true } = {}
 ): ResumePlan {
 	const states = readOriginStates(auditStore, dbisDb);
-	if (typeof states.get(0)?.generation !== 'string') {
+	const thisNodeId = getThisNodeId(auditStore);
+	if (typeof states.get(thisNodeId)?.generation !== 'string') {
 		throw new ClientError('This database has no readable generation; resubscribe to resynchronize', 409);
 	}
 	// an origin with no generation is no membership candidate, so a token issued before it was known would match
@@ -1022,12 +1025,12 @@ export function admitCheckpoint(
 				`Origin ${name} may have written below its certified floor; resubscribe to resynchronize`
 			);
 		}
-		if (state.nodeId === 0 && !(state.certifiedFrom! <= boundary)) {
+		if (state.nodeId === thisNodeId && !(state.certifiedFrom! <= boundary)) {
 			throw new ResumeHistoryUnavailableError(
 				`A copy restored rows of this node's own origin above the checkpoint boundary; resubscribe to resynchronize`
 			);
 		}
-		if (state.nodeId !== 0 && !(qualifies(state) && state.certifiedFrom <= boundary)) {
+		if (state.nodeId !== thisNodeId && !(qualifies(state) && state.certifiedFrom <= boundary)) {
 			throw new ResumeHistoryUnavailableError(
 				`This node holds no complete route for origin ${name} from the checkpoint boundary; resubscribe to resynchronize`
 			);
