@@ -182,7 +182,7 @@ suite('MQTT disconnect window on a process stop', { skip: skipSuite }, (ctx: Con
 		ok(perSixth.filter((count) => count > 0).length >= 4, `closes per sixth of the window: ${perSixth}`);
 		ok(Math.max(...perSixth) <= CLIENTS / 2, `closes per sixth of the window: ${perSixth}`);
 		ok(closes.at(-1)! <= 5000 + WINDOW_MS + 1000, `the last close came ${Math.round(closes.at(-1)!)} ms in`);
-		assertWillAndNotices(fleet, 500); // it crosses from one worker to the other
+		assertWillAndNotices(fleet, 500); // on Linux both workers accept, so it crosses between them
 		const [code, signal] = await exited;
 		deepStrictEqual({ code, signal }, { code: 0, signal: null });
 		// a shutdown cut off at the timeout exits 0 too

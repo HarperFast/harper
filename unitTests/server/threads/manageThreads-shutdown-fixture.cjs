@@ -16,6 +16,12 @@ parentPort.on('message', (message) => {
 	if (message?.type === 'query-restart-number') {
 		parentPort.postMessage({ type: 'restart-number', value: manageThreads.restartNumber });
 	}
+	if (message?.type === 'process-drain') {
+		const { drainMqttInThread } = require('#src/server/threads/mqttProcessShutdown');
+		drainMqttInThread(message.wills, false);
+		drainMqttInThread(message.closes, true);
+		parentPort.postMessage({ type: 'deadlines-requested' });
+	}
 	if (message?.type === 'drain-deadlines') {
 		manageThreads.restoreShutdownDeadline();
 		for (const deadline of message.deadlines) manageThreads.extendShutdownDeadline(deadline);

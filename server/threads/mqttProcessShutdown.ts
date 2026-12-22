@@ -1,4 +1,4 @@
-import { broadcastWithAcknowledgement } from './manageThreads.ts';
+import { broadcastWithAcknowledgement, extendShutdownDeadline } from './manageThreads.ts';
 import { ITC_EVENT_TYPES } from '../../utility/hdbTerms.ts';
 import { warn } from '../../utility/logging/harper_logger.ts';
 import { threadId } from 'node:worker_threads';
@@ -31,6 +31,8 @@ export async function drainMqttInThread(deadline: number, closeSockets: boolean)
 			deadline,
 			closeSockets: closeSockets || Boolean(requestedBeforeRegistration?.closeSockets),
 		};
+	// a worker already retiring for a restart learns the process exit deadline only after this phase
+	if (closeSockets) extendShutdownDeadline(deadline);
 	await phase?.(deadline);
 }
 

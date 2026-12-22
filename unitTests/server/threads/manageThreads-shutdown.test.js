@@ -54,27 +54,38 @@ describe('manageThreads SHUTDOWN handler', () => {
 		}
 	});
 
-	it('never asks main for an earlier exit backstop until the drains restore it', async () => {
+	/** Sends the fixture a drain request and resolves to the exit backstops it asks main for. */
+	async function backstopsRequestedFor(message) {
 		const { worker, ready } = spawnFixture();
 		await ready;
 		try {
 			const requested = [];
-			const done = new Promise((resolve, reject) => {
+			await new Promise((resolve, reject) => {
 				worker.once('error', reject);
 				worker.once('exit', (code) => reject(new Error(`Worker exited before answering (${code})`)));
-				worker.on('message', (message) => {
-					if (message.type === 'extend-shutdown-deadline') requested.push(message.deadlineMs);
-					if (message.type === 'deadlines-requested') resolve();
+				worker.on('message', (response) => {
+					if (response.type === 'extend-shutdown-deadline') requested.push(response.deadlineMs);
+					if (response.type === 'deadlines-requested') resolve();
 				});
+				worker.postMessage(message);
 			});
-			const now = Date.now();
-			worker.postMessage({ type: 'drain-deadlines', deadlines: [now + 600_000, now + 2000] });
-			await done;
-			assert.deepStrictEqual(requested.slice(0, 2), [now + 600_000, now + 600_000]);
-			assert.strictEqual(requested.length, 3, 'a restore with nothing to restore sends nothing');
-			assert.ok(requested[2] < now + 60_000);
+			return requested;
 		} finally {
 			await worker.terminate();
 		}
+	}
+
+	it('never asks main for an earlier exit backstop until the drains restore it', async () => {
+		const now = Date.now();
+		const requested = await backstopsRequestedFor({ type: 'drain-deadlines', deadlines: [now + 600_000, now + 2000] });
+		assert.deepStrictEqual(requested.slice(0, 2), [now + 600_000, now + 600_000]);
+		assert.strictEqual(requested.length, 3, 'a restore with nothing to restore sends nothing');
+		assert.ok(requested[2] < now + 60_000);
+	});
+
+	it("keeps a retiring worker alive through a process stop's disconnect window", async () => {
+		const now = Date.now();
+		const message = { type: 'process-drain', wills: now + 5000, closes: now + 20_000 };
+		assert.deepStrictEqual(await backstopsRequestedFor(message), [now + 20_000]);
 	});
 });
