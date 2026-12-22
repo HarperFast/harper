@@ -35,6 +35,7 @@ describe('a string-path prefix subscription reads one scope on every path', () =
 		7,
 		[true, 'a'],
 		[9007199254740993n, 'a'],
+		[2e19, 'a'],
 		// past the split budget, the ranges are bounded by two elements
 		[1, 2, 3, 4, 5, 6, 'x'],
 		'1/2/3/4/5/6/y',
@@ -53,6 +54,7 @@ describe('a string-path prefix subscription reads one scope on every path', () =
 		['T/7/#', { id: '7/', isCollection: true }, ['7/a', '7/b']],
 		['T/true/#', { id: 'true/', isCollection: true }, ['true/a']],
 		['a BigInt level', { id: '9007199254740993/', isCollection: true }, ['9007199254740993/a']],
+		['a Number level past 2^64', { id: '20000000000000000000/', isCollection: true }, ['20000000000000000000/a']],
 		[
 			'T/1/2/3/4/5/6/#',
 			{ id: '1/2/3/4/5/6/', isCollection: true },
@@ -101,6 +103,13 @@ describe('a string-path prefix subscription reads one scope on every path', () =
 		}
 		return { T, startTime: positions[0], liveIds };
 	}
+
+	it('subscribes to a prefix hundreds of levels deep', async () => {
+		const { T } = await populated();
+		const id = 'a/'.repeat(600);
+		await T.put(id + 'x', { value: 'deep' });
+		assert.deepStrictEqual(await collect(T, { id, isCollection: true }, [id + 'x']), [id + 'x']);
+	});
 
 	async function collect(T, request, expected, act) {
 		const events = [];

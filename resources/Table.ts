@@ -18897,6 +18897,8 @@ function collectionScanRanges(thisId: Id): Array<{ start: any; end: any }> {
 	const scopeKey = keyArrayToString(thisId);
 	if (typeof scopeKey !== 'string' || !scopeKey.endsWith('/')) return [{ start: thisId, end: [thisId, MAXIMUM_KEY] }];
 	const levels = scopeKey.slice(0, -1).split('/');
+	// a plain prefix has 2^levels splits
+	if (levels.length > MAX_SPLIT_LEVELS) return pairRanges(levels);
 	const ranges: Array<{ start: any; end: any }> = [];
 	// an array key joins under the prefix by splitting its levels across its elements ('team/a/' is ['team', 'a', …] or
 	// ['team/a', …]); its last split element is followed by more, or is a string the rest continues ('0' follows '/')
@@ -18921,10 +18923,17 @@ function collectionScanRanges(thisId: Id): Array<{ start: any; end: any }> {
 }
 // each range is a seek, mostly empty: past this many (about six plain levels), the splits are bounded by two elements
 const MAX_SCAN_RANGES = 64;
+const MAX_SPLIT_LEVELS = Math.log2(MAX_SCAN_RANGES);
+// past this many levels, an array range is bounded by its first element alone
+const MAX_PAIR_LEVELS = 32;
 /** The ranges of every array under the prefix, by its first element and the level that follows it */
 function pairRanges(levels: string[]): Array<{ start: any; end: any }> {
 	const prefix = levels.join('/');
 	const ranges: Array<{ start: any; end: any }> = [{ start: prefix + '/', end: prefix + '0' }];
+	if (levels.length > MAX_PAIR_LEVELS) {
+		for (const first of joinedAs(levels[0])) ranges.push({ start: [first], end: [first, MAXIMUM_KEY] });
+		return ranges;
+	}
 	for (let to = 1; to <= levels.length; to++) {
 		for (const first of joinedAs(levels.slice(0, to).join('/'))) {
 			if (to === levels.length) {
@@ -18951,9 +18960,12 @@ function joinedAs(level: string): unknown[] {
 	else if (level === 'false') elements.push(false);
 	else {
 		const number = Number(level);
-		if (Number.isSafeInteger(number) || !/^-?[1-9][0-9]*$/.test(level)) {
-			if (Number.isFinite(number) && String(number) === level) elements.push(number);
-		} else if (BigInt(level) < 2n ** 64n && BigInt(level) > -(2n ** 64n)) elements.push(BigInt(level));
+		if (Number.isFinite(number) && String(number) === level) elements.push(number);
+		// a BigInt encodes as a number while it is a safe integer
+		if (!Number.isSafeInteger(number) && /^-?[1-9][0-9]*$/.test(level)) {
+			const integer = BigInt(level);
+			if (integer < 2n ** 64n && integer > -(2n ** 64n)) elements.push(integer);
+		}
 	}
 	return elements;
 }
