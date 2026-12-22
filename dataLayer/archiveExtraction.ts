@@ -372,13 +372,13 @@ async function writeEntry(
 	let written = 0;
 	const counter = new Transform({
 		transform(chunk: Buffer, _encoding, callback) {
-			written += chunk.length;
 			try {
 				charge(budgets, chunk.length);
 			} catch (error) {
 				callback(error);
 				return;
 			}
+			written += chunk.length;
 			callback(null, chunk);
 		},
 	});

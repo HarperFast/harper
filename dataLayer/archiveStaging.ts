@@ -354,7 +354,8 @@ async function stagedSinceReport(measuredAt: number | undefined, plan: StagingPl
 		recorded.add(id);
 		if (bytes === 0) return;
 		if (measuredAt === undefined) charges.set(id, bytes);
-		else if (!(record.created_at < measuredAt)) charges.set(id, bytes - writtenBy(record, bytes, measuredAt));
+		else if (!(Number.isFinite(record.created_at) && record.created_at < measuredAt))
+			charges.set(id, bytes - writtenBy(record, bytes, measuredAt));
 	};
 	for (const location of locations) {
 		for (const name of await listDirAsync(location)) {
@@ -389,15 +390,22 @@ async function stagedSinceReport(measuredAt: number | undefined, plan: StagingPl
 	return total;
 }
 
-/** Of `quota_bytes`, what the record's samples show was written before `measuredAt`; 0 without a valid sample. */
+/**
+ * Of `quota_bytes`, what the record's samples show was written before `measuredAt`. 0 unless every sample
+ * is valid and both its times and its bytes never decrease: a clock that stepped back leaves no order to trust.
+ */
 function writtenBy(record: any, quotaBytes: number, measuredAt: number): number {
+	const samples = record.quota_written;
+	if (!Array.isArray(samples)) return 0;
 	let written = 0;
-	if (!Array.isArray(record.quota_written)) return written;
-	for (const sample of record.quota_written) {
-		if (!Array.isArray(sample)) continue;
+	let lastAt = -Infinity;
+	for (const sample of samples) {
+		if (!Array.isArray(sample)) return 0;
 		const [at, bytes] = sample;
-		if (Number.isFinite(at) && at < measuredAt && Number.isFinite(bytes) && bytes >= 0 && bytes <= quotaBytes)
-			written = Math.max(written, bytes);
+		if (!Number.isFinite(at) || !Number.isFinite(bytes) || at < lastAt || bytes < written || bytes > quotaBytes)
+			return 0;
+		lastAt = at;
+		if (at < measuredAt) written = bytes;
 	}
 	return written;
 }
@@ -452,34 +460,45 @@ export const QUOTA_REPORT_LAG_MS = 2 * 60 * 1000;
 const QUOTA_MEASUREMENT_MAX_LAG_MS = QUOTA_STATUS_MAX_AGE_MS;
 
 /**
- * When a fresh quota report measured usage, at the earliest; undefined without one. A report whose own
- * `measuredAt` is outside what `QUOTA_MEASUREMENT_MAX_LAG_MS` allows is as stale.
+ * When a fresh quota report measured usage, at the earliest; undefined without one, or when its own
+ * `measuredAt` is not a time `QUOTA_MEASUREMENT_MAX_LAG_MS` allows, so that everything stays charged.
  */
 function quotaMeasuredAt(status: QuotaStatusData | null | undefined): number | undefined {
 	if (!isFreshQuotaStatus(status)) return undefined;
 	const { measuredAt, updatedAt } = status;
-	if (measuredAt === undefined) return updatedAt - QUOTA_REPORT_LAG_MS;
-	return measuredAt >= updatedAt - QUOTA_MEASUREMENT_MAX_LAG_MS && measuredAt <= updatedAt ? measuredAt : undefined;
+	if (measuredAt == null) return updatedAt - QUOTA_REPORT_LAG_MS;
+	return typeof measuredAt === 'number' &&
+		measuredAt >= updatedAt - QUOTA_MEASUREMENT_MAX_LAG_MS &&
+		measuredAt <= updatedAt
+		? measuredAt
+		: undefined;
 }
 
 const QUOTA_SAMPLE_INTERVAL_MS = 1000;
 
 /**
- * Samples, once a second until stopped, how many bytes under the quota's root an extraction's writes have
- * completed, for its record's `quota_written`: the samples a report still read could need, and the last one
- * before them.
+ * Samples, once a second and once more when stopped, how many bytes under the quota's root an extraction's
+ * writes have completed, for its record's `quota_written`: the samples a report still read could need, and
+ * the last one before them.
  */
 export function sampleQuotaWrites(completed: () => number): { samples: [number, number][]; stop: () => void } {
 	const samples: [number, number][] = [];
-	const timer = setInterval(() => {
+	const sample = () => {
 		// read before the time it is stamped with, so the writes had returned by then
 		const bytes = completed();
 		const at = Date.now();
 		if (bytes > (samples.at(-1)?.[1] ?? 0)) samples.push([at, bytes]);
 		while (samples.length > 1 && samples[1][0] < oldestChargeThatMatters()) samples.shift();
-	}, QUOTA_SAMPLE_INTERVAL_MS);
+	};
+	const timer = setInterval(sample, QUOTA_SAMPLE_INTERVAL_MS);
 	timer.unref();
-	return { samples, stop: () => clearInterval(timer) };
+	return {
+		samples,
+		stop: () => {
+			clearInterval(timer);
+			sample();
+		},
+	};
 }
 
 /** Any report still read measured after an archive this old, so a charge that old charges nothing. */
@@ -624,7 +643,8 @@ function lessReserve(available: number, size: number): number {
 export async function stagingBudgets(plan: StagingPlan): Promise<StagingBudgets> {
 	const report = await getQuotaStatus();
 	const measuredAt = quotaMeasuredAt(report);
-	const status = measuredAt === undefined ? null : report!;
+	// a fresh report with no usable measurement time still bounds the restore, with everything charged
+	const status = isFreshQuotaStatus(report) ? report : null;
 	const remaining = new Map<string, number>();
 	const keys = new Map<StagedPart, readonly string[]>();
 	for (const part of plan.parts) {

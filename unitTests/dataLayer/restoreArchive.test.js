@@ -1286,6 +1286,8 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 					samples.some(([at, bytes]) => at < record.created_at && bytes > 0 && bytes < record.archive.quota_bytes),
 					`a sample taken in the pause: ${JSON.stringify(samples)} of ${record.archive.quota_bytes}`
 				);
+				// and one when it stops, so the last second of writes is not left out
+				assert.strictEqual(samples.at(-1)[1], record.archive.quota_bytes);
 			});
 
 			it('charges an archive a report measured partway through only for what it wrote after', async function () {
@@ -1318,8 +1320,30 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 				sampled([[Date.now() - QUOTA_REPORT_LAG_MS - 30000, quotaBytes - 1000]]);
 				await assert.rejects(stage(), (error) => error.statusCode === 507);
 				report(Date.now());
+				// a measurement time it cannot use takes nothing off, and the report still bounds the restore
+				report(Date.now(), { measuredAt: Date.now() - 6 * 60000 });
+				sampled([[Date.now() - 7 * 60000, quotaBytes - 1000]]);
+				await assert.rejects(stage(), (error) => error.statusCode === 507);
+				report(Date.now(), { measuredAt: 'earlier' });
+				await assert.rejects(stage(), (error) => error.statusCode === 507);
+				// an unset one is as absent
+				report(Date.now(), { measuredAt: null });
+				sampled([[Date.now() - QUOTA_REPORT_LAG_MS - 1000, quotaBytes - 1000]]);
+				await admitted();
+				report(Date.now());
 				// nor does one that is not a sample
 				sampled([[Date.now() - QUOTA_REPORT_LAG_MS - 1000, 'all of it']]);
+				await assert.rejects(stage(), (error) => error.statusCode === 507);
+				// nor samples out of order, as a clock stepping back leaves them
+				sampled([
+					[Date.now() - QUOTA_REPORT_LAG_MS + 30000, 10],
+					[Date.now() - QUOTA_REPORT_LAG_MS - 1000, quotaBytes - 1000],
+				]);
+				await assert.rejects(stage(), (error) => error.statusCode === 507);
+				// and a record with no time of its own is charged as if written since
+				sampled([]);
+				const timeless = JSON.parse(readFileSync(file, 'utf8'));
+				writeFileSync(file, JSON.stringify({ ...timeless, created_at: null }));
 				await assert.rejects(stage(), (error) => error.statusCode === 507);
 				// a charge an installed archive keeps is judged by the same samples
 				sampled([[Date.now() - QUOTA_REPORT_LAG_MS - 1000, quotaBytes - 1000]]);
