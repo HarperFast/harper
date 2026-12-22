@@ -18920,24 +18920,17 @@ function collectionScanRanges(thisId: Id): Array<{ start: any; end: any }> {
 	};
 	return split([], 0) ? ranges : pairRanges(levels);
 }
-// each range is a seek, mostly empty: past this many (about six plain levels), the splits are bounded by two elements
+// each range is a seek, mostly empty: past this many (about six plain levels), the splits are bounded by two elements,
+// and past 32 levels, by two elements for a first element of up to 32 levels
 const MAX_SCAN_RANGES = 64;
 const MAX_SPLIT_LEVELS = Math.log2(MAX_SCAN_RANGES);
 const MAX_PAIR_LEVELS = 32;
-/** Every key under the prefix, its arrays bounded by their first element and, to 32 levels, the level after it */
+/** Every key under the prefix, its arrays bounded by the level after their first element's, to 32 levels */
 function pairRanges(levels: string[]): Array<{ start: any; end: any }> {
-	if (levels.length > MAX_PAIR_LEVELS) {
-		// a first element that is, or starts, the first level
-		const ranges: Array<{ start: any; end: any }> = joinedAs(levels[0]).map((first) => ({
-			start: [first],
-			end: [first, MAXIMUM_KEY],
-		}));
-		ranges.push({ start: levels[0] + '/', end: levels[0] + '0' });
-		return ranges;
-	}
 	const prefix = levels.join('/');
-	const ranges: Array<{ start: any; end: any }> = [{ start: prefix + '/', end: prefix + '0' }];
-	for (let to = 1; to <= levels.length; to++) {
+	const ranges: Array<{ start: any; end: any }> = [];
+	const depth = Math.min(levels.length, MAX_PAIR_LEVELS);
+	for (let to = 1; to <= depth; to++) {
 		for (const first of joinedAs(levels.slice(0, to).join('/'))) {
 			if (to === levels.length) {
 				ranges.push({ start: [first], end: [first, MAXIMUM_KEY] });
@@ -18950,6 +18943,10 @@ function pairRanges(levels: string[]): Array<{ start: any; end: any }> {
 			}
 		}
 	}
+	// a string under the prefix and, as an array sorts after the string of its first element, an array whose first
+	// element spans more levels than the ranges above take
+	const head = levels.length > MAX_PAIR_LEVELS ? levels.slice(0, MAX_PAIR_LEVELS).join('/') : prefix;
+	ranges.push({ start: head + '/', end: head + '0' });
 	return ranges;
 }
 function joinedAs(level: string): unknown[] {

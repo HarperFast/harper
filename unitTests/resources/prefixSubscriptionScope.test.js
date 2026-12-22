@@ -111,13 +111,17 @@ describe('a string-path prefix subscription reads one scope on every path', () =
 		// its first element spans two of the levels
 		const array = ['a/a', ...Array(598).fill('a'), 'y'];
 		await T.put(array, { value: 'deep array' });
-		const expected = [id + 'x', path(array)];
+		// and of 40 levels, past those bounded by their next element
+		const spanning = ['a/'.repeat(39) + 'a', ...Array(560).fill('a'), 'z'];
+		await T.put(spanning, { value: 'deep array' });
+		const expected = [id + 'x', path(array), path(spanning)];
 		assert.deepStrictEqual(sorted(await collect(T, { id, isCollection: true }, expected)), sorted(expected));
 	});
 
 	for (const [label, levels] of [
 		['a nested prefix', ['org', 'p1']],
 		['a prefix past the split budget', ['org', 'p1', 's', 't', 'u', 'v', 'w']],
+		['a 42-level prefix', ['org', 'p1', ...Array(40).fill('s')]],
 	]) {
 		it(`reads no rows of ${label}'s siblings that share its first key element`, async () => {
 			const { T } = await populated();
