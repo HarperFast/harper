@@ -165,9 +165,9 @@ describe('recycleWorker', () => {
 });
 
 describe('a rolling restart that reaches a worker being recycled (harper#5189)', () => {
-	const TYPE = 'recycle-restart-race';
+	// The overlapping type the race is on: a pre-started replacement on Linux, a post-shutdown one elsewhere.
+	const TYPE = 'replication';
 	let tracked = [];
-	// Exits when told to shut down, as a worker that resumed would; started copies are only counted.
 	function recyclingWorker(threadId) {
 		const worker = stalledWorker({ threadId, name: TYPE, posted: [], copies: 0 });
 		worker.postMessage = (message) => {
@@ -201,7 +201,7 @@ describe('a rolling restart that reaches a worker being recycled (harper#5189)',
 		assert.notStrictEqual(worker.wasShutdown, true, 'its exit must still count as unexpected');
 		assert.deepStrictEqual(worker.posted, []);
 		assert.strictEqual(worker.copies, 0, 'no replacement of the rollout’s own beside the crash restart');
-		assert.strictEqual(result.workersKeptOnOldCode, 0, 'its crash restart starts on the new code');
+		assert.strictEqual(result.workersKeptOnOldCode, 0);
 	});
 
 	it('still stops it when the restart only stops workers', async () => {

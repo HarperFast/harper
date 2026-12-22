@@ -2059,9 +2059,7 @@ async function replaceWorkers(
 		// thread keeps serving the HTTP ports throughout. This ordering is also what lets
 		// listenOnPorts() treat a dedicated listener's EADDRINUSE as an external conflict.
 		const platformCanPreStartReplacement = process.platform !== 'win32' && process.platform !== 'darwin' && !isBun;
-		// A worker being recycled is replaced by the crash restart its exit takes, on the code live by then. Marking it
-		// shut down here would turn that exit into an intentional one, so a replacement of ours that then failed to
-		// start would leave the slot empty (harper#5189). A restart that only stops workers still stops it.
+		// Its crash restart replaces it; marking it shut down would cancel that (see DESIGN.md, recycleWorker).
 		const leftToRecycle = (worker) => startReplacementThreads && worker.recycled === true;
 		if (startReplacementThreads) await untilNoCertificationArmed();
 		const restarting = workers.slice(0);
@@ -2092,14 +2090,15 @@ async function replaceWorkers(
 		const deferredUntilAnswered = new Set();
 		// a worker that exited on its own mid-restart is spliced out of `workers` and auto-restarted onto the new
 		// code (see the exit handler above); it is not still on the previous code even though this loop never got to it.
-		const untouchedAfter = (index) =>
+		// A recycling worker's crash restart boots on the live release, which a failed check leaves the old one.
+		const untouchedAfter = (index, releaseRefused = false) =>
 			restarting
 				.slice(index + 1)
 				.filter(
 					(other) =>
 						(!name || typeMatches(name, other.name)) &&
 						!other.wasShutdown &&
-						!leftToRecycle(other) &&
+						(releaseRefused || !leftToRecycle(other)) &&
 						workers.includes(other)
 				).length;
 		for (let index = 0; index < restarting.length; index++) {
@@ -2264,7 +2263,7 @@ async function replaceWorkers(
 					onProgress?.();
 					// A later replacement that fails its check ends the rollout, as a rejection does.
 					if (checks) {
-						workersKeptOnOldCode += untouchedAfter(index);
+						workersKeptOnOldCode += untouchedAfter(index, true);
 						break;
 					}
 					continue;
