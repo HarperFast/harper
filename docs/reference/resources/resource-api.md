@@ -353,11 +353,11 @@ tables.MyCache.sourcedFrom(MyDataSource);
 
 Options (all optional; prefer setting `expiration`, `eviction` and `scanInterval` via `@table` schema directives):
 
-| Option         | Description                                                                                                                     |
-| -------------- | ------------------------------------------------------------------------------------------------------------------------------- |
-| `expiration`   | Seconds until a record goes stale                                                                                               |
-| `eviction`     | Seconds after expiration before physical removal                                                                                |
-| `scanInterval` | Seconds between eviction scans                                                                                                  |
+| Option         | Description                                                                                                                         |
+| -------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
+| `expiration`   | Seconds until a record goes stale                                                                                                   |
+| `eviction`     | Seconds after expiration before physical removal                                                                                    |
+| `scanInterval` | Seconds between eviction scans                                                                                                      |
 | `timeout`      | <VersionBadge version="v5.4.7" /> Seconds until a fetched record must be ready (default `30`, `0` for no limit); `sourcedFrom` only |
 
 Harper automatically serializes concurrent requests for the same missing or stale record — all waiting requests share a single upstream fetch, preventing cache stampedes.
