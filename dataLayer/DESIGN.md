@@ -297,22 +297,24 @@ database directory and next to each blob root), and installed by rename (harper#
   which an older Harper reads as unreadable, blocking the database rather than reading the area as a
   repository.
 - **One extraction at a time** (`archiveExtractionLock.ts`), so a statfs sample excludes every earlier
-  upload; a `quota-status.json` sample, read for up to 5 minutes, is charged with every archive
-  extracted since the report (`stagedSinceReport`): one still staged by its `staged.json`, so that
-  charge ends with the area, and one installed by the same record, which `keepInstalledCharge` moves
-  to `<staging id>.charge` in the `` `restore` `` directory before the area goes, since its bytes are
-  then live data. The move is a rename, so it needs no space; if it fails the area stays, still
-  charging, and the startup sweep tries the move again before it removes the area (`sweepMayRemove`).
-  A record or charge that cannot be read is not one that charges nothing: it stays until its own
-  time says it is too old to matter, and until then an admission that meets it is refused with 503. A charge is the payload written under the quota's root (`quota_bytes`, counted even with no fresh report, which a later one can predate), with nothing taken off for the generation it replaced. It drops by what its samples (`quota_written`, `sampleQuotaWrites`) show was written by the measurement (`measuredAt` in the charge window, or `updatedAt` less `QUOTA_REPORT_LAG_MS` if absent; else nothing): samples count only returned `write()`s, as XFS quota does. A record-less area charges files written since the measurement less `WRITE_SETTLE_MS` (`writtenSince`): mtime is stamped before allocation, and Harper sets no mtime. A file linked into place whole, not
-  an flock: a deploy's worker restarts would strand an flock taken on an HTTP worker. A stale lock is
-  taken over by replacing it, under an OS lock held only across synchronous code, with the contender's
-  own, which lists the stale owner's areas as `abandoned` until they are removed (`takeOverStaleLock`), so a
-  contender that dies strands no marker; a worker terminated inside that synchronous section leaves the OS
-  lock held, refusing takeovers until restart. Startup removes a lock only if it still names the owner it
-  read, under the same OS lock. Whoever finds a lock abandoned removes each extraction's
-  parts all or none, by whether a receipt names its engine area; the main thread does so when the holding
-  thread exits.
+  upload. The lock is a file linked into place whole, not an flock, which a deploy's worker restarts
+  would strand on an HTTP worker. A stale lock is replaced (`takeOverStaleLock`), under an OS lock held
+  only across synchronous code, by the contender's own, listing the stale owner's areas as `abandoned`
+  until removed, so a dying contender strands no marker; a worker killed there blocks takeovers until
+  restart. Startup removes a lock only if it still names the owner it read, under the same OS lock.
+  Whoever finds a lock abandoned, or the main thread when the holder exits, removes each extraction's
+  parts all or none, by whether a receipt names its engine area.
+- **Quota charges** (`stagedSinceReport`): a `quota-status.json` under 5 minutes old is charged with
+  every archive extracted since it measured: by its `staged.json` while staged, and once installed
+  (live data) by that record renamed to `<staging id>.charge` in `` `restore` `` (`keepInstalledCharge`;
+  a rename needs no space; if it fails the area stays, charging, until `sweepMayRemove` retries at
+  startup). An unreadable record or charge refuses admission with 503 until its own time ages it out. A
+  charge is the payload written under the quota root (`quota_bytes`), counted even with no fresh report
+  (a later one can predate it) and with nothing off for the generation replaced, less what its samples
+  (`quota_written`) show returned from `write()` (as XFS counts) by the measurement (`measuredAt` in
+  the charge window, `updatedAt` less `QUOTA_REPORT_LAG_MS` if absent, else nothing). A record-less
+  area charges files written since the measurement less `WRITE_SETTLE_MS` (`writtenSince`): mtime is
+  stamped before allocation, and Harper sets none.
 
 ### Pulled archives: Harper writes a source's credentials to no durable record (`dataLayer/restorePull.ts`)
 
