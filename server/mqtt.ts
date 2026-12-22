@@ -41,7 +41,8 @@ import { verifyCertificate } from '../security/certificateVerification/index.ts'
 import { setTimeout as delay } from 'node:timers/promises';
 import { listReplicationPeers } from './replicationMembership.ts';
 import { registerMqttProcessDrain } from './threads/mqttProcessShutdown.ts';
-import { registerShutdownDrain } from '../components/shutdownDrain.ts';
+import { extendShutdownDeadline } from './threads/manageThreads.ts';
+import { getMqttDisconnectWindowMs, registerShutdownDrain } from '../components/shutdownDrain.ts';
 import { STOP_ACCEPTING, type SocketServer } from './Server.ts';
 import { onStartup } from '../utility/lifecycle.ts';
 import { toCloseReason } from './serverHelpers/webSocketCloseReason.ts';
@@ -482,6 +483,7 @@ export function resetShutdownDrainForTests() {
 	draining = false;
 	preparingWills = undefined;
 	closingClients = undefined;
+	endDisconnectWindow = new AbortController();
 }
 
 export function setTakeoverTimeoutForTests(milliseconds: number): number {
@@ -540,24 +542,31 @@ function beforeDeadline<T>(promise: Promise<T>, deadline: number, protocolVersio
 }
 let shutdownDisconnectRegistered = false;
 
-let preparingWills: Promise<() => Promise<void>>;
+type CloseClients = (deadlineMs?: number, signal?: AbortSignal) => Promise<void>;
+let preparingWills: Promise<CloseClients>;
 export function prepareWills(deadlineMs: number, signal?: AbortSignal, workerRestart = false) {
 	return (preparingWills ??= prepareShutdownWills(deadlineMs, signal, workerRestart));
 }
 let closingClients: Promise<void>;
+let endDisconnectWindow = new AbortController();
 export function disconnectClientsForShutdown(
 	deadlineMs = Date.now() + 5000,
 	signal?: AbortSignal,
 	workerRestart = false
 ) {
-	return (closingClients ??= prepareWills(deadlineMs, signal, workerRestart).then((close) => close()));
+	const end = endDisconnectWindow;
+	// a process stop can overtake a restart's window, and its deadline then ends that window
+	if (closingClients) setTimeout(() => end.abort(), Math.max(0, deadlineMs - Date.now())).unref();
+	return (closingClients ??= prepareWills(deadlineMs, signal, workerRestart).then((close) =>
+		close(deadlineMs, signal ? AbortSignal.any([signal, end.signal]) : end.signal)
+	));
 }
 
 async function prepareShutdownWills(
 	deadlineMs: number,
 	signal: AbortSignal | undefined,
 	workerRestart: boolean
-): Promise<() => Promise<void>> {
+): Promise<CloseClients> {
 	draining = true;
 	for (const listening of mqttListeners) listening?.[STOP_ACCEPTING]?.();
 	if (liveConnections.size === 0) return async () => {};
@@ -621,34 +630,60 @@ async function prepareShutdownWills(
 	for (const { session } of wills) {
 		session.willId = undefined;
 	}
-	return async () => {
+	return async (deadlineMs = Date.now(), signal) => {
 		closed = true;
-		const disconnectPacket = generate({ cmd: 'disconnect', reasonCode: SERVER_SHUTTING_DOWN } as any, {
-			protocolVersion: 5,
-		});
-		for (const connection of liveConnections) {
-			// one already closing has sent its DISCONNECT, its last packet, and ended its socket
-			const alreadyClosing = connection.closing;
-			connection.closing = true;
-			try {
-				// recorded now: the close events can arrive after the exit flush has sent its last report
-				markClose(connection.socket, MQTT_REASON.SHUTDOWN);
-				recordConnectionEnd(connection, closeCauseOf(connection.socket));
-				if (!alreadyClosing && connection.mqttOptions.protocolVersion >= 5) connection.send(disconnectPacket);
-			} catch (error) {
-				mqttLog.debug?.('Could not notify MQTT connection of shutdown', error);
-			} finally {
-				try {
-					if (!alreadyClosing) closeSocket(connection.socket);
-				} catch (error) {
-					mqttLog.debug?.('Could not close MQTT connection during shutdown', error);
-				}
-			}
-		}
-		liveConnections.clear();
-		for (const result of await Promise.allSettled(settled.map(({ session, id }) => session.deleteShutdownWill(id))))
+		// before the window: a process killed during it would leave these published wills to be published again
+		const deletions = Promise.allSettled(settled.map(async ({ session, id }) => session.deleteShutdownWill(id)));
+		await closeLiveConnections(deadlineMs, signal, workerRestart);
+		for (const result of await deletions)
 			if (result.status === 'rejected') mqttLog.warn('Failed to remove a settled MQTT shutdown will', result.reason);
 	};
+}
+
+/**
+ * Closes each accepted connection at a random time in its own equal share of `mqtt.shutdownDisconnectWindow`, so
+ * their clients do not all reconnect at once.
+ */
+async function closeLiveConnections(deadlineMs: number, signal: AbortSignal | undefined, workerRestart: boolean) {
+	const disconnectPacket = generate({ cmd: 'disconnect', reasonCode: SERVER_SHUTTING_DOWN } as any, {
+		protocolVersion: 5,
+	});
+	// a socket that never completed a CONNECT must not be able to hold the worker open
+	for (const connection of liveConnections)
+		if (!connection.session || connection.closing) closeForShutdown(connection, disconnectPacket);
+	const windowMs = Math.max(0, Math.min(getMqttDisconnectWindowMs(), deadlineMs - Date.now()));
+	if (workerRestart && windowMs > 0 && liveConnections.size > 0) extendShutdownDeadline(Date.now() + windowMs);
+	let shareStart = performance.now();
+	const windowEnd = shareStart + windowMs;
+	for (const connection of liveConnections) {
+		const share = (windowEnd - shareStart) / liveConnections.size;
+		const wait = shareStart + Math.random() * share - performance.now();
+		shareStart += share;
+		// a share can be shorter than a timer's millisecond; the connections already due then close in this turn
+		if (wait > 0 && !signal?.aborted) await delay(wait, undefined, { signal }).catch(() => {});
+		if (liveConnections.has(connection)) closeForShutdown(connection, disconnectPacket);
+	}
+}
+
+function closeForShutdown(connection: MqttConnection, disconnectPacket: Buffer) {
+	liveConnections.delete(connection);
+	// one already closing has sent its DISCONNECT, its last packet, and ended its socket
+	const alreadyClosing = connection.closing;
+	connection.closing = true;
+	try {
+		// recorded now: the close events can arrive after the exit flush has sent its last report
+		markClose(connection.socket, MQTT_REASON.SHUTDOWN);
+		recordConnectionEnd(connection, closeCauseOf(connection.socket));
+		if (!alreadyClosing && connection.mqttOptions.protocolVersion >= 5) connection.send(disconnectPacket);
+	} catch (error) {
+		mqttLog.debug?.('Could not notify MQTT connection of shutdown', error);
+	} finally {
+		try {
+			if (!alreadyClosing) closeSocket(connection.socket);
+		} catch (error) {
+			mqttLog.debug?.('Could not close MQTT connection during shutdown', error);
+		}
+	}
 }
 
 function registerShutdownDisconnect() {
@@ -656,8 +691,8 @@ function registerShutdownDisconnect() {
 	shutdownDisconnectRegistered = true;
 	registerMqttProcessDrain(prepareWills, disconnectClientsForShutdown);
 	registerShutdownDrain({
-		// The five-second MQTT budget fits the normal worker backstop. A will alone must
-		// never extend that backstop to the ten-minute blob drain ceiling.
+		// The five-second will budget fits the normal worker backstop, and the disconnect window extends it by
+		// itself. MQTT alone must never extend that backstop to the ten-minute blob drain ceiling.
 		hasWork: () => false,
 		drain: (deadline, signal) => disconnectClientsForShutdown(deadline, signal, true),
 	});

@@ -138,7 +138,7 @@ When the Harper process receives SIGTERM, SIGINT (Ctrl+C) or SIGQUIT, it shuts d
 
 1. Harper stops accepting new connections.
 2. Requests already in flight get a few seconds to finish (see the first note below).
-3. WebSocket connections close with code `1001` as soon as no request is in flight on any thread (or up to 0.25 seconds after the listener's own 5-second close timeout if another thread has not finished), because a request can be waiting on a replication peer's acknowledgement over one of them. With `http2` enabled on a listener, an open HTTP/2 session or WebSocket there delays this by up to 5 seconds. Under Bun, they are not closed this way, and a client that is behind in reading from the uWS HTTP server may see the connection drop instead. MQTT clients are disconnected earlier, when shutdown starts.
+3. WebSocket connections close with code `1001` as soon as no request is in flight on any thread (or up to 0.25 seconds after the listener's own 5-second close timeout if another thread has not finished), because a request can be waiting on a replication peer's acknowledgement over one of them. With `http2` enabled on a listener, an open HTTP/2 session or WebSocket there delays this by up to 5 seconds. Under Bun, they are not closed this way, and a client that is behind in reading from the uWS HTTP server may see the connection drop instead. MQTT clients are disconnected earlier, when shutdown starts, over [`mqtt.shutdownDisconnectWindow`](../mqtt/configuration.md#mqttshutdowndisconnectwindow).
 4. Component scopes close. Their [`'close'` listeners](../components/plugin-api.md#cleanup-on-shutdown) run once requests in flight have had a few seconds to finish.
 5. The process exits with code `0`.
 
@@ -256,6 +256,7 @@ mqtt:
 - `network.mtls` — Enable [mTLS](../security/mtls-authentication.md) for MQTT connections; sub-options: `user`, `required`, `certificateAuthority`, `certificateVerification`
 - `webSocket` — Enable MQTT over WebSocket on HTTP port; _Default_: `true`
 - `requireAuthentication` — Require credentials or mTLS; _Default_: `true`
+- `shutdownDisconnectWindow` <VersionBadge version="v5.5.0" /> — Time (ms) over which a stopping worker spreads its MQTT disconnects; `0` disconnects every client at once. See [`mqtt.shutdownDisconnectWindow`](../mqtt/configuration.md#mqttshutdowndisconnectwindow); _Default_: `2000`
 - `logging` — MQTT event logging (Added in: v4.6.0); sub-options: `path`, `level`, `tag`, `stdStreams`. See [Logging Configuration](../logging/configuration.md)
 
 ---

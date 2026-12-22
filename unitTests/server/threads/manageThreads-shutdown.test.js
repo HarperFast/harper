@@ -53,4 +53,26 @@ describe('manageThreads SHUTDOWN handler', () => {
 			await worker.terminate();
 		}
 	});
+
+	it('never asks main for an earlier exit backstop until the drains restore it', async () => {
+		const { worker, ready } = spawnFixture();
+		await ready;
+		try {
+			const requested = [];
+			const done = new Promise((resolve) =>
+				worker.on('message', (message) => {
+					if (message.type === 'extend-shutdown-deadline') requested.push(message.deadlineMs);
+					if (message.type === 'deadlines-requested') resolve();
+				})
+			);
+			const now = Date.now();
+			worker.postMessage({ type: 'drain-deadlines', deadlines: [now + 600_000, now + 2000] });
+			await done;
+			assert.deepStrictEqual(requested.slice(0, 2), [now + 600_000, now + 600_000]);
+			assert.strictEqual(requested.length, 3, 'a restore with nothing to restore sends nothing');
+			assert.ok(requested[2] < now + 60_000);
+		} finally {
+			await worker.terminate();
+		}
+	});
 });

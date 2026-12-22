@@ -301,8 +301,7 @@ function shutdownServers(exitDeadline: number | undefined = getProcessExitDeadli
 		return shutdownPromise;
 	}
 	const drainDeadline = shutdownDrainDeadline(Date.now(), getShutdownDrainCeilingMs(), exitDeadline);
-	const extendedForDrain = shutdownDrainsHaveWork();
-	if (extendedForDrain) extendShutdownDeadline(drainDeadline);
+	if (shutdownDrainsHaveWork()) extendShutdownDeadline(drainDeadline);
 	const phase = (name: string, run: () => unknown) => () =>
 		Promise.resolve()
 			.then(run)
@@ -312,9 +311,7 @@ function shutdownServers(exitDeadline: number | undefined = getProcessExitDeadli
 	// worker while that runtime is still live crashes the process. The manageThreads backstop
 	// timers still bound this if a scope's disposal hangs.
 	shutdownPromise = runShutdownDrains(drainDeadline)
-		.then(() => {
-			if (extendedForDrain) restoreShutdownDeadline();
-		})
+		.then(phase('restoring the exit backstop', restoreShutdownDeadline))
 		.then(phase('closing servers', closeServers))
 		.then(
 			phase('starting scope close', async () => {

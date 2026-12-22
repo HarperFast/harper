@@ -1110,6 +1110,11 @@
 					"type": "boolean",
 					"description": "Require authentication for MQTT connections. Default: true"
 				},
+				"shutdownDisconnectWindow": {
+					"type": ["integer", "null"],
+					"minimum": 0,
+					"description": "Time in ms over which a stopping worker spreads its MQTT disconnects, so clients do not all reconnect at once. On a process stop it ends 6 seconds before threads.shutdownTimeout. 0 disconnects every client at once. Default: 2000"
+				},
 				"logging": { "$ref": "#/definitions/loggerConfig" }
 			}
 		},

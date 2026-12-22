@@ -16,6 +16,12 @@ parentPort.on('message', (message) => {
 	if (message?.type === 'query-restart-number') {
 		parentPort.postMessage({ type: 'restart-number', value: manageThreads.restartNumber });
 	}
+	if (message?.type === 'drain-deadlines') {
+		manageThreads.restoreShutdownDeadline();
+		for (const deadline of message.deadlines) manageThreads.extendShutdownDeadline(deadline);
+		manageThreads.restoreShutdownDeadline();
+		parentPort.postMessage({ type: 'deadlines-requested' });
+	}
 });
 
 parentPort.postMessage({ type: 'ready' });

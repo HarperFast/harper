@@ -648,6 +648,7 @@ export function configValidator(configJson, skipFsValidation = false) {
 			}).required(),
 			webSocket: boolean.optional(),
 			requireAuthentication: boolean.optional(),
+			shutdownDisconnectWindow: number.integer().min(0).optional().empty(null),
 		}),
 		http: Joi.object({
 			corsAccessControlAllowHeaders: corsAllowHeadersConstraints,
