@@ -19,6 +19,7 @@ const { dirname, join } = require('node:path');
 const { threadId } = require('node:worker_threads');
 const {
 	applyStagedSwap,
+	assertStagedSwapInstalled,
 	assertUploadFits,
 	createStagingAreas,
 	keepInstalledCharge,
@@ -154,6 +155,7 @@ describe('archive staging', function () {
 					parts: [{ ...engine, destination: elsewhere, ino: String(statSync(elsewhere, { bigint: true }).ino) }],
 				};
 				assert.throws(() => applyStagedSwap(record), /is gone and the destination is not the staged directory/);
+				assert.throws(() => assertStagedSwapInstalled(record), /is not the directory the staged proof recorded/);
 			} finally {
 				rmSync(elsewhere, { recursive: true, force: true });
 			}
@@ -182,6 +184,39 @@ describe('archive staging', function () {
 			rmSync(record.parts[0].staged, { recursive: true });
 			renameSync(impostor, record.parts[0].staged);
 			assert.throws(() => verifyStagedSwap(record, databaseDir, blobRoots), /not the one the staged proof recorded/);
+		});
+
+		it('confirms after the swap that every recorded part is installed, from the disk and not the swap', function () {
+			stage();
+			assert.throws(() => assertStagedSwapInstalled(record), /did not install the database directory .* still staged/);
+
+			// a swap that installs the engine part and skips the first blob root, with the record whole
+			applyStagedSwap({ ...record, parts: record.parts.filter((part) => part.index !== 0) });
+			assert.throws(
+				() => assertStagedSwapInstalled(record),
+				(error) =>
+					error.message.includes(`did not install blob root 0 (${blobRoots[0]})`) &&
+					error.message.includes(record.parts[1].staged)
+			);
+			assert.strictEqual(readFileSync(join(blobRoots[0], 'content'), 'utf8'), 'live');
+
+			applyStagedSwap(record);
+			assertInstalled();
+			assert.deepStrictEqual(assertStagedSwapInstalled(record), [
+				{ kind: 'engine', ino: record.parts[0].ino },
+				{ kind: 'blobs', index: 0, ino: record.parts[1].ino },
+				{ kind: 'blobs', index: 1, ino: record.parts[2].ino },
+			]);
+
+			// with the staged directory gone, a destination that is not it, or a link to it, still fails
+			const [, , second] = record.parts;
+			const elsewhere = join(root, 'elsewhere');
+			renameSync(second.destination, elsewhere);
+			symlinkSync(elsewhere, second.destination, 'junction');
+			assert.throws(() => assertStagedSwapInstalled(record), /blob root 1 .* is not the directory the staged proof/);
+			rmSync(second.destination);
+			mkdirSync(second.destination);
+			assert.throws(() => assertStagedSwapInstalled(record), /blob root 1 .* is not the directory the staged proof/);
 		});
 
 		it('flushes the parents of a rename a retry finds already done, which the failed attempt never flushed', function () {

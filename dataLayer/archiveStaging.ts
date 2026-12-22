@@ -702,19 +702,58 @@ function sameInode(path: string, part: StagedPart): boolean {
 	}
 }
 
+function statIfPresent(path: string, followLink = true) {
+	try {
+		return followLink ? statSync(path, { bigint: true }) : lstatSync(path, { bigint: true });
+	} catch (error: any) {
+		if (error?.code === 'ENOENT') return undefined;
+		throw error;
+	}
+}
+
 /**
  * An inode number names a directory only within its filesystem, so an installed part is also checked to
  * be on the filesystem of its staging area, which outlives the rename. Both are read now: a device number
- * a reboot or remount renumbered changes on both sides.
+ * a reboot or remount renumbered changes on both sides. Returns the inode it found installed.
  */
+function installedIdentity(part: StagedPart): string | undefined {
+	const destination = statIfPresent(part.destination, false);
+	if (!destination?.isDirectory() || String(destination.ino) !== part.ino) return undefined;
+	const area = statIfPresent(dirname(part.staged));
+	return area?.dev === destination.dev ? String(destination.ino) : undefined;
+}
+
 function installedHere(part: StagedPart): boolean {
-	if (!sameInode(part.destination, part)) return false;
-	try {
-		return statSync(part.destination).dev === statSync(dirname(part.staged)).dev;
-	} catch (error: any) {
-		if (error?.code === 'ENOENT') return false;
-		throw error;
-	}
+	return installedIdentity(part) !== undefined;
+}
+
+export interface InstalledPart {
+	kind: StagedPart['kind'];
+	index?: number;
+	ino: string;
+}
+
+/**
+ * After the swap, over the record and not the swap's own loop: every part the staged proof recorded is
+ * the directory now at its destination, so a part the swap left on the previous generation fails the
+ * restore before its receipt commits. Metadata only, so the outage does not grow with the database.
+ */
+export function assertStagedSwapInstalled(record: StagedRecord): InstalledPart[] {
+	return record.parts.map((part) => {
+		const name = part.kind === 'engine' ? 'the database directory' : `blob root ${part.index}`;
+		if (statIfPresent(part.staged, false)) {
+			throw new Error(
+				`The swap did not install ${name} (${part.destination}): the proven directory is still staged at ${part.staged}`
+			);
+		}
+		const ino = installedIdentity(part);
+		if (ino === undefined) {
+			throw new Error(
+				`After the swap, ${name} (${part.destination}) is not the directory the staged proof recorded (inode ${part.ino})`
+			);
+		}
+		return { kind: part.kind, ...(part.index === undefined ? {} : { index: part.index }), ino };
+	});
 }
 
 /** Decided from the disk alone, so a retry after any crash runs the same table. */
