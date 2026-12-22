@@ -868,8 +868,15 @@ describeUnlessLmdb('restore publication', function () {
 			return files;
 		}
 
-		/** Outside the storage path, where a rescan would load it as a second database. */
-		const outsideStoragePath = (fixture) => join(fixture.dir, '..', '..', `linked-${fixture.name}`);
+		/**
+		 * Outside the storage path, where a rescan would load it as a second database, and one level below
+		 * the per-process root, whose direct children a later suite can open as databases.
+		 */
+		function outsideStoragePath(fixture) {
+			const parent = join(fixture.dir, '..', '..', 'linked-databases');
+			mkdirSync(parent, { recursive: true });
+			return join(parent, fixture.name);
+		}
 
 		function restoreAs(route, fixture, options = {}) {
 			if (route === 'online') return requestRestore(fixture.name, { backup_id: fixture.backupId, ...options });
