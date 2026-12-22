@@ -91,6 +91,7 @@ function assertWillAndNotices(fleet: Client[]) {
 			client.packets.filter(({ cmd }) => cmd === 'disconnect').map(({ reasonCode }) => reasonCode),
 			client.protocolVersion === 5 ? [SERVER_SHUTTING_DOWN] : []
 		);
+		if (client.protocolVersion === 5) strictEqual(client.packets.at(-1).cmd, 'disconnect');
 	}
 }
 

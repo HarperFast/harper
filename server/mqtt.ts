@@ -663,7 +663,7 @@ async function closeLiveConnections(deadlineMs: number, signal: AbortSignal | un
 		const due = shareStart + Math.random() * share;
 		shareStart += share;
 		// a share can be shorter than a timer's millisecond; the connections already due then close in this turn
-		if ((due > now || now - turnStart > DISCONNECT_TURN_MS) && now < windowEnd && !signal?.aborted) {
+		if ((due > now || now - turnStart > DISCONNECT_TURN_MS) && windowMs > 0 && !signal?.aborted) {
 			await delay(Math.max(1, due - now), undefined, { signal }).catch(() => {});
 			turnStart = performance.now();
 		}

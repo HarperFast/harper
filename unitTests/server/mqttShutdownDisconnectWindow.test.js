@@ -151,21 +151,24 @@ describe('MQTT disconnect window at shutdown', function () {
 
 	it('lets other work run between closes that are all due', async () => {
 		await connectMany(200);
-		setWindow(300);
+		setWindow(150);
 		let longest = 0;
 		let lastBeat = performance.now();
 		const beat = setInterval(() => {
 			longest = Math.max(longest, performance.now() - lastBeat);
 			lastBeat = performance.now();
 		}, 1);
-		// closing costs more than each connection's 1.5 ms share
+		// closing them all takes over twice the window
 		onClose = () => {
 			const until = performance.now() + 1.6;
 			while (performance.now() < until);
 		};
-		await mqtt.disconnectClientsForShutdown(Date.now() + 10_000);
-		await new Promise((resolve) => setTimeout(resolve, 5));
-		clearInterval(beat);
+		try {
+			await mqtt.disconnectClientsForShutdown(Date.now() + 10_000);
+			await new Promise((resolve) => setTimeout(resolve, 5));
+		} finally {
+			clearInterval(beat);
+		}
 		assert.ok(longest < 150, `the closes held the event loop for ${longest} ms`);
 	});
 
