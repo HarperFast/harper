@@ -490,7 +490,8 @@ thread with no recordable activity in a given second emits no row at all rather 
 An aggregate row sums, across threads, each thread's highest `maxDepth` in the period and each
 thread's mean `depth`. The per-thread peaks need not have happened at the same moment, so the summed
 `maxDepth` is an upper bound on the node's concurrent depth, and one thread's brief spike shows as that
-thread's share of it. For a finer view, lower [`analytics.aggregatePeriod`](#analyticsaggregateperiod).
+thread's share of it. With [`analytics.history`](#analyticshistory) on, the threads are summed in each
+finest-tier window (5 seconds by default), and the period's `maxDepth` is the largest of those sums. For a finer view, lower [`analytics.aggregatePeriod`](#analyticsaggregateperiod).
 Before v5.5.0 the per-second, per-thread values could be read from `hdb_raw_analytics`, which is no
 longer written (see [Per-thread reports](#per-thread-reports)). Tune the concrete alert threshold
 against a baseline for your workload, since absolute depth scales with worker-thread count and

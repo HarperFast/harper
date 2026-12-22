@@ -103,8 +103,8 @@ a report carried ten points and every later stage interpolated, which read high 
   object a thread sent, not as a row.
 - **A report's histogram is taken whole or not at all.** `HistogramSum.add` validates every run before adding a
   count (`countRuns`), so a damaged report cannot leave half its counts in a sum.
-- **Exact extremes hold on the period row only.** `quantiles` clamps to the merged `min`/`max` there; the history
-  record keeps counts, so a rolled-up row reads the bucket's value (a constant 5 reads 5.07).
+- **Exact extremes hold on a row from one window only.** `quantiles` clamps to the merged `min`/`max` there; the
+  history record keeps counts, so a row of several windows or periods reads the bucket's value (a constant 5 reads 5.07).
 - **What is not binned.** Magnitudes beyond 2^-64..2^64 share the edge buckets, and a non-finite value (a number
   past float32 range is stored as `Infinity`) is in `count` and `total` but in no bucket; ranks cover the binned values.
 
