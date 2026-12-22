@@ -135,8 +135,7 @@ export async function extractArchiveStream(
 	});
 	let admittedPayload = 0;
 	let largestChunk = 0;
-	const tail = Buffer.alloc(TAR_TRAILER_BYTES);
-	let tailFilled = 0;
+	let nonZeroEnd = 0;
 	const meter = new Transform({
 		transform(chunk: Buffer, _encoding, callback) {
 			result.inflatedBytes += chunk.length;
@@ -151,14 +150,11 @@ export async function extractArchiveStream(
 				);
 				return;
 			}
-			if (chunk.length >= TAR_TRAILER_BYTES) {
-				chunk.copy(tail, 0, chunk.length - TAR_TRAILER_BYTES);
-				tailFilled = TAR_TRAILER_BYTES;
-			} else {
-				const kept = Math.min(tailFilled, TAR_TRAILER_BYTES - chunk.length);
-				tail.copyWithin(0, tailFilled - kept, tailFilled);
-				chunk.copy(tail, kept);
-				tailFilled = kept + chunk.length;
+			for (let index = chunk.length - 1; index >= 0; index--) {
+				if (chunk[index] !== 0) {
+					nonZeroEnd = result.inflatedBytes - chunk.length + index + 1;
+					break;
+				}
 			}
 			callback(null, chunk);
 		},
@@ -329,11 +325,9 @@ export async function extractArchiveStream(
 		throw classify(error);
 	}
 	if (result.entries === 0) throw new ClientError('The archive contains no entries');
-	if (
-		tailFilled !== TAR_TRAILER_BYTES ||
-		tail.some((byte) => byte !== 0) ||
-		result.inflatedBytes < entriesEnd + TAR_TRAILER_BYTES
-	) {
+	// a whole tar has nothing after its last entry but zeros, at least its two-block end-of-archive marker;
+	// a record the reader consumed without surfacing an entry, such as a dangling pax header, is not zero
+	if (nonZeroEnd > entriesEnd || result.inflatedBytes < entriesEnd + TAR_TRAILER_BYTES) {
 		throw new ClientError(
 			'The archive ends without the tar end-of-archive marker, so it was cut short; download it again'
 		);

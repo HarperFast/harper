@@ -45,19 +45,28 @@ function archiveOf(entries, { manifest = {} } = {}) {
 	return tarOf(manifest === null ? entries : [manifestEntry(manifest), ...entries]);
 }
 
+/** Edits the tar header block at `offset` with `edit(block)`, then recomputes its checksum. */
+function rewriteHeader(tar, offset, edit) {
+	const block = tar.subarray(offset, offset + 512);
+	edit(block);
+	block.fill(0x20, 148, 156);
+	let sum = 0;
+	for (const byte of block) sum += byte;
+	block.write(`${sum.toString(8).padStart(6, '0')}\0 `, 148, 'latin1');
+}
+
+/** A tar header and contents for one record of typeflag `type`, with no end-of-archive marker. */
+async function recordOf(type, name, body) {
+	const record = (await tarOf([{ name, body }])).subarray(0, -1024);
+	rewriteHeader(record, 0, (block) => block.write(type, 156, 'latin1'));
+	return record;
+}
+
 /** As {@link tarOf}, but a name over 100 bytes is carried by a GNU long-name ('L') record, as GNU tar writes it. */
 async function gnuLongNameTarOf(entries) {
 	const parts = [];
 	for (const { name, body } of entries) {
-		if (Buffer.byteLength(name) > 100) {
-			const record = (await tarOf([{ name: '././@LongLink', body: Buffer.from(`${name}\0`) }])).subarray(0, -1024);
-			record[156] = 0x4c; // typeflag 'L'
-			record.fill(0x20, 148, 156);
-			let sum = 0;
-			for (let index = 0; index < 512; index++) sum += record[index];
-			record.write(`${sum.toString(8).padStart(6, '0')}\0 `, 148, 'latin1');
-			parts.push(record);
-		}
+		if (Buffer.byteLength(name) > 100) parts.push(await recordOf('L', '././@LongLink', Buffer.from(`${name}\0`)));
 		parts.push((await tarOf([{ name: name.slice(-100), body }])).subarray(0, -1024));
 	}
 	return Buffer.concat([...parts, Buffer.alloc(1024)]);
@@ -402,12 +411,18 @@ describe('archive extraction from a stream', function () {
 		const tar = await archiveOf([{ name: 'transaction_logs/', type: 'directory' }]);
 		const header = tar.indexOf('transaction_logs/');
 		assert.strictEqual(header % 512, 0);
-		tar.write('00000002000\0', header + 124, 'latin1');
-		tar.fill(0x20, header + 148, header + 156);
-		let sum = 0;
-		for (let index = header; index < header + 512; index++) sum += tar[index];
-		tar.write(`${sum.toString(8).padStart(6, '0')}\0 `, header + 148, 'latin1');
+		rewriteHeader(tar, header, (block) => block.write('00000002000\0', 124, 'latin1'));
 		await assert.rejects(extract(tar), /"transaction_logs\/" is a directory declaring 1024 bytes of contents/);
+	});
+
+	it('refuses a plain tar that ends in a pax record with zeros for contents, which no entry follows', async function () {
+		const entries = (await archiveOf([{ name: 'CURRENT', body: 'x' }])).subarray(0, -1024);
+		const tar = Buffer.concat([entries, await recordOf('x', 'PaxHeader', Buffer.alloc(1024))]);
+		assert.ok(
+			tar.subarray(-1024).every((byte) => byte === 0),
+			'precondition: it ends in two zero blocks'
+		);
+		await assert.rejects(extract(tar), /end-of-archive marker/);
 	});
 
 	it('refuses a stream that inflates past what its entries account for', async function () {
