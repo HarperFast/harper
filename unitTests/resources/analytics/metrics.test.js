@@ -3,7 +3,7 @@
 const assert = require('node:assert');
 const { execFileSync } = require('node:child_process');
 const { parse, samples, value } = require('promtext');
-const { Metrics, MAX_METRIC_SERIES, MAX_SCRAPE_SERIES, MAX_PENDING_ROWS } = require('#src/resources/analytics/metrics');
+const { Metrics, MAX_METRIC_SERIES, MAX_SCRAPE_SERIES } = require('#src/resources/analytics/metrics');
 const { MAX_METRICS } = require('#src/resources/analytics/metadata');
 const { binValues } = require('#src/resources/analytics/historyHistogram');
 const { metricsContentType } = require('#src/server/serverHelpers/contentTypes');
@@ -27,7 +27,7 @@ describe('native metrics', () => {
 		metrics = new Metrics((name) => name === 'describe_all');
 	});
 
-	it('arms the accumulator on the first scrape and stays armed across window resets', () => {
+	it('arms the accumulator on the first scrape, stays armed across window resets and folds the next report', () => {
 		// Arming the process is irreversible, so keep the rest of this suite on the default path.
 		execFileSync(
 			process.execPath,
@@ -46,7 +46,14 @@ describe('native metrics', () => {
 					'assert.ok(writer.metricsArmedForTests());',
 					"writer.scrapeMetrics('prometheus', () => true);",
 					'assert.ok(writer.metricsArmedForTests());',
-					'process.exit(0);',
+					// The listener folds a report before addAnalyticsReport returns.
+					"writer.addAnalyticsReport({ threadId: 3, metrics: [{ metric: 'served', count: 2, total: 2 }] });",
+					'(async () => {',
+					"\tlet text = '';",
+					"\tfor await (const chunk of writer.scrapeMetrics('prometheus', () => true)) text += chunk;",
+					'\tassert.match(text, /^harper_served_total 2$/m);',
+					'\tprocess.exit(0);',
+					'})();',
 				].join('\n'),
 			],
 			{ timeout: 20000 }
@@ -66,8 +73,8 @@ describe('native metrics', () => {
 			hostname: 'private',
 		};
 		const labels = { path: event.path, method: 'GET', type: 'http' };
-		await metrics.report(1, [event], live);
-		await metrics.report(2, [event], live);
+		metrics.report(1, [event], live);
+		metrics.report(2, [event], live);
 		metrics.removeThread(1);
 		const text = await scrape(metrics);
 		assert.strictEqual(text, await scrape(metrics));
@@ -79,7 +86,7 @@ describe('native metrics', () => {
 		assert.strictEqual(families[0].unit, 'seconds');
 		assert.strictEqual(value(families, 'harper_a_b_c_9_total', labels), 10);
 		assert.strictEqual(value(families, 'harper_a_b_c_9_sum_total', labels), 6);
-		await metrics.report(3, [event, { ...event, count: -4, total: -10 }], live);
+		metrics.report(3, [event, { ...event, count: -4, total: -10 }], live);
 		const legacy = await scrape(metrics, 'prometheus');
 		assert.doesNotMatch(legacy, /# EOF|# UNIT/);
 		assert.match(legacy, /# TYPE harper_a_b_c_9_total counter/);
@@ -89,15 +96,15 @@ describe('native metrics', () => {
 	it('keeps the latest gauges and replaces live byThread contributions, including a missing zero', async () => {
 		const gauge = { metric: 'mqtt-connections', byThread: true, connections: 4 };
 		const read = async () => value(parse(await scrape(metrics)), 'harper_mqtt_connections_connections');
-		await metrics.report(1, [gauge], live);
-		await metrics.report(2, [gauge], live);
+		metrics.report(1, [gauge], live);
+		metrics.report(2, [gauge], live);
 		assert.strictEqual(await read(), 8);
-		await metrics.report(1, [{ ...gauge, connections: 1 }], live);
+		metrics.report(1, [{ ...gauge, connections: 1 }], live);
 		assert.strictEqual(await read(), 5);
-		await metrics.report(2, [], live);
+		metrics.report(2, [], live);
 		assert.strictEqual(await read(), 1);
 		metrics.removeThread(1);
-		await metrics.report(1, [gauge, { metric: 'sent', count: 1 }], () => true);
+		metrics.report(1, [gauge, { metric: 'sent', count: 1 }], () => true);
 		assert.strictEqual(await read(), 0);
 		assert.strictEqual(value(parse(await scrape(metrics)), 'harper_sent_total'), 1);
 	});
@@ -113,8 +120,8 @@ describe('native metrics', () => {
 				],
 				live
 			);
-		await report(1, 500, 1e16);
-		await report(2, 2, 1);
+		report(1, 500, 1e16);
+		report(2, 2, 1);
 		const all = parse(await scrape(metrics));
 		assert.strictEqual(value(all, 'harper_event_loop_delay_maxDelay_seconds'), 0.5);
 		assert.strictEqual(value(all, 'harper_event_loop_delay_mean_seconds'), 0.251);
@@ -126,40 +133,39 @@ describe('native metrics', () => {
 		assert.strictEqual(value(survivor, 'harper_memory_heapUsed_bytes'), 1);
 	});
 
-	it('accounts for excess queued rows, resumes after draining and keeps accumulated values finite', async () => {
+	it('keeps accumulated values finite and counts each addition it skips', async () => {
 		const row = { metric: 'burst', count: 1, total: Number.MAX_VALUE };
-		const first = metrics.report(1, [row], live);
-		const second = metrics.report(2, new Array(MAX_PENDING_ROWS).fill(row), live);
-		await Promise.all([first, second]);
-		await metrics.report(3, [row], live);
+		metrics.report(1, [row], live);
+		metrics.report(2, [row], live);
 		const histogram = { ...sampled({ metric: 'duration' }, [1]), mean: Number.MAX_VALUE };
-		await metrics.report(1, [histogram, histogram], live);
+		metrics.report(1, [histogram, histogram], live);
 		const text = await scrape(metrics);
 		assert.doesNotMatch(text, / Infinity/);
 		const families = parse(text);
 		assert.strictEqual(value(families, 'harper_burst_total'), 2);
 		assert.strictEqual(value(families, 'harper_duration_seconds_count'), 1);
-		assert.strictEqual(value(families, 'harper_metrics_dropped_total'), MAX_PENDING_ROWS + 2);
+		assert.strictEqual(value(families, 'harper_metrics_dropped_total'), 2);
 	});
 
 	it('retains sparse full-text readings until an update, exit or telemetry disable', async () => {
 		const row = { metric: 'fulltext', perThread: true, cumulative: true, activeHandles: 1, native_apiVersion: 1 };
 		const read = async () => value(parse(await scrape(metrics)), 'harper_fulltext_activeHandles');
-		await metrics.report(1, [row], live);
-		await metrics.report(1, [], live);
+		metrics.report(1, [row], live);
+		metrics.report(1, [], live);
 		assert.strictEqual(await read(), 1);
 		assert.strictEqual(value(parse(await scrape(metrics)), 'harper_fulltext_native_apiVersion'), 1);
-		await metrics.report(1, [{ metric: 'fulltext', perThread: true, activeHandles: 0, closingHandles: 1 }], live);
+		metrics.report(1, [{ metric: 'fulltext', perThread: true, activeHandles: 0, closingHandles: 1 }], live);
 		assert.strictEqual(value(parse(await scrape(metrics)), 'harper_fulltext_native_apiVersion'), 0);
 		assert.strictEqual(await read(), 0);
 		assert.strictEqual(value(parse(await scrape(metrics)), 'harper_fulltext_closingHandles'), 0);
-		await metrics.report(2, [row], live);
+		metrics.report(2, [row], live);
 		assert.strictEqual(await read(), 1);
 		metrics.removeThread(2);
 		assert.strictEqual(await read(), 0);
-		const queued = Promise.all([metrics.report(1, [row], live), metrics.report(2, [row], live)]);
+		metrics.report(1, [row], live);
+		metrics.report(2, [row], live);
+		assert.strictEqual(await read(), 1);
 		metrics.clearFullText();
-		await queued;
 		assert.strictEqual(await read(), 0);
 	});
 
@@ -167,7 +173,7 @@ describe('native metrics', () => {
 		const index = { metric: 'fulltext', perThread: true, activeHandles: 4, path: 'x'.repeat(257) };
 		const closed = { ...index, activeHandles: 0, path: 'y'.repeat(257) };
 		for (const rows of [[index, closed], [closed, index], [closed]]) {
-			await metrics.report(1, rows, live);
+			metrics.report(1, rows, live);
 			assert.strictEqual(value(parse(await scrape(metrics)), 'harper_fulltext_activeHandles', { index: '(other)' }), 4);
 		}
 	});
@@ -203,7 +209,7 @@ describe('native metrics', () => {
 	it('projects reported buckets at inclusive powers of four, in exact seconds', async () => {
 		const row = sampled({ metric: 'duration' }, [0, 1 / 64, 4, 4, 4, 4.01, 2 ** 20, 2 ** 21]);
 		for (const multiple of [1, 2]) {
-			await metrics.report(
+			metrics.report(
 				multiple,
 				[row, { ...row, mean: Infinity }, { ...row, histogram: { total: 1, min: 1, max: 0 } }],
 				live
@@ -248,8 +254,8 @@ describe('native metrics', () => {
 			path: String(i),
 			count: 1,
 		}));
-		await metrics.report(1, rows, live);
-		await metrics.report(
+		metrics.report(1, rows, live);
+		metrics.report(
 			1,
 			rows.map(({ path }) => sampled({ metric: 'cost', path }, [1])),
 			live
@@ -257,7 +263,7 @@ describe('native metrics', () => {
 		const late = { metric: 'count', path: 'late', method: 'GET', count: 50 };
 		const elapsed = sampled({ metric: 'cost', path: 'late' }, [1]);
 		for (const multiple of [1, 2]) {
-			await metrics.report(1, [late, rows[0], elapsed], live);
+			metrics.report(1, [late, rows[0], elapsed], live);
 			const families = parse(await scrape(metrics));
 			assert.strictEqual(value(families, 'harper_count_total', { path: '0' }), 1 + multiple);
 			assert.strictEqual(value(families, 'harper_count_total', { path: '(other)' }), 50 * multiple);
@@ -276,13 +282,13 @@ describe('native metrics', () => {
 			count: 1,
 			total: 1,
 		}));
-		await metrics.report(1, rows, live);
+		metrics.report(1, rows, live);
 		const late = { ...rows.at(-1), path: 'late' };
 		for (const multiple of [1, 2]) {
 			metrics.beginCollection();
 			metrics.collect({ metric: 'database-size', database: 'a', size: 20 / multiple });
 			metrics.collect({ metric: 'database-size', database: 'b', size: 1 });
-			await metrics.report(2, [rows[0], late, { metric: 'new', count: 3 }], live);
+			metrics.report(2, [rows[0], late, { metric: 'new', count: 3 }], live);
 			const families = parse(await scrape(metrics));
 			assert.strictEqual(value(families, 'harper_database_size_size_bytes', { database: '(other)' }), 20 / multiple);
 			assert.strictEqual(value(families, 'harper_hit0_total', { path: '0' }), 1 + multiple);
@@ -298,12 +304,12 @@ describe('native metrics', () => {
 			path: String(i),
 			count: 1,
 		}));
-		await metrics.report(1, rows, live);
+		metrics.report(1, rows, live);
 		const event = { metric: 'success', path: 'p', count: 4, total: 3 };
 		metrics.collect({ metric: 'disk', database: 'db', size: 100, logSize: 20 });
-		await metrics.report(2, [event, rows[0], event, { metric: 'success', path: 'p', count: 2 }], live);
-		await metrics.report(2, [{ ...rows[0], newA: 1, newB: 1 }], live);
-		await metrics.report(
+		metrics.report(2, [event, rows[0], event, { metric: 'success', path: 'p', count: 2 }], live);
+		metrics.report(2, [{ ...rows[0], newA: 1, newB: 1 }], live);
+		metrics.report(
 			2,
 			[
 				{ metric: 'final', count: 1 },
@@ -325,8 +331,8 @@ describe('native metrics', () => {
 		for (const fields of [{ ...sampled({}, [1]), mean: NaN }, { path: 'empty' }]) {
 			const fresh = new Metrics(() => true);
 			const rows = Array.from({ length: MAX_METRICS }, (_, i) => ({ metric: 'bad' + i, ...fields }));
-			await fresh.report(1, rows, live);
-			await fresh.report(
+			fresh.report(1, rows, live);
+			fresh.report(
 				1,
 				[
 					{ metric: 'unrelated', count: 1 },
@@ -341,22 +347,23 @@ describe('native metrics', () => {
 		}
 	});
 
-	it('folds the rows it was given, not rows added to their array afterwards', async () => {
+	it('folds a whole report before the call returns, however large, so the next scrape reflects it', async () => {
 		const rows = [{ metric: 'once', count: 1 }];
-		const ahead = metrics.report(1, [{ metric: 'first', count: 1 }], live);
-		const queued = metrics.report(2, rows, live);
+		assert.strictEqual(metrics.report(1, new Array(200_000).fill({ metric: 'burst', count: 1 }), live), undefined);
+		assert.strictEqual(metrics.report(2, rows, live), undefined);
 		rows.push({ metric: 'later', count: 1 });
-		await Promise.all([ahead, queued]);
 		const families = parse(await scrape(metrics));
+		assert.strictEqual(value(families, 'harper_burst_total'), 200_000);
 		assert.strictEqual(value(families, 'harper_once_total'), 1);
 		assert.strictEqual(value(families, 'harper_later_total'), undefined);
+		assert.strictEqual(value(families, 'harper_metrics_dropped_total'), 0);
 	});
 
 	it('refuses a new pair together at the last family slot and still updates existing points', async () => {
 		const rows = Array.from({ length: MAX_METRICS - 1 }, (_, i) => ({ metric: 'used' + i, count: 1 }));
-		await metrics.report(1, rows, live);
+		metrics.report(1, rows, live);
 		const pair = { metric: 'success', path: 'p', count: 4, total: 3 };
-		await metrics.report(1, [pair, pair, { 'metric': 'single', 'a.b': 5, 'a-b': 3 }, rows[0]], live);
+		metrics.report(1, [pair, pair, { 'metric': 'single', 'a.b': 5, 'a-b': 3 }, rows[0]], live);
 		const text = await scrape(metrics);
 		assert.doesNotMatch(text, /harper_success/);
 		assert.match(text, /harper_single_a_b 5\n/);
@@ -368,12 +375,12 @@ describe('native metrics', () => {
 		const registrations = new Set(['serve']);
 		const totals = new Metrics((name) => registrations.has(name));
 		const row = { metric: 'calls', type: 'operation', path: 'serve', count: 1 };
-		await totals.report(1, [row], live);
+		totals.report(1, [row], live);
 		registrations.clear();
 		totals.removeThread(1);
-		await totals.report(1, [row, { ...row, path: 'unknown', count: 5 }], () => true);
+		totals.report(1, [row, { ...row, path: 'unknown', count: 5 }], () => true);
 		registrations.add('serve');
-		await totals.report(2, [row], live);
+		totals.report(2, [row], live);
 		const result = parse(await scrape(totals));
 		assert.strictEqual(value(result, 'harper_calls_total', { path: 'serve', type: 'operation' }), 3);
 		assert.strictEqual(value(result, 'harper_calls_total', { path: '(other)' }), 5);
@@ -385,10 +392,10 @@ describe('native metrics', () => {
 			path: String(i),
 			count: 1,
 		}));
-		await metrics.report(1, rows, live);
+		metrics.report(1, rows, live);
 		const fields = Array.from({ length: MAX_METRICS }, (_, i) => ({ metric: 'hit0', path: '0', ['late' + i]: 1 }));
-		await metrics.report(1, fields, live);
-		await metrics.report(
+		metrics.report(1, fields, live);
+		metrics.report(
 			2,
 			[
 				{ metric: 'hit0_late0', count: 4 },
@@ -408,8 +415,8 @@ describe('native metrics', () => {
 			path: String(i),
 			count: 1,
 		}));
-		await metrics.report(1, rows, live);
-		await metrics.report(
+		metrics.report(1, rows, live);
+		metrics.report(
 			1,
 			[
 				{ metric: 'filled0', path: 'excess', count: 1, total: 1 },
@@ -426,9 +433,9 @@ describe('native metrics', () => {
 
 	it('counts rejected measurements after the family limit without losing existing counters', async () => {
 		const rows = Array.from({ length: MAX_METRICS }, (_, i) => ({ metric: 'action' + i, count: 1 }));
-		await metrics.report(1, rows, live);
+		metrics.report(1, rows, live);
 		for (const multiple of [1, 2]) {
-			await metrics.report(2, [rows[0], { metric: 'late', count: 5 }], live);
+			metrics.report(2, [rows[0], { metric: 'late', count: 5 }], live);
 			const text = await scrape(metrics, multiple === 1 ? 'prometheus' : 'openmetrics');
 			assert.doesNotMatch(text, /harper_late/);
 			assert.match(text, new RegExp('\nharper_metrics_dropped_total ' + multiple + '\n'));
@@ -437,7 +444,7 @@ describe('native metrics', () => {
 	});
 
 	it('bounds unknown operations and emits unique families even after sanitization and suffix expansion', async () => {
-		await metrics.report(
+		metrics.report(
 			1,
 			[
 				{ metric: 'one.two', count: 3, path: 'unknown', type: 'operation' },
@@ -480,7 +487,7 @@ describe('native metrics', () => {
 	});
 
 	it('stops a cancelled iterator without ending another scrape', async () => {
-		await metrics.report(1, [{ metric: 'served', count: 4 }], live);
+		metrics.report(1, [{ metric: 'served', count: 4 }], live);
 		const cancelled = metrics.scrape('openmetrics')[Symbol.asyncIterator]();
 		const other = scrape(metrics);
 		const first = cancelled.next();

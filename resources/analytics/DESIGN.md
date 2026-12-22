@@ -29,7 +29,7 @@ produce the same rows, and keep it bounded:
   newest sealed one are kept whatever their size.
 - **Arrival listeners run after the fold.** `onAnalyticsReport` hands each report on in its own `try`, so a listener
   neither changes what is aggregated nor waits for the period. A listener must not change the rows it is handed; the
-  scrape fold, which outlives the call, copies only the array.
+  scrape fold reads them only during its call.
 - **A restart loses what waits:** the open period and any sealed ones. The exit flush's reports reach the arrival
   listeners; a first report at exit starts no scheduler, and a tick after exit began runs no cycle. The cadence marker is seeded from `hdb_analytics`
   (`findLastAggregationTime`) or, with history on, the store's newest tier-1 key, never from reports. With `aggregatePeriod: 0` no cycle runs, so nothing is folded.
@@ -180,8 +180,8 @@ that may hold a cutover, and creates none, and its directory is nested under `` 
 On the operations path, only the internal dispatch argument and ITC envelope select that iterable; the HTTP body
 cannot select it.
 The accumulator is an `onAnalyticsReport` listener, so it is offered each new report once, including a period that straddles activation.
-The accumulator folds reports in arrival order even when a fold yields. The first report can always
-run. A busy fold refuses work past 65,536 pending rows and counts the skipped rows without delaying storage.
+`Metrics.report` folds a whole report before the listener call returns, as the history fold does, so a scrape
+never lags stored analytics and no report is skipped. It keeps no queue and no copy of the rows.
 `storeCollectedMetric` adds the main thread's own measurements. A cycle's period rows reach `storeMetric`
 directly, because their reports already reached the accumulator or predate the first scrape. A sampled row adds the
 worker's scale-4 bucket counts, regrouped by `coarsenBuckets` into powers of four, which holds them exactly.

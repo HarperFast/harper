@@ -106,7 +106,6 @@ const HTTP_METHODS = new Set(METHODS);
 const MAX_LABEL_LENGTH = 256;
 export const MAX_METRIC_SERIES = 1000;
 export const MAX_SCRAPE_SERIES = 4096;
-export const MAX_PENDING_ROWS = 16 * MAX_SCRAPE_SERIES;
 const CHUNK_LENGTH = 16 * 1024;
 
 function escapeLabel(value: string): string {
@@ -234,9 +233,6 @@ export class Metrics {
 	#reserved = new Set(FIXED_NAMES);
 	#admitted = 0;
 	#dropped = 0;
-	#folding?: Promise<void>;
-	#foldBudget: EventLoopBudget;
-	#pending = 0;
 	#cycle = 0;
 	#completedCycle = 0;
 	#sparse = new Map<number, Map<Point, number>>();
@@ -302,7 +298,7 @@ export class Metrics {
 			}
 		}
 
-		let pending: Candidate[] | undefined;
+		let candidates: Candidate[] | undefined;
 		let reserved: Set<string> | undefined;
 		let families = this.#families.size;
 		let familyOverflow = false;
@@ -359,7 +355,7 @@ export class Metrics {
 				family = { metric, kind, points: new Map(), help, unit };
 				families++;
 			}
-			(pending ??= []).push({ field, value, family, name });
+			(candidates ??= []).push({ field, value, family, name });
 		};
 
 		const builtInShape = this.#declarations.shapeOf(metric);
@@ -397,25 +393,25 @@ export class Metrics {
 			}
 		}
 
-		if (!pending) return;
-		if (familyOverflow || (known && pending.length > remaining)) {
+		if (!candidates) return;
+		if (familyOverflow || (known && candidates.length > remaining)) {
 			// A group is admitted whole or not at all.
-			this.#dropped += pending.length;
+			this.#dropped += candidates.length;
 			return;
 		}
 		if (!series) this.#series.set(metric, (series = { keys: new Set(), fields: new Map(), closed: false, shape }));
 		if (labels !== overflow) {
-			if (pending.length > remaining) {
+			if (candidates.length > remaining) {
 				// A smaller future report must not reclaim a label already sent to overflow.
 				series.closed = true;
 				labels = overflow;
 			} else {
 				series.keys.add(labels);
-				this.#admitted += pending.length;
+				this.#admitted += candidates.length;
 			}
 		}
 		if (reserved) for (const name of reserved) this.#reserved.add(name);
-		for (const { field, value, family, name } of pending) {
+		for (const { field, value, family, name } of candidates) {
 			if (name) {
 				this.#families.set(name, family);
 				if (name === RESPONSE_FAMILY) this.#response = family;
@@ -491,53 +487,21 @@ export class Metrics {
 		return !count ? 0 : point.threads === 'mean' ? result / count : result;
 	}
 
-	// Keep arrival order across yields. A slow scrape accumulator never holds up the next report's own aggregation.
-	report(threadId: number, rows: Metric[], exited: (id: number) => boolean): Promise<void> {
-		const previous = this.#folding;
-		const cost = Math.max(1, rows.length);
-		if (previous && this.#pending + cost > MAX_PENDING_ROWS) {
-			this.#dropped += rows.length;
-			return Promise.resolve();
-		}
-		// The fold outlives the call, and a later listener may add rows to the array it was handed.
-		rows = rows.slice();
-		this.#pending += cost;
-		if (!previous) this.#foldBudget = new EventLoopBudget();
-		const sparse = this.#sparse;
-		const fold = () => this.#fold(threadId, rows, exited, sparse);
-		const next = previous ? previous.then(fold, fold) : fold();
-		this.#folding = next;
-		const settled = () => {
-			this.#pending -= cost;
-			if (this.#folding === next) this.#folding = undefined;
-		};
-		void next.then(settled, settled);
-		return next;
-	}
-
-	async #fold(
-		threadId: number,
-		rows: Metric[],
-		exited: (id: number) => boolean,
-		sparse: Map<number, Map<Point, number>>
-	) {
+	/** Folds one thread's report before it returns, so the next scrape reflects all of it. */
+	report(threadId: number, rows: Metric[], exited: (id: number) => boolean): void {
 		const gauges = new Map<Point, number>();
 		let updates: Map<Point, number> | undefined;
-		for (const row of rows) {
-			const pause = this.#foldBudget.pause();
-			if (pause) await pause;
-			this.#record(row, row.metric === METRIC.FULL_TEXT ? (updates ??= new Map()) : gauges);
-		}
+		for (const row of rows) this.#record(row, row.metric === METRIC.FULL_TEXT ? (updates ??= new Map()) : gauges);
 		if (threadId < 0 || exited(threadId)) return;
 		this.#threadGauges.set(threadId, gauges);
 		// A full-text report is incremental. A window without that index says nothing about its gauges.
 		if (updates) {
-			const live = sparse.get(threadId) ?? new Map<Point, number>();
+			const live = this.#sparse.get(threadId) ?? new Map<Point, number>();
 			for (const [point, value] of updates) {
 				if (value === -Infinity) live.delete(point);
 				else live.set(point, value);
 			}
-			sparse.set(threadId, live);
+			this.#sparse.set(threadId, live);
 		}
 	}
 
