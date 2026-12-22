@@ -718,10 +718,11 @@ async function refusedForBlobRoots(lock: RestoreLock, receipt: RestoreReceipt, c
 		return false;
 	} catch (error) {
 		if (!(error instanceof ClientError)) throw error;
+		const refusal = /[.!?]$/.test(error.message) ? error.message : `${error.message}.`;
 		await failAttempt(
 			lock,
 			receipt,
-			`${error.message} This attempt replaced nothing; once that is fixed, finish it with restore_backup resume=true, or withdraw it with restore_backup cancel=true`,
+			`${refusal} This attempt replaced nothing; once that is fixed, finish it with restore_backup resume=true, or withdraw it with restore_backup cancel=true`,
 			true
 		);
 		return true;
