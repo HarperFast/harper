@@ -5586,9 +5586,9 @@ export class NodeReplicationConnection extends EventEmitter implements PrivatePa
 	configuredNodeName?: string;
 	// The subscription half of this connection's key; differs from `url` only for a proxied failover subscription.
 	subscriptionUrl?: string;
-	// The main thread's assignment this connection serves, set from the subscribe-to-node that placed it; a
-	// primary subscription's reports carry it so a retired owner's late report cannot speak for its
-	// replacement. A proxied failover subscription has none — those reports are not owner-fenced.
+	// The main thread's assignment this connection serves, set from the subscribe-to-node that placed it. Its
+	// reports carry it, with subscriptionUrl, so a retired owner's late report cannot speak for its replacement:
+	// a primary is fenced by its entry's assignment, a proxied failover subscription by its own.
 	assignment?: number;
 	// Shared-memory connection-health buffer for this outbound (db, peer) link, stashed by replicateOverWS
 	// once resolved so close()/forceReconnect() can record DOWN/error without re-resolving auditStore (W1).
@@ -6077,12 +6077,20 @@ export class NodeReplicationConnection extends EventEmitter implements PrivatePa
 			name?: string;
 			database: string;
 			url: string;
+			subscriptionUrl?: string;
 			finished: boolean;
 			closeCode?: number;
 			closeReason?: string;
 			rejected?: boolean;
 			assignment?: number;
-		} = { name: this.nodeName, database: this.databaseName, url: this.url, finished, assignment: this.assignment };
+		} = {
+			name: this.nodeName,
+			database: this.databaseName,
+			url: this.url,
+			subscriptionUrl: this.subscriptionUrl,
+			finished,
+			assignment: this.assignment,
+		};
 		if (closeCode !== undefined) report.closeCode = closeCode;
 		if (closeReason) report.closeReason = closeReason;
 		if (rejectionWait) report.rejected = true;
@@ -13915,6 +13923,7 @@ export function replicateOverWS(
 					database: databaseName,
 					url: options.url,
 					latency,
+					subscriptionUrl: options.connection?.subscriptionUrl,
 					assignment: options.connection?.assignment,
 					...metadata,
 				});
@@ -13965,6 +13974,7 @@ export function replicateOverWS(
 			// connectedToNode assigns latency unconditionally, so omitting it here would blank the
 			// cluster_status latency for this link until the next pong.
 			latency: options.connection.latency,
+			subscriptionUrl: options.connection.subscriptionUrl,
 			assignment: options.connection.assignment,
 			...metadata,
 		});
