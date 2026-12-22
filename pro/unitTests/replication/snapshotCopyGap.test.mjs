@@ -38,9 +38,9 @@ describe('A node that joined from a snapshot, asking the source it was taken fro
 	it('presents a mark that matches nothing when its join was stamped without one', () => {
 		const { sourceCopies: _dropped, ...unmarked } = joined;
 		assert.strictEqual(present({ joined: unmarked }), '');
-		assert.notStrictEqual(
+		assert.match(
 			snapshotCopyGap('', true, () => '-'),
-			undefined
+			/no record of the base copies its snapshot holds/
 		);
 	});
 	it('presents a mark that matches nothing when its stamp cannot be read, since the route may stand on a join start', () => {
@@ -139,31 +139,31 @@ describe('Waiting for the base copy a database is receiving to end', () => {
 
 	it('does not wait when no pass is live, whatever dead passes left behind', async () => {
 		const started = performance.now();
-		assert.strictEqual(await awaitNoLiveCopyPass(store([], new Set()), 5_000), true);
-		assert.strictEqual(await awaitNoLiveCopyPass(store(['dead'], new Set()), 5_000), true);
+		assert.strictEqual(await awaitNoLiveCopyPass(store([], new Set()), 5_000), 'idle');
+		assert.strictEqual(await awaitNoLiveCopyPass(store(['dead'], new Set()), 5_000), 'idle');
 		assert.ok(performance.now() - started < 400);
 	});
 	it('resolves once the live pass has ended', async () => {
 		const live = new Set(['running']);
 		const waiting = awaitNoLiveCopyPass(store(['running', 'dead'], live), 10_000);
 		setTimeout(() => live.delete('running'), 100);
-		assert.strictEqual(await waiting, true);
+		assert.strictEqual(await waiting, 'idle');
 	});
 	it('gives up at its bound, or when told to stop, while the pass is still live', async () => {
 		const live = new Set(['running']);
-		assert.strictEqual(await awaitNoLiveCopyPass(store(['running'], live), 50), false);
+		assert.strictEqual(await awaitNoLiveCopyPass(store(['running'], live), 50), 'live');
 		let stopped = false;
 		const waiting = awaitNoLiveCopyPass(store(['running'], live), 60_000, () => stopped);
 		stopped = true;
-		assert.strictEqual(await waiting, false);
+		assert.strictEqual(await waiting, 'live');
 	});
 	it('reads nothing once told to stop, as the database may be gone by then', async () => {
 		let scans = 0;
 		const retired = { dbisDb: { getRange: () => (scans++, []) }, hasLock: () => true };
-		assert.strictEqual(await awaitNoLiveCopyPass(retired, 60_000, () => true), false);
+		assert.strictEqual(await awaitNoLiveCopyPass(retired, 60_000, () => true), 'live');
 		assert.strictEqual(scans, 0);
 	});
-	it('resolves false on a scan that fails, and by its bound rather than a poll later', async () => {
+	it('says it cannot tell when the scan fails, and gives up by its bound rather than a poll later', async () => {
 		const dropped = {
 			dbisDb: {
 				getRange: () => {
@@ -171,9 +171,9 @@ describe('Waiting for the base copy a database is receiving to end', () => {
 				},
 			},
 		};
-		assert.strictEqual(await awaitNoLiveCopyPass(dropped, 60_000), false);
+		assert.strictEqual(await awaitNoLiveCopyPass(dropped, 60_000), 'unknown');
 		const started = performance.now();
-		assert.strictEqual(await awaitNoLiveCopyPass(store(['running'], new Set(['running'])), 50), false);
+		assert.strictEqual(await awaitNoLiveCopyPass(store(['running'], new Set(['running'])), 50), 'live');
 		assert.ok(performance.now() - started < 400, 'waited a whole poll past its bound');
 	});
 });
@@ -218,13 +218,13 @@ describe('A base copy pass a database begins receiving', function () {
 					.map(({ pass }) => pass),
 				['pass-1']
 			);
-			assert.strictEqual(await awaitNoLiveCopyPass(rootStore, 50), false);
+			assert.strictEqual(await awaitNoLiveCopyPass(rootStore, 50), 'live');
 			await settleCopyBounds(T.dbisDB, new Map([[copier, 450]]), copier, rootStore, 'pass-1');
 			assert.strictEqual(receivedCopiesMark(T.dbisDB), begun, 'a settled pass stays in the mark');
 		} finally {
 			rootStore.unlock(copyPassLockKey('pass-1'));
 		}
-		assert.strictEqual(await awaitNoLiveCopyPass(rootStore, 50), true);
+		assert.strictEqual(await awaitNoLiveCopyPass(rootStore, 50), 'idle');
 		assert.strictEqual(
 			snapshotCopyGap(receivedCopiesMark(T.dbisDB), true, () => receivedCopiesMark(T.dbisDB)),
 			undefined

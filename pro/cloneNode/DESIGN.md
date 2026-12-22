@@ -116,7 +116,8 @@ has ended (`awaitNoLiveCopyPass`), because a copy walked during one misses the r
 ends at the source's last entry and the clone keeps the higher position, so behind a source idle since the snapshot the
 row stays on the join start: the clone records that a copy from the source finished (`[baseCopyComplete, id]`, written
 before the copy cursor is removed) and presents nothing from then on. A stamp the clone cannot read presents a mark
-that matches nothing, until that record exists. Not covered: a pass that begins after the clone has received on the
+that matches nothing, until that record exists. A source that does not advertise `snapshotCopies` would ignore the mark,
+so the clone asks it for a base copy. Not covered: a pass that begins after the clone has received on the
 route, or during the copy (harper#5173, harper#5032), and a delete the source made between the snapshot and the copy,
 which a base copy does not carry (harper#4860).
 

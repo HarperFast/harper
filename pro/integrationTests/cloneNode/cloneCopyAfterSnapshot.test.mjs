@@ -85,7 +85,6 @@ async function startLeaderBehindItsMember(ctx, expected, started, { leaderEnv = 
 	for (const { id, value } of [...added, ...updated, ...last]) expected.set(id, value);
 	await sleep(FIRST_FLOOR_MS);
 
-	/** Starts the member, which copies into the leader; resolves when that copy began, once the leader holds its rows. */
 	const copyIntoLeader = async () => {
 		const mark = await logMark(memberCtx.harper);
 		await startHarper(memberCtx, {
@@ -227,7 +226,7 @@ suite(
 	(ctx) => {
 		const expected = new Map();
 		const started = [];
-		// how long the leader holds the first commit of the copy it receives, which keeps that pass live
+		// the leader holds the first commit of the copy it receives this long, which keeps that pass live
 		const PASS_MS = 90_000;
 		const JOIN_HOLD_MS = 60_000;
 		const ASKED_AGAIN = `is owed a base copy of ${DATABASE} over its snapshot join while this node is still receiving one`;

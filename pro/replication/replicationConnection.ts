@@ -223,6 +223,7 @@ import {
 	peerSupportsOwnOriginRecovery,
 	peerSupportsBlobResend,
 	peerSupportsLogAnswer,
+	peerComparesSnapshotCopies,
 	peerSupportsOriginFloors,
 	peerCertifiesCheckpointFloors,
 	peerSupportsRecordLocks,
@@ -943,12 +944,10 @@ export function logAnswerRefusal(state: {
 }
 
 /**
- * The mark a request to `sourceName` presents while what this node holds of the source of its snapshot join is still
- * the snapshot: its route to the source stands on the join start, with nothing received on it, and no base copy from
- * the source has finished here (`copied`) or is being resumed. The source compares the base copy passes the snapshot
- * holds with its own (`snapshotCopyGap`). A join stamped by a build that kept no mark presents an empty one, which
- * matches nothing, as does a stamp that cannot be read (`joined` null): the route may stand on a join start, and only
- * a copy is safe from there.
+ * The mark a request to the source of this node's snapshot join presents while what it holds of the source is still
+ * the snapshot: nothing received on the route, and no base copy from the source finished (`copied`) or resuming. An
+ * empty mark matches nothing. It stands for a join stamped without one, and for a stamp that cannot be read
+ * (`joined` null), where the route may stand on a join start and only a copy is safe.
  */
 export function snapshotCopiesToPresent(
 	joined: SnapshotJoin | null | undefined,
@@ -969,10 +968,9 @@ export function snapshotCopiesToPresent(
 }
 
 /**
- * Why a requester resuming from a snapshot of this node's database cannot be replayed to, or undefined. `presented`
- * is the mark of the base copy passes its snapshot holds; a pass this node began receiving since wrote rows with no
- * log entry, which no replay from the snapshot's start delivers. Undefined without a mark: the request is not from a
- * snapshot, and nothing is read.
+ * Why a requester resuming from a snapshot of this node's database cannot be replayed to, or undefined: a pass this
+ * node began receiving since wrote rows with no log entry. Without a mark the request is not from a snapshot, and
+ * nothing is read.
  */
 export function snapshotCopyGap(
 	presented: unknown,
@@ -987,27 +985,34 @@ export function snapshotCopyGap(
 	} catch {
 		return 'its record of the base copies it received cannot be read';
 	}
-	return presented === current ? undefined : 'this node began receiving a base copy after that snapshot was taken';
+	if (presented === current) return undefined;
+	return typeof presented === 'string' && presented.length > 0
+		? 'this node began receiving a base copy after that snapshot was taken'
+		: 'the requester has no record of the base copies its snapshot holds';
 }
 
 /**
- * Resolves whether no base copy pass into this database is live, after waiting up to `timeoutMs` for that. A scan
- * that fails says nothing either way, so it resolves false and the caller asks again.
+ * Waits up to `timeoutMs`, or until `stop()`, for no base copy pass into this database to be live. `unknown`: the
+ * scan failed, as it does on a database being dropped, which says nothing either way.
  */
-export async function awaitNoLiveCopyPass(rootStore: any, timeoutMs: number, stop?: () => boolean): Promise<boolean> {
+export async function awaitNoLiveCopyPass(
+	rootStore: any,
+	timeoutMs: number,
+	stop?: () => boolean
+): Promise<'idle' | 'live' | 'unknown'> {
 	const deadline = performance.now() + timeoutMs;
 	// `stop` first: a closed subscription's database may be gone, and the scan would read a retired store
 	while (!stop?.()) {
 		try {
-			if (!copyReservations(rootStore).some((reservation) => reservation.live)) return true;
+			if (!copyReservations(rootStore).some((reservation) => reservation.live)) return 'idle';
 		} catch {
-			return false;
+			return 'unknown';
 		}
 		const remaining = deadline - performance.now();
-		if (remaining <= 0) return false;
+		if (remaining <= 0) break;
 		await delay(Math.min(COPY_PASS_POLL_MS, remaining));
 	}
-	return false;
+	return 'live';
 }
 
 /** Keyed by peer id on a database that joined from a snapshot: what this node holds of the peer is a finished copy. */
@@ -12314,7 +12319,7 @@ export function replicateOverWS(
 															boundsAfterProbe && getLogPurgeTrackedFrom(auditStore)
 														);
 												}
-												// read last: a pass that begins after this is one the requester follows as any peer does
+												// read last: a pass that begins after this read is not seen (harper#5032)
 												const snapshotGap =
 													presentedCopies === undefined
 														? undefined
@@ -12398,19 +12403,20 @@ export function replicateOverWS(
 											}
 											// a projection goes only to a receiver that asked for it, so it is accepted too
 											if (currentSequenceId > 0 || sendingProjection) subscriptionResidencySender?.replaying();
-											if (currentSequenceId === 0 && presentedCopies !== undefined) {
-												// a copy walked now would miss the rows a live pass applies behind the walk; a retry of an interrupted
-												// repair asks from 0 and still presents its snapshot, so the wait is not only for a start this pass zeroed
-												const settled = await awaitNoLiveCopyPass(
+											// only a node that records the passes it receives has any to wait for
+											if (currentSequenceId === 0 && presentedCopies !== undefined && supportsCheckpointFloors()) {
+												// A copy walked now would miss the rows a live pass applies behind the walk. A request can carry the
+												// mark with a start of 0, as a repair interrupted before its first cursor does.
+												const passes = await awaitNoLiveCopyPass(
 													auditStore.rootStore,
 													COPY_PASS_SETTLE_WAIT_MS,
 													() => closed || wsClosed || connectionSuperseded()
 												);
 												if (closed || wsClosed || connectionSuperseded()) return;
-												if (!settled) {
+												if (passes !== 'idle') {
 													logger.warn?.(
 														connectionId,
-														`Peer ${remoteNodeName} is owed a base copy of ${databaseName} over its snapshot join while this node is still receiving one; closing so the peer asks again once that copy has ended.`
+														`Peer ${remoteNodeName} is owed a base copy of ${databaseName} over its snapshot join ${passes === 'live' ? 'while this node is still receiving one' : 'and this node could not tell whether it is still receiving one'}; closing so the peer asks again.`
 													);
 													wsClosed = true;
 													close(1013, 'Receiving a base copy');
@@ -15562,8 +15568,11 @@ export function replicateOverWS(
 								() => {
 									try {
 										return dbisDB?.getSync([BASE_COPY_COMPLETE, nodeId]) !== undefined;
-									} catch {
-										// a record that cannot be read vouches for no copy
+									} catch (error) {
+										logger.warn?.(
+											`Could not read whether a base copy of ${databaseName} from ${node.name} finished here; asking it as a node still on its snapshot`,
+											error
+										);
 										return false;
 									}
 								}
@@ -15854,6 +15863,15 @@ export function replicateOverWS(
 				}
 				let cursorless = false;
 				if (forceFullCopyOnWidening) {
+					startTime = 0;
+				} else if (
+					snapshotCopies !== undefined &&
+					!(peerCapabilitiesLearned && peerComparesSnapshotCopies(peerCapabilities))
+				) {
+					// the peer would ignore the mark and replay its log, which cannot hold a base copy it received since
+					logger.warn?.(
+						`Requesting full copy of database ${databaseName} from ${getNodeURL(node)}: it does not compare this node's snapshot with the base copies it has received`
+					);
 					startTime = 0;
 				} else if (startTime === 1) {
 					// We resolved no resume cursor for this source (no direct seqId, no recorded lastTxnTime).

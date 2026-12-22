@@ -189,10 +189,9 @@ export interface CopyBoundChange {
 }
 
 /**
- * Names the base copy passes this database has begun receiving: the token of the latest, which no earlier state of
- * the database held. A pass's rows carry no log entry, so a copy of this database holding another mark (a snapshot
- * taken before the pass) lacks rows that no replay of this node's log delivers. A malformed row throws: read as
- * absent, it would equal the mark of a database that received nothing.
+ * Names the base copy passes this database has begun receiving, by the token of the latest. A snapshot of it that
+ * holds another mark lacks rows no replay of this node's log delivers, since a pass's rows carry no log entry. A
+ * malformed row throws: read as absent, it would equal the mark of a database that received nothing.
  */
 export function receivedCopiesMark(dbisDb: any): string {
 	const row = dbisDb.getSync([COPY_PASS_KEY]);
