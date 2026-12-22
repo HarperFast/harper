@@ -706,6 +706,15 @@ describe('SQL null and negation predicates on an indexed column that can hold ar
 					sql(`SELECT id FROM ${SCALAR_DB}.${Table.tableName} WHERE val IS NOT NULL ORDER BY val LIMIT 1`, 'new'),
 					/exceeded maxSortRows/
 				);
+				// another condition leads, so Table.search sorts the rows and the cap does not apply
+				const combinedRows = await sql(
+					`SELECT id FROM ${SCALAR_DB}.${Table.tableName} WHERE grp = 'g' AND val IS NOT NULL ORDER BY val LIMIT 1`,
+					'new'
+				);
+				assert.deepStrictEqual(
+					combinedRows.map((r) => r.id),
+					['a']
+				);
 				const fallbackRows = await sql(
 					`SELECT id FROM ${SCALAR_DB}.${Table.tableName} WHERE val IS NOT NULL ORDER BY val LIMIT 1`,
 					'auto'
