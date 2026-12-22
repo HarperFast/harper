@@ -18,19 +18,11 @@ Index of every design note: [DESIGN.md](../DESIGN.md).
 
 ### `rollbackVersion` holds one-way features off (`upgrade/featureActivation.ts`)
 
-A feature whose data the previous minor cannot read registers with `registerGatedFeature` and reads `enabled()`: on unless root key `rollbackVersion` precedes the feature's version. An explicit setting wins both ways, so gated features must tolerate being off over data they already wrote. Opt-in is an owner ruling: default-off needs a per-node prior-version record.
+A feature whose data the previous minor cannot read registers with `registerGatedFeature`; root key `rollbackVersion` holds it off until `activate_features`. Each rule is a comment at its enforcing symbol, except:
 
-The answer is needed before the first database opens (the codec freezes then), so:
-
-- It comes from the composed document, not flat config (which drops a map under a camel-case key): `captureRollbackVersion` runs at composition; `getComposedRollbackVersion()` is `undefined` until then, and earlier checks answer held without latching.
-- No bare env var or CLI alias (`ROLLBACK_VERSION_CONFIG_KEY` is outside `CONFIG_PARAMS`): `bin/run.ts` applies those after `install()` and store opens, and their parser reads `5.10` as 5.1. JSON env layers compose it with no special handling.
-- Only a string names a version (`packRollbackVersion`); other values hold every gated feature (refusing to start would be an outage, and a number already lost `5.10`). `set_configuration` rejects malformed values (`assertRollbackVersionValid`) and flushes the file before answering (`updateConfigValue`, wherever the filesystem accepts sync, `isUnsupportedSyncError`).
-
-Process state is one shared int32 ceiling (highest packed `major.minor` on by default), latched on first use on the main thread. Workers inherit it with the startup value and `restartRequired` answers (`getFeatureActivationWorkerData`), never reading newer config; a worker without it holds everything. `activateFeatures` runs on the main thread (`chooseOperation` forwards it) under `withRootConfigPublicationLock`: it deletes the key durably, then raises the ceiling, refusing while a process env layer sets it (`envLayerNaming`). The guarantee covers one unchanging source during an upgrade; cross-source moves or overrides follow existing composition. Its permission entry has a null API name so no role `operations` list grants it (cluster-peer requests still bypass authorization as for every operation).
-
-The root entry is always this setting: reserved component name, skipped by the loader, ignored by `applyRootConfigEffect`, and excluded by `cloneRootEntries`. `get_status` derives pending restart (`featureActivationNeedsRestart`) because restarting workers clears the component flag without changing startup state. Per-node only: replicated formats must not register until senders write for the lowest peer `rollbackVersion`.
-
-Tests: `unitTests/upgrade/featureActivation.test.js`, `featureActivationOperation.test.js`, `unitTests/config/rollbackVersionSetting.test.js`, and `integrationTests/upgrade/release-gate.test.ts` (re-pin `integrationTests/upgrade/previous-minor` when `package.json`'s minor advances).
+- A gated feature tolerates being off over data it wrote: the key or an explicit `false` can arrive later.
+- Per node: a replicated format must not register until senders write for the lowest peer `rollbackVersion`.
+- Re-pin `integrationTests/upgrade/previous-minor` when `package.json`'s minor advances (`release-gate.test.ts`).
 
 ## Opening a source LMDB DBI for migration must thread through `compression`
 

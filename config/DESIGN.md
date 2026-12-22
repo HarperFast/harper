@@ -44,9 +44,9 @@ the file boot reads whenever a boot source exists (`ROOTPATH` or a boot props fi
 so the write fails rather than landing in a copy boot will not read); the document's `rootPath` can
 point elsewhere, so it decides only with no boot source at all, as during an install.
 Stranded earlier writes are not merged: choosing between divergent documents is the operator's call.
-A write another durable record depends on passes `atomicWriteFile({ durable: true })`, which fsyncs the
-content through its write handle before the rename and the directory after it; the default stays
-unsynced, since every other config write is re-derivable.
+A write another durable record depends on, or an operation's (`fromOperation`), passes
+`atomicWriteFile({ durable: true })`, which fsyncs the content through its write handle before the
+rename and the directory after it; others are re-derivable, so unsynced.
 
 ## Root config watchers must read synchronously (`config/readConfigFileSync.ts`)
 
