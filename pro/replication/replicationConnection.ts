@@ -206,7 +206,7 @@ import { recoveryRangeFor, settleOwnOriginReport } from './ownOriginRecovery.ts'
 import { decodeLockControlPayload } from '../../resources/recordLockCoordinator.ts';
 import { CLUSTER_RECORD_LOCKS_ENABLED } from './recordLockConfig.ts';
 import { requiresLegacyCopyVerification, verifyLegacyCopyBaseline } from './legacyCopy.ts';
-import { getThisNodeName } from '../../server/nodeName.ts';
+import { getThisNodeName, getThisNodeUrl } from '../../server/nodeName.ts';
 import { isDedicatedPoolWorker } from '../../server/threads/workerPools.ts';
 import { broadcast, onMessageByType } from '../../server/threads/manageThreads.js';
 import * as env from '../../utility/environment/environmentManager.js';
@@ -10702,7 +10702,8 @@ export function replicateOverWS(
 						const subscribesOwnData = subscribesThisNode(
 							nodeSubscriptions.map(({ name }) => name).filter((name) => name !== remoteNodeName),
 							getThisNodeName(),
-							nodeRowUrl
+							nodeRowUrl,
+							getThisNodeUrl()
 						);
 						if (subscribesOwnData && dropOwnOriginExclusion(excludedNodes, nodeSubscriptions, getThisNodeName()))
 							logger.warn?.(
@@ -10994,15 +10995,15 @@ export function replicateOverWS(
 						// Every record at or below it was framed or skipped: the skip timer advertises only this (harper#4819).
 						let walkedSequenceId = 0;
 						let ownSendNodeId: number | undefined;
-						let ownOriginSkipWarnedAt = 0;
 						let ownOriginSkipsSinceWarn = 0;
+						let ownOriginWarnHeld = false;
 						// Every skip still advances the peer's cursor, so a write made here that this subscription does not cover
-						// is gone for that peer unless someone sees this: warn, throttled, at the first skip and then once a minute.
+						// is gone for that peer unless someone sees this: warn at the first skip, then at most once a minute.
 						const warnOwnOriginSkip = () => {
-							// the clock is read at the first skip and then once per 256, not per record
-							if (++ownOriginSkipsSinceWarn % 256 !== 1 && ownOriginSkipWarnedAt) return;
-							const now = Date.now();
-							if (now - ownOriginSkipWarnedAt < OWN_ORIGIN_SKIP_WARN_INTERVAL) return;
+							ownOriginSkipsSinceWarn++;
+							if (ownOriginWarnHeld) return;
+							ownOriginWarnHeld = true;
+							setTimeout(() => (ownOriginWarnHeld = false), OWN_ORIGIN_SKIP_WARN_INTERVAL).unref();
 							logger.warn?.(
 								connectionId,
 								`Skipped ${ownOriginSkipsSinceWarn} write(s) made on this node (${getThisNodeName()}) for ${remoteNodeName} on ${databaseName}: its subscription does not cover this node's origin, and its resume cursor still advances past them. A node renamed since the peer last saw it causes this; the peer subscribed to`,
@@ -11010,7 +11011,6 @@ export function replicateOverWS(
 								'excluding',
 								excludedNodes
 							);
-							ownOriginSkipWarnedAt = now;
 							ownOriginSkipsSinceWarn = 0;
 						};
 						// The queued frame holds part of a transaction a corrupt frame cut short: sent, the peer would commit half

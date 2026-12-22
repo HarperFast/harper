@@ -16,7 +16,7 @@ export function skipCounterPosition(reason: SkipReason): number {
 	return SKIP_COUNTER_POSITIONS[reason];
 }
 
-/** The per-reason counts of a (database, peer) link, or undefined when it has skipped nothing. */
+/** Undefined when the link has skipped nothing. */
 export function readSkipCounters(status: Float64Array | undefined): Partial<Record<SkipReason, number>> | undefined {
 	if (!status) return;
 	let counters: Partial<Record<SkipReason, number>> | undefined;
@@ -65,13 +65,15 @@ export function dropOwnOriginExclusion(
 export function subscribesThisNode(
 	names: string[],
 	ownName: string | undefined,
-	urlOf: (name: string) => string | undefined
+	urlOf: (name: string) => string | undefined,
+	ownConfiguredUrl?: string
 ): boolean {
 	if (!ownName || names.includes(ownName)) return true;
-	const ownUrl = urlOf(ownName);
+	if (names.length === 0) return false;
+	const ownUrls = [urlOf(ownName), ownConfiguredUrl].filter(Boolean);
 	return names.every((name) => {
 		const url = urlOf(name);
-		return !url || url === ownUrl;
+		return !url || ownUrls.includes(url);
 	});
 }
 

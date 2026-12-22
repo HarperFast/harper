@@ -86,6 +86,13 @@ describe('send-side skips (harper#4819)', function () {
 		it('reads a subscription naming another member with its own address as a relay', () => {
 			assert.equal(subscribesThisNode(['other'], 'self', urlOf), false);
 			assert.equal(subscribesThisNode(['stale', 'other'], 'self', urlOf), false);
+			assert.equal(subscribesThisNode([], 'self', urlOf), false);
+		});
+
+		it('matches this node by its configured address when its own row has none', () => {
+			const onlyStale = (name) => (name === 'stale' ? 'wss://self:9933' : undefined);
+			assert.equal(subscribesThisNode(['stale'], 'self', onlyStale, 'wss://self:9933'), true);
+			assert.equal(subscribesThisNode(['stale'], 'self', onlyStale, 'wss://elsewhere:9933'), false);
 		});
 
 		it('tells a failover proxy session from a direct one', () => {
