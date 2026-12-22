@@ -231,7 +231,7 @@ function assertDarkArmedWindow(log, { sigstopAt, sigcontAt }, minDarkMs) {
 	const hold = lines.findIndex((line) => line.includes(HOLD_LINE));
 	const heldResume = lines.findIndex((line, index) => index > hold && line.includes(RESUME_LINE));
 	ok(
-		heldResume > hold && lineTime(lines[heldResume]) >= sigstopAt,
+		heldResume > hold && heldResume <= lastResume && lineTime(lines[heldResume]) > sigstopAt,
 		'precondition: the held commit must release the commit-backlog pause while the source is stopped'
 	);
 	const windowStart = Math.max(lineTime(lines[lastFrame]), lineTime(lines[lastResume]));
