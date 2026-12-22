@@ -223,7 +223,6 @@ import {
 	peerSupportsOwnOriginRecovery,
 	peerSupportsBlobResend,
 	peerSupportsLogAnswer,
-	peerComparesSnapshotCopies,
 	peerSupportsOriginFloors,
 	peerCertifiesCheckpointFloors,
 	peerSupportsRecordLocks,
@@ -1003,6 +1002,7 @@ export async function awaitNoLiveCopyPass(
 	const deadline = performance.now() + timeoutMs;
 	// `stop` first: a closed subscription's database may be gone, and the scan would read a retired store
 	while (!stop?.()) {
+		if (rootStore.isOpen?.() === false) return 'unknown';
 		try {
 			if (!copyReservations(rootStore).some((reservation) => reservation.live)) return 'idle';
 		} catch {
@@ -12403,23 +12403,28 @@ export function replicateOverWS(
 											}
 											// a projection goes only to a receiver that asked for it, so it is accepted too
 											if (currentSequenceId > 0 || sendingProjection) subscriptionResidencySender?.replaying();
-											// only a node that records the passes it receives has any to wait for
-											if (currentSequenceId === 0 && presentedCopies !== undefined && supportsCheckpointFloors()) {
+											const passRoot = auditStore.rootStore;
+											if (
+												currentSequenceId === 0 &&
+												presentedCopies !== undefined &&
+												typeof passRoot?.hasLock === 'function'
+											) {
 												// A copy walked now would miss the rows a live pass applies behind the walk. A request can carry the
 												// mark with a start of 0, as a repair interrupted before its first cursor does.
 												const passes = await awaitNoLiveCopyPass(
-													auditStore.rootStore,
+													passRoot,
 													COPY_PASS_SETTLE_WAIT_MS,
 													() => closed || wsClosed || connectionSuperseded()
 												);
 												if (closed || wsClosed || connectionSuperseded()) return;
 												if (passes !== 'idle') {
+													const receiving = passes === 'live';
 													logger.warn?.(
 														connectionId,
-														`Peer ${remoteNodeName} is owed a base copy of ${databaseName} over its snapshot join ${passes === 'live' ? 'while this node is still receiving one' : 'and this node could not tell whether it is still receiving one'}; closing so the peer asks again.`
+														`Peer ${remoteNodeName} is owed a base copy of ${databaseName} over its snapshot join ${receiving ? 'while this node is still receiving one' : 'and this node could not tell whether it is still receiving one'}; closing so the peer asks again.`
 													);
 													wsClosed = true;
-													close(1013, 'Receiving a base copy');
+													close(1013, receiving ? 'Receiving a base copy' : 'Base copy state unreadable');
 													return;
 												}
 											}
@@ -12957,8 +12962,7 @@ export function replicateOverWS(
 													currentSequenceId
 												);
 												// The full copy is done — tell the follower to clear its resume cursor and fall back to
-												// normal audit-log replication from the persisted seqId (copyStartTime, or the position it
-												// already stored when that is higher).
+												// normal audit-log replication from the persisted seqId (which is copyStartTime).
 												ws.send(encode([COPY_COMPLETE]));
 												copying = false;
 												if (sendingProjection) return;
@@ -15863,15 +15867,6 @@ export function replicateOverWS(
 				}
 				let cursorless = false;
 				if (forceFullCopyOnWidening) {
-					startTime = 0;
-				} else if (
-					snapshotCopies !== undefined &&
-					!(peerCapabilitiesLearned && peerComparesSnapshotCopies(peerCapabilities))
-				) {
-					// the peer would ignore the mark and replay its log, which cannot hold a base copy it received since
-					logger.warn?.(
-						`Requesting full copy of database ${databaseName} from ${getNodeURL(node)}: it does not compare this node's snapshot with the base copies it has received`
-					);
 					startTime = 0;
 				} else if (startTime === 1) {
 					// We resolved no resume cursor for this source (no direct seqId, no recorded lastTxnTime).

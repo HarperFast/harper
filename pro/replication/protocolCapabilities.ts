@@ -96,14 +96,6 @@ export const BLOB_RESEND_CAPABILITY = 1;
  */
 export const LOG_ANSWER_CAPABILITY = 1;
 
-/**
- * Level at which a sender compares the `snapshotCopies` mark of a requester still on its snapshot-join start with the
- * base copy passes it has received, and copies instead of replaying when they differ. A sender below it would ignore
- * the mark and replay, so such a requester asks it for a base copy. Advertised only by a build that records the
- * passes it receives (RocksDB).
- */
-export const SNAPSHOT_COPIES_CAPABILITY = 1;
-
 /** Effective values for one socket: versions and levels are already `min(local, peer)`. */
 export interface ResolvedPeerCapabilities {
 	safeCopyAudit: number;
@@ -122,7 +114,6 @@ export interface ResolvedPeerCapabilities {
 	ownOriginRecovery: number;
 	blobResend: number;
 	logAnswer: number;
-	snapshotCopies: number;
 }
 
 /** Coerces, because the comparison it replaces did: see the kind table in DESIGN.md. */
@@ -180,7 +171,6 @@ export function resolvePeerCapabilities(
 		ownOriginRecovery: resolveLevel(bag?.ownOriginRecovery, OWN_ORIGIN_RECOVERY_CAPABILITY, 0),
 		blobResend: resolveLevel(bag?.blobResend, BLOB_RESEND_CAPABILITY, 0),
 		logAnswer: resolveLevel(bag?.logAnswer, LOG_ANSWER_CAPABILITY, 0),
-		snapshotCopies: resolveLevel(bag?.snapshotCopies, SNAPSHOT_COPIES_CAPABILITY, 0),
 	});
 }
 
@@ -218,10 +208,6 @@ export function peerSupportsBlobResend(resolved: ResolvedPeerCapabilities): bool
 
 export function peerSupportsLogAnswer(resolved: ResolvedPeerCapabilities): boolean {
 	return resolved.logAnswer >= LOG_ANSWER_CAPABILITY;
-}
-
-export function peerComparesSnapshotCopies(resolved: ResolvedPeerCapabilities): boolean {
-	return resolved.snapshotCopies >= SNAPSHOT_COPIES_CAPABILITY;
 }
 
 /** The only reader of the `recordLocks` level: the send gate and the participant set both go through here. */
@@ -287,7 +273,6 @@ export function buildLocalCapabilities(
 		ownOriginRecovery: perOriginLogs ? OWN_ORIGIN_RECOVERY_CAPABILITY : 0,
 		blobResend: BLOB_RESEND_CAPABILITY,
 		logAnswer: perOriginLogs ? LOG_ANSWER_CAPABILITY : 0,
-		snapshotCopies: perOriginLogs ? SNAPSHOT_COPIES_CAPABILITY : 0,
 	});
 }
 
@@ -310,8 +295,7 @@ export function samePeerCapabilities(a: ResolvedPeerCapabilities | undefined, b:
 		a.confirmationMarkers === b.confirmationMarkers &&
 		a.ownOriginRecovery === b.ownOriginRecovery &&
 		a.blobResend === b.blobResend &&
-		a.logAnswer === b.logAnswer &&
-		a.snapshotCopies === b.snapshotCopies
+		a.logAnswer === b.logAnswer
 	);
 }
 

@@ -157,6 +157,12 @@ describe('Waiting for the base copy a database is receiving to end', () => {
 		stopped = true;
 		assert.strictEqual(await waiting, 'live');
 	});
+	it('says it cannot tell, without a scan, once the database has closed', async () => {
+		let scans = 0;
+		const closed = { isOpen: () => false, dbisDb: { getRange: () => (scans++, []) }, hasLock: () => true };
+		assert.strictEqual(await awaitNoLiveCopyPass(closed, 60_000), 'unknown');
+		assert.strictEqual(scans, 0);
+	});
 	it('reads nothing once told to stop, as the database may be gone by then', async () => {
 		let scans = 0;
 		const retired = { dbisDb: { getRange: () => (scans++, []) }, hasLock: () => true };

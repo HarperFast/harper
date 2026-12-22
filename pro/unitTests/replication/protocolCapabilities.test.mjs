@@ -17,8 +17,6 @@ import {
 	OWN_ORIGIN_RECOVERY_CAPABILITY,
 	BLOB_RESEND_CAPABILITY,
 	LOG_ANSWER_CAPABILITY,
-	SNAPSHOT_COPIES_CAPABILITY,
-	peerComparesSnapshotCopies,
 	peerSupportsLogAnswer,
 	SUBSCRIPTION_SETUP_ACK_CAPABILITY,
 	TABLE_LIFECYCLE_CAPABILITY,
@@ -61,7 +59,6 @@ describe('resolvePeerCapabilities — absent and legacy shapes', () => {
 				ownOriginRecovery: 0,
 				blobResend: 0,
 				logAnswer: 0,
-				snapshotCopies: 0,
 			}
 		);
 	});
@@ -94,7 +91,6 @@ describe('resolvePeerCapabilities — absent and legacy shapes', () => {
 			'residencyStubCopy',
 			'safeCopyAudit',
 			'shardingRecovery',
-			'snapshotCopies',
 			'subscriptionSetupAck',
 			'subscriptionSetupBudgetMs',
 			'tableLifecycle',
@@ -279,7 +275,6 @@ describe('buildLocalCapabilities / the advertised NODE_NAME frame', () => {
 				ownOriginRecovery: OWN_ORIGIN_RECOVERY_CAPABILITY,
 				blobResend: BLOB_RESEND_CAPABILITY,
 				logAnswer: LOG_ANSWER_CAPABILITY,
-				snapshotCopies: SNAPSHOT_COPIES_CAPABILITY,
 			}
 		);
 		assert.strictEqual(Object.isFrozen(local), true);
@@ -292,19 +287,6 @@ describe('buildLocalCapabilities / the advertised NODE_NAME frame', () => {
 			peerSupportsOriginCursors(resolvePeerCapabilities(buildLocalCapabilities(1, true, false))),
 			false
 		);
-	});
-
-	it('advertises snapshotCopies only with per-origin transaction logs, which a build before the mark lacks', () => {
-		assert.strictEqual(buildLocalCapabilities(90_000, true, false).snapshotCopies, 0);
-		assert.strictEqual(
-			peerComparesSnapshotCopies(resolvePeerCapabilities(buildLocalCapabilities(1, true, true, true))),
-			true
-		);
-		// a build that answers from its log and serves join snapshots, and would ignore the mark
-		const { snapshotCopies: _omitted, ...earlierBag } = buildLocalCapabilities(1, true, true, true);
-		const earlier = resolvePeerCapabilities(earlierBag);
-		assert.strictEqual(peerSupportsLogAnswer(earlier), true);
-		assert.strictEqual(peerComparesSnapshotCopies(earlier), false);
 	});
 
 	it('advertises logAnswer only with per-origin transaction logs, which a release that certifies floors lacks', () => {
@@ -354,7 +336,6 @@ describe('buildLocalCapabilities / the advertised NODE_NAME frame', () => {
 				ownOriginRecovery: OWN_ORIGIN_RECOVERY_CAPABILITY,
 				blobResend: BLOB_RESEND_CAPABILITY,
 				logAnswer: LOG_ANSWER_CAPABILITY,
-				snapshotCopies: SNAPSHOT_COPIES_CAPABILITY,
 			}
 		);
 	});
