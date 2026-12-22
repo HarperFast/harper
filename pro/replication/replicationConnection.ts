@@ -6110,7 +6110,7 @@ export class NodeReplicationConnection extends EventEmitter implements PrivatePa
 			}
 		};
 		if (this.sharedStatus && ownsSubscriptionTruth(this)) stampDown();
-		else if (this.nodeSubscriptions !== undefined)
+		else if (this.sharedStatus && this.nodeSubscriptions !== undefined)
 			afterResumeBarrier(() => {
 				if (this.sharedStatus && !this.isConnected && ownsSubscriptionTruth(this)) stampDown();
 			});
@@ -9332,6 +9332,12 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 								handshakeStatus[LAST_LIVENESS_TIME_POSITION] = Date.now();
 								if (options.connection.socket === ws)
 									handshakeStatus[CONNECTION_PATH_POSITION] = ws.dial?.path ?? PATH_PUBLIC;
+							} else if (handshakeStatus && options.connection?.nodeSubscriptions !== undefined) {
+								// No pong writes the path, so a handshake inside a resume barrier records it at the release.
+								afterResumeBarrier(() => {
+									if (ownsSubscriptionTruth(options.connection) && options.connection.socket === ws)
+										handshakeStatus[CONNECTION_PATH_POSITION] = ws.dial?.path ?? PATH_PUBLIC;
+								});
 							}
 							//const url = message[3] ?? thisNodeUrl;
 							logger.debug?.(connectionId, 'received node name:', remoteNodeName, 'db:', databaseName ?? message[2]);

@@ -132,7 +132,7 @@ export function armResumeFence(): ResumeFence | undefined {
  * barrier. Every owner-class write and the fire classification read this, never the marker alone.
  */
 export function ownsSubscriptionTruth(connection: { nodeSubscriptions?: unknown } | undefined): boolean {
-	return connection?.nodeSubscriptions !== undefined && !armResumeFence()?.fenced();
+	return connection?.nodeSubscriptions !== undefined && !fence?.fenced();
 }
 
 export function afterResumeBarrier(action: () => void): void {
