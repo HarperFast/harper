@@ -3508,6 +3508,13 @@ export const DECODE_HOLD_METRIC = 'decode-hold';
 export const FAILED_FRAME_SKIP_METRIC = 'failed-frame-skip';
 const REPLICATION_LATENCY_METRIC = 'replication-latency';
 describeBuiltInAnalytics(REPLICATION_LATENCY_METRIC, { unit: 'milliseconds' });
+describeBuiltInAnalytics(DECODE_DROP_METRIC, { description: 'Replicated records skipped because decoding failed.' });
+describeBuiltInAnalytics(DECODE_HOLD_METRIC, {
+	description: 'Replicated records held, with the connection closed to resync, because decoding failed.',
+});
+describeBuiltInAnalytics(FAILED_FRAME_SKIP_METRIC, {
+	description: 'Replicated transactions skipped after failing on every delivery.',
+});
 
 /**
  * Classify a decode error thrown while applying a received copy/audit record, choosing how loudly to

@@ -63,8 +63,8 @@ function usableTiers(store: HistoryStore, bucketMs: number | undefined): number[
 
 /**
  * The tier a read starts from, as an index into `usable`: without `bucket_ms` the finest whose retention reaches
- * `startTime`, with it the coarsest; the coarsest when none reaches. A read with a condition on a measure starts from
- * the tiers' holdings instead (`finestEntries`).
+ * `startTime`, with it the coarsest; the coarsest when none reaches. Coarser tiers answer the time it does not hold
+ * (`heldEntries`).
  */
 export function chooseTier(
 	store: HistoryStore,
@@ -83,7 +83,7 @@ export function chooseTier(
 /**
  * The tiers a read may use, coarsest last, and the one it starts from. A `bucket_ms` that no tier keeping data back to
  * `start_time` divides is answered from the coarsest tier that fits in a bucket and does, each entry in the bucket its
- * timestamp falls in.
+ * timestamp falls in. Of the tiers coarser than the one it starts from, every one that fits may answer.
  */
 function tiersFor(
 	store: HistoryStore,
@@ -93,14 +93,8 @@ function tiersFor(
 ): { usable: number[]; startIndex: number } {
 	const dividing = usableTiers(store, bucketMs);
 	const startIndex = chooseTier(store, dividing, startTime, bucketMs, now);
-	// a read from the start, or from before the chosen tier's reach, falls back to the period tier too
-	if (
-		!bucketMs ||
-		(startTime == null
-			? dividing[startIndex] >= store.periodTier
-			: startTime >= now - store.tiers[dividing[startIndex]].retention)
-	)
-		return { usable: dividing, startIndex };
+	if (!bucketMs) return { usable: dividing, startIndex };
+	const startTier = dividing[startIndex];
 	// the period tier too, whatever its length: it is the finest that keeps more than the last hour
 	const fitting = [];
 	store.tiers.forEach(
@@ -108,7 +102,13 @@ function tiersFor(
 			(index === dividing[0] || (index >= dividing[0] && (index <= store.periodTier || tier.period <= bucketMs))) &&
 			fitting.push(index)
 	);
-	return { usable: fitting, startIndex: chooseTier(store, fitting, startTime, bucketMs, now) };
+	// a read from the start, or from before the chosen tier's reach, falls back to the period tier too
+	if (startTime == null ? startTier < store.periodTier : startTime < now - store.tiers[startTier].retention)
+		return { usable: fitting, startIndex: chooseTier(store, fitting, startTime, bucketMs, now) };
+	return {
+		usable: [...dividing.slice(0, startIndex + 1), ...fitting.filter((tier) => tier > startTier)],
+		startIndex,
+	};
 }
 
 /**
@@ -166,9 +166,10 @@ export async function* readHistory(
 		usable,
 		// a fold needs the histograms; a row of one entry takes the percentiles stored with it
 		folds: bucketMs !== undefined,
-		finestFirst: rowFilter !== undefined || bucketMs < store.tiers[store.periodTier].period,
 	};
-	const sources = plan(context, start, end, startIndex, new EventLoopBudget());
+	// a condition on a measure is checked on the finest rows kept, and a `bucket_ms` shorter than the period asks for them
+	const finestFirst = rowFilter !== undefined || bucketMs < store.tiers[store.periodTier].period;
+	const sources = plan(context, start, end, finestFirst ? 0 : startIndex, new EventLoopBudget());
 	const budget = new EventLoopBudget();
 	if (!bucketMs) {
 		for await (const piece of sources) {
@@ -273,9 +274,6 @@ interface PlanContext {
 	metric: string;
 	usable: number[];
 	folds: boolean;
-	// each part of the window from the finest rows kept for it, not just for its start: a condition on a measure is checked
-	// on them, and a `bucket_ms` shorter than the period asks for them
-	finestFirst: boolean;
 }
 
 /**
@@ -298,10 +296,7 @@ async function* plan(
 		tableFrom = tableTo;
 	}
 	if (store.hasMetric(context.metric)) {
-		const pieces = context.finestFirst
-			? finestEntries(context, start, end, budget)
-			: storeEntries(context, start, end, usableIndex, budget);
-		for await (const piece of pieces) {
+		for await (const piece of heldEntries(context, start, end, usableIndex, budget)) {
 			if (tableFrom < tableTo) {
 				const until = Math.min(piece.entry.key, tableTo);
 				if (tableFrom < until) yield { from: tableFrom, to: until };
@@ -322,32 +317,39 @@ function entrySpan(store: HistoryStore, tierIndex: number): number {
 }
 
 /**
- * The window's entries, each part from the finest usable tier that holds it, whatever the retention settings say: a
- * tier that has expired entries answers from its oldest one rounded up to the next coarser tier's period, so a coarser
- * bucket covers the finer entries before that and none after (periods nest). Each part fills its gaps from finer tiers as `storeEntries` does.
+ * The window's entries from the tier at `usableIndex` on, whatever the retention settings say: where neither it nor the
+ * finer tiers that fill its gaps (`storeEntries`) reach back to `start`, the next coarser tier that holds older entries
+ * answers the time before. The finer side takes over at an edge of that tier's buckets, so its last one covers what the
+ * finer tiers had expired of it and overlaps none of their entries (periods nest).
  */
-async function* finestEntries(
+async function* heldEntries(
 	context: PlanContext,
 	start: number,
 	end: number,
+	usableIndex: number,
 	budget: EventLoopBudget
 ): AsyncGenerator<Piece> {
 	const { store, usable } = context;
-	const coarsest = usable.length - 1;
-	const parts: [from: number, to: number, usableIndex: number][] = [];
-	let to = end;
-	for (let index = 0; index < coarsest && start < to; index++) {
-		const oldest = store.oldestKey(usable[index]);
-		if (oldest === undefined) continue;
-		const coarserPeriod = entrySpan(store, usable[index + 1]);
-		// a tier that has expired nothing since the cutover holds every cycle of its oldest bucket
-		const from = oldest <= store.firstKey ? start : Math.max(start, Math.ceil(oldest / coarserPeriod) * coarserPeriod);
-		if (from >= to) continue;
-		parts.push([from, to, index]);
-		to = from;
+	// a tier that has expired nothing since the cutover holds every cycle of its oldest bucket
+	const reach = Math.max(start, store.firstKey);
+	let oldest = Infinity;
+	for (let index = usableIndex; index >= 0 && oldest > reach; index--)
+		oldest = Math.min(oldest, store.oldestKey(usable[index]) ?? Infinity);
+	const parts = [{ index: usableIndex, from: start }];
+	for (let index = usableIndex + 1; index < usable.length && oldest > reach; index++) {
+		const older = store.oldestKey(usable[index]);
+		if (!(older < oldest)) continue;
+		const span = entrySpan(store, usable[index]);
+		parts[parts.length - 1].from = Math.ceil(oldest / span) * span;
+		parts.push({ index, from: start });
+		oldest = older;
 	}
-	if (start < to) parts.push([start, to, coarsest]);
-	for (let part = parts.length - 1; part >= 0; part--) yield* storeEntries(context, ...parts[part], budget);
+	let from = start;
+	for (let part = parts.length - 1; part >= 0; part--) {
+		const to = part ? Math.max(from, parts[part - 1].from) : end;
+		if (from < Math.min(to, end)) yield* storeEntries(context, from, Math.min(to, end), parts[part].index, budget);
+		from = to;
+	}
 }
 
 /**

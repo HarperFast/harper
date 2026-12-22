@@ -185,7 +185,10 @@ describe('metrics listener', function () {
 			assert.strictEqual(response.status, 200);
 			assert.strictEqual(response.headers['content-encoding'], 'gzip');
 			assert.strictEqual(response.headers['vary'], 'Accept, accept-encoding');
-			assert.strictEqual(gunzipSync(response.body).toString(), '# TYPE harper_a counter\nharper_a_total 1\n# EOF\n');
+			assert.strictEqual(
+				gunzipSync(response.body).toString(),
+				'# TYPE harper_a counter\nharper_a_total 1\n# EOF\n'
+			);
 		});
 
 		it('answers HEAD with the GET headers without starting a scrape', async () => {
@@ -447,6 +450,73 @@ describe('metrics listener', function () {
 				await close(server);
 			}
 		});
+
+		for (const [step, sabotage] of [
+			[
+				'before its headers are sent',
+				(response) => {
+					response.writeHead = (...args) => {
+						delete response.writeHead;
+						assert.strictEqual(args[0], 200);
+						throw new Error('forced');
+					};
+				},
+			],
+			[
+				'after its headers are sent',
+				(response) => {
+					response.writeHead = (...args) => {
+						delete response.writeHead;
+						response.writeHead(...args);
+						response.on = () => {
+							throw new Error('forced');
+						};
+					};
+				},
+			],
+		]) {
+			it(`frees the slot at once when a scrape's setup throws ${step}`, async () => {
+				const recording = recordingScrape();
+				let failing = true;
+				const returned = [];
+				const server = createMetricsListener({
+					scrape(format) {
+						if (!failing) return recording.scrape(format);
+						const iterator = { next: async () => ({ done: false, value: 'a 1\n' }) };
+						iterator.return = async () => {
+							returned.push(true);
+							throw new Error('forced on close');
+						};
+						return { [Symbol.asyncIterator]: () => iterator };
+					},
+				});
+				const thrown = [];
+				// an uncaught throw from the handler would end the process, so it is taken here
+				const [handle] = server.listeners('request');
+				server.off('request', handle);
+				server.on('request', (request, response) => {
+					if (failing) sabotage(response);
+					try {
+						handle(request, response);
+					} catch (error) {
+						thrown.push(error);
+						request.socket.destroy();
+					}
+				});
+				const port = await listen(server);
+				try {
+					for (let i = 0; i < MAX_CONCURRENT_SCRAPES + 1; i++) {
+						await assert.rejects(send(port), { code: 'ECONNRESET' }, `scrape ${i}`);
+					}
+					assert.deepStrictEqual(thrown, []);
+					await waitFor(() => returned.length === MAX_CONCURRENT_SCRAPES + 1);
+					failing = false;
+					assert.strictEqual((await send(port)).status, 200);
+				} finally {
+					await close(server);
+				}
+			});
+		}
 
 		it('closes silent, slow-header and stalled connections', async () => {
 			const endless = endlessScrape();

@@ -105,8 +105,9 @@ a report carried ten points and every later stage interpolated, which read high 
   count (`countRuns`), so a damaged report cannot leave half its counts in a sum.
 - **Exact extremes hold on a row from one window only.** `quantiles` clamps to the merged `min`/`max` there; the
   history record keeps counts, so a row of several windows or periods reads the bucket's value (a constant 5 reads 5.07).
-- **What is not binned.** Magnitudes beyond 2^-64..2^64 share the edge buckets, and a non-finite value (a number
-  past float32 range is stored as `Infinity`) is in `count` and `total` but in no bucket; ranks cover the binned values.
+- **What is not binned.** Magnitudes beyond 2^-64..2^64 share the edge buckets. A number that is not finite as a float32
+  never enters a window (`accepts`): its row would have a count and no histogram, which is what a count row looks like.
+  Numbers and counts recorded under one key are separate actions (`recordOtherKind`), or one would lose the other's.
 
 ### Analytics history reads the store alone from its first entry on (`resources/analytics/history*.ts`)
 
@@ -139,9 +140,14 @@ through `historyCycle`. Reads splice the two sources at one point:
   write, the setting off for a while) is a gap, logged when the write fails and never patched from the table.
 - **Timestamps place entries.** An entry is in a window, and in a bucket, by its key, as a table row is by its id; a
   coarse bucket is used only whole inside the window, and `storeEntries` asks the next finer tier for the window's
-  edges and the buckets a tier lacks (a bucket past `end_time` stands in when no finer tier holds its part of the window). With a condition on a measure,
-  or a `bucket_ms` shorter than the period, `finestEntries` splits the window by what each tier holds instead, so a timestamp's rows do not depend on `start_time`,
-  except in the coarser bucket where a finer tier's oldest entry falls, which the coarser tier answers whole. A
+  edges and the buckets a tier lacks (a bucket past `end_time` stands in when no finer tier holds its part of the window).
+- **Retention picks the tier a read starts from; holdings pick who answers** (`chooseTier`, `heldEntries`). A tier can hold
+  less than its retention: it was raised, or a new period started an empty log. Time that neither the starting tier nor a
+  finer one holds comes from the next coarser tier that does, up to an edge of that tier's own buckets, or a bucket
+  would be counted twice or left out. Starting every read at the finest tier would change what a healthy store returns
+  (a 7-day read is 10-minute rows). Only a condition on a measure, or a `bucket_ms` shorter than the period, starts
+  there, so a timestamp's rows do not depend on `start_time`, except in the coarser bucket where the handover falls. A
+  hole inside a log (the period changed and changed back) stays a gap. A
   coarse bucket that began before the cutover holds only cycles from it on, so `plan` splits the table interval at
   that entry; rows stay in time order and each bucket is emitted once.
 - **The finest tier answers only a `bucket_ms` shorter than the period** (`usableTiers`). Any other read has a row per
@@ -246,9 +252,10 @@ rendering (`formatSample`): folding stays in recorded units, and `le` strings ar
 four (`shiftDecimal`), never float quotients, so alert rules can match them. Each `response_<status>` keeps its own
 dictionary and cap and feeds the reserved `harper_response` family; a response histogram row is ignored, since a family
 has one kind. Built-in families' unit-suffixed names (core's `BUILT_IN`, Pro's `describeBuiltInAnalytics`), and the
-unitless `UNITLESS_HISTOGRAMS`' names, are reserved
+unitless built-ins' (`UNITLESS_HISTOGRAMS`, and `UNDECLARED_BUILT_IN` for those with nothing to declare), are reserved
 (`ownerOf`) unless `/metrics` already reports the metric: the histogram's names, or the count and sum counters', as the
-built-in records (`shapeOf`, whose other shape is refused, so a component's row cannot fix a built-in's kind), and each
+built-in records (`shapeOf`, whose other shape is refused, so a component's row cannot fix a built-in's kind; an
+`unsampled` one refuses only histograms, since a row does not say whether its counts and measures are Harper's), and each
 measure's counter names, which cover its gauge's, since a measure's kind is known only from its rows (only core's table
 has measures). A custom declaration reserves nothing, so between custom
 metrics the first admitted keeps a name and the other's family is left out with a warning (`collided`). Pinned by `declarations.test.js`.

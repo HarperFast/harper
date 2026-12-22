@@ -3,7 +3,8 @@
  * history store, and the part of a window before the store's first record still comes from hdb_analytics, which gets
  * no row once the setting is on. The node runs first with the setting off (table rows only, no store directory),
  * then restarts with it on. A new install that does not set it is a second suite: the store from the first cycle
- * on, then `rollbackVersion` set over a store that already holds records, then `activate_features`.
+ * on, then `rollbackVersion` set over a store that already holds records, then `activate_features`. The last suite
+ * changes `analytics.aggregatePeriod`, which starts an empty tier 1.
  *
  *   npm run build && npm run test:integration -- "integrationTests/server/analytics-history.test.ts"
  */
@@ -456,5 +457,65 @@ suite('analytics history across a stop (harper#5438)', (ctx: ContextWithHarper) 
 		);
 		const lost = killedAt - tagged[kept].at;
 		ok(lost <= WINDOW + REPORT_INTERVAL + 1000, `lost the last ${lost} ms`);
+	});
+});
+
+suite('analytics history after aggregatePeriod changes', (ctx: ContextWithHarper) => {
+	// 5-second buckets in tier 2; the default finest window divides neither period, so each period is written to tier 1
+	const configWith = (aggregatePeriod: number) => ({
+		threads: { count: 1 },
+		analytics: {
+			aggregatePeriod,
+			history: true,
+			historyTiers: [{ retention: '1h' }, { period: 5, retention: '1d' }, { period: 3600, retention: '30d' }],
+		},
+	});
+	const metric = 'history-period';
+
+	async function readUntil(request: Record<string, unknown>, done: (rows: any[]) => boolean, what: string) {
+		const deadline = Date.now() + 60_000;
+		for (;;) {
+			const client = createApiClient(ctx.harper);
+			const response = await fetch(`${client.restURL}/HistoryTag/`, {
+				method: 'POST',
+				headers: { 'Authorization': client.headers.Authorization as string, 'Content-Type': 'application/json' },
+				body: JSON.stringify({ metric, path: 'p' }),
+			});
+			strictEqual(response.status, 200);
+			const rows: any[] = await sendOperation(ctx.harper, { operation: 'get_analytics', metric, ...request });
+			if (done(rows)) return rows;
+			ok(Date.now() < deadline, what);
+			await sleep(500);
+		}
+	}
+
+	before(async () => {
+		await setupHarperWithFixture(ctx, FIXTURE_PATH, { config: configWith(1) });
+	});
+
+	after(async () => {
+		await teardownHarper(ctx);
+	});
+
+	test('reads the time before the change from tier 2, and the time after it from the new tier 1', async () => {
+		const since = Date.now();
+		const isBucket = (row: any) => row.bucketRows > 1;
+		const rolledUp = (
+			await readUntil({}, (rows) => rows.filter(isBucket).length >= 2, 'tier 2 took two buckets')
+		).filter(isBucket);
+		await killHarper(ctx);
+		await startHarper(ctx, { config: configWith(2) });
+		const rows = await readUntil(
+			{ start_time: since - 10_000 },
+			(found) => found.some((row) => row.period === 2000 && !row.bucketRows),
+			'a row of the new period'
+		);
+		const shape = ({ id, count, bucketRows }: any) => ({ id, count, bucketRows });
+		deepStrictEqual(rows.slice(0, rolledUp.length).map(shape), rolledUp.map(shape));
+		const ids = rows.map(({ id }) => id);
+		deepStrictEqual(
+			ids,
+			[...new Set(ids)].sort((a, b) => a - b)
+		);
 	});
 });

@@ -1568,6 +1568,169 @@ describe('analytics history reads', function () {
 		}
 	});
 
+	describe('tiers that hold less than their retention', () => {
+		const MINUTE = 60000;
+		const HOUR = 60 * MINUTE;
+		const DAY = 24 * HOUR;
+		const metric = 'history-partial-tier';
+		let directory;
+		let store;
+		let top;
+		beforeEach(() => {
+			fs.mkdirSync(path.dirname(historyStorePath()), { recursive: true });
+			directory = fs.mkdtempSync(path.join(path.dirname(historyStorePath()), 'partial-tier-'));
+			top = Math.floor(Date.now() / HOUR) * HOUR;
+		});
+		afterEach(async () => {
+			await store?.close();
+			store = undefined;
+			fs.rmSync(directory, { recursive: true, force: true });
+		});
+
+		/** An entry each `period` in [from, to) of a tier, each a mean row of `periods` aggregation periods. */
+		async function fill(tier, from, to, periods) {
+			const { period } = store.tiers[tier];
+			for (let key = from; key < to; key += period) {
+				const state = stateFromRow({ metric, path: 'p', count: 1, period: MINUTE });
+				state.rows = periods;
+				await store.writeFolded(tier, key, new Map([[metric, [{ labels: { metric, path: 'p' }, state }]]]));
+			}
+		}
+
+		async function read(startTime, options) {
+			const found = await collect(
+				readHistory(store, metric, {
+					startTime,
+					endTime: top,
+					conditions: [],
+					hostname: async () => server.hostname,
+					tableRead: async () => [],
+					...options,
+				})
+			);
+			return found.map((row) => [row.id, row.bucketRows]);
+		}
+
+		/** The ids of a row each `period` in [from, to), with the aggregation periods each holds. */
+		function every(period, from, to, periods) {
+			return Array.from({ length: (to - from) / period }, (_, i) => [from + i * period, periods]);
+		}
+
+		it('reads the time before a raised retention has filled tier 1 from tier 2, and before that from tier 3', async () => {
+			store = new HistoryStore(directory, tiersFrom([{ retention: '7d' }, { period: 600, retention: '30d' }]));
+			store.firstKey = top - 40 * DAY;
+			// tier 1 was kept back to a moment inside a tier-2 bucket
+			const kept = top - 3 * HOUR + 5 * MINUTE;
+			await fill(1, kept, top, 1);
+			await fill(2, top - 6 * HOUR, top, 10);
+			await fill(3, top - 9 * HOUR, top, 60);
+			const minutesFrom = kept + 5 * MINUTE;
+			const expected = [
+				...every(HOUR, top - 8 * HOUR, top - 6 * HOUR, 60),
+				...every(10 * MINUTE, top - 6 * HOUR, minutesFrom, 10),
+				...every(MINUTE, minutesFrom, top, undefined),
+			];
+			assert.deepStrictEqual(await read(top - 8 * HOUR), expected);
+			// inside what tier 1 holds, tier 1 alone
+			assert.deepStrictEqual(await read(top - 2 * HOUR), expected.slice(-120));
+		});
+
+		it('reads the time before a changed aggregatePeriod from tier 2, while tier 1 is empty and as it fills', async () => {
+			const cycleAt = (key, period) =>
+				store.writeCycle({ min: key, rows: [{ row: { metric, path: 'p', count: 1, total: 1, period } }] });
+			const begin = top - 2 * HOUR;
+			store = new HistoryStore(directory, tiersFrom(undefined, { periodMs: MINUTE, finestMs: MINUTE }));
+			for (let key = begin; key <= begin + HOUR; key += MINUTE) await cycleAt(key, MINUTE);
+			await store.maintain(0);
+			assert.strictEqual(await store.rollup(0), 6);
+			await store.close();
+
+			store = new HistoryStore(directory, tiersFrom(undefined, { periodMs: MINUTE / 2, finestMs: MINUTE / 2 }));
+			const before = every(10 * MINUTE, begin, begin + HOUR, 10);
+			assert.deepStrictEqual(await read(begin), before);
+			const changed = begin + HOUR + 10 * MINUTE;
+			for (let key = changed; key < changed + 10 * MINUTE; key += MINUTE / 2) await cycleAt(key, MINUTE / 2);
+			assert.deepStrictEqual(await read(begin), [
+				...before,
+				...every(MINUTE / 2, changed, changed + 10 * MINUTE, undefined),
+			]);
+		});
+
+		it('fills buckets from a coarser tier for the time the tier whose length divides bucket_ms does not hold', async () => {
+			store = new HistoryStore(
+				directory,
+				tiersFrom([{ retention: '48h' }, { period: 600, retention: '400d' }, { period: 3600, retention: '365d' }])
+			);
+			store.firstKey = top - 390 * DAY;
+			const counted = (found) => found.reduce((sum, [, periods]) => sum + periods, 0);
+			await fill(2, top - 3 * HOUR, top, 10);
+			await fill(3, top - 9 * HOUR, top, 60);
+			// 90 minutes: tier 2 divides it and tier 3 does not
+			const uneven = 90 * MINUTE;
+			assert.strictEqual(counted(await read(top - 6 * HOUR, { bucketMs: uneven })), 360);
+			// an hour: both do, and only tier 2's retention reaches back to the start
+			assert.deepStrictEqual(await read(top - 380 * DAY, { bucketMs: HOUR }), every(HOUR, top - 9 * HOUR, top, 60));
+		});
+
+		it('hands over at an edge of the buckets that answer the older time, so none is counted twice or left out', async () => {
+			store = new HistoryStore(directory, tiersFrom([{ retention: '7d' }, { period: 600, retention: '30d' }]));
+			store.firstKey = top - 40 * DAY;
+			// tiers 1 and 2 both begin inside a tier-3 bucket, tier 1 inside tier 2's first
+			const kept = top - 2 * HOUR + 25 * MINUTE;
+			await fill(1, kept, top, 1);
+			await fill(2, kept - 5 * MINUTE, top, 10);
+			await fill(3, top - 5 * HOUR, top, 60);
+			const expected = [...every(HOUR, top - 4 * HOUR, top - HOUR, 60), ...every(MINUTE, top - HOUR, top, undefined)];
+			assert.deepStrictEqual(await read(top - 4 * HOUR), expected);
+			assert.deepStrictEqual(await read(top - 4 * HOUR, { endTime: top - HOUR }), expected.slice(0, 3));
+		});
+
+		it('keeps what finer tiers hold of the time a tier whose period changed does not', async () => {
+			store = new HistoryStore(directory, tiersFrom([{ retention: '48h' }, { period: 300, retention: '30d' }]));
+			store.firstKey = top - 40 * DAY;
+			await fill(1, top - 3 * HOUR, top, 1);
+			await fill(2, top - HOUR, top, 5);
+			await fill(3, top - 72 * HOUR, top, 60);
+			// further back than tier 1's retention, so the read starts from tier 2
+			assert.deepStrictEqual(await read(top - 72 * HOUR), [
+				...every(HOUR, top - 72 * HOUR, top - 3 * HOUR, 60),
+				...every(MINUTE, top - 3 * HOUR, top - HOUR, undefined),
+				...every(5 * MINUTE, top - HOUR, top, 5),
+			]);
+		});
+
+		it('reads a store whose tiers hold their retention from the one tier each start_time names', async () => {
+			store = new HistoryStore(directory, [
+				{ name: 'finest', period: 500, retention: 30000, finest: true },
+				{ name: 'tier-1', period: 1000, retention: 60000 },
+				{ name: 'tier-2', period: 10000, retention: 600000 },
+				{ name: 'tier-3', period: MINUTE, retention: HOUR },
+			]);
+			const now = Date.now();
+			top = Math.floor(now / MINUTE) * MINUTE;
+			store.firstKey = top - 2 * HOUR;
+			await fill(1, top - 80000, top, 1);
+			await fill(2, top - 700000, top, 10);
+			await fill(3, top - 70 * MINUTE, top, 60);
+			// each in the reach of its tier for as long as this test takes
+			const [short, middle] = [Math.max(top - 40000, now - 50000), top - 300000];
+			const seconds = every(1000, top - 80000, top, undefined);
+			const tens = every(10000, middle, top, 10);
+			assert.deepStrictEqual(
+				await read(short),
+				seconds.filter(([key]) => key >= short)
+			);
+			assert.deepStrictEqual(await read(middle), tens);
+			assert.deepStrictEqual(await read(top - 30 * MINUTE), every(MINUTE, top - 30 * MINUTE, top, 60));
+			assert.deepStrictEqual(await read(undefined), every(MINUTE, top - 70 * MINUTE, top, 60));
+			assert.deepStrictEqual(await read(middle, { bucketMs: 20000 }), every(20000, middle, top, 20));
+			assert.deepStrictEqual(
+				await read(top - 30 * MINUTE, { bucketMs: MINUTE }),
+				every(MINUTE, top - 30 * MINUTE, top, 60)
+			);
+		});
+	});
+
 	it('opens nothing for writing at shutdown on a node that only reads its history', async () => {
 		const store = getHistoryStore();
 		await store.writeCycle({ min: Date.now(), rows: [{ row: { metric: 'history-reader', path: 'p', count: 1 } }] });

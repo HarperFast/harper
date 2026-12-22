@@ -461,13 +461,13 @@ Record a metric into Harper's analytics system.
 server.recordAnalytics(value: number, metric: string, path?: string, method?: string, type?: string): void
 ```
 
-| Parameter | Description                                                                  |
-| --------- | ---------------------------------------------------------------------------- |
-| `value`   | Numeric value (e.g. duration in ms, bytes)                                   |
-| `metric`  | Metric name                                                                  |
-| `path`    | Optional URL path for grouping (omit per-record IDs — use the resource name) |
-| `method`  | Optional HTTP method for grouping                                            |
-| `type`    | Optional type for grouping                                                   |
+| Parameter | Description                                                                                                                              |
+| --------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| `value`   | Numeric value (e.g. duration in ms, bytes). Harper ignores `NaN`, infinities and numbers past the 32-bit float range (about 3.4 × 10³⁸). |
+| `metric`  | Metric name                                                                                                                              |
+| `path`    | Optional URL path for grouping (omit per-record IDs — use the resource name)                                                             |
+| `method`  | Optional HTTP method for grouping                                                                                                        |
+| `type`    | Optional type for grouping                                                                                                               |
 
 Metrics are aggregated and available via the [analytics API](../analytics/overview.md).
 

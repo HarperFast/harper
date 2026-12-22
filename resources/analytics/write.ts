@@ -123,6 +123,7 @@ export function setAnalyticsEnabled(enabled: boolean) {
 }
 
 function recordExistingAction(value: Value, action: Action) {
+	if ((typeof value === 'number') !== (action.values !== undefined)) return recordOtherKind(value, action);
 	if (typeof value === 'number') {
 		let values: any = action.values;
 		const index = values.index++;
@@ -141,6 +142,14 @@ function recordExistingAction(value: Value, action: Action) {
 		// nothing to do except wait for the callback
 		action.count++;
 	} else throw new TypeError('Invalid metric value type ' + typeof value);
+}
+
+/** Numbers and counts recorded under one key are two actions, reported as two rows: neither can hold the other's. */
+function recordOtherKind(value: Value, { description: { metric, path, method, type } }: Action) {
+	const key = actionKey(metric, path, method, type) + '\0';
+	const action = activeActions.get(key);
+	if (action) recordExistingAction(value, action);
+	else recordNewAction(key, value, metric, path, method, type);
 }
 
 function recordNewAction(key: string, value: Value, metric?: string, path?: string, method?: string, type?: string) {
@@ -169,8 +178,19 @@ function recordNewAction(key: string, value: Value, metric?: string, path?: stri
 	activeActions.set(key, action);
 }
 
+// the least number that rounds to Infinity as a float32
+const FLOAT32_OVERFLOW = 2 ** 128 - 2 ** 103;
+
+/** Whether this thread records, and can: a number no bucket holds would report a row that does not look sampled. */
+function accepts(value: Value): boolean {
+	return (
+		checkAnalyticsEnabled() && !analyticsExiting && (typeof value !== 'number' || Math.abs(value) < FLOAT32_OVERFLOW)
+	);
+}
+
 /**
- * Record an action for analytics (like an HTTP request, replication, MQTT message)
+ * Record an action for analytics (like an HTTP request, replication, MQTT message). A number that is not finite as a
+ * float32 is ignored.
  * @param value
  * @param metric
  * @param path
@@ -178,7 +198,7 @@ function recordNewAction(key: string, value: Value, metric?: string, path?: stri
  * @param type
  */
 export function recordAction(value: Value, metric: string, path?: string, method?: string, type?: string) {
-	if (!checkAnalyticsEnabled() || analyticsExiting) return;
+	if (!accepts(value)) return;
 	const actionsByPath = actionIndex.get(metric)?.get(method)?.get(type);
 	const action = actionsByPath?.get(path);
 	if (action !== undefined) {
@@ -214,7 +234,7 @@ function indexedActionsByPath(metric: string, method?: string, type?: string): M
 export function actionRecorder(metric: string, path?: string, method?: string, type?: string): (value: Value) => void {
 	const key = actionKey(metric, path, method, type);
 	return (value) => {
-		if (checkAnalyticsEnabled() && !analyticsExiting) recordKeyedAction(key, value, metric, path, method, type);
+		if (accepts(value)) recordKeyedAction(key, value, metric, path, method, type);
 	};
 }
 
@@ -1245,7 +1265,7 @@ export class PeriodAggregate {
 			action.count += count;
 			// A thread's record is built from measures alone, so it has no total to add to.
 			if (total >= 0 && !byThread) {
-				action.total += total;
+				action.total = (action.total ?? 0) + total;
 				action.ratio = action.total / action.count;
 			}
 		} else {
