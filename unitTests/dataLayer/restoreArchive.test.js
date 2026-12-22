@@ -1429,12 +1429,14 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 			const channel = require('node:diagnostics_channel');
 			let markerLanded = false;
 			let hookError;
-			// readable again once the child is gone, before the runner hears of it: only the marker's flush fails.
-			// Restore children run one at a time (the instance slot), so no other one can exit inside the fault.
+			// readable again once the child that announced the purge is gone, before the runner hears of it: only
+			// the marker's flush fails
 			const hooks = new Map();
 			const onChild = ({ process: child }) => {
+				let announced = false;
+				const sawPurge = (message) => (announced ||= message?.type === 'destroying');
 				const hook = () => {
-					if (!child.spawnargs.some((arg) => /[\\/]dataLayer[\\/]restoreChild\.[jt]s$/.test(arg))) return;
+					if (!announced) return;
 					try {
 						require('node:fs').chmodSync(markerDir, mode);
 						markerLanded ||= restoreMarkerPresent(fixture.dir);
@@ -1442,7 +1444,8 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 						hookError ??= error;
 					}
 				};
-				hooks.set(child, hook);
+				hooks.set(child, [sawPurge, hook]);
+				child.on('message', sawPurge);
 				child.once('exit', hook);
 			};
 			const savedExecArgv = process.execArgv;
@@ -1458,13 +1461,17 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 						error.message
 					);
 					let flush = error;
-					while (flush && !(flush.code === 'EACCES' && flush.path === markerDir)) flush = flush.cause;
-					assert.strictEqual(flush?.syscall, 'open', 'opening the marker directory to flush it failed');
+					while (flush && !(flush.code === 'EACCES' && flush.syscall === 'open' && flush.path === markerDir))
+						flush = flush.cause;
+					assert.ok(flush, 'opening the marker directory to flush it failed');
 					return true;
 				});
 			} finally {
 				channel.unsubscribe('child_process', onChild);
-				for (const [child, hook] of hooks) child.removeListener('exit', hook);
+				for (const [child, [sawPurge, hook]] of hooks) {
+					child.removeListener('message', sawPurge);
+					child.removeListener('exit', hook);
+				}
 				process.execArgv = savedExecArgv;
 				delete process.env.HARPER_UNFLUSHABLE_MARKER_DIR;
 				require('node:fs').chmodSync(markerDir, mode);
