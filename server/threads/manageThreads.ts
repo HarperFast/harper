@@ -488,12 +488,18 @@ function startUnexpectedReplacementFor(
 	worker: any,
 	options: any,
 	failedStarts: number,
-	start: () => void,
+	start: () => any,
 	defer: (options: any, start: () => void) => boolean
 ): void {
 	options.unexpectedRestarts = worker.unexpectedRestarts + 1 + failedStarts;
 	const restart = () => {
-		if (replacementStillWanted(worker)) start();
+		if (!replacementStillWanted(worker)) return;
+		const replacement = start();
+		// What a restart that left this worker to its recycle waits on (crashReplacementStarted).
+		if (replacement?.on) {
+			worker.crashReplacementStarts = whenStartedOrExited(replacement);
+			worker.emit(CRASH_REPLACEMENT_STARTING);
+		}
 	};
 	const deferred = () => {
 		try {
@@ -503,6 +509,26 @@ function startUnexpectedReplacementFor(
 		}
 	};
 	if (!defer(options, deferred)) restart();
+}
+
+const CRASH_REPLACEMENT_STARTING = 'crash-replacement-starting';
+const RECYCLE_ABANDONED = 'recycle-abandoned';
+// Whether `worker` posts CHILD_STARTED before it exits; unbounded, so a caller bounds it.
+function whenStartedOrExited(worker: any): Promise<boolean> {
+	return new Promise((resolve) => {
+		const onMessage = (message) => {
+			if (message?.type !== hdbTerms.ITC_EVENT_TYPES.CHILD_STARTED) return;
+			settle(true);
+		};
+		const onExit = () => settle(false);
+		const settle = (started: boolean) => {
+			worker.off('message', onMessage);
+			worker.off('exit', onExit);
+			resolve(started);
+		};
+		worker.on('message', onMessage);
+		worker.once('exit', onExit);
+	});
 }
 
 function retryFailedReplacement(worker: any, error: unknown, attempt: number): void {
@@ -567,6 +593,7 @@ function recycleWorker(worker: any, reason: string): boolean {
 			if (worker.threadId === -1) return;
 			worker.recycled = false;
 			cancelWatch();
+			worker.emit(RECYCLE_ABANDONED);
 		});
 	} catch (error) {
 		// The terminate never began, so the worker may be picked again.
@@ -2104,6 +2131,14 @@ async function replaceWorkers(
 						!leftToRecycle(other) &&
 						workers.includes(other)
 				).length;
+		// The loop's own filters, for a worker it has not reached when a break ends it.
+		const inScope = (other) =>
+			(!name || typeMatches(name, other.name)) &&
+			!other.wasShutdown &&
+			!(startReplacementThreads && other.replaceable === false) &&
+			workers.includes(other) &&
+			(application === '*' || other.application === application || (withPool && !other.application)) &&
+			!(other.application && freshlyStarted.has(other.application));
 		for (let index = 0; index < restarting.length; index++) {
 			const worker = restarting[index];
 			// Before every replacement, not just the first: one booted while another release is armed cannot decide it,
@@ -2350,16 +2385,7 @@ async function replaceWorkers(
 				);
 				workersKeptOnOldCode += untouched;
 				for (const other of restarting.slice(index + 1))
-					if (
-						(!name || typeMatches(name, other.name)) &&
-						!other.wasShutdown &&
-						other.replaceable !== false &&
-						workers.includes(other) &&
-						(application === '*' || other.application === application || (withPool && !other.application)) &&
-						!(other.application && freshlyStarted.has(other.application)) &&
-						leftToRecycle(other)
-					)
-						leftToCrashRestart.add(other);
+					if (inScope(other) && leftToRecycle(other)) leftToCrashRestart.add(other);
 				break;
 			}
 		}
@@ -2375,35 +2401,52 @@ async function replaceWorkers(
 		// replacements that could only be started once their predecessor released its exclusive ports.
 		replacementsNotStarted =
 			(await Promise.all(replacementsStarting)).filter((started) => !started).length + heldReplacementsNotStarted;
-		if (processShuttingDown || (certification?.decision && refusesRelease(certification.decision))) endedEarly = true;
-		if (!endedEarly) {
-			for (const worker of leftToCrashRestart) await recycledWorkerExits(worker);
-			for (const worker of leftToCrashRestart) {
-				if (!workers.includes(worker)) continue;
-				// A terminate that rejected cleared `recycled`: that worker serves on. One that has not exited is stuck.
-				if (worker.recycled) replacementsNotStarted++;
-				else workersKeptOnOldCode++;
-			}
+		const endsEarly = () =>
+			endedEarly || processShuttingDown || Boolean(certification?.decision && refusesRelease(certification.decision));
+		if (!endsEarly()) {
+			const outcomes = await Promise.all([...leftToCrashRestart].map(recycledSlotOutcome));
+			// A refusal or shutdown that came during the wait counts nothing it did not start, as at the loop's breaks.
+			if (!endsEarly())
+				for (const outcome of outcomes) {
+					if (outcome === 'kept') workersKeptOnOldCode++;
+					else if (outcome === 'not-started') replacementsNotStarted++;
+				}
 		}
 		return certification
 			? { workersKeptOnOldCode, replacementsNotStarted, certification: certification.decision }
 			: { workersKeptOnOldCode, replacementsNotStarted };
 	}
 }
-/** Resolves once `worker` has exited, or after twice `threadTerminationTimeout`. */
-function recycledWorkerExits(worker): Promise<void> {
-	if (!workers.includes(worker)) return Promise.resolve();
-	return new Promise((resolve) => {
-		const timer = setTimeout(() => {
-			worker.off('exit', exited);
-			resolve();
-		}, threadTerminationTimeout * 2).unref();
-		const exited = () => {
-			clearTimeout(timer);
-			resolve();
-		};
-		worker.once('exit', exited);
-	});
+// `value` if it settles within `ms`, else `fallback`.
+function within<T>(value: Promise<T>, ms: number, fallback: T): Promise<T> {
+	let timer;
+	return Promise.race([
+		value,
+		new Promise<T>((resolve) => (timer = setTimeout(() => resolve(fallback), ms).unref())),
+	]).finally(() => clearTimeout(timer));
+}
+/**
+ * How a slot a restart left to its recycle ended: `replaced` once the crash restart's replacement has started,
+ * `kept` if the terminate rejected and the worker serves on, and `not-started` if the worker never exited (stuck in
+ * native code) or its replacement did not start within the bound a pre-started replacement gets.
+ */
+async function recycledSlotOutcome(worker): Promise<'replaced' | 'kept' | 'not-started'> {
+	const startBound = Math.max(threadTerminationTimeout * 2, 60000);
+	if (workers.includes(worker)) {
+		if (!worker.recycled) return 'kept';
+		const exited = new Promise<boolean>((resolve) => {
+			worker.once('exit', () => resolve(true));
+			// The terminate rejecting clears `recycled` without an exit.
+			worker.once(RECYCLE_ABANDONED, () => resolve(false));
+		});
+		if (!(await within(exited, threadTerminationTimeout * 2, false))) return worker.recycled ? 'not-started' : 'kept';
+	}
+	const replacementStarts =
+		worker.crashReplacementStarts ??
+		new Promise<boolean>((resolve) =>
+			worker.once(CRASH_REPLACEMENT_STARTING, () => resolve(worker.crashReplacementStarts))
+		);
+	return (await within(replacementStarts, startBound, false)) ? 'replaced' : 'not-started';
 }
 function typeMatches(name, workerName) {
 	return Array.isArray(name) ? name.includes(workerName) : workerName === name;
