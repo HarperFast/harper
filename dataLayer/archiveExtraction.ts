@@ -11,7 +11,7 @@ import { Transform, type Readable, type Writable } from 'node:stream';
 import { finished, pipeline } from 'node:stream/promises';
 import gunzip from 'gunzip-maybe';
 import { extract as tarExtract, type Headers } from 'tar-stream';
-import { ClientError } from '../utility/errors/hdbError.ts';
+import { ClientError, ServerError } from '../utility/errors/hdbError.ts';
 import { HTTP_STATUS_CODES } from '../utility/errors/commonErrors.ts';
 import { ARCHIVE_MANIFEST_ENTRY, parseArchiveManifest, type BackupArchiveManifest } from './backupArchiveManifest.ts';
 
@@ -135,8 +135,8 @@ export async function extractArchiveStream(
 	});
 	let admittedPayload = 0;
 	let largestChunk = 0;
-	const tail = Buffer.alloc(TAR_TRAILER_BYTES);
-	let tailFilled = 0;
+	let nonZeroEnd = 0;
+	let entriesEnd = 0;
 	const meter = new Transform({
 		transform(chunk: Buffer, _encoding, callback) {
 			result.inflatedBytes += chunk.length;
@@ -151,14 +151,13 @@ export async function extractArchiveStream(
 				);
 				return;
 			}
-			if (chunk.length >= TAR_TRAILER_BYTES) {
-				chunk.copy(tail, 0, chunk.length - TAR_TRAILER_BYTES);
-				tailFilled = TAR_TRAILER_BYTES;
-			} else {
-				const kept = Math.min(tailFilled, TAR_TRAILER_BYTES - chunk.length);
-				tail.copyWithin(0, tailFilled - kept, tailFilled);
-				chunk.copy(tail, kept);
-				tailFilled = kept + chunk.length;
+			// entriesEnd only grows, so a byte before it is never past the last entry
+			const scanFrom = Math.max(0, entriesEnd - (result.inflatedBytes - chunk.length));
+			for (let index = chunk.length - 1; index >= scanFrom; index--) {
+				if (chunk[index] !== 0) {
+					nonZeroEnd = result.inflatedBytes - chunk.length + index + 1;
+					break;
+				}
 			}
 			callback(null, chunk);
 		},
@@ -222,15 +221,24 @@ export async function extractArchiveStream(
 	};
 
 	let manifestDecided = false;
-	// a lower bound: pax and long-name records are consumed by tar-stream, not surfaced as entries
-	let entryBlockBytes = 0;
 	try {
 		for await (const entry of extract) {
 			const stream = entry as Readable;
 			// a dropped entry has no consumer to hear it fail, and a failed archive is reported once, below
 			stream.on('error', () => {});
-			const header: Headers = (entry as any).header;
-			entryBlockBytes += TAR_BLOCK + Math.ceil(Math.max(0, header.size || 0) / TAR_BLOCK) * TAR_BLOCK;
+			const header: Headers & { byteOffset?: number } = (entry as any).header;
+			// tar-stream (pinned) stamps where the entry's header block ends, counting the pax and long-name
+			// records it consumes without surfacing them
+			const offset = header.byteOffset;
+			if (
+				!Number.isSafeInteger(offset) ||
+				offset! % TAR_BLOCK !== 0 ||
+				offset! < entriesEnd + TAR_BLOCK ||
+				offset! > result.inflatedBytes
+			) {
+				throw new ServerError(`The tar reader reported no usable offset for archive entry ${quote(header.name)}`);
+			}
+			entriesEnd = offset! + Math.ceil(Math.max(0, header.size || 0) / TAR_BLOCK) * TAR_BLOCK;
 			const index = result.entries++;
 			if (result.entries > limits.maxEntries) {
 				throw new ClientError(`The archive has more than ${limits.maxEntries} entries`);
@@ -242,6 +250,11 @@ export async function extractArchiveStream(
 					header.name,
 					`is a ${header.type ?? 'unknown-type'} entry; only files and directories are allowed`
 				);
+			}
+			// tar-stream reads past a directory's header without consuming a declared size, so the end above
+			// would not be where it resumes
+			if (header.type === 'directory' && header.size > 0) {
+				throw invalidEntry(header.name, `is a directory declaring ${header.size} bytes of contents`);
 			}
 			if (header.type === 'file') {
 				if (segments.length === 0) throw invalidEntry(header.name, 'has no file name');
@@ -314,11 +327,9 @@ export async function extractArchiveStream(
 		throw classify(error);
 	}
 	if (result.entries === 0) throw new ClientError('The archive contains no entries');
-	if (
-		tailFilled !== TAR_TRAILER_BYTES ||
-		tail.some((byte) => byte !== 0) ||
-		result.inflatedBytes < entryBlockBytes + TAR_TRAILER_BYTES
-	) {
+	// not only the last 1024 bytes: a record the reader consumes without surfacing an entry, such as a
+	// dangling pax header whose contents are zeros, can end in them
+	if (nonZeroEnd > entriesEnd || result.inflatedBytes < entriesEnd + TAR_TRAILER_BYTES) {
 		throw new ClientError(
 			'The archive ends without the tar end-of-archive marker, so it was cut short; download it again'
 		);
