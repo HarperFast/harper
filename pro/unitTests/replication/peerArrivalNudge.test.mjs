@@ -2,7 +2,6 @@ import assert from 'node:assert';
 import { NodeReplicationConnection } from '#src/pro/replication/replicationConnection';
 import { notifyShardingRecoveryChange } from '#src/pro/replication/shardingRecovery';
 
-// harper#5382
 describe('NodeReplicationConnection.nudgeReconnect', () => {
 	const realClearTimeout = globalThis.clearTimeout;
 	afterEach(() => {
