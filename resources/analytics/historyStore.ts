@@ -29,6 +29,8 @@ const HOUR = 3600000;
 const DAY = 24 * HOUR;
 
 export interface Tier {
+	// the tier's log. A log is purged by the retention of the tier that opens it, so no other tier may ever open it: the
+	// name holds the tier's number as well as its period.
 	name: string;
 	// epoch bucket length in ms; 0 for tier 1, which holds one entry per aggregation cycle
 	period: number;
@@ -39,8 +41,8 @@ export interface Tier {
 
 export const DEFAULT_TIERS: Tier[] = [
 	{ name: 'tier-1', period: 0, retention: 48 * HOUR },
-	{ name: 'tier-600000', period: 600000, retention: 30 * DAY },
-	{ name: 'tier-3600000', period: HOUR, retention: 365 * DAY },
+	{ name: 'tier-2-600000', period: 600000, retention: 30 * DAY },
+	{ name: 'tier-3-3600000', period: HOUR, retention: 365 * DAY },
 ];
 
 export function tiersFrom(config: unknown): Tier[] {
@@ -50,7 +52,7 @@ export function tiersFrom(config: unknown): Tier[] {
 		if (!entry || typeof entry !== 'object') return;
 		if (index > 0 && Number.isFinite(entry.period) && entry.period > 0) {
 			tiers[index].period = entry.period * 1000;
-			tiers[index].name = 'tier-' + tiers[index].period;
+			tiers[index].name = `tier-${index + 1}-${tiers[index].period}`;
 		}
 		// RocksDB takes whole milliseconds
 		const retention = Math.round(parseDurationMs(entry.retention));

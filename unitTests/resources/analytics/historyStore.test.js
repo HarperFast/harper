@@ -146,8 +146,8 @@ describe('analytics history store', function () {
 			tiers.map(({ name, period, retention }) => [name, period, retention]),
 			[
 				['tier-1', 0, 12 * 3600000],
-				['tier-300000', 300000, 7 * 86400000],
-				['tier-1800000', 1800000, 365 * 86400000],
+				['tier-2-300000', 300000, 7 * 86400000],
+				['tier-3-1800000', 1800000, 365 * 86400000],
 			]
 		);
 		const store = openStore(tiers);
@@ -157,6 +157,30 @@ describe('analytics history store', function () {
 			assert.strictEqual(config.retentionMs, tier.retention, tier.name);
 			assert.strictEqual(config.policyRecorded, true, tier.name);
 		}
+	});
+
+	it('starts a tier empty when it takes the period another tier had, and keeps the records of that tier', async () => {
+		const HOUR = 3600000;
+		const hundredDaysAgo = Date.now() - 100 * 24 * HOUR;
+		const bucket = Math.floor(hundredDaysAgo / HOUR) * HOUR;
+		let store = openStore(tiersFrom(undefined));
+		await store.writeCycle(cycle(Date.now(), [{ metric: 'm', count: 1 }]));
+		const series = [{ labels: { metric: 'm' }, state: stateFromRow({ metric: 'm', count: 1 }) }];
+		for (const key of [bucket, bucket + HOUR]) await store.writeFolded(2, key, new Map([['m', series]]));
+		const keys = () => [1, 2].map((tier) => entriesOf(store, tier, 'm').map((entry) => entry.key));
+		assert.deepStrictEqual(keys(), [[], [bucket, bucket + HOUR]]);
+		const segment = path.join(directory, 'transaction_logs', store.tiers[2].name, '1.txnlog');
+		await closeStore(store);
+		// retention goes by the age of the file: past tier 2's 30 days, inside tier 3's 365
+		fs.utimesSync(segment, hundredDaysAgo / 1000, hundredDaysAgo / 1000);
+
+		store = openStore(tiersFrom([{}, { period: 3600 }, { period: 86400 }]));
+		store.db.purgeLogs();
+		assert.deepStrictEqual(keys(), [[], []]);
+		await closeStore(store);
+
+		store = openStore(tiersFrom(undefined));
+		assert.deepStrictEqual(keys(), [[], [bucket, bucket + HOUR]]);
 	});
 
 	it('purges a tier past its retention by age, whatever its rollup did, although its commits write nothing to the store', async function () {

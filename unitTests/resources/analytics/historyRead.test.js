@@ -542,7 +542,7 @@ describe('analytics history reads', function () {
 	for (const [what, file, tier] of [
 		['holds a log segment', '1.txnlog'],
 		['has only the record retention leaves of its log', 'txn.state'],
-		['holds a coarser tier alone', '1.txnlog', 'tier-3600000'],
+		['holds a coarser tier alone', '1.txnlog', 'tier-3-3600000'],
 	]) {
 		it(`answers 503, and writes no table row, while a store that ${what} cannot be opened`, async () => {
 			const container = await brokenStore(file, tier);
