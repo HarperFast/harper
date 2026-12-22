@@ -678,14 +678,15 @@ function lastWriteStarts(body: Uint8Array, decoder: any): Map<string, number> {
 		if (!(length > 0) || (length === 9 && decoder.getUint8(start) === REMOTE_SEQUENCE_UPDATE)) break;
 		const entry = readAuditEntry(body, start, start + length);
 		// a publication leaves the row's value
-		if (entry.type !== 'message') starts.set(rowWriteKey(entry.tableId, entry.recordId), start);
+		if (entry.type !== 'message') starts.set(rowWriteKey(entry.nodeId, entry.tableId, entry.recordId), start);
 		decoder.position = start + length;
 	}
 	decoder.position = resume;
 	return starts;
 }
 
-const rowWriteKey = (tableId: number, id: any): string => `${tableId}\0${String(writeKeyId(id))}`;
+const rowWriteKey = (nodeId: number, tableId: number, id: any): string =>
+	`${nodeId}\0${tableId}\0${String(writeKeyId(id))}`;
 
 /** Releases a frame's copy-tail borrow holds. */
 export function releaseBorrowHolds(holds: (() => void)[] | undefined): void {
@@ -753,6 +754,34 @@ export function discardIncomingTransfer(
 	}
 	skippedBlobIds.set(streamKey, Date.now());
 	stream.destroy?.();
+}
+
+/**
+ * Drops a chunk of a discarded transfer. A record can still claim the transfer before it ends and would save only the
+ * chunks that follow, so a partial drop leaves a destroyed stream that fails that save.
+ */
+export function dropDiscardedChunk(
+	streamKey: any,
+	fileId: string,
+	finished: boolean,
+	blobsInFlight: Map<any, any>,
+	skippedBlobIds: Map<any, number>,
+	register: (fileId: any) => void,
+	unregister: (fileId: any) => void
+): void {
+	if (finished) {
+		skippedBlobIds.delete(streamKey);
+		if (blobsInFlight.delete(streamKey)) unregister(fileId);
+		return;
+	}
+	skippedBlobIds.set(streamKey, Date.now());
+	if (blobsInFlight.has(streamKey)) return;
+	const stream: any = createBlobReceiveStream();
+	stream.fileId = fileId;
+	stream.lastChunk = Date.now();
+	stream.destroy(new Error(`Part of blob ${fileId} was discarded before a record claimed it`));
+	blobsInFlight.set(streamKey, stream);
+	register(fileId);
 }
 
 /**
@@ -10550,13 +10579,16 @@ export function replicateOverWS(
 						if (skippedBlobIds.has(streamKey)) {
 							// Every record referencing these bytes was skipped as an identity tie, so nothing will
 							// attach a consumer. Drop the chunk rather than let it open (or feed) a reader-less
-							// stream holding the whole blob until the timeout sweep. The final chunk retires the
-							// tombstone and any stream/lock the blob had taken before the record arrived.
-							skippedBlobIds.set(streamKey, Date.now());
-							if (finished) {
-								skippedBlobIds.delete(streamKey);
-								if (blobsInFlight.delete(streamKey)) unregisterBlobReceiveInFlight(fileId, auditStore?.rootStore);
-							}
+							// stream holding the whole blob until the timeout sweep.
+							dropDiscardedChunk(
+								streamKey,
+								fileId,
+								finished,
+								blobsInFlight,
+								skippedBlobIds,
+								(id) => registerBlobReceiveInFlight(id, auditStore?.rootStore),
+								(id) => unregisterBlobReceiveInFlight(id, auditStore?.rootStore)
+							);
 							break;
 						}
 						if (stream?.writableEnded && !stream.destroyed && !stream.connectedToBlob) {
@@ -13801,7 +13833,9 @@ export function replicateOverWS(
 				const superseded =
 					!messageIsCopyFrame &&
 					(copyStored?.tie || copyStored?.repairTargets != null) &&
-					(lastWrites ??= lastWriteStarts(body, decoder)).get(rowWriteKey(auditRecord.tableId, id)) > start;
+					(lastWrites ??= lastWriteStarts(body, decoder)).get(
+						rowWriteKey(auditRecord.nodeId, auditRecord.tableId, id)
+					) > start;
 				const tiedStoredBlob =
 					!superseded && !messageIsCopyFrame && copyStored?.tie
 						? queuedCopyTie

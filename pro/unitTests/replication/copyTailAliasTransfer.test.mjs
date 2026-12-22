@@ -2,6 +2,7 @@ import assert from 'node:assert';
 import {
 	blobSaveBelowResume,
 	discardIncomingTransfer,
+	dropDiscardedChunk,
 	retireFailedCopyTieTargets,
 } from '#src/pro/replication/replicationConnection';
 
@@ -55,6 +56,51 @@ describe('discardIncomingTransfer', () => {
 		discardIncomingTransfer('f1/1', new Map([['f1/1', stream]]), skipped, () => {});
 		assert.strictEqual(skipped.size, 0);
 		assert.strictEqual(stream.destroyed, 0);
+	});
+});
+
+describe('dropDiscardedChunk', () => {
+	function drop(finished, inFlight, skipped, released) {
+		dropDiscardedChunk(
+			'file:f1',
+			'f1',
+			finished,
+			inFlight,
+			skipped,
+			() => {},
+			(fileId) => released?.push(fileId)
+		);
+	}
+
+	it('leaves a destroyed stream for a transfer that lost a chunk, so a claimant cannot save its remainder', () => {
+		const skipped = new Map([['file:f1', 0]]);
+		const inFlight = new Map();
+		drop(false, inFlight, skipped);
+		const stream = inFlight.get('file:f1');
+		assert.strictEqual(stream.destroyed, true);
+		drop(false, inFlight, skipped);
+		assert.strictEqual(inFlight.get('file:f1'), stream);
+	});
+
+	it('forgets the transfer at its final chunk', () => {
+		const skipped = new Map([['file:f1', 0]]);
+		const inFlight = new Map();
+		const released = [];
+		drop(false, inFlight, skipped);
+		drop(true, inFlight, skipped, released);
+		assert.strictEqual(inFlight.size, 0);
+		assert.strictEqual(skipped.size, 0);
+		assert.deepStrictEqual(released, ['f1']);
+	});
+
+	it('leaves nothing behind for a transfer dropped whole', () => {
+		const skipped = new Map([['file:f1', 0]]);
+		const inFlight = new Map();
+		const released = [];
+		drop(true, inFlight, skipped, released);
+		assert.strictEqual(inFlight.size, 0);
+		assert.strictEqual(skipped.size, 0);
+		assert.deepStrictEqual(released, []);
 	});
 });
 
