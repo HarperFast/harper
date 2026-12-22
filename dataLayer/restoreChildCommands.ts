@@ -209,6 +209,7 @@ async function applyAndProve(args: ApplyAndProveArgs): Promise<RestoreEvidence> 
 		if (args.manifest!.blobs) {
 			await restoreBlobSnapshot(args.backupDir, args.backupId!, args.sourceDatabase, args.blobRoots, {
 				durable: true,
+				targetDatabase: args.databaseName,
 			});
 		}
 		for (const root of roots) await makeOwnerWritable(root);

@@ -416,7 +416,7 @@ export async function restoreBlobSnapshot(
 	backupId: number,
 	databaseName: string,
 	blobRoots: string[],
-	{ durable = false }: { durable?: boolean } = {}
+	{ durable = false, targetDatabase = databaseName }: { durable?: boolean; targetDatabase?: string } = {}
 ): Promise<void> {
 	const snapshotDir = blobSnapshotDir(backupDir, backupId);
 	if (!existsSync(snapshotDir)) {
@@ -428,7 +428,7 @@ export async function restoreBlobSnapshot(
 	// defense in depth: the restore flow pre-checks before the engine restore, but re-validate here
 	// so this function never mis-addresses blobs regardless of caller
 	await assertBlobSnapshotRestorable(backupDir, backupId, blobRoots);
-	await assertBlobRootsReplaceable(databaseName, blobRoots);
+	await assertBlobRootsReplaceable(targetDatabase, blobRoots);
 	const indexDirs = await snapshotRootIndices(snapshotDir);
 	// purge every current blob root first so nothing newer than the backup survives the restore
 	for (const root of blobRoots) {
@@ -460,9 +460,10 @@ export async function assertRestoreDestinationsUsable(
 ): Promise<void> {
 	const path = withoutTrailingSeparator(databaseDir);
 	const entry = await lstatIfPresent(path);
-	if (entry?.isSymbolicLink() ? !(await resolvesToDirectory(path)) : entry && !entry.isDirectory()) {
+	const target = entry?.isSymbolicLink() ? await resolvedKind(path) : undefined;
+	if (target ? target !== 'directory' : entry && !entry.isDirectory()) {
 		throw new ClientError(
-			`Cannot restore database '${databaseName}' while its database directory ${path} is ${await describeEntry(path, entry)}: the restore would remove the database's files and then fail to write the backup's. ${entry.isSymbolicLink() ? 'Restore what the link points to, or remove the link' : 'Move it aside'}, then retry`,
+			`Cannot restore database '${databaseName}' while its database directory ${path} is ${await describeEntry(path, entry, target)}: the restore would remove the database's files and then fail to write the backup's. ${target ? 'Restore what the link points to, or remove the link' : 'Move it aside'}, then retry.`,
 			409
 		);
 	}
@@ -475,13 +476,13 @@ async function assertBlobRootsReplaceable(databaseName: string, blobRoots: strin
 		const entry = await lstatIfPresent(root);
 		if (entry?.isSymbolicLink()) {
 			throw new ClientError(
-				`Cannot restore database '${databaseName}' while its blob path ${root} is a symbolic link${await describeLink(root, false)}: the restore replaces each blob path's directory, which would replace the link rather than what it points to, leaving the old blobs there and the restored ones beside the link. Replace the link with the directory itself, or remove a link whose target is gone, then retry`,
+				`Cannot restore database '${databaseName}' while its blob path ${root} is a symbolic link${await describeLink(root)}: the restore replaces each blob path's directory, which would replace the link rather than what it points to, leaving the old blobs there and the restored ones beside the link. Replace the link with the directory itself, or remove a link whose target is gone, then retry.`,
 				409
 			);
 		}
 		if (entry && !entry.isDirectory()) {
 			throw new ClientError(
-				`Cannot restore database '${databaseName}' while its blob path ${root} is not a directory: the restore would fail after it began replacing the database. Move it aside, then retry`,
+				`Cannot restore database '${databaseName}' while its blob path ${root} is not a directory: the restore would fail after it began replacing the database. Move it aside, then retry.`,
 				409
 			);
 		}
@@ -500,7 +501,6 @@ function withoutTrailingSeparator(path: string): string {
 	return path.slice(0, end);
 }
 
-/** An absent destination is created below its nearest existing entry, which must resolve to a directory. */
 async function assertCreatableBelow(databaseName: string, path: string, role: string): Promise<void> {
 	let ancestor = dirname(path);
 	let entry = await lstatIfPresent(ancestor);
@@ -508,9 +508,10 @@ async function assertCreatableBelow(databaseName: string, path: string, role: st
 		ancestor = dirname(ancestor);
 		entry = await lstatIfPresent(ancestor);
 	}
-	if (await resolvesToDirectory(ancestor)) return;
+	const target = await resolvedKind(ancestor);
+	if (target === 'directory') return;
 	throw new ClientError(
-		`Cannot restore database '${databaseName}' while ${ancestor}, where its ${role} ${path} would be created, is ${await describeEntry(ancestor, entry)}: the restore would fail after it began replacing the database. Restore what it points to, or correct storage.path or storage.blobPaths, then retry`,
+		`Cannot restore database '${databaseName}' while ${ancestor}, where its ${role} ${path} would be created, is ${await describeEntry(ancestor, entry, target)}: the restore would fail after it began replacing the database. Restore what it points to, or correct storage.path or storage.blobPaths, then retry.`,
 		409
 	);
 }
@@ -525,34 +526,34 @@ async function lstatIfPresent(path: string) {
 	}
 }
 
-async function resolvesToDirectory(path: string): Promise<boolean> {
+type ResolvedKind = 'directory' | 'missing' | 'other';
+
+async function resolvedKind(path: string): Promise<ResolvedKind> {
 	try {
-		return (await stat(path)).isDirectory();
+		return (await stat(path)).isDirectory() ? 'directory' : 'other';
 	} catch (error) {
-		if (error.code === 'ENOENT' || error.code === 'ENOTDIR' || error.code === 'ELOOP') return false;
+		if (error.code === 'ENOENT') return 'missing';
+		if (error.code === 'ENOTDIR' || error.code === 'ELOOP') return 'other';
 		throw error;
 	}
 }
 
-async function describeEntry(path: string, entry: Awaited<ReturnType<typeof lstat>> | undefined): Promise<string> {
-	return entry?.isSymbolicLink() ? `a symbolic link${await describeLink(path)}` : 'not a directory';
+/** Describes from what was already read: following a link again could wait on a stalled mount. */
+async function describeEntry(
+	path: string,
+	entry: Awaited<ReturnType<typeof lstat>> | undefined,
+	target?: ResolvedKind
+): Promise<string> {
+	return entry?.isSymbolicLink() ? `a symbolic link${await describeLink(path, target)}` : 'not a directory';
 }
 
-/** `followTarget` false for a refusal lstat already decided, which a stalled mount at the target must not hold up. */
-async function describeLink(path: string, followTarget = true): Promise<string> {
-	let described: string;
+async function describeLink(path: string, target?: ResolvedKind): Promise<string> {
 	try {
-		described = ` to ${JSON.stringify(await readlink(path))}`;
+		const described = ` to ${JSON.stringify(await readlink(path))}`;
+		return target === 'missing' ? `${described}, which does not exist` : described;
 	} catch {
 		// only the description is lost (a link removed since); the lstat decided the refusal
 		return '';
-	}
-	if (!followTarget) return described;
-	try {
-		await stat(path);
-		return described;
-	} catch (error) {
-		return error.code === 'ENOENT' ? `${described}, which does not exist` : described;
 	}
 }
 

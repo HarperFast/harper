@@ -922,7 +922,9 @@ describeUnlessLmdb('restore publication', function () {
 				}
 				assertNothingClaimed(fixture);
 				assert.ok(lstatSync(fixture.blobRoot).isSymbolicLink());
-				assert.deepStrictEqual(await snapshot(loadedItems(fixture.name)), fixture.live);
+				// online, the restore closed the database, so it must have reopened it without a rescan
+				const items = route === 'online' ? getDatabases()[fixture.name]?.Items : loadedItems(fixture.name);
+				assert.deepStrictEqual(await snapshot(items), fixture.live);
 				assert.ok(Object.keys(filesUnder(target)).length > 0);
 			});
 		}
