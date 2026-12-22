@@ -848,13 +848,13 @@ describeUnlessLmdb('restore publication', function () {
 		/** Leaves a junction on Windows, which needs no privilege. */
 		function linkInPlace(path, target = `${path}-elsewhere`, { database } = {}) {
 			renameSync(path, target);
-			symlinkSync(target, path, 'junction');
 			undoLinks.push(async () => {
 				if (database) await closeDatabase(database);
 				if (lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink()) unlinkSync(path);
 				if (existsSync(target) && !existsSync(path)) renameSync(target, path);
 				else rmSync(target, { recursive: true, force: true });
 			});
+			symlinkSync(target, path, 'junction');
 			return target;
 		}
 
@@ -934,7 +934,7 @@ describeUnlessLmdb('restore publication', function () {
 
 			await assert.rejects(
 				restoreAs('offline', fixture),
-				linkRefusal(/blob path .* is a symbolic link to ".*-elsewhere(\\\\)*", which does not exist/)
+				linkRefusal(/blob path .* is a symbolic link to ".*-elsewhere(\\\\)*": the restore replaces/)
 			);
 			assertNothingClaimed(fixture);
 			assert.ok(lstatSync(fixture.blobRoot).isSymbolicLink());

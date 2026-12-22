@@ -511,7 +511,7 @@ describe('blobBackup', function () {
 			danglingLink(rootB);
 			await assert.rejects(
 				assertRestoreDestinationsUsable('testdb', databaseDir, [rootB]),
-				refusal(/blob path .*blobs-b is a symbolic link to ".*gone-[^"]*", which does not exist/)
+				refusal(/blob path .*blobs-b is a symbolic link to ".*gone-[^"]*(\\\\)*": the restore replaces/)
 			);
 			await assertRestoreDestinationsUsable('testdb', databaseDir, []);
 		});

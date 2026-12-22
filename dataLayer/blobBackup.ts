@@ -470,16 +470,12 @@ export async function assertRestoreDestinationsUsable(
 	await assertBlobRootsReplaceable(databaseName, blobRoots);
 }
 
-/**
- * The purge removes each root entry and the copy creates a directory in its place, so a link there,
- * live or dangling, would leave its target's blobs behind and put the restored ones beside it.
- */
 async function assertBlobRootsReplaceable(databaseName: string, blobRoots: string[]): Promise<void> {
 	for (const root of blobRoots.map(withoutTrailingSeparator)) {
 		const entry = await lstatIfPresent(root);
 		if (entry?.isSymbolicLink()) {
 			throw new ClientError(
-				`Cannot restore database '${databaseName}' while its blob path ${root} is ${await describeEntry(root, entry)}: the restore replaces each blob path's directory, which would replace the link rather than what it points to, leaving the old blobs there and the restored ones beside the link. Replace the link with the directory itself, or remove a link whose target is gone, then retry`,
+				`Cannot restore database '${databaseName}' while its blob path ${root} is a symbolic link${await describeLink(root, false)}: the restore replaces each blob path's directory, which would replace the link rather than what it points to, leaving the old blobs there and the restored ones beside the link. Replace the link with the directory itself, or remove a link whose target is gone, then retry`,
 				409
 			);
 		}
@@ -542,7 +538,8 @@ async function describeEntry(path: string, entry: Awaited<ReturnType<typeof lsta
 	return entry?.isSymbolicLink() ? `a symbolic link${await describeLink(path)}` : 'not a directory';
 }
 
-async function describeLink(path: string): Promise<string> {
+/** `followTarget` false for a refusal lstat already decided, which a stalled mount at the target must not hold up. */
+async function describeLink(path: string, followTarget = true): Promise<string> {
 	let described: string;
 	try {
 		described = ` to ${JSON.stringify(await readlink(path))}`;
@@ -550,6 +547,7 @@ async function describeLink(path: string): Promise<string> {
 		// only the description is lost (a link removed since); the lstat decided the refusal
 		return '';
 	}
+	if (!followTarget) return described;
 	try {
 		await stat(path);
 		return described;

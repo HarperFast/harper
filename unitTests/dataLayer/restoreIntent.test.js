@@ -245,13 +245,19 @@ describeUnlessLmdb('restore_backup on_restart', function () {
 	function linkBlobRoot(name) {
 		const root = getBlobPathsForDatabaseName(name)[0];
 		const target = `${root}-elsewhere`;
-		renameSync(root, target);
-		symlinkSync(target, root, 'junction');
-		return () => {
+		const undo = () => {
 			if (lstatSync(root, { throwIfNoEntry: false })?.isSymbolicLink()) unlinkSync(root);
 			if (existsSync(target) && !existsSync(root)) renameSync(target, root);
 			else rmSync(target, { recursive: true, force: true });
 		};
+		renameSync(root, target);
+		try {
+			symlinkSync(target, root, 'junction');
+		} catch (error) {
+			undo();
+			throw error;
+		}
+		return undo;
 	}
 
 	/** What a restarted process looks like to the hook: nothing holds the database, and the latch is fresh. */
