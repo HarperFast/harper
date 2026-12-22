@@ -636,8 +636,9 @@ export interface QualifiedOriginFloors {
 export function readQualifiedOriginFloors(auditStore: any, dbisDb: any): QualifiedOriginFloors {
 	const epoch = readOriginStateEpoch(auditStore.rootStore);
 	const floors = new Map<number, { floor: number; generation: string }>();
+	const thisNodeId = getThisNodeId(auditStore);
 	for (const [nodeId, state] of readOriginStates(auditStore, dbisDb)) {
-		if (nodeId !== 0 && qualifies(state) && state.certifiedFrom === 0)
+		if (nodeId !== thisNodeId && qualifies(state) && state.certifiedFrom === 0)
 			floors.set(nodeId, { floor: state.floor!, generation: state.generation! });
 	}
 	return { floors, epoch };

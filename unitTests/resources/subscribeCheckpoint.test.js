@@ -1,10 +1,11 @@
 const assert = require('node:assert');
 const { setTimeout: sleep } = require('node:timers/promises');
+const { pack } = require('msgpackr');
 const { setupTestDBPath } = require('../testUtils');
 const { table } = require('#src/resources/databases');
-const { getDatabaseGeneration, persistOriginClosedFloor } = require('#src/resources/auditStore');
+const { commitAuditMetadata, getDatabaseGeneration, persistOriginClosedFloor } = require('#src/resources/auditStore');
 const { certifyOriginFloor, publishOriginFloor, getOriginClosedFloor } = require('#src/resources/originClosedFloor');
-const { getIdOfRemoteNode } = require('#src/resources/nodeIdMapping');
+const { getIdOfRemoteNode, invalidateNodeNames } = require('#src/resources/nodeIdMapping');
 const { getThisNodeName } = require('#src/server/nodeName');
 const { transaction } = require('#src/resources/transaction');
 const { certifiedFloors, setOriginCaptureIntervalForTests } = require('#src/resources/transactionBroadcast');
@@ -874,6 +875,33 @@ describe('Per-origin subscription checkpoints (harper-pro#922 items 3–4)', fun
 			assert.strictEqual(floors.has(legacy), false, 'a level-1 route names no generation');
 			assert.strictEqual(floors.has(revoked), false);
 			assert.strictEqual(floors.has(late), false, 'a floor certified from after the first entry vouches for no prefix');
+		});
+		it('excludes this node and includes remote origin 0 when ownNodeId is non-zero', async () => {
+			const T = tableInOwnDatabase();
+			const ownId = 5;
+			const selfName = getThisNodeName();
+			commitAuditMetadata(
+				T.auditStore,
+				() => [
+					[
+						Symbol.for('remote-ids'),
+						pack({ remoteNameToId: { 'source-node': 0, [selfName]: ownId }, ownNodeId: ownId }),
+					],
+				],
+				'node id mapping'
+			);
+			invalidateNodeNames(T.auditStore);
+			await T.put('seed', { value: 0 });
+			await sleep(2);
+			certify(T);
+			const qualified = { originGeneration: 'source-generation', fullCoverage: true, certifiedFrom: 0 };
+			T.dbisDB.putSync([SEQ, 0], {
+				seqId: 1,
+				nodes: [{ id: 0, closedFloor: 120, ...qualified }],
+			});
+			const { floors } = readQualifiedOriginFloors(T.auditStore, T.dbisDB);
+			assert.strictEqual(floors.has(ownId), false, 'this node is excluded even when its id is non-zero');
+			assert.deepStrictEqual(floors.get(0), { floor: 120, generation: 'source-generation' });
 		});
 		it('refuses a route a copy bound covers, certifies nothing under it, and admits once the route starts above it', async () => {
 			const T = tableInOwnDatabase();
