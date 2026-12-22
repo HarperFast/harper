@@ -49,6 +49,7 @@ export interface BoundTable {
 	/** alias ?? table — the name columns are qualified by in join queries. */
 	effectiveAlias: string;
 	primaryKey?: string;
+	schemaDefined?: boolean;
 	attributes: AttributeInfo[];
 	resource: unknown;
 }
@@ -174,6 +175,7 @@ function bindTableRef(ref: TableRefNode, databases: Record<string, Record<string
 	}
 	const r = resource as {
 		primaryKey?: string;
+		schemaDefined?: boolean;
 		attributes?: {
 			name: string;
 			type?: string;
@@ -204,6 +206,7 @@ function bindTableRef(ref: TableRefNode, databases: Record<string, Record<string
 		alias: ref.alias,
 		effectiveAlias: ref.alias ?? ref.table,
 		primaryKey,
+		schemaDefined: !!r.schemaDefined,
 		attributes,
 		resource,
 	};
@@ -249,10 +252,65 @@ function isDeclaredColumn(name: string, table: string | undefined, scope: BoundT
 	return declaringTables(name, scope).length > 0;
 }
 
-// v2 evaluates GROUP BY, HAVING, and Sort before Project. Substitute SELECT
-// aliases in ORDER BY and HAVING (leaving aggregate arguments untouched, since
-// they read input rows) before join-column qualification, and refuse GROUP BY
-// references to undeclared SELECT aliases so `auto` falls back to legacy's error.
+function containsAgg(expr: ExprNode): boolean {
+	switch (expr.kind) {
+		case 'aggCall':
+			return true;
+		case 'binop':
+			return containsAgg(expr.left) || containsAgg(expr.right);
+		case 'logical':
+			return expr.args.some(containsAgg);
+		case 'funcCall':
+			return expr.args.some(containsAgg);
+		case 'case':
+			return (
+				expr.cases.some((c) => containsAgg(c.when) || containsAgg(c.then)) || (!!expr.else && containsAgg(expr.else))
+			);
+		default:
+			return false;
+	}
+}
+
+function referencesColumnName(expr: ExprNode, name: string): boolean {
+	switch (expr.kind) {
+		case 'column':
+			return expr.name === name;
+		case 'binop':
+			return referencesColumnName(expr.left, name) || referencesColumnName(expr.right, name);
+		case 'logical':
+			return expr.args.some((a) => referencesColumnName(a, name));
+		case 'in':
+			return (
+				referencesColumnName(expr.expr, name) ||
+				(Array.isArray(expr.list) && expr.list.some((e) => referencesColumnName(e, name)))
+			);
+		case 'between':
+			return (
+				referencesColumnName(expr.expr, name) ||
+				referencesColumnName(expr.low, name) ||
+				referencesColumnName(expr.high, name)
+			);
+		case 'like':
+			return referencesColumnName(expr.expr, name) || referencesColumnName(expr.pattern, name);
+		case 'isNull':
+			return referencesColumnName(expr.expr, name);
+		case 'funcCall':
+			return expr.args.some((a) => referencesColumnName(a, name));
+		case 'aggCall':
+			return expr.arg.kind !== 'star' && referencesColumnName(expr.arg, name);
+		case 'case':
+			return (
+				expr.cases.some((c) => referencesColumnName(c.when, name) || referencesColumnName(c.then, name)) ||
+				(expr.else != null && referencesColumnName(expr.else, name))
+			);
+		case 'cast':
+			return referencesColumnName(expr.expr, name);
+		default:
+			return false;
+	}
+}
+
+// v2 runs GROUP BY, HAVING, and Sort before Project.
 function resolveSelectAliases(stmt: SelectNode, scope: BoundTable[]): void {
 	const hasGroupBy = stmt.groupBy != null && stmt.groupBy.length > 0;
 	const hasOrderBy = stmt.orderBy != null && stmt.orderBy.length > 0;
@@ -262,7 +320,7 @@ function resolveSelectAliases(stmt: SelectNode, scope: BoundTable[]): void {
 	const nonIdentityAliases = new Set<string>();
 	for (const p of stmt.projections) {
 		if (!p.alias) continue;
-		if (!isIdentityAlias(p, scope)) nonIdentityAliases.add(p.alias);
+		if (!isIdentityAlias(p, scope) && !referencesColumnName(p.expr, p.alias)) nonIdentityAliases.add(p.alias);
 		if (aliasMap.has(p.alias)) aliasMap.set(p.alias, AMBIGUOUS_ALIAS);
 		else aliasMap.set(p.alias, p.expr);
 	}
@@ -270,25 +328,32 @@ function resolveSelectAliases(stmt: SelectNode, scope: BoundTable[]): void {
 
 	if (hasGroupBy) {
 		for (const g of stmt.groupBy!) {
-			if (g.kind === 'column' && nonIdentityAliases.has(g.name) && !isDeclaredColumn(g.name, g.table, scope)) {
+			if (
+				g.kind === 'column' &&
+				!g.table &&
+				nonIdentityAliases.has(g.name) &&
+				!isDeclaredColumn(g.name, undefined, scope)
+			) {
 				throw new EngineUnsupportedError('GROUP BY referencing a SELECT alias is not supported');
 			}
 		}
 	}
 
-	if (stmt.having) {
-		const groupKeys = new Set<string>();
-		if (hasGroupBy) {
-			for (const g of stmt.groupBy!) {
-				if (g.kind === 'column') groupKeys.add(g.name);
-			}
+	const isGrouped = hasGroupBy || stmt.projections.some((p) => containsAgg(p.expr));
+	const groupKeys = isGrouped ? new Set<string>() : undefined;
+	if (groupKeys && hasGroupBy) {
+		for (const g of stmt.groupBy!) {
+			if (g.kind === 'column') groupKeys.add(g.name);
 		}
+	}
+
+	if (stmt.having) {
 		stmt.having = substituteSelectAliases(stmt.having, aliasMap, scope, false, groupKeys);
 	}
 
 	if (hasOrderBy) {
 		for (const o of stmt.orderBy!) {
-			o.expr = substituteSelectAliases(o.expr, aliasMap, scope, true);
+			o.expr = substituteSelectAliases(o.expr, aliasMap, scope, true, groupKeys);
 		}
 	}
 }
@@ -305,7 +370,7 @@ function substituteSelectAliases(
 			const target = aliasMap.get(expr.name);
 			if (target === undefined) return expr;
 			if (!expr.table) {
-				if (protectedGroupKeys?.has(expr.name)) return expr;
+				if (!topLevelOrderBy && protectedGroupKeys?.has(expr.name)) return expr;
 				if (!topLevelOrderBy && !protectedGroupKeys && declaringTables(expr.name, scope).length > 0) return expr;
 				if (target === AMBIGUOUS_ALIAS) {
 					throw new EngineUnsupportedError(`ambiguous SELECT alias "${expr.name}"`);
@@ -313,7 +378,7 @@ function substituteSelectAliases(
 				return structuredClone(target);
 			}
 			const owner = resolveQualifier(expr.table, scope);
-			if (owner != null && !owner.attributes.some((a) => a.name === expr.name)) {
+			if (owner?.schemaDefined && !owner.attributes.some((a) => a.name === expr.name)) {
 				if (target === AMBIGUOUS_ALIAS) {
 					throw new EngineUnsupportedError(`ambiguous SELECT alias "${expr.name}"`);
 				}

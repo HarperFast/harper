@@ -387,6 +387,7 @@ describe('sqlEngine signed numeric literals end-to-end', function () {
 			for await (const { id } of OpenTable.search({ select: ['id'], allowFullScan: true })) await OpenTable.delete(id);
 			await OpenTable.put({ id: 1, grp: 'g1', extra: 'alpha' });
 			await OpenTable.put({ id: 2, grp: 'g2', extra: 'omega' });
+			await OpenTable.put({ id: 3, grp: 'g1', extra: 'zeta' });
 		});
 
 		for (const [query, expected] of [
@@ -423,8 +424,8 @@ describe('sqlEngine signed numeric literals end-to-end', function () {
 			[
 				`SELECT grp, MAX(extra) AS latest FROM test.SqlSignedLiteralOpen WHERE grp IN ('g1', 'g2') GROUP BY grp ORDER BY latest DESC`,
 				[
+					{ grp: 'g1', latest: 'zeta' },
 					{ grp: 'g2', latest: 'omega' },
-					{ grp: 'g1', latest: 'alpha' },
 				],
 			],
 			[
@@ -435,8 +436,41 @@ describe('sqlEngine signed numeric literals end-to-end', function () {
 				],
 			],
 			[
-				`SELECT grp, MAX(t.extra) AS extra FROM test.SqlSignedLiteralOpen AS t WHERE grp IN ('g1', 'g2') GROUP BY grp HAVING MAX(t.extra) > 'm'`,
-				[{ grp: 'g2', extra: 'omega' }],
+				`SELECT cat, MAX(i) AS i FROM ${TABLE} WHERE cat IN ('a', 'big') GROUP BY cat ORDER BY i * -1 LIMIT 1`,
+				[{ cat: 'a', i: 10 }],
+			],
+			[
+				`SELECT grp, MAX(t.extra) AS extra FROM test.SqlSignedLiteralOpen AS t WHERE grp IN ('g1', 'g2') GROUP BY grp HAVING MAX(t.extra) > 'z'`,
+				[{ grp: 'g1', extra: 'zeta' }],
+			],
+			[
+				`SELECT t.id, t.grp AS extra FROM test.SqlSignedLiteralOpen AS t WHERE t.grp = 'g1' ORDER BY t.extra DESC`,
+				[
+					{ id: 3, extra: 'g1' },
+					{ id: 1, extra: 'g1' },
+				],
+			],
+			[
+				`SELECT UPPER(t.extra) AS extra, COUNT(*) AS n FROM test.SqlSignedLiteralOpen AS t WHERE t.grp = 'g1' GROUP BY t.extra ORDER BY extra ASC`,
+				[
+					{ extra: 'ALPHA', n: 1 },
+					{ extra: 'ZETA', n: 1 },
+				],
+			],
+			[
+				`SELECT UPPER(extra) AS extra, COUNT(*) AS n FROM test.SqlSignedLiteralOpen WHERE grp = 'g1' GROUP BY extra ORDER BY extra ASC`,
+				[
+					{ extra: 'ALPHA', n: 1 },
+					{ extra: 'ZETA', n: 1 },
+				],
+			],
+			[
+				`SELECT o.extra AS extra, COUNT(*) AS n FROM ${TABLE} AS a INNER JOIN test.SqlSignedLiteralOpen AS o ON a.id = o.id WHERE a.cat = 'a' GROUP BY o.extra ORDER BY extra ASC`,
+				[
+					{ extra: 'alpha', n: 1 },
+					{ extra: 'omega', n: 1 },
+					{ extra: 'zeta', n: 1 },
+				],
 			],
 		]) {
 			it(`resolves on v2 under both new and auto: ${query}`, async () => {
