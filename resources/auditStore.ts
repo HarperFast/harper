@@ -2160,7 +2160,6 @@ export async function stampSnapshotJoin(path: string, identity: SnapshotJoinIden
 					if (mintedId !== undefined && key[1] === mintedId)
 						throw new SnapshotJoinRefused(`The copy holds what the source received from ${nodeName}`);
 				}
-				// read before this node can receive a pass of its own, which rewrites the row
 				let sourceCopies: string;
 				try {
 					sourceCopies = receivedCopiesMark(catalogue);

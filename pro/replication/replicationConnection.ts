@@ -1002,7 +1002,7 @@ export async function awaitNoLiveCopyPass(
 	const deadline = performance.now() + timeoutMs;
 	// `stop` first: a closed subscription's database may be gone, and the scan would read a retired store
 	while (!stop?.()) {
-		if (rootStore.isOpen?.() === false) return 'unknown';
+		if (rootStore.isOpen?.() === false || rootStore.dbisDb?.isOpen?.() === false) return 'unknown';
 		try {
 			if (!copyReservations(rootStore).some((reservation) => reservation.live)) return 'idle';
 		} catch {
@@ -12409,8 +12409,7 @@ export function replicateOverWS(
 												presentedCopies !== undefined &&
 												typeof passRoot?.hasLock === 'function'
 											) {
-												// A copy walked now would miss the rows a live pass applies behind the walk. A request can carry the
-												// mark with a start of 0, so this is not only for a start the decision above zeroed.
+												// a copy walked now would miss the rows a live pass applies behind the walk
 												const passes = await awaitNoLiveCopyPass(
 													passRoot,
 													COPY_PASS_SETTLE_WAIT_MS,
@@ -12962,7 +12961,8 @@ export function replicateOverWS(
 													currentSequenceId
 												);
 												// The full copy is done — tell the follower to clear its resume cursor and fall back to
-												// normal audit-log replication from the persisted seqId (which is copyStartTime).
+												// normal audit-log replication from the persisted seqId (copyStartTime, or the position it
+												// already stored when that is higher).
 												ws.send(encode([COPY_COMPLETE]));
 												copying = false;
 												if (sendingProjection) return;

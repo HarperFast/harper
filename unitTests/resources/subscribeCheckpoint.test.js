@@ -1053,7 +1053,6 @@ describe('Per-origin subscription checkpoints (harper-pro#922 items 3–4)', fun
 				suspension.release();
 			}
 			assert.strictEqual(mark(), beforeRefusals);
-			// read as absent, a malformed row would equal the mark of a database that received nothing
 			T.dbisDB.putSync([Symbol.for('copyPass')], { pass: 7 });
 			assert.throws(mark, (error) => error.statusCode === 410);
 		});

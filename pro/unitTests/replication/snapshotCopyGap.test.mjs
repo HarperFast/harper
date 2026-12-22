@@ -161,6 +161,10 @@ describe('Waiting for the base copy a database is receiving to end', () => {
 		let scans = 0;
 		const closed = { isOpen: () => false, dbisDb: { getRange: () => (scans++, []) }, hasLock: () => true };
 		assert.strictEqual(await awaitNoLiveCopyPass(closed, 60_000), 'unknown');
+		// drop preparation closes the catalogue before the root
+		const catalogueClosed = { ...closed, isOpen: () => true };
+		catalogueClosed.dbisDb = { ...closed.dbisDb, isOpen: () => false };
+		assert.strictEqual(await awaitNoLiveCopyPass(catalogueClosed, 60_000), 'unknown');
 		assert.strictEqual(scans, 0);
 	});
 	it('reads nothing once told to stop, as the database may be gone by then', async () => {

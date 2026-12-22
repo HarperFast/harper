@@ -201,7 +201,6 @@ suite(
 		test('a joiner whose snapshot holds the copy resumes from the leader with no base copy', async () => {
 			const { leader, copyIntoLeader, removeMember } = await startLeaderBehindItsMember(ctx, expected, started);
 			await copyIntoLeader();
-			// the pass settles once its rows are durable
 			await sleep(5_000);
 			await removeMember();
 			await sleep(5_000);

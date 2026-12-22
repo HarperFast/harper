@@ -118,7 +118,8 @@ row stays on the join start: the clone records that a copy from the source finis
 before the copy cursor is removed) and presents nothing from then on. A stamp the clone cannot read presents a mark
 that matches nothing, until that record exists. Not covered: a pass that begins after the clone has received on the
 route, or during the copy (harper#5173, harper#5032), and a delete the source made between the snapshot and the copy,
-which a base copy does not carry (harper#4860).
+which a base copy does not carry (harper#4860), and a source on a build before the mark, which ignores it and replays
+(harper#5650).
 
 A node that joined this way owes no base copy to a requester holding no position for it
 (`logAnswerRefusal` in `replication/replicationConnection.ts`): it resumes that requester from just below the
