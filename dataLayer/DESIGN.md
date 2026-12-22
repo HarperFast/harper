@@ -2,7 +2,7 @@
 
 Backup and restore, version gating, system-table bootstrap, storage migration and the legacy SQL executor.
 
-**Read this when:** touching `rocksdbBackup.ts`, `restoreMarker.ts`, `blobBackup.ts`, `restoreArchive.ts`, `archiveStaging.ts`, `restorePull.ts`, `archiveSources/`, `hdbInfoController.ts`, `bin/copyDb.ts`, `json/systemSchema.json` or `SQLSearch.ts`.
+**Read this when:** touching `rocksdbBackup.ts`, `restoreMarker.ts`, `blobBackup.ts`, `restoreArchive.ts`, `archiveStaging.ts`, `restorePull.ts`, `archiveSources/`, `hdbInfoController.ts`, `upgrade/featureActivation.ts`, `bin/copyDb.ts`, `json/systemSchema.json` or `SQLSearch.ts`.
 
 Index of every design note: [DESIGN.md](../DESIGN.md).
 
@@ -15,6 +15,14 @@ Index of every design note: [DESIGN.md](../DESIGN.md).
 - `CONFIRM_DOWNGRADE` (env var or `--CONFIRM_DOWNGRADE`; argv wins, `assignCMDENVVariables`) answers non-interactively. With no override and no TTY the prompt throws rather than blocking (#2046). `upgradeCertsPrompt()` has the same guard, honoring `GENERATE_CERTS` first. Upgrades never prompt (`bin/upgrade.ts`).
 - Enforced by `integrationTests/upgrade/minor-downgrade.test.ts` against each release in `HARPER_PREVIOUS_MINOR_PATH`. Known exception (#3102): a table created on 5.3.0+ reads as empty on 5.2.x, and rows 5.2.x writes to it vanish on re-upgrade. Before a downgrade from 5.5, [drain replicas](../docs/reference/database/schema.md#replicaexpiration-and-replicarefreshfraction) on each node. Older builds misread the deadline field in their row headers.
 - A suite that sets the override through `process.argv` leaks it to later files in the same mocha process; save and restore it (`unitTests/dataLayer/hdbInfoController.test.js`).
+
+### `rollbackVersion` holds one-way features off (`upgrade/featureActivation.ts`)
+
+A feature the previous minor cannot read registers with `registerGatedFeature`: off by default while `rollbackVersion` names an earlier version, until `activate_features` (restart-bound: the next start). Symbol comments state the rules, except:
+
+- A feature tolerates being off over its own data: the key or a `false` can arrive later.
+- Per node: a replicated format must not register until senders write for the lowest peer's `rollbackVersion`.
+- Each minor, re-pin `integrationTests/upgrade/previous-minor` and its `integration-tests.yml` step.
 
 ## Opening a source LMDB DBI for migration must thread through `compression`
 

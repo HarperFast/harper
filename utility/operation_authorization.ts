@@ -42,6 +42,7 @@ import * as transactionLog from '../utility/logging/transactionLog.ts';
 import * as npmUtilities from './npmUtilities.ts';
 import * as analytics from '../resources/analytics/read.ts';
 import * as status from '../server/status/index.ts';
+import { activateFeatures } from '../upgrade/featureActivation.ts';
 import { FULL_TEXT_COMPARATORS } from '../resources/indexes/fullTextQueryProtocol.ts';
 import PermissionResponseObject from '../security/data_objects/PermissionResponseObject.ts';
 import {
@@ -290,6 +291,8 @@ requiredPermissions.set(
 requiredPermissions.set(status.clear.name, new permission(true, [], terms.OPERATIONS_ENUM.CLEAR_STATUS));
 requiredPermissions.set(status.get.name, new permission(true, [], terms.OPERATIONS_ENUM.GET_STATUS));
 requiredPermissions.set(status.set.name, new permission(true, [], terms.OPERATIONS_ENUM.SET_STATUS));
+// No allowlist may grant it: it closes the node's path back to the previous minor.
+requiredPermissions.set(activateFeatures.name, new permission(true, [], null));
 
 //this operation must be available to all users so they can create authentication tokens and login
 requiredPermissions.set(

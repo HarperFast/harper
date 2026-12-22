@@ -99,8 +99,9 @@ function transportContext(req: any): any {
 // Values that are opaque strings, never JSON. buildRequest otherwise JSON-parses every value, which
 // silently rewrites a git ref that happens to look numeric: `ref=1.0` becomes the number 1 (and then
 // the string "1"), so a tag named "1.0" would be resolved as "1". Refs can't be anything but strings,
-// and neither can paths: `file=1e3` names the file 1e3, not 1000.
-const RAW_STRING_FIELDS = new Set(['ref', 'file', 'out']);
+// and neither can paths: `file=1e3` names the file 1e3, not 1000. Nor can a version: `rollbackVersion=5.10`
+// names 5.10, not 5.1 (`rollbackVersion=null` alone stays null, the value that clears it).
+const RAW_STRING_FIELDS = new Set(['ref', 'file', 'out', 'rollbackVersion']);
 
 // Streaming (multipart upload + SSE progress) deploy was introduced in 5.1.0. A CLI at >=
 // 5.1 talking to a server < 5.1 must not use it: the older server has no multipart body
@@ -752,7 +753,9 @@ function buildRequest(): any {
 			let restStr: any = rest.join('=');
 			rawArgs[first] = restStr;
 
-			if (!RAW_STRING_FIELDS.has(first)) {
+			if (first === 'rollbackVersion' && restStr.trim() === 'null') {
+				restStr = null;
+			} else if (!RAW_STRING_FIELDS.has(first)) {
 				try {
 					restStr = JSON.parse(restStr);
 				} catch {

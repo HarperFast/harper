@@ -378,6 +378,7 @@ export const OPERATIONS_ENUM = {
 	GET_STATUS: 'get_status',
 	SET_STATUS: 'set_status',
 	CLEAR_STATUS: 'clear_status',
+	ACTIVATE_FEATURES: 'activate_features',
 	LIST_DEPLOYMENTS: 'list_deployments',
 	GET_DEPLOYMENT: 'get_deployment',
 	LIST_RELEASES: 'list_releases',
@@ -951,6 +952,13 @@ export const STUDIO_CONFIG_PARAMS = {
 	NAVIGATION: 'studio_navigation',
 	LANDING: 'studio_landing',
 } as const;
+
+/**
+ * The root config key naming the `major.minor` a node must stay able to roll back to
+ * (upgrade/featureActivation.ts). Kept out of CONFIG_PARAMS: a bare env var or CLI arg is applied after stores can
+ * open, and the argument parser reads `5.10` as the number 5.1.
+ */
+export const ROLLBACK_VERSION_CONFIG_KEY = 'rollbackVersion';
 
 // storage.restorePull's durations, in ms; the config validator holds a configured value to these bounds
 export const RESTORE_PULL_TIMEOUTS = {

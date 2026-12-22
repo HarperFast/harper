@@ -13,6 +13,11 @@
 			"type": "string",
 			"description": "Path to the folder containing local component files. Default: <ROOTPATH>/components"
 		},
+		"rollbackVersion": {
+			"type": ["string", "null"],
+			"pattern": "^(?!0+\\.)\\d{1,4}\\.\\d{1,4}(\\.\\d+([-+][0-9A-Za-z.+-]+)?)?$",
+			"description": "The major.minor version this node must stay able to roll back to, as a quoted string such as '5.4' (unquoted, 5.10 is the number 5.1). While set, version-gated features that arrive in a later version stay off unless their own setting turns them on. Read when the Harper process starts; removed by the activate_features operation. A value that is not a version holds every gated feature off. Default: unset, every feature on"
+		},
 		"status": {
 			"type": "object",
 			"description": "Runtime status monitoring. Health-check changes take effect on restart.",
