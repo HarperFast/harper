@@ -136,6 +136,12 @@ export async function writeHistoryCycle(cycle: Cycle): Promise<void> {
 	const history = store && !store.closing ? store : getHistoryStore(true);
 	if (!history || history.closing) return;
 	try {
+		await history.assertWritable();
+	} catch (error) {
+		log.warn('Analytics history cannot be written now; this aggregation period is missing from it', error);
+		return;
+	}
+	try {
 		await history.writeCycle(cycle);
 	} catch (error) {
 		log.warn('Writing analytics history failed; this aggregation period is missing from it', error);

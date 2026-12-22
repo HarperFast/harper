@@ -159,6 +159,32 @@ describe('analytics history store', function () {
 		}
 	});
 
+	for (const [what, row, named] of [
+		['a value', { metric: 'bad', path: 'new', count: 1, big: 2n ** 70n }, /'bad'/],
+		['a label', { metric: 'bad', path: 2n ** 70n, count: 1 }, /'bad'/],
+		['a metric name', { metric: 'm'.repeat(5000), path: 'new', count: 1 }, /'m{80}…'/],
+	]) {
+		it(`leaves out only the metric when ${what} cannot be encoded, and names it`, async () => {
+			const store = openStore();
+			const good = (path) => ({ metric: 'good', path, count: 1 });
+			const warnings = await warningsOf(() => store.writeCycle(cycle(1000, [good('a'), row, good('b')])));
+			assert.strictEqual(warnings.length, 1);
+			assert.match(warnings[0], named);
+			assert.ok(warnings[0].length < 250, 'a long name is shortened');
+			assert.deepStrictEqual([...store.metricNames()], ['good'], 'the metric is not listed');
+			// the ids the metric had been given go to later series, which still read as themselves
+			await store.writeCycle(cycle(2000, [good('c'), { metric: 'later', path: 'd', count: 1 }]));
+			await closeStore(store);
+			const reopened = openStore();
+			const paths = (metric) =>
+				entriesOf(reopened, 0, metric).flatMap((entry) =>
+					entry.blocks.get(metric) ? rowsOf(reopened, entry, metric).map((read) => read.path) : []
+				);
+			assert.deepStrictEqual(paths('good'), ['a', 'b', 'c']);
+			assert.deepStrictEqual(paths('later'), ['d']);
+		});
+	}
+
 	it('starts a tier empty when it takes the period another tier had, and keeps the records of that tier', async () => {
 		const HOUR = 3600000;
 		const hundredDaysAgo = Date.now() - 100 * 24 * HOUR;

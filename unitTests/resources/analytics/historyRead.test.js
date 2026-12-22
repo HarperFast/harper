@@ -822,6 +822,49 @@ describe('analytics history reads', function () {
 		});
 	});
 
+	it('records again once a directory that could not be written can be, with no restart and no reopen', async function () {
+		if (process.platform === 'win32' || process.getuid() === 0) this.skip();
+		const metric = 'history-unwritable';
+		// small segments, so a cycle in the outage would also have to create the log's next one
+		resetHistoryForTests([{ ...TIERS[0], retention: 3600000, maxSize: 400 }, ...TIERS.slice(1)]);
+		const store = getHistoryStore();
+		let at = Date.now();
+		const write = async (path) => {
+			at = Math.max(Date.now(), at + 1);
+			// a series the store does not know, so the flush after it has something to write
+			await writeHistoryCycle({ min: at, rows: [{ row: { metric, path, count: 1 } }] });
+		};
+		const since = at;
+		const paths = () =>
+			[...store.entries(0, since, metric)].flatMap((entry) =>
+				[...entry.blocks.get(metric).ids].map((id) => store.labels(id).path)
+			);
+		await write('before');
+		const logs = path.join(historyStorePath(), 'transaction_logs');
+		const directories = [historyStorePath(), logs, ...fs.readdirSync(logs).map((name) => path.join(logs, name))].filter(
+			(name) => fs.statSync(name).isDirectory()
+		);
+		const analyticsLogger = forComponent('analytics');
+		const { warn } = analyticsLogger;
+		const warnings = [];
+		analyticsLogger.warn = (message) => warnings.push(message);
+		try {
+			for (const directory of directories) fs.chmodSync(directory, 0o500);
+			for (let i = 0; i < 4; i++) await write('during' + i);
+			assert.deepStrictEqual(paths(), ['before'], 'reads go on in the outage');
+		} finally {
+			for (const directory of directories) fs.chmodSync(directory, 0o755);
+			analyticsLogger.warn = warn;
+		}
+		assert.strictEqual(warnings.filter((message) => /cannot be written now/.test(message)).length, 4);
+		await write('after0');
+		await write('after1');
+		assert.deepStrictEqual(paths(), ['before', 'after0', 'after1']);
+		assert.strictEqual(getHistoryStore(), store);
+		assert.strictEqual(store.db.getLastError(), null);
+		assert.ok(!fs.existsSync(path.join(historyStorePath(), 'write-probe')));
+	});
+
 	it('flushes every cycle and purges hourly although every rollup throws', async function () {
 		this.timeout(30000);
 		const metric = 'history-rollup-fails';

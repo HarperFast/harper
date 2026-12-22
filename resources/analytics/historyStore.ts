@@ -1,5 +1,6 @@
-import { mkdirSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { constants, mkdirSync } from 'node:fs';
+import { access, unlink, writeFile } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
 import { RocksDatabase } from '@harperfast/rocksdb-js';
 import { Packr } from 'msgpackr';
 import harperLogger from '../../utility/logging/harper_logger.ts';
@@ -396,6 +397,8 @@ export class HistoryStore {
 			string,
 			{ series: Map<string, { labels: Labels; state: SeriesState }>; rows: CycleRow[] }
 		>();
+		// what cannot be stored costs its own metric this period, and no other
+		const leftOut = new Map<string, unknown>();
 		for (const cycleRow of cycle.rows) {
 			const { row, histogram } = cycleRow;
 			const metric = row.metric;
@@ -403,12 +406,16 @@ export class HistoryStore {
 			let forMetric = byMetric.get(metric);
 			if (!forMetric) byMetric.set(metric, (forMetric = { series: new Map(), rows: [] }));
 			forMetric.rows.push(cycleRow);
-			const labels = labelsOf(row);
-			const key = seriesKey(labels);
-			const state = stateFromRow(row, histogram);
-			const existing = forMetric.series.get(key);
-			if (existing) foldState(existing.state, state);
-			else forMetric.series.set(key, { labels, state });
+			try {
+				const labels = labelsOf(row);
+				const key = seriesKey(labels);
+				const state = stateFromRow(row, histogram);
+				const existing = forMetric.series.get(key);
+				if (existing) foldState(existing.state, state);
+				else forMetric.series.set(key, { labels, state });
+			} catch (error) {
+				leftOut.set(metric, error);
+			}
 			const pause = budget.pause();
 			if (pause) await pause;
 		}
@@ -418,12 +425,39 @@ export class HistoryStore {
 		for (const { series } of byMetric.values())
 			for (const { state } of series.values()) if (state.rows > periods) periods = state.rows;
 		for (const [metric, { series, rows }] of byMetric) {
-			const block = await this.#prepareBlock(metric, series.values(), staged, cycle.min, budget, periods, rows);
-			if (block) fields[metric] = encodeBlock(block);
+			if (leftOut.has(metric)) continue;
+			try {
+				const block = await this.#prepareBlock(metric, series.values(), staged, cycle.min, budget, periods, rows);
+				if (block) {
+					const encoded = encodeBlock(block);
+					this.#checkDefinitions(metric, staged);
+					fields[metric] = encoded;
+				}
+			} catch (error) {
+				staged.forget(metric);
+				leftOut.set(metric, error);
+			}
 			const pause = budget.pause();
 			if (pause) await pause;
 		}
+		if (leftOut.size) {
+			const names = [...leftOut.keys()]
+				.slice(0, 5)
+				.map((name) => `'${name.length > 80 ? name.slice(0, 80) + '…' : name}'`);
+			if (leftOut.size > names.length) names.push(`${leftOut.size - names.length} more`);
+			log.warn?.(
+				`Analytics history cannot encode ${names.join(', ')}; this aggregation period is stored without`,
+				leftOut.values().next().value
+			);
+		}
 		await this.#append(0, cycle.min, fields, staged);
+	}
+
+	/** Throws if a definition staged for the metric cannot be encoded, before `#append` puts any. */
+	#checkDefinitions(metric: string, staged: Staged) {
+		this.db.store.encodeKey(['m', metric]);
+		if (!staged.seriesCountFor(metric)) return;
+		for (const labels of staged.series.values()) if (labels.metric === metric) entryPackr.pack(labels);
 	}
 
 	async #prepareBlock(
@@ -739,6 +773,31 @@ export class HistoryStore {
 		await this.#append(tierIndex, key, fields, staged);
 	}
 
+	/**
+	 * Throws unless the store can create files, which a cycle asks before it writes. RocksDB does not recover a handle
+	 * whose flush could not create the next WAL: `resume()` and the flush in `close()` fail too, and the path cannot be
+	 * opened again in this process. A log that cannot create its next segment skips the segment's number, and every read
+	 * across the hole throws. A full disk is let through: RocksDB recovers from it, and the purge has to run.
+	 */
+	async assertWritable(): Promise<void> {
+		const probe = join(this.path, 'write-probe');
+		try {
+			await writeFile(probe, '');
+			await unlink(probe);
+		} catch (error) {
+			if (error.code !== 'ENOSPC') throw error;
+		}
+		const logs = join(this.path, 'transaction_logs');
+		for (const directory of [logs, ...this.tiers.map((tier) => join(logs, tier.name))]) {
+			try {
+				await access(directory, constants.W_OK);
+			} catch (error) {
+				// a log's directory is created with its first entry
+				if (error.code !== 'ENOENT') throw error;
+			}
+		}
+	}
+
 	/** After each cycle: a flush moves every log's flushed position (log-only commits leave nothing to flush otherwise),
 	 * and retention runs only on open and on purgeLogs(). A full disk fails the flush, and needs the purge all the more. */
 	async maintain(now = Date.now()): Promise<void> {
@@ -788,6 +847,17 @@ class Staged {
 	seriesCounts = new Map<string, number>();
 	seriesCountFor(metric: string): number {
 		return this.seriesCounts.get(metric) ?? 0;
+	}
+	/** Takes back what the metric staged last: ids are numbered by `series.size`, so only the newest may go. */
+	forget(metric: string) {
+		for (const [id, labels] of this.series) {
+			if (labels.metric !== metric) continue;
+			this.series.delete(id);
+			this.seriesIdByKey.delete(seriesKey(labels));
+		}
+		this.seriesCounts.delete(metric);
+		this.metrics.delete(metric);
+		this.catalog.delete(metric);
 	}
 }
 
