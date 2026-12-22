@@ -515,6 +515,37 @@ describe('Re-delivered replicated publishes', function () {
 			assert.deepEqual(received, ['spanning/held:1']);
 		});
 
+		it('reads no log for a new transaction spanning a held table and one that drops records', async () => {
+			restartedAt(writeHead());
+			const logKey = originClock();
+			const log = Topics.auditStore.logById(peer);
+			const originalQuery = log.query;
+			let probes = 0;
+			Object.defineProperty(log, 'query', {
+				configurable: true,
+				value(...args) {
+					probes++;
+					return originalQuery.apply(this, args);
+				},
+			});
+			try {
+				const context = { source: {}, sourceApply: true, timestamp: logKey };
+				await transaction(context, async () => {
+					const held = await Topics.getResource('spanning/fresh', context);
+					held._writePublish('spanning/fresh', { n: 1 }, { isNotification: true, nodeId: peer, version: logKey });
+					const evicting = await Expiring.getResource('expiring/12', context);
+					evicting._writePublish('expiring/12', { n: 1 }, { isNotification: true, nodeId: peer, version: logKey });
+				});
+			} finally {
+				delete log.query;
+			}
+			await drainExpiring();
+			await drain();
+			assert.equal(probes, 0);
+			assert.deepEqual(deliveries, ['expiring/12:1']);
+			assert.deepEqual(received, ['spanning/fresh:1']);
+		});
+
 		it('reads positions only from a log holding pre-restart entries', async () => {
 			const logKey = originClock();
 			await apply(logKey, [{ id: 'expiring/6', n: 1 }]);

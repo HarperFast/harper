@@ -12460,8 +12460,17 @@ export function makeTable(options): TableResourceClass {
 						write.skipped = true;
 						return;
 					}
-					if (committedBy?.sourceApply && isRocksDB && options?.nodeId != null)
+					if (
+						committedBy?.sourceApply &&
+						!committedBy.isReplay &&
+						isRocksDB &&
+						abortMarkersEnabled() &&
+						options?.nodeId != null
+					) {
+						// settled first, so this transaction's own publish does not make its key look applied
+						aboveAppliedKey(committedBy, options.nodeId, (context as any)?.timestamp);
 						raiseAppliedMessageKey(auditStore, options.nodeId, (context as any)?.timestamp);
+					}
 					if (rowWriteCheck) {
 						const existing = existingEntry?.value;
 						rowWriteCheck(existing, existing == null ? publishedRow(message, id, primaryKey) : null);
@@ -16693,6 +16702,20 @@ export function makeTable(options): TableResourceClass {
 	}
 
 	/**
+	 * Whether the origin transaction's key is above every key the process logged a publish at for that origin,
+	 * settled once per applying transaction, before its own publishes raise the maximum.
+	 */
+	function aboveAppliedKey(applying: DatabaseTransaction, nodeId: number, txnLogKey: number): boolean {
+		let aboveApplied = aboveAppliedByTransaction.get(applying);
+		if (!aboveApplied) aboveAppliedByTransaction.set(applying, (aboveApplied = new Map()));
+		const originKey = `${nodeId}:${txnLogKey}`;
+		let above = aboveApplied.get(originKey);
+		if (above === undefined)
+			aboveApplied.set(originKey, (above = !mayHaveLoggedMessage(auditStore, nodeId, txnLogKey)));
+		return above;
+	}
+
+	/**
 	 * An origin transaction commits here all at once, so one read answers for all its messages for the applying
 	 * transaction; no write that staged its entry asks again on a retry.
 	 */
@@ -16708,14 +16731,8 @@ export function makeTable(options): TableResourceClass {
 		// an unnamed origin's entries sit in `local` under minted keys, never at its received key
 		if (!auditStore.logById(nodeId) || nodeId === getThisNodeId(auditStore)) return false;
 		if (unvouched && !auditStore.abortMarkedHistory) return false;
+		if (unvouched && aboveAppliedKey(applying, nodeId, txnLogKey)) return false;
 		const originKey = `${nodeId}:${txnLogKey}`;
-		// asked on the origin transaction's first message, before its own publishes raise the key
-		let aboveApplied = aboveAppliedByTransaction.get(applying);
-		if (!aboveApplied) aboveAppliedByTransaction.set(applying, (aboveApplied = new Map()));
-		let above = aboveApplied.get(originKey);
-		if (above === undefined)
-			aboveApplied.set(originKey, (above = !mayHaveLoggedMessage(auditStore, nodeId, txnLogKey)));
-		if (unvouched && above) return false;
 		let byOriginKey = loggedMessagesByTransaction.get(applying);
 		if (!byOriginKey) loggedMessagesByTransaction.set(applying, (byOriginKey = new Map()));
 		let read = byOriginKey.get(originKey);
