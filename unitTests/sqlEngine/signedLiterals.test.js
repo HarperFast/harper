@@ -100,7 +100,7 @@ describe('sqlEngine signed numeric literals end-to-end', function () {
 		},
 	];
 
-	let T, JoinTarget, originalEngine, originalAllowFullScan;
+	let T, JoinTarget, OpenTable, originalEngine, originalAllowFullScan;
 
 	before(() => {
 		originalEngine = process.env.HARPER_SQL_ENGINE;
@@ -134,6 +134,14 @@ describe('sqlEngine signed numeric literals end-to-end', function () {
 				{ name: 'note', type: 'String' },
 			],
 		});
+		OpenTable = table({
+			table: 'SqlSignedLiteralOpen',
+			database: 'test',
+			attributes: [
+				{ name: 'id', isPrimaryKey: true, type: 'Int' },
+				{ name: 'grp', type: 'String', indexed: true },
+			],
+		});
 	});
 
 	after(async () => {
@@ -142,6 +150,7 @@ describe('sqlEngine signed numeric literals end-to-end', function () {
 		if (originalAllowFullScan !== undefined) {
 			configUtils.updateConfigObject(CONFIG_PARAMS.SQL_ALLOWFULLSCAN, originalAllowFullScan);
 		}
+		await OpenTable?.dropTable();
 		await JoinTarget?.dropTable();
 		await T?.dropTable();
 	});
@@ -368,13 +377,16 @@ describe('sqlEngine signed numeric literals end-to-end', function () {
 		});
 	});
 
-	describe('GROUP BY, HAVING, and ORDER BY referencing a SELECT alias fall back to legacy', () => {
+	describe('SELECT aliases in ORDER BY, HAVING, and GROUP BY', () => {
 		before(async () => {
 			await reseed();
 			for await (const { id } of JoinTarget.search({ select: ['id'], allowFullScan: true }))
 				await JoinTarget.delete(id);
 			await JoinTarget.put({ id: 1, refId: 2, note: 'b' });
 			await JoinTarget.put({ id: 2, refId: 4, note: 'a' });
+			for await (const { id } of OpenTable.search({ select: ['id'], allowFullScan: true })) await OpenTable.delete(id);
+			await OpenTable.put({ id: 1, grp: 'g1', extra: 'alpha' });
+			await OpenTable.put({ id: 2, grp: 'g2', extra: 'omega' });
 		});
 
 		for (const [query, expected] of [
@@ -408,17 +420,32 @@ describe('sqlEngine signed numeric literals end-to-end', function () {
 			],
 			[`SELECT cat, COUNT(*) AS c FROM ${TABLE} WHERE cat = 'a' GROUP BY cat HAVING c > -1`, [{ cat: 'a', c: 6 }]],
 			[`SELECT cat, COUNT(*) AS c FROM ${TABLE} WHERE cat = 'a' GROUP BY cat ORDER BY c DESC`, [{ cat: 'a', c: 6 }]],
+			[
+				`SELECT grp, MAX(extra) AS latest FROM test.SqlSignedLiteralOpen WHERE grp IN ('g1', 'g2') GROUP BY grp ORDER BY latest DESC`,
+				[
+					{ grp: 'g2', latest: 'omega' },
+					{ grp: 'g1', latest: 'alpha' },
+				],
+			],
+			[
+				`SELECT UPPER(cat) AS cat, COUNT(*) AS n FROM ${TABLE} WHERE cat IN ('a', 'big') GROUP BY cat ORDER BY cat DESC`,
+				[
+					{ cat: 'BIG', n: 2 },
+					{ cat: 'A', n: 6 },
+				],
+			],
+			[
+				`SELECT grp, MAX(t.extra) AS extra FROM test.SqlSignedLiteralOpen AS t WHERE grp IN ('g1', 'g2') GROUP BY grp HAVING MAX(t.extra) > 'm'`,
+				[{ grp: 'g2', extra: 'omega' }],
+			],
 		]) {
-			it(`falls back to legacy under auto and refuses under new: ${query}`, async () => {
-				await assert.rejects(() => sql(query, 'new'), /unsupported query/);
-				const legacyRows = await sql(query, 'legacy');
-				const autoRows = await sql(query, 'auto');
-				assert.deepStrictEqual(autoRows, expected);
-				assert.deepStrictEqual(autoRows, legacyRows);
+			it(`resolves on v2 under both new and auto: ${query}`, async () => {
+				assert.deepStrictEqual(await sql(query, 'new'), expected);
+				assert.deepStrictEqual(await sql(query, 'auto'), expected);
 			});
 		}
 
-		it('refuses GROUP BY on a SELECT alias under new and falls back to legacy under auto', async () => {
+		it('refuses GROUP BY on an undeclared SELECT alias under new and rejects under auto', async () => {
 			const query = `SELECT i * -1 AS neg, COUNT(*) AS c FROM ${TABLE} WHERE cat = 'a' GROUP BY neg`;
 			await assert.rejects(() => sql(query, 'new'), /unsupported query/);
 			await assert.rejects(() => sql(query, 'auto'), /unknown column/i);

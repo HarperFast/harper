@@ -145,7 +145,7 @@ export function bindSelect(stmt: SelectNode): BoundSelect {
 		}
 	}
 
-	assertNoSelectAliasInClauses(stmt, scope);
+	resolveSelectAliases(stmt, scope);
 
 	if (qualified) {
 		// Resolve every column reference to a canonical alias, in place.
@@ -225,8 +225,11 @@ function pickDefaultDatabase(databases: Record<string, Record<string, unknown>>,
 }
 
 // ---------------------------------------------------------------------------
-// Select-alias guard for GROUP BY, HAVING, and ORDER BY
+// Select-alias resolution for ORDER BY and HAVING (and GROUP BY refusal)
 // ---------------------------------------------------------------------------
+
+const AMBIGUOUS_ALIAS = Symbol('ambiguousAlias');
+type AliasTarget = ExprNode | typeof AMBIGUOUS_ALIAS;
 
 function isIdentityAlias(p: SelectNode['projections'][number], scope: BoundTable[]): boolean {
 	if (!p.alias || p.expr.kind !== 'column' || p.expr.name !== p.alias) return false;
@@ -246,96 +249,139 @@ function isDeclaredColumn(name: string, table: string | undefined, scope: BoundT
 	return declaringTables(name, scope).length > 0;
 }
 
-// v2 evaluates GROUP BY, HAVING, and Sort before Project, so any reference to a
-// non-identity SELECT alias would read undefined (or a shadowed stored column).
-// Refuse so `auto` falls back to legacy.
-function assertNoSelectAliasInClauses(stmt: SelectNode, scope: BoundTable[]): void {
+// v2 evaluates GROUP BY, HAVING, and Sort before Project. Substitute SELECT
+// aliases in ORDER BY and HAVING (leaving aggregate arguments untouched, since
+// they read input rows) before join-column qualification, and refuse GROUP BY
+// references to undeclared SELECT aliases so `auto` falls back to legacy's error.
+function resolveSelectAliases(stmt: SelectNode, scope: BoundTable[]): void {
 	const hasGroupBy = stmt.groupBy != null && stmt.groupBy.length > 0;
 	const hasOrderBy = stmt.orderBy != null && stmt.orderBy.length > 0;
 	if (!stmt.having && !hasOrderBy && !hasGroupBy) return;
-	const aliases = new Set<string>();
+
+	const aliasMap = new Map<string, AliasTarget>();
+	const nonIdentityAliases = new Set<string>();
 	for (const p of stmt.projections) {
 		if (!p.alias) continue;
-		if (!isIdentityAlias(p, scope)) aliases.add(p.alias);
+		if (!isIdentityAlias(p, scope)) nonIdentityAliases.add(p.alias);
+		if (aliasMap.has(p.alias)) aliasMap.set(p.alias, AMBIGUOUS_ALIAS);
+		else aliasMap.set(p.alias, p.expr);
 	}
-	if (aliases.size === 0) return;
+	if (aliasMap.size === 0) return;
+
 	if (hasGroupBy) {
 		for (const g of stmt.groupBy!) {
-			if (g.kind === 'column' && aliases.has(g.name) && !isDeclaredColumn(g.name, g.table, scope)) {
+			if (g.kind === 'column' && nonIdentityAliases.has(g.name) && !isDeclaredColumn(g.name, g.table, scope)) {
 				throw new EngineUnsupportedError('GROUP BY referencing a SELECT alias is not supported');
 			}
 		}
 	}
-	if (stmt.having && referencesSelectAlias(stmt.having, aliases, scope, false)) {
-		throw new EngineUnsupportedError('HAVING referencing a SELECT alias is not supported');
+
+	if (stmt.having) {
+		const groupKeys = new Set<string>();
+		if (hasGroupBy) {
+			for (const g of stmt.groupBy!) {
+				if (g.kind === 'column') groupKeys.add(g.name);
+			}
+		}
+		stmt.having = substituteSelectAliases(stmt.having, aliasMap, scope, false, groupKeys);
 	}
+
 	if (hasOrderBy) {
 		for (const o of stmt.orderBy!) {
-			if (referencesSelectAlias(o.expr, aliases, scope, false)) {
-				throw new EngineUnsupportedError('ORDER BY referencing a SELECT alias is not supported');
-			}
+			o.expr = substituteSelectAliases(o.expr, aliasMap, scope, true);
 		}
 	}
 }
 
-function referencesSelectAlias(
+function substituteSelectAliases(
 	expr: ExprNode,
-	aliases: ReadonlySet<string>,
+	aliasMap: ReadonlyMap<string, AliasTarget>,
 	scope: BoundTable[],
-	inAggArg: boolean
-): boolean {
+	topLevelOrderBy: boolean,
+	protectedGroupKeys?: ReadonlySet<string>
+): ExprNode {
 	switch (expr.kind) {
 		case 'column': {
-			if (!aliases.has(expr.name)) return false;
-			if (!inAggArg && !expr.table) return true;
-			if (expr.table) {
-				const target = resolveQualifier(expr.table, scope);
-				return target != null && !target.attributes.some((a) => a.name === expr.name);
+			const target = aliasMap.get(expr.name);
+			if (target === undefined) return expr;
+			if (!expr.table) {
+				if (protectedGroupKeys?.has(expr.name)) return expr;
+				if (!topLevelOrderBy && !protectedGroupKeys && declaringTables(expr.name, scope).length > 0) return expr;
+				if (target === AMBIGUOUS_ALIAS) {
+					throw new EngineUnsupportedError(`ambiguous SELECT alias "${expr.name}"`);
+				}
+				return structuredClone(target);
 			}
-			return declaringTables(expr.name, scope).length === 0;
+			const owner = resolveQualifier(expr.table, scope);
+			if (owner != null && !owner.attributes.some((a) => a.name === expr.name)) {
+				if (target === AMBIGUOUS_ALIAS) {
+					throw new EngineUnsupportedError(`ambiguous SELECT alias "${expr.name}"`);
+				}
+				return structuredClone(target);
+			}
+			return expr;
 		}
 		case 'binop':
-			return (
-				referencesSelectAlias(expr.left, aliases, scope, inAggArg) ||
-				referencesSelectAlias(expr.right, aliases, scope, inAggArg)
-			);
+			return {
+				...expr,
+				left: substituteSelectAliases(expr.left, aliasMap, scope, false, protectedGroupKeys),
+				right: substituteSelectAliases(expr.right, aliasMap, scope, false, protectedGroupKeys),
+			};
 		case 'logical':
-			return expr.args.some((a) => referencesSelectAlias(a, aliases, scope, inAggArg));
+			return {
+				...expr,
+				args: expr.args.map((a) => substituteSelectAliases(a, aliasMap, scope, false, protectedGroupKeys)),
+			};
 		case 'in':
-			return (
-				referencesSelectAlias(expr.expr, aliases, scope, inAggArg) ||
-				(Array.isArray(expr.list) && expr.list.some((e) => referencesSelectAlias(e, aliases, scope, inAggArg)))
-			);
+			return {
+				...expr,
+				expr: substituteSelectAliases(expr.expr, aliasMap, scope, false, protectedGroupKeys),
+				list: Array.isArray(expr.list)
+					? expr.list.map((e) => substituteSelectAliases(e, aliasMap, scope, false, protectedGroupKeys))
+					: expr.list,
+			};
 		case 'between':
-			return (
-				referencesSelectAlias(expr.expr, aliases, scope, inAggArg) ||
-				referencesSelectAlias(expr.low, aliases, scope, inAggArg) ||
-				referencesSelectAlias(expr.high, aliases, scope, inAggArg)
-			);
+			return {
+				...expr,
+				expr: substituteSelectAliases(expr.expr, aliasMap, scope, false, protectedGroupKeys),
+				low: substituteSelectAliases(expr.low, aliasMap, scope, false, protectedGroupKeys),
+				high: substituteSelectAliases(expr.high, aliasMap, scope, false, protectedGroupKeys),
+			};
 		case 'like':
-			return (
-				referencesSelectAlias(expr.expr, aliases, scope, inAggArg) ||
-				referencesSelectAlias(expr.pattern, aliases, scope, inAggArg)
-			);
+			return {
+				...expr,
+				expr: substituteSelectAliases(expr.expr, aliasMap, scope, false, protectedGroupKeys),
+				pattern: substituteSelectAliases(expr.pattern, aliasMap, scope, false, protectedGroupKeys),
+			};
 		case 'isNull':
-			return referencesSelectAlias(expr.expr, aliases, scope, inAggArg);
+			return {
+				...expr,
+				expr: substituteSelectAliases(expr.expr, aliasMap, scope, false, protectedGroupKeys),
+			};
 		case 'funcCall':
-			return expr.args.some((a) => referencesSelectAlias(a, aliases, scope, inAggArg));
+			return {
+				...expr,
+				args: expr.args.map((a) => substituteSelectAliases(a, aliasMap, scope, false, protectedGroupKeys)),
+			};
 		case 'aggCall':
-			return expr.arg.kind !== 'star' && referencesSelectAlias(expr.arg, aliases, scope, true);
+			// Aggregate arguments evaluate on pre-aggregation input rows, never on SELECT aliases.
+			return expr;
 		case 'case':
-			return (
-				expr.cases.some(
-					(c) =>
-						referencesSelectAlias(c.when, aliases, scope, inAggArg) ||
-						referencesSelectAlias(c.then, aliases, scope, inAggArg)
-				) ||
-				(expr.else != null && referencesSelectAlias(expr.else, aliases, scope, inAggArg))
-			);
+			return {
+				...expr,
+				cases: expr.cases.map((c) => ({
+					when: substituteSelectAliases(c.when, aliasMap, scope, false, protectedGroupKeys),
+					then: substituteSelectAliases(c.then, aliasMap, scope, false, protectedGroupKeys),
+				})),
+				else: expr.else ? substituteSelectAliases(expr.else, aliasMap, scope, false, protectedGroupKeys) : undefined,
+			};
 		case 'cast':
-			return referencesSelectAlias(expr.expr, aliases, scope, inAggArg);
+			return {
+				...expr,
+				expr: substituteSelectAliases(expr.expr, aliasMap, scope, false, protectedGroupKeys),
+			};
 		default:
-			return false;
+			return expr;
 	}
 }
 
