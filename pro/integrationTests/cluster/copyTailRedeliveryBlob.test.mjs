@@ -8,7 +8,7 @@
  */
 
 import { suite, test, before, after } from 'node:test';
-import { ok } from 'node:assert';
+import { ok, strictEqual } from 'node:assert';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
@@ -95,11 +95,17 @@ const sharedConfig = (host, level = 'warn') => ({
 const isLMDB = process.env.HARPER_STORAGE_ENGINE === 'lmdb';
 
 /** A with the deterministic blob source, B with the image reader and the blob fault injector. */
-async function startPair(ctx, { failSaves, slowMs, gapReconnectMs }) {
+async function startPair(ctx, { failSaves, slowMs, gapReconnectMs, blobRetentionA }) {
 	ctx.faultDir = await mkdtemp(join(tmpdir(), 'harper-copy-tail-'));
 	const nodeA = { name: ctx.name, harper: { hostname: await getNextAvailableLoopbackAddress() } };
 	const nodeB = { name: ctx.name, harper: { hostname: await getNextAvailableLoopbackAddress() } };
-	await startHarper(nodeA, { config: sharedConfig(nodeA.harper.hostname), env: { HARPER_NO_FLUSH_ON_EXIT: true } });
+	await startHarper(nodeA, {
+		config: {
+			...sharedConfig(nodeA.harper.hostname),
+			...(blobRetentionA && { storage: { blobRetention: blobRetentionA } }),
+		},
+		env: { HARPER_NO_FLUSH_ON_EXIT: true },
+	});
 	await setupHarperWithFixture(nodeB, join(import.meta.dirname, 'fixture-large-location-image'), {
 		config: {
 			...sharedConfig(nodeB.harper.hostname, 'trace'),
@@ -209,6 +215,64 @@ async function assertAppendedAfterAnchor(A, id, table = 'LargeLocation') {
 	);
 }
 
+const basicAuth = (node) => 'Basic ' + Buffer.from(`${node.admin.username}:${node.admin.password}`).toString('base64');
+
+/** POSTs to a fixture resource that stages a write and holds its transaction open until `release()`. */
+async function holdRequest(ctx, A, resource, body) {
+	const stagedFile = join(ctx.faultDir, `${resource}-${body.id}-staged`);
+	const releaseFile = join(ctx.faultDir, `${resource}-${body.id}-release`);
+	const done = fetch(`${A.httpURL}/${resource}`, {
+		signal: AbortSignal.timeout(300000),
+		method: 'POST',
+		headers: { 'Content-Type': 'application/json', 'Authorization': basicAuth(A) },
+		body: JSON.stringify({ ...body, stagedFile, releaseFile }),
+	}).then(async (response) => {
+		const text = await response.text();
+		ok(response.ok, `${resource} of ${body.id} failed: HTTP ${response.status} ${text}`);
+		return JSON.parse(text);
+	});
+	done.catch(() => {}); // observed by whoever awaits `done`
+	await waitForCondition(async () => existsSync(stagedFile), {
+		timeoutMs: 30000,
+		pollMs: 50,
+		description: () => `${resource} of ${body.id} to stage its write`,
+	});
+	return { done, release: () => writeFile(releaseFile, '') };
+}
+
+async function imageHash(node, id, signal) {
+	const response = await fetch(`${node.httpURL}/LargeLocationImage/${id}`, { signal }).catch(() => null);
+	const bytes = await response?.arrayBuffer().catch(() => null);
+	return response?.ok && bytes?.byteLength === BLOB_BYTES
+		? createHash('sha1').update(Buffer.from(bytes)).digest('hex')
+		: undefined;
+}
+
+/** The hash of `id`'s image once a whole blob can be read. */
+async function settledImageHash(node, id) {
+	let hash;
+	await waitForCondition(async (signal) => (hash = await imageHash(node, id, signal)) !== undefined, {
+		timeoutMs: 30000,
+		pollMs: 200,
+		description: () => `record ${id}'s image to be readable`,
+	});
+	return hash;
+}
+
+async function waitForName(node, id, name) {
+	await waitForCondition(
+		async (signal) =>
+			(
+				await sendOperation(
+					node,
+					{ operation: 'search_by_id', table: 'LargeLocation', ids: [id], get_attributes: ['name'] },
+					{ signal }
+				).catch(() => [])
+			)[0]?.name === name,
+		{ timeoutMs: 60000, pollMs: 200, description: () => `record ${id} to be named ${name}` }
+	);
+}
+
 async function addB(ctx) {
 	const [A, B] = ctx.nodes;
 	const tokenResp = await sendOperation(A, { operation: 'create_authentication_tokens', authorization: A.admin });
@@ -220,6 +284,96 @@ async function addB(ctx) {
 		authorization: 'Bearer ' + tokenResp.operation_token,
 	});
 }
+
+// A tail entry can tie with the copied row and still hold a different blob: a publication stamps its version on the
+// row it names, and every write of one transaction shares a version.
+const PUBLISH_SOURCE_ID = 5; // the publication to HELD_ID carries this record's stored image
+const REWRITE_ID = 10;
+const OTHER_IMAGE = 500;
+
+suite(
+	'a copy tail entry that ties with the copied row but holds another blob',
+	{ timeout: 600000, skip: isLMDB },
+	(ctx) => {
+		let restoreRewrite;
+		before(async () => {
+			// the restored file must outlive the copy on A
+			await startPair(ctx, { failSaves: [], slowMs: BLOB_SLOW_MS, blobRetentionA: 600000 });
+			const A = ctx.nodes[0];
+			let committed = 0;
+			for (let id = 0; id <= HELD_ID; id++) await seedCommitted(A, id, ++committed);
+			const publish = await holdRequest(ctx, A, 'HeldLocationPublish', { id: HELD_ID, from: PUBLISH_SOURCE_ID });
+			const restoreFile = join(ctx.faultDir, 'rewrite-restore');
+			const rewrite = await holdRequest(ctx, A, 'HeldLocationRewrite', {
+				id: REWRITE_ID,
+				otherImage: OTHER_IMAGE,
+				restoreFile,
+			});
+			for (let id = HELD_ID + 1; id < BLOB_RECORDS; id++) await seedCommitted(A, id, ++committed);
+			await publish.release();
+			await publish.done;
+			await rewrite.release();
+			restoreRewrite = async () => {
+				await writeFile(restoreFile, '');
+				return rewrite.done;
+			};
+			await waitForCondition(
+				() =>
+					assertAppendedAfterAnchor(A, REWRITE_ID).then(
+						() => true,
+						() => false
+					),
+				{ timeoutMs: 30000, pollMs: 100, description: () => "A's two-write transaction to commit" }
+			);
+			await assertAppendedAfterAnchor(A, HELD_ID);
+			await addB(ctx);
+			const B = ctx.nodes[1];
+			await waitForCondition(
+				async (signal) => {
+					if ((await recordCount(B, signal)) < BLOB_RECORDS) return false;
+					for (let id = 0; id < BLOB_RECORDS; id++) {
+						const own = id === REWRITE_ID ? OTHER_IMAGE : id;
+						if ((await imageHash(B, id, signal)) !== expectedPayloadHash(own)) return false;
+					}
+					return true;
+				},
+				{ timeoutMs: 240000, pollMs: 2000, description: () => "B to hold every record's bytes" }
+			);
+			await delay(FINALIZE_SETTLE_MS);
+		});
+		after(() => stopPair(ctx));
+
+		test('B receives a publication, and a later write of its source record keeps that record its bytes', async () => {
+			const [A, B] = ctx.nodes;
+			const types = await (await fetchWithRetry(B.httpURL + '/LocationLogTypes', { retries: 3 })).json();
+			strictEqual(
+				types.filter(([id, type]) => id === HELD_ID && type === 'message').length,
+				1,
+				`B must log the publication to ${HELD_ID}`
+			);
+			const response = await fetch(A.httpURL + '/ShareLocationImage', {
+				signal: AbortSignal.timeout(60000),
+				method: 'POST',
+				headers: {
+					'Content-Type': 'application/json',
+					'Authorization': basicAuth(A),
+				},
+				body: JSON.stringify({ from: PUBLISH_SOURCE_ID, to: PUBLISH_SOURCE_ID, name: 'rewritten' }),
+			});
+			ok(response.ok, `rewrite of ${PUBLISH_SOURCE_ID} failed: HTTP ${response.status}`);
+			await waitForName(B, PUBLISH_SOURCE_ID, 'rewritten');
+			strictEqual(await settledImageHash(B, PUBLISH_SOURCE_ID), expectedPayloadHash(PUBLISH_SOURCE_ID));
+		});
+
+		test('B keeps the bytes of a first write restored after a second write in its transaction', async () => {
+			const B = ctx.nodes[1];
+			const restored = await restoreRewrite();
+			strictEqual(restored.hash, expectedPayloadHash(REWRITE_ID), 'on the source');
+			await waitForName(B, REWRITE_ID, 'restored');
+			strictEqual(await settledImageHash(B, REWRITE_ID), expectedPayloadHash(REWRITE_ID), 'on the joining node');
+		});
+	}
+);
 
 // The inversion needs a RocksDB log, whose keys are fixed when a write is staged.
 suite('Copy tail re-delivery keeps the blob the walk copied (#936)', { timeout: 600000, skip: isLMDB }, (ctx) => {

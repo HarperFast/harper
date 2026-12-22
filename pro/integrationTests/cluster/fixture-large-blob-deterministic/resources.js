@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { existsSync, writeFileSync } from 'node:fs';
 import { Readable } from 'node:stream';
 
@@ -35,6 +36,11 @@ tables.LargeLocation.sourcedFrom({
 	},
 });
 
+async function held(stagedFile, releaseFile) {
+	writeFileSync(stagedFile, '');
+	while (!existsSync(releaseFile)) await new Promise((resolve) => setTimeout(resolve, 50));
+}
+
 // POST { id, stagedFile, releaseFile }: writes record `id` in a transaction, creates `stagedFile` once the write is
 // staged, and holds the transaction open until `releaseFile` exists. The
 // transaction's log key is fixed when it stages the write, so transactions committed meanwhile append before it
@@ -45,10 +51,53 @@ export class HeldLocationWrite extends Resource {
 		const context = {};
 		await transaction(context, async () => {
 			await tables[table].put({ id, name: 'large location ' + id, image: imageFor(seedOf(id)) }, context);
-			writeFileSync(stagedFile, '');
-			while (!existsSync(releaseFile)) await new Promise((resolve) => setTimeout(resolve, 50));
+			await held(stagedFile, releaseFile);
 		});
 		return { id };
+	}
+}
+
+// POST { id, from, stagedFile, releaseFile }: publishes to `id` a message carrying record `from`'s stored image, in a
+// transaction held open like HeldLocationWrite's.
+export class HeldLocationPublish extends Resource {
+	static loadAsInstance = false;
+	async post(target, { id, from, stagedFile, releaseFile }) {
+		let source;
+		// a range read decodes a fresh value, so publishing its blob does not bind the cached row's Blob to `id`
+		for (const entry of tables.LargeLocation.primaryStore.getRange({ start: from, end: from + 1 }))
+			source = entry.value;
+		const context = {};
+		await transaction(context, async () => {
+			await tables.LargeLocation.publish(id, { id, name: 'notice', image: source.image }, context);
+			await held(stagedFile, releaseFile);
+		});
+		return { id };
+	}
+}
+
+// POST { id, otherImage, stagedFile, releaseFile, restoreFile }: one held transaction writes record `id` with its own
+// image and then with record `otherImage`'s; once `restoreFile` exists, writes the first Blob to `id` again and
+// answers the hash of the image the record then holds.
+export class HeldLocationRewrite extends Resource {
+	static loadAsInstance = false;
+	async post(target, { id, otherImage, stagedFile, releaseFile, restoreFile }) {
+		const first = imageFor(id);
+		const context = {};
+		await transaction(context, async () => {
+			const name = 'large location ' + id;
+			await tables.LargeLocation.put({ id, name, image: first }, context);
+			await tables.LargeLocation.put({ id, name, image: imageFor(otherImage) }, context);
+			await held(stagedFile, releaseFile);
+		});
+		while (!existsSync(restoreFile)) await new Promise((resolve) => setTimeout(resolve, 50));
+		await tables.LargeLocation.put({ id, name: 'restored', image: first });
+		const { image } = await tables.LargeLocation.get(id);
+		return {
+			id,
+			hash: createHash('sha1')
+				.update(Buffer.from(await image.arrayBuffer()))
+				.digest('hex'),
+		};
 	}
 }
 
@@ -60,13 +109,13 @@ export class LocationWrite extends Resource {
 	}
 }
 
-// POST { from, to }: writes record `to` with record `from`'s stored blob, so both reference one file and the
+// POST { from, to, name }: writes record `to` with record `from`'s stored blob, so both reference one file and the
 // replication frame for `to` carries `from`'s file id.
 export class ShareLocationImage extends Resource {
 	static loadAsInstance = false;
-	async post(target, { from, to }) {
+	async post(target, { from, to, name = 'large location ' + to }) {
 		const source = await tables.LargeLocation.get(from);
-		await tables.LargeLocation.put({ id: to, name: 'large location ' + to, image: source.image });
+		await tables.LargeLocation.put({ id: to, name, image: source.image });
 		return { id: to };
 	}
 }

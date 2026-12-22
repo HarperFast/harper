@@ -667,6 +667,26 @@ export function claimCopyTailAlias(
 	return { release, borrow: logKey !== undefined && alias.table === tableName && alias.keyId === writeKeyId(id) };
 }
 
+/** Where each row's last write starts in a log frame. A frame holds one transaction, whose writes share a version. */
+function lastWriteStarts(body: Uint8Array, decoder: any): Map<string, number> {
+	const resume = decoder.position;
+	const starts = new Map<string, number>();
+	decoder.position = 8;
+	while (decoder.position < body.byteLength) {
+		const length = decoder.readInt();
+		const start = decoder.position;
+		if (!(length > 0) || (length === 9 && decoder.getUint8(start) === REMOTE_SEQUENCE_UPDATE)) break;
+		const entry = readAuditEntry(body, start, start + length);
+		// a publication leaves the row's value
+		if (entry.type !== 'message') starts.set(rowWriteKey(entry.tableId, entry.recordId), start);
+		decoder.position = start + length;
+	}
+	decoder.position = resume;
+	return starts;
+}
+
+const rowWriteKey = (tableId: number, id: any): string => `${tableId}\0${String(writeKeyId(id))}`;
+
 /** Releases a frame's copy-tail borrow holds. */
 export function releaseBorrowHolds(holds: (() => void)[] | undefined): void {
 	if (holds) for (const release of holds) release();
@@ -9408,8 +9428,8 @@ export function replicateOverWS(
 	 * Discard the incoming transfers of a record skipped as an identity tie. False when they cannot be
 	 * enumerated, or a copy frame's cannot all be named by transfer id (an older peer): adjacent copy rows can
 	 * share a file id across distinct transfers. A log frame's blobs are never tagged and stream by file id, which
-	 * a later record of the same send can share, so a log frame needs exactly one blob, aliased to `storedBlob`.
-	 * On false the record must apply as usual.
+	 * a later record of the same send can share, so a log tie needs exactly one blob, aliased to `storedBlob`.
+	 * Without `storedBlob` (a superseded log entry) nothing is aliased. On false the record must apply as usual.
 	 */
 	function discardTiedRecordBlobs(
 		auditRecord: any,
@@ -9430,9 +9450,9 @@ export function replicateOverWS(
 			(isCopyFrame && !skippedBlobs.every((blob) => Object.hasOwn(blob, 'replicationTransferId')))
 		)
 			return false;
-		if (!isCopyFrame && skippedBlobs.length !== 1) return false;
+		if (storedBlob && skippedBlobs.length !== 1) return false;
 		for (const blob of skippedBlobs) discardIncomingBlobStream(blob);
-		if (!isCopyFrame)
+		if (storedBlob)
 			tiedLogBlobAliases.set(getBlobTransferKey(getFileId(skippedBlobs[0]), getBlobTransferId(skippedBlobs[0])), {
 				blob: storedBlob,
 				at: Date.now(),
@@ -13484,6 +13504,7 @@ export function replicateOverWS(
 			);
 			const copyFrameFullCoverage = options.connection?.routeFullCoverage !== false;
 			const copyFrameSupportsCheckpoints = messageIsCopyFrame && copyApplyActive() && supportsCheckpointFloors();
+			let lastWrites: Map<string, number> | undefined;
 			do {
 				getSharedStatus();
 				const eventLength = decoder.readInt();
@@ -13691,8 +13712,11 @@ export function replicateOverWS(
 						if (copyTailSourceOpen && frameTxnLogKey > copyTailSourceBound) copyTailSourceOpen = false;
 					} else if (copyTailTieBelowKey !== 0 && frameTxnLogKey >= copyTailTieBelowKey) copyTailTieBelowKey = 0;
 				}
+				// a publication stamps its version on the row, which keeps its own value
 				const inCopyTail =
-					!messageIsCopyFrame && (boundsBySource ? copyTailSourceOpen : frameTxnLogKey < copyTailTieBelowKey);
+					!messageIsCopyFrame &&
+					auditRecord.type !== 'message' &&
+					(boundsBySource ? copyTailSourceOpen : frameTxnLogKey < copyTailTieBelowKey);
 				const queuedCopyRow =
 					inCopyTail && auditRecord.extendedType & HAS_BLOBS
 						? queuedCopyRows.get(tableDecoder.name)?.get(writeKeyId(id))
@@ -13772,13 +13796,22 @@ export function replicateOverWS(
 					else if (frameOrigin !== localSourceNodeId && !frameMoreOrigins?.includes(localSourceNodeId))
 						(frameMoreOrigins ??= []).push(localSourceNodeId);
 				}
+				// A later write of this transaction replaced this entry's value: the row at this version does not hold its
+				// blobs, so it is neither applied, aliased nor used to repair the row.
+				const superseded =
+					!messageIsCopyFrame &&
+					(copyStored?.tie || copyStored?.repairTargets != null) &&
+					(lastWrites ??= lastWriteStarts(body, decoder)).get(rowWriteKey(auditRecord.tableId, id)) > start;
 				const tiedStoredBlob =
-					!messageIsCopyFrame && copyStored?.tie
+					!superseded && !messageIsCopyFrame && copyStored?.tie
 						? queuedCopyTie
 							? queuedCopyRow.blob
 							: copyStored.storedBlob
 						: undefined;
-				if (tiedStoredBlob && discardTiedRecordBlobs(auditRecord, tableDecoder, id, false, tiedStoredBlob)) {
+				if (
+					(superseded || tiedStoredBlob) &&
+					discardTiedRecordBlobs(auditRecord, tableDecoder, id, false, tiedStoredBlob)
+				) {
 					if (!inCopyMode && !recordedFrameTxnLogKey && !fromThisNode) {
 						recordedFrameTxnLogKey = true;
 						replicationSharedStatus[RECEIVED_VERSION_POSITION] = Math.max(

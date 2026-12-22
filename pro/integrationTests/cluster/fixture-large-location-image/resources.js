@@ -27,3 +27,14 @@ export class RouteHoles extends Resource {
 		return row.nodes.filter((node) => node.hole).map((node) => nameById.get(node.id) ?? node.id);
 	}
 }
+
+/** The entry type of every record entry in this node's logs, to assert what replication delivered. */
+export class LocationLogTypes extends Resource {
+	static loadAsInstance = false;
+	get() {
+		const entries = [];
+		for (const entry of tables.LargeLocation.auditStore.getRange({ start: 0, snapshot: false }))
+			if (entry.recordId !== undefined) entries.push([entry.recordId, entry.type]);
+		return entries;
+	}
+}
