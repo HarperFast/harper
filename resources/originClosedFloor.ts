@@ -43,10 +43,10 @@ const FENCE_INDEX = WORD_WRITE_FENCE * 2;
 // At or below this key no resume position is issued: the highest reload marker's, or the sample the process's
 // first open took of a log that already held entries. 0 until that open decides.
 export const WORD_UNRESUMABLE = 8;
-// The highest key a reload marker reserved: unlike `WORD_UNRESUMABLE`, never a clock sample.
-export const WORD_RELOAD_RESERVED = 9;
-// The highest key of a reload marker whose own transaction has committed.
-export const WORD_RELOAD_COMMITTED = 10;
+// How many reload markers have reserved a key in a transaction of their own that has not settled.
+export const WORD_RELOAD_PENDING = 9;
+// The highest key a reload marker reserved in a caller's transaction, which this process does not see settle.
+export const WORD_RELOAD_JOINED = 10;
 export const HEADER_WORDS = 11;
 const THREAD_WORDS_OFFSET = HEADER_WORDS;
 const BOUND_WORDS_OFFSET = HEADER_WORDS + SLOTS;
@@ -621,30 +621,33 @@ export function seedUnresumableThrough(rootStore: RocksDatabase, holdsEntries: b
 
 export function raiseUnresumableThrough(rootStore: RocksDatabase, key: number | undefined): void {
 	if (typeof rootStore?.getUserSharedBuffer !== 'function' || !isValidFloor(key)) return;
+	storeMax(registryFor(rootStore).words, WORD_UNRESUMABLE, key);
+}
+
+/** A reload marker reserved `key`; one in its own transaction calls `reloadSettled` once that settles. */
+export function reloadReserved(rootStore: RocksDatabase, key: number | undefined, joined: boolean): void {
+	if (typeof rootStore?.getUserSharedBuffer !== 'function' || !isValidFloor(key)) return;
 	const words = registryFor(rootStore).words;
-	storeMax(words, WORD_RELOAD_RESERVED, key);
+	if (joined) storeMax(words, WORD_RELOAD_JOINED, key);
+	else Atomics.add(words, WORD_RELOAD_PENDING, 1n);
 	storeMax(words, WORD_UNRESUMABLE, key);
 }
 
-export function noteReloadCommitted(rootStore: RocksDatabase, key: number | undefined): void {
-	if (typeof rootStore?.getUserSharedBuffer !== 'function' || !isValidFloor(key)) return;
-	storeMax(registryFor(rootStore).words, WORD_RELOAD_COMMITTED, key);
+export function reloadSettled(rootStore: RocksDatabase): void {
+	if (typeof rootStore?.getUserSharedBuffer !== 'function') return;
+	Atomics.sub(registryFor(rootStore).words, WORD_RELOAD_PENDING, 1n);
 }
 
 /**
- * Whether a reload marker may not have reached a subscription that sampled `unresumableThrough` as `sampled`: one
- * raised the word since, or the highest one reserved has not been seen to commit and no published floor is above it
- * (a floor is published only once nothing can append below it).
+ * Whether a reload marker may have reserved its key and not yet been appended: one in its own transaction has not
+ * settled, or one in a caller's has no published floor above it (a floor is published once nothing can append below).
  */
-export function reloadMayBeOnItsWay(rootStore: RocksDatabase, sampled: number): boolean {
+export function reloadInFlight(rootStore: RocksDatabase): boolean {
 	if (typeof rootStore?.getUserSharedBuffer !== 'function') return false;
 	const words = registryFor(rootStore).words;
-	if (fromBits(Atomics.load(words, WORD_UNRESUMABLE)) > sampled) return true;
-	const reserved = fromBits(Atomics.load(words, WORD_RELOAD_RESERVED));
-	return (
-		reserved > fromBits(Atomics.load(words, WORD_RELOAD_COMMITTED)) &&
-		!(fromBits(Atomics.load(words, WORD_PUBLISHED)) > reserved)
-	);
+	if (Atomics.load(words, WORD_RELOAD_PENDING) > 0n) return true;
+	const joined = fromBits(Atomics.load(words, WORD_RELOAD_JOINED));
+	return joined > 0 && !(fromBits(Atomics.load(words, WORD_PUBLISHED)) > joined);
 }
 
 export function unresumableThrough(rootStore: RocksDatabase): number {

@@ -100,9 +100,9 @@ import {
 import { readOnlyModeError } from './readOnlyMode.ts';
 import {
 	freshLocalKey,
-	raiseUnresumableThrough,
-	reloadMayBeOnItsWay,
-	noteReloadCommitted,
+	reloadInFlight,
+	reloadReserved,
+	reloadSettled,
 	releaseLocalKey,
 	reserveLocalKey,
 	reservedAroundCallerValue,
@@ -1410,21 +1410,20 @@ function selectOwnAttributes(value: any, names: readonly string[]): any {
  * A reload marker can be keyed below an id an event stream issues, where a replay from the id never reads it
  * (harper#4648): when a node whose clock runs ahead minted the key and the marker is appended after the event is
  * queued, or when the marker reserved its key before the event was queued and reaches the stream after it. So an event
- * is marked, for the stream to issue it no id, when it is queued above this node's clock, while a marker may not be
- * appended yet, or while `unresumableThrough` is above the stream's sample (a marker since it opened has not reached
- * it). Installed before any wrapper that copies the event, so the queued object is marked.
+ * is marked, for the stream to issue it no id, when it is queued above this node's clock or after a marker raised
+ * `unresumableThrough` past the stream's sample. A stream that opens while a marker is in flight cannot tell when it
+ * has reached it, so it takes no sample and marks every event: a token, or the stream's own reload, ends marking.
+ * Installed before any wrapper that copies the event, so the queued object is marked.
  */
 function markKeysAheadOfClock(subscription: any, rootStore: any) {
 	const sendMarked = subscription.send;
-	const sampled = unresumableThrough(rootStore);
+	const sampled = reloadInFlight(rootStore) ? -Infinity : unresumableThrough(rootStore);
 	subscription.keysAheadOfClock = new WeakSet<object>();
 	subscription.send = function (event) {
 		const key = event?.localTime;
 		const marked = this.keysAheadOfClock;
-		// a stream issues no log key once it holds a token, or after a reload reached it (Infinity)
 		if (marked && typeof key === 'number' && !event.fromScan && this.unresumableThrough !== Infinity) {
-			if (reloadMayBeOnItsWay(rootStore, this.unresumableThrough ?? sampled) || aheadOfClock(rootStore, key))
-				marked.add(event);
+			if (unresumableThrough(rootStore) > sampled || aheadOfClock(rootStore, key)) marked.add(event);
 		}
 		return sendMarked.call(this, event);
 	};
@@ -1432,16 +1431,19 @@ function markKeysAheadOfClock(subscription: any, rootStore: any) {
 
 // getMonotonicTimestamp() mints a key at or above every key it minted before, and the wall clock can step back, so
 // a key passes as below the clock only once a sample has reached it. One sample serves every subscriber: until a key
-// passes it, and for a key ahead of the wall clock as well, until the wall clock moves.
+// passes it, and for a key past the wall clock's current millisecond, until that millisecond ends.
 const clockSamples = new WeakMap<object, { sample: number; at: number }>();
 function aheadOfClock(rootStore: any, key: number): boolean {
-	let taken = clockSamples.get(rootStore);
+	const taken = clockSamples.get(rootStore);
 	if (taken && key <= taken.sample) return false;
 	const now = Date.now();
-	if (taken && key > now && taken.at === now) return true;
-	taken = { sample: rootStore.getMonotonicTimestamp(), at: now };
-	clockSamples.set(rootStore, taken);
-	return key > taken.sample;
+	if (taken && taken.at === now && key >= now + 1) return true;
+	const sample = rootStore.getMonotonicTimestamp();
+	if (taken) {
+		taken.sample = sample;
+		taken.at = now;
+	} else clockSamples.set(rootStore, { sample, at: now });
+	return key > sample;
 }
 
 // The wrapper a subscription keeps holds only these two arguments; a closure in subscribe() would hold its scope.
@@ -12619,7 +12621,9 @@ export function makeTable(options): TableResourceClass {
 		 * the table when it (re)subscribes.
 		 */
 		static writeReloadMarker(context?: any) {
-			let markerKey: number | undefined;
+			// joined to a caller's transaction, it commits with that one, unseen here; a published floor answers for it
+			const joined = Boolean(context?.transaction);
+			let reserved = false;
 			const written = transaction(context ?? {}, (txn: any) => {
 				// Bind the fresh transaction to this table's database (claims db + timestamp) exactly as the
 				// instance write paths do; a bare transaction() has no db and would fault in save().
@@ -12631,9 +12635,9 @@ export function makeTable(options): TableResourceClass {
 					skipReplicationConfirmation: true,
 					commit: (txnTime: number, _existingEntry: any, _retry: any, transaction: any) => {
 						// before the marker is staged, so a subscription that registers after the append samples its key
-						if (isRocksDB) {
-							markerKey = reservedLocalKey(transaction);
-							raiseUnresumableThrough(auditStore.rootStore, markerKey);
+						if (isRocksDB && !reserved) {
+							reserved = !joined;
+							reloadReserved(auditStore.rootStore, reservedLocalKey(transaction), joined);
 						}
 						return updateRecord(
 							null, // recordId: null — a whole-table signal, not a per-row change
@@ -12650,12 +12654,22 @@ export function makeTable(options): TableResourceClass {
 					},
 				});
 			});
-			// joined to a caller's transaction, it commits with that one, later; until then a published floor answers
-			if (!isRocksDB || context?.transaction) return written;
-			return when(written, (result: any) => {
-				noteReloadCommitted(auditStore.rootStore, markerKey);
-				return result;
-			}) as typeof written;
+			if (!isRocksDB || joined) return written;
+			const settle = () => {
+				if (reserved) reloadSettled(auditStore.rootStore);
+				reserved = false;
+			};
+			return when(
+				written,
+				(result: any) => {
+					settle();
+					return result;
+				},
+				(error: any) => {
+					settle();
+					throw error;
+				}
+			) as typeof written;
 		}
 		/**
 		 * Write one cluster record-lock control entry (harper#483 Phase 1). Not local-only: replicating
