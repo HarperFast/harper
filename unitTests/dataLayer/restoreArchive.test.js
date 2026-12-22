@@ -2290,7 +2290,7 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 			const blobs = statSync(blobRoot).ino;
 			await waitFor(() => filesUnder(blobRoot, () => true).length === 1, {
 				timeout: 30000,
-				message: 'the blob the live write superseded was not reclaimed, so a later rollback copy would lack it',
+				message: 'expected only the live blob in the blob root before the restart',
 			});
 			const replaced = filesUnder(blobRoot, () => true).map((path) => relative(blobRoot, path));
 			const configured = env.get(CONFIG_PARAMS.STORAGE_BLOBPATHS);
