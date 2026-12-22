@@ -177,7 +177,7 @@ Type: `integer` (milliseconds)
 
 Default: `2000`
 
-How long a stopping worker takes to disconnect its MQTT clients. Harper closes the connections one by one at random times across this window, so the clients do not all reconnect at the same moment. `0` disconnects every client at once, as releases before v5.5.0 do.
+The time over which a stopping worker spreads its MQTT disconnects. Harper closes the connections at random times across this window, so the clients do not all reconnect at the same moment. A worker with more clients than it can close in that time finishes later. `0` disconnects every client at once, as releases before v5.5.0 do.
 
 ```yaml
 mqtt:

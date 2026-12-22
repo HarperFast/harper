@@ -149,28 +149,29 @@ describe('MQTT disconnect window at shutdown', function () {
 		assert.ok(together < 6, `${together} connections closed as the stall ended`);
 	});
 
-	it('lets other work run between closes that are all due', async () => {
-		await connectMany(200);
-		setWindow(150);
-		let longest = 0;
-		let lastBeat = performance.now();
-		const beat = setInterval(() => {
-			longest = Math.max(longest, performance.now() - lastBeat);
-			lastBeat = performance.now();
-		}, 1);
-		// closing them all takes over twice the window
-		onClose = () => {
-			const until = performance.now() + 1.6;
-			while (performance.now() < until);
-		};
-		try {
-			await mqtt.disconnectClientsForShutdown(Date.now() + 10_000);
-			await new Promise((resolve) => setTimeout(resolve, 5));
-		} finally {
-			clearInterval(beat);
-		}
-		assert.ok(longest < 150, `the closes held the event loop for ${longest} ms`);
-	});
+	for (const windowMs of [150, 0])
+		it(`lets other work run between closes that are all due, with a ${windowMs} ms window`, async () => {
+			await connectMany(200);
+			setWindow(windowMs);
+			let longest = 0;
+			let lastBeat = performance.now();
+			const beat = setInterval(() => {
+				longest = Math.max(longest, performance.now() - lastBeat);
+				lastBeat = performance.now();
+			}, 1);
+			// closing them all takes over twice the window
+			onClose = () => {
+				const until = performance.now() + 1.6;
+				while (performance.now() < until);
+			};
+			try {
+				await mqtt.disconnectClientsForShutdown(Date.now() + 10_000);
+				await new Promise((resolve) => setTimeout(resolve, 5));
+			} finally {
+				clearInterval(beat);
+			}
+			assert.ok(longest < 150, `the closes held the event loop for ${longest} ms`);
+		});
 
 	it('sends no DISCONNECT to an MQTT 5 client whose CONNECT is still being answered', async () => {
 		const { getUser } = server;
@@ -211,13 +212,14 @@ describe('MQTT disconnect window at shutdown', function () {
 	});
 
 	for (const off of [0, '0']) {
-		it(`closes every connection in one turn when the window is ${typeof off} 0`, async () => {
+		it(`does not wait between closes when the window is ${typeof off} 0`, async () => {
 			await connectMany(10);
 			setWindow(off);
-			const close = await mqtt.prepareWills(Date.now() + 1000);
-			const closing = close(Date.now() + 1000);
+			const started = performance.now();
+			await mqtt.disconnectClientsForShutdown(Date.now() + 10_000);
 			assert.strictEqual(closes.length, 10);
-			await closing;
+			// the default window would take at least 1800 ms
+			assert.ok(performance.now() - started < 1000);
 		});
 	}
 

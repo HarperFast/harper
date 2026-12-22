@@ -81,11 +81,11 @@ async function connectFleet(ctx: ContextWithHarper): Promise<Client[]> {
 	return fleet;
 }
 
-function assertWillAndNotices(fleet: Client[]) {
+/** `deliveryMs`: how long after its publication a will may take to reach every subscriber. */
+function assertWillAndNotices(fleet: Client[], deliveryMs: number) {
 	const first = Math.min(...fleet.map(({ closedAt }) => closedAt!));
 	for (const client of fleet) {
-		// a will published on one worker can take a moment to reach the other's subscribers
-		if (client.closedAt! > first + 500)
+		if (client.closedAt! > first + deliveryMs)
 			ok(received(client, 'publish'), `a client closed ${Math.round(client.closedAt! - first)} ms in missed the will`);
 		deepStrictEqual(
 			client.packets.filter(({ cmd }) => cmd === 'disconnect').map(({ reasonCode }) => reasonCode),
@@ -135,7 +135,7 @@ suite('MQTT disconnect window on a worker restart', { skip: skipSuite }, (ctx: C
 		await sendOperation(ctx.harper, { operation: 'restart_service', service: 'http_workers' });
 		ok(await waitFor(() => fleet.every(({ closedAt }) => closedAt), 60_000), 'the restart left a client connected');
 		assertSpread(fleet);
-		assertWillAndNotices(fleet);
+		assertWillAndNotices(fleet, 100);
 		ok(await waitFor(async () => (await shutdownDisconnects(since)) >= CLIENTS, 15_000, 250), 'missing disconnects');
 		// a duplicate would land in a later aggregate
 		const counted = Date.now();
@@ -182,7 +182,7 @@ suite('MQTT disconnect window on a process stop', { skip: skipSuite }, (ctx: Con
 		ok(perSixth.filter((count) => count > 0).length >= 4, `closes per sixth of the window: ${perSixth}`);
 		ok(Math.max(...perSixth) <= CLIENTS / 2, `closes per sixth of the window: ${perSixth}`);
 		ok(closes.at(-1)! <= 5000 + WINDOW_MS + 1000, `the last close came ${Math.round(closes.at(-1)!)} ms in`);
-		assertWillAndNotices(fleet);
+		assertWillAndNotices(fleet, 500); // it crosses from one worker to the other
 		const [code, signal] = await exited;
 		deepStrictEqual({ code, signal }, { code: 0, signal: null });
 		// a shutdown cut off at the timeout exits 0 too
