@@ -318,8 +318,8 @@ function entrySpan(store: HistoryStore, tierIndex: number): number {
 
 /**
  * The window's entries from the tier at `usableIndex` on, whatever the retention settings say: where neither it nor the
- * finer tiers that fill its gaps (`storeEntries`) reach back to `start`, the next coarser tier that holds older entries
- * answers the time before. The finer side takes over at an edge of that tier's buckets, so its last one covers what the
+ * finer tiers that fill its gaps (`storeEntries`) reach back to `start`, the next coarser tier that holds entries
+ * of the time before answers it. The finer side takes over at an edge of that tier's buckets, so its last one covers what the
  * finer tiers had expired of it and overlaps none of their entries (periods nest).
  */
 async function* heldEntries(
@@ -338,14 +338,11 @@ async function* heldEntries(
 		oldest = Math.min(oldest, store.oldestKey(usable[index]) ?? Infinity);
 	const parts = [{ index: usableIndex, from: start }];
 	for (let index = usableIndex + 1; index < usable.length && oldest > reach; index++) {
+		if (!store.holds(usable[index], start, oldest)) continue;
 		const span = entrySpan(store, usable[index]);
-		// none of its buckets starts in that time
-		if (Math.ceil(start / span) * span >= oldest) continue;
-		const older = store.oldestKey(usable[index]);
-		if (!(older < oldest)) continue;
 		parts[parts.length - 1].from = Math.ceil(oldest / span) * span;
 		parts.push({ index, from: start });
-		oldest = older;
+		oldest = store.oldestKey(usable[index]);
 	}
 	let from = start;
 	for (let part = parts.length - 1; part >= 0; part--) {

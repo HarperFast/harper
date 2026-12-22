@@ -235,7 +235,6 @@ const UNDECLARED_BUILT_IN: Record<string, string[]> = {
 export type BuiltInShape = 'histogram' | 'sum';
 /** `unsampled`: counts or named measures without a unit of their own, and never observations. */
 type RecordedShape = BuiltInShape | 'unsampled';
-/** What decides the names a metric's families write. */
 interface Named {
 	readonly unit?: Unit;
 	readonly measures?: Readonly<Record<string, Unit | undefined>>;
@@ -281,8 +280,8 @@ export class MetricDeclarations {
 	*#ownedNames(metric: string, { unit, measures }: Named, shape: RecordedShape): Iterable<[string, string][]> {
 		const families: [string, Unit | undefined, readonly string[]][] = [];
 		if (shape === 'histogram') families.push(['', unit, SUFFIXES.histogram]);
-		else if (shape === 'sum' || !measures)
-			families.push(['', undefined, SUFFIXES.counter], ['sum', unit, SUFFIXES.counter]);
+		else families.push(['', undefined, SUFFIXES.counter]);
+		if (shape === 'sum' || (shape === 'unsampled' && !measures)) families.push(['sum', unit, SUFFIXES.counter]);
 		for (const field in measures) families.push([field, measures[field], SUFFIXES.counter]);
 		for (const [field, fieldUnit, suffixes] of families) {
 			const name = familyName(metric, field, fieldUnit && UNITS[fieldUnit]);

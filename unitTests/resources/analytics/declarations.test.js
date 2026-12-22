@@ -284,8 +284,8 @@ describe('analytics metric declarations', () => {
 			['ws-connections', 'connections', 'harper_ws_connections_connections'],
 			['mqtt-connections', 'connections', 'harper_mqtt_connections_connections'],
 			['mqtt-subscriptions', 'subscriptions', 'harper_mqtt_subscriptions_subscriptions'],
-			['mqtt-backlog', 'messages', 'harper_mqtt_backlog_messages'],
-			['mqtt-backlog-peak', 'messages', 'harper_mqtt_backlog_peak_messages'],
+			['mqtt-backlog', 'queued', 'harper_mqtt_backlog_queued'],
+			['mqtt-backlog-peak', 'maxQueued', 'harper_mqtt_backlog_peak_maxQueued'],
 		];
 		const names = [...counts, ...gauges.map(([metric]) => metric)];
 		metrics.report(
@@ -320,14 +320,14 @@ describe('analytics metric declarations', () => {
 			[
 				{ metric: 'cache-hit', count: 2, total: 1 },
 				{ metric: 'mqtt-backlog', byThread: true, queued: 7 },
-				{ metric: 'mqtt_backlog', count: 3, total: 1 },
+				{ metric: 'mqtt_backlog_sum', count: 3 },
 			],
 			live
 		);
 		const after = await scrape(aliased);
 		assert.strictEqual(value(parse(after), 'harper_cache_hit_total'), 2);
 		assert.strictEqual(value(parse(after), 'harper_mqtt_backlog_queued'), 7);
-		assert.strictEqual(value(parse(after), 'harper_mqtt_backlog_total'), 3, 'a name no built-in writes stays free');
+		assert.strictEqual(value(parse(after), 'harper_mqtt_backlog_sum_total'), 3, 'a name no built-in writes stays free');
 		assert.doesNotMatch(after, /_bucket/);
 	});
 

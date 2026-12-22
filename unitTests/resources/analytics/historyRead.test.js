@@ -1689,6 +1689,20 @@ describe('analytics history reads', function () {
 			]);
 		});
 
+		it('asks no coarser tier whose entries all lie outside the missing time', async () => {
+			store = new HistoryStore(directory, tiersFrom([{ retention: '7d' }, { period: 600, retention: '30d' }]));
+			store.firstKey = top - 40 * DAY;
+			const kept = top - 2 * HOUR + 35 * MINUTE;
+			await fill(1, kept, top, 1);
+			await fill(2, kept - 5 * MINUTE, top, 10);
+			// tier 3 stops before the window
+			await fill(3, top - 5 * HOUR, top - 3 * HOUR, 60);
+			assert.deepStrictEqual(await read(top - 2 * HOUR), [
+				[kept - 5 * MINUTE, 10],
+				...every(MINUTE, kept + 5 * MINUTE, top, undefined),
+			]);
+		});
+
 		it('keeps what finer tiers hold of the time a tier whose period changed does not', async () => {
 			store = new HistoryStore(directory, tiersFrom([{ retention: '48h' }, { period: 300, retention: '30d' }]));
 			store.firstKey = top - 40 * DAY;
@@ -1706,24 +1720,18 @@ describe('analytics history reads', function () {
 		it('reads a store whose tiers hold their retention from the one tier each start_time names', async () => {
 			store = new HistoryStore(directory, [
 				{ name: 'finest', period: 500, retention: 30000, finest: true },
-				{ name: 'tier-1', period: 1000, retention: 60000 },
+				{ name: 'tier-1', period: 1000, retention: 130000 },
 				{ name: 'tier-2', period: 10000, retention: 600000 },
 				{ name: 'tier-3', period: MINUTE, retention: HOUR },
 			]);
-			const now = Date.now();
-			top = Math.floor(now / MINUTE) * MINUTE;
+			top = Math.floor(Date.now() / MINUTE) * MINUTE;
 			store.firstKey = top - 2 * HOUR;
-			await fill(1, top - 80000, top, 1);
+			await fill(1, top - 150000, top, 1);
 			await fill(2, top - 700000, top, 10);
 			await fill(3, top - 70 * MINUTE, top, 60);
-			// each in the reach of its tier for as long as this test takes
-			const [short, middle] = [Math.max(top - 40000, now - 50000), top - 300000];
-			const seconds = every(1000, top - 80000, top, undefined);
+			const [short, middle] = [top - 40000, top - 300000];
 			const tens = every(10000, middle, top, 10);
-			assert.deepStrictEqual(
-				await read(short),
-				seconds.filter(([key]) => key >= short)
-			);
+			assert.deepStrictEqual(await read(short), every(1000, short, top, undefined));
 			assert.deepStrictEqual(await read(middle), tens);
 			assert.deepStrictEqual(await read(top - 30 * MINUTE), every(MINUTE, top - 30 * MINUTE, top, 60));
 			assert.deepStrictEqual(await read(undefined), every(MINUTE, top - 70 * MINUTE, top, 60));
