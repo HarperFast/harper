@@ -1429,17 +1429,22 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 			const channel = require('node:diagnostics_channel');
 			let markerLanded = false;
 			let hookError;
-			// readable again once the child is gone, before the runner hears of it: only the marker's flush fails
-			const onChild = ({ process: child }) =>
-				child.once('exit', () => {
-					if (!child.spawnargs.includes(preload)) return;
+			// readable again once the child is gone, before the runner hears of it: only the marker's flush fails.
+			// Restore children run one at a time (the instance slot), so no other one can exit inside the fault.
+			const hooks = new Map();
+			const onChild = ({ process: child }) => {
+				const hook = () => {
+					if (!child.spawnargs.some((arg) => /[\\/]dataLayer[\\/]restoreChild\.[jt]s$/.test(arg))) return;
 					try {
 						require('node:fs').chmodSync(markerDir, mode);
 						markerLanded ||= restoreMarkerPresent(fixture.dir);
 					} catch (error) {
 						hookError ??= error;
 					}
-				});
+				};
+				hooks.set(child, hook);
+				child.once('exit', hook);
+			};
 			const savedExecArgv = process.execArgv;
 			const refusal = 'Could not mark the target before apply-and-prove destroyed it';
 			try {
@@ -1453,12 +1458,13 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 						error.message
 					);
 					let flush = error;
-					while (flush && flush.path !== markerDir) flush = flush.cause;
-					assert.deepStrictEqual({ code: flush?.code, syscall: flush?.syscall }, { code: 'EACCES', syscall: 'open' });
+					while (flush && !(flush.code === 'EACCES' && flush.path === markerDir)) flush = flush.cause;
+					assert.strictEqual(flush?.syscall, 'open', 'opening the marker directory to flush it failed');
 					return true;
 				});
 			} finally {
 				channel.unsubscribe('child_process', onChild);
+				for (const [child, hook] of hooks) child.removeListener('exit', hook);
 				process.execArgv = savedExecArgv;
 				delete process.env.HARPER_UNFLUSHABLE_MARKER_DIR;
 				require('node:fs').chmodSync(markerDir, mode);
