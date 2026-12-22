@@ -633,11 +633,32 @@ describe('SQL null and negation predicates on an indexed column that can hold ar
 		});
 
 		const SCALAR_CONTROLS = [
-			{ type: 'Date', col: 'dateVal', neSql: `dateVal != '2025-01-01T00:00:00.000Z'` },
-			{ type: 'Int', col: 'intVal', neSql: `intVal != 1` },
-			{ type: 'Boolean', col: 'boolVal', neSql: `boolVal != true` },
-			{ type: 'BigInt', col: 'bigVal', neSql: `bigVal != 10` },
+			{ type: 'Date', col: 'dateVal', neSql: `dateVal != '2025-01-01T00:00:00.000Z'`, order: ['first', 'second'] },
+			{ type: 'Int', col: 'intVal', neSql: `intVal != 1`, order: ['first', 'second'] },
+			{ type: 'Boolean', col: 'boolVal', neSql: `boolVal != true`, order: ['second', 'first'] },
+			{ type: 'BigInt', col: 'bigVal', neSql: `bigVal != 10`, order: ['first', 'second'] },
 		];
+
+		for (const { type, col, order } of SCALAR_CONTROLS) {
+			it(`${type}: ORDER BY follows the column's own order when IS NOT NULL is the only condition`, async () => {
+				for (const engine of ['new', 'auto']) {
+					for (const [direction, expected] of [
+						['ASC', order],
+						['DESC', [...order].reverse()],
+					]) {
+						const rows = await sql(
+							`SELECT id FROM ${SCALAR_DB}.${Table.tableName} WHERE ${col} IS NOT NULL ORDER BY ${col} ${direction}`,
+							engine
+						);
+						assert.deepStrictEqual(
+							rows.map((r) => r.id),
+							expected,
+							`${engine} ${direction}`
+						);
+					}
+				}
+			});
+		}
 
 		for (const { type, col, neSql } of SCALAR_CONTROLS) {
 			it(`${type}: IS NULL, IS NOT NULL and != separate null and match values correctly`, async () => {
@@ -731,7 +752,7 @@ describe('SQL null and negation predicates on an indexed column that can hold ar
 
 	describe('an indexed scalar @computed column with an invalidated stub', () => {
 		it('answers lone IS NOT NULL from the preserved index without evaluating resolvers over stubs', async () => {
-			// Null-valued stub: on a full primary-store scan, `name` is undefined (not null) so the resolver throws
+			// a full scan would throw: the stub omits `name`, and this resolver only expects null
 			const Strict = table({
 				table: 'SqlComputedScalarStrict',
 				database: SCALAR_DB,
@@ -752,7 +773,7 @@ describe('SQL null and negation predicates on an indexed column that can hold ar
 				resource._writeInvalidate('nullStub');
 			});
 
-			// Non-null stub: on a full primary-store scan, the null-tolerant resolver returns null and silently omits the row
+			// a full scan would drop the row: this resolver reads the omitted `name` as null
 			const Tolerant = table({
 				table: 'SqlComputedScalarTolerant',
 				database: SCALAR_DB,

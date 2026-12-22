@@ -3,6 +3,7 @@ import { deepStrictEqual, ok, strictEqual } from 'node:assert';
 import * as http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { resolve } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { setupHarperWithFixture, teardownHarper, type ContextWithHarper } from '@harperfast/integration-testing';
 
 const FIXTURE_PATH = resolve(import.meta.dirname, 'sql-nonscalar-null-predicates');
@@ -242,6 +243,14 @@ suite('SQL null and negation predicates on indexed columns holding arrays and ob
 				const filled = await rest(`/CachedScalar/${id}`);
 				strictEqual(filled.status, 200, `filling ${id}: ${await filled.text()}`);
 			}
+			// a GET answers from the source before its fill commits
+			const ids = Object.keys(cacheValues).sort();
+			const deadline = Date.now() + 10000;
+			let visible: string[];
+			do {
+				visible = await selected(`SELECT id FROM data.CachedScalar WHERE grp = 'c1'`);
+			} while (visible.length < ids.length && Date.now() < deadline && (await delay(20, true)));
+			deepStrictEqual(visible, ids);
 			const emptyArrRow = await (await rest('/CachedScalar/empty-array')).json();
 			deepStrictEqual(emptyArrRow.val, []);
 			const twoRow = await (await rest('/CachedScalar/two-strings')).json();
