@@ -1,5 +1,5 @@
 import { constants, mkdirSync } from 'node:fs';
-import { access, unlink, writeFile } from 'node:fs/promises';
+import { access, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { RocksDatabase } from '@harperfast/rocksdb-js';
 import { Packr } from 'msgpackr';
@@ -78,6 +78,8 @@ const LOG_MAX_SIZE = 4 * 1024 * 1024;
 export const MAX_BUCKETS_PER_ROLLUP = 64;
 const LAST_SEEN_PERSIST_INTERVAL = HOUR;
 const PURGE_INTERVAL = HOUR;
+// real bytes, since a full disk still creates an empty file
+const PROBE_SIZE = 64 * 1024;
 const ALL = Symbol('all blocks');
 const NONE = Symbol('no blocks');
 // the keys alone: the record is not decoded at all
@@ -456,8 +458,7 @@ export class HistoryStore {
 	/** Throws if a definition staged for the metric cannot be encoded, before `#append` puts any. */
 	#checkDefinitions(metric: string, staged: Staged) {
 		this.db.store.encodeKey(['m', metric]);
-		if (!staged.seriesCountFor(metric)) return;
-		for (const labels of staged.series.values()) if (labels.metric === metric) entryPackr.pack(labels);
+		for (const id of staged.newestIds(metric)) entryPackr.pack(staged.series.get(id));
 	}
 
 	async #prepareBlock(
@@ -536,6 +537,7 @@ export class HistoryStore {
 	#stageSeries(labels: Labels, staged: Staged): number {
 		const id = this.#nextSeriesId + staged.series.size;
 		staged.series.set(id, labels);
+		staged.lastId = id;
 		staged.seriesIdByKey.set(seriesKey(labels), id);
 		staged.seriesCounts.set(labels.metric, staged.seriesCountFor(labels.metric) + 1);
 		return id;
@@ -777,20 +779,19 @@ export class HistoryStore {
 	 * Throws unless the store can create files, which a cycle asks before it writes. RocksDB does not recover a handle
 	 * whose flush could not create the next WAL: `resume()` and the flush in `close()` fail too, and the path cannot be
 	 * opened again in this process. A log that cannot create its next segment skips the segment's number, and every read
-	 * across the hole throws. A full disk is let through: RocksDB recovers from it, and the purge has to run.
+	 * across the hole throws. A full disk rejects with `ENOSPC`; RocksDB recovers from it, and it needs the purge.
 	 */
 	async assertWritable(): Promise<void> {
 		const probe = join(this.path, 'write-probe');
 		try {
-			await writeFile(probe, '');
-			await unlink(probe);
-		} catch (error) {
-			if (error.code !== 'ENOSPC') throw error;
+			await writeFile(probe, Buffer.alloc(PROBE_SIZE));
+		} finally {
+			await rm(probe, { force: true });
 		}
 		const logs = join(this.path, 'transaction_logs');
 		for (const directory of [logs, ...this.tiers.map((tier) => join(logs, tier.name))]) {
 			try {
-				await access(directory, constants.W_OK);
+				await access(directory, constants.W_OK | constants.X_OK);
 			} catch (error) {
 				// a log's directory is created with its first entry
 				if (error.code !== 'ENOENT') throw error;
@@ -845,15 +846,20 @@ class Staged {
 		{ info: MetricInfo; lastSeen: number; attributes: [string, string][]; attributeKey: string; persist: boolean }
 	>();
 	seriesCounts = new Map<string, number>();
+	lastId = 0;
 	seriesCountFor(metric: string): number {
 		return this.seriesCounts.get(metric) ?? 0;
 	}
-	/** Takes back what the metric staged last: ids are numbered by `series.size`, so only the newest may go. */
+	/** The ids staged for the metric prepared last, which are contiguous. */
+	newestIds(metric: string): number[] {
+		const count = this.seriesCountFor(metric);
+		return Array.from({ length: count }, (_, index) => this.lastId - index);
+	}
+	/** Takes back what the metric prepared last staged: ids are numbered by `series.size`, so only the newest may go. */
 	forget(metric: string) {
-		for (const [id, labels] of this.series) {
-			if (labels.metric !== metric) continue;
+		for (const id of this.newestIds(metric)) {
+			this.seriesIdByKey.delete(seriesKey(this.series.get(id)));
 			this.series.delete(id);
-			this.seriesIdByKey.delete(seriesKey(labels));
 		}
 		this.seriesCounts.delete(metric);
 		this.metrics.delete(metric);

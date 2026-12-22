@@ -135,18 +135,23 @@ export function newestHistoryCycleTime(): number | undefined {
 export async function writeHistoryCycle(cycle: Cycle): Promise<void> {
 	const history = store && !store.closing ? store : getHistoryStore(true);
 	if (!history || history.closing) return;
+	let full = false;
 	try {
 		await history.assertWritable();
 	} catch (error) {
 		log.warn('Analytics history cannot be written now; this aggregation period is missing from it', error);
-		return;
+		full = error.code === 'ENOSPC';
+		if (!full) return;
 	}
-	try {
-		await history.writeCycle(cycle);
-	} catch (error) {
-		log.warn('Writing analytics history failed; this aggregation period is missing from it', error);
+	if (history.closing) return;
+	if (!full) {
+		try {
+			await history.writeCycle(cycle);
+		} catch (error) {
+			log.warn('Writing analytics history failed; this aggregation period is missing from it', error);
+		}
 	}
-	for (let tier = 0; tier < history.tiers.length - 1 && !history.stopping; tier++) {
+	for (let tier = 0; tier < history.tiers.length - 1 && !history.stopping && !full; tier++) {
 		try {
 			await history.rollup(tier);
 		} catch (error) {
