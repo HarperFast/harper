@@ -70,6 +70,12 @@ const RESTORE_INTENT_OWNER = 'restore-intent';
 const PRE_RESTORE_SPACE_MARGIN = 1.1;
 const WITHDRAW_CLAIM_TIMEOUT_MS = 10_000;
 const WITHDRAW_CLAIM_POLL_MS = 100;
+let withdrawClaimTimeout = WITHDRAW_CLAIM_TIMEOUT_MS;
+
+/** Tests only: how long a withdrawal waits for the restore lock; `undefined` restores it. */
+export function setWithdrawClaimTimeoutForTests(milliseconds: number | undefined): void {
+	withdrawClaimTimeout = milliseconds ?? WITHDRAW_CLAIM_TIMEOUT_MS;
+}
 
 export interface RestartRestoreRequest {
 	databaseName: string;
@@ -208,7 +214,7 @@ function deferredUntilRestart(receipt: RestoreReceipt, message: string): Deferre
 
 /** Opens and pin-liveness probes hold the lock shared for a moment, so a claim that must not be skipped waits. */
 async function acquireRestoreLockWaiting(databaseDir: string): Promise<RestoreLock> {
-	const deadline = Date.now() + WITHDRAW_CLAIM_TIMEOUT_MS;
+	const deadline = Date.now() + withdrawClaimTimeout;
 	for (;;) {
 		try {
 			return acquireRestoreLock(databaseDir);
