@@ -17,7 +17,12 @@ import { DeferredJobCompletion, JobCompletion } from '../server/jobs/deferredJob
 import { acquireMembershipFence, assertNoReplicationPeers } from '../server/replicationMembership.ts';
 import { pinBackup, withBackupRepositoryLock } from './backupRepository.ts';
 import { type BackupManifest, readAllManifests, readBackupManifest } from './backupManifest.ts';
-import { assertBlobSnapshotRestorable, assertEngineOnlyRestoreAllowed, nearestExistingAncestor } from './blobBackup.ts';
+import {
+	assertBlobSnapshotRestorable,
+	assertEngineOnlyRestoreAllowed,
+	assertRestoreDestinationsUsable,
+	nearestExistingAncestor,
+} from './blobBackup.ts';
 import {
 	acquireRestoreLock,
 	databaseDropMarkerPresent,
@@ -375,6 +380,7 @@ export async function requestRestartRestore(request: RestartRestoreRequest): Pro
 					backupHasBlobs: resolved.manifest.blobs,
 					allowEngineOnly: request.allowEngineOnly,
 				});
+				await assertRestoreDestinationsUsable(databaseName, databaseDir, resolved.manifest.blobs ? blobRoots : []);
 				selected = resolved;
 			}
 			const lock = claimTarget(databaseName, databaseDir);
@@ -715,7 +721,8 @@ async function adoptOrTakePreRestoreBackup(lock: RestoreLock, receipt: RestoreRe
 
 /**
  * A source this start's blob paths cannot address, or whose recorded count is malformed, or a staged
- * archive's destination that is a link, is refused the way a moved database path is: terminally, since
+ * archive's destination that is a link, or a destination a managed restore would mishandle
+ * (`assertRestoreDestinationsUsable`), is refused the way a moved database path is: terminally, since
  * another boot would refuse it again.
  */
 async function refusedForBlobRoots(lock: RestoreLock, receipt: RestoreReceipt, check: () => unknown): Promise<boolean> {
@@ -832,8 +839,10 @@ export async function runRestartAttempt(found: RestoreReceipt): Promise<boolean>
 			return false;
 		}
 		const blobRoots = getBlobPathsForDatabaseName(receipt.database);
-		const countCheck = (manifest?: BackupManifest) => () =>
-			assertBlobSnapshotRestorable(receipt.backup_dir, receipt.backup_id!, blobRoots, manifest);
+		const restorableHere = (manifest: BackupManifest) => async () => {
+			await assertBlobSnapshotRestorable(receipt.backup_dir, receipt.backup_id!, blobRoots, manifest);
+			await assertRestoreDestinationsUsable(receipt.database, receipt.database_path, manifest.blobs ? blobRoots : []);
+		};
 		let staged: { waived?: string[] } | undefined;
 		// A source this instance cannot address is refused ahead of the rollback copy it would waste. A
 		// managed manifest that cannot be read yet is left to the full resolution after the copy.
@@ -851,7 +860,7 @@ export async function runRestartAttempt(found: RestoreReceipt): Promise<boolean>
 			const early = await readBackupManifest(receipt.backup_dir, receipt.backup_id!).catch(() => null);
 			// best effort: only a refusal decides here, anything else is the full check's to report
 			const earlyCheck = () =>
-				countCheck(early!)().catch((error) => {
+				restorableHere(early!)().catch((error) => {
 					if (error instanceof ClientError) throw error;
 				});
 			if (early && (await refusedForBlobRoots(lock, receipt, earlyCheck))) return false;
@@ -890,7 +899,7 @@ export async function runRestartAttempt(found: RestoreReceipt): Promise<boolean>
 				receipt.source_database,
 				receipt.options.accept_incompatible_backup === true
 			);
-			if (await refusedForBlobRoots(lock, receipt, countCheck(source.manifest))) return false;
+			if (await refusedForBlobRoots(lock, receipt, restorableHere(source.manifest))) return false;
 		}
 		receipt = writeRestoreReceipt(lock, { ...receipt, state: 'applying' });
 		receipt = await applyProveAndCommit(lock, receipt, {
