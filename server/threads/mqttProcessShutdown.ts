@@ -39,11 +39,10 @@ export function drainMqttBeforeProcessExit(exitDeadline = Date.now() + 5500) {
 	return (shuttingDown ??= (async () => {
 		const willDeadline = Math.min(exitDeadline, Date.now() + 5000);
 		for (const closeSockets of [false, true]) {
-			// the disconnect window never takes the time the rest of the shutdown is owed
 			const deadline = closeSockets
 				? Math.min(Date.now() + getMqttDisconnectWindowMs(), exitDeadline - CLOSE_RESERVE_MS)
 				: willDeadline;
-			const answerBy = closeSockets ? Math.max(willDeadline, deadline) + 500 : willDeadline;
+			const answerBy = closeSockets ? Math.max(Date.now(), deadline) + 500 : willDeadline;
 			const remaining = Math.max(0, Math.min(exitDeadline, answerBy) - Date.now());
 			let timer: NodeJS.Timeout;
 			try {

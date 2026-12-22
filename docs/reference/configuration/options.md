@@ -136,9 +136,9 @@ The value can also be set from the environment, for example `HARPER_SET_CONFIG='
 
 When the Harper process receives SIGTERM, SIGINT (Ctrl+C) or SIGQUIT, it shuts down in order instead of exiting at once. These are the signals [`harper stop`](../cli/commands.md#harper-stop), `docker stop`, Kubernetes and systemd send.
 
-1. Harper stops accepting new connections.
+1. MQTT clients are disconnected, over [`mqtt.shutdownDisconnectWindow`](../mqtt/configuration.md#mqttshutdowndisconnectwindow), after their [last wills](../mqtt/overview.md#last-will) are published. HTTP is still served meanwhile. Then Harper stops accepting new connections.
 2. Requests already in flight get a few seconds to finish (see the first note below).
-3. WebSocket connections close with code `1001` as soon as no request is in flight on any thread (or up to 0.25 seconds after the listener's own 5-second close timeout if another thread has not finished), because a request can be waiting on a replication peer's acknowledgement over one of them. With `http2` enabled on a listener, an open HTTP/2 session or WebSocket there delays this by up to 5 seconds. Under Bun, they are not closed this way, and a client that is behind in reading from the uWS HTTP server may see the connection drop instead. MQTT clients are disconnected earlier, when shutdown starts, over [`mqtt.shutdownDisconnectWindow`](../mqtt/configuration.md#mqttshutdowndisconnectwindow).
+3. WebSocket connections close with code `1001` as soon as no request is in flight on any thread (or up to 0.25 seconds after the listener's own 5-second close timeout if another thread has not finished), because a request can be waiting on a replication peer's acknowledgement over one of them. With `http2` enabled on a listener, an open HTTP/2 session or WebSocket there delays this by up to 5 seconds. Under Bun, they are not closed this way, and a client that is behind in reading from the uWS HTTP server may see the connection drop instead.
 4. Component scopes close. Their [`'close'` listeners](../components/plugin-api.md#cleanup-on-shutdown) run once requests in flight have had a few seconds to finish.
 5. The process exits with code `0`.
 

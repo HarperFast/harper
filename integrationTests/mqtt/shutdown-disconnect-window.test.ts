@@ -57,7 +57,6 @@ async function connect(...args: Parameters<typeof openClient>): Promise<Client> 
 	return client;
 }
 
-/** MQTT 5 and 3.1.1 clients; the first watches the topic the last one's will is published to. */
 async function connectFleet(ctx: ContextWithHarper): Promise<Client[]> {
 	const will = { topic: 'WillTopic/fleet', payload: Buffer.from('{"value":1}'), qos: 1, retain: false };
 	const fleet = await Promise.all(
@@ -75,6 +74,18 @@ async function connectFleet(ctx: ContextWithHarper): Promise<Client[]> {
 	return fleet;
 }
 
+function assertWillAndNotices(fleet: Client[]) {
+	const first = Math.min(...fleet.map(({ closedAt }) => closedAt!));
+	const willAt = received(fleet[0], 'publish')?.at;
+	// two sockets, so the client can see them a little out of order
+	ok(willAt <= first + 20, 'the will reaches its subscriber before the first close');
+	for (const { packets, protocolVersion } of fleet)
+		deepStrictEqual(
+			packets.filter(({ cmd }) => cmd === 'disconnect').map(({ reasonCode }) => reasonCode),
+			protocolVersion === 5 ? [SERVER_SHUTTING_DOWN] : []
+		);
+}
+
 function assertSpread(fleet: Client[]) {
 	const closes = fleet.map(({ closedAt }) => closedAt!).sort((a, b) => a - b);
 	const [first] = closes;
@@ -87,13 +98,6 @@ function assertSpread(fleet: Client[]) {
 	ok(span <= WINDOW_MS + 1000, `the closes took ${Math.round(span)} ms`);
 	const inOneTick = Math.max(...closes.map((at) => closes.filter((other) => other >= at && other < at + 100).length));
 	ok(inOneTick <= CLIENTS / 2, `${inOneTick} of ${CLIENTS} clients were closed within 100 ms`);
-	const willAt = received(fleet[0], 'publish')?.at;
-	ok(willAt <= first, 'the will reaches its subscriber before the first close');
-	for (const { packets, protocolVersion } of fleet)
-		deepStrictEqual(
-			packets.filter(({ cmd }) => cmd === 'disconnect').map(({ reasonCode }) => reasonCode),
-			protocolVersion === 5 ? [SERVER_SHUTTING_DOWN] : []
-		);
 }
 
 suite('MQTT disconnect window on a worker restart', { skip: skipSuite }, (ctx: ContextWithHarper) => {
@@ -101,6 +105,7 @@ suite('MQTT disconnect window on a worker restart', { skip: skipSuite }, (ctx: C
 		setupHarperWithFixture(ctx, FIXTURE_PATH, {
 			config: {
 				threads: { count: 1 },
+				analytics: { aggregatePeriod: 1 },
 				mqtt: { requireAuthentication: false, shutdownDisconnectWindow: WINDOW_MS },
 			},
 			env: {},
@@ -110,15 +115,11 @@ suite('MQTT disconnect window on a worker restart', { skip: skipSuite }, (ctx: C
 
 	async function shutdownDisconnects(since: number): Promise<number> {
 		const rows = await sendOperation(ctx.harper, {
-			operation: 'search_by_conditions',
-			database: 'system',
-			table: 'hdb_raw_analytics',
-			conditions: [{ search_attribute: 'id', search_type: 'between', search_value: [since, Date.now() + 60_000] }],
+			operation: 'get_analytics',
+			metric: 'mqtt-disconnect',
+			start_time: since,
 		});
-		return rows
-			.flatMap((row: any) => row.metrics ?? [])
-			.filter((entry: any) => entry.metric === 'mqtt-disconnect' && entry.path === 'shutdown')
-			.reduce((total: number, entry: any) => total + entry.count, 0);
+		return rows.filter((row: any) => row.path === 'shutdown').reduce((total: number, row: any) => total + row.count, 0);
 	}
 
 	test('spreads the closes and counts each client as a shutdown disconnect', async () => {
@@ -127,6 +128,7 @@ suite('MQTT disconnect window on a worker restart', { skip: skipSuite }, (ctx: C
 		await sendOperation(ctx.harper, { operation: 'restart_service', service: 'http_workers' });
 		ok(await waitFor(() => fleet.every(({ closedAt }) => closedAt), 60_000), 'the restart left a client connected');
 		assertSpread(fleet);
+		assertWillAndNotices(fleet);
 		ok(await waitFor(async () => (await shutdownDisconnects(since)) >= CLIENTS, 15_000, 250), 'missing disconnects');
 		strictEqual(await shutdownDisconnects(since), CLIENTS);
 	});
@@ -170,7 +172,10 @@ suite('MQTT disconnect window on a process stop', { skip: skipSuite }, (ctx: Con
 		ok(perSixth.filter((count) => count > 0).length >= 4, `closes per sixth of the window: ${perSixth}`);
 		ok(Math.max(...perSixth) <= CLIENTS / 2, `closes per sixth of the window: ${perSixth}`);
 		ok(closes.at(-1)! <= 5000 + WINDOW_MS + 1000, `the last close came ${Math.round(closes.at(-1)!)} ms in`);
+		assertWillAndNotices(fleet);
 		const [code, signal] = await exited;
 		deepStrictEqual({ code, signal }, { code: 0, signal: null });
+		// a shutdown cut off at the timeout exits 0 too
+		ok(performance.now() - signalledAt < 20_000, 'the shutdown ran into threads.shutdownTimeout');
 	});
 });

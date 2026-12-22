@@ -640,10 +640,9 @@ async function prepareShutdownWills(
 	};
 }
 
-/**
- * Closes each accepted connection at a random time in its own equal share of `mqtt.shutdownDisconnectWindow`, so
- * their clients do not all reconnect at once.
- */
+/** Behind schedule by more than this, the closes left are spread over the time left instead of catching up at once. */
+const DISCONNECT_LAG_LIMIT_MS = 50;
+/** Each accepted connection closes at a random time in its own equal share of the window. */
 async function closeLiveConnections(deadlineMs: number, signal: AbortSignal | undefined, workerRestart: boolean) {
 	const disconnectPacket = generate({ cmd: 'disconnect', reasonCode: SERVER_SHUTTING_DOWN } as any, {
 		protocolVersion: 5,
@@ -651,13 +650,15 @@ async function closeLiveConnections(deadlineMs: number, signal: AbortSignal | un
 	// a socket that never completed a CONNECT must not be able to hold the worker open
 	for (const connection of liveConnections)
 		if (!connection.session || connection.closing) closeForShutdown(connection, disconnectPacket);
-	const windowMs = Math.max(0, Math.min(getMqttDisconnectWindowMs(), deadlineMs - Date.now()));
+	const windowMs = signal?.aborted ? 0 : Math.max(0, Math.min(getMqttDisconnectWindowMs(), deadlineMs - Date.now()));
 	if (workerRestart && windowMs > 0 && liveConnections.size > 0) extendShutdownDeadline(Date.now() + windowMs);
 	let shareStart = performance.now();
 	const windowEnd = shareStart + windowMs;
 	for (const connection of liveConnections) {
+		const now = performance.now();
+		if (now - shareStart > DISCONNECT_LAG_LIMIT_MS) shareStart = Math.min(now, windowEnd);
 		const share = (windowEnd - shareStart) / liveConnections.size;
-		const wait = shareStart + Math.random() * share - performance.now();
+		const wait = shareStart + Math.random() * share - now;
 		shareStart += share;
 		// a share can be shorter than a timer's millisecond; the connections already due then close in this turn
 		if (wait > 0 && !signal?.aborted) await delay(wait, undefined, { signal }).catch(() => {});
@@ -1072,6 +1073,8 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 		parser = undefined;
 		numberOfConnections--;
 		liveConnections.delete(connection);
+		// nothing is left for a shutdown to wait on
+		if (draining && liveConnections.size === 0) endDisconnectWindow.abort();
 		recordConnectionEnd(connection, closeCauseOf(socket) ?? MQTT_REASON.CONNECTION_LOST);
 		if (!disconnected) {
 			disconnected = true;

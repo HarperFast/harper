@@ -1,7 +1,3 @@
-/**
- * harper#5208: a stopping worker closes its accepted MQTT connections across `mqtt.shutdownDisconnectWindow`, never
- * past the deadline its shutdown gives it, and closes what is left at once when that deadline is pulled in.
- */
 'use strict';
 
 const testUtils = require('../testUtils.js');
@@ -27,7 +23,7 @@ const setWindow = (ms) => env.setProperty(CONFIG_PARAMS.MQTT_SHUTDOWNDISCONNECTW
 
 describe('MQTT disconnect window at shutdown', function () {
 	this.timeout(30_000);
-	let listener, closes, turn, turnTimer;
+	let listener, closes, turn, turnTimer, onClose;
 
 	before(() => {
 		// settings already present, so no process-wide shutdown drain is registered
@@ -46,6 +42,7 @@ describe('MQTT disconnect window at shutdown', function () {
 	});
 	afterEach(() => {
 		clearInterval(turnTimer);
+		onClose = undefined;
 		mqtt.resetShutdownDrainForTests();
 		setWindow(undefined);
 	});
@@ -59,6 +56,7 @@ describe('MQTT disconnect window at shutdown', function () {
 			send: (message) => ws.sent.push(message),
 			close: () => {
 				closes.push({ ws, at: performance.now(), turn });
+				onClose?.();
 				ws.leave();
 			},
 			terminate: () => ws.leave(),
@@ -105,7 +103,7 @@ describe('MQTT disconnect window at shutdown', function () {
 		assert.strictEqual(new Set(closes.map(({ ws }) => ws)).size, count);
 		closes.forEach(({ at }, index) => {
 			const earliest = (index * windowMs) / count;
-			// a timer can fire up to a millisecond early
+			// a timer can fire a little early
 			assert.ok(at - started >= earliest - 2, `close ${index} came ${at - started} ms in, before ${earliest} ms`);
 		});
 		assert.ok(new Set(closes.map((close) => close.turn)).size >= 5, 'the closes landed in a few bursts');
@@ -131,6 +129,31 @@ describe('MQTT disconnect window at shutdown', function () {
 			closes.some(({ at }, index) => index > 0 && at - closes[index - 1].at < 0.5),
 			'connections due within one timer tick close together'
 		);
+	});
+
+	it('spreads what is left again after the event loop stalls, instead of closing it at once', async () => {
+		await connectMany(40);
+		setWindow(1000);
+		let stallEnd;
+		onClose = () => {
+			if (stallEnd) return;
+			stallEnd = performance.now() + 300;
+			while (performance.now() < stallEnd);
+		};
+		await mqtt.disconnectClientsForShutdown(Date.now() + 10_000);
+		// a schedule that caught up would close the 12 connections due during the stall here
+		const together = closes.filter(({ at }) => at >= stallEnd && at < stallEnd + 5).length;
+		assert.ok(together < 6, `${together} connections closed as the stall ended`);
+	});
+
+	it('does not wait for a client that has already left', async () => {
+		const only = await connect('window-only');
+		setWindow(60_000);
+		const started = performance.now();
+		const draining = mqtt.disconnectClientsForShutdown(Date.now() + 60_000);
+		setTimeout(only.leave, 20);
+		await draining;
+		assert.ok(performance.now() - started < 10_000);
 	});
 
 	it('ends the window at the deadline it is given', async () => {
@@ -194,16 +217,22 @@ describe('MQTT disconnect window at shutdown', function () {
 		const accepted = await connect('window-accepted');
 		setWindow(60_000);
 		const stop = new AbortController();
-		const draining = mqtt.disconnectClientsForShutdown(Date.now() + 60_000, stop.signal);
-		assert.ok(await waitFor(() => closes.length > 0));
-		assert.deepStrictEqual(
-			closes.map(({ ws }) => ws),
-			[pending]
-		);
-		accepted.receive({ cmd: 'pingreq' });
-		assert.ok(await waitFor(() => packetsSentTo(accepted).some(({ cmd }) => cmd === 'pingresp')));
-		stop.abort();
-		await draining;
+		const { random } = Math;
+		Math.random = () => 0.5; // the accepted connection's turn comes 30 seconds in
+		try {
+			const draining = mqtt.disconnectClientsForShutdown(Date.now() + 60_000, stop.signal);
+			assert.ok(await waitFor(() => closes.length > 0));
+			assert.deepStrictEqual(
+				closes.map(({ ws }) => ws),
+				[pending]
+			);
+			accepted.receive({ cmd: 'pingreq' });
+			assert.ok(await waitFor(() => packetsSentTo(accepted).some(({ cmd }) => cmd === 'pingresp')));
+			stop.abort();
+			await draining;
+		} finally {
+			Math.random = random;
+		}
 	});
 });
 
@@ -233,5 +262,17 @@ describe("a process stop's MQTT phases", () => {
 		const [wills, disconnects] = await phaseDeadlines(8000, 5000);
 		closeTo(wills, 5000);
 		assert.strictEqual(disconnects, 2000);
+	});
+
+	it('waits for a worker that never answers only until the window ends', async () => {
+		setWindow(100);
+		registerMqttProcessDrain(
+			async () => {},
+			() => new Promise(() => {})
+		);
+		const started = performance.now();
+		await drainMqttBeforeProcessExit(Date.now() + 8000);
+		const waited = performance.now() - started;
+		assert.ok(waited >= 500 && waited < 3000, `waited ${waited} ms`);
 	});
 });

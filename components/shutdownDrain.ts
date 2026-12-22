@@ -45,7 +45,6 @@ export function getShutdownDrainCeilingMs(): number {
 
 const DEFAULT_MQTT_DISCONNECT_WINDOW_MS = 2000;
 
-/** `mqtt.shutdownDisconnectWindow`: how long a stopping worker spreads its MQTT disconnects over. */
 export function getMqttDisconnectWindowMs(): number {
 	return configuredMs(CONFIG_PARAMS.MQTT_SHUTDOWNDISCONNECTWINDOW, DEFAULT_MQTT_DISCONNECT_WINDOW_MS);
 }
