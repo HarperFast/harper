@@ -1343,31 +1343,38 @@ describe('bounded history readers', function () {
 		}
 
 		for (const selection of ['record', 'table', 'operation']) {
-			it(`reads linear frames for 200 local patches on a non-zero own node id (${selection})`, async function () {
-				if (lmdb) this.skip();
-				const ownNodeId = 7;
-				const { T, db } = newTableWithOwnNodeId(ownNodeId);
-				await T.put({ id: 'a', n: 0, name: 'start' });
-				for (let i = 1; i <= 200; i++) await T.patch('a', { n: i });
-				assert(
-					entries(T).every((entry) => entry.nodeId === ownNodeId),
-					'precondition: every local write carries the non-zero own node id'
-				);
-				const counter = meter(T);
-				try {
-					const { history, visits, newer } = await readHistoryWithMemoMetrics(() => listHistory(T, db, selection));
-					assert.strictEqual(history.length, 201);
-					assert.deepStrictEqual(
-						history.map((entry) => entry.value.n),
-						Array.from({ length: 201 }, (_, i) => i)
+			for (const ownNodeId of [0, 7]) {
+				it(`reads linear frames for 200 local patches on own node id ${ownNodeId} (${selection})`, async function () {
+					if (lmdb) this.skip();
+					const { T, db } =
+						ownNodeId === 0
+							? (() => {
+									const db = `${database}_own_${ownNodeId}_${++sequence}`;
+									return { T: newTable({ database: db }), db };
+								})()
+							: newTableWithOwnNodeId(ownNodeId);
+					await T.put({ id: 'a', n: 0, name: 'start' });
+					for (let i = 1; i <= 200; i++) await T.patch('a', { n: i });
+					assert(
+						entries(T).every((entry) => entry.nodeId === ownNodeId),
+						'precondition: every local write carries the expected own node id'
 					);
-					assert(newer <= 200, `${newer} reverse hops for 200 patches`);
-					assert(visits < 200 * 5, `${visits} frame reads for 200 patches`);
-					assert(counter.reads < 200 * 10, `${counter.reads} audit reads for 200 patches`);
-				} finally {
-					counter.close();
-				}
-			});
+					const counter = meter(T);
+					try {
+						const { history, visits, newer } = await readHistoryWithMemoMetrics(() => listHistory(T, db, selection));
+						assert.strictEqual(history.length, 201);
+						assert.deepStrictEqual(
+							history.map((entry) => entry.value.n),
+							Array.from({ length: 201 }, (_, i) => i)
+						);
+						assert(newer <= 200, `${newer} reverse hops for 200 patches`);
+						assert(visits < 200 * 5, `${visits} frame reads for 200 patches`);
+						assert(counter.reads < 200 * 10, `${counter.reads} audit reads for 200 patches`);
+					} finally {
+						counter.close();
+					}
+				});
+			}
 
 			it(`reads linear frames for 200 replicated patches from one origin (${selection})`, async function () {
 				if (lmdb) this.skip();
