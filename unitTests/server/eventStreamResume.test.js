@@ -28,6 +28,7 @@ const { CONFIG_PARAMS } = require('#src/utility/hdbTerms');
 const { Headers } = require('#src/server/serverHelpers/Headers');
 const { setEventStreamCheckpointIntervalForTests } = require('#src/server/serverHelpers/eventStreamResume');
 const { IterableEventQueue } = require('#src/resources/IterableEventQueue');
+const { aheadOfClockForTests } = require('#src/resources/Table');
 const { EVENT_STREAM_CURSOR, tableEventSerializer } = require('#src/server/serverHelpers/eventStreamIds');
 require('#src/server/serverHelpers/serverUtilities');
 
@@ -1009,6 +1010,21 @@ describe('Table event stream resume (harper#515)', function () {
 			await waitFor(() => ids.every((id) => stream.frameOf(id)));
 			const withheld = ids.filter((id) => !SCALAR_ID.test(stream.frameOf(id).id ?? ''));
 			assert.deepStrictEqual(withheld, [], 'a key minted in the current millisecond is not ahead of the clock');
+		});
+
+		it('samples the clock once for a key less than a millisecond ahead of it, however many streams ask', () => {
+			let minted = 0;
+			let clock;
+			// a clock a quarter of a millisecond short of the key, which a sample moves by an ulp
+			const rootStore = { getMonotonicTimestamp: () => (minted++, (clock = Math.max(clock + 1e-9, base))) };
+			const base = Date.now() + 0.25;
+			clock = base;
+			const key = base + 0.25;
+			let ahead = 0;
+			for (let stream = 0; stream < 20; stream++) if (aheadOfClockForTests(rootStore, key)) ahead++;
+			assert.strictEqual(ahead, 20);
+			// a new wall-clock millisecond takes a new sample
+			assert.ok(minted <= 2, `minted ${minted} times for 20 streams`);
 		});
 
 		it("gives a write from a node whose clock runs behind this one's its log key as the id", async () => {

@@ -1441,18 +1441,25 @@ function markKeysAheadOfClock(subscription: any, rootStore: any) {
 // a key passes as below the clock only once a sample has reached it. One sample serves every subscriber of the
 // database until a key passes it: a local key minted since takes one more, a key past both the wall clock's current
 // millisecond and the sample takes at most one per millisecond.
-const clockSamples = new WeakMap<object, { sample: number; at: number }>();
+const clockSamples = new WeakMap<object, { sample: number; at: number; aheadKey: number }>();
+export function aheadOfClockForTests(rootStore: any, key: number): boolean {
+	return aheadOfClock(rootStore, key);
+}
 function aheadOfClock(rootStore: any, key: number): boolean {
 	const taken = clockSamples.get(rootStore);
 	if (taken && key <= taken.sample) return false;
 	const now = Date.now();
-	if (taken && taken.at === now && key >= Math.max(now, Math.floor(taken.sample)) + 1) return true;
+	// a key already found ahead in this millisecond: a fresh sample would move the clock by an ulp, not past it
+	if (taken && taken.at === now && (key === taken.aheadKey || key >= Math.max(now, Math.floor(taken.sample)) + 1))
+		return true;
 	const sample = rootStore.getMonotonicTimestamp();
+	const ahead = key > sample;
 	if (taken) {
 		taken.sample = sample;
 		taken.at = now;
-	} else clockSamples.set(rootStore, { sample, at: now });
-	return key > sample;
+		if (ahead) taken.aheadKey = key;
+	} else clockSamples.set(rootStore, { sample, at: now, aheadKey: ahead ? key : NaN });
+	return ahead;
 }
 
 // The wrapper a subscription keeps holds only these two arguments; a closure in subscribe() would hold its scope.
