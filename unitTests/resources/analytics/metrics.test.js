@@ -46,7 +46,6 @@ describe('native metrics', () => {
 					'assert.ok(writer.metricsArmedForTests());',
 					"writer.scrapeMetrics('prometheus', () => true);",
 					'assert.ok(writer.metricsArmedForTests());',
-					// exits 1 unless the header below is read and matches
 					'process.exitCode = 1;',
 					"const row = { metric: 'served', count: 1, total: Number.MAX_VALUE };",
 					'writer.addAnalyticsReport({ threadId: 3, metrics: [row] });',

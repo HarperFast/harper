@@ -181,7 +181,7 @@ On the operations path, only the internal dispatch argument and ITC envelope sel
 cannot select it.
 The accumulator is an `onAnalyticsReport` listener, so it is offered each new report once, including a period that straddles activation.
 `Metrics.report` folds a whole report before the listener call returns, as the history fold does, so a scrape
-never lags stored analytics; only the admission limits below refuse rows. It keeps no queue and no copy of the rows.
+never lags stored analytics; only validation and the admission limits below skip samples. It keeps no queue and no copy of the rows.
 `storeCollectedMetric` adds the main thread's own measurements. A cycle's period rows reach `storeMetric`
 directly, because their reports already reached the accumulator or predate the first scrape. A sampled row adds the
 worker's scale-4 bucket counts, regrouped by `coarsenBuckets` into powers of four, which holds them exactly.

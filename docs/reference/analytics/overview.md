@@ -26,7 +26,7 @@ Choose a format with the HTTP `Accept` header.
 | `application/openmetrics-text; version=1.0.0` | OpenMetrics, ending in `# EOF`. This is the default. |
 | `text/plain; version=0.0.4`                   | Prometheus text                                      |
 
-The first scrape starts the running totals, whether it is authorized on the operations server or arrives on the [metrics listener](#scraping-without-credentials). A `HEAD /metrics` on the operations server counts as a scrape; one on the metrics listener does not. Harper includes each report received after that point, within the series limits in [Names and labels](#names-and-labels).
+The first scrape starts the running totals, whether it is authorized on the operations server or arrives on the [metrics listener](#scraping-without-credentials). A `HEAD /metrics` on the operations server counts as a scrape; one on the metrics listener does not. Harper includes each report received after that point, apart from samples it skips as invalid or past the series limits in [Names and labels](#names-and-labels).
 The first reporting window can include earlier activity, especially for process and database counters. Use the first reading as a baseline.
 Every collector sees the same totals. Scrapes never clear them. A worker restart keeps them, and a process restart clears them.
 Use `rate()` or `increase()` for changes between scrapes. `harper_process_start_time_seconds` gives the process start time in Unix seconds.
@@ -97,7 +97,7 @@ An overflow gauge shows the highest reading among grouped identities in the late
 
 Full-text indexes can report at different times. For full-text overflow, Harper uses the latest peak each worker reported for live indexes. A smaller sample can hide a higher reading from another index. Closing one index cannot tell Harper whether all the others closed, so the last peak can remain after they all close. A new live sample replaces it. Disabling full-text telemetry or stopping the worker clears it.
 
-Each report is added to the totals as it arrives, so a scrape reflects every report received before it, within the limits above.
+Each report is added to the totals as it arrives, so a scrape reflects every report received before it, apart from the samples skipped as described here.
 An addition that would make a running sum infinite increments `harper_metrics_dropped_total` and leaves the previous value in place. Stored analytics are unaffected.
 
 ### Units

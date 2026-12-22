@@ -487,7 +487,6 @@ export class Metrics {
 		return !count ? 0 : point.threads === 'mean' ? result / count : result;
 	}
 
-	/** Folds one thread's report before it returns, so the next scrape reflects all of it. */
 	report(threadId: number, rows: Metric[], exited: (id: number) => boolean): void {
 		const gauges = new Map<Point, number>();
 		let updates: Map<Point, number> | undefined;
