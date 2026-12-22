@@ -464,7 +464,7 @@ function normalizeExpr(node: AlaSqlNode | null | undefined): ExprNode {
 			if (right.kind === 'literal' && typeof right.value === 'number') {
 				return { kind: 'literal', value: op === '-' ? 0 - right.value : 0 + right.value, sqlType: 'number' };
 			}
-			throw new EngineUnsupportedError(`unary ${op} on non-numeric literal is not supported`, node);
+			throw new EngineUnsupportedError(`unary ${op} is supported only on a numeric literal`, node);
 		}
 		switch (op) {
 			case '=':

@@ -145,6 +145,8 @@ export function bindSelect(stmt: SelectNode): BoundSelect {
 		}
 	}
 
+	assertNoSelectAliasInClauses(stmt, scope);
+
 	if (qualified) {
 		// Resolve every column reference to a canonical alias, in place.
 		resolveColumnsInSelect(stmt, scope);
@@ -220,6 +222,84 @@ function pickDefaultDatabase(databases: Record<string, Record<string, unknown>>,
 		);
 	}
 	return matches[0];
+}
+
+// ---------------------------------------------------------------------------
+// Select-alias guard for ORDER BY and HAVING
+// ---------------------------------------------------------------------------
+
+// v2 evaluates HAVING and Sort before Project, so any reference to a non-identity
+// SELECT alias would read undefined (or a shadowed stored column). Refuse so `auto`
+// falls back to legacy, which resolves those aliases.
+function assertNoSelectAliasInClauses(stmt: SelectNode, scope: BoundTable[]): void {
+	if (!stmt.having && (!stmt.orderBy || stmt.orderBy.length === 0)) return;
+	const singleTable = scope.length === 1 ? scope[0] : undefined;
+	const aliases = new Set<string>();
+	for (const p of stmt.projections) {
+		if (!p.alias) continue;
+		const isIdentity =
+			singleTable != null &&
+			p.expr.kind === 'column' &&
+			p.expr.name === p.alias &&
+			(p.expr.table == null || p.expr.table === singleTable.table || p.expr.table === singleTable.effectiveAlias);
+		if (!isIdentity) aliases.add(p.alias);
+	}
+	if (aliases.size === 0) return;
+	if (stmt.having && referencesSelectAlias(stmt.having, aliases, scope)) {
+		throw new EngineUnsupportedError('HAVING referencing a SELECT alias is not supported');
+	}
+	if (stmt.orderBy) {
+		for (const o of stmt.orderBy) {
+			if (referencesSelectAlias(o.expr, aliases, scope)) {
+				throw new EngineUnsupportedError('ORDER BY referencing a SELECT alias is not supported');
+			}
+		}
+	}
+}
+
+function referencesSelectAlias(expr: ExprNode, aliases: ReadonlySet<string>, scope: BoundTable[]): boolean {
+	switch (expr.kind) {
+		case 'column': {
+			if (!aliases.has(expr.name)) return false;
+			if (!expr.table) return true;
+			const target = resolveQualifier(expr.table, scope);
+			return target != null && !target.attributes.some((a) => a.name === expr.name);
+		}
+		case 'binop':
+			return referencesSelectAlias(expr.left, aliases, scope) || referencesSelectAlias(expr.right, aliases, scope);
+		case 'logical':
+			return expr.args.some((a) => referencesSelectAlias(a, aliases, scope));
+		case 'in':
+			return (
+				referencesSelectAlias(expr.expr, aliases, scope) ||
+				(Array.isArray(expr.list) && expr.list.some((e) => referencesSelectAlias(e, aliases, scope)))
+			);
+		case 'between':
+			return (
+				referencesSelectAlias(expr.expr, aliases, scope) ||
+				referencesSelectAlias(expr.low, aliases, scope) ||
+				referencesSelectAlias(expr.high, aliases, scope)
+			);
+		case 'like':
+			return referencesSelectAlias(expr.expr, aliases, scope) || referencesSelectAlias(expr.pattern, aliases, scope);
+		case 'isNull':
+			return referencesSelectAlias(expr.expr, aliases, scope);
+		case 'funcCall':
+			return expr.args.some((a) => referencesSelectAlias(a, aliases, scope));
+		case 'aggCall':
+			return expr.arg.kind !== 'star' && referencesSelectAlias(expr.arg, aliases, scope);
+		case 'case':
+			return (
+				expr.cases.some(
+					(c) => referencesSelectAlias(c.when, aliases, scope) || referencesSelectAlias(c.then, aliases, scope)
+				) ||
+				(expr.else != null && referencesSelectAlias(expr.else, aliases, scope))
+			);
+		case 'cast':
+			return referencesSelectAlias(expr.expr, aliases, scope);
+		default:
+			return false;
+	}
 }
 
 // ---------------------------------------------------------------------------

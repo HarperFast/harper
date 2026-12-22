@@ -12,6 +12,8 @@ const { normalizeStatement } = require('#src/sqlEngine/parser/normalizer');
 const { registerStandardFunctions } = require('#src/sqlEngine/functions/standard');
 const { registerAggregateFunctions } = require('#src/sqlEngine/functions/aggregates');
 const { EngineUnsupportedError } = require('#src/sqlEngine/errors');
+const configUtils = require('#src/config/configUtils');
+const { CONFIG_PARAMS } = require('#src/utility/hdbTerms');
 
 const normalize = (variant, sql) => normalizeStatement(parseSql(sql).statements[0], variant);
 
@@ -98,10 +100,12 @@ describe('sqlEngine signed numeric literals end-to-end', function () {
 		},
 	];
 
-	let T, originalEngine;
+	let T, originalEngine, originalAllowFullScan;
 
 	before(() => {
 		originalEngine = process.env.HARPER_SQL_ENGINE;
+		originalAllowFullScan = configUtils.getConfigValue(CONFIG_PARAMS.SQL_ALLOWFULLSCAN);
+		configUtils.updateConfigObject(CONFIG_PARAMS.SQL_ALLOWFULLSCAN, false);
 		setupTestDBPath();
 		setMainIsWorker(true);
 		T = table({
@@ -125,6 +129,7 @@ describe('sqlEngine signed numeric literals end-to-end', function () {
 	after(async () => {
 		if (originalEngine === undefined) delete process.env.HARPER_SQL_ENGINE;
 		else process.env.HARPER_SQL_ENGINE = originalEngine;
+		configUtils.updateConfigObject(CONFIG_PARAMS.SQL_ALLOWFULLSCAN, originalAllowFullScan);
 		await T?.dropTable();
 	});
 
@@ -204,7 +209,6 @@ describe('sqlEngine signed numeric literals end-to-end', function () {
 					}
 				}
 
-				// Drive each indexed column directly (no `cat = 'a'` driver) to prove signed bounds push into index scans.
 				for (const [pred, expected] of [
 					['iIdx = -5', [2]],
 					['iIdx < -5', [1]],
@@ -348,6 +352,42 @@ describe('sqlEngine signed numeric literals end-to-end', function () {
 			const autoRows = await sql(query, 'auto');
 			assert.deepStrictEqual(ids(autoRows), [2]);
 			assert.deepStrictEqual(ids(autoRows), ids(legacyRows));
+		});
+	});
+
+	describe('ORDER BY and HAVING referencing a SELECT alias fall back to legacy', () => {
+		before(reseed);
+
+		for (const query of [
+			`SELECT id, i AS s FROM ${TABLE} WHERE cat = 'a' AND i IS NOT NULL ORDER BY s * -1 LIMIT 2`,
+			`SELECT id, i * -1 AS neg FROM ${TABLE} WHERE cat = 'a' AND i IS NOT NULL ORDER BY neg LIMIT 2`,
+			`SELECT id, i * -1 AS i FROM ${TABLE} WHERE cat = 'a' AND i IS NOT NULL ORDER BY i LIMIT 2`,
+			`SELECT t.id, t.i AS s FROM ${TABLE} AS t WHERE t.cat = 'a' AND t.i IS NOT NULL ORDER BY t.s * -1 LIMIT 2`,
+			`SELECT cat, COUNT(*) AS c FROM ${TABLE} WHERE cat = 'a' GROUP BY cat HAVING c > -1`,
+			`SELECT cat, COUNT(*) AS c FROM ${TABLE} WHERE cat = 'a' GROUP BY cat ORDER BY c DESC`,
+		]) {
+			it(`falls back to legacy under auto and refuses under new: ${query}`, async () => {
+				await assert.rejects(() => sql(query, 'new'), /unsupported query/);
+				const legacyRows = await sql(query, 'legacy');
+				const autoRows = await sql(query, 'auto');
+				assert.deepStrictEqual(autoRows, legacyRows);
+			});
+		}
+
+		it('keeps identity aliases and qualified real columns on v2', async () => {
+			const identity = await sql(`SELECT id, i AS i FROM ${TABLE} WHERE cat = 'a' AND i > -6 ORDER BY i ASC`, 'new');
+			assert.deepStrictEqual(
+				identity.map((r) => r.id),
+				[2, 3, 4, 5]
+			);
+			const qualified = await sql(
+				`SELECT t.id, t.label AS i FROM ${TABLE} AS t WHERE t.cat = 'a' AND t.i > -6 ORDER BY t.i ASC`,
+				'new'
+			);
+			assert.deepStrictEqual(
+				qualified.map((r) => r.id),
+				[2, 3, 4, 5]
+			);
 		});
 	});
 });
