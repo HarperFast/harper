@@ -310,6 +310,7 @@ for (const engine of ['rocksdb', 'lmdb']) {
 		let ssePlain;
 		let wsLong;
 		let wsPlain;
+		let wsShort;
 		let baseNow;
 		let plainFutureExp;
 		let plainShortExp;
@@ -356,19 +357,13 @@ for (const engine of ['rocksdb', 'lmdb']) {
 			};
 
 			const dataRootDirPrefix = join(parentTmp, 'harper-integration-test-');
-			const [dataRootDirA, dataRootDirB] = await Promise.all([mkdtemp(dataRootDirPrefix), mkdtemp(dataRootDirPrefix)]);
-			nodeCtxA = { name: ctx.name, harper: { hostname: hostnameA, dataRootDir: dataRootDirA } };
-			nodeCtxB = { name: ctx.name, harper: { hostname: hostnameB, dataRootDir: dataRootDirB } };
-			await Promise.all([
-				cp(FIXTURE_DIR, join(dataRootDirA, 'components', 'expiration-replication'), {
+			nodeCtxA = { name: ctx.name, harper: { hostname: hostnameA, dataRootDir: await mkdtemp(dataRootDirPrefix) } };
+			nodeCtxB = { name: ctx.name, harper: { hostname: hostnameB, dataRootDir: await mkdtemp(dataRootDirPrefix) } };
+			for (const { harper } of [nodeCtxA, nodeCtxB])
+				await cp(FIXTURE_DIR, join(harper.dataRootDir, 'components', 'expiration-replication'), {
 					recursive: true,
 					dereference: true,
-				}),
-				cp(FIXTURE_DIR, join(dataRootDirB, 'components', 'expiration-replication'), {
-					recursive: true,
-					dereference: true,
-				}),
-			]);
+				});
 
 			await Promise.all([
 				startHarper(nodeCtxA, { config: configA, env: envA }),
@@ -699,6 +694,7 @@ for (const engine of ['rocksdb', 'lmdb']) {
 			ssePlain?.close();
 			wsLong?.close();
 			wsPlain?.close();
+			wsShort?.close();
 			if (nodeCtxB) await teardownHarper(nodeCtxB).catch(() => {});
 			if (nodeCtxA) await teardownHarper(nodeCtxA).catch(() => {});
 			if (faultDir) await rm(faultDir, { recursive: true, force: true }).catch(() => {});
@@ -957,8 +953,13 @@ for (const engine of ['rocksdb', 'lmdb']) {
 
 		test('T5: expiresAt -1 on @table(expiration) has no expiry on the peer after live replication', async () => {
 			// short-live-default lives about 3 s, so a poll of the store could miss it
-			const wsShort = openWsSubscriber(nodeB, '/ShortTtlMedia/');
+			wsShort = openWsSubscriber(nodeB, '/ShortTtlMedia/');
 			await withDeadline(wsShort.connected, 'the ShortTtlMedia subscriber on Node B to connect');
+			await waitForCondition(() => wsShort.model.has('short-immortal-copy'), {
+				timeoutMs: 10_000,
+				pollMs: 100,
+				description: `the ShortTtlMedia subscription to start (${engine})`,
+			});
 			await writeRec(nodeA.httpURL, {
 				table: 'ShortTtlMedia',
 				id: 'short-immortal-live',
@@ -997,7 +998,8 @@ for (const engine of ['rocksdb', 'lmdb']) {
 					return a.present && b.present && c;
 				},
 				{ timeoutMs: 15_000, pollMs: 200, description: `Live replication of immortal & control records (${engine})` }
-			).finally(() => wsShort.close());
+			);
+			wsShort.close();
 
 			await waitForCondition(
 				async (signal) => {
