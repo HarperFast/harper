@@ -23,6 +23,8 @@ const {
 	WORD_DURABLE_CEILING,
 	WORD_WRITE_FENCE,
 	WORD_UNRESUMABLE,
+	WORD_RELOAD_RESERVED,
+	WORD_RELOAD_COMMITTED,
 	certifyOriginFloor,
 	claimLocalKey,
 	freshLocalKey,
@@ -146,6 +148,8 @@ describe('origin-closed timestamp floor (harper-pro#922)', function () {
 			WORD_DURABLE_CEILING,
 			WORD_WRITE_FENCE,
 			WORD_UNRESUMABLE,
+			WORD_RELOAD_RESERVED,
+			WORD_RELOAD_COMMITTED,
 		];
 		assert.strictEqual(new Set(headerWords).size, headerWords.length, 'header word indices must be distinct');
 		for (const word of headerWords) {

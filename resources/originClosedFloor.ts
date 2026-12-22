@@ -43,7 +43,11 @@ const FENCE_INDEX = WORD_WRITE_FENCE * 2;
 // At or below this key no resume position is issued: the highest reload marker's, or the sample the process's
 // first open took of a log that already held entries. 0 until that open decides.
 export const WORD_UNRESUMABLE = 8;
-export const HEADER_WORDS = 9;
+// The highest key a reload marker reserved: unlike `WORD_UNRESUMABLE`, never a clock sample.
+export const WORD_RELOAD_RESERVED = 9;
+// The highest key of a reload marker whose own transaction has committed.
+export const WORD_RELOAD_COMMITTED = 10;
+export const HEADER_WORDS = 11;
 const THREAD_WORDS_OFFSET = HEADER_WORDS;
 const BOUND_WORDS_OFFSET = HEADER_WORDS + SLOTS;
 const BUFFER_BYTES = (HEADER_WORDS + SLOTS + SLOTS * BOUND_STRIDE) * 8;
@@ -617,7 +621,30 @@ export function seedUnresumableThrough(rootStore: RocksDatabase, holdsEntries: b
 
 export function raiseUnresumableThrough(rootStore: RocksDatabase, key: number | undefined): void {
 	if (typeof rootStore?.getUserSharedBuffer !== 'function' || !isValidFloor(key)) return;
-	storeMax(registryFor(rootStore).words, WORD_UNRESUMABLE, key);
+	const words = registryFor(rootStore).words;
+	storeMax(words, WORD_RELOAD_RESERVED, key);
+	storeMax(words, WORD_UNRESUMABLE, key);
+}
+
+export function noteReloadCommitted(rootStore: RocksDatabase, key: number | undefined): void {
+	if (typeof rootStore?.getUserSharedBuffer !== 'function' || !isValidFloor(key)) return;
+	storeMax(registryFor(rootStore).words, WORD_RELOAD_COMMITTED, key);
+}
+
+/**
+ * Whether a reload marker may not have reached a subscription that sampled `unresumableThrough` as `sampled`: one
+ * raised the word since, or the highest one reserved has not been seen to commit and no published floor is above it
+ * (a floor is published only once nothing can append below it).
+ */
+export function reloadMayBeOnItsWay(rootStore: RocksDatabase, sampled: number): boolean {
+	if (typeof rootStore?.getUserSharedBuffer !== 'function') return false;
+	const words = registryFor(rootStore).words;
+	if (fromBits(Atomics.load(words, WORD_UNRESUMABLE)) > sampled) return true;
+	const reserved = fromBits(Atomics.load(words, WORD_RELOAD_RESERVED));
+	return (
+		reserved > fromBits(Atomics.load(words, WORD_RELOAD_COMMITTED)) &&
+		!(fromBits(Atomics.load(words, WORD_PUBLISHED)) > reserved)
+	);
 }
 
 export function unresumableThrough(rootStore: RocksDatabase): number {

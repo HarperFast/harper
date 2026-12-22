@@ -917,12 +917,53 @@ describe('Table event stream resume (harper#515)', function () {
 			await T.put('a', { value: 'a' });
 			await waitFor(() => stream.frameOf('a'));
 			const local = stream.lastEventId;
-			// what a copy's marker does when it reserves its key, before it is appended
 			raiseUnresumableThrough(T.auditStore.rootStore, T.primaryStore.rootStore.getMonotonicTimestamp());
 			await T.put('b', { value: 'b' });
 			await waitFor(() => stream.frameOf('b'));
 			assert.strictEqual(stream.frameOf('b').id, undefined, 'the marker is keyed below it');
 			assert.strictEqual(stream.lastEventId, local);
+		});
+
+		it('gives no id on a stream opened while a reload marker has reserved its key, until a floor passes it', async () => {
+			const T = tableInOwnDatabase();
+			const url = served(T);
+			await T.put('a', { value: 'a' });
+			raiseUnresumableThrough(T.auditStore.rootStore, T.primaryStore.rootStore.getMonotonicTimestamp());
+			const stream = await connect(request, url);
+			await T.put('b', { value: 'b' });
+			await waitFor(() => stream.frameOf('b'));
+			assert.strictEqual(stream.frameOf('b').id, undefined, 'the marker can still be appended below it');
+			await sleep(2);
+			certify(T);
+			await T.put('c', { value: 'c' });
+			await waitFor(() => stream.frameOf('c'));
+			assert.match(stream.frameOf('c').id ?? '', SCALAR_ID);
+		});
+
+		it('samples the clock about once per millisecond for a write ahead of it, not once per stream', async () => {
+			const T = tableInOwnDatabase();
+			const url = served(T);
+			const streams = [];
+			for (let i = 0; i < 20; i++) streams.push(await connect(request, url));
+			const rootStore = T.primaryStore.rootStore;
+			const mint = rootStore.getMonotonicTimestamp;
+			let minted = 0;
+			Object.defineProperty(rootStore, 'getMonotonicTimestamp', {
+				configurable: true,
+				value() {
+					minted++;
+					return mint.call(this);
+				},
+			});
+			const startedAt = Date.now();
+			try {
+				await applyFromPeer(T, 'skew-ahead-fan-out', 'peer', 60_000);
+				await waitFor(() => streams.every((stream) => stream.frameOf('peer')));
+			} finally {
+				delete rootStore.getMonotonicTimestamp;
+			}
+			assert.ok(streams.every((stream) => stream.frameOf('peer').id === undefined));
+			assert.ok(minted <= Date.now() - startedAt + 2, `minted ${minted} times for ${streams.length} streams`);
 		});
 
 		it("gives a write from a node whose clock runs behind this one's its log key as the id", async () => {
