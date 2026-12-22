@@ -270,38 +270,36 @@ export async function writeCopyBounds(
 	let changed = false;
 	if (rootStore instanceof RocksDatabase) {
 		let committed = false;
-		const commit = async () => {
-			const { row, removals, fenceRow, passRow } = plan();
-			if (row || removals.length > 0 || fenceRow || passRow) {
-				const transaction = new RocksTransaction(dbisDb.store);
-				try {
-					if (row) dbisDb.putSync(rowKey, row, { transaction });
-					if (fenceRow) dbisDb.putSync(fenceKey, fenceRow, { transaction });
-					if (passRow) dbisDb.putSync(passKey, passRow, { transaction });
-					for (const key of removals) dbisDb.removeSync(key, { transaction });
-					await commitTrackedRocksTransaction(transaction, dbisDb, rootStore);
-					committed = true;
-				} catch (error) {
-					// a staged or rejected transaction stays open and would pin a snapshot
+		// the pass row is one for the database, so passes beginning from two peers write it in turn
+		const write = () =>
+			dbisDb.withLock([COPY_BOUND_KEY, peerId], async () => {
+				const { row, removals, fenceRow, passRow } = plan();
+				if (row || removals.length > 0 || fenceRow || passRow) {
+					const transaction = new RocksTransaction(dbisDb.store);
 					try {
-						transaction.abort();
-					} catch {}
-					throw error;
+						if (row) dbisDb.putSync(rowKey, row, { transaction });
+						if (fenceRow) dbisDb.putSync(fenceKey, fenceRow, { transaction });
+						if (passRow) dbisDb.putSync(passKey, passRow, { transaction });
+						for (const key of removals) dbisDb.removeSync(key, { transaction });
+						await commitTrackedRocksTransaction(transaction, dbisDb, rootStore);
+						committed = true;
+					} catch (error) {
+						// a staged or rejected transaction stays open and would pin a snapshot
+						try {
+							transaction.abort();
+						} catch {}
+						throw error;
+					}
+					changed = true;
 				}
-				changed = true;
-			}
-			// copied rows are applied once this resolves and must not outlast the fence that refuses their gap or the
-			// pass row that tells a snapshot from before them apart; one an earlier write committed and failed to
-			// sync is synced here
-			if ((fence !== undefined || begins !== undefined) && typeof rootStore.syncWal === 'function')
-				await rootStore.syncWal();
-		};
+				// copied rows are applied once this resolves and must not outlast the fence that refuses their gap, or the
+				// pass row that tells a snapshot taken before them apart; one an earlier write committed and failed to
+				// sync is synced here
+				if ((fence !== undefined || begins !== undefined) && typeof rootStore.syncWal === 'function')
+					await rootStore.syncWal();
+			});
 		try {
-			// the pass row is one for the database, so passes beginning from two peers write it in turn
-			await dbisDb.withLock(
-				[COPY_BOUND_KEY, peerId],
-				begins === undefined ? commit : () => dbisDb.withLock(passKey, commit)
-			);
+			await (begins === undefined ? write() : dbisDb.withLock(passKey, write));
 		} catch (error) {
 			// a commit whose sync then failed is still visible, so its readers recheck
 			if (committed) Atomics.add(epoch, 0, 1);
