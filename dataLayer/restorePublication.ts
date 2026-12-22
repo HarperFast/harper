@@ -18,7 +18,11 @@ import { databaseRoots, resetDatabases } from '../resources/databases.ts';
 import { acquireMembershipFence, assertNoReplicationPeers } from '../server/replicationMembership.ts';
 import { JobCompletion } from '../server/jobs/deferredJobCompletion.ts';
 import { pinBackup, readBackupPin, unpinBackup, type BackupPin } from './backupRepository.ts';
-import { assertBlobSnapshotRestorable, assertEngineOnlyRestoreAllowed } from './blobBackup.ts';
+import {
+	assertBlobSnapshotRestorable,
+	assertEngineOnlyRestoreAllowed,
+	assertRestoreDestinationsUsable,
+} from './blobBackup.ts';
 import type { BackupManifest } from './backupManifest.ts';
 import {
 	RESTORE_META_DIR,
@@ -350,6 +354,11 @@ async function resolveRestoreSource(
 		throw restoreSourceHint(error, request.sourceDatabase, request.requestedBackupId);
 	}
 	await assertBlobSnapshotRestorable(request.backupDir, selected.backupId, request.blobRoots, selected.manifest);
+	await assertRestoreDestinationsUsable(
+		request.targetDatabase,
+		request.databaseDir,
+		selected.manifest.blobs ? request.blobRoots : []
+	);
 	return selected;
 }
 

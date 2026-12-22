@@ -5,7 +5,19 @@ testUtils.preTestPrep();
 
 const assert = require('node:assert');
 const { randomBytes, randomUUID } = require('node:crypto');
-const { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } = require('node:fs');
+const {
+	existsSync,
+	lstatSync,
+	mkdirSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	renameSync,
+	rmSync,
+	symlinkSync,
+	unlinkSync,
+	writeFileSync,
+} = require('node:fs');
 const { tmpdir } = require('node:os');
 const { join, resolve } = require('node:path');
 const { writeUnsupportedTableFormat } = require('./fixtures/backupFiles.js');
@@ -797,6 +809,189 @@ describeUnlessLmdb('restore publication', function () {
 				rmSync(blobRoot, { recursive: true, force: true });
 				await restoreBackupOffline(first.name, first.backupId, target);
 			});
+		});
+	});
+
+	describe('a linked destination (harper#5613)', function () {
+		/**
+		 * Like `seededDatabase`, but nothing is flushed: the backup's records, and the live ones that differ
+		 * from it, are only in the transaction logs, as on a server that is serving normally.
+		 */
+		async function unflushedDatabase() {
+			const name = `restore_publication_${process.pid}_${++sequence}`;
+			databases.push(name);
+			const Items = table(definition(name));
+			await putWithBlob(Items, 'a', 'backed-up', randomBytes(BLOB_BYTES));
+			await Items.put({ id: 'only-in-backup', label: 'backed-up' });
+			const backedUp = await snapshot(Items);
+			const backupId = (await createBackup({ database: name })).backup_id;
+			await putWithBlob(Items, 'a', 'live', randomBytes(BLOB_BYTES));
+			await Items.delete('only-in-backup');
+			await Items.put({ id: 'only-live', label: 'live' });
+			const live = await snapshot(Items);
+			return {
+				name,
+				dir: resolveDatabasePath(name),
+				backupDir: backupDirForDatabase(name),
+				backupId,
+				backedUp,
+				live,
+				blobRoot: getBlobPathsForDatabaseName(name)[0],
+			};
+		}
+
+		/** Moves a directory beside itself and leaves a link (a junction on Windows) where it was. */
+		function linkInPlace(path) {
+			const target = `${path}-elsewhere`;
+			renameSync(path, target);
+			symlinkSync(target, path, 'junction');
+			return target;
+		}
+
+		/** Every file under a directory, with its bytes, so "left as it was" is checked byte for byte. */
+		function filesUnder(root, at = root, files = {}) {
+			for (const entry of readdirSync(at, { withFileTypes: true })) {
+				const path = join(at, entry.name);
+				if (entry.isDirectory()) filesUnder(root, path, files);
+				else files[path.slice(root.length)] = readFileSync(path).toString('base64');
+			}
+			return files;
+		}
+
+		function restoreAs(route, fixture, options = {}) {
+			if (route === 'online') return requestRestore(fixture.name, { backup_id: fixture.backupId, ...options });
+			return closeDatabase(fixture.name).then(() =>
+				restoreBackupOffline(fixture.name, fixture.backupId, undefined, options.allow_engine_only)
+			);
+		}
+
+		function assertNothingClaimed(fixture) {
+			assert.strictEqual(checkRestoreState(fixture.dir), 'clear', 'no marker: nothing was replaced');
+			assert.strictEqual(readRestoreReceipt(fixture.dir).kind, 'absent');
+			assert.deepStrictEqual(readBackupPins(fixture.backupDir), [], 'no pin outlives the refusal');
+		}
+
+		const linkRefusal = (pattern) => (error) => {
+			assert.strictEqual(error.statusCode, 409, error.stack);
+			assert.match(error.message, pattern);
+			return true;
+		};
+
+		for (const route of ['online', 'offline']) {
+			it(`${route}: refuses a linked blob root before replacing anything, leaving the link, its blobs and the records`, async function () {
+				const fixture = await unflushedDatabase();
+				const target = linkInPlace(fixture.blobRoot);
+				const before = filesUnder(target);
+
+				await assert.rejects(restoreAs(route, fixture), (error) => {
+					assert.strictEqual(error.phase, undefined, 'refused at admission, before the database was closed');
+					return linkRefusal(/blob path .* is a symbolic link to ".*-elsewhere": the restore replaces/)(error);
+				});
+				assertNothingClaimed(fixture);
+				assert.ok(lstatSync(fixture.blobRoot).isSymbolicLink(), 'the link is still there');
+				assert.deepStrictEqual(filesUnder(target), before, 'the blobs it points to are as they were');
+				assert.deepStrictEqual(await snapshot(loadedItems(fixture.name)), fixture.live);
+			});
+
+			it(`${route}: refuses a blob root linked once the restore was admitted, in its process before the purge`, async function () {
+				const fixture = await unflushedDatabase();
+				let target;
+				// the parent's admission has passed by the time it starts the child
+				const linkFirst = replaceExport(restoreChildRunnerModule, 'runRestoreChild', (...args) => {
+					target = linkInPlace(fixture.blobRoot);
+					return runRestoreChild(...args);
+				});
+				try {
+					await assert.rejects(restoreAs(route, fixture), (error) => {
+						assert.strictEqual(error.phase, 'verify');
+						return linkRefusal(/blob path .* is a symbolic link/)(error);
+					});
+				} finally {
+					linkFirst();
+				}
+				assertNothingClaimed(fixture);
+				assert.ok(lstatSync(fixture.blobRoot).isSymbolicLink());
+				assert.deepStrictEqual(await snapshot(loadedItems(fixture.name)), fixture.live);
+				assert.ok(Object.keys(filesUnder(target)).length > 0);
+			});
+		}
+
+		it('refuses a dangling link at a blob root, as a lost volume leaves it, and restores once it is removed', async function () {
+			const fixture = await unflushedDatabase();
+			const target = linkInPlace(fixture.blobRoot);
+			rmSync(target, { recursive: true });
+
+			await assert.rejects(
+				restoreAs('offline', fixture),
+				linkRefusal(/blob path .* is a symbolic link to ".*-elsewhere", which does not exist/)
+			);
+			assertNothingClaimed(fixture);
+			assert.ok(lstatSync(fixture.blobRoot).isSymbolicLink());
+
+			unlinkSync(fixture.blobRoot);
+			await restoreAs('offline', fixture);
+			assert.deepStrictEqual(await snapshot(loadedItems(fixture.name)), fixture.backedUp);
+		});
+
+		it('refuses a link at a configured blob path the backup holds no blobs for, since the purge empties every one', async function () {
+			const fixture = await unflushedDatabase();
+			const configured = env.get(CONFIG_PARAMS.STORAGE_BLOBPATHS);
+			const firstPath = join(fixture.blobRoot, '..');
+			const secondPath = join(firstPath, '..', `second-blob-path-${process.pid}`);
+			mkdirSync(join(secondPath, fixture.name), { recursive: true });
+			linkInPlace(join(secondPath, fixture.name));
+			env.setProperty(CONFIG_PARAMS.STORAGE_BLOBPATHS, [firstPath, secondPath]);
+			try {
+				await assert.rejects(
+					restoreAs('offline', fixture),
+					linkRefusal(new RegExp(`blob path .*second-blob-path-${process.pid}.* is a symbolic link`))
+				);
+			} finally {
+				env.setProperty(CONFIG_PARAMS.STORAGE_BLOBPATHS, configured);
+				rmSync(secondPath, { recursive: true, force: true });
+				rmSync(`${secondPath}-elsewhere`, { recursive: true, force: true });
+			}
+			assertNothingClaimed(fixture);
+		});
+
+		it('restores an engine-only backup over a linked blob root, which it leaves in place', async function () {
+			const fixture = await unflushedDatabase();
+			fixture.backupId = (await createBackup({ database: fixture.name, exclude_blobs: true })).backup_id;
+			const target = linkInPlace(fixture.blobRoot);
+			const before = filesUnder(target);
+
+			await restoreAs('offline', fixture, { allow_engine_only: true });
+			assert.ok(lstatSync(fixture.blobRoot).isSymbolicLink());
+			assert.deepStrictEqual(filesUnder(target), before);
+			assert.strictEqual(checkRestoreState(fixture.dir), 'clear');
+		});
+
+		it('restores into the target of a live link at the database directory, keeping the link', async function () {
+			const fixture = await unflushedDatabase();
+			await closeDatabase(fixture.name);
+			const target = linkInPlace(fixture.dir);
+
+			await restoreAs('offline', fixture);
+			assert.ok(lstatSync(fixture.dir).isSymbolicLink());
+			assert.ok(existsSync(join(target, 'CURRENT')));
+			assert.deepStrictEqual(await snapshot(loadedItems(fixture.name)), fixture.backedUp);
+		});
+
+		it('refuses a dangling link at the database directory before marking it, where the restore failed blocked', async function () {
+			const fixture = await unflushedDatabase();
+			await closeDatabase(fixture.name);
+			const target = linkInPlace(fixture.dir);
+			const kept = `${target}-kept`;
+			renameSync(target, kept);
+
+			await assert.rejects(
+				restoreAs('offline', fixture),
+				linkRefusal(/database directory .* is a symbolic link to ".*-elsewhere", which does not exist/)
+			);
+			assertNothingClaimed(fixture);
+			unlinkSync(fixture.dir);
+			renameSync(kept, fixture.dir);
+			assert.deepStrictEqual(await snapshot(loadedItems(fixture.name)), fixture.live);
 		});
 	});
 

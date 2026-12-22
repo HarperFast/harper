@@ -336,6 +336,11 @@ engine's backup misses them; every backup operation handles them alongside (`exc
   markers are hard-linked (published blob paths are write-once), `.repair` temporaries are omitted,
   an incomplete blob becomes a PENDING (`0xfe`) marker, and one that vanished after classification an
   ERROR (`0xff`) marker, so a snapshot inode never changes as a live write finishes.
+- **A managed restore refuses a link at a blob root, live or dangling (`assertRestoreDestinationsUsable`)**,
+  at admission and in the child's verify phase, before the marker: `restoreBlobSnapshot` replaces the
+  root entry, so it would replace the link and leave its target's blobs behind. A live link at the
+  database directory is followed (the engine purges inside it); a destination resolving to no directory
+  is refused, as the engine would fail after its purge. The child checks the parent's apply paths.
 - **`get_backup`** appends the blobs under `blobs/<rootIndex>/<relpath>` through one assembly
   (`streamBackupArchive`), since `harper-backup.json` must be the first entry. It asks the binding for
   a plain tar, withholds its 1024-byte trailer (verified all-zero), appends with `tar-stream`, and

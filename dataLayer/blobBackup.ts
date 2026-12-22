@@ -1,7 +1,20 @@
 'use strict';
 
 import { existsSync } from 'node:fs';
-import { copyFile, link, mkdir, open, readdir, rename, rm, unlink, writeFile } from 'node:fs/promises';
+import {
+	copyFile,
+	link,
+	lstat,
+	mkdir,
+	open,
+	readdir,
+	readlink,
+	rename,
+	rm,
+	stat,
+	unlink,
+	writeFile,
+} from 'node:fs/promises';
 import { dirname, join, relative } from 'node:path';
 import { ClientError } from '../utility/errors/hdbError.ts';
 import type { BackupManifest } from './backupManifest.ts';
@@ -415,6 +428,7 @@ export async function restoreBlobSnapshot(
 	// defense in depth: the restore flow pre-checks before the engine restore, but re-validate here
 	// so this function never mis-addresses blobs regardless of caller
 	await assertBlobSnapshotRestorable(backupDir, backupId, blobRoots);
+	await assertBlobRootsReplaceable(databaseName, blobRoots);
 	const indexDirs = await snapshotRootIndices(snapshotDir);
 	// purge every current blob root first so nothing newer than the backup survives the restore
 	for (const root of blobRoots) {
@@ -432,6 +446,93 @@ export function nearestExistingAncestor(path: string): string {
 	let ancestor = dirname(path);
 	while (!existsSync(ancestor) && dirname(ancestor) !== ancestor) ancestor = dirname(ancestor);
 	return ancestor;
+}
+
+/**
+ * Refuses, with 409 and before a managed restore replaces anything, a destination it would mishandle
+ * (harper#5613). Pass the paths the apply step writes, and no blob roots when it leaves them in place.
+ * A live link at the database directory is followed, as the engine's purge empties it in place.
+ */
+export async function assertRestoreDestinationsUsable(
+	databaseName: string,
+	databaseDir: string,
+	blobRoots: string[]
+): Promise<void> {
+	const entry = await lstatIfPresent(databaseDir);
+	if (entry?.isSymbolicLink()) {
+		if (!(await resolvesToDirectory(databaseDir))) {
+			throw new ClientError(
+				`Cannot restore database '${databaseName}' while its database directory ${databaseDir} is a symbolic link${await describeLink(databaseDir)}: the restore would remove the database's files and then fail to write the backup's. Restore what the link points to, or remove the link, then retry`,
+				409
+			);
+		}
+	} else if (!entry) {
+		await assertCreatableBelow(databaseName, databaseDir, 'database directory');
+	}
+	await assertBlobRootsReplaceable(databaseName, blobRoots);
+}
+
+/**
+ * The purge removes each root entry and the copy creates a directory in its place, so a link there,
+ * live or dangling, would leave its target's blobs behind and put the restored ones beside it.
+ */
+async function assertBlobRootsReplaceable(databaseName: string, blobRoots: string[]): Promise<void> {
+	for (const root of blobRoots) {
+		const entry = await lstatIfPresent(root);
+		if (entry?.isSymbolicLink()) {
+			throw new ClientError(
+				`Cannot restore database '${databaseName}' while its blob path ${root} is a symbolic link${await describeLink(root)}: the restore replaces each blob path's directory, which would replace the link rather than what it points to, leaving the old blobs there and the restored ones beside the link. Replace the link with the directory itself, or remove a link whose target is gone, then retry`,
+				409
+			);
+		}
+		if (!entry) await assertCreatableBelow(databaseName, root, 'blob path');
+	}
+}
+
+/** An absent destination is created below its nearest existing entry, which must resolve to a directory. */
+async function assertCreatableBelow(databaseName: string, path: string, role: string): Promise<void> {
+	let ancestor = dirname(path);
+	while (!(await lstatIfPresent(ancestor)) && dirname(ancestor) !== ancestor) ancestor = dirname(ancestor);
+	if (await resolvesToDirectory(ancestor)) return;
+	const linked = (await lstatIfPresent(ancestor))?.isSymbolicLink();
+	throw new ClientError(
+		`Cannot restore database '${databaseName}' while ${ancestor}, where its ${role} ${path} would be created, is ${linked ? `a symbolic link${await describeLink(ancestor)}` : 'not a directory'}: the restore would fail after it began replacing the database. Restore what it points to, or correct storage.path or storage.blobPaths, then retry`,
+		409
+	);
+}
+
+async function lstatIfPresent(path: string) {
+	try {
+		return await lstat(path);
+	} catch (error) {
+		if (error.code === 'ENOENT' || error.code === 'ENOTDIR') return undefined;
+		throw error;
+	}
+}
+
+async function resolvesToDirectory(path: string): Promise<boolean> {
+	try {
+		return (await stat(path)).isDirectory();
+	} catch (error) {
+		if (error.code === 'ENOENT' || error.code === 'ENOTDIR' || error.code === 'ELOOP') return false;
+		throw error;
+	}
+}
+
+async function describeLink(path: string): Promise<string> {
+	let described: string;
+	try {
+		described = ` to ${JSON.stringify(await readlink(path))}`;
+	} catch {
+		// only the description is lost (a link removed since); the lstat decided the refusal
+		return '';
+	}
+	try {
+		await stat(path);
+		return described;
+	} catch (error) {
+		return error.code === 'ENOENT' ? `${described}, which does not exist` : described;
+	}
 }
 
 /**
