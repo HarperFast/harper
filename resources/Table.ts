@@ -4186,8 +4186,7 @@ export function makeTable(options): TableResourceClass {
 										nodeState.fullCoverage = covers;
 										qualifiersChanged = true;
 									}
-									// the start this certificate's own request proved. A row ever marked partial, or cleared, has been
-									// asked for from somewhere else since
+									// a row ever marked partial, or cleared, has been asked for from somewhere else since
 									if (
 										covers &&
 										typeof originGeneration === 'string' &&

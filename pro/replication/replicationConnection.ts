@@ -3891,11 +3891,7 @@ type SnapshotJoinRoute = {
 	moved: boolean;
 };
 
-/**
- * The route to the source of this node's snapshot join, while its row holds no floor state and the copy mark the
- * join wrote is current. Undefined once a certificate or a copy has written the row, when a build without the mark
- * rewrote it, or when the stamp is of another join.
- */
+/** The route to the source of this node's snapshot join, while its row is still the floorless one the join wrote. */
 export function snapshotJoinRoute(
 	joined: SnapshotJoin | undefined,
 	thisNodeName: string,

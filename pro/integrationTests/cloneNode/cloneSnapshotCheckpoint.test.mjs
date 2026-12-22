@@ -1,11 +1,8 @@
 /**
- * A node that joined from the leader's snapshot serves subscription checkpoints on the socket it joined on.
- *
- * The snapshot gives the clone the leader's log whole below the join floor, but no certified start for its route
- * from the leader. The clone's first request asks from that floor, and the leader's first certificate must then
- * certify the route from there: otherwise the clone issues no `harper-checkpoint` and refuses every token with 410
- * until some later reconnect. Nothing here restarts the clone or drops its link, and a reconnect could only certify
- * from a later floor, so the stored start being exactly the join position shows which socket earned it.
+ * The snapshot gives a clone the leader's log whole below the join floor, but no certified start for its route from
+ * the leader. The clone's first request asks from that floor, and the leader's first certificate must then certify
+ * the route from there: otherwise the clone issues no `harper-checkpoint` and refuses every token with 410 until a
+ * later reconnect resumes from a later floor. Nothing here restarts the clone or drops its link.
  *
  *   npm run pro:test:integration -- pro/integrationTests/cloneNode/cloneSnapshotCheckpoint.test.mjs
  */
@@ -135,7 +132,7 @@ const checkpointAfter = (stream, id) => {
 	return frames.slice(from).find((frame) => frame.event === 'harper-checkpoint' && frame.id)?.id;
 };
 
-suite('Clone Node - a snapshot join serves checkpoints on the socket it joined on', { timeout: 900_000 }, (ctx) => {
+suite('Clone Node - a snapshot join serves checkpoints without a reconnect', { timeout: 900_000 }, (ctx) => {
 	before(async () => {
 		const leaderCtx = { name: ctx.name, harper: { hostname: await getNextAvailableLoopbackAddress() } };
 		await startHarper(leaderCtx, {

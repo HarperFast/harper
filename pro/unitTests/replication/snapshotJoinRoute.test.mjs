@@ -1,9 +1,4 @@
-/**
- * A node that joined from a snapshot of its leader holds the leader's log whole below the join floor, but its
- * route row names no generation, floor or start. The socket whose first request asks from that untouched position
- * is certified from it by the leader's own level-2 certificate, in the row write that stores the certificate.
- * The receiver cases drive the real `replicateOverWS` over a fake socket into core's `updateRecordedSequenceId`.
- */
+// The receiver cases drive the real `replicateOverWS` over a fake socket into core's `updateRecordedSequenceId`.
 import assert from 'node:assert';
 import { EventEmitter } from 'node:events';
 import { decode, encode, pack } from 'msgpackr';
@@ -465,6 +460,31 @@ describe('A snapshot join certifies its route from the source', function () {
 		const floor = Date.now() - 1000;
 		await joined.certify(socket, floor + 500, [floor, GENERATION, true]);
 		assert.strictEqual(node().closedFloor, floor);
+		assert.strictEqual(node().certifiedFrom, undefined);
+	});
+
+	it('stores no start from a certificate still queued when the socket stopped carrying every table', async () => {
+		const joined = await join('queued_then_narrowed');
+		const { socket, connection, database, node } = joined;
+		await joined.request();
+		const subscription = databaseSubscriptions.get(database);
+		const send = subscription.send;
+		const queued = [];
+		subscription.send = function (event) {
+			if (event.type === 'end_txn' && event.onCommit && queued.length === 0) return void queued.push(event);
+			return send.call(this, event);
+		};
+		const floor = Date.now() - 1000;
+		try {
+			socket.emit('message', encode([SEQUENCE_ID_UPDATE, floor + 500, { [PEER]: [floor, GENERATION, true] }]));
+			await until(() => queued.length === 1, 'the certificate to be queued');
+		} finally {
+			subscription.send = send;
+		}
+		connection.exclusionOrigins = [];
+		send.call(subscription, queued[0]);
+		await until(() => node()?.closedFloor === floor, 'the queued certificate to commit');
+		assert.strictEqual(node().fullCoverage, true, 'premise: the certificate was full coverage when it arrived');
 		assert.strictEqual(node().certifiedFrom, undefined);
 	});
 
