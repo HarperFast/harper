@@ -426,6 +426,8 @@ The CLI reports either refusal as a server that predates archive restore. `harpe
 
 `harper restore_backup database=data file=./data.tar.gz` with Harper stopped extracts, proves and publishes the archive in the same way, and reports `restored_to` as an offline restore does. It takes the same options except `on_restart` and `retain_previous`.
 
+<VersionBadge type="changed" version="v5.5.0" /> Harper does not start while such a restore runs: `harper start`, `harper run` and `harper dev` exit with an error naming the database being restored and the restore's process id, and leave the restore to finish. Start Harper once it has finished. A restore whose process has died no longer holds Harper back; the next start removes what it extracted. In the other direction, if Harper starts between the CLI finding it stopped and the restore beginning, the restore fails, saying Harper is running or starting; run it again, and it restores through the running server.
+
 #### If an archive restore is interrupted
 
 A restore that fails, or whose process dies, after it began replacing the database keeps the extracted archive with its record, and the database stays blocked. Finish it from what was extracted, with no upload, using `resume: true`, with Harper running or stopped:
