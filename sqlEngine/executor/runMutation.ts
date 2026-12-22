@@ -32,7 +32,6 @@ import type { PhysicalOp } from '../physical/op.ts';
 import { runSelect } from './runSelect.ts';
 import { compileExpr } from '../expressions/compile.ts';
 import { integerOfString } from '../expressions/numeric.ts';
-import { stringToNumber } from '../expressions/values.ts';
 import { EngineRuntimeError } from '../errors.ts';
 import { Addition } from '../../resources/tracked.ts';
 import { addValues, OPERATION_TYPES } from '../../resources/crdt.ts';
@@ -54,7 +53,8 @@ function collectTerms(
 			else if (typeof value === 'string') {
 				// a quoted integer is how a value beyond 2^53 is written exactly
 				const integer = integerOfString(value);
-				terms.push(integer === undefined ? sign * stringToNumber(value) : sign < 0 ? -integer : integer);
+				if (integer === undefined) return undefined;
+				terms.push(sign < 0 ? -integer : integer);
 			} else return undefined;
 			return 0;
 		}
@@ -353,7 +353,8 @@ export async function runUpdate(bound: BoundUpdate, ctx: SqlEngineContext): Prom
 		const type = table.attributes?.find((attribute) => attribute.name === assignments.column)?.type;
 		if (type && !OPERATION_TYPES.has(type)) continue;
 		const delta = terms.reduce<number>((sum, term) => sum + Number(term), 0);
-		if (operandAccepted(delta, type)) assignments.delta = delta;
+		// a quoted term adds atomically to a BigInt only: a number's result is written as evaluated, so validated
+		if (terms.every((term) => typeof term === 'number') && operandAccepted(delta, type)) assignments.delta = delta;
 		if (terms.every((term) => typeof term === 'bigint' || Number.isInteger(term))) {
 			assignments.bigintDelta = terms.reduce<bigint>((sum, term) => sum + BigInt(term), 0n);
 		}
