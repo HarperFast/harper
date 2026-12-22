@@ -108,7 +108,11 @@ describe('a string-path prefix subscription reads one scope on every path', () =
 		const { T } = await populated();
 		const id = 'a/'.repeat(600);
 		await T.put(id + 'x', { value: 'deep' });
-		assert.deepStrictEqual(await collect(T, { id, isCollection: true }, [id + 'x']), [id + 'x']);
+		// its first element spans two of the levels
+		const array = ['a/a', ...Array(598).fill('a'), 'y'];
+		await T.put(array, { value: 'deep array' });
+		const expected = [id + 'x', path(array)];
+		assert.deepStrictEqual(sorted(await collect(T, { id, isCollection: true }, expected)), sorted(expected));
 	});
 
 	async function collect(T, request, expected, act) {

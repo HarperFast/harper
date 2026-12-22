@@ -617,7 +617,6 @@ export function routeByIdPattern(subscription: unknown, pattern: string): boolea
 export function subscriptionScopeLevel(subscriptionKey: unknown, recordId: Id): number {
 	const key = keyArrayToString(recordId);
 	if (key === subscriptionKey) return 0;
-	// a key with no '/' levels steps straight to the root
 	if (typeof key !== 'string') return subscriptionKey === null ? 1 : -1;
 	let from: number;
 	if (subscriptionKey === null) {

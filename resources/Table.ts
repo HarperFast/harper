@@ -18871,7 +18871,6 @@ function collectionScope(thisId: Id, onlyChildren: boolean): ((id: Id) => boolea
 	if (thisId == null && !onlyChildren) return;
 	const scopeKey = keyArrayToString(thisId);
 	if (thisId == null || (typeof scopeKey === 'string' && scopeKey.endsWith('/'))) {
-		// onlyChildren takes a direct child (level 1), as live routing decides
 		return (id) => {
 			const level = subscriptionScopeLevel(scopeKey, id);
 			return level === 0 || (level > 0 && (!onlyChildren || level === 1));
@@ -18924,16 +18923,20 @@ function collectionScanRanges(thisId: Id): Array<{ start: any; end: any }> {
 // each range is a seek, mostly empty: past this many (about six plain levels), the splits are bounded by two elements
 const MAX_SCAN_RANGES = 64;
 const MAX_SPLIT_LEVELS = Math.log2(MAX_SCAN_RANGES);
-// past this many levels, an array range is bounded by its first element alone
 const MAX_PAIR_LEVELS = 32;
-/** The ranges of every array under the prefix, by its first element and the level that follows it */
+/** Every array under the prefix, by its first element and the level that follows it */
 function pairRanges(levels: string[]): Array<{ start: any; end: any }> {
-	const prefix = levels.join('/');
-	const ranges: Array<{ start: any; end: any }> = [{ start: prefix + '/', end: prefix + '0' }];
 	if (levels.length > MAX_PAIR_LEVELS) {
-		for (const first of joinedAs(levels[0])) ranges.push({ start: [first], end: [first, MAXIMUM_KEY] });
+		// a first element that is, or starts, the first level
+		const ranges: Array<{ start: any; end: any }> = joinedAs(levels[0]).map((first) => ({
+			start: [first],
+			end: [first, MAXIMUM_KEY],
+		}));
+		ranges.push({ start: levels[0] + '/', end: levels[0] + '0' });
 		return ranges;
 	}
+	const prefix = levels.join('/');
+	const ranges: Array<{ start: any; end: any }> = [{ start: prefix + '/', end: prefix + '0' }];
 	for (let to = 1; to <= levels.length; to++) {
 		for (const first of joinedAs(levels.slice(0, to).join('/'))) {
 			if (to === levels.length) {
@@ -18952,7 +18955,6 @@ function pairRanges(levels: string[]): Array<{ start: any; end: any }> {
 	}
 	return ranges;
 }
-/** The key elements keyArrayToString writes as `level` */
 function joinedAs(level: string): unknown[] {
 	const elements: unknown[] = [level];
 	if (level === '') elements.push(null);
