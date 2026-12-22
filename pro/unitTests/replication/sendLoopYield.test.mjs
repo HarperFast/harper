@@ -15,6 +15,11 @@ const waitStart = source.indexOf('if (ws._socket.writableNeedDrain)', skipEnd);
 const waitEnd = source.indexOf('const sendQueuedData =', waitStart);
 assert(skipStart >= 0 && skipEnd > skipStart && waitStart > skipEnd && waitEnd > waitStart);
 const skip = source.slice(skipStart, skipEnd);
+// the skip timer, armed by every skip and by a pass end that moved the walked key
+const armStart = source.indexOf('const armSkippedSequenceUpdate = () => {');
+const armEnd = source.indexOf('};', source.indexOf('SKIPPED_MESSAGE_SEQUENCE_UPDATE_DELAY).unref();', armStart)) + 2;
+assert(armStart >= 0 && armEnd > armStart);
+const arm = source.slice(armStart, armEnd);
 const wait = source.slice(waitStart, waitEnd).replace(/};\s*$/, '');
 const realPerformanceNow = performance.now.bind(performance);
 
@@ -59,7 +64,7 @@ function createSender() {
 		updateBackPressureRatio() {},
 	};
 	const senders = runInNewContext(
-		`${skip}\nfunction sendRecord() { ${wait} }\n({ sendRecord, skipAuditRecord })`,
+		`${arm}\n${skip}\nfunction sendRecord() { ${wait} }\n({ sendRecord, skipAuditRecord, armSkippedSequenceUpdate })`,
 		state
 	);
 	return { ...senders, state, sent, ws, socket };
@@ -219,6 +224,14 @@ describe('replication sender yield budget on the main-thread fallback', function
 		sender.skipAuditRecord('table');
 		await clock.tickAsync(300);
 		assert.deepEqual(sender.sent, []);
+	});
+
+	it('reports a walked key a pass end moved, even with no skip left to arm the timer (harper#4819)', async () => {
+		// the last skip's timer already fired, before the pass ended and promoted what it read
+		sender.state.walkedCursor.walked = 1000;
+		sender.armSkippedSequenceUpdate();
+		await clock.tickAsync(300);
+		assert.deepEqual(sender.sent, [[sender.state.SEQUENCE_ID_UPDATE, 1000]]);
 	});
 
 	it('counts each skip by reason and reports skipped writes made on this node (harper#4819)', () => {

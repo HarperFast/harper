@@ -2411,7 +2411,11 @@ export async function startOnMainThread(options) {
 			nodes: [node],
 			exclusionOrigins: computeExclusionOrigins(database),
 		};
-		if (proxied) request.assignment = ++nextAssignment;
+		if (proxied) {
+			request.assignment = ++nextAssignment;
+			// the worker marks its subscription, so the relay keeps its own writes off it (harper#4819)
+			request.failover = true;
+		}
 		const outcome = dispatchSubscriptionRequest({ worker }, request, replicationPool, true, subscribeToNode);
 		recordProxyWorker(node, outcome, worker);
 		if (proxied) {

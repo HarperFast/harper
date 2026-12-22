@@ -133,46 +133,24 @@ export function dropOwnOriginExclusion(
 }
 
 /**
- * Whether a subscription asks for this node's own data rather than relaying another member's, as a failover proxy
- * does: it names this node, or only names with no address of their own apart from this node's, as a stale name has.
+ * Whether a subscription is a failover proxy's: a peer that lost a member subscribes to it through this node, marking
+ * the entry, and receives this node's own writes on its direct connection. Every other subscription asks for this
+ * node's own data. An older subscriber marks nothing, so its proxy gets this node's writes twice, which apply as one.
  */
-export function subscribesThisNode(
-	names: string[],
-	ownName: string | undefined,
-	urlOf: (name: string) => string | undefined,
-	ownConfiguredUrl?: string
-): boolean {
-	if (!ownName || names.includes(ownName)) return true;
-	if (names.length === 0) return false;
-	const ownHosts = [urlOf(ownName), ownConfiguredUrl].map(hostOf).filter(Boolean);
-	return names.every((name) => {
-		const url = urlOf(name);
-		return !url || ownHosts.includes(hostOf(url));
-	});
-}
-
-// compared by host and port, so a scheme or path spelled differently does not make a stale name read as a relay
-function hostOf(url: string | undefined): string | undefined {
-	if (!url) return;
-	try {
-		return new URL(url.includes('://') ? url : `wss://${url}`).host;
-	} catch {
-		return url;
-	}
+export function servesFailover(nodeSubscriptions: Array<{ failover?: boolean }>): boolean {
+	return nodeSubscriptions.some((node) => node?.failover === true);
 }
 
 /**
- * An outbound session dialed under one node's name to subscribe to another member's data: a failover proxy. The member
- * must have an address of its own, so a session whose subscription names a stale name of the dialed node is not one.
+ * The one origin a listing-only subscription names when it does not name this node: on a direct subscription that can
+ * only be this node under a name it had before (a rename), since a peer reads this node's writes from here alone.
  */
-export function servesFailoverProxy(
-	connection: { url?: string; configuredNodeName?: string; nodeSubscriptions?: Array<{ name?: string }> } | undefined,
-	urlOf: (name: string) => string | undefined
-): boolean {
-	const subscribed = connection?.nodeSubscriptions?.[0]?.name;
-	if (!connection?.configuredNodeName || !subscribed || subscribed === connection.configuredNodeName) return false;
-	const subscribedHost = hostOf(urlOf(subscribed));
-	return !!subscribedHost && subscribedHost !== hostOf(connection.url);
+export function staleNameOfThisNode<T extends { name?: string }>(
+	nodeSubscriptions: T[],
+	ownOriginRange?: T
+): T | undefined {
+	const named = nodeSubscriptions.filter((node) => node !== ownOriginRange && typeof node?.name === 'string');
+	return named.length === 1 ? named[0] : undefined;
 }
 
 /**

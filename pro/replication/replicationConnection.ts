@@ -177,8 +177,8 @@ import {
 	dropOwnOriginExclusion,
 	originSkipReason,
 	scanFailed,
-	servesFailoverProxy,
-	subscribesThisNode,
+	servesFailover,
+	staleNameOfThisNode,
 	WalkedCursor,
 	ownOriginCoverage,
 	skipCounterPosition,
@@ -209,7 +209,7 @@ import { recoveryRangeFor, settleOwnOriginReport } from './ownOriginRecovery.ts'
 import { decodeLockControlPayload } from '../../resources/recordLockCoordinator.ts';
 import { CLUSTER_RECORD_LOCKS_ENABLED } from './recordLockConfig.ts';
 import { requiresLegacyCopyVerification, verifyLegacyCopyBaseline } from './legacyCopy.ts';
-import { getThisNodeName, getThisNodeUrl } from '../../server/nodeName.ts';
+import { getThisNodeName } from '../../server/nodeName.ts';
 import { isDedicatedPoolWorker } from '../../server/threads/workerPools.ts';
 import { broadcast, onMessageByType } from '../../server/threads/manageThreads.js';
 import * as env from '../../utility/environment/environmentManager.js';
@@ -5069,11 +5069,6 @@ export function findOwnOriginRecoveryRange(
 	);
 }
 
-/** The address `hdb_nodes` holds for a node; getSync, since a get() on a cache miss is a Promise. */
-function nodeRowUrl(name: string): string | undefined {
-	return getHDBNodeTable().primaryStore.getSync(name)?.url;
-}
-
 /**
  * `timeRange` is `false` for an excluded origin, `{ startTime, endTime }` for a listed one, and `undefined` for
  * neither, which matches only under an exclusion list (a multi-log range) and only above the origin's `floor`.
@@ -5681,6 +5676,8 @@ export class NodeReplicationConnection extends EventEmitter implements PrivatePa
 	// two paths never both arm a connect() for the same drop — see forceReconnect / harper-pro#420.
 	reconnectScheduled = false;
 	nodeSubscriptions?: NodeSubscription[];
+	// set by the main thread on a failover proxy: dialed through one member for another's data (harper#4819)
+	failoverProxy = false;
 	// Main-thread-computed multi-hop exclusion set for this database (subscriptionManager's
 	// computeExclusionOrigins), carried on subscribe-to-node and refreshed by
 	// update-exclusion-origins; the session reads it when building SUBSCRIPTION_REQUEST.
@@ -6600,7 +6597,7 @@ export function replicateOverWS(
 	const excludesConnectedNode = (nodeName: string) =>
 		nodeName !== getThisNodeName() &&
 		(nodeName === remoteNodeName || nodeName === announcedRemoteNodeName) &&
-		!servesFailoverProxy(options.connection, nodeRowUrl);
+		options.connection?.failoverProxy !== true;
 	let residencyIdentityBound = false;
 	const configuredPeerName = options.connection?.tentativeNode
 		? undefined
@@ -10702,12 +10699,7 @@ export function replicateOverWS(
 						// renamed since, which the peer still subscribes to under the old name while excluding the new one
 						// (computeExclusionOrigins walks every hdb_nodes row). Honored, it skips every local write while the peer's
 						// cursor advances past them (harper#4819). A failover proxy for another member legitimately excludes it.
-						const subscribesOwnData = subscribesThisNode(
-							nodeSubscriptions.map(({ name }) => name).filter((name) => name !== remoteNodeName),
-							getThisNodeName(),
-							nodeRowUrl,
-							getThisNodeUrl()
-						);
+						const subscribesOwnData = !servesFailover(nodeSubscriptions);
 						if (subscribesOwnData && dropOwnOriginExclusion(excludedNodes, nodeSubscriptions, getThisNodeName()))
 							logger.warn?.(
 								connectionId,
@@ -10996,6 +10988,28 @@ export function replicateOverWS(
 						let currentSequenceId = Infinity; // the last sequence number in the audit log that we have processed, set this with a finite number from the subscriptions
 						let sentSequenceId; // the last sequence number we have sent
 						const walkedCursor = new WalkedCursor();
+						// Advertises what the loop has walked past, at most once per SKIPPED_MESSAGE_SEQUENCE_UPDATE_DELAY: armed by
+						// every skip, and by a pass end that moved the walked key, so a run of skips ending a pass is still reported.
+						const armSkippedSequenceUpdate = () => {
+							if (skippedMessageSequenceUpdateTimer) return;
+							skippedMessageSequenceUpdateTimer = setTimeout(() => {
+								skippedMessageSequenceUpdateTimer = undefined;
+								if (closed || wsClosed || copying || currentTransaction.txnLogKey) return;
+								// a log cut short at a corrupt frame or a failed read may have left a walked-looking key with its rest unread
+								if (walkedCursor.held || scanFailed(auditLogIterable, !!boundaryLogName) || ownLogCorruptRange) return;
+								// Only for what the loop has walked past: the peer resumes after this key, so the key of a transaction
+								// still being read would drop the rest of it on a reconnect (harper#4819).
+								const target = skippedSequenceUpdateTarget(
+									sentSequenceId,
+									walkedCursor.walked,
+									SKIPPED_MESSAGE_SEQUENCE_UPDATE_DELAY / 2
+								);
+								if (target !== undefined) {
+									if (DEBUG_MODE) logger.trace?.(connectionId, 'sending skipped sequence update', target);
+									ws.send(encode([SEQUENCE_ID_UPDATE, target]));
+								}
+							}, SKIPPED_MESSAGE_SEQUENCE_UPDATE_DELAY).unref();
+						};
 						let ownSendNodeId: number | undefined;
 						let ownOriginSkipsSinceWarn = 0;
 						let ownOriginWarnHeld: ReturnType<typeof setTimeout> | undefined;
@@ -11284,27 +11298,7 @@ export function replicateOverWS(
 								const status = getSharedStatus();
 								if (status) status[skipCounterPosition(reason)]++;
 								if (reason === 'uncovered-own-write') warnOwnOriginSkip();
-								if (!skippedMessageSequenceUpdateTimer) {
-									skippedMessageSequenceUpdateTimer = setTimeout(() => {
-										skippedMessageSequenceUpdateTimer = undefined;
-										if (closed || wsClosed || copying || currentTransaction.txnLogKey) return;
-										// a log cut short at a corrupt frame or a failed read may have left a walked-looking key with its rest unread
-										if (walkedCursor.held || scanFailed(auditLogIterable, !!boundaryLogName) || ownLogCorruptRange)
-											return;
-										// check to see if we are too far behind, but if so, send a sequence update. Only for what the loop
-										// has walked past: the peer resumes after this key, so the key of a transaction still being read
-										// would drop the rest of it on a reconnect (harper#4819).
-										const target = skippedSequenceUpdateTarget(
-											sentSequenceId,
-											walkedCursor.walked,
-											SKIPPED_MESSAGE_SEQUENCE_UPDATE_DELAY / 2
-										);
-										if (target !== undefined) {
-											if (DEBUG_MODE) logger.trace?.(connectionId, 'sending skipped sequence update', target);
-											ws.send(encode([SEQUENCE_ID_UPDATE, target]));
-										}
-									}, SKIPPED_MESSAGE_SEQUENCE_UPDATE_DELAY).unref();
-								}
+								armSkippedSequenceUpdate();
 								return yieldSendLoop();
 							}
 							if (!sentNodeIds.has(auditRecord.nodeId)) {
@@ -11663,17 +11657,32 @@ export function replicateOverWS(
 									if (subscription !== ownOriginRange) subscribedNodeName = name;
 								}
 								ownSendNodeId = getThisNodeId(auditStore);
-								if (
+								// A subscription listing only origins, none of them this node's current name, names this node by a stale
+								// one: its own writes would never be listed, so on a single-log store every one is skipped while the
+								// cursor advances. Read the one origin it names as this node (harper#4819).
+								const ownUnlisted =
 									!restrictedSendingOrigins &&
 									subscribesOwnData &&
-									ownOriginCoverage(subscribedNodeIds, ownSendNodeId, !!excludedNodes) === 'unlisted'
-								)
+									ownOriginCoverage(subscribedNodeIds, ownSendNodeId, !!excludedNodes) === 'unlisted';
+								const staleOwnName = ownUnlisted ? staleNameOfThisNode(nodeSubscriptions, ownOriginRange) : undefined;
+								if (ownUnlisted && !staleOwnName)
 									logger.warn?.(
 										connectionId,
 										`${remoteNodeName} subscribed to ${databaseName} without this node (${getThisNodeName()}) among its origins`,
 										nodeSubscriptions.map(({ name }) => name),
 										'; writes made on this node will not be sent to it on this connection'
 									);
+								if (staleOwnName) {
+									logger.warn?.(
+										connectionId,
+										`${remoteNodeName} subscribed to ${databaseName} as ${staleOwnName.name}, not this node's name (${getThisNodeName()}); sending this node's writes under it`
+									);
+									subscribedNodeIds[ownSendNodeId] = {
+										startTime: staleOwnName.startTime,
+										endTime: staleOwnName.endTime,
+									};
+									subscribedNodeName = getThisNodeName();
+								}
 								// a peer that refuses copies skips the anchor probe, so a missing anchor would reconnect forever
 								ownLogAnchor = ownLogAppendAnchor(
 									ownSubscription,
@@ -12857,13 +12866,16 @@ export function replicateOverWS(
 											if (key > auditSubscription.startTime) auditSubscription.startTime = key; // don't double send
 										}
 										if (closed || wsClosed) return;
-										// A pass that read its range to the end walked every key it read; one that stopped short walked none.
+										// A pass that read its range to the end walked every key it read; one whose scan stopped short walked
+										// none. A cut own slice is not a stop: it ends at a transaction, and the own log resumes on its own
+										// append anchor, not on this cursor (non-obvious behavior 27).
+										const walkedBefore = walkedCursor.walked;
 										walkedCursor.endPass(
 											!scanFailed(auditLogIterable, !!boundaryLogName) &&
 												!ownLogCorruptRange &&
-												!(ownLogRange && ownLogReadFailed(ownLogRange)) &&
-												!(ownLogSliced && !ownLogSlice.drained)
+												!(ownLogRange && ownLogReadFailed(ownLogRange))
 										);
+										if (walkedCursor.walked > walkedBefore) armSkippedSequenceUpdate();
 										if (
 											ownLogRange &&
 											ownLogRange === auditLogIterable &&
@@ -15764,6 +15776,8 @@ export function replicateOverWS(
 				if (asksLogAnswer && node.name === remoteNodeName) logAnswerAskedOf = nodeId;
 				return {
 					name: node.name,
+					// a failover proxy's subscription to another member's data, which excludes the relay's own writes
+					...(options.connection?.failoverProxy === true && { failover: true }),
 					replicateByDefault,
 					tables: tableSubs, // omitted or included based on flag above
 					startTime,
