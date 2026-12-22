@@ -45,6 +45,31 @@ function archiveOf(entries, { manifest = {} } = {}) {
 	return tarOf(manifest === null ? entries : [manifestEntry(manifest), ...entries]);
 }
 
+function rewriteHeader(tar, offset, edit) {
+	const block = tar.subarray(offset, offset + 512);
+	edit(block);
+	block.fill(0x20, 148, 156);
+	let sum = 0;
+	for (const byte of block) sum += byte;
+	block.write(`${sum.toString(8).padStart(6, '0')}\0 `, 148, 'latin1');
+}
+
+async function recordOf(type, name, body) {
+	const record = (await tarOf([{ name, body }])).subarray(0, -1024);
+	rewriteHeader(record, 0, (block) => block.write(type, 156, 'latin1'));
+	return record;
+}
+
+/** As {@link tarOf}, but a name over 100 bytes is carried by a GNU long-name ('L') record, as GNU tar writes it. */
+async function gnuLongNameTarOf(entries) {
+	const parts = [];
+	for (const { name, body } of entries) {
+		if (Buffer.byteLength(name) > 100) parts.push(await recordOf('L', '././@LongLink', Buffer.from(`${name}\0`)));
+		parts.push((await tarOf([{ name: name.slice(-100), body }])).subarray(0, -1024));
+	}
+	return Buffer.concat([...parts, Buffer.alloc(1024)]);
+}
+
 function listTree(root) {
 	const found = [];
 	const visit = (directory, prefix) => {
@@ -112,6 +137,13 @@ describe('archive extraction from a stream', function () {
 
 	const engine = () => plan.parts[0].staged;
 	const blobRoot = () => plan.parts[1].staged;
+
+	function restage() {
+		rmSync(root, { recursive: true, force: true });
+		root = mkdtempSync(join(tmpdir(), 'harper.unit-test.archive-extraction-'));
+		plan = planStaging(join(root, 'database', 'orders'), [join(root, 'blobs', 'orders')], mintStagingId());
+		createStagingAreas(plan);
+	}
 
 	it('writes engine files and blob trees to their parts, drops the READMEs, and hashes the bytes as received', async function () {
 		const archive = gzipSync(
@@ -334,6 +366,61 @@ describe('archive extraction from a stream', function () {
 			'precondition: it ends in zeros'
 		);
 		await assert.rejects(extract(tar.subarray(0, boundary)), /end-of-archive marker/);
+	});
+
+	for (const encoding of ['pax', 'gnu']) {
+		it(`refuses a plain tar with ${encoding} long-name entries cut after one ending in zeros, and extracts it whole`, async function () {
+			const longName = `transaction_logs/${'l'.repeat(150)}`;
+			const body = Buffer.concat([Buffer.from('cut after me'), Buffer.alloc(4000)]);
+			const entries = [
+				manifestEntry(),
+				{ name: longName, body },
+				{ name: `blobs/0/${'b'.repeat(150)}`, body: 'after' },
+			];
+			const tar = encoding === 'pax' ? await tarOf(entries) : await gnuLongNameTarOf(entries);
+			assert.ok(
+				tar.includes(encoding === 'pax' ? `path=${longName}` : '././@LongLink'),
+				'precondition: long-name records'
+			);
+			const boundary = tar.indexOf('cut after me') + Math.ceil(body.length / 512) * 512;
+			assert.ok(
+				tar.subarray(boundary - 1024, boundary).every((byte) => byte === 0),
+				'precondition: the cut ends in zeros'
+			);
+			const cut = tar.subarray(0, boundary);
+			const cutWithHalfATrailer = Buffer.concat([cut, Buffer.alloc(512)]);
+			for (const truncated of [cut, cutWithHalfATrailer]) {
+				restage();
+				await assert.rejects(extract(truncated), (error) => {
+					assert.strictEqual(error.statusCode, 400);
+					assert.match(error.message, /end-of-archive marker/);
+					return true;
+				});
+			}
+			restage();
+			const whole = await extract(tar);
+			assert.strictEqual(whole.files, 2);
+			assert.deepStrictEqual(listTree(engine()), ['transaction_logs/', longName]);
+			assert.deepStrictEqual(listTree(blobRoot()), ['b'.repeat(150)]);
+		});
+	}
+
+	it('refuses a directory entry that declares contents', async function () {
+		const tar = await archiveOf([{ name: 'transaction_logs/', type: 'directory' }]);
+		const header = tar.indexOf('transaction_logs/');
+		assert.strictEqual(header % 512, 0);
+		rewriteHeader(tar, header, (block) => block.write('00000002000\0', 124, 'latin1'));
+		await assert.rejects(extract(tar), /"transaction_logs\/" is a directory declaring 1024 bytes of contents/);
+	});
+
+	it('refuses a plain tar that ends in a pax record with zeros for contents, which no entry follows', async function () {
+		const entries = (await archiveOf([{ name: 'CURRENT', body: 'x' }])).subarray(0, -1024);
+		const tar = Buffer.concat([entries, await recordOf('x', 'PaxHeader', Buffer.alloc(1024))]);
+		assert.ok(
+			tar.subarray(-1024).every((byte) => byte === 0),
+			'precondition: it ends in two zero blocks'
+		);
+		await assert.rejects(extract(tar), /end-of-archive marker/);
 	});
 
 	it('refuses a stream that inflates past what its entries account for', async function () {

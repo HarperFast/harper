@@ -489,6 +489,22 @@ describe('level-2 certificates (harper-pro#922 items 3–4)', () => {
 		]);
 	});
 
+	it('PendingRouteState marks a log answer as answered whole, and drops the mark with the certification', () => {
+		const state = new PendingRouteState();
+		state.certifiedFrom(1, 0, 'g1', true);
+		state.certifiedFrom(2, T - 5, 'g1', true);
+		const ev1 = {};
+		state.attachTo(ev1);
+		assert.deepStrictEqual(ev1.originRouteStates, [
+			[1, 0, undefined, undefined, 'g1', undefined, true],
+			[2, T - 5, undefined, undefined, 'g1'],
+		]);
+		state.partialHistory(1, true);
+		const ev2 = {};
+		state.attachTo(ev2);
+		assert.deepStrictEqual(ev2.originRouteStates[0], [1, undefined, true, undefined, 'g1', undefined]);
+	});
+
 	it('PendingRouteState tracks pending revocations and checkpointGradeRow rejects holes, partialHistory, and revocations', () => {
 		const state = new PendingRouteState();
 		assert.strictEqual(state.hasPendingRevocation(3), false);
@@ -739,6 +755,69 @@ describe('level-2 certificates (harper-pro#922 items 3–4)', () => {
 			[1, undefined, false, undefined, 'g1'],
 			[2, undefined, true, undefined, 'g2'],
 			[2, undefined, false, undefined, 'g2'],
+		]);
+	});
+
+	it('restoreCompletedCopyPass marks the route its own origin copied whole, and clears the mark on any other copy', () => {
+		const pass = (fields) => ({
+			passId: 5,
+			startTime: T,
+			resumed: false,
+			resumedWithWidening: false,
+			seqDurableAtCopyStart: true,
+			completeReceived: true,
+			restored: false,
+			originGenerations: new Map([[1, 'g1']]),
+			routeId: 1,
+			...fields,
+		});
+		const restored = (fields) => {
+			const routeState = new PendingRouteState();
+			routeState.partialHistory(1, true, 'g1');
+			restoreCompletedCopyPass(pass(fields), 5, new Set([1]), routeState);
+			const ev = { remoteNodeIds: [1] };
+			routeState.attachTo(ev);
+			return ev.originRouteStates;
+		};
+		assert.deepStrictEqual(restored({ wholeOwnGeneration: 'g1', tailProven: 'g1' }), [
+			[1, undefined, true, undefined, 'g1'],
+			[1, undefined, false, undefined, 'g1', undefined, undefined, 'g1'],
+		]);
+		// no clean scan of the tail behind the anchor yet, or one that fell back: the copy proves nothing whole
+		for (const fields of [{ wholeOwnGeneration: 'g1' }, { wholeOwnGeneration: 'g1', tailProven: false }, {}])
+			assert.deepStrictEqual(restored(fields), [
+				[1, undefined, true, undefined, 'g1'],
+				[1, undefined, false, undefined, 'g1', undefined, undefined, false],
+			]);
+		// a copy that resumed with new tables, or over part of the tables, leaves the route partial and unmarked
+		for (const fields of [{ resumedWithWidening: true }, { fullCoverage: false }])
+			assert.deepStrictEqual(restored({ ...fields, wholeOwnGeneration: 'g1' }), [
+				[1, undefined, true, undefined, 'g1'],
+			]);
+	});
+
+	it('keeps a clearing whole-by-copy mark but drops a granting one when only safety marks are retained', () => {
+		const granting = new PendingRouteState();
+		granting.partialHistory(1, true, 'g1');
+		granting.partialHistory(1, false, 'g1');
+		granting.copiedWhole(1, 'g1');
+		granting.retainOnlySafetyMarks();
+		const ev = { remoteNodeIds: [1] };
+		granting.attachTo(ev);
+		assert.deepStrictEqual(ev.originRouteStates, [
+			[1, undefined, true, undefined, 'g1'],
+			[1, undefined, false, undefined, 'g1', undefined, undefined, undefined],
+		]);
+		const clearing = new PendingRouteState();
+		clearing.partialHistory(1, true, 'g1');
+		clearing.partialHistory(1, false, 'g1');
+		clearing.copiedWhole(1, false);
+		clearing.retainOnlySafetyMarks();
+		const cleared = { remoteNodeIds: [1] };
+		clearing.attachTo(cleared);
+		assert.deepStrictEqual(cleared.originRouteStates, [
+			[1, undefined, true, undefined, 'g1'],
+			[1, undefined, false, undefined, 'g1', undefined, undefined, false],
 		]);
 	});
 
