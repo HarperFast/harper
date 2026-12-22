@@ -186,11 +186,10 @@ export interface CopyBoundChange {
 	fence?: number;
 	/** The pass this change begins, recorded as the latest this database received (`receivedCopiesMark`). */
 	begins?: string;
-	/** The name of the node sending the pass `begins` names. */
+	/** The sender of that pass, by node name: the mark is compared on another node, where ids differ. */
 	beginsFrom?: string;
 }
 
-/** Whether `value` has the form of a `receivedCopiesMark`. */
 export function isReceivedCopiesMark(value: unknown): value is string {
 	return value === NO_COPIES_RECEIVED || (typeof value === 'string' && value.length > 1 && value[0] === '+');
 }

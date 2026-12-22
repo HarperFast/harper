@@ -969,8 +969,8 @@ export function snapshotCopiesToPresent(
 
 /**
  * Why a requester resuming from a snapshot of this node's database cannot be replayed to, or undefined: a pass this
- * node began receiving since wrote rows with no log entry. A request without a mark is not from a snapshot, or its
- * sender holds a finished copy since; nothing is read for it.
+ * node began receiving since wrote rows with no log entry. A request carries no mark once its sender has left the
+ * snapshot (`snapshotCopiesToPresent`); nothing is read for it.
  */
 export function snapshotCopyGap(
 	presented: unknown,
@@ -986,9 +986,11 @@ export function snapshotCopyGap(
 		return 'its record of the base copies it received cannot be read';
 	}
 	if (presented === current) return undefined;
-	return isReceivedCopiesMark(presented)
+	if (!isReceivedCopiesMark(presented)) return 'the requester has no record of the base copies its snapshot holds';
+	// a database replaced since the snapshot can hold no pass where the snapshot holds one
+	return current.length > 1
 		? 'this node began receiving a base copy after that snapshot was taken'
-		: 'the requester has no record of the base copies its snapshot holds';
+		: 'this node holds no record of a base copy that snapshot holds';
 }
 
 /**
@@ -15584,10 +15586,12 @@ export function replicateOverWS(
 								sequenceEntry,
 								copyCursor,
 								() => {
+									const route = `${databaseName}\0${node.name}`;
 									try {
-										return dbisDB?.getSync([BASE_COPY_COMPLETE, nodeId]) !== undefined;
+										const copied = dbisDB?.getSync([BASE_COPY_COMPLETE, nodeId]) !== undefined;
+										unreadableCopyCompletions.delete(route);
+										return copied;
 									} catch (error) {
-										const route = `${databaseName}\0${node.name}`;
 										if (!unreadableCopyCompletions.has(route)) {
 											unreadableCopyCompletions.add(route);
 											logger.warn?.(

@@ -175,8 +175,7 @@ suite(
 				`the leader did not say why it copied to the joiner: ${leaderLog.slice(-4000)}`
 			);
 			ok(leaderLog.includes(copyStartLine(joiner)), 'the leader sent the joiner a base copy');
-			// the leader has written nothing since before the snapshot, so its copy ended at an older position than
-			// the joiner's: a joiner still on its join start would be copied to again on every reconnect
+			// a joiner that was copied to is not copied to again when it reconnects
 			await killHarper(joinerCtx);
 			await startHarper(joinerCtx, {
 				config: nodeConfig(joiner.hostname),
@@ -274,12 +273,25 @@ suite(
 	(ctx) => {
 		const expected = new Map();
 		const started = [];
+		const PASS_MS = 30_000;
 
 		after(() => teardownStarted(started));
 
 		test('the leader replays to a joiner whose own copy is all it received since the snapshot', async () => {
-			const leader = await startSeededLeader(ctx, expected);
-			started.push(leader);
+			// the leader holds the first commit of the copy it receives, which lands after the pass is recorded and
+			// before the copy can finish and move the leader's log
+			const leaderCtx = {
+				name: ctx.name,
+				harper: await startSeededLeader(ctx, expected, {
+					env: {
+						HARPER_TEST_COPY_COMMIT_DELAY_ONCE_DB: DATABASE,
+						HARPER_TEST_COPY_COMMIT_DELAY_MS: PASS_MS,
+						HARPER_TEST_COPY_PASS_SETTLE_WAIT_MS: 3_000,
+					},
+				}),
+			};
+			started.push(leaderCtx);
+			const leader = leaderCtx.harper;
 			await sleep(FIRST_FLOOR_MS);
 			const mark = await logMark(leader);
 			// a forced copy stands in for a log the joiner cannot answer from, so the leader receives a base copy
@@ -289,12 +301,10 @@ suite(
 			started.push(joinerCtx);
 			await waitForAvailable(joinerCtx.harper);
 			await assertRestoredFromSnapshot(joinerCtx.harper, leader);
-			await waitForLogLine(joinerCtx.harper, copyStartLine(leader), undefined, 60_000);
-			await waitForSameRows([leader, joinerCtx.harper], expected, 'the leader and the joiner to agree');
-			await sleep(FIRST_FLOOR_MS / 2);
+			await waitForLogLine(leader, `[test] delaying first base-copy commit by ${PASS_MS}ms for db "${DATABASE}"`);
 
-			// the leader has written nothing since the snapshot, so the joiner asks from its join start once more:
-			// whichever of its first request and its copy reached the leader first, this request follows the copy
+			// the joiner's first request may have reached the leader ahead of its copy; this one follows the pass, and
+			// the leader has sent the joiner nothing that would move it off its join start
 			await killHarper(joinerCtx);
 			await startHarper(joinerCtx, {
 				config: nodeConfig(joinerCtx.harper.hostname),

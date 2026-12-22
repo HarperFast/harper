@@ -121,7 +121,8 @@ before the copy cursor is removed) and presents nothing from then on. A stamp th
 that matches nothing, until that record exists. Not covered: a pass that begins after the clone has received on the
 route, or during the copy (harper#5173, harper#5032), and a delete the source made between the snapshot and the copy,
 which a base copy does not carry (harper#4860), and a source on a build before the mark, which ignores it and replays
-(harper#5650).
+(harper#5650), and a clone put back to an earlier state of its database outside Harper after it copied rows to the
+source: its own passes are left out of its mark, so the source replays (a restore refuses a node that has peers).
 
 A node that joined this way owes no base copy to a requester holding no position for it
 (`logAnswerRefusal` in `replication/replicationConnection.ts`): it resumes that requester from just below the

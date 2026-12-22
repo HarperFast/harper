@@ -106,6 +106,11 @@ describe('A source deciding whether a snapshot it gave still holds what its log 
 			/began receiving a base copy/
 		);
 	});
+	it('owes a copy when this database records no pass and the snapshot holds one, and does not say a pass began', () => {
+		const gap = snapshotCopyGap('+pass-1', true, () => '-');
+		assert.match(gap, /holds no record of a base copy that snapshot holds/);
+		assert.doesNotMatch(gap, /began receiving/);
+	});
 	for (const malformed of [null, 0, 7, {}, ['+pass-1'], true, '', '+', 'pass-1']) {
 		it(`owes a copy to a requester presenting ${JSON.stringify(malformed)} for a mark, and says the mark is unknown`, () => {
 			assert.match(
