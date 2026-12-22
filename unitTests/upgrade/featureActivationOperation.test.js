@@ -106,7 +106,9 @@ describe('activate_features through operation dispatch', () => {
 		assert.deepStrictEqual(Object.keys(summary.featureActivation), ['runningVersion', 'rollbackVersion', 'features']);
 		assert.strictEqual(summary.featureActivation.runningVersion, packageJson.version);
 		assert.strictEqual(summary.featureActivation.rollbackVersion, PREVIOUS_MINOR);
+		// analyticsHistory is this build's own, registered by the dispatcher's import
 		assert.deepStrictEqual(statesOf(summary.featureActivation), {
+			analyticsHistory: 'held',
 			statusLive: 'held',
 			statusRestartBound: 'held',
 		});
@@ -116,7 +118,7 @@ describe('activate_features through operation dispatch', () => {
 		assert.deepStrictEqual(Object.keys(response), ['message', 'runningVersion', 'activated', 'restartRequired']);
 		assert.deepStrictEqual(
 			response.activated.map(({ name }) => name),
-			['statusLive', 'statusRestartBound']
+			['analyticsHistory', 'statusLive', 'statusRestartBound']
 		);
 		assert.deepStrictEqual(response.restartRequired, ['statusRestartBound']);
 		assert.strictEqual(liveFeature.enabled(), true);
@@ -125,6 +127,7 @@ describe('activate_features through operation dispatch', () => {
 		summary = await status.get({});
 		assert.strictEqual(summary.featureActivation.rollbackVersion, null);
 		assert.deepStrictEqual(statesOf(summary.featureActivation), {
+			analyticsHistory: 'active',
 			statusLive: 'active',
 			statusRestartBound: 'restart-pending',
 		});
@@ -137,7 +140,11 @@ describe('activate_features through operation dispatch', () => {
 		initConfig(true);
 		resetFeatureActivationForTests();
 		summary = await status.get({});
-		assert.deepStrictEqual(statesOf(summary.featureActivation), { statusLive: 'active', statusRestartBound: 'active' });
+		assert.deepStrictEqual(statesOf(summary.featureActivation), {
+			analyticsHistory: 'active',
+			statusLive: 'active',
+			statusRestartBound: 'active',
+		});
 		assert.strictEqual(summary.restartRequired, false);
 	});
 

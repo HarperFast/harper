@@ -3,12 +3,15 @@
 const assert = require('node:assert');
 const env = require('#src/utility/environment/environmentManager');
 env.initSync();
-const { table } = require('#src/resources/databases');
+const { getDatabases } = require('#src/resources/databases');
 const analytics = require('#src/resources/analytics/write');
 const { runStartup } = require('#src/utility/lifecycle');
 
 runStartup()
 	.then(async () => {
+		const recorded = [];
+		analytics.onAnalyticsReport((threadId, metrics) => recorded.push(...metrics));
+		const recordedOnce = (metric) => recorded.filter((entry) => entry.metric === metric && entry.count === 1).length;
 		if (process.argv[2] === 'worker-write') {
 			const { startWorker } = require('#src/server/threads/manageThreads');
 			analytics.setAnalyticsEnabled(false);
@@ -20,29 +23,21 @@ runStartup()
 				});
 			});
 			await analytics.flushAnalyticsForExit();
+			assert.strictEqual(recordedOnce('worker-commit-probe'), 1, 'the main thread took the worker report before exit');
 		} else if (process.argv[2] === 'write') {
 			analytics.setAnalyticsEnabled(true);
 			analytics.recordAction(true, 'final-commit-probe');
 			await analytics.flushAnalyticsForExit();
+			assert.strictEqual(recordedOnce('final-commit-probe'), 1, 'the final window reached its listeners before exit');
+			assert.deepStrictEqual(
+				analytics.waitingAnalytics(),
+				{ periods: 0, rows: 0, droppedReports: 0 },
+				'a report first received at exit is kept for no cycle'
+			);
 		} else {
-			const raw = table({
-				table: 'hdb_raw_analytics',
-				database: 'system',
-				audit: false,
-				trackDeletes: false,
-				attributes: [{ name: 'id', isPrimaryKey: true }, { name: 'action' }, { name: 'metrics' }],
-			});
-			let found = false;
-			for (const { value } of raw.primaryStore.getRange({ start: false, end: Infinity }))
-				if (
-					value.metrics.some(
-						(metric) =>
-							metric.metric === (process.argv[2] === 'worker-read' ? 'worker-commit-probe' : 'final-commit-probe') &&
-							metric.count === 1
-					)
-				)
-					found = true;
-			assert.ok(found, 'final analytics report must survive exit after flush completion');
+			// A report is kept in memory until its cycle, so one the process took before it exited is in no table.
+			const stored = getDatabases().system?.hdb_raw_analytics;
+			if (stored) assert.deepStrictEqual([...stored.primaryStore.getKeys({ start: false, end: Infinity })], []);
 		}
 		process.exit(0);
 	})

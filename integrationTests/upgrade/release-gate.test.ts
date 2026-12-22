@@ -2,6 +2,10 @@
  * Release gate for one-way features (harper#5174), on one data directory per suite. A feature that turns itself
  * on under `rollbackVersion`, or a default-on change that leaves data the previous minor cannot read, fails here.
  *
+ * Analytics history is one of them, so its aggregates are followed through both upgrades: in `hdb_analytics` while
+ * it is held, in the history store from the cycle after it turns on. Drop those steps once this build is 5.6: the
+ * previous minor then keeps history too, and nothing holds it.
+ *
  * The target is the HARPER_PREVIOUS_MINOR_PATH install (see minorVersionFixtures.ts) one minor below
  * `package.json`. HARPER_TEST_REQUIRE_PREVIOUS_MINOR=1, set on the Linux Node job, makes a missing target a
  * failure instead of a skip. The cross-version suites skip under Bun and on Windows (`skipCrossVersion`); the
@@ -11,9 +15,10 @@
  */
 import { suite, test, before, after } from 'node:test';
 import { deepStrictEqual, match, ok, strictEqual } from 'node:assert';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { parse as parseYaml } from 'yaml';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { parse as parseYaml, stringify as stringifyYaml } from 'yaml';
 import {
 	killHarper,
 	sendOperation,
@@ -40,6 +45,8 @@ const LIMITED = { role: 'release_gate_limited_role', username: 'release_gate_lim
 const WITH_FIXTURE_FEATURE = {
 	HARPER_BUILTIN_COMPONENTS: 'releaseGateFeature=@/integrationTests/upgrade/release-gate/gatedFeature.js',
 };
+const ANALYTICS_CONFIG = { analytics: { aggregatePeriod: 1 } };
+const PROBE_METRIC = 'release-gate-probe';
 const majorMinor = (version: string) => version.split('.').slice(0, 2).map(Number);
 const [currentMajor, currentMinor] = majorMinor(CURRENT_VERSION);
 const RUNNING_MINOR = `${currentMajor}.${currentMinor}`;
@@ -123,10 +130,51 @@ function gate(ctx: ContextWithHarper) {
 		activateDirectly,
 		seenByWorker,
 		written,
+		configFile,
 		settingInFile,
 		writeSetting,
 		log,
 	};
+}
+
+/** What a run recorded, by the path it recorded it under, as `get_analytics` and the table itself answer. */
+function analyticsProbe(ctx: ContextWithHarper) {
+	const read = async (): Promise<string[]> => {
+		const rows = await sendOperation(ctx.harper, { operation: 'get_analytics', metric: PROBE_METRIC, start_time: 1 });
+		return rows.map(({ path }: { path: string }) => path);
+	};
+	const inTable = async (): Promise<string[]> => {
+		const rows = await sendOperation(ctx.harper, {
+			operation: 'search_by_value',
+			database: 'system',
+			table: 'hdb_analytics',
+			search_attribute: 'metric',
+			search_value: PROBE_METRIC,
+			get_attributes: ['path'],
+		});
+		return rows.map(({ path }: { path: string }) => path).sort();
+	};
+	async function record(path: string) {
+		const { username, password } = ctx.harper.admin;
+		const response = await fetch(`${ctx.harper.httpURL}/RecordAnalytics/`, {
+			method: 'POST',
+			headers: { 'Authorization': basicAuth(username, password), 'Content-Type': 'application/json' },
+			body: JSON.stringify({ metric: PROBE_METRIC, path }),
+			signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+		});
+		strictEqual(response.status, 200, 'POST /RecordAnalytics/');
+		const deadline = Date.now() + REQUEST_TIMEOUT_MS;
+		while (!(await read()).includes(path)) {
+			ok(Date.now() < deadline, `the aggregate of '${path}' did not become readable`);
+			await sleep(250);
+		}
+	}
+	const storeDirectory = () => join(ctx.harper.dataRootDir, 'database', '`analytics`');
+	const historyState = async () => {
+		const { featureActivation } = await sendOperation(ctx.harper, { operation: 'get_status' });
+		return featureActivation.features.find(({ name }: FeatureStatus) => name === 'analyticsHistory')?.state;
+	};
+	return { read, inTable, record, storeDirectory, historyState };
 }
 
 if (!HAS_PREVIOUS_MINOR) {
@@ -147,9 +195,14 @@ if (!HAS_PREVIOUS_MINOR) {
 				rollbackMatrix(ctx);
 			const { status, fixturesOf, activateFromWorker, seenByWorker, written, settingInFile, writeSetting, log } =
 				gate(ctx);
-			const startCurrent = () => startHarper(ctx, { config: {}, env: WITH_FIXTURE_FEATURE });
+			const analytics = analyticsProbe(ctx);
+			const startCurrent = () => startHarper(ctx, { config: ANALYTICS_CONFIG, env: WITH_FIXTURE_FEATURE });
 			const startTarget = () =>
-				startHarper(ctx, { config: {}, env: { CONFIRM_DOWNGRADE: 'yes' }, harperBinPath: target.binPath });
+				startHarper(ctx, {
+					config: ANALYTICS_CONFIG,
+					env: { CONFIRM_DOWNGRADE: 'yes' },
+					harperBinPath: target.binPath,
+				});
 
 			async function assertHeld(phase: string) {
 				const current = await status();
@@ -173,11 +226,12 @@ if (!HAS_PREVIOUS_MINOR) {
 			before(
 				async () => {
 					await setupHarperWithFixture(ctx, FIXTURE_PATH, {
-						config: {},
+						config: ANALYTICS_CONFIG,
 						env: FIRST_BOOT_ENV,
 						harperBinPath: target.binPath,
 					});
 					await seedOnTarget(`${v} before upgrade`);
+					await analytics.record('previous minor');
 				},
 				{ timeout: SUITE_TIMEOUT_MS }
 			);
@@ -204,6 +258,12 @@ if (!HAS_PREVIOUS_MINOR) {
 				await writeAsCurrentBuild();
 				await assertEveryRow('current build after its own writes');
 				deepStrictEqual(await readAll(NEW_TABLE), expectedRows(NEW_TABLE), `current build: ${NEW_TABLE}`);
+
+				await analytics.record('held');
+				const recorded = ['held', 'previous minor'];
+				deepStrictEqual((await analytics.read()).sort(), recorded);
+				deepStrictEqual(await analytics.inTable(), recorded, 'aggregates still go to hdb_analytics');
+				ok(!existsSync(analytics.storeDirectory()), 'no history store while the feature is held');
 				await assertHeld('current build after its own writes');
 			});
 
@@ -212,6 +272,9 @@ if (!HAS_PREVIOUS_MINOR) {
 				await startTarget();
 				await assertEveryRow(`${v} after rollback`);
 				deepStrictEqual(await readAll(NEW_TABLE), expectedRows(NEW_TABLE), `${v}: ${NEW_TABLE}`);
+
+				deepStrictEqual(await analytics.read(), ['previous minor', 'held'], `${v}: analytics after rollback`);
+				await analytics.record('rolled back');
 
 				await writeAsTarget();
 				await write(NEW_TABLE, [NEW_TABLE_TARGET_ROW]);
@@ -264,6 +327,15 @@ if (!HAS_PREVIOUS_MINOR) {
 				deepStrictEqual(again.restartRequired, []);
 			});
 
+			test('analytics history is on with no restart: the next aggregates go to its store, and a read spans both', async () => {
+				strictEqual(await analytics.historyState(), 'active');
+				await analytics.record('activated');
+				const inTable = ['held', 'previous minor', 'rolled back'];
+				deepStrictEqual(await analytics.inTable(), inTable, 'hdb_analytics gets no more rows');
+				deepStrictEqual(await analytics.read(), ['previous minor', 'held', 'rolled back', 'activated']);
+				ok(existsSync(join(analytics.storeDirectory(), 'history', 'CURRENT')), 'the history store');
+			});
+
 			test('after a restart every registered feature is on, the key is still gone, and the fixture feature writes', async () => {
 				await killHarper(ctx);
 				await startCurrent();
@@ -290,16 +362,26 @@ if (!HAS_PREVIOUS_MINOR) {
 		{ skip: skipCrossVersion, timeout: SUITE_TIMEOUT_MS },
 		(ctx: ContextWithHarper) => {
 			const { assertEveryRow, seedOnTarget } = rollbackMatrix(ctx);
-			const { status, fixturesOf, seenByWorker, written, settingInFile, log } = gate(ctx);
+			const { status, fixturesOf, seenByWorker, written, settingInFile, configFile, log } = gate(ctx);
+			const analytics = analyticsProbe(ctx);
+			const startCurrent = () => startHarper(ctx, { config: ANALYTICS_CONFIG, env: WITH_FIXTURE_FEATURE });
+			const analyticsReplicateInFile = () => parseYaml(readFileSync(configFile(), 'utf8')).analytics.replicate;
+			/** Leaves the file as a node first installed before 4.6 has it. */
+			const removeAnalyticsReplicate = () => {
+				const config = parseYaml(readFileSync(configFile(), 'utf8'));
+				delete config.analytics.replicate;
+				writeFileSync(configFile(), stringifyYaml(config));
+			};
 
 			before(
 				async () => {
 					await setupHarperWithFixture(ctx, FIXTURE_PATH, {
-						config: {},
+						config: ANALYTICS_CONFIG,
 						env: FIRST_BOOT_ENV,
 						harperBinPath: target.binPath,
 					});
 					await seedOnTarget(`${v} before upgrade`);
+					await analytics.record('previous minor');
 				},
 				{ timeout: SUITE_TIMEOUT_MS }
 			);
@@ -310,7 +392,9 @@ if (!HAS_PREVIOUS_MINOR) {
 
 			test('an in-place upgrade turns every registered feature on, and reads every row', async () => {
 				await killHarper(ctx);
-				await startHarper(ctx, { config: {}, env: WITH_FIXTURE_FEATURE });
+				removeAnalyticsReplicate();
+				await startCurrent();
+				strictEqual(analyticsReplicateInFile(), undefined, 'the upgrade leaves the key out');
 
 				const current = await status();
 				strictEqual(current.featureActivation.runningVersion, CURRENT_VERSION);
@@ -331,6 +415,37 @@ if (!HAS_PREVIOUS_MINOR) {
 				const response: Activation = await sendOperation(ctx.harper, { operation: 'activate_features' });
 				match(response.message, /rollbackVersion is not set/);
 				deepStrictEqual(response.activated, []);
+			});
+
+			test('analytics history cuts over at that first start: the store gets every new aggregate, and a read spans both', async () => {
+				strictEqual(await analytics.historyState(), 'active');
+				await analytics.record('upgraded');
+				deepStrictEqual(await analytics.inTable(), ['previous minor'], 'hdb_analytics gets no more rows');
+				deepStrictEqual(await analytics.read(), ['previous minor', 'upgraded']);
+				ok(existsSync(join(analytics.storeDirectory(), 'history', 'CURRENT')), 'the history store');
+			});
+
+			test(`rollback with nothing held: ${v} boots beside the history store, has no analytics for that time, and records again`, async () => {
+				await killHarper(ctx);
+				const storeFiles = () => readdirSync(analytics.storeDirectory(), { recursive: true }).sort();
+				const left = storeFiles();
+				await startHarper(ctx, {
+					config: ANALYTICS_CONFIG,
+					env: { CONFIRM_DOWNGRADE: 'yes' },
+					harperBinPath: target.binPath,
+				});
+				await assertEveryRow(`${v} after a build with every feature on`);
+				deepStrictEqual(await analytics.read(), ['previous minor']);
+				await analytics.record('rolled back');
+				deepStrictEqual(storeFiles(), left, `${v} leaves the history store alone`);
+				const databases = Object.keys(await sendOperation(ctx.harper, { operation: 'describe_all' }));
+				ok(!databases.some((name) => name.includes('analytics') || name === 'history'), databases.join());
+
+				await killHarper(ctx);
+				await startCurrent();
+				const paths = await analytics.read();
+				ok(paths.includes('upgraded'), 'the history the store kept is back');
+				ok(!paths.includes('rolled back'), 'rows from after the cutover are not read');
 			});
 		}
 	);

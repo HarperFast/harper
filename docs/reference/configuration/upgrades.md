@@ -29,7 +29,7 @@ Before rolling back, read the upgrade notes of the release you are leaving. They
 
 <VersionBadge version="v5.5.0" />
 
-Some features write data that the previous minor cannot read. Once such a feature has written, the node cannot go back to that minor. By default an upgrade turns every feature of the new version on, for an in-place upgrade and a new install alike.
+Some features write data that the previous minor cannot read. Once such a feature has written, the node cannot go back to that minor, or goes back without that data. By default an upgrade turns every feature of the new version on, for an in-place upgrade and a new install alike.
 
 To keep the way back open, tell Harper which version you want to be able to return to, before you upgrade. The top-level `rollbackVersion` setting names it. While it is set, a _gated_ feature (one released behind this setting because it cannot be rolled back) that arrives in a later version stays off:
 
@@ -189,11 +189,19 @@ A feature's own configuration setting always wins over `rollbackVersion`, in bot
 
 Use it this way only to stop a feature from writing more while you decide what to do.
 
+### Gated Features in v5.5.0
+
+| Name               | What it does                                                                                                                               | Setting                                                          | Takes effect      | After rolling back to 5.4                                                                                                    |
+| ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------- | ----------------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| `analyticsHistory` | Keeps analytics in the node's own tiered store and stops writing the `hdb_analytics` table. Not used while `analytics.replicate` is `true` | [`analytics.history`](../analytics/overview.md#analyticshistory) | Without a restart | 5.4 runs normally and writes the table again. It has no analytics for the time the feature was on. No other data is affected |
+
+This one does not close the way back: 5.4 starts and runs on a node that has used it, and what it lacks is that time's analytics. By default, without `rollbackVersion`, analytics history is on from the first start of v5.5.0. From then on a query that reads `hdb_analytics` itself (SQL, a search operation, the Prometheus exporter) returns the rows from before the upgrade and nothing newer; [what to do first](../analytics/overview.md#reading-hdb_analytics-directly).
+
 ### What Is Guaranteed
 
 With `rollbackVersion` naming the previous minor from before the upgrade, no gated feature of the new minor writes anything until you run `activate_features` or turn that feature on in its own configuration.
 
-- **Gated features, and only those.** The setting does not cover a change that ships without the gate. v5.5.0 has one: local replicas now store a deadline that earlier versions misread, so [drain a node's replicas](../database/schema.md#replicaexpiration-and-replicarefreshfraction) before taking it back to 5.4. No feature of v5.5.0 is behind the gate yet. The upgrade notes of each release list what it does not cover.
+- **Gated features, and only those.** The setting does not cover a change that ships without the gate. v5.5.0 has one: local replicas now store a deadline that earlier versions misread, so [drain a node's replicas](../database/schema.md#replicaexpiration-and-replicarefreshfraction) before taking it back to 5.4. The upgrade notes of each release list what it does not cover.
 - **One minor back.** Only a rollback to the previous minor is tested. A setting that names an earlier minor is honored, with a warning in the log.
 - **Minor releases only.** A patch release does not add a gated feature.
 - **Per node.** Each node reads its own configuration. A node added to a cluster starts with every feature on unless its own configuration sets `rollbackVersion`; a cloned node does not copy the setting from the node it clones. Features whose data replicates between nodes will state their own rule for mixed clusters when they ship.
