@@ -10,10 +10,9 @@
  * budgets it correctly; the copy-progress watchdog must stand down without transport evidence.
  *
  * Reproduced deterministically by SIGSTOPping the source process:
- *   - the subscriber runs recordConcurrency=0 plus the one-shot commit-delay hook: the first copy
- *     batch opens the commit-backlog pause before its held commit starts, so the copy reliably
- *     parks mid-flight (source blocked on socket drain, most of the copy unsent) exactly as on the
- *     incident night;
+ *   - the subscriber's first copy batch opens the commit-backlog pause before the one-shot
+ *     commit-delay hook holds that batch's commit, so the copy reliably parks mid-flight with most
+ *     of it unsent, exactly as on the incident night, whether or not a second batch arrives first;
  *   - the source is SIGSTOPped while the delayed commit holds the pause open, so when the commit
  *     lands and the subscriber resumes (re-arming the watchdog), the kernel-buffered frames drain
  *     and then nothing more can arrive — an armed, unpaused, fully dark window;
@@ -199,6 +198,7 @@ async function runStallScenario(ctx, { darkMs }) {
 		}
 		return sigcontAt;
 	};
+	const sigstopAt = Date.now();
 	signalSourceTree(sourcePid, 'SIGSTOP');
 	try {
 		// Mid-hold: the copy must be provably incomplete, else the dark window would prove nothing.
@@ -217,16 +217,17 @@ async function runStallScenario(ctx, { darkMs }) {
 	ok(await waitForConvergence(subscriber), 'base copy must converge on the subscriber after the source resumes');
 	await delay(COPY_STALL_TIMEOUT_MS + 1000); // let a late-armed watchdog window elapse before reading the log
 
-	return { sigcontAt, log: await readLog(subscriber), sourceHostname: source.hostname };
+	return { sigstopAt, sigcontAt, log: await readLog(subscriber), sourceHostname: source.hostname };
 }
 
 // The vacuity guard both suites share: an armed (unpaused), copy-frame-silent window at least
 // `minDarkMs` long must have preceded SIGCONT, or the scenario never exercised the watchdog.
-function assertDarkArmedWindow(log, sigcontAt, minDarkMs) {
+function assertDarkArmedWindow(log, { sigstopAt, sigcontAt }, minDarkMs) {
 	const lastFrameAt = lastLineTimeBefore(log, 'received replication message', sigcontAt);
 	const lastResumeAt = lastLineTimeBefore(log, 'Replication resuming', sigcontAt);
 	ok(lastFrameAt !== undefined, 'precondition: copy frames must have been received before the dark window');
 	ok(lastResumeAt !== undefined, 'precondition: the commit-backlog pause must have resumed (re-arming the watchdog)');
+	ok(lastResumeAt >= sigstopAt, 'precondition: the commit-backlog pause must resume while the source is stopped');
 	const windowStart = Math.max(lastFrameAt, lastResumeAt);
 	ok(
 		sigcontAt - windowStart >= minDarkMs,
@@ -253,11 +254,11 @@ suite(
 
 		test('a source stalled past blobTimeout but below copyTimeout causes no fire and no reconnect', async () => {
 			// 2.5 watchdog windows of darkness: enough for a false fire, well under copyTimeout (30s).
-			const { sigcontAt, log, sourceHostname } = await runStallScenario(ctx, {
+			const { sigstopAt, sigcontAt, log, sourceHostname } = await runStallScenario(ctx, {
 				darkMs: Math.round(COPY_STALL_TIMEOUT_MS * 2.5),
 			});
 
-			assertDarkArmedWindow(log, sigcontAt, COPY_STALL_TIMEOUT_MS);
+			assertDarkArmedWindow(log, { sigstopAt, sigcontAt }, COPY_STALL_TIMEOUT_MS);
 
 			const fires = log.split('\n').filter((line) => line.includes('Copy-progress watchdog'));
 			ok(
@@ -292,9 +293,11 @@ suite('Byte-level watchdogs own a source dark past copyTimeout', { timeout: 2400
 	test('darkness past copyTimeout is recovered by reconnect, never by a copy-progress fire', async () => {
 		// 2.5 byte-watchdog windows: the copy-progress watchdog (1.5s budget) must repeatedly stand
 		// down while the byte-level machinery reaches its own budget and takes the connection.
-		const { sigcontAt, log, sourceHostname } = await runStallScenario(ctx, { darkMs: COPY_TIMEOUT_MS * 2.5 });
+		const { sigstopAt, sigcontAt, log, sourceHostname } = await runStallScenario(ctx, {
+			darkMs: COPY_TIMEOUT_MS * 2.5,
+		});
 
-		assertDarkArmedWindow(log, sigcontAt, COPY_TIMEOUT_MS);
+		assertDarkArmedWindow(log, { sigstopAt, sigcontAt }, COPY_TIMEOUT_MS);
 
 		const fires = log.split('\n').filter((line) => line.includes('Copy-progress watchdog'));
 		ok(fires.length === 0, `deferral must hold even when the darkness outlives copyTimeout; got:\n${fires.join('\n')}`);
