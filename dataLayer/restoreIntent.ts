@@ -714,8 +714,9 @@ async function adoptOrTakePreRestoreBackup(lock: RestoreLock, receipt: RestoreRe
 }
 
 /**
- * A source this start's blob paths cannot address, or whose recorded count is malformed, is refused
- * the way a moved database path is: terminally, since another boot would refuse it again.
+ * A source this start's blob paths cannot address, or whose recorded count is malformed, or a staged
+ * archive's destination that is a link, is refused the way a moved database path is: terminally, since
+ * another boot would refuse it again.
  */
 async function refusedForBlobRoots(lock: RestoreLock, receipt: RestoreReceipt, check: () => unknown): Promise<boolean> {
 	try {
@@ -723,10 +724,11 @@ async function refusedForBlobRoots(lock: RestoreLock, receipt: RestoreReceipt, c
 		return false;
 	} catch (error) {
 		if (!(error instanceof ClientError)) throw error;
+		const refusal = /[.!?]$/.test(error.message) ? error.message : `${error.message}.`;
 		await failAttempt(
 			lock,
 			receipt,
-			`${error.message} This attempt replaced nothing; once that is fixed, finish it with restore_backup resume=true, or withdraw it with restore_backup cancel=true`,
+			`${refusal} This attempt replaced nothing; once that is fixed, finish it with restore_backup resume=true, or withdraw it with restore_backup cancel=true`,
 			true
 		);
 		return true;
@@ -836,9 +838,14 @@ export async function runRestartAttempt(found: RestoreReceipt): Promise<boolean>
 		// A source this instance cannot address is refused ahead of the rollback copy it would waste. A
 		// managed manifest that cannot be read yet is left to the full resolution after the copy.
 		if (isStagedReceipt(receipt)) {
-			const { assertStagedRootCount, readStagedRecord } = await import('./archiveStaging.ts');
+			const { assertStagedPartsUnlinked, assertStagedRootCount, readStagedRecord } =
+				await import('./archiveStaging.ts');
 			const record = readStagedRecord(receipt.staging_dir!, receipt.database);
-			if (await refusedForBlobRoots(lock, receipt, () => assertStagedRootCount(record, blobRoots))) return false;
+			const check = () => {
+				assertStagedRootCount(record, blobRoots);
+				assertStagedPartsUnlinked(record);
+			};
+			if (await refusedForBlobRoots(lock, receipt, check)) return false;
 			staged = record;
 		} else {
 			const early = await readBackupManifest(receipt.backup_dir, receipt.backup_id!).catch(() => null);
