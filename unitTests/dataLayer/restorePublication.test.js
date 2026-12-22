@@ -869,8 +869,8 @@ describeUnlessLmdb('restore publication', function () {
 		}
 
 		/**
-		 * Outside the storage path, where a rescan would load it as a second database, and one level below
-		 * the per-process root, whose direct children a later suite can open as databases.
+		 * Outside the storage path, where a rescan would load it as a second database, and inside a container
+		 * under the per-process root: a later suite opens a direct child of that root only if it holds `CURRENT`.
 		 */
 		function outsideStoragePath(fixture) {
 			const parent = join(fixture.dir, '..', '..', 'linked-databases');
