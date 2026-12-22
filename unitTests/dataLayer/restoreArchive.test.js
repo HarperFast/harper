@@ -73,7 +73,6 @@ const { CONFIG_PARAMS } = require('#src/utility/hdbTerms');
 const {
 	RESTORE_META_DIR,
 	acquireRestoreLock,
-	markRestoreDestructive,
 	releaseRestoreLock,
 	restoreMarkerPresent,
 	restoringMarkerPath,
@@ -1407,6 +1406,7 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 		}
 
 		it('keeps its record and staging when a resume stops before replacing anything, so it can be resumed again', async function () {
+			if (process.platform === 'win32' || process.getuid?.() === 0) this.skip();
 			const fixture = await seededDatabase();
 			const jobId = await claimThenDie(fixture);
 			assert.strictEqual(restoreMarkerPresent(fixture.dir), false);
@@ -1420,33 +1420,71 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 				job.message
 			);
 
-			const restoreRunner = replaceExport(
-				restoreChildRunnerModule,
-				'runRestoreChild',
-				async (command, args, options) => {
-					if (command !== 'apply-and-prove') return runRestoreChild(command, args, options);
-					// the marker reaches the disk and its flush fails, so destruction is never announced
-					markRestoreDestructive({ dbPath: fixture.dir });
-					throw new Error('refused before the purge');
-				}
-			);
+			const markerDir = dirname(restoringMarkerPath(fixture.dir));
+			const mode = statSync(markerDir).mode & 0o777;
+			const [blobRoot] = getBlobPathsForDatabaseName(fixture.name);
+			const engine = statSync(fixture.dir).ino;
+			const blobs = statSync(blobRoot).ino;
+			const preload = require.resolve('./fixtures/unflushableMarkerRestoreChild.cjs');
+			const channel = require('node:diagnostics_channel');
+			let markerLanded = false;
+			let hookError;
+			// readable again once the child that announced the purge is gone, before the runner hears of it: only
+			// the marker's flush fails
+			const hooks = new Map();
+			const onChild = ({ process: child }) => {
+				let announced = false;
+				const sawPurge = (message) => (announced ||= message?.type === 'destroying');
+				const hook = () => {
+					if (!announced) return;
+					try {
+						require('node:fs').chmodSync(markerDir, mode);
+						markerLanded ||= restoreMarkerPresent(fixture.dir);
+					} catch (error) {
+						hookError ??= error;
+					}
+				};
+				hooks.set(child, [sawPurge, hook]);
+				child.on('message', sawPurge);
+				child.once('exit', hook);
+			};
+			const savedExecArgv = process.execArgv;
+			const refusal = 'Could not mark the target before apply-and-prove destroyed it';
 			try {
-				await assert.rejects(
-					requestRestore(fixture.name, { resume: true }),
-					(error) =>
-						error.statusCode === 500 &&
-						error.message.endsWith(
-							'resume=true tries again, and the next Harper startup withdraws it): refused before the purge'
-						)
-				);
+				channel.subscribe('child_process', onChild);
+				process.execArgv = [...savedExecArgv, '--require', preload];
+				process.env.HARPER_UNFLUSHABLE_MARKER_DIR = markerDir;
+				await assert.rejects(requestRestore(fixture.name, { resume: true }), (error) => {
+					assert.strictEqual(error.statusCode, 500);
+					assert.ok(
+						error.message.endsWith(`resume=true tries again, and the next Harper startup withdraws it): ${refusal}`),
+						error.message
+					);
+					let flush = error;
+					while (flush && !(flush.code === 'EACCES' && flush.syscall === 'open' && flush.path === markerDir))
+						flush = flush.cause;
+					assert.ok(flush, 'opening the marker directory to flush it failed');
+					return true;
+				});
 			} finally {
-				restoreRunner();
+				channel.unsubscribe('child_process', onChild);
+				for (const [child, [sawPurge, hook]] of hooks) {
+					child.removeListener('message', sawPurge);
+					child.removeListener('exit', hook);
+				}
+				process.execArgv = savedExecArgv;
+				delete process.env.HARPER_UNFLUSHABLE_MARKER_DIR;
+				require('node:fs').chmodSync(markerDir, mode);
 			}
+			if (hookError) throw hookError;
+			assert.strictEqual(markerLanded, true, 'the marker was in place when the child was killed');
+			assert.strictEqual(statSync(fixture.dir).ino, engine, 'the database directory was not moved aside');
+			assert.strictEqual(statSync(blobRoot).ino, blobs);
 
 			const kept = receiptOf(fixture.dir);
 			assert.deepStrictEqual(
 				{ state: kept.state, attempts: kept.attempts, last_error: kept.last_error },
-				{ state: 'applying', attempts: 2, last_error: 'refused before the purge' }
+				{ state: 'applying', attempts: 2, last_error: refusal }
 			);
 			assert.strictEqual(restoreMarkerPresent(fixture.dir), false);
 			assert.notDeepStrictEqual(stagingLeft(fixture.name), [], 'the record keeps its staging');
