@@ -551,8 +551,13 @@ describe('blobBackup', function () {
 			mkdirSync(join(tempDir, 'blob-target'));
 			symlinkSync(join(tempDir, 'blob-target'), rootA, 'junction');
 			await assert.rejects(
-				assertRestoreDestinationsUsable('testdb', `${tempDir}/db/`, [`${rootA}/`]),
+				assertRestoreDestinationsUsable('testdb', `${databaseDir}/`, [`${rootA}/`]),
 				refusal(/blob path .*blobs-a is a symbolic link/)
+			);
+			danglingLink(databaseDir);
+			await assert.rejects(
+				assertRestoreDestinationsUsable('testdb', `${databaseDir}/`, []),
+				refusal(/database directory .* is a symbolic link to ".*", which does not exist/)
 			);
 		});
 
