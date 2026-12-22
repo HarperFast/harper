@@ -1428,11 +1428,17 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 			const preload = require.resolve('./fixtures/unflushableMarkerRestoreChild.cjs');
 			const channel = require('node:diagnostics_channel');
 			let markerLanded = false;
+			let hookError;
 			// readable again once the child is gone, before the runner hears of it: only the marker's flush fails
 			const onChild = ({ process: child }) =>
 				child.once('exit', () => {
-					require('node:fs').chmodSync(markerDir, mode);
-					markerLanded ||= restoreMarkerPresent(fixture.dir);
+					if (!child.spawnargs.includes(preload)) return;
+					try {
+						require('node:fs').chmodSync(markerDir, mode);
+						markerLanded ||= restoreMarkerPresent(fixture.dir);
+					} catch (error) {
+						hookError ??= error;
+					}
 				});
 			const savedExecArgv = process.execArgv;
 			const refusal = 'Could not mark the target before apply-and-prove destroyed it';
@@ -1446,11 +1452,9 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 						error.message.endsWith(`resume=true tries again, and the next Harper startup withdraws it): ${refusal}`),
 						error.message
 					);
-					const flush = error.cause.cause;
-					assert.deepStrictEqual(
-						{ code: flush.code, syscall: flush.syscall, path: flush.path },
-						{ code: 'EACCES', syscall: 'open', path: markerDir }
-					);
+					let flush = error;
+					while (flush && flush.path !== markerDir) flush = flush.cause;
+					assert.deepStrictEqual({ code: flush?.code, syscall: flush?.syscall }, { code: 'EACCES', syscall: 'open' });
 					return true;
 				});
 			} finally {
@@ -1459,6 +1463,7 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 				delete process.env.HARPER_UNFLUSHABLE_MARKER_DIR;
 				require('node:fs').chmodSync(markerDir, mode);
 			}
+			if (hookError) throw hookError;
 			assert.strictEqual(markerLanded, true, 'the marker was in place when the child was killed');
 			assert.strictEqual(statSync(fixture.dir).ino, engine, 'the database directory was not moved aside');
 			assert.strictEqual(statSync(blobRoot).ino, blobs);
