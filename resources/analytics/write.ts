@@ -67,7 +67,6 @@ interface Action {
 	values?: Float32Array;
 	count?: number;
 	callback?: ActionCallback;
-	// the action of the other kind recorded under the same key
 	other?: Action;
 	description?: {
 		metric: string;
