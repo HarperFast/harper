@@ -1032,14 +1032,19 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 	}
 	function armAuthExpiry(expiresAt: number) {
 		clearTimeout(authExpiryTimer);
-		// setTimeout holds at most 2^31-1 ms; a later expiry re-arms when that fires
-		const remaining = Math.min(Math.max(expiresAt * 1000 - Date.now(), 0), 0x7fffffff);
-		authExpiryTimer = setTimeout(() => {
-			if (disconnected || connection.closing || aborted) return;
-			if (expiresAt * 1000 > Date.now()) return armAuthExpiry(expiresAt);
+		const remaining = expiresAt * 1000 - Date.now();
+		// an already lapsed token is closed in this turn: a zero-delay timer runs after the packets waiting behind the
+		// CONNECT have resumed
+		if (remaining <= 0)
 			// 0xA0, Maximum connect time: the client reconnects with a fresh token
-			closeConnection(Object.assign(new Error('Authentication expired'), { mqttReasonCode: 0xa0 }));
-		}, remaining);
+			return closeConnection(Object.assign(new Error('Authentication expired'), { mqttReasonCode: 0xa0 }));
+		// setTimeout holds at most 2^31-1 ms; a later expiry re-arms when that fires
+		authExpiryTimer = setTimeout(
+			() => {
+				if (!(disconnected || connection.closing || aborted)) armAuthExpiry(expiresAt);
+			},
+			Math.min(remaining, 0x7fffffff)
+		);
 		authExpiryTimer.unref?.();
 	}
 	function onClose() {

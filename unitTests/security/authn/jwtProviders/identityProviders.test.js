@@ -1322,6 +1322,34 @@ describe('identity providers (#5166)', function () {
 				assert.ok(!client.parse().some((packet) => packet.cmd === 'suback' || packet.cmd === 'pingresp'));
 			});
 
+			it('serves nothing queued behind a CONNECT whose token lapsed while the connected event ran', async () => {
+				applyProviderRows([{ id: 'acme', ...providerDefinition({ clockTolerance: 0 }) }], { prefetch: false });
+				const token = sign({}, { expiresIn: 2 });
+				const { exp } = jwt.decode(token);
+				// a listener is synchronous, so only holding the thread puts the expiry inside it
+				const outlast = () => {
+					while (Date.now() < exp * 1000) {}
+				};
+				listener.mqtt.events.once('connected', outlast);
+				try {
+					const client = await connect({ username: 'acme', password: token, awaitConnack: false });
+					client.socket.handlers.message(mqttPacket.generate({ cmd: 'pingreq' }, { protocolVersion: 5 }));
+					await waitFor(() => client.parse().find((packet) => packet.cmd === 'disconnect'), {
+						timeout: 5000,
+						message: 'no DISCONNECT at expiry',
+					});
+					const packets = client.parse();
+					assert.deepStrictEqual(
+						packets.map((packet) => packet.cmd),
+						['connack', 'disconnect']
+					);
+					assert.strictEqual(packets[1].reasonCode, 0xa0);
+					client.socket.handlers.close?.();
+				} finally {
+					listener.mqtt.events.removeListener('connected', outlast);
+				}
+			});
+
 			it('answers a token that lapses while CONNECT waits with a CONNACK, not a DISCONNECT', async () => {
 				applyProviderRows([{ id: 'acme', ...providerDefinition({ clockTolerance: 0 }) }], { prefetch: false });
 				const clientId = `idp-takeover-${++sequence}`;

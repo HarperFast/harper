@@ -341,6 +341,7 @@ describe('MQTT lifecycle analytics over TCP', function () {
 			release();
 			await assertCount(since, 1, 'mqtt-refused', MQTT_REASON.BAD_CREDENTIALS, 'connect');
 		} finally {
+			release();
 			server.getUser = getUser;
 			nextRemoteAddress = '127.0.0.1';
 		}
