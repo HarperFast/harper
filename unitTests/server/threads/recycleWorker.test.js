@@ -6,6 +6,8 @@ const path = require('node:path');
 const {
 	recycleWorker,
 	canRecycleWorker,
+	restartWorkers,
+	setRootComponentsReload,
 	recycleRefusal,
 	startReplacementWithRetry,
 	startUnexpectedReplacementFor,
@@ -159,6 +161,55 @@ describe('recycleWorker', () => {
 			restore();
 			setTerminateTimeout(timeout);
 		}
+	});
+});
+
+describe('a rolling restart that reaches a worker being recycled (harper#5189)', () => {
+	const TYPE = 'recycle-restart-race';
+	let tracked = [];
+	// Exits when told to shut down, as a worker that resumed would; started copies are only counted.
+	function recyclingWorker(threadId) {
+		const worker = stalledWorker({ threadId, name: TYPE, posted: [], copies: 0 });
+		worker.postMessage = (message) => {
+			worker.posted.push(message.type);
+			if (message.type === 'shutdown') setImmediate(() => exitWorker(worker));
+		};
+		worker.startCopy = () => {
+			worker.copies++;
+			return stalledWorker({ name: TYPE });
+		};
+		workers.push(worker);
+		tracked.push(worker);
+		return worker;
+	}
+	function exitWorker(worker) {
+		const index = workers.indexOf(worker);
+		if (index !== -1) workers.splice(index, 1);
+		worker.emit('exit');
+	}
+	before(() => setRootComponentsReload(async () => {}));
+	after(() => setRootComponentsReload(undefined));
+	afterEach(() => {
+		for (const worker of tracked) exitWorker(worker);
+		tracked = [];
+	});
+
+	it('leaves it to the crash restart its exit takes, instead of marking that exit intentional', async () => {
+		const worker = recyclingWorker(9101);
+		assert.strictEqual(recycleWorker(worker, 'test'), true);
+		const result = await restartWorkers(TYPE, 1, true);
+		assert.notStrictEqual(worker.wasShutdown, true, 'its exit must still count as unexpected');
+		assert.deepStrictEqual(worker.posted, []);
+		assert.strictEqual(worker.copies, 0, 'no replacement of the rollout’s own beside the crash restart');
+		assert.strictEqual(result.workersKeptOnOldCode, 0, 'its crash restart starts on the new code');
+	});
+
+	it('still stops it when the restart only stops workers', async () => {
+		const worker = recyclingWorker(9102);
+		assert.strictEqual(recycleWorker(worker, 'test'), true);
+		await restartWorkers(TYPE, 1, false);
+		assert.strictEqual(worker.wasShutdown, true, 'a stopped slot is not restarted when the recycle exits');
+		assert.ok(worker.posted.includes('shutdown'));
 	});
 });
 

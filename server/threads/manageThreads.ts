@@ -2059,6 +2059,10 @@ async function replaceWorkers(
 		// thread keeps serving the HTTP ports throughout. This ordering is also what lets
 		// listenOnPorts() treat a dedicated listener's EADDRINUSE as an external conflict.
 		const platformCanPreStartReplacement = process.platform !== 'win32' && process.platform !== 'darwin' && !isBun;
+		// A worker being recycled is replaced by the crash restart its exit takes, on the code live by then. Marking it
+		// shut down here would turn that exit into an intentional one, so a replacement of ours that then failed to
+		// start would leave the slot empty (harper#5189). A restart that only stops workers still stops it.
+		const leftToRecycle = (worker) => startReplacementThreads && worker.recycled === true;
 		if (startReplacementThreads) await untilNoCertificationArmed();
 		const restarting = workers.slice(0);
 		// Worker 0 is replaced first, so its replacement is the canary, and what an application runs only in worker 0
@@ -2091,8 +2095,13 @@ async function replaceWorkers(
 		const untouchedAfter = (index) =>
 			restarting
 				.slice(index + 1)
-				.filter((other) => (!name || typeMatches(name, other.name)) && !other.wasShutdown && workers.includes(other))
-				.length;
+				.filter(
+					(other) =>
+						(!name || typeMatches(name, other.name)) &&
+						!other.wasShutdown &&
+						!leftToRecycle(other) &&
+						workers.includes(other)
+				).length;
 		for (let index = 0; index < restarting.length; index++) {
 			const worker = restarting[index];
 			// Before every replacement, not just the first: one booted while another release is armed cannot decide it,
@@ -2103,6 +2112,7 @@ async function replaceWorkers(
 			// A refusal ends the rollout wherever it was decided, including by a crash restart's canary.
 			if (certification?.decision && refusesRelease(certification.decision)) break;
 			if ((name && !typeMatches(name, worker.name)) || worker.wasShutdown) continue; // filter by type, if specified
+			if (leftToRecycle(worker)) continue;
 			// a one-shot worker is left to finish: a copy would re-run its work without what only its first spawn was given
 			if (startReplacementThreads && worker.replaceable === false) continue;
 			// exited on its own since the snapshot; its exit handler restarts it (or holds that start for a decision)
@@ -2118,7 +2128,7 @@ async function replaceWorkers(
 					continue;
 				}
 				await untilDecidedDeploysAnswer(worker, onProgress);
-				if (!workers.includes(worker)) continue;
+				if (!workers.includes(worker) || leftToRecycle(worker)) continue;
 			}
 			const overlapping = OVERLAPPING_RESTART_TYPES.indexOf(worker.name) > -1;
 			const canPreStartReplacement = platformCanPreStartReplacement && !worker.application;
@@ -2273,6 +2283,7 @@ async function replaceWorkers(
 			}
 			if (startReplacementThreads) await untilNoCertificationArmed();
 			else worker.wasPermanentlyStopped = true;
+			if (leftToRecycle(worker)) continue;
 			harperLogger.trace('sending shutdown request to ', worker.threadId);
 			// the worker exited on its own while we were starting its replacement — nothing left to
 			// shut down (its overlapping replacement, if any, is already up). Skip to the next worker.
