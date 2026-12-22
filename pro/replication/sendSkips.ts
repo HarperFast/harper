@@ -43,6 +43,27 @@ export function skippedSequenceUpdateTarget(
 }
 
 /**
+ * The reason for a record skipped by the origin filter: `uncovered-own-write` for a write made on this node that the
+ * peer's subscription to this node's own data does not cover at all, `origin` for everything else. A deliberate
+ * exclusion of this node's origin (after its own-log read failed, on a sharding-restricted subscription, or on a
+ * failover proxy's subscription to another member) is an ordinary `origin` skip.
+ */
+export function originSkipReason(
+	timeRange: unknown,
+	nodeId: number,
+	ownId: number | undefined,
+	context: { ownLogRangeFailed: boolean; restrictedSendingOrigins: boolean; subscribesOwnData: boolean }
+): 'uncovered-own-write' | 'origin' {
+	return typeof timeRange !== 'object' &&
+		nodeId === ownId &&
+		!context.ownLogRangeFailed &&
+		!context.restrictedSendingOrigins &&
+		context.subscribesOwnData
+		? 'uncovered-own-write'
+		: 'origin';
+}
+
+/**
  * Whether a range's scan stopped short: at a corrupt frame, at a failed log, or (on a boundary range, the only one
  * where the start is checked) at a failed exact start. A key read from such a range may belong to a cut transaction.
  */

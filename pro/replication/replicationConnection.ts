@@ -175,6 +175,7 @@ import {
 } from './sharedStatusSlots.ts';
 import {
 	dropOwnOriginExclusion,
+	originSkipReason,
 	scanFailed,
 	servesFailoverProxy,
 	subscribesThisNode,
@@ -11152,13 +11153,11 @@ export function replicateOverWS(
 								// audit log. A write made on this node that the subscription does not cover at all has no other path
 								// to the peer, so it is reported rather than skipped quietly (harper#4819).
 								return skipAuditRecord(
-									typeof timeRange !== 'object' &&
-										subscriptionNodeId === ownSendNodeId &&
-										!ownLogRangeFailed &&
-										!restrictedSendingOrigins &&
-										subscribesOwnData
-										? 'uncovered-own-write'
-										: 'origin'
+									originSkipReason(timeRange, subscriptionNodeId, ownSendNodeId, {
+										ownLogRangeFailed,
+										restrictedSendingOrigins,
+										subscribesOwnData,
+									})
 								);
 							}
 							if (DEBUG_MODE)

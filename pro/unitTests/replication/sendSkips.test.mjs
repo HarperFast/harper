@@ -19,6 +19,7 @@ import { applySharedStatus } from '#src/pro/replication/clusterStatus';
 import { SKIP_REASONS } from '#src/pro/replication/sharedStatusSlots';
 import {
 	dropOwnOriginExclusion,
+	originSkipReason,
 	ownOriginCoverage,
 	readSkipCounters,
 	scanFailed,
@@ -50,6 +51,27 @@ describe('send-side skips (harper#4819)', function () {
 			for (const walked of [undefined, 0, Infinity, NaN]) {
 				assert.equal(skippedSequenceUpdateTarget(undefined, walked, 150), undefined);
 			}
+		});
+	});
+
+	describe('originSkipReason', () => {
+		const direct = { ownLogRangeFailed: false, restrictedSendingOrigins: false, subscribesOwnData: true };
+		it('reports a write made here that a subscription to this node does not cover', () => {
+			assert.equal(originSkipReason(undefined, 0, 0, direct), 'uncovered-own-write');
+			assert.equal(originSkipReason(false, 0, 0, direct), 'uncovered-own-write');
+		});
+
+		it('counts every deliberate or covered case as an ordinary origin skip', () => {
+			// covered by a listed range, a range filtering a record out
+			assert.equal(originSkipReason({ startTime: 5 }, 0, 0, direct), 'origin');
+			// another node's write
+			assert.equal(originSkipReason(false, 3, 0, direct), 'origin');
+			// this node's own log failed and is excluded on purpose
+			assert.equal(originSkipReason(false, 0, 0, { ...direct, ownLogRangeFailed: true }), 'origin');
+			// a sharding-restricted subscription
+			assert.equal(originSkipReason(undefined, 0, 0, { ...direct, restrictedSendingOrigins: true }), 'origin');
+			// a failover proxy for another member
+			assert.equal(originSkipReason(false, 0, 0, { ...direct, subscribesOwnData: false }), 'origin');
 		});
 	});
 
