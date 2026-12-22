@@ -56,9 +56,14 @@ const {
 	restoreStagedArchive,
 	stageArchive,
 } = require('#src/dataLayer/restoreArchive');
-const { acquireExtractionLock, extractionLockPath } = require('#src/dataLayer/archiveExtractionLock');
+const {
+	acquireExtractionLock,
+	extractionLockPath,
+	releaseExtractionOfExitedThread,
+} = require('#src/dataLayer/archiveExtractionLock');
 const {
 	mintStagingId,
+	stagingDirFor,
 	QUOTA_REPORT_LAG_MS,
 	readStagedRecord,
 	removeStagingArea,
@@ -88,7 +93,17 @@ const {
 const { recoverRestoresAtStartup, resetStartupRecoveryForTesting } = require('#src/dataLayer/restorePublication');
 const { getDatabaseGeneration } = require('#src/resources/auditStore');
 const { DeferredJobCompletion } = require('#src/server/jobs/deferredJobCompletion');
-const { reconcileInterruptedJobs, settleAbandonedJob } = require('#src/server/jobs/jobOwnership');
+const {
+	JOB_OWNER_INSTANCE_ID,
+	forgetJobWorker,
+	markJobWorkerStarted,
+	reconcileInterruptedJobs,
+	recordJobStaging,
+	settleAbandonedJob,
+	takeJobWithdrawal,
+	withdrawUnstartedJob,
+} = require('#src/server/jobs/jobOwnership');
+const { startRequestedJob } = require('#src/server/jobs/jobRunner');
 const restoreChildRunnerModule = require('#js/dataLayer/restoreChildRunner');
 const archiveStagingModule = require('#js/dataLayer/archiveStaging');
 const { waitFor } = require('../waitFor.js');
@@ -1025,6 +1040,290 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 				release();
 			}
 			assert.deepStrictEqual(stagingLeft(fixture.name), []);
+		});
+	});
+
+	describe('who owns what an upload extracted (harper#4438)', function () {
+		/** A job row this process owns, as `addJob` writes one; removed again by the returned function. */
+		async function ownedJob(fields) {
+			const id = randomUUID();
+			await jobTable().put({
+				id,
+				type: 'restore_backup',
+				status: JOB_STATUS_ENUM.IN_PROGRESS,
+				owner_instance: JOB_OWNER_INSTANCE_ID,
+				owner_pid: process.pid,
+				created_datetime: Date.now(),
+				...fields,
+			});
+			return { id, remove: () => jobTable().delete(id) };
+		}
+
+		function stage(fixture, options = {}) {
+			return stageArchive(Readable.from([fixture.archive]), {
+				databaseName: fixture.name,
+				databaseDir: fixture.dir,
+				blobRoots: getBlobPathsForDatabaseName(fixture.name),
+				acceptIncompatible: false,
+				allowEngineOnly: true,
+				restoredFrom: 'upload',
+				...options,
+			});
+		}
+
+		it('queues the job before releasing the extraction lock, so no instant leaves the area without an owner', async function () {
+			// unflushed: the archive's records are in its transaction logs alone, so the restore must replay them
+			const fixture = await engineOnlyDatabase();
+			const jobId = await seedJob();
+			let queued;
+			await restoreBackupFromUpload(
+				{
+					...SU,
+					operation: 'restore_backup',
+					database: fixture.name,
+					allow_engine_only: true,
+					payload: Readable.from([fixture.archive]),
+				},
+				async (json) => {
+					const lock = JSON.parse(readFileSync(extractionLockPath(), 'utf8'));
+					assert.strictEqual(lock.staging_id, json.staging_id, 'the extraction lock is still held');
+					await validateRestoreBackup(json);
+					queued = json;
+					return { message: `Starting job with id ${jobId}`, job_id: jobId };
+				}
+			);
+			assert.strictEqual(existsSync(extractionLockPath()), false, 'released once the job is queued');
+			const result = await asJob(jobId, () => restoreBackup(queued));
+			assert.strictEqual(result.restored_from, 'upload');
+			assert.deepStrictEqual(await snapshot(loadedItems(fixture.name)), fixture.archived);
+			assert.deepStrictEqual(stagingLeft(fixture.name), []);
+		});
+
+		it('refuses an archive while a restore of the database is queued or running, before reading it', async function () {
+			const fixture = await engineOnlyDatabase();
+			const { record } = await stage(fixture);
+			// named by another name of the same directory: its area is what identifies the database
+			const running = await ownedJob({
+				request: { operation: 'restore_backup', schema: `${fixture.name}_alias`, staging_id: record.staging_id },
+			});
+			try {
+				const payload = Readable.from([fixture.archive]);
+				await assert.rejects(
+					restoreBackupFromUpload({ ...SU, database: fixture.name, payload }, () => assert.fail('nothing is queued')),
+					(error) =>
+						error.statusCode === 409 && error.message.includes(`already queued or running as job ${running.id}`)
+				);
+				assert.strictEqual(payload.readableDidRead, false, 'not a byte of it was read');
+				await waitFor(
+					() =>
+						!existsSync(extractionLockPath()) &&
+						stagingLeft(fixture.name).every((area) => basename(area) === record.staging_id),
+					{ timeout: 30000, message: () => `left: ${JSON.stringify(stagingLeft(fixture.name))}` }
+				);
+			} finally {
+				await running.remove();
+				await removeStagingArea(stagedAreas(record));
+			}
+		});
+
+		it('refuses an archive under the extraction lock when a receipt appeared after the request was admitted', async function () {
+			const fixture = await engineOnlyDatabase();
+			const lock = acquireRestoreLock(fixture.dir);
+			try {
+				writeRestoreReceipt(
+					lock,
+					newRestoreReceipt({
+						route: 'online',
+						state: 'applying',
+						database: fixture.name,
+						database_path: fixture.dir,
+						source_database: fixture.name,
+						backup_dir: backupDirForDatabase(fixture.name),
+						source_kind: 'staged_tree',
+						staging_dir: stagingDirFor(fixture.dir, mintStagingId()),
+						job_id: randomUUID(),
+						options: { accept_unverified_blobs: false, accept_incompatible_backup: false },
+					})
+				);
+			} finally {
+				releaseRestoreLock(lock);
+			}
+			try {
+				const payload = Readable.from([fixture.archive]);
+				await assert.rejects(
+					stageArchive(payload, {
+						databaseName: fixture.name,
+						databaseDir: fixture.dir,
+						blobRoots: getBlobPathsForDatabaseName(fixture.name),
+						acceptIncompatible: false,
+						allowEngineOnly: true,
+						restoredFrom: 'upload',
+						online: { onRestart: false },
+					}),
+					(error) => error.statusCode === 409 && /interrupted restore from an archive/.test(error.message)
+				);
+				assert.strictEqual(payload.readableDidRead, false, 'not a byte of it was read');
+			} finally {
+				rmSync(restoreReceiptPath(fixture.dir), { force: true });
+			}
+		});
+
+		it('admits an archive past a restore that stages none yet, waits on a restart, is of another database or process, or is its own job', async function () {
+			const fixture = await engineOnlyDatabase();
+			// an area that exists, so each row is admitted past by its own filter
+			const existing = await stage(fixture);
+			const other = await engineOnlyDatabase();
+			const elsewhere = await stage(other);
+			const staged = (fields = {}) => ({
+				operation: 'restore_backup',
+				database: fixture.name,
+				staging_id: existing.record.staging_id,
+				...fields,
+			});
+			const rows = [
+				// a managed backup's restore, and a pull that has not staged its archive
+				await ownedJob({ request: { operation: 'restore_backup', database: fixture.name } }),
+				await ownedJob({ request: { operation: 'restore_backup', database: fixture.name, archive_source: {} } }),
+				await ownedJob({ deferred_to: 'restart', request: staged() }),
+				await ownedJob({ request: staged({ database: other.name, staging_id: elsewhere.record.staging_id }) }),
+				await ownedJob({ owner_instance: 'an-earlier-process', request: staged() }),
+				// its area is gone, as when settling it failed after the area was removed
+				await ownedJob({ request: staged({ staging_id: mintStagingId() }) }),
+			];
+			const own = await ownedJob({
+				staging_id: existing.record.staging_id,
+				request: staged({ staging_id: undefined }),
+			});
+			try {
+				const { record } = await asJob(own.id, () => stage(fixture, { online: { onRestart: false } }));
+				await removeStagingArea(stagedAreas(record));
+			} finally {
+				for (const row of [...rows, own]) await row.remove();
+				await removeStagingArea(stagedAreas(existing.record));
+				await removeStagingArea(stagedAreas(elsewhere.record));
+			}
+		});
+
+		it("fails a pull's hand-off when no row of its job can name the area", async function () {
+			await assert.rejects(recordJobStaging(mintStagingId()), /Could not record the archive staged/);
+			await assert.rejects(
+				asJob(randomUUID(), () => recordJobStaging(mintStagingId())),
+				/Could not record the archive staged/
+			);
+		});
+
+		it('settles a job its exited thread queued but never started, and removes what it staged', async function () {
+			const fixture = await engineOnlyDatabase();
+			const { record } = await stage(fixture);
+			const areas = stagedAreas(record);
+			const exitedThread = 900000 + sequence;
+			const job = await ownedJob({
+				request: { operation: 'restore_backup', database: fixture.name, staging_id: record.staging_id },
+			});
+			const abandonLock = () =>
+				writeFileSync(
+					extractionLockPath(),
+					JSON.stringify({
+						incarnation: JOB_OWNER_INSTANCE_ID,
+						thread_id: exitedThread,
+						pid: process.pid,
+						staging_id: record.staging_id,
+						areas,
+					})
+				);
+			try {
+				// started: its job holds the area
+				markJobWorkerStarted(job.id);
+				abandonLock();
+				await releaseExtractionOfExitedThread(exitedThread);
+				assert.strictEqual(existsSync(extractionLockPath()), false);
+				for (const area of areas) assert.ok(existsSync(area), `${area} is left to the job`);
+				assert.strictEqual((await jobTable().get(job.id)).status, JOB_STATUS_ENUM.IN_PROGRESS);
+
+				// deferred: its worker ran, armed a restart restore and exited
+				forgetJobWorker(job.id);
+				const row = await jobTable().get(job.id);
+				await jobTable().put({ ...row, deferred_to: 'restart' });
+				abandonLock();
+				await releaseExtractionOfExitedThread(exitedThread);
+				for (const area of areas) assert.ok(existsSync(area), `${area} is left to the restart restore`);
+				assert.strictEqual((await jobTable().get(job.id)).status, JOB_STATUS_ENUM.IN_PROGRESS);
+				assert.strictEqual(takeJobWithdrawal(job.id), false, 'it was not withdrawn');
+				await jobTable().put({ ...row, deferred_to: null });
+
+				// never started: nothing will run it
+				forgetJobWorker(job.id);
+				abandonLock();
+				await releaseExtractionOfExitedThread(exitedThread);
+				assert.strictEqual(existsSync(extractionLockPath()), false);
+				for (const area of areas) assert.strictEqual(existsSync(area), false, `${area} is removed`);
+				const settled = await jobTable().get(job.id);
+				assert.strictEqual(settled.status, JOB_STATUS_ENUM.ERROR);
+				assert.match(settled.message, /exited before starting it/);
+				// a start it asked for that arrives now is dropped
+				await startRequestedJob(job.id);
+				assert.strictEqual(withdrawUnstartedJob(job.id), true, 'no worker was started for it');
+				takeJobWithdrawal(job.id);
+			} finally {
+				forgetJobWorker(job.id);
+				await job.remove();
+				for (const area of stagingLeft(fixture.name)) rmSync(area, { recursive: true, force: true });
+			}
+		});
+
+		it('removes what a restore job staged when its worker dies before the claim, unless a receipt names it', async function () {
+			const fixture = await engineOnlyDatabase();
+			const upload = await stage(fixture);
+			const pull = await stage(fixture);
+			const named = await stage(fixture);
+			const uploadJob = await ownedJob({
+				request: { operation: 'restore_backup', database: fixture.name, staging_id: upload.record.staging_id },
+			});
+			// a pull's row names what its job staged, as the job records it
+			const pullJob = await ownedJob({
+				request: { operation: 'restore_backup', database: fixture.name, archive_source: { type: 'url' } },
+			});
+			await asJob(pullJob.id, () => recordJobStaging(pull.record.staging_id));
+			const namedJob = await ownedJob({
+				request: { operation: 'restore_backup', database: fixture.name, staging_id: named.record.staging_id },
+			});
+			// a restore that recorded its own failure before claiming what it staged
+			const failed = await stage(fixture);
+			const failedJob = await ownedJob({
+				status: JOB_STATUS_ENUM.ERROR,
+				request: { operation: 'restore_backup', database: fixture.name, staging_id: failed.record.staging_id },
+			});
+			try {
+				const lock = acquireRestoreLock(fixture.dir);
+				try {
+					writeRestoreReceipt(
+						lock,
+						newRestoreReceipt({
+							route: 'online',
+							state: 'applying',
+							database: fixture.name,
+							database_path: fixture.dir,
+							source_database: fixture.name,
+							backup_dir: backupDirForDatabase(fixture.name),
+							source_kind: 'staged_tree',
+							staging_dir: named.stagingDir,
+							job_id: namedJob.id,
+							options: { accept_unverified_blobs: false, accept_incompatible_backup: false },
+						})
+					);
+				} finally {
+					releaseRestoreLock(lock);
+				}
+				for (const job of [uploadJob, pullJob, namedJob]) assert.strictEqual(await settleAbandonedJob(job.id), true);
+				assert.strictEqual(await settleAbandonedJob(failedJob.id), false, 'its row is already settled');
+				for (const area of [...stagedAreas(upload.record), ...stagedAreas(pull.record), ...stagedAreas(failed.record)])
+					assert.strictEqual(existsSync(area), false, `${area} is removed`);
+				for (const area of stagedAreas(named.record)) assert.ok(existsSync(area), `${area} is kept for its receipt`);
+			} finally {
+				rmSync(restoreReceiptPath(fixture.dir), { force: true });
+				for (const job of [uploadJob, pullJob, namedJob, failedJob]) await job.remove();
+				for (const area of stagingLeft(fixture.name)) rmSync(area, { recursive: true, force: true });
+			}
 		});
 	});
 
