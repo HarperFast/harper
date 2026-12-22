@@ -51,8 +51,10 @@ import { hasProgressingBlobSends, drainBlobSends } from './blobSendDrain.ts';
 import { server } from '../../server/Server.ts';
 import * as env from '../../utility/environment/environmentManager.js';
 import * as logger from '../../utility/logging/harper_logger.js';
+const replicationLog = logger.forComponent('replication').conditional;
 import { verifyCertificate } from '../../security/certificateVerification/index.ts';
 import { startOnMainThread as startSubscriptionsOnMainThread } from './subscriptionManager.ts';
+import { createBackoff } from './backoff.ts';
 import {
 	subscribeToNodeUpdates,
 	getHDBNodeTable,
@@ -118,6 +120,8 @@ export function buildReplicationMtlsConfig(replicationOptions: any) {
 }
 
 export async function startOnMainThread(options) {
+	// this thread dials peers too, and a peer's own row may lack the `ca` another row carries
+	loadNodeCAs();
 	const configuration = ensureShardingConfiguration();
 	getResidencyMapTable();
 	if (env.get(CONFIG_PARAMS.REPLICATION_SHARDS) !== undefined || residencyDeclarationDatabases().length)
@@ -253,12 +257,15 @@ export async function start(options) {
 				} else {
 					logger.error(
 						`Incoming client connection from ${request.peerCertificate?.subjectaltname ?? request.ip} did not have valid certificate, you may need turn on enableRootCAs in the config if you are using a publicly signed certificate, or add the CA to the server's trusted CAs`,
-						authorizationError,
-						'certificate issuer',
-						request.peerCertificate.issuer,
-						'did not match any available CAs',
-						Array.from((Array.from(wsServers[0].secureContexts.values())[0] as any).options.availableCAs.keys())
+						authorizationError
 					);
+					if (replicationLog.debug)
+						replicationLog.debug(
+							'certificate issuer',
+							request.peerCertificate.issuer,
+							'did not match any available CAs',
+							Array.from((Array.from(wsServers[0].secureContexts.values())[0] as any).options.availableCAs.keys())
+						);
 				}
 			}
 			const hdbNodesStore = getHDBNodeTable().primaryStore;
@@ -312,15 +319,17 @@ export async function start(options) {
 					(request as any)._replicationAuthRejectReason =
 						`no hdb_nodes entry for ${certName}; run add_node from this node specifying the peer URL to register it`;
 					logger.warn(
-						`No node found for certificate common name/SANs: ${hostnames}, available nodes are ${Array.from(
-							hdbNodesStore
-								.getRange({})
-								.filter(({ value }) => value)
-								.map(({ key }) => key)
-						).join(', ')} and routes ${Array.from(routeByHostname.keys()).join(
-							', '
-						)}. Run add_node from this node specifying the peer URL to register it.`
+						`No node found for certificate common name/SANs: ${hostnames}. Run add_node from this node specifying the peer URL to register it.`
 					);
+					if (replicationLog.debug)
+						replicationLog.debug(
+							`Known nodes: ${Array.from(
+								hdbNodesStore
+									.getRange({})
+									.filter(({ value }) => value)
+									.map(({ key }) => key)
+							).join(', ')}; routes: ${Array.from(routeByHostname.keys()).join(', ')}`
+						);
 				}
 			} else if (request.ip) {
 				// try by IP address (readNodeForAuth: same decode-then-reconstruct path as the cert lookup)
@@ -331,10 +340,16 @@ export async function start(options) {
 					(request as any)._replicationAuthRejectReason =
 						`no hdb_nodes entry for IP ${request.ip}; run add_node from this node specifying the peer URL to register it`;
 					logger.info(
-						`No node found for IP address ${request.ip}, available nodes are ${Array.from(
-							new Set([...hdbNodesStore.getKeys(), ...routeByHostname.keys()])
-						).join(', ')}. Run add_node from this node specifying the peer URL to register it.`
+						`No node found for IP address ${request.ip}. Run add_node from this node specifying the peer URL to register it.`
 					);
+					if (replicationLog.debug)
+						replicationLog.debug(
+							`Known nodes and routes: ${Array.from(new Set([...hdbNodesStore.getKeys(), ...routeByHostname.keys()])).join(', ')}`
+						);
+				} else {
+					// A bare 'Unauthorized' cannot tell a trust problem from a missing registration; credentials on the
+					// request can still authorize it below.
+					(request as any)._replicationAuthRejectReason = certificateRejectReason(authorizationError);
 				}
 			}
 		}
@@ -382,25 +397,81 @@ export async function start(options) {
 		for (const updateContexts of contextUpdaters) updateContexts();
 	});
 }
-export function monitorNodeCAs(listener: () => void) {
-	let lastCaCount = 0;
+const ISSUER_TRUST_ERROR_CODES = new Set([
+	'UNABLE_TO_VERIFY_LEAF_SIGNATURE',
+	'UNABLE_TO_GET_ISSUER_CERT_LOCALLY',
+	'UNABLE_TO_GET_ISSUER_CERT',
+	'SELF_SIGNED_CERT_IN_CHAIN',
+	'DEPTH_ZERO_SELF_SIGNED_CERT',
+]);
+/**
+ * The close reason for a certificate refused at the TLS handshake. It must fit the 123-byte close-reason cap
+ * whole, so it names no peer: the dialer knows whom it dialed, and this node's log names the certificate.
+ */
+export function certificateRejectReason(authorizationError: string): string {
+	let remedy = "; see the rejecting node's log";
+	if (ISSUER_TRUST_ERROR_CODES.has(authorizationError))
+		remedy = '; the rejecting node must trust its CA or turn on enableRootCAs';
+	else if (authorizationError === 'CERT_HAS_EXPIRED' || authorizationError === 'CERT_NOT_YET_VALID')
+		remedy = '; check its validity dates';
+	return `certificate not accepted (${authorizationError})${remedy}`;
+}
+const CA_MONITOR_KEY = 'ca-monitor';
+let caListener: (() => void) | undefined;
+// the CA set's size when caListener last returned, kept across the watcher a refresh replaces
+let notifiedCaCount = 0;
+export function monitorNodeCAs(listener?: () => void) {
+	// A caller without a listener (startOnMainThread, core's restart handler) still re-scans, for a current
+	// server.nodes and CA set, and keeps start()'s listener so this thread's inbound TLS contexts follow new CAs.
+	if (listener) {
+		caListener = listener;
+		notifiedCaCount = 0;
+	}
+	const notify = caListener;
 	// keyed 'ca-monitor' so this watcher runs concurrently with the subscription-manager and
 	// replication-confirmation watchers; without a distinct key the subscription-manager's default-key
 	// subscribeToNodeUpdates would supersede (stop) this one and CA additions/rotations would stop
 	// updating the replication TLS contexts (harper-pro#460 review follow-up).
 	subscribeToNodeUpdates((node, name) => {
+		// a delivery means this watcher has scanned every row, so a pending load retry is moot
+		cancelCALoadRetry();
 		redialOnPrivateUrlChange(node, name);
-		logger.debug('Adding node CA', node?.ca?.slice(0, 60));
-		if (node?.ca) {
-			// we only care about nodes that have a CA
-			replicationCertificateAuthorities.add(node.ca);
-			// created a set of all the CAs that have been replicated, if changed, update the secure context
-			if (replicationCertificateAuthorities.size !== lastCaCount) {
-				lastCaCount = replicationCertificateAuthorities.size;
-				listener?.();
-			}
+		if (!node?.ca) return;
+		const ca = nodeCAPem(node.ca);
+		// a value that is neither text nor bytes would fail every TLS context built from the shared set
+		if (!ca) return logger.warn?.('Ignoring an unsupported ca value on hdb_nodes row', name);
+		logger.debug('Adding node CA', ca.slice(0, 60));
+		replicationCertificateAuthorities.add(ca);
+		if (replicationCertificateAuthorities.size !== notifiedCaCount) {
+			notify?.();
+			// only once it returns, so a notification that threw is retried
+			notifiedCaCount = replicationCertificateAuthorities.size;
 		}
-	}, 'ca-monitor');
+	}, CA_MONITOR_KEY);
+	cancelCALoadRetry();
+}
+let caLoadRetry: ReturnType<typeof setTimeout> | undefined;
+const caLoadBackoff = createBackoff({ initialMs: 1_000, maxMs: 60_000, minMs: 100 });
+function cancelCALoadRetry() {
+	clearTimeout(caLoadRetry);
+	caLoadRetry = undefined;
+	caLoadBackoff.reset();
+}
+function loadNodeCAs() {
+	try {
+		monitorNodeCAs();
+	} catch (error) {
+		// the rest of startup does not depend on it, and a dial without the CA fails closed until a retry loads it
+		logger.error?.('Could not load the hdb_nodes CAs; retrying', error);
+		caLoadRetry ??= setTimeout(() => {
+			caLoadRetry = undefined;
+			loadNodeCAs();
+		}, caLoadBackoff.nextDelay()).unref();
+	}
+}
+function nodeCAPem(ca: unknown): string | undefined {
+	if (typeof ca === 'string') return ca;
+	if (ca instanceof Uint8Array) return Buffer.from(ca).toString();
 }
 // Newest advertisement seen per peer: a queued redial must not act on one a later update replaced.
 const advertisedPrivateUrls = new Map<string, string | undefined>();
@@ -448,15 +519,8 @@ function assignReplicationSource(options) {
 	forEachReplicatedDatabase(options, (database, databaseName) => {
 		if (!database) {
 			// if no database, then the notification means the database was removed
-			const dbSubscriptions = options.databaseSubscriptions || databaseSubscriptions;
-			for (const [_url, dbConnections] of connections) {
-				const dbConnection = dbConnections.get(databaseName);
-				if (dbConnection) {
-					dbConnection.subscribe([], false);
-					dbConnections.delete(databaseName);
-				}
-			}
-			dbSubscriptions.delete(databaseName);
+			retireDroppedDatabase(databaseName);
+			(options.databaseSubscriptions || databaseSubscriptions).delete(databaseName);
 			releaseRecordLockTransport(databaseName);
 			return;
 		}
@@ -725,11 +789,9 @@ const MAX_TIMER_DELAY_MS = 2 ** 31 - 1;
 export async function sendOperationToNode(node, operation, options?) {
 	if (!options) options = {};
 	options.serverName = node.name;
-	// This runs on the main thread (operations API), which never populates replicationCertificateAuthorities
-	// with peer CAs (monitorNodeCAs runs only on the replication worker threads). Pass the target peer's
-	// specific CA (hdb_nodes.ca) so createWebSocket trusts it, matching how the worker subscription path
-	// trusts each node's CA. Bootstrap callers (add_node/clone) pass a bare { url } node with no ca and are unaffected.
-	if (node.ca) options.nodeCA = node.ca;
+	// covers a row this thread's CA watcher has not seen yet
+	const nodeCA = nodeCAPem(node.ca);
+	if (nodeCA) options.nodeCA = nodeCA;
 	const nodeUrl = getNodeURL(node);
 	// The receiver runs a forwarded operation as the connection's node, replacing hdb_user with that
 	// identity, so the sender's user record — and its refresh_token — is never needed there.
@@ -968,6 +1030,20 @@ export function iterateReplicatedDatabases(options, callback) {
 	}
 }
 
+// Once its cache entry is gone, nothing else (unsubscribeFromNode included) can reach a link that still has a retry
+// armed and a status entry, so the drop has to cancel both.
+export function retireDroppedDatabase(databaseName: string, connectionsByUrl = connections) {
+	for (const [url, dbConnections] of connectionsByUrl) {
+		const dbConnection = dbConnections.get(databaseName);
+		if (!dbConnection) continue;
+		dbConnections.delete(databaseName);
+		try {
+			dbConnection.unsubscribe();
+		} catch (error) {
+			logger.error('Error unsubscribing from a dropped database', url, databaseName, error);
+		}
+	}
+}
 /**
  * Iterate through all the databases and tables that are replicated, both those that exist now, and future databases that
  * are added or removed, calling the callback for each. Returns a handle whose remove() unsubscribes both watchers — the

@@ -48,6 +48,7 @@ suite('drainOnLoadFailure', { skip: process.platform === 'win32' }, (ctx: Contex
 
 		const all = await sendOperation(ctx.harper, { operation: 'get_status' });
 		ok(Array.isArray(all.systemStatus), JSON.stringify(all.systemStatus));
+		strictEqual(all.componentStatusComplete, true, 'every thread must answer the collection');
 		strictEqual(all.systemStatus.find((record: { id: string }) => record.id === 'availability')?.status, 'Unavailable');
 	});
 
