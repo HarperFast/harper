@@ -174,4 +174,74 @@ describe('NodeReplicationConnection.nudgeReconnect', () => {
 		connection.intentionallyUnsubscribed = true;
 		assert.equal(connection.nudgeReconnect(), false);
 	});
+	// Two peers each holding a leg to the other: every dial one makes is an arrival at the other.
+	function simulatePair({ socketLifetimeMs, durationMs, nudge = true }) {
+		const clock = { now: 1_000_000 };
+		const events = [];
+		globalThis.clearTimeout = (timer) => {
+			if (events.includes(timer)) timer.cleared = true;
+			else realClearTimeout(timer);
+		};
+		const legs = [0, 1].map((i) => {
+			const connection = new NodeReplicationConnection(null, null, 'db', 'peer');
+			connection.now = () => clock.now;
+			// the backoff keeps the generator it was created with, so a nudge's own draw leaves the
+			// jittered schedule identical with and without nudges
+			let seed = 0x9e3779b9 + i;
+			connection.random = () => (seed = (Math.imul(seed, 1_103_515_245) + 12_345) >>> 0) / 2 ** 32;
+			connection.setReconnectTimer = (fire, ms) => {
+				const timer = { at: clock.now + ms, fire, cleared: false, unref: () => timer };
+				events.push(timer);
+				return timer;
+			};
+			connection.copyStall.noteClosed = () => ({ holdMs: 0 });
+			return { connection, dials: 0, nudges: 0 };
+		});
+		legs.forEach((leg, i) => {
+			const peer = legs[1 - i];
+			leg.connection.connect = () => {
+				leg.dials++;
+				leg.connection.socketOpenedAt = clock.now;
+				if (nudge && peer.connection.nudgeReconnect()) peer.nudges++;
+				const close = { at: clock.now + socketLifetimeMs, cleared: false };
+				close.fire = () => {
+					leg.connection.noteSocketClosed();
+					leg.connection.reconnectScheduled = false;
+					leg.connection.scheduleReconnect();
+				};
+				events.push(close);
+			};
+			// out of step, as two independently escalated outages are
+			failedAttempts(leg.connection, 6 - 2 * i);
+			leg.connection.random = () => 0.5;
+		});
+		const end = clock.now + durationMs;
+		for (;;) {
+			const live = events.filter((event) => !event.cleared);
+			if (!live.length) break;
+			const next = live.reduce((a, b) => (b.at < a.at ? b : a));
+			if (next.at > end) break;
+			next.cleared = true;
+			clock.now = next.at;
+			next.fire();
+		}
+		return legs;
+	}
+
+	it('two peers whose legs fail right after identifying redial each other no faster than their backoff', () => {
+		const durationMs = 600_000;
+		const baseline = simulatePair({ socketLifetimeMs: 1_000, durationMs, nudge: false });
+		const nudged = simulatePair({ socketLifetimeMs: 1_000, durationMs });
+		assert.ok(nudged[0].nudges + nudged[1].nudges > 0, 'the arrivals must land while a retry is pending');
+		for (let i = 0; i < 2; i++) {
+			assert.ok(nudged[i].nudges <= 1, `leg ${i}: ${nudged[i].nudges} nudges`);
+			assert.ok(nudged[i].dials <= baseline[i].dials + 1, `leg ${i}: ${nudged[i].dials} vs ${baseline[i].dials}`);
+		}
+	});
+
+	it('two peers whose idle legs live a backoff ceiling redial each other at most once per ceiling', () => {
+		const durationMs = 600_000;
+		const legs = simulatePair({ socketLifetimeMs: 30_000, durationMs });
+		for (const leg of legs) assert.ok(leg.dials <= durationMs / 30_000 + 1, `${leg.dials} dials`);
+	});
 });
