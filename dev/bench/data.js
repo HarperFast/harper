@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797923596682,
+  "lastUpdate": 1797923600207,
   "repoUrl": "https://github.com/HarperFast/harper",
   "entries": {
     "YCSB Throughput (single-node)": [
@@ -27120,6 +27120,83 @@ window.BENCHMARK_DATA = {
           {
             "name": "E insert p99 — short ranges",
             "value": 109.56,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Kris Zyp",
+            "username": "kriszyp",
+            "email": "kriszyp@gmail.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "3cc8b22442b757bb8c872c7263ea6a142122c0e0",
+          "message": "Wait out npm registry lag in the release's dist-tag job, and move the main packages' dist-tags to trusted publishing (#5589)\n\n* Wait out npm registry lag in the release's dist-tag job, and move the main packages' dist-tags to trusted publishing\n\nnpm-tags failed on read-after-write lag and needed ten attempts for v5.5.0-alpha.1. promote now waits for the\nregistry to list its version (one 30-minute deadline per job), re-reads its tag write with backoff for about 90\nseconds before failing, and names the npmjs.com setting when the registry refuses a dist-tag write. harper,\n@harperfast/harper and @harperfast/harper-pro move their dist-tags through npm trusted publishing (npm ^11.21.0\nor >=12.2.0, checked first); the platform packages keep NPM_TOKEN.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nDispatch-Task: harper-release-npm-tags-registry-lag\n\n* Bound the dist-tag read-back on the clock and check npm before publishing\n\nAddress the pre-push review: the read-back stops at RELEASE_NPM_READBACK_SECONDS of elapsed time and reports\nwhat its last read showed; the serve wait never sleeps past its deadline; the job timeout fits a read-back\nfor every package after the deadline. `release-npm.sh check-npm` parses `npm --version` itself and runs in\n`verify` too, so an npm that cannot move dist-tags through trusted publishing stops the release before\nanything publishes. The semver comparisons no longer see the job's OIDC grant, and a refused dist-tag write\nnames the settings for the credential its step has.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nDispatch-Task: harper-release-npm-tags-registry-lag\n\n* Cap the waits' registry reads and sharpen the read-back and credential messages\n\nThe serve wait and the read-back pass --fetch-timeout/--fetch-retries so one stalled request cannot outlast\ntheir budgets; a failed read-back names the version it read before; an empty NPM_TOKEN is reported as\nsuch; check-npm rejects npm prereleases.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nDispatch-Task: harper-release-npm-tags-registry-lag\n\n* Give a late-reached name a few reads, and tighten the read-back and npm version parsing\n\nA promote reached after the shared deadline still gets three polls; read-back treats a non-string tag value as\nunreadable; check-npm requires a full x.y.z version; a setup-node placeholder token counts as no token; the job\ntimeout covers one capped read's overrun per package.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nDispatch-Task: harper-release-npm-tags-registry-lag\n\n* Give a late-reached name three reads, wait through unreadable reads, and size the job timeout to the capped reads\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nDispatch-Task: harper-release-npm-tags-registry-lag\n\n* Accept only a whole version as a read-back's tag value\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nDispatch-Task: harper-release-npm-tags-registry-lag\n\n* release-npm.sh: read npm 12.2's wrapped `npm view --json` objects\n\nnpm 12.2 prints an object result of `npm view --json` (dist-tags) inside a\none-element array; npm 11 prints it bare. jq then failed on `.[$tag]`, so\n`promote`, `dist-tag`, `preflight` and `image-aliases` could not read the\ntags. `viewPackage` now unwraps a one-element array holding an object, once,\nfor every read; an array result such as `versions` is left as it is.\n\nThe npm 12.2 tests share the tag-selection cases with npm 11 and cover\npromote with re-reads, a newer concurrent release, a stale tag after every\nre-read, a package npm has never had, and the image aliases. Checked against\nreal npm 12.2.3 and 11.21.3 and a local registry that serves writes late.\n\nDispatch-Task: harper-5589-npm12-view-json\nCo-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>\n\n* release-npm.sh: keep output jq cannot read whole as npm printed it\n\nviewPackage replaced the response with whatever jq had printed before it\nfailed, so a wrapped tag map followed by unparseable text read as a complete\nmap. Replace it only when jq succeeds. Scope the DESIGN.md line to JSON views\nand fix two test comments.\n\nDispatch-Task: harper-5589-npm12-view-json\nCo-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>\n\n* release-npm.sh: fail a view that printed more than one JSON value\n\njq without --slurp judged only its last output, so a wrapped tag map followed\nby a second value replaced the response with the first object, and the\ncallers read a bare pair last-value-wins. viewPackage now fails a read of\nseveral values and unwraps only a single wrapped object.\n\nDispatch-Task: harper-5589-npm12-view-json\nCo-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-22T04:59:36Z",
+          "url": "https://github.com/HarperFast/harper/commit/3cc8b22442b757bb8c872c7263ea6a142122c0e0"
+        },
+        "date": 1797923599597,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "C read p99 — read only",
+            "value": 7.64,
+            "unit": "ms"
+          },
+          {
+            "name": "B read p99 — read mostly",
+            "value": 7.33,
+            "unit": "ms"
+          },
+          {
+            "name": "B update p99 — read mostly",
+            "value": 10.94,
+            "unit": "ms"
+          },
+          {
+            "name": "A read p99 — update heavy",
+            "value": 12.66,
+            "unit": "ms"
+          },
+          {
+            "name": "A update p99 — update heavy",
+            "value": 17.35,
+            "unit": "ms"
+          },
+          {
+            "name": "F read p99 — read-modify-write",
+            "value": 13.83,
+            "unit": "ms"
+          },
+          {
+            "name": "F rmw p99 — read-modify-write",
+            "value": 29.55,
+            "unit": "ms"
+          },
+          {
+            "name": "D read p99 — read latest",
+            "value": 10.25,
+            "unit": "ms"
+          },
+          {
+            "name": "D insert p99 — read latest",
+            "value": 13.59,
+            "unit": "ms"
+          },
+          {
+            "name": "E scan p99 — short ranges",
+            "value": 140.86,
+            "unit": "ms"
+          },
+          {
+            "name": "E insert p99 — short ranges",
+            "value": 133.51,
             "unit": "ms"
           }
         ]
