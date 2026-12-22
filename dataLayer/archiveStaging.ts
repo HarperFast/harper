@@ -205,19 +205,23 @@ function assertDestinationsApart(destinations: string[]): void {
 		return join(realpathSync(existing), relative(existing, path));
 	};
 	const resolved = destinations.map((destination) => resolve(destination));
-	// and by the entry a rename moves, which a link at the leaf would hide from the first
-	assertApart(resolved.map(throughLinks));
-	assertApart(resolved.map((path) => join(throughLinks(dirname(path)), basename(path))));
+	assertApart(resolved, resolved.map(throughLinks));
+	// a link on the way, which resolving hides, is what a rename of the destination above it carries away
+	assertApart(resolved, resolved);
+	assertApart(
+		resolved,
+		resolved.map((path) => join(throughLinks(dirname(path)), basename(path)))
+	);
 }
 
-function assertApart(paths: string[]): void {
+function assertApart(names: string[], paths: string[]): void {
 	for (const [index, path] of paths.entries()) {
-		const other = paths.find(
-			(candidate, at) => at !== index && (candidate === path ? at > index : candidate.startsWith(path + sep))
+		const at = paths.findIndex(
+			(candidate, other) => other !== index && (candidate === path ? other > index : candidate.startsWith(path + sep))
 		);
-		if (other === undefined) continue;
+		if (at === -1) continue;
 		throw new ClientError(
-			`Cannot restore an archive while ${other} is ${other === path ? 'also' : 'inside'} ${path}: the restore installs the database directory and each blob path by renaming it, so each must be a directory of its own (storage.path, storage.blobPaths)`
+			`Cannot restore an archive while ${names[at]} is ${paths[at] === path ? 'also' : 'inside'} ${names[index]}: the restore installs the database directory and each blob path by renaming it, so each must be a directory of its own (storage.path, storage.blobPaths)`
 		);
 	}
 }
@@ -715,10 +719,7 @@ function statIfPresent(path: string, followLink = true) {
 	}
 }
 
-/**
- * The entry at a destination, as a rename meets it. A rename replaces a link rather than following it, so
- * restoring over one would leave the directory it names on its old files.
- */
+/** The entry at a destination as a rename meets it: one that replaces a link rather than following it. */
 function unlinkedEntry(path: string) {
 	const entry = statIfPresent(path, false);
 	if (entry?.isSymbolicLink()) {
@@ -733,7 +734,7 @@ function unlinkedEntry(path: string) {
 function linkRefusal(path: string, reason: string): ClientError {
 	let described = '';
 	try {
-		described = ` to ${readlinkSync(path)}`;
+		described = ` to ${JSON.stringify(readlinkSync(path))}`;
 		if (!pathPresent(path)) described += ', which does not exist';
 	} catch {
 		// only the description is lost (a link removed since, a loop); the lstat decided the refusal
@@ -814,11 +815,11 @@ function partAction(part: StagedPart): PartAction {
 	}
 	if (!destination) return 'install';
 	if (previous) {
-		// only here: with the destination gone, a link here is one an earlier swap moved aside, which removing the staging unlinks
+		// a link left by an earlier swap's move aside, with the destination gone, still resumes
 		if (previous.isSymbolicLink()) {
 			throw linkRefusal(
 				part.previous,
-				`it occupies the path ${part.destination} is moved aside to. Move that link out of the staging area without changing what it points to, then resume the restore`
+				`it occupies the path ${part.destination} is moved aside to. Move that link out of the staging area without changing what it points to, then retry`
 			);
 		}
 		throw new Error(
@@ -874,6 +875,11 @@ export function assertStagedRootCount(record: StagedRecord, blobRoots: string[])
 	}
 }
 
+/** Checked before the checks that follow links, so a linked destination is refused as one. */
+export function assertStagedPartsUnlinked(record: StagedRecord): void {
+	for (const part of record.parts) unlinkedEntry(part.destination);
+}
+
 /**
  * Before anything is destroyed: the record is proven, every destination is where current configuration
  * puts it and is not LMDB, and every part is either already installed or still staged and renamable.
@@ -892,8 +898,7 @@ export function verifyStagedSwap(record: StagedRecord, databaseDir: string, blob
 		);
 	}
 	assertStagedRootCount(record, blobRoots);
-	// before the checks that follow links, so a linked part is refused as one
-	for (const part of record.parts) unlinkedEntry(part.destination);
+	assertStagedPartsUnlinked(record);
 	assertDestinationsApart([databaseDir, ...blobRoots]);
 	assertRocksDestination(record.database, databaseDir);
 	for (const part of record.parts) assertRenamable(part, partAction(part));

@@ -243,7 +243,6 @@ describe('archive staging', function () {
 		it('refuses before renaming anything a blob root that is a dangling link, naming the link and its target', function () {
 			stage();
 			const engine = statSync(databaseDir).ino;
-			// what a lost volume leaves where storage.blobPaths linked the blob root to it
 			const target = join(root, 'lost-volume', 'orders');
 			rmSync(blobRoots[0], { recursive: true });
 			symlinkSync(target, blobRoots[0], 'junction');
@@ -467,13 +466,19 @@ describe('archive staging', function () {
 				() => createStagingAreas(planStaging(dir, [join(root, 'alias', 'orders')], mintStagingId())),
 				/ is also /
 			);
-			// a blob root inside the database directory, linked out of it: the engine's rename would carry the link away
+			// a blob root inside the database directory but linked out of it
 			mkdirSync(join(root, 'volume'), { recursive: true });
 			mkdirSync(dir, { recursive: true });
 			symlinkSync(join(root, 'volume'), join(dir, 'blobs'), 'junction');
 			assert.throws(
 				() => createStagingAreas(planStaging(dir, [join(dir, 'blobs')], mintStagingId())),
-				(error) => error.statusCode === 400 && /orders.blobs is inside \S*orders:/.test(error.message)
+				(error) => error.statusCode === 400 && error.message.includes(`${join(dir, 'blobs')} is inside ${dir}`)
+			);
+			// and one reached through such a link
+			assert.throws(
+				() => createStagingAreas(planStaging(dir, [join(dir, 'blobs', 'orders')], mintStagingId())),
+				(error) =>
+					error.statusCode === 400 && error.message.includes(`${join(dir, 'blobs', 'orders')} is inside ${dir}`)
 			);
 			rmSync(dir, { recursive: true });
 			// a sibling whose name only starts with the other's is apart
