@@ -3547,6 +3547,7 @@ addExtension({
 	},
 	pack: function (blob) {
 		let storageInfo = storageInfoForBlob.get(blob);
+		let recordKey: string | undefined;
 		if (encodeForStorageForRecordId !== undefined) {
 			blobsWereEncoded = true;
 			if (storageInfo?.recordId !== undefined) {
@@ -3555,7 +3556,7 @@ addExtension({
 					storageInfo.recordKey === undefined
 						? storageInfo.recordId === encodeForStorageForRecordId
 						: storageInfo.recordStore === currentRecordStore &&
-							storageInfo.recordKey === objectKeyBytes(encodeForStorageForRecordId);
+							storageInfo.recordKey === (recordKey = objectKeyBytes(encodeForStorageForRecordId));
 				if (!sameRecord) throw new Error('Cannot use the same blob in two different records');
 			}
 		}
@@ -3589,7 +3590,7 @@ addExtension({
 			}
 			storageInfo.recordId = encodeForStorageForRecordId;
 			storageInfo.recordStore = currentRecordStore;
-			storageInfo.recordKey = objectKeyBytes(encodeForStorageForRecordId);
+			storageInfo.recordKey = recordKey ?? objectKeyBytes(encodeForStorageForRecordId);
 			// Per-node hint only — a replication sender uses it to skip the header sniff for the
 			// uncompressed majority, but always confirms against the local file header before sending
 			// raw: a relayed record (or an in-place repair) can outlive the storage form recorded here.

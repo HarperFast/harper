@@ -14394,7 +14394,8 @@ export function replicateOverWS(
 			if (frameSettle) endTxnEvent.onSettled = frameSettle;
 			endTxnBorrowHolds = frameBorrowHolds;
 			frameBorrowHolds = undefined;
-			// a held stream runs neither onCommit nor onFailure, and a queue closed with this event in it runs only onDropped
+			// a held stream runs neither onCommit nor onFailure. A queue closed with this event in it leaves the holds to
+			// their age cap: core may still be committing an earlier transaction of this frame that needs them.
 			if (frameQueuedCopyRows || endTxnBorrowHolds) {
 				const release = () => {
 					if (frameQueuedCopyRows) releaseQueuedCopyRows(frameQueuedCopyRows);
@@ -14402,7 +14403,6 @@ export function replicateOverWS(
 				};
 				const settle = frameSettle;
 				endTxnEvent.onSettled = settle ? () => (settle(), release()) : release;
-				endTxnEvent.onDropped = release;
 			}
 			sendFrameEndTxn(
 				tableSubscriptionToReplicator,
