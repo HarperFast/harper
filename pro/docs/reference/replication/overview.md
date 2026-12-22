@@ -125,6 +125,7 @@ With dedicated replication threads:
 - When `replication.threads` is not set and an application registers `setResidency`, `setResidencyById` or `setComputedAttribute` on an indexed attribute at startup, no replication threads start, and a warning names the tables. These hooks are deprecated in v5.4.0.
 - `threads.count: 0` (no worker threads) ignores the setting.
 - On macOS and Windows, which lack `SO_REUSEPORT`, only one replication thread listens on the replication port; the others carry outbound subscriptions.
+- A replication thread whose event loop stops yielding has its subscriptions moved to another replication thread. When it is the only replication thread, Harper recycles it instead, once it has gone 120 seconds without reporting and at most once every 10 minutes: it terminates the thread and starts a fresh one when the thread exits, and each recycle counts toward the limit of 50 unexpected restarts, which a thread and its replacements share. A thread blocked inside native code may never exit; Harper then raises the `threads.recycle-stuck` status, and a process restart recovers the node. On Bun, or once the restart limit is spent, the thread is not recycled and Harper raises one `replication.recycle-refused` status naming the reason.
 - Changing the number of threads takes effect only on a full `restart` of Harper; `restart_service` does not start or stop replication threads. An unscoped `restart_service` does restart the existing replication threads, and deploying or dropping a component does not.
 
 Schema-defined [sharding](./residency.md) runs on application, operations and dedicated replication threads; it is an alternative to the thread-local residency setters.
@@ -216,6 +217,8 @@ replication:
         - 1769F7D6A
         - QA69C7E2S
 ```
+
+Removing a node does not remove its CA from the ones Harper trusts for replication: each thread keeps every CA it has loaded from `hdb_nodes` rows for as long as that thread runs.
 
 ### Insecure IP-Based Authentication
 

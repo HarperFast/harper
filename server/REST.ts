@@ -13,7 +13,8 @@ import {
 } from '../server/serverHelpers/contentTypes.ts';
 import { addAnalyticsListener, recordAction, recordActionBinary } from '../resources/analytics/write.ts';
 import * as harperLogger from '../utility/logging/harper_logger.ts';
-import { ServerError, ClientError } from '../utility/errors/hdbError.ts';
+import { ServerError, ClientError, SubscriptionOverflowError } from '../utility/errors/hdbError.ts';
+import { METRIC } from '../resources/analytics/metadata.ts';
 import { Resources } from '../resources/Resources.ts';
 import {
 	Resource,
@@ -23,7 +24,7 @@ import {
 	searchOpening,
 	releaseSearchOpening,
 } from '../resources/Resource.ts';
-import { IterableEventQueue } from '../resources/IterableEventQueue.ts';
+import { BoundedEventQueue, IterableEventQueue } from '../resources/IterableEventQueue.ts';
 import { transaction } from '../resources/transaction.ts';
 import { Headers, mergeHeaders, addVaryHeader } from '../server/serverHelpers/Headers.ts';
 import { generateJsonApi } from '../resources/openApi.ts';
@@ -39,7 +40,10 @@ import {
 import { toCloseReason } from './serverHelpers/webSocketCloseReason.ts';
 import {
 	PRE_VERDICT_LIMIT_REASON,
+	PRE_VERDICT_MAX_BYTES,
 	UNDECODABLE_MESSAGE_REASON,
+	UNREAD_LIMIT_REASON,
+	UNREAD_MAX_FRAMES,
 	WEBSOCKET_INVALID_PAYLOAD,
 	WEBSOCKET_MESSAGE_TOO_BIG,
 	WEBSOCKET_OPEN,
@@ -47,6 +51,7 @@ import {
 	closeAndStopReading,
 } from './serverHelpers/webSocketAdmission.ts';
 import { completeMultipartBody, cancelMultipartBody } from './serverHelpers/multipartForm.ts';
+import { registeredProtocolTokens } from './serverHelpers/webSocketProtocol.ts';
 import {
 	EVENT_STREAM_RESUME_MODES,
 	resumeTableEventStream,
@@ -115,14 +120,25 @@ function finalizeResponse(
 		// have a valid Headers object) or it will throw an error
 		responseData.headers = responseHeaders;
 	if (preconditionsEnabled && (method === 'GET' || method === 'HEAD') && hasPreconditions(request.headers.asObject)) {
+		const candidate = {
+			status: responseData.status ?? status ?? 200,
+			headers: responseHeaders,
+			body: responseData.body,
+		};
 		const conditional = applyReadPreconditions(
-			{ status: responseData.status ?? status ?? 200, headers: responseHeaders, body: responseData.body },
+			candidate,
 			request,
 			method,
 			request.lastModified,
 			responseData.body === undefined ? ('data' in responseData ? responseData.data : responseData) : undefined
 		);
-		if (conditional.status === 304) return conditional;
+		if (conditional.status === 304) {
+			if (conditional === candidate && !responseData.body) {
+				(candidate as any)[READ_DISCARDED] = true;
+				discardReadResponse(candidate, readSource(responseData));
+			}
+			return conditional;
+		}
 	}
 	// if no body, look for provided data to serialize
 	if (!responseData.body) {
@@ -267,7 +283,7 @@ function pathExtensionContentType(resource, target: RequestTarget, request): str
 }
 
 function logIteratorReturnFailure(error) {
-	harperLogger.warn('Ending the response of a refused WebSocket connection failed:', errorForLog(error));
+	harperLogger.warn('Ending the response of a closed WebSocket connection failed:', errorForLog(error));
 }
 
 function unapplied(writeCondition): boolean {
@@ -300,9 +316,31 @@ function discardReadResponse(response, sourceData) {
 		}
 	} catch (error) {
 		logDiscardError(error);
-	} finally {
-		discardSerializedStream(response.body);
 	}
+	try {
+		discardSerializedStream(response.body);
+	} catch (error) {
+		logDiscardError(error);
+	}
+}
+
+function readSource(value) {
+	return value?.headers && 'data' in value ? value.data : value;
+}
+
+const NO_BODY = Object.freeze({ body: undefined });
+
+// Never throws: a failure to release must not replace the response or error it runs for. A value without headers
+// is not a response, so its own `body` field is left alone.
+function discardUnsent(response, value, source?) {
+	let target = response === value ? NO_BODY : response;
+	try {
+		if (target === NO_BODY && value?.headers) target = value;
+		source ??= readSource(value);
+	} catch (error) {
+		logDiscardError(error);
+	}
+	discardReadResponse(target, source);
 }
 
 // An awaited opening started every search a concatenation joined, and its cursor closes only the one it is reading.
@@ -363,9 +401,10 @@ function setReadValidators(headers, lastModification: number, httpOptions) {
 		headers.set('Last-Modified', new Date(lastModification).toUTCString());
 }
 
-// the 304s applyReadPreconditions answers after discarding the read, unlike one a resource returns itself
-const discardedByPreconditions = new WeakSet<object>();
+// Marks a 304 built here whose read was already discarded, unlike a 304 a resource returns itself.
+const READ_DISCARDED = Symbol('readDiscarded');
 
+// Discards the read only when it answers 304; when it throws, the read stays the caller's.
 function applyReadPreconditions(response, request, method: string, lastModified?: number, sourceData?) {
 	if ((method !== 'GET' && method !== 'HEAD') || response.status < 200 || response.status >= 300) return response;
 	const incoming = request.headers.asObject;
@@ -373,43 +412,31 @@ function applyReadPreconditions(response, request, method: string, lastModified?
 	const checkDate =
 		(incoming['if-match'] === undefined && incoming['if-unmodified-since'] !== undefined) ||
 		(incoming['if-none-match'] === undefined && incoming['if-modified-since'] !== undefined);
-	let result;
-	try {
-		result = evaluatePreconditions(
-			incoming,
-			method,
-			true,
-			response.headers.get('ETag'),
-			checkDate ? (parseHttpDate(response.headers.get('Last-Modified')) ?? lastModified) : undefined
-		);
-	} catch (error) {
-		discardReadResponse(response, sourceData);
-		throw error;
-	}
-	if (result) {
-		try {
-			if (sourceData !== undefined) {
-				const binary =
-					sourceData instanceof Uint8Array || sourceData instanceof Blob || isHttpPassThroughEnvelope(sourceData);
-				if (!binary) {
-					findBestSerializer(request);
-					addVaryHeader(response.headers, 'Accept');
-				}
-				addVaryHeader(response.headers, 'Accept-Encoding');
-			}
-		} finally {
-			discardReadResponse(response, sourceData);
+	const result = evaluatePreconditions(
+		incoming,
+		method,
+		true,
+		response.headers.get('ETag'),
+		checkDate ? (parseHttpDate(response.headers.get('Last-Modified')) ?? lastModified) : undefined
+	);
+	if (!result) return response;
+	if (sourceData !== undefined) {
+		const binary =
+			sourceData instanceof Uint8Array || sourceData instanceof Blob || isHttpPassThroughEnvelope(sourceData);
+		if (!binary) {
+			findBestSerializer(request);
+			addVaryHeader(response.headers, 'Accept');
 		}
-		if (result === 412) throw new ClientError('Request precondition failed', 412);
-		// Only foreign (possibly immutable) Response headers need a copy.
-		const headers =
-			response.headers === request.responseHeaders ? response.headers : mergeHeaders(new Headers(), response.headers);
-		for (const header of ['Content-Length', 'Content-Type', 'Content-Encoding']) headers.delete(header);
-		const notModified = { status: 304, headers, body: undefined };
-		discardedByPreconditions.add(notModified);
-		return notModified;
+		addVaryHeader(response.headers, 'Accept-Encoding');
 	}
-	return response;
+	if (result === 412) throw new ClientError('Request precondition failed', 412);
+	// Only foreign (possibly immutable) Response headers need a copy.
+	const headers =
+		response.headers === request.responseHeaders ? response.headers : mergeHeaders(new Headers(), response.headers);
+	for (const header of ['Content-Length', 'Content-Type', 'Content-Encoding']) headers.delete(header);
+	// last: whatever throws before it leaves the read to the caller
+	discardReadResponse(response, sourceData);
+	return { status: 304, headers, body: undefined, [READ_DISCARDED]: true };
 }
 
 async function http(request: Request, nextHandler, resources: Resources, httpOptions: any, mountKey: string) {
@@ -425,6 +452,10 @@ async function http(request: Request, nextHandler, resources: Resources, httpOpt
 	// declared outside the try so a thrown Response is serialized against the same target
 	let target: RequestTarget;
 	let resource: typeof Resource;
+	let responseData;
+	let unsent;
+	// the source serialized from an envelope, which its own data getter may no longer return
+	let unsentSource;
 	try {
 		request.responseHeaders = headers;
 		request.response = {
@@ -673,7 +704,7 @@ async function http(request: Request, nextHandler, resources: Resources, httpOpt
 					throw new ServerError(`Method ${method} is not recognized`, 501);
 			}
 		};
-		let responseData = await transaction(
+		responseData = await transaction(
 			request,
 			writeCondition
 				? async () => {
@@ -684,7 +715,7 @@ async function http(request: Request, nextHandler, resources: Resources, httpOpt
 								? (result.status ?? request.response.status)
 								: request.response.status;
 							if (unapplied(writeCondition) && !(replyStatus >= 400)) {
-								if (result?.headers) discardSerializedStream(result.body);
+								if (result != null) discardUnsent(result, result);
 								throw new ClientError('The resource did not apply the write precondition', 501);
 							}
 							return result;
@@ -696,6 +727,7 @@ async function http(request: Request, nextHandler, resources: Resources, httpOpt
 					}
 				: dispatch
 		);
+		unsent = responseData;
 		if (writeCondition?.release) {
 			await writeCondition.release();
 			writeCondition.release = undefined;
@@ -716,6 +748,7 @@ async function http(request: Request, nextHandler, resources: Resources, httpOpt
 		} else if (responseData.headers) {
 			// if response is a Response object (or response-like envelope with headers), use it as the response
 			const data = 'data' in responseData ? responseData.data : responseData;
+			unsentSource = data;
 			const deferred =
 				(method === 'GET' || method === 'HEAD') && responseData.body === undefined && isDeferredRead(data);
 			const response = finalizeResponse(
@@ -728,6 +761,7 @@ async function http(request: Request, nextHandler, resources: Resources, httpOpt
 				target,
 				resource
 			);
+			unsent = response.status === 304 && response !== responseData && response[READ_DISCARDED] ? undefined : response;
 			if (openedSearch) releaseWithBody(response, openedSearch, !responseData.body);
 			const startup = readStreamStartup(response.body, request.method, method);
 			if (startup) await startup;
@@ -743,7 +777,8 @@ async function http(request: Request, nextHandler, resources: Resources, httpOpt
 				deferred && conditionalRead
 					? applyReadPreconditions(response, request, method, lastModification, data)
 					: response;
-			if (request.method === 'HEAD' && !discardedByPreconditions.has(conditional)) {
+			if (request.method === 'HEAD' && unsent !== undefined && conditional === response) {
+				unsent = undefined;
 				discardReadResponse(conditional, data);
 				if (!(conditional instanceof Response)) conditional.body = undefined;
 			}
@@ -761,6 +796,7 @@ async function http(request: Request, nextHandler, resources: Resources, httpOpt
 			headers,
 			body: undefined,
 		};
+		unsent = responseObject;
 		// #1565 converse: a declared `@table(cacheControl: "...")`/static cacheControl is emitted on
 		// anonymous reads so a shared cache/CDN can store public responses. Emission requires the
 		// explicit declaration — "the anonymous request succeeded" alone doesn't establish that the
@@ -802,6 +838,8 @@ async function http(request: Request, nextHandler, resources: Resources, httpOpt
 					? applyReadPreconditions(responseObject, request, method, lastModification, responseData)
 					: responseObject;
 			if (conditional.status === 304) {
+				unsent = undefined;
+				if (conditional === responseObject) discardReadResponse(conditional, responseData);
 				if ((target as any)?.isCollection) addVaryHeader(conditional.headers, 'Prefer');
 				return conditional;
 			}
@@ -827,19 +865,22 @@ async function http(request: Request, nextHandler, resources: Resources, httpOpt
 		const response = deferredReadConditions
 			? applyReadPreconditions(responseObject, request, method, lastModification, responseData)
 			: responseObject;
-		if (request.method === 'HEAD' && responseData !== undefined && !discardedByPreconditions.has(response)) {
+		if (request.method === 'HEAD' && responseData !== undefined && response === responseObject) {
+			unsent = undefined;
 			discardReadResponse(response, responseData);
 			response.body = undefined; // we want everything else to be the same as GET, but then omit the body
 		}
 		return response;
 	} catch (error) {
+		// before the error is serialized, which can fail on the same Accept header
+		if (unsent) discardUnsent(unsent, responseData, unsentSource);
 		cancelMultipartBody(request.data);
 		if (openedSearch) releaseSearchOpening(openedSearch);
 		error ??= new Error('Unknown error occurred');
 		// a thrown Response short-circuits as the response, the same as returning one
 		if (error instanceof Response) {
 			if (unapplied(writeCondition) && error.status < 400) {
-				discardSerializedStream(error.body);
+				discardUnsent(error, error);
 				error = new ClientError('The resource did not apply the write precondition', 501);
 			} else {
 				try {
@@ -853,8 +894,9 @@ async function http(request: Request, nextHandler, resources: Resources, httpOpt
 						target,
 						resource
 					);
-				} catch (preconditionError) {
-					error = preconditionError;
+				} catch (finalizeError) {
+					discardUnsent(error, error);
+					error = finalizeError;
 				}
 			}
 		}
@@ -979,6 +1021,8 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 			mountResumeModes.set(mountKey, { mode: eventStreamResume, application: scope.appName });
 	};
 	if (startedMounts.has(mountKey)) return declareResumeMode();
+	// so an invalid token cannot leave the route marked started without its WebSocket handler
+	if ((httpOptions as any).webSocket !== false) registeredProtocolTokens((httpOptions as any).subProtocol);
 	scope.server.http(
 		(request: any, nextHandler) =>
 			request.isWebSocket ? undefined : http(request, nextHandler, resources, httpOptions, mountKey),
@@ -991,7 +1035,7 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 	scope.server.ws(
 		async (ws, request: any, chainCompletion) => {
 			connectionCount++;
-			const incomingMessages = new IterableEventQueue();
+			const incomingMessages = new BoundedEventQueue(UNREAD_MAX_FRAMES, PRE_VERDICT_MAX_BYTES);
 			if (!addedMetrics) {
 				addedMetrics = true;
 				addAnalyticsListener(reportConnections);
@@ -1014,6 +1058,18 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 				else refuse(WEBSOCKET_MESSAGE_TOO_BIG, PRE_VERDICT_LIMIT_REASON);
 			};
 			const deliver = (body) => {
+				if (!incomingMessages.canAccept(body.length)) {
+					// before the close listeners: one that overflows the response would otherwise answer 1013, not 1009
+					refused = true;
+					try {
+						// first: uWS runs the socket's close listeners inside the close that refuse() sends
+						incomingMessages.close();
+					} catch (error) {
+						harperLogger.warn('A WebSocket close listener failed:', errorForLog(error));
+					}
+					refuse(WEBSOCKET_MESSAGE_TOO_BIG, UNREAD_LIMIT_REASON);
+					return false;
+				}
 				let data;
 				try {
 					if (!deserializer)
@@ -1029,7 +1085,15 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 					return false;
 				}
 				recordAction(body.length, 'bytes-received', request.handlerPath, 'message', 'ws');
-				incomingMessages.push(data);
+				try {
+					incomingMessages.deliver(data, body.length);
+				} catch (error) {
+					// runs inside the transport's callback, where a throw is uncaught
+					harperLogger.error(errorForLog(error));
+					// a listener may already have closed it for an overflow, which keeps its slow reader
+					if (!refused && !closed) refuse(1011, toCloseReason(errorToString(error)));
+					return false;
+				}
 				return true;
 			};
 			let messageListener = holdFrame;
@@ -1038,14 +1102,20 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 				heldFrames = undefined;
 				onDrain();
 				closeAndStopReading(ws, code, reason, messageListener);
+				releaseResponse();
+			};
+			(ws as any).on('message', holdFrame);
+			let iterator;
+			let responseReleased = false;
+			const releaseResponse = () => {
+				if (responseReleased || !iterator) return;
+				responseReleased = true;
 				try {
-					Promise.resolve(iterator?.return?.()).catch(logIteratorReturnFailure);
+					Promise.resolve(iterator.return?.()).catch(logIteratorReturnFailure);
 				} catch (error) {
 					logIteratorReturnFailure(error);
 				}
 			};
-			(ws as any).on('message', holdFrame);
-			let iterator;
 			const socket = (ws as any)._socket;
 			let closed = false;
 			let resolveDrain: (() => void) | undefined;
@@ -1061,10 +1131,38 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 				onDrain();
 				connectionCount--;
 				recordActionBinary(!hasError, 'connection', 'ws', 'disconnect');
-				incomingMessages.emit('close');
-				iterator?.return?.();
-				request._abort?.();
+				try {
+					incomingMessages.endWhenRead();
+				} catch (error) {
+					harperLogger.warn('A WebSocket close listener failed:', errorForLog(error));
+				} finally {
+					releaseResponse();
+					try {
+						request._abort?.();
+					} catch (error) {
+						harperLogger.warn('Aborting a closed WebSocket request failed:', errorForLog(error));
+					}
+				}
 			});
+			// runs from the subscription's 'close', which must reach its other listeners
+			const closeForOverflow = (error: SubscriptionOverflowError) => {
+				if (refused || closed) return;
+				// not refuse(): its drop after two seconds would end a slow reader before it reads the close
+				refused = true;
+				onDrain();
+				(ws as any).removeListener('message', messageListener);
+				try {
+					recordActionBinary(true, METRIC.SUBSCRIPTION_OVERFLOW, 'ws');
+				} catch (error) {
+					harperLogger.warn(errorForLog(error));
+				}
+				try {
+					ws.close(WS_TRY_AGAIN_LATER, toCloseReason(errorToString(error)));
+				} catch (error) {
+					harperLogger.warn(errorForLog(error));
+				}
+				releaseResponse();
+			};
 			try {
 				await chainCompletion;
 				// a shutdown can start the close before the verdict
@@ -1107,16 +1205,32 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 					});
 					iterator = responseStream[Symbol.asyncIterator]();
 					if (closed || refused) {
-						await iterator.return?.();
+						releaseResponse();
 						return;
+					}
+					// this loop can be waiting on 'drain' when the subscription overflows, and would not read it again
+					if (responseStream instanceof IterableEventQueue) {
+						const onSourceClose = () => {
+							if (responseStream.closedWith instanceof SubscriptionOverflowError)
+								closeForOverflow(responseStream.closedWith);
+						};
+						if (responseStream.closed) onSourceClose();
+						// ahead of the resource's own listeners, so one that throws cannot skip it
+						else responseStream.prependOnceListener('close', onSourceClose);
 					}
 
 					while (!closed && !refused) {
 						const result = await iterator.next();
 						if (result.done || closed || refused) break;
+						if (result.value instanceof SubscriptionOverflowError) {
+							closeForOverflow(result.value);
+							break;
+						}
 						const messageBinary = await serializeMessage(result.value, request);
 						if (closed || refused) break;
 						ws.send(messageBinary as string | Buffer<ArrayBuffer>);
+						// a send the transport dropped closed the connection, whenever its 'close' is emitted
+						if (closed || socket?.closed) break;
 						recordAction(messageBinary.length, 'bytes-sent', request.handlerPath, 'message', 'ws');
 						if (socket?.writableNeedDrain && !closed && !refused) {
 							await new Promise<void>((resolve) => {
@@ -1127,7 +1241,8 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 					}
 				}
 			} catch (error) {
-				if (error.statusCode) {
+				if (error instanceof SubscriptionOverflowError) closeForOverflow(error);
+				else if (error.statusCode) {
 					if (error.statusCode === 500) harperLogger.warn(errorForLog(error));
 					else harperLogger.info(errorForLog(error));
 				} else harperLogger.error(errorForLog(error));
@@ -1143,6 +1258,7 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 		{ after: 'authentication', ...(httpOptions as any) }
 	);
 }
+const WS_TRY_AGAIN_LATER = 1013;
 const HTTP_TO_WEBSOCKET_CLOSE_CODES = {
 	401: 3000,
 	403: 3003,

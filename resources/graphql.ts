@@ -25,6 +25,7 @@ import { validateDecisionSchema } from './models/decision.ts';
 import { assertDerivedFieldOwnership } from './models/embedHook.ts';
 import type { DecideConfig } from './models/decideHook.ts';
 import type { DecisionLeaf } from './models/types.ts';
+import { compileRowAccess } from './rowAccess.ts';
 
 const PRIMITIVE_TYPES = ['ID', 'Int', 'Float', 'Long', 'String', 'Boolean', 'Date', 'Bytes', 'Any', 'BigInt', 'Blob'];
 
@@ -216,7 +217,8 @@ server.knownGraphQLDirectives.push(
 	'expiresAt',
 	'allow',
 	'enumerable',
-	'hidden'
+	'hidden',
+	'rowAccess'
 );
 /**
  * This is the entry point for handling GraphQL schemas (and server-side defined queries, eventually). This will be
@@ -339,6 +341,8 @@ async function processGraphQLSchema(
 							typeDef.randomAccessFields = typeDef.randomAccessFields === true || typeDef.randomAccessFields === 'true';
 						typeDef.expiration ??= null;
 						typeDef.eviction ??= null;
+						// null clears rules a reload removed, as for cacheControl
+						typeDef.rowAccess ??= null;
 						// schema is authoritative for the TTL and cacheControl: null (vs undefined) clears a removed directive on reload;
 						// coerce to a header-safe string so a non-string arg or CRLF can't reach the HTTP response
 						typeDef.cacheControl =
@@ -361,6 +365,15 @@ async function processGraphQLSchema(
 							policy[arg.name.value] = coerceDirectiveValue(arg.value);
 						}
 						shardedDeclarations.set(typeDef, policy);
+					}
+					if (directive.name.value === 'rowAccess') {
+						const rowAccess = {};
+						for (const arg of directive.arguments ?? []) {
+							if (!['read', 'write'].includes(arg.name.value))
+								throw new ClientError(`Unknown @rowAccess argument ${arg.name.value}; use read and write`, 400);
+							rowAccess[arg.name.value] = coerceDirectiveValue(arg.value);
+						}
+						typeDef.rowAccess = rowAccess;
 					}
 					if (directive.name.value === 'sealed') typeDef.sealed = true;
 					if (directive.name.value === 'splitSegments') typeDef.splitSegments = true;
@@ -639,6 +652,8 @@ async function processGraphQLSchema(
 		}
 		if (declaration && branches?.has(typeDef.database || 'data'))
 			throw new ClientError('Cannot use sharding in application database branches', 400);
+		// a bad @rowAccess rule fails the load before the declaration changes the table
+		if (typeDef.rowAccess) compileRowAccess(typeDef.rowAccess, typeDef.attributes);
 		// with graphql database definitions, this is a declaration that the table should exist and that it
 		// should be created if it does not exist
 		const quarantined = databaseResidencyBlockReason(typeDef.database || 'data');
@@ -679,6 +694,8 @@ async function processGraphQLSchema(
 			}
 		}
 		if (!typeDef.tableClass) continue;
+		// after the declaration loop, so a table it left as loaded (quarantined, placement busy) is scoped too
+		typeDef.tableClass.setRowAccess?.(typeDef.rowAccess);
 		if (getWorkerIndex() === 0) {
 			// Post-Phase-2: typeDef.properties is the canonical Record (no .find); read the Array form.
 			const pk = (typeDef.attributes as any[])?.find((p) => p.isPrimaryKey)?.name ?? 'id';

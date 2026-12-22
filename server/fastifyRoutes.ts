@@ -21,6 +21,7 @@ import { authenticationChallengeForError } from '../security/deferredAuthenticat
 import { registerContentHandlers } from '../server/serverHelpers/contentTypes.ts';
 import { server } from './Server.ts';
 import { registerFastifyInstance } from './http.ts';
+import { adoptInjectedBaseRequest } from './serverHelpers/fastifyInjectContext.ts';
 import { thisThreadOwnsApplication, thisThreadsIsolatedApplication } from './threads/isolatedApplications.ts';
 
 let fastifyServer;
@@ -205,6 +206,10 @@ async function buildServer(isHttps) {
 	const app = fastify(serverOpts);
 	//Fastify does not set this property in the initial app construction
 	app.server.headersTimeout = getHeaderTimeoutConfig();
+	app.addHook('onRequest', (request, _reply, done) => {
+		adoptInjectedBaseRequest(request.raw);
+		done();
+	});
 
 	//set top-level error handler for server - all errors caught/thrown within the API will bubble up to this handler so they
 	// can be handled in a coordinated way

@@ -1,0 +1,34 @@
+name: Recheck design docs on open pull requests
+
+on:
+  push:
+    branches: [main, 'v[0-9]+.[0-9]+', 'release_*']
+    paths:
+      - '**/DESIGN.md'
+      - '**/MAP.md'
+      - build-tools/design-docs-ceilings.json
+  workflow_dispatch:
+
+permissions:
+  actions: write
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: design-docs-recheck-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  rerun:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: .github/scripts
+      - name: Re-run Lint on open pull requests that change design docs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          BRANCH: ${{ github.ref_name }}
+        run: bash .github/scripts/rerun-design-docs-lint.sh
