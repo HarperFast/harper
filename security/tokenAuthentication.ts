@@ -46,9 +46,13 @@ const refreshTokenTimeout = (): StringValue => env.get(CONFIG_PARAMS.AUTHENTICAT
 // still override via expires_in.
 const LOGIN_TOKEN_TIMEOUT: StringValue = '1m';
 const RSA_ALGORITHM: Algorithm = 'RS256';
-// When a token was issued, in milliseconds: `iat` has whole seconds, too coarse to order the token against a user
-// record created in the same second
+// `iat` in milliseconds: whole seconds cannot order a token against a user record created in the same second
 const ISSUED_MS_CLAIM = 'iat_ms';
+
+/** No earlier than `user`'s record, so a clock behind the node that created it cannot date a credential before it. */
+function issuedAt(startedAt: number, user: User | undefined): number {
+	return Math.max(startedAt, userRecordCreatedTime(user) ?? 0);
+}
 
 const TOKEN_TYPE = {
 	OPERATION: 'operation',
@@ -197,6 +201,8 @@ export async function createTokens(authObj: AuthObject): Promise<JWTTokens> {
 			throw new ClientError(AUTHENTICATION_ERROR_MSGS.NO_USER_TO_MINT_FOR, HTTP_STATUS_CODES.CONFLICT);
 	}
 
+	// before the lookup, so a user recreated during it is not dated before its record
+	const mintStarted = Date.now();
 	let user: any;
 	try {
 		// Trusted bypass is dispatch/async-context state (set by a component calling
@@ -240,8 +246,7 @@ export async function createTokens(authObj: AuthObject): Promise<JWTTokens> {
 	} = {
 		username: authObj.username,
 		super_user: superUser,
-		// no earlier than its user's record, so a clock behind the node that created the record cannot date it before it
-		[ISSUED_MS_CLAIM]: Math.max(Date.now(), userRecordCreatedTime(user) ?? 0),
+		[ISSUED_MS_CLAIM]: issuedAt(mintStarted, user),
 	};
 	if (authObj.role) payload.role = authObj.role;
 
@@ -364,7 +369,8 @@ export async function refreshOperationToken(tokenObj: TokenObject): Promise<JWTT
 	const validation: any = validateBySchema(tokenObj, Joi.object({ refresh_token: Joi.string().required() }).required());
 	if (validation) throw new ClientError(validation.message);
 	const { refresh_token } = tokenObj;
-	await validateRefreshToken(refresh_token);
+	const refreshStarted = Date.now();
+	const refreshUser = await validateRefreshToken(refresh_token);
 
 	const keys: JWTRSAKeys = await getJWTRSAKeys();
 	const decodedJWT = jwt.decode(refresh_token, { json: true });
@@ -372,7 +378,7 @@ export async function refreshOperationToken(tokenObj: TokenObject): Promise<JWTT
 		{
 			username: decodedJWT.username,
 			super_user: decodedJWT.super_user,
-			[ISSUED_MS_CLAIM]: Date.now(),
+			[ISSUED_MS_CLAIM]: issuedAt(refreshStarted, refreshUser),
 		};
 	// Refreshing a scoped refresh token must not widen back to the full role.
 	attachScopeToToken(refreshedPayload, decodedJWT.operations);
@@ -408,7 +414,7 @@ export async function createOperationToken(
 	const payload: { username: string; super_user: boolean; operations?: string[]; [ISSUED_MS_CLAIM]: number } = {
 		username: user.username,
 		super_user: user.super_user,
-		[ISSUED_MS_CLAIM]: Date.now(),
+		[ISSUED_MS_CLAIM]: issuedAt(Date.now(), user as User),
 	};
 	if (deploySource) payload[DEPLOY_SOURCE_CLAIM] = deploySource;
 	// A narrowing scope, never a grant: verifyPerms intersects it with the user's role. An empty scope
@@ -431,11 +437,7 @@ export async function createOperationToken(
 	);
 }
 
-/**
- * Whether a token was issued to an earlier user of its user's name: before the hdb_user record it now resolves to was
- * created, so `drop_user` then `add_user` with the same name does not hand it the new user (harper#1564). A token
- * without the millisecond claim is judged by `iat`, whose whole seconds cannot order a record created in the same second.
- */
+/** Whether a token was issued before its user's record was created (security/DESIGN.md, harper#1564). */
 function issuedBeforeUser(token: JwtPayload, user: User): boolean {
 	const createdTime = userRecordCreatedTime(user);
 	if (createdTime === undefined) return false;

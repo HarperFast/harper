@@ -108,7 +108,6 @@ describe('authentication session helpers', function () {
 		});
 		const cookie = sessionCookie(response);
 		await waitFor(async () => (await storedSession(cookie))?.theme === 'dark');
-		assert.strictEqual((await storedSession(cookie)).user, 'admin');
 		const stored = await storedSession(cookie);
 		assert.strictEqual(stored.user, 'admin');
 		assert.strictEqual(typeof stored.signedInAt, 'number', 'the spread keeps when the login signed in');
@@ -151,6 +150,32 @@ describe('authentication session helpers', function () {
 		it('refuses a session stored without signedInAt before its user record was created', async () => {
 			await databases.system.hdb_session.put({ id, user: USERNAME });
 			await recreatedUser();
+			const { user } = await authenticate(remoteRequest({ cookie: cookieFor(id) }));
+			assert.strictEqual(user, undefined);
+		});
+
+		it('keeps refusing a session that a write in its refused request spreads', async () => {
+			await databases.system.hdb_session.put({ id, user: USERNAME });
+			await recreatedUser();
+			await authenticate(remoteRequest({ cookie: cookieFor(id) }), (request) =>
+				request.session.update({ ...request.session, cart: ['widget'] })
+			);
+			assert.strictEqual((await databases.system.hdb_session.get(id))?.user, undefined);
+			const { user } = await authenticate(remoteRequest({ cookie: cookieFor(id) }));
+			assert.strictEqual(user, undefined);
+		});
+
+		it('does not re-date a session that a request authenticated another way rewrites', async () => {
+			await databases.system.hdb_session.put({ id, user: USERNAME });
+			await recreatedUser();
+			const basicAdmin = `Basic ${Buffer.from('admin:password').toString('base64')}`;
+			const other = await authenticate(remoteRequest({ cookie: cookieFor(id), authorization: basicAdmin }), (request) =>
+				request.session.update({ ...request.session, cart: ['widget'] })
+			);
+			assert.strictEqual(other.user?.username, 'admin');
+			const rewritten = await databases.system.hdb_session.get(id);
+			assert.strictEqual(rewritten.user, USERNAME);
+			assert.strictEqual(typeof rewritten.signedInAt, 'number');
 			const { user } = await authenticate(remoteRequest({ cookie: cookieFor(id) }));
 			assert.strictEqual(user, undefined);
 		});

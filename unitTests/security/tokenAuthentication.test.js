@@ -1078,6 +1078,42 @@ describe('test validateLoginToken function', () => {
 	});
 });
 
+describe('a token without iat_ms is judged by whole-second iat (harper#1564)', () => {
+	let rw_get_tokens;
+	const USERNAME = 'legacy_iat_user';
+	let createdTime;
+	const legacyToken = (iat) =>
+		jwt.sign(
+			{ username: USERNAME, super_user: false, iat },
+			{ key: PRIVATE_KEY_VALUE, passphrase: PASSPHRASE_VALUE },
+			{ algorithm: 'RS256', subject: 'operation', expiresIn: '1h' }
+		);
+
+	before(async () => {
+		rw_get_tokens = token_auth.__set__(
+			'getJWTRSAKeys',
+			async () => new JWTRSAKeys(PUBLIC_KEY_VALUE, PRIVATE_KEY_VALUE, PASSPHRASE_VALUE)
+		);
+		await testUtils.seedUsers([{ username: USERNAME, active: true }]);
+		createdTime = databases.system.hdb_user.primaryStore.getEntry(USERNAME).value.__createdtime__;
+	});
+
+	after(async () => {
+		rw_get_tokens();
+		await testUtils.seedUsers();
+	});
+
+	it('refuses one whose iat second ends at or before the record was created', async () => {
+		const iat = Math.floor(createdTime / 1000) - 1;
+		await assert.rejects(token_auth.validateOperationToken(legacyToken(iat)), { message: 'invalid token' });
+	});
+
+	it('accepts one issued in the second the record was created', async () => {
+		const user = await token_auth.validateOperationToken(legacyToken(Math.floor(createdTime / 1000)));
+		assert.strictEqual(user.username, USERNAME);
+	});
+});
+
 describe('test validateRefreshToken function', () => {
 	let rw_get_tokens;
 	let jwt_spy;
@@ -1102,7 +1138,7 @@ describe('test validateRefreshToken function', () => {
 
 		const validate_user_stub = sandbox.stub(user, 'findAndValidateUser').callsFake(async (u, _pw) => ({ username: u }));
 
-		// the records exist before the tokens, which are refused if minted for an earlier user of the name
+		// records first: a token minted before its record is refused
 		await testUtils.seedUsers(
 			new Map([
 				['HDB_ADMIN', { username: 'HDB_ADMIN', active: true }],
@@ -1255,7 +1291,7 @@ describe('test refreshOperationToken function', () => {
 
 		let validate_user_stub = sandbox.stub(user, 'findAndValidateUser').callsFake(async (u, _pw) => ({ username: u }));
 
-		// the records exist before the tokens, which are refused if minted for an earlier user of the name
+		// records first: a token minted before its record is refused
 		await testUtils.seedUsers(
 			new Map([
 				['HDB_ADMIN', { username: 'HDB_ADMIN', active: true, role: { permission: { super_user: true } } }],

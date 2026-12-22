@@ -107,7 +107,7 @@ suite(
 			const byLoginToken = await operation({ operation: 'login', token: login });
 			strictEqual(byLoginToken.status, 401, `the earlier user's login token: ${byLoginToken.text}`);
 			const refreshed = await operation({ operation: 'refresh_operation_token', refresh_token });
-			ok(refreshed.status >= 400, `the earlier user's refresh token: ${refreshed.text}`);
+			strictEqual(refreshed.status, 401, `the earlier user's refresh token: ${refreshed.text}`);
 		});
 
 		test('the same credentials issued to the recreated user are accepted', async () => {

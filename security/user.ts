@@ -636,11 +636,7 @@ function createdTimeOf(record: any): number | undefined {
 	return typeof time === 'number' && Number.isFinite(time) && time > 0 ? time : undefined;
 }
 
-/**
- * The creation time of the hdb_user record `user` was resolved from, undefined when it was resolved from none (a
- * scoped token, a component's server.getUser) or the record has no creation time. A credential issued before it was
- * issued to an earlier user of the same name (harper#1564).
- */
+/** The `__createdtime__` of the hdb_user record `user` was resolved from, if it was resolved from one. */
 function userRecordCreatedTime(user: User | undefined): number | undefined {
 	return (user as any)?.[PROVENANCE]?.createdTime;
 }
