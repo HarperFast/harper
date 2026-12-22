@@ -192,13 +192,19 @@ describe('archive staging', function () {
 			renameSync(record.parts[1].staged, moved);
 			symlinkSync(moved, record.parts[1].staged, 'junction');
 			assert.throws(() => verifyStagedSwap(record, databaseDir, blobRoots), /not the one the staged proof recorded/);
+
+			rmSync(root, { recursive: true, force: true });
+			stage();
+			// a dangling link where an installed part was staged, which a path check following links reads as gone
+			applyStagedSwap({ ...record, parts: [record.parts[0]] });
+			symlinkSync(join(root, 'nowhere'), record.parts[0].staged, 'junction');
+			assert.throws(() => verifyStagedSwap(record, databaseDir, blobRoots), /not the one the staged proof recorded/);
 		});
 
 		it('confirms after the swap that every recorded part is installed, from the disk and not the swap', function () {
 			stage();
 			assert.throws(() => assertStagedSwapInstalled(record), /did not install the database directory .* still staged/);
 
-			// as a swap whose loop skipped a part would leave it
 			applyStagedSwap({ ...record, parts: record.parts.filter((part) => part.index !== 0) });
 			assert.throws(
 				() => assertStagedSwapInstalled(record),

@@ -755,7 +755,7 @@ export function assertStagedSwapInstalled(record: StagedRecord): InstalledPart[]
 
 /** Decided from the disk alone, so a retry after any crash runs the same table. */
 function partAction(part: StagedPart): PartAction {
-	const staged = pathPresent(part.staged);
+	const staged = statIfPresent(part.staged, false) !== undefined;
 	const destination = pathPresent(part.destination);
 	const previous = pathPresent(part.previous);
 	if (!staged) {

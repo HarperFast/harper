@@ -1,7 +1,7 @@
 'use strict';
 
 // Preloaded (--require) into a real restore child: its swap skips blob root 0, as a regression in the
-// swap's loop would, with the staged record whole. HARPER_SKIP_BLOB_ROOT_FILE says the patch took.
+// swap's loop would, with the staged record whole.
 const { writeFileSync } = require('node:fs');
 
 if (process.env.HARPER_RESTORE_CHILD_SPEC && process.send) {
