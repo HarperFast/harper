@@ -12468,12 +12468,15 @@ export function makeTable(options): TableResourceClass {
 						isRocksDB &&
 						abortMarkersEnabled() &&
 						options?.nodeId != null &&
-						(evictsRecords() || !audit)
+						(evictsRecords() || !audit) &&
+						Number.isFinite((context as any)?.timestamp) &&
+						options.nodeId !== getThisNodeId(auditStore)
 					) {
-						const origin = appliedOrigin(committedBy, options.nodeId, (context as any)?.timestamp);
-						if (!origin.raised) {
+						const origin = appliedOrigin(committedBy, options.nodeId, (context as any).timestamp);
+						// a key at or below the maximum cannot move it
+						if (origin.above && !origin.raised) {
+							raiseAppliedMessageKey(auditStore, options.nodeId, (context as any).timestamp);
 							origin.raised = true;
-							raiseAppliedMessageKey(auditStore, options.nodeId, (context as any)?.timestamp);
 						}
 					}
 					if (rowWriteCheck) {

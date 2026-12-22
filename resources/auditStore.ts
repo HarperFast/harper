@@ -1957,7 +1957,7 @@ function appliedKeyWord(auditStore: any, nodeId: number): BigUint64Array | undef
  * process logged a publish at for that origin; raising first means a concurrent reader can only over-count.
  */
 export function raiseAppliedMessageKey(auditStore: any, nodeId: number, key: number): void {
-	if (!(key > 0)) return;
+	if (!(key > 0) || !Number.isFinite(key)) return;
 	const word = appliedKeyWord(auditStore, nodeId);
 	if (!word) return;
 	const bits = keyBits(key);
@@ -1975,7 +1975,7 @@ export function raiseAppliedMessageKey(auditStore: any, nodeId: number, key: num
  */
 export function mayHaveLoggedMessage(auditStore: any, nodeId: number, key: number): boolean {
 	const word = appliedKeyWord(auditStore, nodeId);
-	return !word || !(key > 0) || keyBits(key) <= Atomics.load(word, 0);
+	return !word || !(key > 0) || !Number.isFinite(key) || keyBits(key) <= Atomics.load(word, 0);
 }
 
 /** A log this process creates holds nothing an earlier process wrote, so a thread that opens it later trusts it all. */
