@@ -2,7 +2,7 @@
 //
 //   node benchmarks/compaction-filter/run.mjs [rows=2000000] [rounds=5]
 //
-// Needs `npm run build:native` and a rocksdb-js that takes `compactionFilter` (later than 2.16.1).
+// Needs `npm run build:native` and a rocksdb-js that takes `compactionFilter` (later than 2.17.0).
 // Every row is kept, so each compaction does the same work with and without the filter and the
 // difference is the callback. Both compact with `bottommost: true`, so the baseline rewrites every file too.
 import { RocksDatabase } from '@harperfast/rocksdb-js';
