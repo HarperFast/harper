@@ -14,8 +14,10 @@ const {
 	publishOriginFloor,
 	getOriginClosedFloor,
 	raiseUnresumableThrough,
+	reloadInFlight,
 	reloadPending,
 	reloadSettled,
+	unresumableThrough,
 } = require('#src/resources/originClosedFloor');
 const { setOriginCaptureIntervalForTests } = require('#src/resources/transactionBroadcast');
 const { membersDigest, writeCopyBounds, fenceUnfencedCopies } = require('#src/resources/subscriptionCheckpoint');
@@ -958,6 +960,18 @@ describe('Table event stream resume (harper#515)', function () {
 			await T.put('d', { value: 'd' });
 			await waitFor(() => later.frameOf('d'));
 			assert.match(later.frameOf('d').id ?? '', SCALAR_ID, 'a stream opened once nothing is in flight issues ids');
+		});
+
+		it('counts a reload marker in flight from before its key is reserved until its transaction settles', async () => {
+			const T = tableInOwnDatabase();
+			const rootStore = T.auditStore.rootStore;
+			const before = unresumableThrough(rootStore);
+			assert.strictEqual(reloadInFlight(rootStore), false);
+			const written = T.writeReloadMarker();
+			assert.strictEqual(reloadInFlight(rootStore), true, 'a stream opening now marks every event');
+			assert.ok(unresumableThrough(rootStore) > before, 'and one already open sees the word rise');
+			await written;
+			assert.strictEqual(reloadInFlight(rootStore), false, 'the count is settled once the marker commits');
 		});
 
 		it('samples the clock about once per millisecond for a write ahead of it, not once per stream', async () => {
