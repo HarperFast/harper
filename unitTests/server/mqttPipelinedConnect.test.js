@@ -461,6 +461,36 @@ describe('MQTT packets sent right behind a CONNECT that carries credentials (har
 		assert.ok(!(await T.get('a')), 'a publish behind a closing connection took effect');
 	});
 
+	it('does not resume a durable session whose connected listener ended the connection', async () => {
+		const { name } = topicTable();
+		const connect = () => {
+			const client = open(superUser);
+			client.send(connectPacket('pipelined-resume-closing', { clean: false }));
+			return client;
+		};
+		const first = connect();
+		first.send(subscribePacket(`${name}/#`));
+		await waitFor(() => first.commands().includes('suback'));
+		open.closeAll();
+		let present = null;
+		let resumed = 0;
+		const closeIt = (session) => {
+			present = !!session.sessionWasPresent;
+			session.resume = () => resumed++;
+			session.closeConnection();
+		};
+		open.events.once('connected', closeIt);
+		try {
+			connect();
+			// the connection is closing by the CONNACK, so none is sent; the replay step follows the listener in one turn
+			await waitFor(() => present !== null);
+		} finally {
+			open.events.removeListener('connected', closeIt);
+		}
+		assert.strictEqual(present, true, 'the second connection did not find the session');
+		assert.strictEqual(resumed, 0);
+	});
+
 	it('makes no session for a connection whose next read was malformed, even if the check returns before its close', async () => {
 		const { T, name } = topicTable();
 		const attempts = holdLogins();

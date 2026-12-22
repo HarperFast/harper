@@ -1431,7 +1431,7 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 						if ((session as any) === connectPending) session = undefined;
 						releaseConnect();
 					}
-					if (session.sessionWasPresent) {
+					if (session.sessionWasPresent && !connection.closing) {
 						// [MQTT-4.4.0-1] a PUBREL the client never completed is sent again before anything new
 						for (const messageId of session.awaitingCompletion?.keys() ?? [])
 							generateAndSendPacket({ cmd: 'pubrel', messageId, reasonCode: 0 });
