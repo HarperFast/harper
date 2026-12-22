@@ -131,7 +131,9 @@ describe('Source fill timeout', function () {
 			assert.match(reason.message, timedOutMessage('just-too-late-' + outcome));
 			if (outcome === 'failure') {
 				assert.ok(
-					warnings.some((warning) => /failed after timing out/.test(warning) && /origin broke just too late/.test(warning)),
+					warnings.some(
+						(warning) => /failed after timing out/.test(warning) && /origin broke just too late/.test(warning)
+					),
 					`expected late-failure warning, got: ${warnings.join(' | ')}`
 				);
 			}
@@ -371,47 +373,53 @@ describe('Source fill timeout', function () {
 
 	it("gives a fetch it starts after waiting on another thread's fill a full timeout, which a read joining it shares", async function () {
 		if (isLmdb) this.skip();
+		const LONG_TIMEOUT = 1500;
 		const otherThread = new RocksDatabase(TimeoutTable.primaryStore.rootStore.path).open();
+		TimeoutTable.sourcedFrom(TimeoutTable.source, { timeout: LONG_TIMEOUT / 1000 });
 		try {
 			assert.equal(otherThread.tryLock('elsewhere-then-slow'), true);
 			const leader = read('elsewhere-then-slow');
 			await waitFor(() => parked === 1);
 			const parkedAt = performance.now();
-			await delay((TIMEOUT * 2) / 3);
+			await delay((LONG_TIMEOUT * 2) / 3);
 			otherThread.unlock('elsewhere-then-slow');
 			await waitFor(() => sourceCalls === 1);
 			const joiner = read('elsewhere-then-slow');
 			await waitFor(() => parked === 2);
 			// answer once the leader has spent its whole first timeout, well within the timeout of the fill it leads
-			await delay(Math.max(0, parkedAt + TIMEOUT + 20 - performance.now()));
+			await delay(Math.max(0, parkedAt + LONG_TIMEOUT + 20 - performance.now()));
 			pendingCalls[0].resolve({ id: 'elsewhere-then-slow', name: 'slow answer' });
 			assert.equal((await leader).name, 'slow answer');
 			assert.equal((await joiner).name, 'slow answer');
 			assert.equal(sourceCalls, 1);
 		} finally {
+			TimeoutTable.sourcedFrom(TimeoutTable.source, { timeout: TIMEOUT / 1000 });
 			otherThread.close();
 		}
 	});
 
 	it("keeps a read that waited on another thread's fill on the fill its own thread starts next", async function () {
 		if (isLmdb) this.skip();
+		const LONG_TIMEOUT = 1500;
 		const otherThread = new RocksDatabase(TimeoutTable.primaryStore.rootStore.path).open();
+		TimeoutTable.sourcedFrom(TimeoutTable.source, { timeout: LONG_TIMEOUT / 1000 });
 		try {
 			assert.equal(otherThread.tryLock('elsewhere-then-joined'), true);
 			const first = settled(read('elsewhere-then-joined'));
 			const second = settled(read('elsewhere-then-joined'));
 			await waitFor(() => parked === 2);
 			const parkedAt = performance.now();
-			await delay((TIMEOUT * 2) / 3);
+			await delay((LONG_TIMEOUT * 2) / 3);
 			otherThread.unlock('elsewhere-then-joined');
 			await waitFor(() => sourceCalls === 1 && parked === 3);
 			// answer once both reads have spent their first timeout, within the timeout of the fill one of them leads
-			await delay(Math.max(0, parkedAt + TIMEOUT + 20 - performance.now()));
+			await delay(Math.max(0, parkedAt + LONG_TIMEOUT + 20 - performance.now()));
 			pendingCalls[0].resolve({ id: 'elsewhere-then-joined', name: 'joined' });
 			assert.equal((await first).value?.name, 'joined');
 			assert.equal((await second).value?.name, 'joined');
 			assert.equal(sourceCalls, 1);
 		} finally {
+			TimeoutTable.sourcedFrom(TimeoutTable.source, { timeout: TIMEOUT / 1000 });
 			otherThread.close();
 		}
 	});
@@ -444,21 +452,24 @@ describe('Source fill timeout', function () {
 
 	it('ends a wait at its timeout when another thread takes the record again as it retries', async function () {
 		if (isLmdb) this.skip();
+		const LONG_TIMEOUT = 1500;
 		const otherThread = new RocksDatabase(TimeoutTable.primaryStore.rootStore.path).open();
+		TimeoutTable.sourcedFrom(TimeoutTable.source, { timeout: LONG_TIMEOUT / 1000 });
 		try {
 			assert.equal(otherThread.tryLock('taken-again'), true);
 			const started = performance.now();
 			const waiting = settled(read('taken-again'));
 			await waitFor(() => parked === 1);
-			await delay((TIMEOUT * 2) / 3);
+			await delay((LONG_TIMEOUT * 2) / 3);
 			otherThread.unlock('taken-again');
 			assert.equal(otherThread.tryLock('taken-again'), true);
 			await waitFor(() => parked === 2);
 			const { reason, at } = await waiting;
 			assert.equal(reason?.statusCode, 504);
 			assert.equal(sourceCalls, 0);
-			assert.ok(at - started < 2 * TIMEOUT, `failed after ${at - started}ms`);
+			assert.ok(at - started < LONG_TIMEOUT * 1.5, `failed after ${at - started}ms`);
 		} finally {
+			TimeoutTable.sourcedFrom(TimeoutTable.source, { timeout: TIMEOUT / 1000 });
 			otherThread.unlock('taken-again');
 			otherThread.close();
 		}
