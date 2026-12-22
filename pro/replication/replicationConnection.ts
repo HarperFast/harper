@@ -3891,14 +3891,18 @@ function supersededPartialDropped(
 	// followed by that value leaves the flag where the later value put it
 	if (entry.clearNotPersisted && newerValue === false) {
 		mark[1] = undefined;
+		dropAnsweredWhole(mark);
 		mark[2] = false;
 		// a new version, or the commit callback's filter drops it as already settled under the later value
 		const version = freshVersion();
 		return { ...entry, mark, clearCertifiedFirst: true, clearNotPersisted: undefined, version, clearVersion: version };
 	}
 	mark[2] = undefined;
-	if (entry.clearCertifiedFirst) mark[1] = undefined;
-	if (typeof mark[1] !== 'number' && mark[3] !== true && mark[5] !== true) return undefined;
+	if (entry.clearCertifiedFirst) {
+		mark[1] = undefined;
+		dropAnsweredWhole(mark);
+	}
+	if (typeof mark[1] !== 'number' && mark[3] !== true && mark[5] !== true && mark[7] === undefined) return undefined;
 	return { ...entry, mark, clearCertifiedFirst: false };
 }
 /** A failed write persisted nothing: every clear it carried must still reach the row. */
@@ -3941,7 +3945,9 @@ function withoutRefusedCertifications(
 		if (retry === marks) retry = new Map(marks);
 		const mark = [...entry.mark] as OriginRouteState;
 		mark[1] = undefined;
-		if (coalesced || mark[3] === true || mark[5] === true) retry.set(originId, { ...entry, mark });
+		dropAnsweredWhole(mark);
+		if (coalesced || mark[3] === true || mark[5] === true || mark[7] !== undefined)
+			retry.set(originId, { ...entry, mark });
 		else retry.delete(originId);
 	}
 	return retry;
@@ -3953,8 +3959,13 @@ function safetyMarksOf(
 	for (const [originId, entry] of marks ?? []) {
 		const isPartialTrue = entry.mark[2] === true;
 		const isClear = Boolean(entry.clearCertifiedFirst);
-		if (!isPartialTrue && !isClear && entry.mark[3] !== true) continue;
-		const mark = entry.mark.slice(0, 5) as OriginRouteState;
+		const isClearWhole = entry.mark[7] === false;
+		if (!isPartialTrue && !isClear && entry.mark[3] !== true && !isClearWhole) continue;
+		const mark = (
+			isClearWhole
+				? [entry.mark[0], undefined, entry.mark[2], entry.mark[3], entry.mark[4], undefined, undefined, false]
+				: entry.mark.slice(0, 5)
+		) as OriginRouteState;
 		mark[1] = undefined;
 		if (!isPartialTrue) mark[2] = isClear ? false : undefined;
 		(safety ??= new Map()).set(originId, { ...entry, mark });
@@ -4285,12 +4296,16 @@ export class PendingRouteState {
 			const certifiedVoided = (this.settledClearVersion.get(originId) ?? 0) > sent.version;
 			if (!current) {
 				const mark = [...sent.mark] as OriginRouteState;
-				if (certifiedVoided && mark[2] !== true && !sent.clearCertifiedFirst) mark[1] = undefined;
+				if (certifiedVoided && mark[2] !== true && !sent.clearCertifiedFirst) {
+					mark[1] = undefined;
+					dropAnsweredWhole(mark);
+				}
 				if (
 					typeof mark[1] !== 'number' &&
 					mark[2] === undefined &&
 					mark[3] !== true &&
 					mark[5] !== true &&
+					mark[7] === undefined &&
 					!sent.clearCertifiedFirst
 				)
 					continue;

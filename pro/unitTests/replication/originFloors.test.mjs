@@ -768,7 +768,9 @@ describe('level-2 certificates (harper-pro#922 items 3–4)', () => {
 			resumedWithWidening: false,
 			seqDurableAtCopyStart: true,
 			completeReceived: true,
+			finalized: true,
 			restored: false,
+			marksRoute: true,
 			originGenerations: new Map([[1, 'g1']]),
 			routeId: 1,
 			...fields,
@@ -820,6 +822,31 @@ describe('level-2 certificates (harper-pro#922 items 3–4)', () => {
 		assert.deepStrictEqual(cleared.originRouteStates, [
 			[1, undefined, true, undefined, 'g1'],
 			[1, undefined, false, undefined, 'g1', undefined, undefined, false],
+		]);
+	});
+
+	it('restores a failed copiedWhole mark and keeps only a clearing one across an owner epoch change', async () => {
+		const routeState = new PendingRouteState();
+		routeState.copiedWhole(1, 'g1');
+		const first = { remoteNodeIds: [1] };
+		routeState.attachTo(first);
+		await first.onCommit();
+		first.onFailure(new Error('disk'));
+		const retried = { remoteNodeIds: [1] };
+		routeState.attachTo(retried);
+		assert.deepStrictEqual(retried.originRouteStates, [
+			[1, undefined, undefined, undefined, undefined, undefined, undefined, 'g1'],
+		]);
+
+		const epochState = new PendingRouteState();
+		epochState.copiedWhole(1, 'g1');
+		epochState.copiedWhole(2, false);
+		const preEpoch = { remoteNodeIds: [1] };
+		epochState.attachTo(preEpoch);
+		epochState.retainOnlySafetyMarks();
+		await preEpoch.onCommit();
+		assert.deepStrictEqual(preEpoch.originRouteStates, [
+			[2, undefined, undefined, undefined, undefined, undefined, undefined, false],
 		]);
 	});
 
