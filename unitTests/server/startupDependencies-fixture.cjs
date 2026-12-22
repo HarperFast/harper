@@ -33,7 +33,7 @@ for (const path of Object.keys(require.cache)) {
 	const match = path.match(/[\\/]node_modules[\\/]((?:@[^\\/]+[\\/])?[^\\/]+)[\\/](.*)$/);
 	if (match) packages.add(match[2] === 'lodash.js' ? 'lodash (full build)' : match[1].replace('\\', '/'));
 	const own = path.match(
-		/[\\/]((?:dataLayer[\\/](?:archive|restoreArchive|restorePull)\w*(?:[\\/]\w+)?)|utility[\\/]httpsGet)\.[jt]s$/
+		/[\\/]((?:dataLayer[\\/](?:archive|restoreArchive|restorePull|backupExport)\w*(?:[\\/]\w+)?)|utility[\\/]httpsGet)\.[jt]s$/
 	);
 	if (own && !match) packages.add(`harper:${own[1].replaceAll('\\', '/')}`);
 }

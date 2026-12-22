@@ -255,6 +255,10 @@ requiredPermissions.set(
 	new permission(true, [READ_PERM], terms.OPERATIONS_ENUM.PURGE_BACKUPS)
 );
 requiredPermissions.set(
+	rocksdbBackup.exportBackupArchive.name,
+	new permission(true, [READ_PERM], terms.OPERATIONS_ENUM.EXPORT_BACKUP_ARCHIVE)
+);
+requiredPermissions.set(
 	rocksdbBackup.restoreBackup.name,
 	new permission(true, [READ_PERM], terms.OPERATIONS_ENUM.RESTORE_BACKUP)
 );

@@ -881,6 +881,25 @@
 						}
 					}
 				},
+				"backupExport": {
+					"type": "object",
+					"description": "Limits on export_backup_archive sending an archive to Amazon S3 or Azure Blob Storage.",
+					"additionalProperties": false,
+					"properties": {
+						"allowPrivateNetworks": {
+							"type": "boolean",
+							"description": "Allow an export to a private address (RFC 1918, 100.64.0.0/10, fc00::/7). Loopback, link-local, metadata and other special-purpose addresses stay refused. Default: false"
+						},
+						"timeout": {
+							"type": ["string", "number"],
+							"description": "The longest an export may take, from its first request to the store's confirmation. A string accepts ms, s, m, h or d; a number is seconds. Between 1s and 7d. Default: '24h'"
+						},
+						"idleTimeout": {
+							"type": ["string", "number"],
+							"description": "The longest an export may wait on the store while a request to it makes no progress; the one request that completes the archive has its own 15 minute bound instead. A string accepts ms, s, m, h or d; a number is seconds. Between 1s and 1h. Default: '60s'"
+						}
+					}
+				},
 				"blobPaths": {
 					"oneOf": [{ "type": "string" }, { "type": "array", "items": { "type": "string" } }],
 					"description": "Path or array of paths for blob storage. Default: <rootPath>/blobs"

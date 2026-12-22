@@ -387,6 +387,113 @@ describe('restore_backup file= from the CLI', () => {
 		assert.strictEqual(fs.readFileSync(out, 'utf8'), 'archive');
 	});
 
+	describe('export_backup_archive destination=', () => {
+		const DESTINATION_ENV = [
+			'HARPER_DESTINATION_ACCESS_KEY_ID',
+			'HARPER_DESTINATION_SECRET_ACCESS_KEY',
+			'HARPER_DESTINATION_SESSION_TOKEN',
+			'HARPER_DESTINATION_ACCOUNT_KEY',
+			'HARPER_DESTINATION_SAS',
+		];
+		let savedEnv;
+		let savedLog;
+
+		beforeEach(() => {
+			savedEnv = Object.fromEntries(DESTINATION_ENV.map((name) => [name, process.env[name]]));
+			for (const name of DESTINATION_ENV) delete process.env[name];
+			savedLog = console.log;
+			console.log = () => {};
+		});
+
+		afterEach(() => {
+			console.log = savedLog;
+			for (const [name, value] of Object.entries(savedEnv ?? {})) {
+				if (value === undefined) delete process.env[name];
+				else process.env[name] = value;
+			}
+		});
+
+		async function sent(request) {
+			const bodies = [];
+			commonUtilsModule.httpRequest = async (options, body) => {
+				bodies.push(typeof body === 'string' ? JSON.parse(body) : body);
+				return { statusCode: 200, body: JSON.stringify({ job_id: 'j' }) };
+			};
+			await cliOperationsModule.cliOperations(
+				{ operation: 'export_backup_archive', database: 'orders', target: 'example.com', ...request },
+				true
+			);
+			assert.strictEqual(bodies.length, 1);
+			return bodies[0];
+		}
+
+		it('sends the destination as an object, its options folded in and its credentials from the environment', async () => {
+			process.env.HARPER_DESTINATION_ACCESS_KEY_ID = 'AKID';
+			process.env.HARPER_DESTINATION_SECRET_ACCESS_KEY = 'S3-SECRET';
+			const byS3 = await sent({
+				destination: 's3://bucket/backups/orders.tar.gz',
+				region: 'eu-west-1',
+				overwrite: true,
+				server_side_encryption: 'aws:kms',
+				kms_key_id: 'alias/backups',
+				exclude_blobs: true,
+			});
+			assert.strictEqual(byS3.operation, 'export_backup_archive');
+			assert.deepStrictEqual(byS3.destination, {
+				type: 's3',
+				bucket: 'bucket',
+				key: 'backups/orders.tar.gz',
+				region: 'eu-west-1',
+				credentials: { access_key_id: 'AKID', secret_access_key: 'S3-SECRET' },
+				overwrite: true,
+				server_side_encryption: 'aws:kms',
+				kms_key_id: 'alias/backups',
+			});
+			assert.strictEqual(byS3.exclude_blobs, true);
+			for (const folded of ['region', 'overwrite', 'server_side_encryption', 'kms_key_id']) {
+				assert.strictEqual(byS3[folded], undefined, `${folded} is the destination's, not the request's`);
+			}
+
+			process.env.HARPER_DESTINATION_SAS = 'sv=1&sig=2';
+			const byAzure = await sent({
+				destination: 'azure://acct/backups/orders.tar.gz',
+				endpoint_suffix: 'core.chinacloudapi.cn',
+			});
+			assert.deepStrictEqual(byAzure.destination, {
+				type: 'azure',
+				account: 'acct',
+				container: 'backups',
+				blob: 'orders.tar.gz',
+				endpoint_suffix: 'core.chinacloudapi.cn',
+				sas: 'sv=1&sig=2',
+			});
+		});
+
+		it('refuses a destination it cannot read, or one without its credentials, before anything is sent', async () => {
+			let requests = 0;
+			commonUtilsModule.httpRequest = async () => {
+				requests++;
+				return { statusCode: 200, body: '{}' };
+			};
+			for (const [destination, refusal] of [
+				['https://store.example/orders.tar.gz', /destination= must be s3:\/\/<bucket>\/<key> or azure:/],
+				[undefined, /destination= must be s3:/],
+				['s3://bucket/orders.tar.gz', /HARPER_DESTINATION_ACCESS_KEY_ID and HARPER_DESTINATION_SECRET_ACCESS_KEY/],
+			]) {
+				errorLines = [];
+				await assert.rejects(
+					cliOperationsModule.cliOperations(
+						{ operation: 'export_backup_archive', database: 'orders', destination, target: 'example.com' },
+						true
+					),
+					ProcessExitSignal
+				);
+				assert.match(errorLines.join('\n'), refusal);
+			}
+			assert.strictEqual(requests, 0);
+		});
+	});
+
 	describe('source=', () => {
 		const SOURCE_ENV = [
 			'HARPER_SOURCE_ACCESS_KEY_ID',
@@ -528,6 +635,15 @@ describe('restore_backup file= from the CLI', () => {
 				source: { type: 's3', credentials: { secret_access_key: 'SECRET' } },
 			});
 			assert.ok(!JSON.stringify(sent).includes('SECRET'));
+			const exported = cliOperationsModule.redactCredentials({
+				operation: 'export_backup_archive',
+				destination: { type: 's3', credentials: { secret_access_key: 'SECRET' } },
+			});
+			assert.ok(!JSON.stringify(exported).includes('SECRET'));
+			assert.strictEqual(
+				cliOperationsModule.redactCredentials({ destination: 's3://bucket/dir/orders.tar.gz' }).destination,
+				's3://bucket/***'
+			);
 		});
 	});
 });

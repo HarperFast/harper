@@ -13,4 +13,9 @@ parentPort.postMessage({
 });
 parentPort.on('message', (message) => {
 	if (message === 'exit') process.exit(0);
+	if (message?.type === 'reportJobWorkDone') {
+		require('#src/server/jobs/jobRunner')
+			.reportJobWorkDone()
+			.then(() => parentPort.postMessage({ type: 'workDoneAcknowledged' }));
+	}
 });

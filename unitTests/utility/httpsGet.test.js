@@ -4,6 +4,7 @@ const assert = require('node:assert');
 const dnsPromises = require('node:dns/promises');
 const {
 	httpsGet,
+	httpsSend,
 	HttpsGetError,
 	isDeniedAddress,
 	readBoundedBody,
@@ -282,6 +283,140 @@ describe('httpsGet', function () {
 				'DEADLINE'
 			);
 			await scope.settle();
+		});
+
+		it('sends a body with its length under the same address policy, reporting progress as the peer takes it', async function () {
+			const body = Buffer.alloc(3 * 256 * 1024 + 17, 'b');
+			let received;
+			routes.set('/put', (req, res) => {
+				const chunks = [];
+				req.on('data', (chunk) => chunks.push(chunk));
+				req.on('end', () => {
+					received = Buffer.concat(chunks);
+					res.writeHead(201).end();
+				});
+			});
+			const scope = newScope();
+			const progress = [];
+			const response = await httpsSend(
+				{
+					hostname: 'archive.test.invalid',
+					port: double.port,
+					path: '/put?comp=block',
+					method: 'PUT',
+					headers: { 'x-test': '1' },
+					body,
+				},
+				{ scope, allowPrivateNetworks: false, onBodyProgress: (bytes) => progress.push(bytes) }
+			);
+			assert.strictEqual(response.statusCode, 201);
+			response.resume();
+			await scope.settle();
+			assert.ok(received.equals(body));
+			const [request] = double.state.requests;
+			assert.strictEqual(request.method, 'PUT');
+			assert.strictEqual(request.headers['content-length'], String(body.length));
+			assert.strictEqual(request.headers['transfer-encoding'], undefined);
+			assert.strictEqual(request.headers['x-test'], '1');
+			assert.strictEqual(request.clientCertificate, false);
+			assert.deepStrictEqual(progress, [262144, 262144, 262144, 17]);
+
+			restoreTransport();
+			restoreTransport = installTestTransport({ ports: [] });
+			const before = double.state.connections;
+			assert.strictEqual(
+				await codeOf(
+					httpsSend(
+						{ hostname: 'archive.test.invalid', port: double.port, path: '/put', method: 'PUT', body },
+						{ scope: newScope(), allowPrivateNetworks: true }
+					)
+				),
+				'ADDRESS_DENIED'
+			);
+			assert.strictEqual(double.state.connections, before);
+		});
+
+		it('ends a body the peer stopped reading when the idle window closes, and one it refused early with its status', async function () {
+			routes.set('/stalled-read', (req) => req.pause());
+			const stalled = new AcquisitionScope({ deadline: Date.now() + 20000, idleTimeoutMs: 300 });
+			let progressed = 0;
+			const code = await codeOf(
+				httpsSend(
+					{
+						hostname: 'archive.test.invalid',
+						port: double.port,
+						path: '/stalled-read',
+						method: 'PUT',
+						body: Buffer.alloc(64 * 1024 * 1024),
+					},
+					{
+						scope: stalled,
+						allowPrivateNetworks: false,
+						onBodyProgress: () => {
+							progressed++;
+							stalled.touch();
+						},
+					}
+				)
+			);
+			await stalled.settle();
+			assert.strictEqual(code, 'IDLE_TIMEOUT');
+			assert.ok(progressed < 256, 'the whole body was not buffered as sent');
+
+			routes.set('/refuse', (req, res) => res.writeHead(403, { connection: 'close' }).end());
+			const scope = newScope();
+			const response = await httpsSend(
+				{
+					hostname: 'archive.test.invalid',
+					port: double.port,
+					path: '/refuse',
+					method: 'PUT',
+					body: Buffer.alloc(8 * 1024 * 1024),
+				},
+				{ scope, allowPrivateNetworks: false }
+			).catch((error) => error);
+			await scope.settle();
+			// the store's answer, or the reset its early close causes: never a hang
+			assert.ok(response.statusCode === 403 || response instanceof HttpsGetError, String(response));
+		});
+
+		it('returns a success only once the whole body was handed over, however early the peer answers', async function () {
+			const body = Buffer.alloc(8 * 1024 * 1024, 'e');
+			// answers on the headers, then reads the body slowly
+			routes.set('/early', (req, res) => {
+				res.writeHead(201);
+				res.flushHeaders();
+				req.on('data', () => {
+					req.pause();
+					setTimeout(() => req.resume(), 1);
+				});
+				req.on('end', () => res.end());
+			});
+			const scope = newScope();
+			let written = 0;
+			const response = await httpsSend(
+				{ hostname: 'archive.test.invalid', port: double.port, path: '/early', method: 'PUT', body },
+				{ scope, allowPrivateNetworks: false, onBodyProgress: (bytes) => (written += bytes) }
+			);
+			assert.strictEqual(response.statusCode, 201);
+			assert.strictEqual(written, body.length, 'the caller may reuse its buffer now');
+			response.resume();
+			await scope.settle();
+
+			// answers a success and hangs up without reading: not a success
+			routes.set('/early-close', (req, res) => {
+				res.writeHead(201, { connection: 'close' });
+				res.end(() => req.socket.destroy());
+			});
+			const closed = newScope();
+			const code = await codeOf(
+				httpsSend(
+					{ hostname: 'archive.test.invalid', port: double.port, path: '/early-close', method: 'PUT', body },
+					{ scope: closed, allowPrivateNetworks: false }
+				)
+			);
+			await closed.settle();
+			assert.doesNotMatch(code, /^status/, code);
 		});
 
 		it('reads at most 64 KiB of an endless error body', async function () {

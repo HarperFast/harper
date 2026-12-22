@@ -135,6 +135,8 @@ const UNLOGGABLE_FIELDS_BY_OPERATION = new Map<string, ReadonlySet<string>>([
 	// a pull source: a signed URL, a SAS or keys; restore_backup refuses one, but logs before it does
 	[terms.OPERATIONS_ENUM.RESTORE_BACKUP_ARCHIVE, new Set(['source'])],
 	[terms.OPERATIONS_ENUM.RESTORE_BACKUP, new Set(['source'])],
+	// an export destination holds keys or a SAS; `archive_destination` is the server's own field, logged before it is refused
+	[terms.OPERATIONS_ENUM.EXPORT_BACKUP_ARCHIVE, new Set(['destination', 'archive_destination'])],
 ]);
 
 /** Callers gate this on log level: it allocates, and the operations log is often off. */
@@ -284,8 +286,10 @@ export function chooseOperation(json: OperationRequestBody, bypassAuth = false, 
 			hdbErrors.HTTP_STATUS_CODES.FORBIDDEN
 		);
 	}
-	// a pull's job worker gets its credentials from the main thread's spawn, so the job is created there
-	if (!forwarded && !isMainThread && isArchivePull(json)) return forwardToMainThread(json.operation, bypassAuth);
+	// such a job's worker gets its credentials from the main thread's spawn, so the job is created there
+	if (!forwarded && !isMainThread && (isArchivePull(json) || isArchiveExport(json))) {
+		return forwardToMainThread(json.operation, bypassAuth);
+	}
 	let getOpResult: OperationFunctionObject;
 	try {
 		getOpResult = getOperationFunction(json);
@@ -630,8 +634,14 @@ interface JobResult {
 /**
  * `transient` goes to the job's first worker in its spawn data and nowhere else: never into the row, and
  * never to a replacement worker. Only the main thread spawns job workers, so only it may pass one.
+ * `onWorkDone` runs once that worker's work is over, however it ends (see `startJobWorker`); it is not
+ * called if no worker started.
  */
-export async function executeJob(json: OperationRequestBody, transient?: unknown): Promise<JobResult> {
+export async function executeJob(
+	json: OperationRequestBody,
+	transient?: unknown,
+	onWorkDone?: () => void
+): Promise<JobResult> {
 	if (transient !== undefined && !isMainThread) {
 		throw new ServerError(`A job with transient credentials can only be started on the main thread`);
 	}
@@ -642,7 +652,7 @@ export async function executeJob(json: OperationRequestBody, transient?: unknown
 		const newJobObject = result.createdJob;
 		if (!newJobObject) throw new Error(result.error || result.message || `Unable to create a ${json.operation} job`);
 		operationLog.info('addJob result', result);
-		const jobRunnerMessage = new jobRunner.RunnerMessage(newJobObject, json, transient);
+		const jobRunnerMessage = new jobRunner.RunnerMessage(newJobObject, json, transient, onWorkDone);
 		const returnMessage = await jobRunner.parseMessage(jobRunnerMessage);
 
 		return {
@@ -718,6 +728,23 @@ async function restoreBackupArchiveRequest(json: OperationRequestBody): Promise<
 	}
 	const { restoreBackupFromUpload } = await import('../../dataLayer/restoreArchive.ts');
 	return restoreBackupFromUpload({ ...json, operation: terms.OPERATIONS_ENUM.RESTORE_BACKUP }, executeJob);
+}
+
+function isArchiveExport(json: OperationRequestBody): boolean {
+	return json.operation === terms.OPERATIONS_ENUM.EXPORT_BACKUP_ARCHIVE;
+}
+
+async function exportBackupArchiveRequest(json: OperationRequestBody): Promise<Record<string, unknown>> {
+	if ((json as any).archive_destination !== undefined) {
+		throw new ClientError(
+			`'archive_destination' is set by the server; name where to send the archive as 'destination'`
+		);
+	}
+	if (!isMainThread) {
+		throw new ServerError(`An archive export is started on the main thread, and this request did not reach it`, 503);
+	}
+	const { exportBackupToDestination } = await import('../../dataLayer/backupExport.ts');
+	return exportBackupToDestination(json, executeJob);
 }
 
 // a programmatic caller's open stream is otherwise left holding its descriptor or connection
@@ -973,6 +1000,10 @@ function initializeOperationFunctionMap(): Map<OperationFunctionName, OperationF
 	opFuncMap.set(
 		terms.OPERATIONS_ENUM.RESTORE_BACKUP_ARCHIVE,
 		new OperationFunctionObject(restoreBackupArchiveRequest, rocksdbBackup.restoreBackup)
+	);
+	opFuncMap.set(
+		terms.OPERATIONS_ENUM.EXPORT_BACKUP_ARCHIVE,
+		new OperationFunctionObject(exportBackupArchiveRequest, rocksdbBackup.exportBackupArchive)
 	);
 	opFuncMap.set(terms.OPERATIONS_ENUM.CLEANUP_ORPHAN_BLOBS, new OperationFunctionObject(schema.cleanupOrphanBlobs));
 

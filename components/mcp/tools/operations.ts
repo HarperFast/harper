@@ -195,6 +195,8 @@ const DESTRUCTIVE_OPERATIONS: ReadonlySet<string> = new Set([
 	'remove_node',
 	'restore_backup',
 	'restore_backup_archive',
+	// with `overwrite`, it replaces the object at the destination
+	'export_backup_archive',
 	'delete_backup',
 	'purge_backups',
 	'delete_deployment_payload',

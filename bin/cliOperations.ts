@@ -340,6 +340,7 @@ function redactTargetUrl(target: unknown): unknown {
 }
 
 // A restore source's path or query may itself be the bearer (a presigned URL, a SAS); keep its origin.
+// An export destination is masked the same way: once prepared it is an object that holds its keys.
 function redactSource(source: unknown): unknown {
 	if (typeof source !== 'string') return source == null ? source : '***';
 	try {
@@ -353,9 +354,12 @@ function redactSource(source: unknown): unknown {
 function redactCredentials(req: any): any {
 	const redacted: any = {};
 	for (const [key, value] of Object.entries(req)) {
-		if (SECRET_FIELDS.has(key) && value) redacted[key] = '***';
-		else if (key === 'target') redacted[key] = redactTargetUrl(value);
-		else if (key === 'source') redacted[key] = redactSource(value);
+		// by lowercased name: a mistyped `DESTINATION=` is refused by the server, but logged here first
+		const name = key.toLowerCase();
+		if (SECRET_FIELDS.has(name) && value) redacted[key] = '***';
+		else if (name === 'target') redacted[key] = redactTargetUrl(value);
+		else if (name === 'source' || name === 'destination' || name === 'archive_destination')
+			redacted[key] = redactSource(value);
 		else redacted[key] = value;
 	}
 	return redacted;
@@ -634,6 +638,17 @@ export function prepareDeployByRef(req: any): void {
 }
 
 const PREPARE_OPERATION: any = {
+	export_backup_archive: async (req) => {
+		const { destinationFromCli, DESTINATION_CLI_ARGUMENTS } = await import('../dataLayer/archiveDestinations/index.ts');
+		const destination =
+			typeof req.destination === 'string' ? destinationFromCli(req.destination, req, process.env) : undefined;
+		if (!destination) {
+			throw new Error('destination= must be s3://<bucket>/<key> or azure://<account>/<container>/<blob>');
+		}
+		// folded into the destination object, so none is also sent as a request field
+		for (const consumed of DESTINATION_CLI_ARGUMENTS) delete req[consumed];
+		req.destination = destination;
+	},
 	restore_backup: async (req) => {
 		if (req.source !== undefined) {
 			const { sourceFromCli } = await import('../dataLayer/archiveSources/index.ts');

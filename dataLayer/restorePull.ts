@@ -6,19 +6,16 @@
  */
 import { basename } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import { isMainThread, workerData } from 'node:worker_threads';
 import { ClientError, ServerError } from '../utility/errors/hdbError.ts';
 import { OPERATIONS_ENUM } from '../utility/hdbTerms.ts';
 import { assertNoReplicationPeers } from '../server/replicationMembership.ts';
+import { spawnedArchiveCredential } from './archiveCredential.ts';
 import { adapterFor } from './archiveSources/index.ts';
 import { openArchiveFeed, pullPolicy } from './archiveSources/feed.ts';
 import { ArchiveAcquisition } from './archiveSources/scope.ts';
 import type { TransientCredential } from './archiveSources/types.ts';
 import { archiveTarget, assertTargetAdmitsArchive, readArchiveRestoreOptions, stageArchive } from './restoreArchive.ts';
 import { requireSuperUser } from './rocksdbBackup.ts';
-
-// server/jobs/jobRunner.ts registers it under the same name
-const ARCHIVE_CREDENTIAL_WORKER_DATA = 'archiveCredential';
 
 // what a pull job's row may hold besides `archive_source`; anything else the client sent is not copied
 const DURABLE_FIELDS = [
@@ -60,10 +57,6 @@ export async function restoreBackupFromSource(
 	return { ...queued, pulling_from: adapter.describe(spec) };
 }
 
-function spawnCredential(): TransientCredential | undefined {
-	return isMainThread ? undefined : workerData?.[ARCHIVE_CREDENTIAL_WORKER_DATA];
-}
-
 export function assertArchiveSourceQueued(archiveSource: unknown): void {
 	adapterFor(archiveSource, 'archive_source');
 }
@@ -75,7 +68,7 @@ export function assertArchiveSourceQueued(archiveSource: unknown): void {
  */
 export async function stagePulledArchive(
 	request: any,
-	credential: TransientCredential | undefined = spawnCredential()
+	credential: TransientCredential | undefined = spawnedArchiveCredential() as TransientCredential | undefined
 ): Promise<string> {
 	const { archive_source: persisted, ...rest } = request;
 	const adapter = adapterFor(persisted, 'archive_source');

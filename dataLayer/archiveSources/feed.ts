@@ -8,7 +8,7 @@ import { MissingAwsSdkError } from '../../utility/AWS/awsSdkLoader.ts';
 import { wasSettled, type AcquisitionScope } from './scope.ts';
 import type { ArchiveSourceAdapter, OpenedArchive } from './types.ts';
 
-function configuredDuration(
+export function configuredDuration(
 	param: string,
 	{ default: fallback, min, max }: { default: string; min: number; max: number }
 ) {
@@ -37,34 +37,54 @@ const REQUEST_CODES = new Set([
 const SCRUBBED = Symbol('scrubbed source error');
 const ignore = () => {};
 
+/** The only facts a failure against a store carries: the store's HTTP status, or a fixed local code. */
+export function failureFacts(error: any): { status?: number; code?: string } {
+	if (error instanceof HttpsGetError) {
+		return error.sourceStatus === undefined ? { code: transportCodeOf(error) } : { status: error.sourceStatus };
+	}
+	const status = error?.transportCode ? undefined : error?.$metadata?.httpStatusCode;
+	if (typeof status !== 'number' || !Number.isInteger(status)) return { code: transportCodeOf(error) };
+	// an SDK error under a 2xx is the store's error inside a success response, as S3 can answer a completion
+	return status >= 200 && status < 300 ? { code: 'STORE_ERROR' } : { status };
+}
+
 /**
- * What a failed acquisition may say: the source's description and an HTTP status or a fixed transport
- * code. A remote service's code or message, an SDK's message and `cause` are never carried, since any of
- * them may echo a signed URL.
+ * What a failed fetch or upload may say: `action`, the store's description, an HTTP status or a fixed
+ * transport code, and the caller's own `note`. A remote service's code or message, an SDK's message and `cause` are never carried,
+ * since any of them may echo a signed URL.
  */
-export function sourceFailure(description: string, error: any): Error {
+export function storeFailure(action: string, description: string, error: any, note?: string): Error {
 	// names only the install root, and its 501 is the operator's fix
 	if (error?.[SCRUBBED] || error instanceof MissingAwsSdkError) return error;
 	let failure: Error;
-	const status =
-		error instanceof HttpsGetError
-			? error.sourceStatus
-			: error?.transportCode
-				? undefined
-				: error?.$metadata?.httpStatusCode;
-	if (typeof status === 'number' && Number.isInteger(status)) {
-		const message = `Fetching the archive from ${description} failed: HTTP ${status}`;
+	const { status, code } = failureFacts(error);
+	const suffix = note ? `; ${note}` : '';
+	if (status !== undefined) {
+		const message = `${action} ${description} failed: HTTP ${status}${suffix}`;
 		failure = status >= 500 || status === 429 ? new ServerError(message, 503) : new ClientError(message);
 	} else {
-		const code = transportCodeOf(error);
-		const message = `Fetching the archive from ${description} failed: ${code}`;
+		const message = `${action} ${description} failed: ${code}${suffix}`;
 		failure =
-			REQUEST_CODES.has(code) || /^(?:CERT_|ERR_TLS_|UNABLE_TO_|DEPTH_ZERO_|SELF_SIGNED_)/.test(code)
+			REQUEST_CODES.has(code!) || /^(?:CERT_|ERR_TLS_|UNABLE_TO_|DEPTH_ZERO_|SELF_SIGNED_)/.test(code!)
 				? new ClientError(message)
 				: new ServerError(message, 503);
 	}
 	(failure as any)[SCRUBBED] = true;
 	return failure;
+}
+
+/** A failure `storeFailure` returns as it is: its message was written here, from nothing a store sent. */
+export function scrubbed<T extends Error>(failure: T): T {
+	(failure as any)[SCRUBBED] = true;
+	return failure;
+}
+
+export function wasScrubbed(error: any): boolean {
+	return error?.[SCRUBBED] === true;
+}
+
+export function sourceFailure(description: string, error: any): Error {
+	return storeFailure('Fetching the archive from', description, error);
 }
 
 export async function refuseStatus(statusCode: number, body: Readable): Promise<never> {

@@ -718,7 +718,7 @@ describe('Test serverUtilities.js module ', () => {
 			});
 		});
 
-		it('sends a pull restore to the main thread, and keeps an upload, or an upload with a source, where it arrived', async function () {
+		it('sends a pull restore and an archive export to the main thread, and keeps an upload, or an upload with a source, where it arrived', async function () {
 			const worker = new Worker(join(__dirname, 'fixtures', 'pullRoutingWorker.cjs'), {
 				workerData: { mainThreadOperations: [] },
 			});
@@ -729,10 +729,14 @@ describe('Test serverUtilities.js module ', () => {
 					worker.on('message', resolve);
 				});
 				assert.strictEqual(result.sameFunction, false);
-				assert.strictEqual(result.sent.length, 1);
-				assert.strictEqual(result.sent[0].threadId, 0);
-				assert.strictEqual(result.sent[0].operation, 'restore_backup_archive');
-				assert.strictEqual(result.sent[0].source.type, 'url', 'the source crosses in the in-memory message');
+				assert.strictEqual(result.sent.length, 2);
+				const [exported, pulled] = result.sent;
+				assert.strictEqual(exported.threadId, 0);
+				assert.strictEqual(exported.operation, 'export_backup_archive');
+				assert.strictEqual(exported.destination.type, 's3', 'the destination crosses in the in-memory message');
+				assert.strictEqual(pulled.threadId, 0);
+				assert.strictEqual(pulled.operation, 'restore_backup_archive');
+				assert.strictEqual(pulled.source.type, 'url', 'the source crosses in the in-memory message');
 				assert.strictEqual(
 					result.both.statusCode,
 					400,

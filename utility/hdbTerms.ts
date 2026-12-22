@@ -372,6 +372,7 @@ export const OPERATIONS_ENUM = {
 	RESTORE_BACKUP: 'restore_backup',
 	// the upload of an archive: a server that predates it refuses it, where restore_backup would ignore the archive
 	RESTORE_BACKUP_ARCHIVE: 'restore_backup_archive',
+	EXPORT_BACKUP_ARCHIVE: 'export_backup_archive',
 	CLEANUP_ORPHAN_BLOBS: 'cleanup_orphan_blobs',
 	GET_ANALYTICS: 'get_analytics',
 	LIST_METRICS: 'list_metrics',
@@ -876,6 +877,9 @@ export const CONFIG_PARAMS = {
 	STORAGE_RESTOREPULL_ALLOWPRIVATENETWORKS: 'storage_restorePull_allowPrivateNetworks',
 	STORAGE_RESTOREPULL_TIMEOUT: 'storage_restorePull_timeout',
 	STORAGE_RESTOREPULL_IDLETIMEOUT: 'storage_restorePull_idleTimeout',
+	STORAGE_BACKUPEXPORT_ALLOWPRIVATENETWORKS: 'storage_backupExport_allowPrivateNetworks',
+	STORAGE_BACKUPEXPORT_TIMEOUT: 'storage_backupExport_timeout',
+	STORAGE_BACKUPEXPORT_IDLETIMEOUT: 'storage_backupExport_idleTimeout',
 	STORAGE_BLOBPATHS: 'storage_blobPaths',
 	STORAGE_BLOBS_COMPRESSION: 'storage_blobs_compression',
 	STORAGE_BLOBCLEANUPSPEED: 'storage_blobCleanupSpeed',
@@ -955,6 +959,12 @@ export const STUDIO_CONFIG_PARAMS = {
 // storage.restorePull's durations, in ms; the config validator holds a configured value to these bounds
 export const RESTORE_PULL_TIMEOUTS = {
 	timeout: { default: '6h', min: 1000, max: 7 * 24 * 3600_000 },
+	idleTimeout: { default: '60s', min: 1000, max: 3600_000 },
+} as const;
+
+// storage.backupExport's durations, held to these bounds like storage.restorePull's
+export const BACKUP_EXPORT_TIMEOUTS = {
+	timeout: { default: '24h', min: 1000, max: 7 * 24 * 3600_000 },
 	idleTimeout: { default: '60s', min: 1000, max: 3600_000 },
 } as const;
 
@@ -1060,6 +1070,7 @@ export const JOB_TYPE_ENUM = {
 	create_backup: OPERATIONS_ENUM.CREATE_BACKUP,
 	verify_backup: OPERATIONS_ENUM.VERIFY_BACKUP,
 	restore_backup: OPERATIONS_ENUM.RESTORE_BACKUP,
+	export_backup_archive: OPERATIONS_ENUM.EXPORT_BACKUP_ARCHIVE,
 } as const;
 
 /** Specifies values for licenses */
@@ -1166,6 +1177,8 @@ export const ITC_EVENT_TYPES = {
 	RESTART: 'restart',
 	START_JOB: 'start_job',
 	JOB_CLEANUP_COMPLETE: 'job_cleanup_complete',
+	// A job worker tells the main thread its operation is over, before the job row says so.
+	JOB_WORK_DONE: 'job_work_done',
 	COMPONENT_STATUS_REQUEST: 'component_status_request',
 	COMPONENT_STATUS_RESPONSE: 'component_status_response',
 	RESOURCE_OPENAPI_REQUEST: 'resource_openapi_request',

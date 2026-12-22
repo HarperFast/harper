@@ -62,6 +62,26 @@ describe('a job worker started with transient credentials', function () {
 		assert.strictEqual(plain.replaceable, true);
 	});
 
+	it('tells the caller when the worker reports its own work done, and when it exits', async function () {
+		const done = { f: 0, g: 0 };
+		const first = startJobWorker('job-f', { destination: { type: 's3', key: 'SECRET-F' } }, () => done.f++);
+		const second = startJobWorker('job-g', { destination: { type: 's3', key: 'SECRET-G' } }, () => done.g++);
+		const [reported] = await Promise.all([report(first), report(second)]);
+		assert.deepStrictEqual(reported.archiveCredential, { destination: { type: 's3', key: 'SECRET-F' } });
+		assert.deepStrictEqual(done, { f: 0, g: 0 });
+		// the worker's report resolves only once main has acted on it
+		const acknowledged = new Promise((resolve) =>
+			second.on('message', (message) => message?.type === 'workDoneAcknowledged' && resolve(done.g))
+		);
+		second.postMessage({ type: 'reportJobWorkDone' });
+		assert.strictEqual(await acknowledged, 1);
+		assert.strictEqual(done.f, 0, "one job's report is not another's");
+		await first.terminate();
+		assert.strictEqual(done.f, 1);
+		await second.terminate();
+		assert.strictEqual(done.g, 2);
+	});
+
 	it('gives a copy of the worker no credential', async function () {
 		const first = startJobWorker('job-d', { source: { type: 'url', url: 'https://d.example/SECRET-D' } });
 		await report(first);

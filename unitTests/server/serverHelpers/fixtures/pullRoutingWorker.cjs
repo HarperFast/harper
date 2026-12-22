@@ -1,6 +1,7 @@
 'use strict';
 
 // A thread main spawned, asked how it dispatches restore_backup_archive: a pull goes to main, an upload stays here.
+// An export_backup_archive goes to main as a pull does.
 const { parentPort } = require('node:worker_threads');
 const { Readable } = require('node:stream');
 const { chooseOperation } = require('#src/server/serverHelpers/serverUtilities');
@@ -13,6 +14,7 @@ globalThis.threads = {
 			type: message.type,
 			operation: message.message?.body?.operation,
 			source: message.message?.body?.source,
+			destination: message.message?.body?.destination,
 		});
 		return true;
 	},
@@ -25,6 +27,13 @@ const pull = {
 	hdb_user: user,
 };
 const upload = { operation: 'restore_backup_archive', database: 'x', payload: Readable.from([]), hdb_user: user };
+const exported = {
+	operation: 'export_backup_archive',
+	database: 'x',
+	destination: { type: 's3', bucket: 'b', key: 'k' },
+	hdb_user: user,
+};
+chooseOperation(exported)(exported).catch(() => {});
 const pullFunction = chooseOperation(pull);
 const uploadFunction = chooseOperation(upload);
 pullFunction(pull).catch(() => {});
