@@ -3,12 +3,22 @@ import harperLogger from '../../utility/logging/harper_logger.ts';
 const { forComponent } = harperLogger;
 import { getAnalyticsHostnameTable, stableNodeId } from './hostnames.ts';
 import type { Condition, Conditions } from '../ResourceInterface.ts';
-import { MAX_MEASURE_NAME, METRIC, type BuiltInMetricName } from './metadata.ts';
+import {
+	MAX,
+	METRIC,
+	NEWEST,
+	PER_OBSERVATION,
+	SERIES_ATTRIBUTES,
+	measureKind,
+	type BuiltInMetricName,
+} from './metadata.ts';
 import { CONFIG_PARAMS } from '../../utility/hdbTerms.ts';
 import { get as envGet } from '../../utility/environment/environmentManager.ts';
 import { validateGetAnalytics } from '../../validation/analyticsValidator.ts';
 import { handleHDBError, hdbErrors } from '../../utility/errors/hdbError.ts';
 import { getThisNodeName } from '../../server/nodeName.ts';
+import { historyDescribe, historyMetricNames, historyRead, rowFilterFor } from './historyRead.ts';
+import { historyStoreForRead } from './history.ts';
 
 // default to one week time window for finding custom metrics
 const defaultCustomMetricWindow = 1000 * 60 * 60 * 24 * 7;
@@ -83,7 +93,7 @@ export async function getOp(req: GetAnalyticsRequest): Promise<GetAnalyticsRespo
 	//  - `hdb_analytics` already replicates across the cluster, in which case a local
 	//    query already holds every node's rows and fanning out would double-count.
 	//    The DB layer marks the table `replicate === false` only when it is *not*
-	//    replicated (`analytics_replicate: false`), which is exactly when fan-out helps.
+	//    replicated (`analytics.replicate` is not `true`), which is exactly when fan-out helps.
 	const analyticsReplicatedByDb = databases.system.hdb_analytics.replicate !== false;
 	const peers = req.replicated && !analyticsReplicatedByDb && server.nodes?.length ? server.nodes : undefined;
 
@@ -165,25 +175,7 @@ async function* mergeAnalyticsFromPeers(
 	}
 }
 
-const SERIES_ATTRIBUTES = ['metric', 'path', 'method', 'type', 'thread', 'database', 'table', 'log', 'series'];
 const BUCKET_INPUT_ATTRIBUTES = [...SERIES_ATTRIBUTES, 'count', 'total', 'cumulative'];
-const NEWEST = 0;
-const MAX = 1;
-const PER_OBSERVATION = 2;
-const PER_ROW = 3;
-const measureKinds = new Map<string, number>();
-
-function measureKind(attribute: string): number {
-	let kind = measureKinds.get(attribute);
-	if (kind === undefined) {
-		if (attribute === 'time' || attribute === 'node' || SERIES_ATTRIBUTES.includes(attribute)) kind = NEWEST;
-		else if (MAX_MEASURE_NAME.test(attribute)) kind = MAX;
-		else if (/^(mean|median|p\d+)$/.test(attribute)) kind = PER_OBSERVATION;
-		else kind = PER_ROW;
-		if (measureKinds.size < 4096) measureKinds.set(attribute, kind);
-	}
-	return kind;
-}
 
 function selectsAll(getAttributes: string[] | undefined): boolean {
 	return !getAttributes?.length || getAttributes.includes('*');
@@ -351,7 +343,10 @@ function conformCondition(condition: Condition): Condition {
 	};
 }
 
-async function* coalesceResults(results: Metric[], window: number): AsyncGenerator<Metric> {
+async function* coalesceResults(
+	results: Iterable<Metric> | AsyncIterable<Metric>,
+	window: number
+): AsyncGenerator<Metric> {
 	let coalesceId: any;
 	for await (const result of results) {
 		const id = result.id;
@@ -378,7 +373,81 @@ interface GetAnalyticsOpts {
 	log?: string;
 }
 
+const ALWAYS = Symbol('always');
+
+/** A condition with each one on `node` taken as true: a superset of what it matches, as no group negates. */
+function withoutNode(condition: Condition): Condition | typeof ALWAYS {
+	if ('conditions' in condition) {
+		const kept = [];
+		for (const inner of condition.conditions) {
+			const simplified = withoutNode(inner);
+			if (simplified !== ALWAYS) kept.push(simplified);
+			else if (condition.operator === 'or') return ALWAYS;
+		}
+		return kept.length ? { ...condition, conditions: kept } : ALWAYS;
+	}
+	return condition.attribute === 'node' ? ALWAYS : condition;
+}
+
+async function* checkedRows(
+	rows: AsyncIterable<Metric>,
+	filter: (row: Metric, entry: undefined) => boolean,
+	getAttributes: string[] | undefined
+): AsyncGenerator<Metric> {
+	for await (const row of rows) {
+		if (!filter(row, undefined)) continue;
+		if (!selectsAll(getAttributes)) {
+			for (const attribute in row) if (attribute !== 'id' && !getAttributes.includes(attribute)) delete row[attribute];
+		}
+		yield row;
+	}
+}
+
 export async function get(metric: string, opts?: GetAnalyticsOpts): Promise<GetAnalyticsResponse> {
+	const store = historyStoreForRead();
+	if (!store) return tableGet(metric, opts);
+	const { getAttributes, additionalConditions, log: logName } = opts ?? {};
+	const conditions: Conditions = [];
+	if (logName !== undefined) conditions.push({ attribute: 'log', comparator: 'equals', value: logName });
+	if (additionalConditions) conditions.push(...additionalConditions.map(conformCondition));
+	// The store's rows carry `node`; a stored table row does not until its hostname is resolved, so a search would match
+	// none of them. The table half then searches without those conditions and checks them all on the resolved rows.
+	const searchConditions = conditions.map(withoutNode).filter((condition) => condition !== ALWAYS) as Conditions;
+	const checkNode = JSON.stringify(searchConditions) !== JSON.stringify(conditions);
+	const history = historyRead(store, metric, {
+		getAttributes,
+		startTime: opts?.startTime,
+		endTime: opts?.endTime,
+		bucketMs: opts?.bucketMs,
+		conditions,
+		hostname: () => lookupHostname(stableNodeId(server.hostname)).then((hostname) => hostname ?? server.hostname),
+		tableRead: async (startTime, endTime, withNode) => {
+			const rows = (await tableGet(metric, {
+				...opts,
+				startTime,
+				endTime,
+				bucketMs: undefined,
+				// coalesced once, below, over both sources
+				coalesceTime: undefined,
+				...(checkNode
+					? { log: undefined, additionalConditions: searchConditions, getAttributes: undefined }
+					: {
+							getAttributes:
+								withNode && !selectsAll(getAttributes) ? [...withBucketInputs(getAttributes), 'node'] : getAttributes,
+						}),
+			})) as AsyncIterable<Metric>;
+			// a bucketed read projects after its fold
+			return checkNode ? checkedRows(rows, rowFilterFor(conditions), withNode ? undefined : getAttributes) : rows;
+		},
+	});
+	if (!history) return tableGet(metric, opts);
+	// a bucketed read does not coalesce, as today's table path does not
+	if (opts?.coalesceTime && !opts.bucketMs)
+		return coalesceResults(history, envGet(CONFIG_PARAMS.ANALYTICS_AGGREGATEPERIOD) * 1000);
+	return history;
+}
+
+async function tableGet(metric: string, opts?: GetAnalyticsOpts): Promise<GetAnalyticsResponse> {
 	const { getAttributes, startTime, additionalConditions, log: logName, bucketMs } = opts ?? {};
 	// A bucketed read streams only when the window pins the scan to time order, so an open end is closed.
 	const endTime = opts?.endTime ?? (bucketMs && startTime != null ? Number.MAX_SAFE_INTEGER : undefined);
@@ -496,6 +565,12 @@ export async function listMetrics(
 	}
 
 	if (metricTypes.includes('custom')) {
+		const store = historyStoreForRead();
+		const fromHistory = store ? historyMetricNames(store, new Set<string>(builtins), customWindow) : undefined;
+		if (fromHistory && fromHistory.tableSince === undefined) {
+			metrics.push(...fromHistory.names);
+			return metrics;
+		}
 		const oldestCustomId = Date.now() - customWindow;
 		const conditions: Conditions = [
 			{
@@ -512,11 +587,14 @@ export async function listMetrics(
 			} as Condition;
 		});
 		conditions.push(...metricConditions);
+		// with history, the table is asked only about the part of the window before the store's first entry
+		if (fromHistory?.tableUntil !== undefined)
+			conditions.push({ attribute: 'id', comparator: 'less_than', value: fromHistory.tableUntil });
 		const customMetricsSearch: any = {
 			select: ['metric'],
 			conditions: conditions,
 		};
-		const customMetrics = new Set<string>();
+		const customMetrics = new Set<string>(fromHistory?.names);
 		const searchResults = await databases.system.hdb_analytics.search(customMetricsSearch);
 		for await (const record of searchResults) {
 			customMetrics.add(record.metric);
@@ -546,6 +624,9 @@ export function describeMetricOp(req: DescribeMetricRequest): Promise<DescribeMe
 }
 
 export async function describeMetric(metric: string): Promise<DescribeMetricResponse> {
+	const store = historyStoreForRead();
+	const described = store ? historyDescribe(store, metric) : undefined;
+	if (described) return described;
 	const lastEntrySearch: any = {
 		conditions: [{ attribute: 'metric', comparator: 'equals', value: metric }],
 		sort: {

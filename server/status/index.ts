@@ -7,6 +7,11 @@ import { internal as statusInternal, type AggregatedComponentStatus } from '../.
 import type { ComponentStatusAbnormality, ComponentStatusSummary } from '../../components/status/types.ts';
 import { buildHierarchy, type StatusNode } from '../../components/status/hierarchy.ts';
 import { restartNeeded } from '../../components/requestRestart.ts';
+import {
+	featureActivationNeedsRestart,
+	getFeatureActivationStatus,
+	type FeatureActivationStatus,
+} from '../../upgrade/featureActivation.ts';
 import { sendItcEvent } from '../threads/itc.ts';
 import { onMessageByType, workers } from '../threads/manageThreads.ts';
 import { configuredHttpThreadCount } from '../threads/workerPools.ts';
@@ -116,6 +121,7 @@ interface AllStatusSummary {
 	componentStatusComplete: boolean;
 	components?: Record<string, StatusNode>;
 	restartRequired: boolean;
+	featureActivation: FeatureActivationStatus;
 	// Only present when the request opts in with `middleware: true`.
 	middlewareChains?: MiddlewareChainsSummary | null;
 }
@@ -197,8 +203,10 @@ async function getAllStatus({ components, middleware }: Partial<StatusRequestBod
 		})
 	);
 
-	// Get restart flag status
-	const restartRequired = restartNeeded();
+	// The component flag is cleared by a restart of every worker, which leaves a restart-bound feature
+	// as its process started it, so that half is derived, from the snapshot the response carries.
+	const featureActivation = getFeatureActivationStatus();
+	const restartRequired = restartNeeded() || featureActivationNeedsRestart(featureActivation);
 	const failureMessage = collection?.message;
 
 	const summary: AllStatusSummary = {
@@ -208,6 +216,7 @@ async function getAllStatus({ components, middleware }: Partial<StatusRequestBod
 		componentStatus: componentStatusArray,
 		componentStatusComplete: complete,
 		restartRequired,
+		featureActivation,
 	};
 	if (components === true) summary.components = buildHierarchy(aggregatedStatuses);
 	if (middleware === true) summary.middlewareChains = await getMiddlewareChains();
