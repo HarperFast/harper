@@ -59,12 +59,14 @@ describe('manageThreads SHUTDOWN handler', () => {
 		await ready;
 		try {
 			const requested = [];
-			const done = new Promise((resolve) =>
+			const done = new Promise((resolve, reject) => {
+				worker.once('error', reject);
+				worker.once('exit', (code) => reject(new Error(`Worker exited before answering (${code})`)));
 				worker.on('message', (message) => {
 					if (message.type === 'extend-shutdown-deadline') requested.push(message.deadlineMs);
 					if (message.type === 'deadlines-requested') resolve();
-				})
-			);
+				});
+			});
 			const now = Date.now();
 			worker.postMessage({ type: 'drain-deadlines', deadlines: [now + 600_000, now + 2000] });
 			await done;

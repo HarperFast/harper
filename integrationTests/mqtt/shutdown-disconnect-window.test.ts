@@ -10,6 +10,7 @@ import { deepStrictEqual, ok, strictEqual } from 'node:assert';
 import { once } from 'node:events';
 import { connect as netConnect, type Socket } from 'node:net';
 import { resolve } from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
 
 import mqttPacket from 'mqtt-packet';
 
@@ -35,7 +36,7 @@ function openClient(ctx: ContextWithHarper, clientId: string, protocolVersion: 4
 	const socket = netConnect(1883, ctx.harper.hostname);
 	const client: Client = { socket, protocolVersion, packets: [] };
 	const parser = mqttPacket.parser({ protocolVersion });
-	parser.on('packet', (packet) => client.packets.push(Object.assign(packet, { at: performance.now() })));
+	parser.on('packet', (packet) => client.packets.push(packet));
 	socket.on('data', (data) => parser.parse(data));
 	socket.on('error', (error: NodeJS.ErrnoException) => (client.error = error.code));
 	socket.on('close', () => (client.closedAt = performance.now()));
@@ -64,26 +65,28 @@ async function connectFleet(ctx: ContextWithHarper): Promise<Client[]> {
 			connect(ctx, `fleet-${index}`, index % 2 ? 4 : 5, index === CLIENTS - 1 ? will : undefined)
 		)
 	);
-	fleet[0].socket.write(
-		mqttPacket.generate(
-			{ cmd: 'subscribe', messageId: 1, subscriptions: [{ topic: will.topic, qos: 0 }] },
-			{ protocolVersion: 5 }
-		)
-	);
-	ok(await waitFor(() => received(fleet[0], 'suback'), 10_000), 'no SUBACK');
+	for (const { socket, protocolVersion } of fleet)
+		socket.write(
+			mqttPacket.generate(
+				{ cmd: 'subscribe', messageId: 1, subscriptions: [{ topic: will.topic, qos: 0 }] },
+				{ protocolVersion }
+			)
+		);
+	ok(await waitFor(() => fleet.every((client) => received(client, 'suback')), 10_000), 'no SUBACK');
 	return fleet;
 }
 
 function assertWillAndNotices(fleet: Client[]) {
 	const first = Math.min(...fleet.map(({ closedAt }) => closedAt!));
-	const willAt = received(fleet[0], 'publish')?.at;
-	// two sockets, so the client can see them a little out of order
-	ok(willAt <= first + 20, 'the will reaches its subscriber before the first close');
-	for (const { packets, protocolVersion } of fleet)
+	for (const client of fleet) {
+		// a will published on one worker can take a moment to reach the other's subscribers
+		if (client.closedAt! > first + 200)
+			ok(received(client, 'publish'), `a client closed ${Math.round(client.closedAt! - first)} ms in missed the will`);
 		deepStrictEqual(
-			packets.filter(({ cmd }) => cmd === 'disconnect').map(({ reasonCode }) => reasonCode),
-			protocolVersion === 5 ? [SERVER_SHUTTING_DOWN] : []
+			client.packets.filter(({ cmd }) => cmd === 'disconnect').map(({ reasonCode }) => reasonCode),
+			client.protocolVersion === 5 ? [SERVER_SHUTTING_DOWN] : []
 		);
+	}
 }
 
 function assertSpread(fleet: Client[]) {
@@ -130,6 +133,7 @@ suite('MQTT disconnect window on a worker restart', { skip: skipSuite }, (ctx: C
 		assertSpread(fleet);
 		assertWillAndNotices(fleet);
 		ok(await waitFor(async () => (await shutdownDisconnects(since)) >= CLIENTS, 15_000, 250), 'missing disconnects');
+		await sleep(2500); // two more aggregates, which a duplicate count would land in
 		strictEqual(await shutdownDisconnects(since), CLIENTS);
 	});
 });
@@ -149,7 +153,7 @@ suite('MQTT disconnect window on a process stop', { skip: skipSuite }, (ctx: Con
 	test('spreads the closes, admits no client meanwhile, and exits cleanly', async () => {
 		const fleet = await connectFleet(ctx);
 		const { process: harperProcess } = ctx.harper;
-		const exited = once(harperProcess, 'exit');
+		const exited = once(harperProcess, 'exit', { signal: AbortSignal.timeout(60_000) });
 		const signalledAt = performance.now();
 		harperProcess.kill('SIGTERM');
 		ok(await waitFor(() => fleet.some(({ closedAt }) => closedAt), 20_000), 'no client was disconnected');

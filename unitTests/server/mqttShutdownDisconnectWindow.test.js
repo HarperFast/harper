@@ -275,4 +275,21 @@ describe("a process stop's MQTT phases", () => {
 		const waited = performance.now() - started;
 		assert.ok(waited >= 500 && waited < 3000, `waited ${waited} ms`);
 	});
+
+	it('leaves no window when the wills outlast it, and still waits for the closes', async () => {
+		setWindow(5000);
+		let windowLeft;
+		registerMqttProcessDrain(
+			() => new Promise((resolve) => setTimeout(resolve, 300)),
+			(deadline) => {
+				windowLeft = deadline - Date.now();
+				return new Promise(() => {});
+			}
+		);
+		const started = performance.now();
+		await drainMqttBeforeProcessExit(Date.now() + 6100);
+		assert.ok(windowLeft < 0, `${windowLeft} ms were left`);
+		const waited = performance.now() - started;
+		assert.ok(waited >= 750 && waited < 3000, `waited ${waited} ms`);
+	});
 });
