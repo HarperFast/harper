@@ -12451,14 +12451,14 @@ export function makeTable(options): TableResourceClass {
 					const vouched = existingEntry !== undefined && precedes <= 0;
 					if (committedBy?.sourceApply && !committedBy.isReplay && isRocksDB && abortMarkersEnabled()) {
 						const originKey = (context as any)?.timestamp;
-						// only a table that can drop records looks a message up without a record, so only its publishes count
+						// every table's publishes count: a table can start dropping records after it logged a message
 						const origin =
-							(evictsRecords() || !audit) && options?.nodeId != null && Number.isFinite(originKey)
+							options?.nodeId != null && Number.isFinite(originKey)
 								? appliedOrigin(committedBy, options.nodeId, originKey)
 								: undefined;
 						if (
 							!(retry && write.appendedAuditEntry === true) &&
-							(vouched || (origin?.peer && !origin.above)) &&
+							(vouched || ((evictsRecords() || !audit) && origin?.peer && !origin.above)) &&
 							isMessageLogged(committedBy, originKey, id, options?.nodeId, options?.version ?? txnTime, !vouched)
 						) {
 							write.skipped = true;

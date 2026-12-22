@@ -579,6 +579,39 @@ describe('Re-delivered replicated publishes', function () {
 			assert.deepEqual(deliveries, ['expiring/6:1', 'expiring/6:1']);
 		});
 
+		it('skips a re-sent publish logged before its table started dropping records', async () => {
+			restartedAt(writeHead());
+			const Later = table({
+				table: 'RedeliveredPublishesLaterExpiring',
+				database: 'redeliveredPublishes',
+				attributes: [{ name: 'id', isPrimaryKey: true }, { name: 'n' }],
+				audit: true,
+			});
+			const received = [];
+			const subscription = await Later.subscribe({ isCollection: true, omitCurrent: true });
+			subscription.on('data', (event) => {
+				if (event.type === 'message') received.push(`${event.id}:${event.value?.n}`);
+			});
+			const applyLater = (logKey) => {
+				const context = { source: {}, sourceApply: true, timestamp: logKey };
+				return transaction(context, async () => {
+					const resource = await Later.getResource('later/1', context);
+					resource._writePublish('later/1', { n: 1 }, { isNotification: true, nodeId: peer, version: logKey });
+				});
+			};
+			try {
+				const logKey = originClock();
+				await applyLater(logKey);
+				Later.setTTLExpiration({ expiration: 3600 });
+				await Later.primaryStore.remove('later/1');
+				await applyLater(logKey);
+				await drainExpiring();
+				assert.deepEqual(received, ['later/1:1']);
+			} finally {
+				subscription.end();
+			}
+		});
+
 		it("keeps no applied-key maximum for this node's own id", async () => {
 			const own = getThisNodeId(Topics.auditStore);
 			Topics.auditStore.appliedKeyWords?.delete(own);
