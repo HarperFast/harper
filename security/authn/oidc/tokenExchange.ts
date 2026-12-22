@@ -252,10 +252,10 @@ export async function exchangeOidcToken(req: any) {
 			);
 		}
 
+		// before the lookup (security/DESIGN.md)
+		const exchangeStarted = Date.now();
 		// Resolved before the token is spent, so a policy naming a deleted or deactivated user fails
 		// without burning a token the runner cannot re-mint.
-		// before the lookup, so a user recreated after it does not get a token dated after its record
-		const exchangeStarted = Date.now();
 		const user = getUserWithRole(policy.user);
 		if (!user) rejectToken(`trust policy '${policy.id}' names user '${policy.user}', which does not exist`);
 		if (user.active === false) rejectToken(`trust policy '${policy.id}' names inactive user '${policy.user}'`);

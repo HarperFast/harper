@@ -201,7 +201,7 @@ export async function createTokens(authObj: AuthObject): Promise<JWTTokens> {
 			throw new ClientError(AUTHENTICATION_ERROR_MSGS.NO_USER_TO_MINT_FOR, HTTP_STATUS_CODES.CONFLICT);
 	}
 
-	// before the lookup, so a user recreated during it does not get a token dated after its record
+	// before the lookup (security/DESIGN.md)
 	const mintStarted = Date.now();
 	let user: any;
 	try {
@@ -227,6 +227,11 @@ export async function createTokens(authObj: AuthObject): Promise<JWTTokens> {
 			validatePassword = false;
 		}
 		user = await findAndValidateUser(authObj.username, authObj.password, validatePassword);
+		// a self-mint is for the record the request authenticated as, not one recreated under its name since
+		const authenticatedCreated = credentialFree && !localMintUsername && userRecordCreatedTime(authObj.hdb_user);
+		if (authenticatedCreated && authenticatedCreated !== userRecordCreatedTime(user)) {
+			throw new ClientError(AUTHENTICATION_ERROR_MSGS.INVALID_CREDENTIALS, HTTP_STATUS_CODES.UNAUTHORIZED);
+		}
 	} catch (err) {
 		logger.error(err);
 		throw new ClientError(AUTHENTICATION_ERROR_MSGS.INVALID_CREDENTIALS, HTTP_STATUS_CODES.UNAUTHORIZED);
@@ -410,11 +415,12 @@ export async function createOperationToken(
 	expiresIn: StringValue,
 	deploySource?: Record<string, unknown>
 ): Promise<string> {
+	const issuedAtMs = user.issuedAt ?? Date.now();
 	const keys: JWTRSAKeys = await getJWTRSAKeys();
 	const payload: { username: string; super_user: boolean; operations?: string[]; [ISSUED_MS_CLAIM]: number } = {
 		username: user.username,
 		super_user: user.super_user,
-		[ISSUED_MS_CLAIM]: user.issuedAt ?? Date.now(),
+		[ISSUED_MS_CLAIM]: issuedAtMs,
 	};
 	if (deploySource) payload[DEPLOY_SOURCE_CLAIM] = deploySource;
 	// A narrowing scope, never a grant: verifyPerms intersects it with the user's role. An empty scope

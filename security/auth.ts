@@ -691,7 +691,7 @@ interface SessionState {
 	publishAfterWrite?: boolean;
 	/** For the next update, from a login: the user it signs in, not yet `request.user`. */
 	signingIn?: any;
-	/** The user and sign-in of the session row as last committed in this request; none for a refused cookie. */
+	/** The session row's user and sign-in: as loaded (none for a refused cookie), then as each write commits. */
 	storedSession?: any;
 }
 
@@ -767,9 +767,6 @@ function updateSession(this: SessionState, updatedSession) {
 			expiresAt = Math.min(expiresAt ?? this.providerExpiresAt, this.providerExpiresAt);
 		}
 	}
-	if (updatedSession.user != null)
-		updatedSession.signedInAt = signInTimeOf(this.storedSession, updatedSession, signingIn, request.user);
-	const committed = { user: updatedSession.user, signedInAt: updatedSession.signedInAt };
 	// trust in the transport must not become a cookie that works from anywhere else
 	const actingUser = signingIn ?? request.user;
 	if (
@@ -777,6 +774,9 @@ function updateSession(this: SessionState, updatedSession) {
 		(isLocalPrincipal(actingUser) && updatedSession.user === actingUser.username)
 	)
 		delete updatedSession.user;
+	if (updatedSession.user != null)
+		updatedSession.signedInAt = signInTimeOf(this.storedSession, updatedSession, signingIn, request.user);
+	const tracksSignIn = updatedSession.user != null || this.storedSession?.user != null;
 	const sessions = getSessionTable();
 	let written;
 	if (pendingPrincipal || endingSession || signsOut) {
@@ -797,11 +797,13 @@ function updateSession(this: SessionState, updatedSession) {
 			if (signsOut) this.providerExpiresAt = undefined;
 		});
 	} else written = sessions.put(updatedSession, { expiresAt });
-	written = Promise.resolve(written).then((result) => {
-		this.storedSession = committed;
+	if (!tracksSignIn && !publishAfterWrite) return written;
+	const { user, signedInAt } = updatedSession;
+	return Promise.resolve(written).then((result) => {
+		if (tracksSignIn) this.storedSession = { user, signedInAt };
+		if (publishAfterWrite) publish();
 		return result;
 	});
-	return publishAfterWrite ? Promise.resolve(written).then(publish) : written;
 }
 
 async function startProviderSession(this: SessionState, user: ProviderPrincipal) {
@@ -840,15 +842,15 @@ async function startProviderSession(this: SessionState, user: ProviderPrincipal)
 const validTime = (time: unknown): number | undefined =>
 	typeof time === 'number' && Number.isFinite(time) && time > 0 ? time : undefined;
 
-/** When a session row last stored a sign-in: its own `signedInAt`, else (an earlier release's row) its last write. */
+/** A session row's sign-in: its `signedInAt`, else (an earlier release's row) its last write. */
 function storedSignInTime(session): number | undefined {
 	return validTime(session?.signedInAt) ?? validTime(session?.getUpdatedTime?.());
 }
 
 /**
  * The `signedInAt` a session write stores. Only a login dates a sign-in by what it supplies; any other write to the same
- * user keeps the stored date, and a new user gets the current time, so no write can date an earlier user's row after a
- * recreated user's record.
+ * user keeps the stored date, and a new user gets the current time clamped to its record, so no write can date an
+ * earlier user's row after a recreated user's record.
  */
 function signInTimeOf(stored, updated, signingIn, requestUser): number {
 	const supplied = validTime(updated.signedInAt);
@@ -886,7 +888,7 @@ async function loginWithSession(this: SessionState, username: string, password?:
 		request.user = principalFromStored(stored) ?? providerUser;
 		return;
 	}
-	// before the lookup, so a user recreated during it does not get a sign-in dated after its record
+	// before the lookup (security/DESIGN.md)
 	const signInStarted = Date.now();
 	const user: any = token
 		? await validateLoginToken(token)

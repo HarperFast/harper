@@ -1108,6 +1108,16 @@ describe('a token without iat_ms is judged by whole-second iat (harper#1564)', (
 		await assert.rejects(token_auth.validateOperationToken(legacyToken(iat)), { message: 'invalid token' });
 	});
 
+	it('refuses a self-mint for a user recreated after the request authenticated', async () => {
+		const authenticated = await user.findAndValidateUser(USERNAME, undefined, false);
+		await databases.system.hdb_user.delete(USERNAME);
+		await databases.system.hdb_user.put({ username: USERNAME, active: true });
+		createdTime = databases.system.hdb_user.primaryStore.getEntry(USERNAME).value.__createdtime__;
+		await assert.rejects(token_auth.createTokens({ hdb_user: authenticated }), {
+			message: 'invalid credentials',
+		});
+	});
+
 	it('accepts one issued in the second the record was created', async () => {
 		const user = await token_auth.validateOperationToken(legacyToken(Math.floor(createdTime / 1000)));
 		assert.strictEqual(user.username, USERNAME);
