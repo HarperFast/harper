@@ -355,27 +355,32 @@ describe('sqlEngine value comparison and keys', () => {
 			}
 		});
 
-		it('ORDER BY reads a Date as its epoch number, whatever order the rows arrive in', async () => {
+		it('ORDER BY reads a Date as its epoch number, before any string, whatever order the rows arrive in', async () => {
 			const wednesday = new Date('2025-01-01');
 			const friday = new Date('2025-01-03');
-			const ascending = [wednesday, friday, 'Mon'];
-			for (const [x, y, z] of [
-				[0, 1, 2],
-				[0, 2, 1],
-				[1, 0, 2],
-				[1, 2, 0],
-				[2, 0, 1],
-				[2, 1, 0],
+			// as text, 978307200000 sorts after 1735689600000 and after '2025-06-01'
+			for (const ascending of [
+				[wednesday, friday, 'Mon'],
+				[new Date('2001-01-01'), wednesday, '2025-06-01'],
 			]) {
-				const values = [ascending[x], ascending[y], ascending[z]];
-				assert.deepStrictEqual(
-					(await sorted(values)).map((i) => values[i]),
-					ascending
-				);
-				assert.deepStrictEqual(
-					(await sorted(values, true)).map((i) => values[i]),
-					[...ascending].reverse()
-				);
+				for (const [x, y, z] of [
+					[0, 1, 2],
+					[0, 2, 1],
+					[1, 0, 2],
+					[1, 2, 0],
+					[2, 0, 1],
+					[2, 1, 0],
+				]) {
+					const values = [ascending[x], ascending[y], ascending[z]];
+					assert.deepStrictEqual(
+						(await sorted(values)).map((i) => values[i]),
+						ascending
+					);
+					assert.deepStrictEqual(
+						(await sorted(values, true)).map((i) => values[i]),
+						[...ascending].reverse()
+					);
+				}
 			}
 			const between = wednesday.getTime() + 1;
 			assert.deepStrictEqual(await sorted([friday, between, wednesday]), [2, 1, 0]);

@@ -59,9 +59,15 @@ function compareValues(a: unknown, b: unknown): number {
 	if (b == null) return 1;
 	if (typeof a === 'number' && typeof b === 'number') return a - b;
 	if (typeof a === 'string' && typeof b === 'string') return a < b ? -1 : a > b ? 1 : 0;
-	// an index holds a Date as its epoch number
-	if (a instanceof Date) a = a.getTime();
-	if (b instanceof Date) b = b.getTime();
+	// an index holds a Date as its epoch number, which sorts before every string
+	if (a instanceof Date) {
+		if (typeof b === 'string') return -1;
+		a = a.getTime();
+	}
+	if (b instanceof Date) {
+		if (typeof a === 'string') return 1;
+		b = b.getTime();
+	}
 	if (isNumeric(a) && isNumeric(b)) return compareNumeric(a, b);
 	const as = textOf(a);
 	const bs = textOf(b);
