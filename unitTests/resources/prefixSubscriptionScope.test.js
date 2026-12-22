@@ -115,6 +115,40 @@ describe('a string-path prefix subscription reads one scope on every path', () =
 		assert.deepStrictEqual(sorted(await collect(T, { id, isCollection: true }, expected)), sorted(expected));
 	});
 
+	for (const [label, levels] of [
+		['a nested prefix', ['org', 'p1']],
+		['a prefix past the split budget', ['org', 'p1', 's', 't', 'u', 'v', 'w']],
+	]) {
+		it(`reads no rows of ${label}'s siblings that share its first key element`, async () => {
+			const { T } = await populated();
+			const writes = [];
+			for (let i = 0; i < 1000; i++) writes.push(T.put(['org', 'other', i], { value: i }));
+			await Promise.all(writes);
+			await T.put([...levels, 'x'], { value: 'in scope' });
+			let read = 0;
+			const getRange = T.primaryStore.getRange;
+			T.primaryStore.getRange = function (...args) {
+				const entries = getRange.apply(this, args);
+				return {
+					*[Symbol.iterator]() {
+						for (const entry of entries) {
+							read++;
+							yield entry;
+						}
+					},
+				};
+			};
+			try {
+				const expected = [[...levels, 'x'].join('/')];
+				const id = levels.join('/') + '/';
+				assert.deepStrictEqual(await collect(T, { id, isCollection: true }, expected), expected);
+				assert.ok(read < 10, `the snapshot read ${read} rows`);
+			} finally {
+				T.primaryStore.getRange = getRange;
+			}
+		});
+	}
+
 	async function collect(T, request, expected, act) {
 		const events = [];
 		const subscription = await T.subscribe({ ...request, listener: (event) => events.push(event) });
