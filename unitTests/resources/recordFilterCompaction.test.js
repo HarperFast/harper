@@ -53,7 +53,7 @@ describe('what a RocksDB compaction removes from a table', function () {
 		setMainIsWorker(true);
 		tablesAreSettled();
 		const Probe = table({ table: 'Probe', database: DATABASE, attributes: [{ name: 'id', isPrimaryKey: true }] });
-		// needs harper.node built, and a rocksdb-js that takes the option (2.16.1 ignores it)
+		// needs harper.node built, and a rocksdb-js that takes the option (2.17.0 ignores it)
 		if (!Probe.primaryStore.recordFilter || !compactionFilterHonoured()) this.skip();
 	});
 

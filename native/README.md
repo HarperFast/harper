@@ -156,7 +156,7 @@ Harper opens every table's primary store with its own filter (`openPrimaryRocksS
 `resources/Table.ts`). The table's cleanup scan is what turns the expiration rule on, once the thread has
 loaded its components, so the rule is off until the first scan after a start. The `compactionFilter: { native }` open option comes with
 [rocksdb-js#1268](https://github.com/HarperFast/rocksdb-js/pull/1268). The rocksdb-js Harper pins
-(2.16.1) ignores it, so until the pin moves no compaction calls the function.
+(2.17.0) ignores it, so until the pin moves no compaction calls the function.
 `unitTests/resources/recordFilterCompaction.test.js` runs real compactions and skips on a rocksdb-js
 that ignores the option; `benchmarks/compaction-filter/run.mjs` measures the cost per compacted key.
 
