@@ -100,8 +100,10 @@ import {
 import { readOnlyModeError } from './readOnlyMode.ts';
 import {
 	freshLocalKey,
+	raiseUnresumableThrough,
 	reloadInFlight,
-	reloadReserved,
+	reloadJoined,
+	reloadPending,
 	reloadSettled,
 	releaseLocalKey,
 	reserveLocalKey,
@@ -1417,7 +1419,10 @@ function selectOwnAttributes(value: any, names: readonly string[]): any {
  */
 function markKeysAheadOfClock(subscription: any, rootStore: any) {
 	const sendMarked = subscription.send;
-	const sampled = reloadInFlight(rootStore) ? -Infinity : unresumableThrough(rootStore);
+	// the word first: a marker counts itself in flight before it raises the word, so a sample of the raised word is
+	// followed by a count that shows it
+	const unresumable = unresumableThrough(rootStore);
+	const sampled = reloadInFlight(rootStore) ? -Infinity : unresumable;
 	subscription.keysAheadOfClock = new WeakSet<object>();
 	subscription.send = function (event) {
 		const key = event?.localTime;
@@ -1430,14 +1435,15 @@ function markKeysAheadOfClock(subscription: any, rootStore: any) {
 }
 
 // getMonotonicTimestamp() mints a key at or above every key it minted before, and the wall clock can step back, so
-// a key passes as below the clock only once a sample has reached it. One sample serves every subscriber: until a key
-// passes it, and for a key past the wall clock's current millisecond, until that millisecond ends.
+// a key passes as below the clock only once a sample has reached it. One sample serves every subscriber of the
+// database until a key passes it: a local key minted since takes one more, a key past both the wall clock's current
+// millisecond and the sample takes at most one per millisecond.
 const clockSamples = new WeakMap<object, { sample: number; at: number }>();
 function aheadOfClock(rootStore: any, key: number): boolean {
 	const taken = clockSamples.get(rootStore);
 	if (taken && key <= taken.sample) return false;
 	const now = Date.now();
-	if (taken && taken.at === now && key >= now + 1) return true;
+	if (taken && taken.at === now && key >= Math.max(now, Math.floor(taken.sample)) + 1) return true;
 	const sample = rootStore.getMonotonicTimestamp();
 	if (taken) {
 		taken.sample = sample;
@@ -12623,42 +12629,53 @@ export function makeTable(options): TableResourceClass {
 		static writeReloadMarker(context?: any) {
 			// joined to a caller's transaction, it commits with that one, unseen here; a published floor answers for it
 			const joined = Boolean(context?.transaction);
-			let reserved = false;
-			const written = transaction(context ?? {}, (txn: any) => {
-				// Bind the fresh transaction to this table's database (claims db + timestamp) exactly as the
-				// instance write paths do; a bare transaction() has no db and would fault in save().
-				const tableTxn = txnForContext({ transaction: txn } as any);
-				tableTxn.addWrite({
-					key: null,
-					store: primaryStore,
-					requiresExclusiveCommit: Boolean(residencyPolicy) || isResidencyMapTable,
-					skipReplicationConfirmation: true,
-					commit: (txnTime: number, _existingEntry: any, _retry: any, transaction: any) => {
-						// before the marker is staged, so a subscription that registers after the append samples its key
-						if (isRocksDB && !reserved) {
-							reserved = !joined;
-							reloadReserved(auditStore.rootStore, reservedLocalKey(transaction), joined);
-						}
-						return updateRecord(
-							null, // recordId: null — a whole-table signal, not a per-row change
-							undefined, // no record to store: this writes the audit entry only
-							undefined,
-							txnTime,
-							0,
-							true, // audit: emit the marker to the transaction log
-							{ nodeId: getThisNodeId(auditStore) ?? 0, transaction, localOnly: true, tableToTrack: null },
-							'reload',
-							false,
-							undefined
-						);
-					},
-				});
-			});
-			if (!isRocksDB || joined) return written;
+			let counted = false;
 			const settle = () => {
-				if (reserved) reloadSettled(auditStore.rootStore);
-				reserved = false;
+				if (counted) reloadSettled(auditStore.rootStore);
+				counted = false;
 			};
+			const write = () =>
+				transaction(context ?? {}, (txn: any) => {
+					// Bind the fresh transaction to this table's database (claims db + timestamp) exactly as the
+					// instance write paths do; a bare transaction() has no db and would fault in save().
+					const tableTxn = txnForContext({ transaction: txn } as any);
+					tableTxn.addWrite({
+						key: null,
+						store: primaryStore,
+						requiresExclusiveCommit: Boolean(residencyPolicy) || isResidencyMapTable,
+						skipReplicationConfirmation: true,
+						commit: (txnTime: number, _existingEntry: any, _retry: any, transaction: any) => {
+							if (isRocksDB) {
+								const key = reservedLocalKey(transaction);
+								if (joined) reloadJoined(auditStore.rootStore, key);
+								else if (!counted) counted = reloadPending(auditStore.rootStore);
+								// before the marker is staged, so a subscription that registers after the append samples its
+								// key; on every attempt, since a retry can take a higher one
+								raiseUnresumableThrough(auditStore.rootStore, key);
+							}
+							return updateRecord(
+								null, // recordId: null — a whole-table signal, not a per-row change
+								undefined, // no record to store: this writes the audit entry only
+								undefined,
+								txnTime,
+								0,
+								true, // audit: emit the marker to the transaction log
+								{ nodeId: getThisNodeId(auditStore) ?? 0, transaction, localOnly: true, tableToTrack: null },
+								'reload',
+								false,
+								undefined
+							);
+						},
+					});
+				});
+			let written: ReturnType<typeof write>;
+			try {
+				written = write();
+			} catch (error) {
+				settle();
+				throw error;
+			}
+			if (!isRocksDB || joined) return written;
 			return when(
 				written,
 				(result: any) => {

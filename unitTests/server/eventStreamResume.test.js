@@ -14,7 +14,7 @@ const {
 	publishOriginFloor,
 	getOriginClosedFloor,
 	raiseUnresumableThrough,
-	reloadReserved,
+	reloadPending,
 	reloadSettled,
 } = require('#src/resources/originClosedFloor');
 const { setOriginCaptureIntervalForTests } = require('#src/resources/transactionBroadcast');
@@ -937,7 +937,8 @@ describe('Table event stream resume (harper#515)', function () {
 			const url = served(T);
 			const rootStore = T.auditStore.rootStore;
 			// T's marker has reserved its key and not committed; another table's marker, keyed above it, commits first
-			reloadReserved(rootStore, T.primaryStore.rootStore.getMonotonicTimestamp(), false);
+			reloadPending(rootStore);
+			raiseUnresumableThrough(rootStore, T.primaryStore.rootStore.getMonotonicTimestamp());
 			let settled = false;
 			try {
 				await Other.writeReloadMarker();
