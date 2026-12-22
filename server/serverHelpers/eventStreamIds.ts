@@ -91,6 +91,8 @@ export function tableEventSerializer(
 		if (cursor.logKeyScope === undefined) return serialize(message);
 		// a write that took its key before a reload marker and committed after it: a replay from it reads the marker
 		if (key <= subscription.unresumableThrough) return serialize(message);
+		// a key above this node's clock when it was queued, which a reload marker appended since can be below
+		if (subscription.keysAheadOfClock?.has(message)) return serialize(message);
 		// the event may be shared with other subscribers, so the id goes on an envelope
 		return serialize({ data: message, id: key + cursor.logKeyScope });
 	};

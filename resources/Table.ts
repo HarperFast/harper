@@ -1058,6 +1058,8 @@ const RELOAD_REFUSAL =
  * subscription issues no position after it.
  */
 export const RESENDS_RELOAD_IN_BAND = Symbol('resendsReloadInBand');
+/** Request symbol: mark each event keyed above this node's clock in `subscription.keysAheadOfClock` (RocksDB). */
+export const MARKS_KEYS_AHEAD_OF_CLOCK = Symbol('marksKeysAheadOfClock');
 /** Set on a subscribe request by an in-process consumer that cannot resubscribe, so no queued event limit applies. */
 export const UNLIMITED_QUEUE = Symbol('unlimitedQueue');
 const RESEND_FAILURE = 'The current records could not be sent again after a bulk reload; resubscribe to resynchronize';
@@ -1403,6 +1405,23 @@ function selectOwnAttributes(value: any, names: readonly string[]): any {
 	return selected;
 }
 // The wrapper a subscription keeps holds only these two arguments; a closure in subscribe() would hold its scope.
+/**
+ * Marks each event keyed above this node's clock as it is queued, for an event stream that issues no id for one. Such
+ * a key was minted by a node whose clock runs ahead, and a reload marker appended here after the event is queued can
+ * take a key below it, which a replay from the key never reads (harper#4648). A key at or below the clock is below
+ * any marker appended later. Installed before any wrapper that copies the event, so it marks the copy that is queued.
+ */
+function markKeysAheadOfClock(subscription: any, rootStore: any) {
+	const sendMarked = subscription.send;
+	const ahead = (subscription.keysAheadOfClock = new WeakSet<object>());
+	subscription.send = function (event) {
+		const key = event?.localTime;
+		// the clock is at or above the wall clock, so only a key above that needs a sample of it
+		if (typeof key === 'number' && key > Date.now() && key > rootStore.getMonotonicTimestamp()) ahead.add(event);
+		return sendMarked.call(this, event);
+	};
+}
+
 function projectDeliveries(subscription: any, deliveredAttributes: readonly string[]) {
 	const sendSelected = subscription.send;
 	subscription.send = function (event) {
@@ -11594,6 +11613,8 @@ export function makeTable(options): TableResourceClass {
 			// Every delivery (live, replay, history, current record, reload re-snapshot) passes send; a path that
 			// bypassed it would deliver attributes the role cannot read. Installed before the progress hooks, which
 			// wrap whatever send is in place, so they track the event this delivers.
+			if (isRocksDB && (request as any)[MARKS_KEYS_AHEAD_OF_CLOCK] === true)
+				markKeysAheadOfClock(subscription, auditStore.rootStore);
 			if (deliveredAttributes) projectDeliveries(subscription, deliveredAttributes);
 			const isActive = () => isSubscriptionActive(subscription);
 			const send = (event: any, alreadyFiltered = false) => sendSubscriptionEvent(state, event, alreadyFiltered);

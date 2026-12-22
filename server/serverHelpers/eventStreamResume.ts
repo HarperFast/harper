@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { PREPARE_DEFAULT_SUBSCRIPTION, Resource } from '../../resources/Resource.ts';
-import { isTableSubscribe, RESENDS_RELOAD_IN_BAND } from '../../resources/Table.ts';
+import { isTableSubscribe, MARKS_KEYS_AHEAD_OF_CLOCK, RESENDS_RELOAD_IN_BAND } from '../../resources/Table.ts';
 import { getDatabaseGeneration } from '../../resources/auditStore.ts';
 import { isClusterReplicatedTable, tableIncarnation } from '../../resources/databases.ts';
 import { getThisNodeName } from '../nodeName.ts';
@@ -71,6 +71,7 @@ function prepareTableSubscription(resource: any, target: any, request: any, mode
 		target.reportProgress = true;
 		target.checkpointInterval = checkpointInterval;
 		target[RESENDS_RELOAD_IN_BAND] = true;
+		target[MARKS_KEYS_AHEAD_OF_CLOCK] = true;
 	}
 	if (request.lastEventId) {
 		const id = parseEventId(request.lastEventId);

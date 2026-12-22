@@ -8,6 +8,7 @@ const { Resources } = require('#src/resources/Resources');
 const { RequestTarget } = require('#src/resources/RequestTarget');
 const { transaction } = require('#src/resources/transaction');
 const { persistOriginClosedFloor, raiseAuditFloor } = require('#src/resources/auditStore');
+const { getIdOfRemoteNode } = require('#src/resources/nodeIdMapping');
 const { certifyOriginFloor, publishOriginFloor, getOriginClosedFloor } = require('#src/resources/originClosedFloor');
 const { setOriginCaptureIntervalForTests } = require('#src/resources/transactionBroadcast');
 const { membersDigest, writeCopyBounds, fenceUnfencedCopies } = require('#src/resources/subscriptionCheckpoint');
@@ -839,6 +840,68 @@ describe('Table event stream resume (harper#515)', function () {
 			assert.strictEqual(atFloor.status, 200);
 			await waitFor(() => atFloor.frameOf('c'));
 			assert.deepStrictEqual(atFloor.values(), ['b', 'c']);
+		});
+	});
+
+	describe('a log key another node minted ahead of this clock (harper#4648)', function () {
+		// LMDB keys a replicated write by this node's clock too, so a marker appended after it is always above it
+		if (!isRocksDB) return;
+
+		// a write replicated from a node whose clock is `lead` milliseconds off this one's, keyed in that node's log
+		function applyFromPeer(T, peer, id, lead) {
+			const logKey = Date.now() + lead;
+			const context = { source: {}, sourceApply: true, timestamp: logKey };
+			return transaction(context, async () => {
+				const resource = await T.getResource(id, context);
+				return resource._writeUpdate(id, { value: id }, true, {
+					isNotification: true,
+					nodeId: getIdOfRemoteNode(peer, T.auditStore),
+					version: logKey,
+				});
+			});
+		}
+
+		it('gives a write keyed ahead of this clock no id, so a resume reads a copy that lands after it', async () => {
+			const T = tableInOwnDatabase();
+			const url = served(T);
+			const stream = await connect(request, url);
+			await T.put('a', { value: 'a' });
+			await waitFor(() => stream.frameOf('a'));
+			const local = stream.lastEventId;
+			await applyFromPeer(T, 'skew-ahead', 'peer', 2000);
+			await waitFor(() => stream.frameOf('peer'));
+			assert.strictEqual(stream.frameOf('peer').id, undefined, 'a marker appended now would be keyed below it');
+			assert.strictEqual(stream.lastEventId, local);
+			stream.close();
+			await copyInto(T, ['c1']);
+			await T.put('after', { value: 'after' });
+			const refused = await connect(request, url, stream.lastEventId);
+			assert.strictEqual(refused.status, 410, 'the replay from the id the client holds reads the marker');
+			assert.strictEqual(refused.frames[0].data.code, 'RESUME_HISTORY_UNAVAILABLE');
+		});
+
+		it('gives a replayed write keyed ahead of this clock no id either', async () => {
+			const T = tableInOwnDatabase();
+			const url = served(T);
+			const stream = await connect(request, url);
+			await T.put('a', { value: 'a' });
+			await waitFor(() => stream.frameOf('a'));
+			stream.close();
+			await applyFromPeer(T, 'skew-ahead-replay', 'peer', 2000);
+			const resumed = await connect(request, url, stream.lastEventId);
+			assert.strictEqual(resumed.status, 200);
+			await waitFor(() => resumed.frameOf('peer'));
+			assert.strictEqual(resumed.frameOf('peer').id, undefined);
+			assert.strictEqual(resumed.lastEventId, stream.lastEventId);
+		});
+
+		it("gives a write from a node whose clock runs behind this one's its log key as the id", async () => {
+			const T = tableInOwnDatabase();
+			const url = served(T);
+			const stream = await connect(request, url);
+			await applyFromPeer(T, 'skew-behind', 'peer', -2000);
+			await waitFor(() => stream.frameOf('peer'));
+			assert.match(stream.frameOf('peer').id ?? '', SCALAR_ID);
 		});
 	});
 
