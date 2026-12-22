@@ -1423,12 +1423,15 @@ function markKeysAheadOfClock(subscription: any, rootStore: any) {
 	// followed by a count that shows it
 	const unresumable = unresumableThrough(rootStore);
 	const sampled = reloadInFlight(rootStore) ? -Infinity : unresumable;
+	// the word only rises, so once it has passed the sample every later event is marked too
+	let markerSince = sampled === -Infinity;
 	subscription.keysAheadOfClock = new WeakSet<object>();
 	subscription.send = function (event) {
 		const key = event?.localTime;
 		const marked = this.keysAheadOfClock;
 		if (marked && typeof key === 'number' && !event.fromScan && this.unresumableThrough !== Infinity) {
-			if (unresumableThrough(rootStore) > sampled || aheadOfClock(rootStore, key)) marked.add(event);
+			if (markerSince || (markerSince = unresumableThrough(rootStore) > sampled) || aheadOfClock(rootStore, key))
+				marked.add(event);
 		}
 		return sendMarked.call(this, event);
 	};
@@ -12648,9 +12651,8 @@ export function makeTable(options): TableResourceClass {
 							if (isRocksDB) {
 								const key = reservedLocalKey(transaction);
 								if (joined) reloadJoined(auditStore.rootStore, key);
-								else if (!counted) counted = reloadPending(auditStore.rootStore);
 								// before the marker is staged, so a subscription that registers after the append samples its
-								// key; on every attempt, since a retry can take a higher one
+								// key, which can be higher on a retry
 								raiseUnresumableThrough(auditStore.rootStore, key);
 							}
 							return updateRecord(
@@ -12670,6 +12672,11 @@ export function makeTable(options): TableResourceClass {
 				});
 			let written: ReturnType<typeof write>;
 			try {
+				// counted and raised before the transaction reserves the marker's key, which is above this sample
+				if (isRocksDB && !joined) {
+					counted = reloadPending(auditStore.rootStore);
+					raiseUnresumableThrough(auditStore.rootStore, auditStore.rootStore.getMonotonicTimestamp());
+				}
 				written = write();
 			} catch (error) {
 				settle();

@@ -95,7 +95,8 @@ function prepareTableSubscription(resource: any, target: any, request: any, mode
 			else target.checkRetention = true;
 		}
 	}
-	// a stream that issues log keys withholds those a reload marker can be below
+	// a checkpoint stream withholds the log keys a reload marker can be below until its first token; a portable stream,
+	// which gets none, relies on the nodes' clocks agreeing instead
 	if (!portable && !cursor.holdsToken) target[MARKS_KEYS_AHEAD_OF_CLOCK] = true;
 	request[EVENT_STREAM_CURSOR] = cursor;
 }
