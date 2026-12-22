@@ -9,10 +9,10 @@ import { mkdir, open, realpath, type FileHandle } from 'node:fs/promises';
 import { isAbsolute, join, relative } from 'node:path';
 import { Transform, type Readable, type Writable } from 'node:stream';
 import { finished, pipeline } from 'node:stream/promises';
-import gunzip from 'gunzip-maybe';
 import { extract as tarExtract, type Headers } from 'tar-stream';
 import { ClientError, ServerError } from '../utility/errors/hdbError.ts';
 import { HTTP_STATUS_CODES } from '../utility/errors/commonErrors.ts';
+import { ArchiveGunzip } from './archiveGunzip.ts';
 import { ARCHIVE_MANIFEST_ENTRY, parseArchiveManifest, type BackupArchiveManifest } from './backupArchiveManifest.ts';
 
 interface ArchiveLimits {
@@ -163,7 +163,7 @@ export async function extractArchiveStream(
 		},
 	});
 	const extract = tarExtract();
-	const feed = pipeline(input, tap, gunzip(), meter, extract);
+	const feed = pipeline(input, tap, new ArchiveGunzip(), meter, extract);
 	// tar-stream destroys the entry it is reading without ending it when the pipeline fails, so whatever is
 	// draining that entry must hear the failure. One listener for the archive: racing each entry against a
 	// promise that stays pending on success would leave a reaction on it per entry, up to the entry limit.

@@ -277,15 +277,21 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 		}
 	}
 
+	function inChunks(archive, size) {
+		const chunks = [];
+		for (let start = 0; start < archive.length; start += size) chunks.push(archive.subarray(start, start + size));
+		return Readable.from(chunks);
+	}
+
 	/**
 	 * The operation as the HTTP worker runs it, with the job queued and then run as its job worker would:
 	 * `executeJob` validates the job request as job creation does and records what it would queue.
 	 */
-	async function uploadAndRun(name, archive, options = {}) {
+	async function uploadAndRun(name, archive, { chunkSize = archive.length, ...options } = {}) {
 		const jobId = await seedJob();
 		let queued;
 		const response = await restoreBackupFromUpload(
-			{ ...SU, operation: 'restore_backup', database: name, ...options, payload: Readable.from([archive]) },
+			{ ...SU, operation: 'restore_backup', database: name, ...options, payload: inChunks(archive, chunkSize) },
 			async (json) => {
 				await validateRestoreBackup(json);
 				queued = json;
@@ -1488,6 +1494,26 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 			await refusedUploadRemoved(fixture.name);
 			assert.deepStrictEqual(await snapshot(getDatabases()[fixture.name].Items), fixture.live);
 			assert.strictEqual(readRestoreReceipt(fixture.dir).kind, 'absent');
+		});
+
+		it('is refused with the rest of it already buffered, releasing the lock and its staging for the next restore', async function () {
+			this.timeout(60000);
+			const fixture = await engineOnlyDatabase();
+			const Items = getDatabases()[fixture.name].Items;
+			// sized so that the refusal at the manifest finds the whole of it read: the case that once never settled
+			await Items.put({ id: 'fill', label: randomBytes(80 * 1024).toString('hex') });
+			const archived = await snapshot(Items);
+			const archive = await archiveOf(Items, fixture.name, { gzip: false, excludeBlobs: true });
+			assert.ok(archive.length > 160 * 1024 && archive.length < 700 * 1024, `${archive.length} bytes`);
+			await assert.rejects(
+				uploadAndRun(fixture.name, archive, { chunkSize: 64 * 1024 }),
+				/exclude_blobs=true and carries no blob files/
+			);
+			await refusedUploadRemoved(fixture.name);
+			await Items.delete('fill');
+			const { result } = await uploadAndRun(fixture.name, archive, { chunkSize: 64 * 1024, allow_engine_only: true });
+			assert.strictEqual(result.restored_from, 'upload');
+			assert.deepStrictEqual(await snapshot(loadedItems(fixture.name)), archived);
 		});
 
 		it('from a database with more blob paths than this instance is refused at its manifest, and changes nothing', async function () {

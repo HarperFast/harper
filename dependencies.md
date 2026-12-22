@@ -132,7 +132,7 @@ This is the inverse of the entries below — a dependency we took deliberate ste
 
 ## gunzip-maybe
 
-- Need for usage: Used by deploy component, and by `restore_backup file=` to accept a gzipped or a plain `get_backup` archive (zlib checks the gzip trailer's CRC32 and length as it inflates)
+- Need for usage: Used by deploy component to accept a gzipped or a plain tarball. Not used by an archive restore (`dataLayer/archiveGunzip.ts`): destroyed by a premature close with the rest of its input buffered, its legacy streams leave `pipeline` waiting forever
 - Size/memory cost: Approximately 320B
 - Security: None
 - Overlap: None
