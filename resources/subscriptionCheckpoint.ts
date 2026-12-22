@@ -184,7 +184,10 @@ export interface CopyBoundChange {
 	 * holds no complete log. Settling a pass never lowers it.
 	 */
 	fence?: number;
-	/** The pass this change begins, recorded as the latest this database received (`receivedCopiesMark`). */
+	/**
+	 * The pass this change begins, recorded as the latest this database received (`receivedCopiesMark`, which leaves
+	 * it out of the mark it gives the pass's sender).
+	 */
 	begins?: string;
 	/** The sender of that pass, by node name: the mark is compared on another node, where ids differ. */
 	beginsFrom?: string;

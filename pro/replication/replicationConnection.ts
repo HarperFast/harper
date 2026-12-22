@@ -12354,7 +12354,7 @@ export function replicateOverWS(
 														currentSequenceId = 0;
 													} else if (shouldWarnUnvouchedReplay(databaseName, remoteNodeName, snapshotGap))
 														logger.warn?.(
-															`${asked}; it owns sharding slots this node cannot copy, so replay continues, and rows that copy wrote here may be missing there.`
+															`${asked}; it owns sharding slots this node cannot copy, so replay continues, and rows this node holds with no log entry may be missing there.`
 														);
 												} else if (decision === 'replay-retained') {
 													if (shouldWarnUnvouchedReplay(databaseName, remoteNodeName, 'retained before tracking'))

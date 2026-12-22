@@ -175,7 +175,6 @@ suite(
 				`the leader did not say why it copied to the joiner: ${leaderLog.slice(-4000)}`
 			);
 			ok(leaderLog.includes(copyStartLine(joiner)), 'the leader sent the joiner a base copy');
-			// a joiner that was copied to is not copied to again when it reconnects
 			await killHarper(joinerCtx);
 			await startHarper(joinerCtx, {
 				config: nodeConfig(joiner.hostname),
@@ -273,7 +272,7 @@ suite(
 	(ctx) => {
 		const expected = new Map();
 		const started = [];
-		const PASS_MS = 30_000;
+		const PASS_MS = 90_000;
 
 		after(() => teardownStarted(started));
 
@@ -301,11 +300,15 @@ suite(
 			started.push(joinerCtx);
 			await waitForAvailable(joinerCtx.harper);
 			await assertRestoredFromSnapshot(joinerCtx.harper, leader);
-			await waitForLogLine(leader, `[test] delaying first base-copy commit by ${PASS_MS}ms for db "${DATABASE}"`);
+			const HELD = `[test] delaying first base-copy commit by ${PASS_MS}ms for db "${DATABASE}"`;
+			await waitForLogLine(leader, HELD);
+			const heldAt = lineTime(await readLogSince(leader, mark), HELD);
 
 			// the joiner's first request may have reached the leader ahead of its copy; this one follows the pass, and
 			// the leader has sent the joiner nothing that would move it off its join start
 			await killHarper(joinerCtx);
+			const margin = heldAt + PASS_MS - Date.now();
+			ok(margin > 30_000, `the joiner must stop while the leader still holds its copy, with ${margin}ms left`);
 			await startHarper(joinerCtx, {
 				config: nodeConfig(joinerCtx.harper.hostname),
 				env: { HARPER_NO_FLUSH_ON_EXIT: true },
