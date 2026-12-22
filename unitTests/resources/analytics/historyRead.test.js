@@ -34,7 +34,7 @@ const { EventLoopBudget } = require('#src/utility/eventLoopBudget');
 const { activateFeatures, resetFeatureActivationForTests } = require('#src/upgrade/featureActivation');
 const { chooseTier, readHistory } = require('#src/resources/analytics/historyRead');
 const { stateFromRow, REPORT_ROW, SUMMED } = require('#src/resources/analytics/historyBlock');
-const { HistoryStore, MAX_SERIES_PER_ENTRY } = require('#src/resources/analytics/historyStore');
+const { HistoryStore, MAX_SERIES_PER_ENTRY, tiersFrom } = require('#src/resources/analytics/historyStore');
 const { Histogram, RELATIVE_ERROR, binValues } = require('#src/resources/analytics/historyHistogram');
 const analytics = require('#src/resources/analytics/write');
 const { samples, exactShape, shapeOf } = require('./histogramSamples.cjs');
@@ -762,16 +762,14 @@ describe('analytics history reads', function () {
 				windows.slice(1)
 			);
 
-			// a bucket_ms shorter than the period, from before the finest tier's reach or from the start: tier 1, each row in
-			// its bucket
-			for (const startTime of [base, undefined]) {
-				const bucketed = await readAt(now, { startTime, endTime, bucketMs: 150 });
+			// from before the finest tier's reach, or from the start, it is still read for what it holds
+			const all = Array.from({ length: 9 }, (_, window) => [base + window * WINDOW, 2 * (window + 1), WINDOW, 1]);
+			for (const startTime of [base, undefined])
 				assert.deepStrictEqual(
-					bucketed.map((row) => [row.id, row.period]),
-					[0, 3, 6].map((first) => [base + first * WINDOW, PERIOD]),
+					shape(await readAt(now, { startTime, endTime, bucketMs: WINDOW })),
+					all,
 					`from ${startTime}`
 				);
-			}
 			// a bucket of whole periods takes them from tier 1 alone, inside the finest tier's reach too
 			assert.deepStrictEqual(shape(await readAt(now, { startTime: base + 2 * PERIOD, endTime, bucketMs: PERIOD })), [
 				[base + 2 * PERIOD, 2 * (3 * 6 + 6), PERIOD, 1],
@@ -1523,6 +1521,66 @@ describe('analytics history reads', function () {
 			await store.close();
 			fs.rmSync(directory, { recursive: true, force: true });
 		}
+	});
+
+	it('reads the finest tier for all it holds when a short bucket_ms starts just before its reach', async () => {
+		fs.mkdirSync(path.dirname(historyStorePath()), { recursive: true });
+		const directory = fs.mkdtempSync(path.join(path.dirname(historyStorePath()), 'last-hour-'));
+		const HOUR = 3600000;
+		const store = new HistoryStore(directory, tiersFrom(undefined));
+		try {
+			const metric = 'history-last-hour';
+			const now = Date.now();
+			const minute = Math.floor((now - HOUR) / 60000) * 60000;
+			// the hour's purge took the windows before the second minute
+			store.firstKey = minute - HOUR;
+			for (let window = 12; window < 36; window++)
+				await store.writeCycle({
+					min: minute + window * 5000,
+					rows: [{ row: { metric, path: 'p', count: 1, total: 1, period: 5000 }, flags: REPORT_ROW | SUMMED }],
+				});
+			for (let period = 0; period < 3; period++) {
+				const row = { metric, path: 'p', count: 12, total: 12, period: 60000 };
+				await store.writeFolded(
+					1,
+					minute + period * 60000,
+					new Map([[metric, [{ labels: { metric, path: 'p' }, state: stateFromRow(row) }]]])
+				);
+			}
+			// as a client asks for the last hour: its start is an hour before a moment the server is already past
+			const read = await collect(
+				readHistory(store, metric, {
+					startTime: Math.min(minute, now - HOUR - 1),
+					endTime: minute + 3 * 60000,
+					bucketMs: 5000,
+					conditions: [],
+					hostname: async () => server.hostname,
+					tableRead: async () => [],
+				})
+			);
+			assert.deepStrictEqual(
+				read.map((row) => [row.id - minute, row.count, row.period]),
+				[[0, 12, 60000], ...Array.from({ length: 24 }, (_, window) => [60000 + window * 5000, 1, 5000])]
+			);
+		} finally {
+			await store.close();
+			fs.rmSync(directory, { recursive: true, force: true });
+		}
+	});
+
+	it('opens nothing for writing at shutdown on a node that only reads its history', async () => {
+		const store = getHistoryStore();
+		await store.writeCycle({ min: Date.now(), rows: [{ row: { metric: 'history-reader', path: 'p', count: 1 } }] });
+		let touched = 0;
+		store.assertWritable = store.flushForExit = async () => touched++;
+		__setReadOnlyModeForTest(true);
+		try {
+			await drainHistoryForExit([]);
+		} finally {
+			__setReadOnlyModeForTest(undefined);
+		}
+		assert.strictEqual(touched, 0);
+		assert.ok(store.closing);
 	});
 
 	it('answers get_attributes, label conditions, the log filter and coalesce_time from the store as the table does', async () => {

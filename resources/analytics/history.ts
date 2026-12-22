@@ -267,8 +267,10 @@ export async function drainHistoryForExit(windows: Cycle[]): Promise<Set<Cycle>>
 	if (!history) return new Set(windows);
 	history.stopping = true;
 	const unstored = new Set<Cycle>();
-	if (await writeBlocked(history)) for (const cycle of windows) unstored.add(cycle);
-	else {
+	// a node that only reads its history has nothing to sync
+	const writes = windows.length > 0 || historyConfigured();
+	if (writes && (await writeBlocked(history))) for (const cycle of windows) unstored.add(cycle);
+	else if (writes) {
 		for (const cycle of windows) if (!(await append(history, cycle))) unstored.add(cycle);
 		try {
 			await history.flushForExit();

@@ -166,7 +166,7 @@ export async function* readHistory(
 		usable,
 		// a fold needs the histograms; a row of one entry takes the percentiles stored with it
 		folds: bucketMs !== undefined,
-		finestFirst: rowFilter !== undefined,
+		finestFirst: rowFilter !== undefined || bucketMs < store.tiers[store.periodTier].period,
 	};
 	const sources = plan(context, start, end, startIndex, new EventLoopBudget());
 	const budget = new EventLoopBudget();
@@ -273,7 +273,8 @@ interface PlanContext {
 	metric: string;
 	usable: number[];
 	folds: boolean;
-	// a measure condition is checked on the finest rows kept for each part of the window, not just for its start
+	// each part of the window from the finest rows kept for it, not just for its start: a condition on a measure is checked
+	// on them, and a `bucket_ms` shorter than the period asks for them
 	finestFirst: boolean;
 }
 

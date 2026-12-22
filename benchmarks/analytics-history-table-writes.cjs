@@ -33,6 +33,7 @@ const { getNextMonotonicTime } = require('#src/utility/lmdb/commonUtility');
 
 const SCALES = (process.env.ANALYTICS_HISTORY_BENCH_SCALES || '76,764').split(',').map(Number);
 const CYCLES = Number(process.env.ANALYTICS_HISTORY_BENCH_CYCLES || 240);
+const PERIOD = 50;
 const CYCLES_PER_HOUR = 60;
 const LOG_SPREAD = Math.log(1000) / 6;
 
@@ -134,9 +135,11 @@ describe('system database growth from analytics aggregates, analytics.history of
 				};
 				const cycle = async () => {
 					analytics.addAnalyticsReport(reportFor(scale, history ? 'on' : 'off'));
-					await delay(3);
+					// just past the end of the report's period, so the cycle works that one and no empty one
+					const end = (Math.floor(getNextMonotonicTime() / PERIOD) + 1) * PERIOD;
+					while (getNextMonotonicTime() < end) await delay(1);
 					const start = performance.now();
-					await analytics.runAggregationCycle(1, 1);
+					await analytics.runAggregationCycle(PERIOD, PERIOD);
 					return performance.now() - start;
 				};
 				// the first cycles open the store and define its series; steady state is what a node repeats
@@ -145,7 +148,7 @@ describe('system database growth from analytics aggregates, analytics.history of
 				await flush();
 				const systemBefore = directorySize(systemDirectory);
 				const storeBefore = directorySize(historyStorePath());
-				const measuredFrom = getNextMonotonicTime();
+				const measuredFrom = Math.floor(getNextMonotonicTime() / PERIOD) * PERIOD;
 				let elapsed = 0;
 				for (let i = 0; i < CYCLES; i++) elapsed += await cycle();
 				// with history on the marker is written after the sizes are read, so the window holds only what cycles wrote
@@ -158,7 +161,8 @@ describe('system database growth from analytics aggregates, analytics.history of
 				if (history) {
 					assert.strictEqual(rowsPerCycle, 0, 'history on writes no hdb_analytics row');
 					let entries = 0;
-					for (const _entry of getHistoryStore().entries(0, measuredFrom, `bench-on-duration`, false)) entries++;
+					for (const { blocks } of getHistoryStore().entries(0, measuredFrom, `bench-on-duration`, false))
+						if (blocks.get(`bench-on-duration`)) entries++;
 					assert.strictEqual(entries, CYCLES, 'every cycle is a tier-1 entry');
 				} else assert.ok(rowsPerCycle >= scale, `history off writes its rows (${rowsPerCycle} per cycle)`);
 				results.push({
