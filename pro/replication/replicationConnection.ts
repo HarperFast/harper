@@ -7758,12 +7758,18 @@ export function replicateOverWS(
 	const blobsInFlight = new Map();
 	const blobReceiveMarkers = new WeakMap<object, () => void>();
 	function startBlobReceive(fileId: string, streamKey: string, tracked = true) {
-		const stream = createBlobReceiveStream(blobTimeout) as PassThrough & { fileId: string };
+		const stream = createBlobReceiveStream(blobTimeout) as PassThrough & { fileId: string; clearMarker: () => void };
 		const store = auditStore?.rootStore;
 		stream.fileId = fileId;
 		if (tracked) blobsInFlight.set(streamKey, stream);
 		registerBlobReceiveInFlight(fileId, store);
-		blobReceiveMarkers.set(stream, () => unregisterBlobReceiveInFlight(fileId, store));
+		let marked = true;
+		stream.clearMarker = () => {
+			if (!marked) return;
+			marked = false;
+			unregisterBlobReceiveInFlight(fileId, store);
+		};
+		blobReceiveMarkers.set(stream, stream.clearMarker);
 		return stream;
 	}
 	function releaseBlobReceiveMarker(stream: object) {
@@ -15421,10 +15427,11 @@ export function replicateOverWS(
 						}
 					}
 					logger.debug?.(`Finished receiving blob stream ${blobId}`);
-					// An errored save can settle before its last chunk. Keep its ownership
-					// until the chunk handler or connection teardown removes that stream.
+					// An errored save can settle before its last chunk. Its reads report the blob as pending from
+					// here, but its file stays owned until the chunk handler or teardown removes that stream.
 					if (!sharedBlob) {
 						stream.saveSettled = true;
+						stream.clearMarker();
 						if (connectionSuperseded() && blobsInFlight.get(streamKey) === stream) blobsInFlight.delete(streamKey);
 						if (!liveReceive || blobsInFlight.get(streamKey) !== stream) releaseBlobReceiveMarker(stream);
 					}
