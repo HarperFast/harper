@@ -609,6 +609,24 @@ export function routeByIdPattern(subscription: unknown, pattern: string): boolea
 	return true;
 }
 
+/**
+ * The ancestor level at which live delivery hands a subscription keyed on `subscriptionKey` (as `addSubscription` keys
+ * it) the events of `recordId`: 0 at its own key, -1 if the key walk never reaches it. It walks as the broadcast does,
+ * so a subscription's replay and current-scope reads cover the records its live delivery does (harper#3481).
+ */
+export function subscriptionScopeLevel(subscriptionKey: unknown, recordId: Id): number {
+	let key = keyArrayToString(recordId);
+	let level = 0;
+	for (;;) {
+		if (key === subscriptionKey) return level;
+		if (key == null) return -1;
+		const lastSlash = key.lastIndexOf?.('/', key.length - 2);
+		if (lastSlash !== key.length - 1) level++;
+		const parentKey = lastSlash > -1 ? key.slice(0, lastSlash + 1) : null;
+		key = parentKey === key ? null : parentKey;
+	}
+}
+
 function patternPrefixKey(pattern: string): string | null | undefined {
 	const levels = pattern.split('/');
 	const firstWildcard = levels.indexOf('+');

@@ -1,0 +1,118 @@
+const assert = require('node:assert');
+const { setupTestDBPath } = require('../testUtils');
+const { table } = require('#src/resources/databases');
+const { setMainIsWorker } = require('#src/server/threads/manageThreads');
+const { waitFor } = require('../waitFor');
+require('#src/server/serverHelpers/serverUtilities');
+
+// A collection subscription to a slash-terminated id (MQTT T/team/# and T/team/+, SSE /T/team/) reads its scope on
+// four paths: live delivery walks a record's key up its '/' levels, and the initial snapshot, the reload re-snapshot
+// and a startTime replay must hand over the same records (harper#3481).
+describe('a string-path prefix subscription reads one scope on every path', () => {
+	before(function () {
+		setupTestDBPath();
+		setMainIsWorker(true);
+	});
+
+	const rows = [
+		'team/',
+		'team/a',
+		'team/a/',
+		'team/a/b',
+		['team', 'x'],
+		['team', 'x', 'y'],
+		'team',
+		'teamx',
+		'team0',
+		'other/a',
+		['other', 'x'],
+		// keyArrayToString writes a number as a topic level
+		[7, 'a'],
+		'7/b',
+		7,
+	];
+	const scopes = [
+		['T/team/#', { id: 'team/', isCollection: true }, ['team/', 'team/a', 'team/a/', 'team/a/b', 'team/x', 'team/x/y']],
+		['T/team/+', { id: 'team/', isCollection: true, onlyChildren: true }, ['team/', 'team/a', 'team/a/', 'team/x']],
+		[
+			'an array prefix',
+			{ id: ['team', null], isCollection: true },
+			['team/', 'team/a', 'team/a/', 'team/a/b', 'team/x', 'team/x/y'],
+		],
+		['T/7/#', { id: '7/', isCollection: true }, ['7/a', '7/b']],
+		['T/+', { isCollection: true, onlyChildren: true }, ['team/', 'team', 'teamx', 'team0', 7]],
+	];
+
+	let sequence = 0;
+	const path = (id) => (Array.isArray(id) ? id.join('/') : id);
+	const received = (events) =>
+		events
+			.filter((event) => event.type === 'put')
+			.map((event) => path(event.id))
+			.filter((id) => id !== 'seed'); // the replay's starting position, written before the live subscriptions
+	const settle = () => new Promise((resolve) => setTimeout(resolve, 100));
+	const sorted = (ids) => [...ids].sort();
+
+	async function populated() {
+		const T = table({
+			table: `PrefixScope${++sequence}`,
+			database: 'prefix_scope',
+			audit: true,
+			attributes: [{ name: 'id', isPrimaryKey: true }, { name: 'value' }],
+		});
+		const positions = [];
+		const seed = await T.subscribe({ omitCurrent: true, listener: (event) => positions.push(event.localTime) });
+		await T.put('seed', { value: 'seed' });
+		await waitFor(() => positions.length > 0);
+		seed.end();
+		const live = scopes.map(([, scope]) => {
+			const events = [];
+			return { events, subscription: T.subscribe({ ...scope, omitCurrent: true, listener: (e) => events.push(e) }) };
+		});
+		await Promise.all(live.map(({ subscription }) => subscription));
+		for (const id of rows) await T.put(id, { value: path(id) });
+		await settle();
+		const liveIds = [];
+		for (const { events, subscription } of live) {
+			liveIds.push(received(events));
+			(await subscription).end();
+		}
+		return { T, startTime: positions[0], liveIds };
+	}
+
+	async function collect(T, request, act) {
+		const events = [];
+		const subscription = await T.subscribe({ ...request, listener: (event) => events.push(event) });
+		await act?.();
+		await settle();
+		subscription.end();
+		return received(events);
+	}
+
+	for (const [index, [label, scope, expected]] of scopes.entries()) {
+		describe(label, () => {
+			let context;
+			before(async () => {
+				context ??= await populated();
+			});
+
+			it('live delivery covers the descendants the key walk reaches', () => {
+				assert.deepStrictEqual(sorted(context.liveIds[index]), sorted(expected));
+			});
+
+			it('the initial snapshot hands over the same rows', async () => {
+				assert.deepStrictEqual(sorted(await collect(context.T, scope)), sorted(expected));
+			});
+
+			it('a startTime replay hands over the same rows', async () => {
+				const replayed = await collect(context.T, { ...scope, startTime: context.startTime });
+				assert.deepStrictEqual(sorted(replayed), sorted(expected));
+			});
+
+			it('the reload re-snapshot hands over the same rows', async () => {
+				const resent = await collect(context.T, { ...scope, omitCurrent: true }, () => context.T.writeReloadMarker());
+				assert.deepStrictEqual(sorted(resent), sorted(expected));
+			});
+		});
+	}
+});
