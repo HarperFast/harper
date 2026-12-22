@@ -230,13 +230,17 @@ export async function extractArchiveStream(
 			stream.on('error', () => {});
 			const header: Headers & { byteOffset?: number } = (entry as any).header;
 			// tar-stream (pinned) stamps where the entry's header block ends, counting the pax and long-name
-			// records it consumes without surfacing them; a directory's size is never read as contents
+			// records it consumes without surfacing them
 			const offset = header.byteOffset;
-			if (!Number.isSafeInteger(offset) || offset! % TAR_BLOCK !== 0 || offset! < entriesEnd + TAR_BLOCK) {
+			if (
+				!Number.isSafeInteger(offset) ||
+				offset! % TAR_BLOCK !== 0 ||
+				offset! < entriesEnd + TAR_BLOCK ||
+				offset! > result.inflatedBytes
+			) {
 				throw new ServerError(`The tar reader reported no usable offset for archive entry ${quote(header.name)}`);
 			}
-			entriesEnd =
-				offset! + (header.type === 'directory' ? 0 : Math.ceil(Math.max(0, header.size || 0) / TAR_BLOCK) * TAR_BLOCK);
+			entriesEnd = offset! + Math.ceil(Math.max(0, header.size || 0) / TAR_BLOCK) * TAR_BLOCK;
 			const index = result.entries++;
 			if (result.entries > limits.maxEntries) {
 				throw new ClientError(`The archive has more than ${limits.maxEntries} entries`);
@@ -248,6 +252,11 @@ export async function extractArchiveStream(
 					header.name,
 					`is a ${header.type ?? 'unknown-type'} entry; only files and directories are allowed`
 				);
+			}
+			// tar-stream reads past a directory's header without consuming a declared size, so the end above
+			// would not be where it resumes
+			if (header.type === 'directory' && header.size > 0) {
+				throw invalidEntry(header.name, `is a directory declaring ${header.size} bytes of contents`);
 			}
 			if (header.type === 'file') {
 				if (segments.length === 0) throw invalidEntry(header.name, 'has no file name');

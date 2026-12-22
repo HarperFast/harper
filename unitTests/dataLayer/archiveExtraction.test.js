@@ -51,7 +51,7 @@ async function gnuLongNameTarOf(entries) {
 	for (const { name, body } of entries) {
 		if (Buffer.byteLength(name) > 100) {
 			const record = (await tarOf([{ name: '././@LongLink', body: Buffer.from(`${name}\0`) }])).subarray(0, -1024);
-			record[156] = 0x4c; // typeflag 'L', so the header checksum is recomputed below
+			record[156] = 0x4c; // typeflag 'L'
 			record.fill(0x20, 148, 156);
 			let sum = 0;
 			for (let index = 0; index < 512; index++) sum += record[index];
@@ -380,9 +380,9 @@ describe('archive extraction from a stream', function () {
 				tar.subarray(boundary - 1024, boundary).every((byte) => byte === 0),
 				'precondition: the cut ends in zeros'
 			);
-			// cut between the entries, and that cut with one zero block appended: half a trailer
 			const cut = tar.subarray(0, boundary);
-			for (const truncated of [cut, Buffer.concat([cut, Buffer.alloc(512)])]) {
+			const cutWithHalfATrailer = Buffer.concat([cut, Buffer.alloc(512)]);
+			for (const truncated of [cut, cutWithHalfATrailer]) {
 				restage();
 				await assert.rejects(extract(truncated), (error) => {
 					assert.strictEqual(error.statusCode, 400);
@@ -397,6 +397,18 @@ describe('archive extraction from a stream', function () {
 			assert.deepStrictEqual(listTree(blobRoot()), ['b'.repeat(150)]);
 		});
 	}
+
+	it('refuses a directory entry that declares contents', async function () {
+		const tar = await archiveOf([{ name: 'transaction_logs/', type: 'directory' }]);
+		const header = tar.indexOf('transaction_logs/');
+		assert.strictEqual(header % 512, 0);
+		tar.write('00000002000\0', header + 124, 'latin1');
+		tar.fill(0x20, header + 148, header + 156);
+		let sum = 0;
+		for (let index = header; index < header + 512; index++) sum += tar[index];
+		tar.write(`${sum.toString(8).padStart(6, '0')}\0 `, header + 148, 'latin1');
+		await assert.rejects(extract(tar), /"transaction_logs\/" is a directory declaring 1024 bytes of contents/);
+	});
 
 	it('refuses a stream that inflates past what its entries account for', async function () {
 		const tar = await archiveOf([{ name: 'CURRENT', body: 'x' }]);
