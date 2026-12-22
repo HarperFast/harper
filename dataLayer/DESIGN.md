@@ -18,11 +18,11 @@ Index of every design note: [DESIGN.md](../DESIGN.md).
 
 ### `rollbackVersion` holds one-way features off (`upgrade/featureActivation.ts`)
 
-A feature whose data the previous minor cannot read registers with `registerGatedFeature`; root key `rollbackVersion` holds it off until `activate_features`. Each rule is a comment at its enforcing symbol, except:
+A feature the previous minor cannot read registers with `registerGatedFeature`: off by default while `rollbackVersion` names an earlier version, until `activate_features` (restart-bound: the next start). Symbol comments state the rules, except:
 
-- A gated feature tolerates being off over data it wrote: the key or an explicit `false` can arrive later.
-- Per node: a replicated format must not register until senders write for the lowest peer `rollbackVersion`.
-- Re-pin `integrationTests/upgrade/previous-minor` when `package.json`'s minor advances (`release-gate.test.ts`).
+- A feature tolerates being off over its own data: the key or a `false` can arrive later.
+- Per node: a replicated format cannot register until senders write for the lowest peer's `rollbackVersion`.
+- Each minor, re-pin `integrationTests/upgrade/previous-minor` and its `integration-tests.yml` step.
 
 ## Opening a source LMDB DBI for migration must thread through `compression`
 

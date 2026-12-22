@@ -1,6 +1,7 @@
 /**
  * The rollback hold: the `rollbackVersion` setting keeps the features of later versions off, the registry
- * lists the features it can hold, and `activate_features` removes it. dataLayer/DESIGN.md states the rules.
+ * lists the features it can hold, and `activate_features` removes it. dataLayer/DESIGN.md has the rules no
+ * symbol states.
  */
 import { isMainThread, workerData } from 'node:worker_threads';
 import {
