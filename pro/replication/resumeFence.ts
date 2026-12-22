@@ -1,4 +1,4 @@
-import { parentPort } from 'worker_threads';
+import { isMainThread, parentPort } from 'node:worker_threads';
 import { onMessageByType } from '../../server/threads/manageThreads.js';
 import { WORKER_SILENCE_THRESHOLD_MS } from './replicationWorkers.ts';
 import * as logger from '../../utility/logging/harper_logger.js';
@@ -16,12 +16,15 @@ import * as logger from '../../utility/logging/harper_logger.js';
  * So a worker that sees its event loop was held for `gapMs` holds every subscription-truth write until a round
  * trip to the main thread completes. The request goes up `parentPort` and the reply comes back down the same
  * channel the main thread posted the retirement on, after it, so once the reply arrives every retirement
- * posted while the worker was stalled has run and cleared its session's marker. A stall too short to have
- * been relocated costs one round trip of held writes, which the next pong restores.
+ * posted while the worker was stalled has run and cleared its session's marker. The main thread counts the
+ * request as the worker's report before replying, so no later reconcile relocates it on the stale age.
  *
- * The gap check runs both from the timer and at each write, so it holds whichever the resumed event loop runs
- * first. Half the main thread's silence threshold: a worker relocated after 30 s without a report has
- * certainly not turned its timer for 15 s.
+ * A held up-write (CONNECTED, liveness) is dropped; the next pong restores it. A held close is deferred to the
+ * release (`afterResumeBarrier`) and applied only if its session still owns the subscription then.
+ *
+ * The gap is checked both on the timer and at each write, so it holds whichever the resumed event loop runs
+ * first, and while a barrier is open, so a second stall opens a new one. Half the main thread's silence
+ * threshold: a worker relocated after 30 s without a report has not turned its timer for 15 s.
  */
 export const RESUME_FENCE_GAP_MS = WORKER_SILENCE_THRESHOLD_MS / 2;
 const RESUME_FENCE_TICK_MS = 1_000;
@@ -30,12 +33,14 @@ const RESUME_FENCE_LIFT_MS = WORKER_SILENCE_THRESHOLD_MS;
 export const RESUME_BARRIER_MESSAGE = 'replication-resume-barrier';
 
 export interface ResumeFence {
-	/** Whether subscription-truth writes are held right now; opens the barrier if the loop was just held. */
+	/** Whether subscription-truth writes are held right now; opens a barrier if the loop was just held. */
 	fenced(): boolean;
-	/** The timer's turn: records that the loop is turning, opening the barrier first if it was held. */
+	/** The timer's turn: records that the loop is turning, opening a barrier first if it was held. */
 	tick(): void;
 	/** A barrier reply from the main thread. */
 	release(id: number): void;
+	/** Runs `action` once no barrier is open: now, or when the open one is released or lifted. */
+	afterBarrier(action: () => void): void;
 }
 
 export function createResumeFence({
@@ -53,29 +58,42 @@ export function createResumeFence({
 	let barrier: number | undefined;
 	let openedAt = 0;
 	let nextId = 0;
+	let deferred: (() => void)[] = [];
+	function lift() {
+		barrier = undefined;
+		const actions = deferred;
+		deferred = [];
+		for (const action of actions) {
+			try {
+				action();
+			} catch (error) {
+				logger.error('Error applying a write held by the replication resume barrier', error);
+			}
+		}
+	}
 	function check(at: number): boolean {
-		if (barrier !== undefined) {
-			if (at - openedAt < liftAfterMs) return true;
-			logger.warn(`Replication resume barrier ${barrier} got no reply in ${liftAfterMs}ms; lifting it`);
-			barrier = undefined;
-		}
 		const held = at - lastTurnAt;
-		if (held < gapMs) return false;
-		barrier = ++nextId;
-		openedAt = at;
-		// The loop is turning again from here on, so the next check measures from now.
-		lastTurnAt = at;
-		logger.info(
-			`Replication worker resumed after ${Math.round(held / 1000)}s; holding subscription truth until the main thread confirms its queued messages have run`
-		);
-		try {
-			post({ type: RESUME_BARRIER_MESSAGE, id: barrier });
-		} catch (error) {
-			logger.warn('Could not post the replication resume barrier', error);
-			barrier = undefined;
-			return false;
+		if (held >= gapMs) {
+			lastTurnAt = at;
+			barrier = ++nextId;
+			openedAt = at;
+			logger.info(
+				`Replication worker resumed after ${Math.round(held / 1000)}s; holding subscription truth until the main thread confirms its queued messages have run`
+			);
+			try {
+				post({ type: RESUME_BARRIER_MESSAGE, id: barrier });
+				return true;
+			} catch (error) {
+				logger.warn('Could not post the replication resume barrier', error);
+				lift();
+				return false;
+			}
 		}
-		return true;
+		if (barrier === undefined) return false;
+		if (at - openedAt < liftAfterMs) return true;
+		logger.warn(`Replication resume barrier ${barrier} got no reply in ${liftAfterMs}ms; lifting it`);
+		lift();
+		return false;
 	}
 	return {
 		fenced: () => check(now()),
@@ -85,17 +103,25 @@ export function createResumeFence({
 			lastTurnAt = at;
 		},
 		release(id) {
-			if (id === barrier) barrier = undefined;
+			if (id === barrier) lift();
+		},
+		afterBarrier(action) {
+			if (barrier === undefined) action();
+			else deferred.push(action);
 		},
 	};
 }
 
+// Armed by the first write of a session that owns a subscription, so a worker that never owns one (a job or
+// an isolated application's worker) runs no timer and posts no barrier.
 let fence: ResumeFence | undefined;
-if (parentPort) {
+function armedFence(): ResumeFence | undefined {
+	if (fence || !parentPort) return fence;
 	const port = parentPort;
 	fence = createResumeFence({ post: (message) => port.postMessage(message) });
 	setInterval(() => fence.tick(), RESUME_FENCE_TICK_MS).unref();
 	onMessageByType(RESUME_BARRIER_MESSAGE, (message) => fence.release(message.id));
+	return fence;
 }
 
 /**
@@ -104,14 +130,32 @@ if (parentPort) {
  * barrier. Every owner-class write and the fire classification read this, never the marker alone.
  */
 export function ownsSubscriptionTruth(connection: { nodeSubscriptions?: unknown } | undefined): boolean {
-	return connection?.nodeSubscriptions !== undefined && !fence?.fenced();
+	return connection?.nodeSubscriptions !== undefined && !armedFence()?.fenced();
 }
 
-/** Main thread: answers a worker's resume barrier down the channel its retirements were posted on. */
-export function answerResumeBarrier(message: { id: number }, port: { postMessage(message: unknown): void }) {
+/** Runs `action` once this worker holds no resume barrier (immediately on a thread without one). */
+export function afterResumeBarrier(action: () => void): void {
+	if (fence) fence.afterBarrier(action);
+	else action();
+}
+
+/**
+ * Main thread: answers a worker's resume barrier down the channel its retirements were posted on. The request
+ * proves the worker's loop is turning, so it is recorded as a report first: a reconcile after this reply then
+ * reads a fresh age rather than the stall's, and cannot post a retirement the reply did not precede.
+ */
+export function answerResumeBarrier(
+	message: { id: number },
+	port: { postMessage(message: unknown): void; resources?: { receivedAtMonotonic?: number } }
+) {
+	if (!port) return;
+	if (port.resources) port.resources.receivedAtMonotonic = performance.now();
 	try {
-		port?.postMessage({ type: RESUME_BARRIER_MESSAGE, id: message.id });
+		port.postMessage({ type: RESUME_BARRIER_MESSAGE, id: message.id });
 	} catch (error) {
 		logger.warn('Could not answer a replication resume barrier', error);
 	}
 }
+
+// Registered at load rather than in startOnMainThread, so a barrier is never queued and replayed without its port.
+if (isMainThread) onMessageByType(RESUME_BARRIER_MESSAGE, answerResumeBarrier);

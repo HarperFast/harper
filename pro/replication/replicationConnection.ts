@@ -143,7 +143,7 @@ import {
 	urlToNodeName,
 } from './replicator.ts';
 import { redactOperationForLog } from './logRedaction.ts';
-import { ownsSubscriptionTruth } from './resumeFence.ts';
+import { afterResumeBarrier, ownsSubscriptionTruth } from './resumeFence.ts';
 import { CopyCursorWatermark } from './copyCursorWatermark.ts';
 import {
 	CONFIRMATION_STATUS_POSITION,
@@ -6101,14 +6101,21 @@ export class NodeReplicationConnection extends EventEmitter implements PrivatePa
 		if (this.nodeSubscriptions)
 			disconnectedFromNode(this.describeDisconnect(finished, closeCode, closeReason, rejectionWait));
 		this.isConnected = false;
-		if (this.sharedStatus && ownsSubscriptionTruth(this)) {
+		const stampDown = () => {
 			this.sharedStatus[CONNECTION_STATE_POSITION] = CONNECTION_STATE_DOWN;
 			this.sharedStatus[CONNECTION_PATH_POSITION] = 0;
 			if (closeCode !== undefined) {
 				this.sharedStatus[LAST_ERROR_CODE_POSITION] = closeCode;
 				this.sharedStatus[LAST_ERROR_TIME_POSITION] = Date.now();
 			}
-		}
+		};
+		if (this.sharedStatus && ownsSubscriptionTruth(this)) stampDown();
+		// A close the resume fence holds has no later write to restore it, so it applies at the release if this
+		// session still owns the link and has not reconnected (a retired session has no marker by then).
+		else if (this.nodeSubscriptions !== undefined)
+			afterResumeBarrier(() => {
+				if (this.sharedStatus && !this.isConnected && ownsSubscriptionTruth(this)) stampDown();
+			});
 	}
 	unsubscribe() {
 		this.intentionallyUnsubscribed = true;

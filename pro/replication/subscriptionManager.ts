@@ -26,7 +26,7 @@ import {
 } from './replicationWorkers.ts';
 import { activeWorkerPools, isWorkerPoolActive } from '../../server/threads/workerPools.ts';
 import { setSessionHolderReader } from './recordLockRpc.ts';
-import { answerResumeBarrier, RESUME_BARRIER_MESSAGE } from './resumeFence.ts';
+import './resumeFence.ts'; // registers the main thread's resume-barrier responder
 import { lastTimeInAuditStore } from '../../resources/nodeIdMapping.ts';
 import {
 	markOwnOriginRecoveryFailed,
@@ -2804,7 +2804,6 @@ export async function startOnMainThread(options) {
 	onMessageByType('disconnected-from-node', disconnectedFromNode);
 	onMessageByType('connected-to-node', connectedToNode);
 	onMessageByType('request-cluster-status', requestClusterStatus);
-	onMessageByType(RESUME_BARRIER_MESSAGE, answerResumeBarrier);
 }
 
 /**

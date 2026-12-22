@@ -210,7 +210,6 @@ describe('a silent owner on the dedicated replication pool (replication.threads)
 	});
 });
 
-// The session-holder reader runs placementPool for every forwarded record-lock RPC (recordLockRpc.ts).
 describe('createPlacementPool', () => {
 	function harness(members) {
 		const inputs = { membership: 0, pools: [], confirmed: [], scans: 0 };
@@ -894,8 +893,6 @@ describe('a placed connection’s reports against the retired-owner fence', () =
 	});
 });
 
-// harper#5328 item 1: the shared buffer records no owner, so cluster_status must not read a retiree's stamp
-// as a connection its replacement opened.
 describe('cluster_status for a replacement of a still-live owner', () => {
 	it('reads down while the replacement awaits its own report, even with CONNECTED in the buffer', () => {
 		const entry = { assignment: 7, awaitingOwnReport: awaitsOwnReport({}, true) };
