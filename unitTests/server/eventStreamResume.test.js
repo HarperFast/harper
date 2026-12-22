@@ -446,7 +446,6 @@ describe('Table event stream resume (harper#515)', function () {
 		});
 		it('moves the log key a client holds to a reload marker, even one below it', () => {
 			const serializeEvent = tableEventSerializer({}, { holdsToken: false, logKeyScope: '@g' }, serialize);
-			// a write another node keyed ahead of this node's clock
 			const ahead = { id: 'a', localTime: 9, value: {} };
 			assert.strictEqual(serializeEvent(ahead), serialize({ data: ahead, id: '9@g' }));
 			assert.strictEqual(
@@ -457,6 +456,18 @@ describe('Table event stream resume (harper#515)', function () {
 		it('leaves a token the client holds in place at a reload, since a resume from it reads the marker', () => {
 			const serializeEvent = tableEventSerializer({}, { holdsToken: true, logKeyScope: '@g' }, serialize);
 			assert.strictEqual(serializeEvent({ type: 'checkpoint', reloadedAt: 7 }), ':\n\n');
+		});
+		it('issues no id for an event the subscription marked, and stops marking at the first token', () => {
+			const subscription = { keysAheadOfClock: new WeakSet() };
+			const cursor = { holdsToken: false, logKeyScope: '@g' };
+			const serializeEvent = tableEventSerializer(subscription, cursor, serialize);
+			const marked = { id: 'a', localTime: 9, value: {} };
+			const plain = { id: 'b', localTime: 8, value: {} };
+			subscription.keysAheadOfClock.add(marked);
+			assert.strictEqual(serializeEvent(marked), serialize(marked));
+			assert.strictEqual(serializeEvent(plain), serialize({ data: plain, id: '8@g' }));
+			serializeEvent({ type: 'checkpoint', checkpoint: { v: 1 } });
+			assert.strictEqual(subscription.keysAheadOfClock, undefined);
 		});
 		it('issues no log key where the engine has generations and this database has none to name', () => {
 			const serializeEvent = tableEventSerializer({}, { holdsToken: false, logKeyScope: undefined }, serialize);

@@ -1405,12 +1405,11 @@ function selectOwnAttributes(value: any, names: readonly string[]): any {
 	return selected;
 }
 /**
- * For an event stream that issues no log-key id for a marked event (harper#4648). A reload marker can take a key below
- * an id the stream issues, and a replay from that id never reads it, in two ways: a node whose clock runs ahead minted
- * the key, and the marker is appended after the event is queued; or the marker reserved its key before the event was
- * queued and reaches the stream after it. The first is an event keyed above this node's clock, the second one queued
- * while a marker reserved since the stream sampled `unresumableThrough` is still on its way. Installed before any
- * wrapper that copies the event, so it marks the copy that is queued; the serializer drops the set at its first token.
+ * A reload marker can be keyed below an id an event stream issues, where a replay from the id never reads it
+ * (harper#4648): when a node whose clock runs ahead minted the key and the marker is appended after the event is
+ * queued, or when the marker reserved its key before the event was queued and reaches the stream after it. So an event
+ * queued above this node's clock, or while `unresumableThrough` is above the stream's sample, is marked, for the
+ * stream to issue it no id. Installed before any wrapper that copies the event, so the queued object is marked.
  */
 function markKeysAheadOfClock(subscription: any, rootStore: any) {
 	const sendMarked = subscription.send;
@@ -1419,7 +1418,8 @@ function markKeysAheadOfClock(subscription: any, rootStore: any) {
 	subscription.send = function (event) {
 		const key = event?.localTime;
 		const marked = this.keysAheadOfClock;
-		if (marked && typeof key === 'number' && !event.fromScan) {
+		// a stream issues no log key once it holds a token, or after a reload reached it (Infinity)
+		if (marked && typeof key === 'number' && !event.fromScan && this.unresumableThrough !== Infinity) {
 			if (unresumableThrough(rootStore) > (this.unresumableThrough ?? sampled) || aheadOfClock(rootStore, key))
 				marked.add(event);
 		}
@@ -1427,14 +1427,18 @@ function markKeysAheadOfClock(subscription: any, rootStore: any) {
 	};
 }
 
-// getMonotonicTimestamp() mints a key, so one sample serves every subscriber until a key passes it
-const clockSamples = new WeakMap<object, number>();
+// getMonotonicTimestamp() mints a key, so one sample serves every subscriber: until a key passes it, and for a key
+// ahead of it, until the wall clock moves
+const clockSamples = new WeakMap<object, { sample: number; at: number }>();
 function aheadOfClock(rootStore: any, key: number): boolean {
+	const now = Date.now();
 	// the clock is at or above the wall clock, so a key below that is below it too
-	if (key <= Date.now() || key <= (clockSamples.get(rootStore) ?? 0)) return false;
-	const sample = rootStore.getMonotonicTimestamp();
-	clockSamples.set(rootStore, sample);
-	return key > sample;
+	if (key <= now) return false;
+	let taken = clockSamples.get(rootStore);
+	if (taken && (key <= taken.sample || taken.at === now)) return key > taken.sample;
+	taken = { sample: rootStore.getMonotonicTimestamp(), at: now };
+	clockSamples.set(rootStore, taken);
+	return key > taken.sample;
 }
 
 // The wrapper a subscription keeps holds only these two arguments; a closure in subscribe() would hold its scope.
