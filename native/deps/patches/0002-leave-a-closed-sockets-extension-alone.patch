@@ -1,0 +1,81 @@
+Closing a socket destroys its extension, so nothing reads it afterwards: uncorking a closed socket
+drops what it corked, tryEnd and cork stop at a close they caused, WebSocket dispatch stops after a
+handler closes, and an upgrade no longer closes a Connection: close request before adopting it.
+
+--- a/src/AsyncSocket.h
++++ b/src/AsyncSocket.h
+@@ -341,6 +341,12 @@ protected:
+         if (loopData->corkedSocket == this) {
+             loopData->corkedSocket = nullptr;
+ 
++            /* Closing a socket destroys its extension, which buffers what a write could not send */
++            if (us_socket_is_closed(SSL, (us_socket_t *) this)) {
++                loopData->corkOffset = 0;
++                return {0, false};
++            }
++
+             if (loopData->corkOffset) {
+                 /* Corked data is already accounted for via its write call */
+                 auto [written, failed] = write(loopData->corkBuffer, (int) loopData->corkOffset, false, length);
+--- a/src/HttpContext.h
++++ b/src/HttpContext.h
+@@ -317,8 +317,9 @@ private:
+                 /* Uncork here as well (note: what if we failed to uncork and we then pub/sub before we even upgraded?) */
+                 auto [written, failed] = asyncSocket->uncork();
+ 
+-                /* If we succeeded in uncorking, check if we have sent WebSocket FIN */
+-                if (!failed) {
++                /* If we succeeded in uncorking, check if we have sent WebSocket FIN (an open handler may
++                 * instead have closed the socket, which destroys its extension) */
++                if (!failed && !us_socket_is_closed(SSL, (us_socket_t *) asyncSocket)) {
+                     WebSocketData *webSocketData = (WebSocketData *) asyncSocket->getAsyncSocketData();
+                     if (webSocketData->isShuttingDown) {
+                         /* In that case, also send TCP FIN (this is similar to what we have in ws drain handler) */
+--- a/src/HttpResponse.h
++++ b/src/HttpResponse.h
+@@ -330,6 +330,8 @@ public:
+             }
+         }
+ 
++        /* The socket now speaks WebSocket, so ending this response must not close it */
++        getHttpResponseData()->state &= ~HttpResponseData<SSL>::HTTP_CONNECTION_CLOSE;
+         internalEnd({nullptr, 0}, 0, false, false);
+ 
+         /* Grab the httpContext from res */
+@@ -476,6 +478,10 @@ public:
+      * Starts a timeout in some cases. Returns [ok, hasResponded] */
+     std::pair<bool, bool> tryEnd(std::string_view data, uintmax_t totalSize = 0, bool closeConnection = false) {
+         bool ok = internalEnd(data, totalSize, true, true, closeConnection);
++        /* Ending a Connection: close response can close the socket, which destroys its extension */
++        if (us_socket_is_closed(SSL, (us_socket_t *) this)) {
++            return {ok, true};
++        }
+         return {ok, hasResponded()};
+     }
+ 
+@@ -563,6 +569,11 @@ public:
+                 return static_cast<HttpResponse *>(newCorkedSocket);
+             }
+ 
++            /* The handler may have closed the socket, which destroys its extension */
++            if (us_socket_is_closed(SSL, (us_socket_t *) this)) {
++                return this;
++            }
++
+             if (failed) {
+                 /* For now we only have one single timeout so let's use it */
+                 /* This behavior should equal the behavior in HttpContext when uncorking fails */
+--- a/src/WebSocketContext.h
++++ b/src/WebSocketContext.h
+@@ -318,6 +318,11 @@ private:
+             /* Uncorking a closed socekt is fine, in fact it is needed */
+             asyncSocket->uncork();
+ 
++            /* A handler that closed the socket destroyed its extension */
++            if (us_socket_is_closed(SSL, (us_socket_t *) s)) {
++                return s;
++            }
++
+             /* If uncorking was successful and we are in shutdown state then send TCP FIN */
+             if (asyncSocket->getBufferedAmount() == 0) {
+                 /* We can now be in shutdown state */

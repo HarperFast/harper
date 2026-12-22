@@ -13,8 +13,14 @@
  */
 
 import type { LogicalPlan, LogicalScan } from '../../logical/op.ts';
-import { EngineUnsupportedError } from '../../errors.ts';
-import { whereToConditions, conditionUsesIndex, sortDrivesIndex } from '../whereToConditions.ts';
+import { EngineRuntimeError, EngineUnsupportedError } from '../../errors.ts';
+import {
+	whereToConditions,
+	conditionUsesIndex,
+	findRefusedBound,
+	findWithheldBound,
+	sortDrivesIndex,
+} from '../whereToConditions.ts';
 import { getSqlEngineConfig } from '../../config.ts';
 
 export function validateScannable(plan: LogicalPlan): LogicalPlan | null {
@@ -34,6 +40,12 @@ function walk(plan: LogicalPlan, allowFullScan: boolean): void {
 }
 
 function validateScan(scan: LogicalScan, allowFullScan: boolean): void {
+	const refused = findRefusedBound(scan.pushedFilter, scan.boundTable?.attributes);
+	if (refused !== undefined) {
+		throw new EngineRuntimeError(
+			`Date attribute "${refused}" is compared with a value that is no date; compare it with a date or an epoch number`
+		);
+	}
 	if (allowFullScan) return;
 	// Inner side of an index-nested-loop join: served by a per-outer-row indexed
 	// equality probe, not a standalone scan.
@@ -50,6 +62,16 @@ function validateScan(scan: LogicalScan, allowFullScan: boolean): void {
 	// natural order (D-219): rows stream ordered from the index and a pushed LIMIT
 	// early-terminates, so it's a valid scan even with no index-driving predicate.
 	if (sortDrivesIndex(scan.pushedSort, scan.boundTable?.attributes)) return;
+	const withheld = findWithheldBound(scan.pushedFilter, scan.boundTable?.attributes);
+	if (withheld !== undefined) {
+		const attribute = scan.boundTable?.attributes.find((candidate) => candidate.name === withheld);
+		const type = attribute?.elementType ?? attribute?.type;
+		throw new EngineRuntimeError(
+			type === 'BigInt'
+				? `the index on BigInt attribute "${withheld}" answers a condition only for an integer bound; give the statement an integer bound or another indexed condition`
+				: `the index on "${withheld}" cannot select the rows its condition matches; give the statement another indexed condition`
+		);
+	}
 	throw new EngineUnsupportedError(
 		`scan on "${scan.table.database}.${scan.table.table}" has no usable index condition`,
 		scan.pushedFilter

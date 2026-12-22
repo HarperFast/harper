@@ -104,6 +104,37 @@ describe('DeploymentRecorder.recordPeer', () => {
 		recorder.recordPeer({ node: 'node-e', status: 'failed', reason: 'Error: peer connection refused' });
 		assert.strictEqual(recorder.row.peer_results[0].status, 'failed');
 		assert.strictEqual(recorder.row.peer_results[0].error.message, 'Error: peer connection refused');
+		assert.ok(!('statusCode' in recorder.row.peer_results[0]));
+	});
+
+	it("keeps the status of a peer's error answer from the replicator's failed entry", async () => {
+		const recorder = await DeploymentRecorder.create({ project: 'p' });
+		recorder.recordPeer({ node: 'refuser', status: 'failed', reason: 'Error: ClientError: refused', statusCode: 403 });
+		assert.deepStrictEqual(recorder.row.peer_results, [
+			{
+				node: 'refuser',
+				status: 'failed',
+				error: { message: 'Error: ClientError: refused', code: undefined },
+				started_at: null,
+				completed_at: null,
+				statusCode: 403,
+			},
+		]);
+		assert.strictEqual(recorder.getFailedPeers()[0].statusCode, 403);
+	});
+
+	it("keeps a status only from the replicator's failed entry, and only an integer error status", async () => {
+		const recorder = await DeploymentRecorder.create({ project: 'p' });
+		const entries = [
+			{ node: 'success-shape', status: 'success', statusCode: 400 },
+			{ node: 'structured-error', error: { message: 'local failure', statusCode: 503 } },
+			{ node: 'error-with-status', error: 'answered', statusCode: 400 },
+		];
+		for (const statusCode of [200, 399, 600, 403.5, '403', Number.NaN, null]) {
+			entries.push({ node: `failed-${String(statusCode)}`, status: 'failed', reason: 'Error: odd', statusCode });
+		}
+		for (const entry of entries) recorder.recordPeer(entry);
+		for (const peer of recorder.row.peer_results) assert.ok(!('statusCode' in peer), `${peer.node} kept a status`);
 	});
 
 	it('marks a bare { status: "failed" } as failed with a null error', async () => {

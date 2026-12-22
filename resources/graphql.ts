@@ -13,13 +13,19 @@ import { thisThreadOwnsApplication } from '../server/threads/isolatedApplication
 import { Resources } from './Resources.ts';
 import type { DirectiveNode, NamedTypeNode, StringValueNode, ValueNode } from 'graphql';
 import { ClientError } from '../utility/errors/hdbError.ts';
-import { attributeToFragment, type JsonSchemaFragment } from './jsonSchemaTypes.ts';
+import {
+	attributeToFragment,
+	isSunsetDate,
+	type AttributeDeprecation,
+	type JsonSchemaFragment,
+} from './jsonSchemaTypes.ts';
 import harperLogger from '../utility/logging/harper_logger.ts';
 import { compileFullTextDefinitions, compileFullTextFields } from './fullTextSchema.ts';
 import { validateDecisionSchema } from './models/decision.ts';
 import { assertDerivedFieldOwnership } from './models/embedHook.ts';
 import type { DecideConfig } from './models/decideHook.ts';
 import type { DecisionLeaf } from './models/types.ts';
+import { compileRowAccess } from './rowAccess.ts';
 
 const PRIMITIVE_TYPES = ['ID', 'Int', 'Float', 'Long', 'String', 'Boolean', 'Date', 'Bytes', 'Any', 'BigInt', 'Blob'];
 
@@ -147,6 +153,50 @@ function parseDecideDirective(directive: DirectiveNode, property: any): DecideCo
 	return config;
 }
 
+/**
+ * Spec-shaped mistakes (an unknown argument, a repeat, a non-string reason) loaded before Harper kept this
+ * directive, so they warn and are ignored; a malformed `sunset`, Harper's own argument, fails the load.
+ */
+function parseDeprecatedDirective(
+	directive: DirectiveNode,
+	target: string,
+	where: string,
+	warn: (message: string) => void
+): AttributeDeprecation {
+	let reason: string | undefined;
+	let sunset: string | undefined;
+	const seen = new Set<string>();
+	for (const arg of directive.arguments || []) {
+		const name = arg.name.value;
+		if (name !== 'reason' && name !== 'sunset') {
+			warn(`@deprecated on "${target}" ignores its unknown argument "${name}", ${where}`);
+			continue;
+		}
+		if (seen.has(name)) {
+			warn(`@deprecated on "${target}" ignores a repeated "${name}", ${where}`);
+			continue;
+		}
+		seen.add(name);
+		// the spec types `reason` as a nullable String, so an explicit null is a valid declaration of no reason
+		if (arg.value.kind === 'NullValue') continue;
+		if (name === 'sunset') {
+			if (arg.value.kind !== 'StringValue' || !isSunsetDate(arg.value.value))
+				throw new ClientError(
+					`@deprecated(sunset: ...) on "${target}" expects an ISO 8601 date such as "2027-06-01", ${where}`,
+					400
+				);
+			sunset = arg.value.value;
+		} else if (arg.value.kind !== 'StringValue') {
+			warn(`@deprecated on "${target}" ignores a reason that is not a string, ${where}`);
+		} else reason = arg.value.value;
+	}
+	// built in a fixed key order: the catalog compares rows by JSON, so reordered arguments are no change
+	const deprecation: AttributeDeprecation = {};
+	if (reason !== undefined) deprecation.reason = reason;
+	if (sunset !== undefined) deprecation.sunset = sunset;
+	return deprecation;
+}
+
 if (!server.knownGraphQLDirectives) {
 	server.knownGraphQLDirectives = [];
 }
@@ -167,7 +217,8 @@ server.knownGraphQLDirectives.push(
 	'expiresAt',
 	'allow',
 	'enumerable',
-	'hidden'
+	'hidden',
+	'rowAccess'
 );
 /**
  * This is the entry point for handling GraphQL schemas (and server-side defined queries, eventually). This will be
@@ -303,6 +354,8 @@ async function processGraphQLSchema(
 						}
 						typeDef.expiration ??= null;
 						typeDef.eviction ??= null;
+						// null clears rules a reload removed, as for cacheControl
+						typeDef.rowAccess ??= null;
 						// schema is authoritative for the TTL and cacheControl: null (vs undefined) clears a removed directive on reload;
 						// coerce to a header-safe string so a non-string arg or CRLF can't reach the HTTP response
 						typeDef.cacheControl =
@@ -325,6 +378,15 @@ async function processGraphQLSchema(
 							policy[arg.name.value] = coerceDirectiveValue(arg.value);
 						}
 						shardedDeclarations.set(typeDef, policy);
+					}
+					if (directive.name.value === 'rowAccess') {
+						const rowAccess = {};
+						for (const arg of directive.arguments ?? []) {
+							if (!['read', 'write'].includes(arg.name.value))
+								throw new ClientError(`Unknown @rowAccess argument ${arg.name.value}; use read and write`, 400);
+							rowAccess[arg.name.value] = coerceDirectiveValue(arg.value);
+						}
+						typeDef.rowAccess = rowAccess;
 					}
 					if (directive.name.value === 'sealed') typeDef.sealed = true;
 					if (directive.name.value === 'splitSegments') typeDef.splitSegments = true;
@@ -482,11 +544,31 @@ async function processGraphQLSchema(
 									authorizedRoles.push((arg.value as StringValueNode).value);
 								}
 							}
+						} else if (directiveName === 'deprecated') {
+							const where = `at ${describeLocation(directive.loc)} in ${filePath}`;
+							if (property.deprecated)
+								logger.warn?.(
+									`@deprecated is declared more than once on "${typeName}.${property.name}"; the first applies, ${where}`
+								);
+							else
+								property.deprecated = parseDeprecatedDirective(
+									directive,
+									`${typeName}.${property.name}`,
+									where,
+									(message) => logger.warn?.(message)
+								);
 						} else if (!recognizedDirectives.has(directiveName)) {
 							logger.warn?.(
 								`@${directiveName} is an unknown field directive, at ${describeLocation(directive.loc)} in ${filePath}`
 							);
 						}
+					}
+					// a client cannot stop sending the key it addresses records by
+					if (property.deprecated && property.isPrimaryKey) {
+						logger.warn?.(
+							`@deprecated is ignored on the primary key "${typeName}.${property.name}", at ${describeLocation(field.loc)} in ${filePath}`
+						);
+						delete property.deprecated;
 					}
 					// @embed targets a vector column and auto-indexes it with HNSW; resolved after all
 					// directives so an explicit @indexed (in any order) is honored. The target must be an
@@ -583,6 +665,8 @@ async function processGraphQLSchema(
 		}
 		if (declaration && branches?.has(typeDef.database || 'data'))
 			throw new ClientError('Cannot use sharding in application database branches', 400);
+		// a bad @rowAccess rule fails the load before the declaration changes the table
+		if (typeDef.rowAccess) compileRowAccess(typeDef.rowAccess, typeDef.attributes);
 		// with graphql database definitions, this is a declaration that the table should exist and that it
 		// should be created if it does not exist
 		const quarantined = databaseResidencyBlockReason(typeDef.database || 'data');
@@ -623,6 +707,8 @@ async function processGraphQLSchema(
 			}
 		}
 		if (!typeDef.tableClass) continue;
+		// after the declaration loop, so a table it left as loaded (quarantined, placement busy) is scoped too
+		typeDef.tableClass.setRowAccess?.(typeDef.rowAccess);
 		if (getWorkerIndex() === 0) {
 			// Post-Phase-2: typeDef.properties is the canonical Record (no .find); read the Array form.
 			const pk = (typeDef.attributes as any[])?.find((p) => p.isPrimaryKey)?.name ?? 'id';

@@ -139,6 +139,21 @@ describe('pro boundary check', () => {
 });
 
 describe('harper package contents check', () => {
+	it("reports native/'s sources and any addon outside node_modules, which the platform packages carry", () => {
+		assert.deepStrictEqual(
+			forbiddenPackFiles([
+				'native/src/uws/binding.cpp',
+				'native/binding.gyp',
+				'native/build/Release/harper.node',
+				'dist/harper.node',
+				'dist/native/lib/uws.js',
+				'utility/native/notes.md',
+				'node_modules/lmdb/build/Release/lmdb.node',
+			]),
+			['native/src/uws/binding.cpp', 'native/binding.gyp', 'native/build/Release/harper.node', 'dist/harper.node']
+		);
+	});
+
 	it('reports pro sources, pro build output and a pro archive', () => {
 		const nested = [
 			'node_modules/@harperfast/harper-pro',

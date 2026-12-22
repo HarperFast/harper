@@ -1149,6 +1149,7 @@ export function searchByIndex(
 		throw new ClientError(`Search condition for ${attribute_name} must have a value`);
 	}
 	let needFullScan;
+	let readsPrimaryStore: boolean | undefined;
 	// `[indexedValue, primaryKey]` is unique, so a scan that stays inside one indexed value cannot
 	// reach a record twice and skips the collapse below
 	let scansOneIndexedValue;
@@ -1353,7 +1354,9 @@ export function searchByIndex(
 				needFullScan = true;
 				break;
 			case 'ne':
-				if (value === null) {
+				readsPrimaryStore =
+					index && !isPrimaryKey && bypassesSecondaryIndex(Table, attribute_name, searchCondition, 'ne', value);
+				if (value === null && !readsPrimaryStore) {
 					// since null is the lowest value in an index, we can treat anything higher as a non-null
 					start = value;
 					exclusiveStart = true;
@@ -1392,8 +1395,13 @@ export function searchByIndex(
 		exclusiveStart = !inclusiveEnd;
 		inclusiveEnd = newEnd;
 	}
-	const skipIndex = index && !isPrimaryKey && bypassesSecondaryIndex(searchCondition, resolvedComparator, value);
-	if (!index || index.isIndexing || needFullScan || (value === null && !index.indexNulls) || skipIndex) {
+	const skipIndex =
+		readsPrimaryStore ??
+		(index &&
+			!isPrimaryKey &&
+			bypassesSecondaryIndex(Table, attribute_name, searchCondition, resolvedComparator, value));
+	const needsNullEntries = value === null && index && !index.indexNulls && !skipIndex;
+	if (!index || index.isIndexing || needFullScan || needsNullEntries || skipIndex) {
 		// no indexed searching available, need a full scan
 		if (allowFullScan === false && !index)
 			throw new ClientError(`"${attribute_name}" is not indexed, can not search for this attribute`, 404);
@@ -1406,7 +1414,7 @@ export function searchByIndex(
 			);
 		if (index?.isIndexing)
 			throw new IndexRebuildingError(`"${attribute_name}" is not indexed yet, can not search for this attribute`);
-		if (value === null && index && !index.indexNulls)
+		if (needsNullEntries)
 			throw new ClientError(
 				`"${attribute_name}" is not indexed for nulls, index needs to be rebuilt to search for nulls, can not search for this attribute`,
 				400
@@ -2525,14 +2533,25 @@ export function filterByType(searchCondition, Table, context, filtered, isPrimar
 				baseFilter = attributeComparator(attribute, (primaryKey) => !equals(primaryKey));
 			} else {
 				// whole values reach this predicate (allowObjectMatching), so it applies the per-element array rule itself
-				const differs = (element) =>
-					compareKeys((element instanceof Date ? element.getTime() : element) ?? null, value) !== 0;
-				baseFilter = attributeComparator(
-					attribute,
-					(recordValue) => (Array.isArray(recordValue) ? recordValue.some(differs) : differs(recordValue)),
-					false,
-					true
-				);
+				const sql = searchCondition[WHOLE_NULL];
+				let valueDiffers;
+				if (sql && value === null) valueDiffers = (recordValue) => recordValue != null;
+				else {
+					const compares = (element) =>
+						compareKeys((element instanceof Date ? element.getTime() : element) ?? null, value) !== 0;
+					// `compareKeys` reads an object by its `0` property, and no object is null or a scalar
+					const differs =
+						sql || (value === null && Table && !holdsIndexedValues(Table, attribute))
+							? (element) => isObjectValue(element) || compares(element)
+							: compares;
+					valueDiffers = sql
+						? (recordValue) =>
+								Array.isArray(recordValue)
+									? recordValue.length === 0 || recordValue.some(differs)
+									: differs(recordValue)
+						: (recordValue) => (Array.isArray(recordValue) ? recordValue.some(differs) : differs(recordValue));
+				}
+				baseFilter = attributeComparator(attribute, valueDiffers, false, true);
 			}
 			break;
 		}
@@ -2817,12 +2836,47 @@ function relationshipScanRuns(table, path: any[], offset: number, comparator, va
 	return group.operator === 'or' ? group.conditions.every(drives) : group.conditions.some(drives);
 }
 
+// SQL's reading of `ne`: an array or object is a value, so it is not NULL, and an empty array equals no value
+export const WHOLE_NULL = Symbol('wholeNull');
+
+// a condition value SQL already read as a typed literal, which `_prepareQueryConditions` must not re-read as URL text
+export const SQL_VALUE = Symbol('sqlValue');
+
+// declared types `validate` holds to one value on validated writes: `ID` admits an array of strings
+export const SCALAR_TYPES = new Set(['String', 'Int', 'Long', 'Float', 'Boolean', 'Date', 'BigInt']);
+
+function isObjectValue(value): boolean {
+	return (
+		typeof value === 'object' &&
+		value !== null &&
+		!Array.isArray(value) &&
+		!(value instanceof Date) &&
+		!ArrayBuffer.isView(value)
+	);
+}
+
+/**
+ * Whether the `ne null` range of a secondary index is the condition's answer, each record once. An object or an empty
+ * array has no entry, and an array outside a declared list has one per element, which only a list's range collapses.
+ */
+function nullRangeAnswers(table, attributeName, condition): boolean {
+	return !condition[WHOLE_NULL] && holdsIndexedValues(table, attributeName);
+}
+function holdsIndexedValues(table, attributeName): boolean {
+	const attribute = findAttribute(table.attributes, attributeName);
+	return SCALAR_TYPES.has(attribute?.elements ? attribute.elements.type : attribute?.type);
+}
+
 /**
  * Conditions searchByIndex answers from the primary store even on an indexed attribute: their record predicate
- * admits values no secondary-index range reaches, a null below its open start or an omitted one with no entry.
+ * admits values no secondary-index range reaches, a null below its open start, an omitted one with no entry, or
+ * for `ne null` a value the index holds no single entry for.
  */
-function bypassesSecondaryIndex(condition, comparator: string, value): boolean {
-	return Boolean(condition.negated) || (comparator === 'ne' && value !== null);
+function bypassesSecondaryIndex(table, attributeName, condition, comparator: string, value): boolean {
+	return (
+		Boolean(condition.negated) ||
+		(comparator === 'ne' && (value !== null || !nullRangeAnswers(table, attributeName, condition)))
+	);
 }
 
 /**
@@ -2851,7 +2905,7 @@ export function scansInAttributeOrder(table, condition): boolean {
 	if (attributeName == null || attributeName === table.primaryKey) return true;
 	if (!conditionIndex(table, attributeName)) return false;
 	const comparator = ALTERNATE_COMPARATOR_NAMES[condition.comparator] || condition.comparator;
-	return !bypassesSecondaryIndex(condition, comparator, value);
+	return !bypassesSecondaryIndex(table, attributeName, condition, comparator, value);
 }
 
 // must follow searchByIndex's `needFullScan` and missing-index decisions (resources/DESIGN.md)
@@ -2877,9 +2931,9 @@ export function conditionDrivesIndex(table, condition): boolean {
 		if (attributeName.length !== 1) return false;
 		attributeName = attributeName[0];
 	}
-	return scanDrivesIndex(table, attributeName, comparator, value);
+	return scanDrivesIndex(table, attributeName, comparator, value, condition);
 }
-function scanDrivesIndex(table, attributeName, comparator, value): boolean {
+function scanDrivesIndex(table, attributeName, comparator, value, condition?): boolean {
 	if (fullTextComparatorMode(comparator))
 		return (
 			typeof attributeName === 'string' &&
@@ -2894,6 +2948,12 @@ function scanDrivesIndex(table, attributeName, comparator, value): boolean {
 			return false;
 		case 'ne':
 			if (value !== null) return false;
+			if (
+				attributeName != null &&
+				attributeName !== table.primaryKey &&
+				!nullRangeAnswers(table, attributeName, condition ?? {})
+			)
+				return false;
 			break;
 		case 'starts_with':
 			if (!value?.toString().length) return false;
@@ -3025,7 +3085,11 @@ export function estimateCondition(table) {
 			} else if (searchType === 'contains' || searchType === 'ends_with' || searchType === 'ne') {
 				const attribute_name = condition[0] ?? condition.attribute;
 				const index = usableIndex(table, attribute_name);
-				if (condition.value === null && searchType === 'ne') {
+				if (
+					condition.value === null &&
+					searchType === 'ne' &&
+					(!index || nullRangeAnswers(table, attribute_name, condition))
+				) {
 					condition.estimated_count = Math.max(
 						estimatedEntryCount(table.primaryStore) - (index ? index.getValuesCount(null) : 0),
 						0

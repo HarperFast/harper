@@ -55,6 +55,24 @@ const unbundled = new Set([
 	'weak-lru-cache',
 	'ws',
 ]);
+/**
+ * Every target's platform package, which a release of `version` pins: its native addon, built from the
+ * same commit. native/lib/addon.ts's TARGETS, repeated because this script runs without the checkout.
+ */
+export const NATIVE_TARGETS = [
+	'darwin-arm64',
+	'darwin-x64',
+	'linux-arm64-glibc',
+	'linux-arm64-musl',
+	'linux-x64-glibc',
+	'linux-x64-musl',
+	'win32-x64',
+];
+
+export function nativePackages(version: string): Record<string, string> {
+	return Object.fromEntries(NATIVE_TARGETS.map((target) => [`@harperfast/harper-${target}`, version]));
+}
+
 const engineModules = {
 	'@harperfast/rocksdb-js': ['@harperfast/extended-iterable', 'ordered-binary', 'msgpackr'],
 	'lmdb': ['@harperfast/extended-iterable', 'ordered-binary'],
@@ -266,6 +284,7 @@ export function prepareBundle(source: string, destination: string) {
 		const group = manifest.optionalDependencies?.[name] ? 'optionalDependencies' : 'dependencies';
 		manifest[group][name] = version;
 	}
+	manifest.optionalDependencies = { ...manifest.optionalDependencies, ...nativePackages(manifest.version!) };
 	writeFileSync(join(stage, 'package.json'), JSON.stringify(manifest, null, 2) + '\n');
 	for (const key of plan.packages) {
 		const original = realpathSync(join(source, key));
@@ -376,6 +395,14 @@ export function checkBundle(root: string, lockFile: string, installed = false) {
 		if (!location.startsWith(realpathSync(join(root, 'node_modules')) + sep)) {
 			throw new Error(`${name} resolves outside the dependency bundle`);
 		}
+	}
+	for (const [name, version] of Object.entries(nativePackages(manifest.version!))) {
+		if (manifest.optionalDependencies?.[name] !== version) {
+			throw new Error(`Release must pin its native package ${name} as an optional dependency at ${version}`);
+		}
+		const file = installed ? installedPackage(root, name) : undefined;
+		if (file && readJson(file).version !== version)
+			throw new Error(`Installed ${name} differs from its exact pin ${version}`);
 	}
 	for (const [name, version] of Object.entries(plan.external)) {
 		if ((manifest.optionalDependencies?.[name] ?? manifest.dependencies?.[name]) !== version) {

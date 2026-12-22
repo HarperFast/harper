@@ -1,0 +1,19 @@
+A PROXY app bounded the wait for its PROXY header by itself only when it set neither a headers nor a request
+deadline, so with Node's defaults a connection that stalled inside its PROXY header was held up to the 60 s
+headers deadline. It is now bounded at 10 s whatever the other deadlines are, as Harper's Node server
+destroys such a connection after 10 s.
+
+--- a/src/HttpResponse.h
++++ b/src/HttpResponse.h
+@@ -97,9 +97,8 @@ private:
+         HttpContextData<SSL> *httpContextData = getHttpContextData();
+         uint64_t now = Super::steadyMilliseconds();
+         httpResponseData->nextStart = now;
+-        /* With neither header nor request deadline, a PROXY app still bounds the wait for the PROXY header, as
+-         * Harper's Node server does */
+-        if (httpContextData->proxyProtocol && !httpContextData->headersTimeout && !httpContextData->requestTimeout) {
++        /* A PROXY app bounds the wait for the PROXY header by itself, as Harper's Node server does */
++        if (httpContextData->proxyProtocol) {
+             httpResponseData->proxyDue = now + PROXY_HEADER_TIMEOUT_MS;
+         }
+         settleTimedReceiveDeadline();

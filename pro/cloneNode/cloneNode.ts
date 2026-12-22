@@ -19,7 +19,7 @@ import yaml from 'yaml';
 import * as envMgr from '../../utility/environment/environmentManager.js';
 import * as logger from '../../utility/logging/harper_logger.js';
 import { isHdbInstalled } from '../../utility/installation.js';
-import { PRODUCT_NAME } from '../../utility/packageUtils.js';
+import { PRODUCT_NAME, packageJson } from '../../utility/packageUtils.js';
 import { getConfiguration, flattenConfig, createConfigFile, updateConfigValue } from '../../config/configUtils.js';
 import { composeConfigFromEnv } from '../../config/harperConfigEnvVars.ts';
 import assignCMDENVVariables from '../../utility/assignCmdEnvVariables.js';
@@ -39,13 +39,44 @@ import {
 } from '../../utility/hdbTerms.ts';
 import { fetchJWTKeyWithRetry } from './jwtKeyClone.ts';
 import { ApplicationCloneError, cloneFilesystemOnlyApplications, streamsPackages } from './applicationClone.ts';
-import { postToLeader, readPackageResponse, type LeaderHTTPTarget } from './leaderHTTP.ts';
+import {
+	isLeaderAuthFailure,
+	LeaderAuthenticationError,
+	postToLeader,
+	readPackageResponse,
+	withReplicationPort,
+	type LeaderHTTPTarget,
+} from './leaderHTTP.ts';
+import {
+	closeLeaderSession,
+	openLeaderSession,
+	readSavedLeaderSession,
+	readUnclosedLeaderSessions,
+	removeSavedLeaderSession,
+	renewLeaderSession,
+	saveLeaderSession,
+	saveUnclosedLeaderSessions,
+	sessionCookieFor,
+	type OpenedLeaderSession,
+	type SavedLeaderSession,
+} from './leaderSession.ts';
+import {
+	leaderSnapshotJoins,
+	requestLeaderSnapshot,
+	routesRestrictReplication,
+	snapshotCloneRefusal,
+	snapshotJoinIdentity,
+	snapshotRestoreRetries,
+} from './snapshotClone.ts';
 import { LEADER_PACKAGE_DEADLINE_MS, LEADER_REQUEST_DEADLINE_MS, requestLeader } from './leaderRequest.ts';
 import { assertResumedShard, chooseCloneShard, CloneShardRefusedError, requireLeaderMaps } from './cloneShard.ts';
 import { cloneSSHKeysFromLeader } from './sshKeyClone.ts';
 import { monitorSyncLoop } from './syncMonitor.ts';
+import { CLONE_STATUS_ID, createCloneStatus, settleFinishedDatabases, type CloneStatus } from './cloneStatus.ts';
 import {
 	CLONE_COPY_FAILURE_MESSAGE,
+	CLONE_PROOF_PENDING_ENV,
+	CLONE_SNAPSHOT_HOLD_ENV,
 	CLONE_COMPLETION_GRACE_MS,
 	CLONE_COMPLETED_AT_ENV,
 	cloneAttemptPath as cloneAttemptFilePath,
@@ -83,6 +114,7 @@ import {
  *   a spare shard owning no slots
  * - CLONE_SSH_KEYS: Clone SSH keys from leader (default: true)
  * - CLONE_JWT_KEYS: Clone JWT keys from leader (default: true)
+ * - CLONE_SKIP_SNAPSHOT: Copy every database row by row instead of restoring the leader's snapshot (default: false)
  * - ALLOW_SELF_SIGNED: Allow self-signed certificates to be used for authentication (default: false)
  * - CLONE_SYNC_TIMEOUT: Sync stall timeout in milliseconds — the clone fails only if no replication
  *   data arrives for this long, not on total elapsed time. Intended for minutes-scale values;
@@ -121,6 +153,12 @@ const DEFAULT_SYNC_TIMEOUT_MS = 300000;
 const DEFAULT_SYNC_CHECK_INTERVAL_MS = 3000;
 const VERSION_PROBE_RETRY_DELAY_MS = 1000;
 const VERSION_PROBE_MAX_DELAY_MS = 4000;
+// Under Central Manager's 30-minute stall rule: a clone waiting on a busy source does not grow on disk.
+const SNAPSHOT_WAIT_LIMIT_MS = 20 * 60 * 1000;
+const SNAPSHOT_RETRY_MIN_DELAY_MS = 1000;
+const SNAPSHOT_PROGRESS_SAMPLE_MS = 2000;
+const SNAPSHOT_PROGRESS_LOG_INTERVAL_MS = 30_000;
+const SNAPSHOT_RETRY_MAX_DELAY_MS = 30 * 1000;
 // Floor for the size-derived sync-wait ceiling, which guarantees the wait terminates even when data
 // keeps arriving without ever converging (arrivals slide the stall deadline).
 const MIN_MAX_CLONE_DURATION_MS = 3600000;
@@ -189,6 +227,7 @@ const replicationPort: string =
 const requestedShard: string | undefined = values['shard'] || process.env.CLONE_SHARD;
 const skipSSHKeys: boolean = values['skip-ssh-keys'] ?? process.env.CLONE_SKIP_SSH_KEYS === 'true';
 const skipJWTKeys: boolean = values['skip-jwt-keys'] ?? process.env.CLONE_SKIP_JWT_KEYS === 'true';
+const skipSnapshot: boolean = process.env.CLONE_SKIP_SNAPSHOT === 'true';
 const forceClone: boolean = values['force-clone'] ?? process.env.FORCE_CLONE === 'true';
 const allowSelfSigned: boolean = values['allow-self-signed'] ?? process.env.ALLOW_SELF_SIGNED === 'true';
 const nodeHostname: string =
@@ -205,6 +244,17 @@ let hdbConfig: Record<string, any> = {};
 let localConfig: Record<string, any> = {};
 let freshClone: boolean = false;
 let shardRecord: Pick<SyncStartedMarker, 'shardAware' | 'shard' | 'shardedDatabases'> = {};
+let cloneStatus: CloneStatus | undefined;
+let restartPlanned = false;
+// Replaces the bootstrap token once set: a token sized for setup expires during a long snapshot restore.
+let leaderSessionId: string | undefined;
+let leaderSessionReplaceable = false;
+// bumped when renewal stops, so a renewal answered afterwards does not adopt its session
+let leaderSessionGeneration = 0;
+const RENEWAL_STOP_WAIT_MS = 10_000;
+let leaderSessionExpiresAt: number | undefined;
+let leaderSessionRenewal: ReturnType<typeof setTimeout> | undefined;
+let leaderSessionRenewing: Promise<void> | undefined;
 const copyFailures = new Map<string, { count: number; message: string }>();
 
 export async function cloneNode(): Promise<void> {
@@ -223,10 +273,7 @@ export async function cloneNode(): Promise<void> {
 	// the replication port as TLS only (e.g. Harper v4 default, which binds `securePort: 9933`
 	// with no plain WS sibling). For credential/token auth we refine it below once we've fetched
 	// the leader's config via HTTP; cert-auth has no other choice but to use this heuristic.
-	leaderReplicationURL = leaderURL
-		.replace('http://', 'ws://')
-		.replace('https://', 'wss://')
-		.replace(/:(\d+)/, `:${replicationPort || DEFAULT_REPLICATION_PORT}`);
+	leaderReplicationURL = withReplicationPort(leaderURL, replicationPort || DEFAULT_REPLICATION_PORT);
 
 	// Check to see if there is an existing config file to read additional config from
 	const cfgPath: string = join(rootPath, HARPER_CONFIG_FILE);
@@ -258,7 +305,13 @@ export async function cloneNode(): Promise<void> {
 		log(`Skipping clone, instance already marked as cloned. Starting ${PRODUCT_NAME}.`);
 		envMgr.initSync();
 		const { main } = await import('../../bin/run.js');
-		return main();
+		await main();
+		await settleFinishedCloneStatus();
+		// a clone that stopped between marking itself cloned and logging out
+		const saved = readSavedLeaderSession(leaderSessionPath());
+		if (saved) retireSavedSession(saved);
+		void closeUnclosedSessions();
+		return;
 	}
 	startCloneAttempt();
 
@@ -266,6 +319,13 @@ export async function cloneNode(): Promise<void> {
 	// repeated (full app re-install, worker restart under resumed replication). forceClone overrides,
 	// and a marker written against a different leader is discarded rather than resumed.
 	if (forceClone) clearSyncStartedMarker();
+	// a forced clone, or one now pointed at another leader, opens a new session: the old one is closed later
+	const savedForAnyLeader = readSavedLeaderSession(leaderSessionPath());
+	// so is one a resume will not use, because it authenticates by password or certificate
+	if (savedForAnyLeader && (forceClone || savedForAnyLeader.leaderURL !== leaderURL || !leaderToken)) {
+		retireSavedSession(savedForAnyLeader);
+		void closeUnclosedSessions();
+	}
 	let resumeMarker = forceClone ? undefined : readSyncStartedMarker();
 	if (resumeMarker && resumeMarker.leaderURL !== leaderURL) {
 		log(`Clone sync marker was for leader ${resumeMarker.leaderURL}; running full clone setup for ${leaderURL}`);
@@ -281,6 +341,26 @@ export async function cloneNode(): Promise<void> {
 			joined: Boolean(resumeMarker.replicationEstablished),
 		});
 	}
+	let savedSessionRejected = false;
+	if (leaderToken) {
+		const saved = readSavedLeaderSession(leaderSessionPath(), leaderURL);
+		if (saved && !retiringSessionIds.has(saved.sessionId)) {
+			leaderSessionId = saved.sessionId;
+			leaderSessionExpiresAt = saved.expiresAt;
+			try {
+				await leaderRequest({ operation: OPERATIONS_ENUM.GET_STATUS });
+			} catch (error) {
+				// an unreachable leader is the resume's problem; only a refused session gives way to the token
+				if (isLeaderAuthFailure(error)) {
+					// a 401 does not prove the session closed, so it is kept to log out
+					retireSavedSession(saved);
+					leaderSessionId = undefined;
+					leaderSessionExpiresAt = undefined;
+					savedSessionRejected = true;
+				}
+			}
+		}
+	}
 	if (!usingCertAuth && !resumeMarker) {
 		// Request to leader to verify connectivity and credentials before proceeding with clone
 		// Cannot check if cloning with WS - module initialization order prevents access to required variables
@@ -293,12 +373,18 @@ export async function cloneNode(): Promise<void> {
 	if (freshClone || !systemExists) {
 		await installHarper();
 	}
-
 	// Custody clone gate (#166): latch BEFORE Harper starts (and on every clone-mode boot, resume
 	// included) so secretCustody never self-generates an env-secrets keypair that diverges from the
 	// cluster key cloned later by cloneEnvSecretsKeys.
 	const { setCloneBootstrapInProgress } = await import('../security/custodyState.js');
 	setCloneBootstrapInProgress(true);
+
+	// Before any worker exists: one started without it copies a database the snapshot step is still deciding on.
+	if (!usingCertAuth && !skipSnapshot && !(resumeMarker?.replicationEstablished && resumeMarker.shardAware))
+		process.env[CLONE_SNAPSHOT_HOLD_ENV] = '1';
+	// the resumed setup below proves joined databases once workers run, and a peer asking first waits for it
+	else if (resumeMarker?.replicationEstablished && resumeMarker.shardAware && !resumeMarker.setupComplete)
+		process.env[CLONE_PROOF_PENDING_ENV] = '1';
 
 	// Start Harper to prepare for clone operations
 	const { main } = await import('../../bin/run.js');
@@ -306,6 +392,16 @@ export async function cloneNode(): Promise<void> {
 
 	logger.initLogSettings();
 	harperLogger = logger.loggerWithTag('cloneNode');
+	// Not before install: a file under a fresh root would make the installer treat the root as pre-existing.
+	if (leaderSessionId) {
+		log('Using the saved leader session');
+		scheduleLeaderSessionRenewal();
+	} else if (leaderToken) {
+		if (savedSessionRejected)
+			log('The leader refused the saved leader session; opening a new one with the leader token');
+		await openSessionForClone();
+	}
+	leaderSessionReplaceable = !savedSessionRejected;
 
 	const noteCopyFailure = ({ database, message }: { database: string; message: string }) => {
 		if (!process.env[CLONE_ATTEMPT_ENV]) return; // a worker's inherited copy of it outlives the attempt
@@ -329,6 +425,7 @@ export async function cloneNode(): Promise<void> {
 	if (resumeMarker?.targetTimestamps && !resumeMarker.targetsExcludeLocalTables)
 		log('Re-deriving clone sync targets: the resumed marker predates excluding non-replicating tables');
 	let totalBytes: number = resumeMarker?.totalBytes ?? 0;
+	cloneStatus = await openCloneStatus(syncStartedAt, Boolean(resumeMarker));
 
 	try {
 		// A marker that is not shard-aware was written by a binary that copied the leader's shard and pre-created
@@ -338,6 +435,7 @@ export async function cloneNode(): Promise<void> {
 			// refined against a TLS-only (e.g. v4) leader.
 			leaderReplicationURL = resumeMarker.leaderReplicationURL ?? leaderReplicationURL;
 			log(`Clone sync already in progress; replication already established with ${leaderReplicationURL}`);
+			if (!resumeMarker.setupComplete) await proveJoinedDatabases();
 		} else {
 			// A marker recording only the intent is indeterminate — the crash may have landed either side
 			// of setNode(). Replay rather than infer: a local hdb_nodes row is not evidence the leader
@@ -362,6 +460,7 @@ export async function cloneNode(): Promise<void> {
 		}
 
 		if (!resumeMarker?.setupComplete) {
+			cloneStatus.update({ step: 'keys' });
 			if (!(await finishCloneSetup())) return;
 			writeSyncStartedMarker({
 				startedAt: syncStartedAt,
@@ -388,7 +487,18 @@ export async function cloneNode(): Promise<void> {
 	// Monitor synchronization after cloning. Only finalize the clone (mark it cloned, log complete)
 	// once sync is confirmed and availability has been published as Available — a timeout or failure
 	// must not be treated as success.
-	const syncOutcome = await monitorSync(syncStartedAt, targetTimestamps, totalBytes);
+	cloneStatus.update({ step: 'syncing' });
+	let syncOutcome: Awaited<ReturnType<typeof monitorSync>>;
+	try {
+		syncOutcome = await monitorSync(syncStartedAt, targetTimestamps, totalBytes);
+	} catch (err) {
+		// outside setup's containment, a rejection would exit the running node
+		if (!(err instanceof LeaderAuthenticationError)) throw err;
+		await stopUnfinishedClone(`Clone from leader node ${leaderURL} stopped during synchronization (${err})`, {
+			keepAttempt: true,
+		});
+		return;
+	}
 	if (syncOutcome === 'failed') {
 		// Return (don't throw) so Harper stays running and queryable. Clearing `cloned` matters: a forced
 		// reclone has already carried the previous `cloned: true` into the rewritten config.
@@ -437,13 +547,62 @@ export async function cloneNode(): Promise<void> {
 	// Set a config value to indicate that this node has been cloned, which can be used by other processes to check clone status and prevent duplicate cloning
 	updateConfigValue(CONFIG_PARAMS.CLONED, true);
 	clearSyncStartedMarker();
+	await endLeaderSession();
 	const completedAt = Date.now();
 	process.env[CLONE_COMPLETED_AT_ENV] = String(completedAt);
 	const completedAttemptId = completeCloneAttempt(rootPath, completedAt);
 	if (completedAttemptId) setTimeout(() => clearCloneAttempt(completedAttemptId), CLONE_COMPLETION_GRACE_MS).unref();
 	else clearCloneAttempt();
 
+	const copied = syncOutcome === 'synced';
+	settleFinishedDatabases(cloneStatus.record.databases, copied, completedAt);
+	cloneStatus.update({ status: 'Complete', step: 'complete', completedAt, syncVerified: copied });
+	await cloneStatus.flush();
 	log(`Clone from leader node ${leaderURL} complete`);
+}
+
+async function openCloneStatus(startedAt: number, resumed: boolean): Promise<CloneStatus> {
+	const statusTable: any = await import('../../server/status/index.js');
+	let prior: any;
+	if (resumed) {
+		try {
+			// a stored record does not spread or clone as a plain object
+			prior = JSON.parse(JSON.stringify((await statusTable.get({ id: CLONE_STATUS_ID })) ?? null));
+		} catch {}
+	}
+	const status = createCloneStatus({
+		write: (record) => statusTable.setRecord(CLONE_STATUS_ID, record),
+		leader: leaderURL,
+		otherURLs: [process.env.HDB_LEADER_REPLICATION_URL],
+		startedAt,
+		prior,
+		warn: (message) => harperLogger?.warn?.(message),
+	});
+	status.update({});
+	return status;
+}
+
+/** A clone that stopped between marking itself cloned and recording it would report Cloning for good. */
+async function settleFinishedCloneStatus(): Promise<void> {
+	try {
+		const statusTable: any = await import('../../server/status/index.js');
+		const record = JSON.parse(JSON.stringify((await statusTable.get({ id: CLONE_STATUS_ID })) ?? null));
+		if (record?.status !== 'Cloning') return;
+		const { id: _id, ...fields } = record;
+		const completedAt = Date.now();
+		// the stopped attempt never confirmed it caught up with the leader
+		settleFinishedDatabases(fields.databases ?? {}, false, completedAt);
+		await statusTable.setRecord(CLONE_STATUS_ID, {
+			...fields,
+			status: 'Complete',
+			step: 'complete',
+			syncVerified: false,
+			completedAt,
+			updatedAt: completedAt,
+		});
+	} catch (error) {
+		log(`Could not settle the clone's status record: ${error}`, 'debug');
+	}
 }
 
 /**
@@ -497,9 +656,6 @@ async function establishReplicationSetup(syncStartedAt: number, priorMarker?: Sy
 		leaderReplicationURL = refinedLeaderReplicationURL;
 	}
 
-	// Clone applications that are deployed on the leader but not referenced in harper-config
-	await cloneApplications();
-
 	// Pre-create the leader's user databases (and any tables we don't already have locally) on
 	// this clone *before* establishing replication. Replication subscriptions are only set up for
 	// databases that already exist locally — see `forEachReplicatedDatabase` in
@@ -514,9 +670,27 @@ async function establishReplicationSetup(syncStartedAt: number, priorMarker?: Sy
 	// auth has no way to talk to the leader before replication is up, so we skip there and rely on
 	// the existing self-bootstrap (cert-auth users are bootstrapping inside an already-clustered
 	// environment that has the cluster CA chain).
-	if (!usingCertAuth) {
-		await cloneSchemas(shardedDatabases);
-	}
+	// with certificate auth nothing is restored, but a restore an earlier credential attempt left unfinished still stops setup
+	const { getHDBNodeTable } = await import('../replication/knownNodes.ts');
+	const restrictedRoutes = async () =>
+		[
+			leaderConfigData.replication?.routes,
+			envMgr.get(CONFIG_PARAMS.REPLICATION_ROUTES),
+			// every row, not only the nodes the leader is connected to, which is all its status lists
+			await leaderNodeRows(),
+			Array.from(getHDBNodeTable().search([])),
+		].some(routesRestrictReplication);
+	cloneStatus?.update({ step: 'snapshots' });
+	await cloneSnapshots(usingCertAuth ? undefined : leaderStatus?.node_name, shardedDatabases, restrictedRoutes);
+	// Test hook: holds the window between the snapshots and accepting this node onto the leader
+	const snapshotDelayMs = parseInt(process.env.CLONE_SIMULATE_AFTER_SNAPSHOT_DELAY_MS, 10);
+	if (snapshotDelayMs > 0) await sleep(snapshotDelayMs);
+
+	// After the snapshots: an application's schema would create its database first, and a retried attempt
+	// would then find it existing and copy it.
+	cloneStatus?.update({ step: 'applications' });
+	await cloneApplications();
+	if (!usingCertAuth) await cloneSchemas(shardedDatabases);
 
 	// Base set node request
 	type SetNodeRequest = {
@@ -532,6 +706,7 @@ async function establishReplicationSetup(syncStartedAt: number, priorMarker?: Sy
 					password: string;
 			  }
 			| string;
+		cookie?: string;
 	};
 
 	const setNodeRequest: SetNodeRequest = {
@@ -547,9 +722,29 @@ async function establishReplicationSetup(syncStartedAt: number, priorMarker?: Sy
 		timeoutMs: LEADER_REQUEST_DEADLINE_MS,
 	};
 
+	// Restarting workers to ensure new configuration it loaded.
+	log('Restarting workers to apply new configuration');
+	cloneStatus?.update({ step: 'joining' });
+	// Not before: a worker started while setup can still fail would create the databases the next start's
+	// snapshot needs absent.
+	delete process.env[CLONE_SNAPSHOT_HOLD_ENV];
+	const { restartWorkers } = await import('../../server/threads/manageThreads.js');
+	const restarted = await restartWorkers();
+	// a worker kept from before the restart still holds new databases off, and would after the join
+	if (restarted?.workersKeptOnOldCode || restarted?.replacementsNotStarted)
+		throw new Error('Not every worker restarted after cloning; restart this node to finish the clone');
+
+	// Dynamically importing setNode because it was causing early usage of rootpath var install before it was initialized.
+	const { setNode } = await import('../replication/setNode.js');
+
+	// Set node will set up replication between this node and the leader,
+	// which will trigger the sync of data including some system tables like users and roles.
+	// read the credential only now: a session renewed while the workers restarted replaced the earlier cookie
 	if (!usingCertAuth) {
 		// If cloning using credential/token auth, we need to include the leader credentials in the set node request so that the leader can authenticate this node
-		if (leaderToken) {
+		if (leaderSessionId) {
+			setNodeRequest.cookie = sessionCookieFor(leaderReplicationURL, leaderSessionId);
+		} else if (leaderToken) {
 			setNodeRequest.authorization = 'Bearer ' + leaderToken;
 		} else {
 			setNodeRequest.authorization = {
@@ -558,17 +753,6 @@ async function establishReplicationSetup(syncStartedAt: number, priorMarker?: Sy
 			};
 		}
 	}
-
-	// Restarting workers to ensure new configuration it loaded.
-	log('Restarting workers to apply new configuration');
-	const { restartWorkers } = await import('../../server/threads/manageThreads.js');
-	await restartWorkers();
-
-	// Dynamically importing setNode because it was causing early usage of rootpath var install before it was initialized.
-	const { setNode } = await import('../replication/setNode.js');
-
-	// Set node will set up replication between this node and the leader,
-	// which will trigger the sync of data including some system tables like users and roles.
 	log('Sending set node request to leader to establish replication and trigger data sync');
 	const setNodeResponse = await setNode(setNodeRequest);
 	log(`Response from set node: ${setNodeResponse}`);
@@ -629,7 +813,18 @@ async function stopUnfinishedClone(reason: string, { keepAttempt = false } = {})
 	// back to it for the life of the process (harper-pro#737) — including from a leader that asked for
 	// that copy because it had lost them. Retiring the attempt costs a retry a fresh base copy, which is
 	// why a stop a restart can resume from keeps it.
-	if (!keepAttempt) clearCloneAttempt();
+	// a kept attempt keeps its session for the restart, but does not renew it while the stopped clone sits idle
+	await stopLeaderSessionRenewal();
+	if (!keepAttempt) {
+		clearCloneAttempt();
+		await endLeaderSession();
+	}
+	// a restart the restore asked for stops setup the same way, and is not a failure to report
+	if (!restartPlanned) {
+		for (const entry of Object.values(cloneStatus?.record.databases ?? {})) delete entry.restoreStep;
+		cloneStatus?.update({ status: 'Failed', message: reason });
+	}
+	await cloneStatus?.flush();
 	log(`${reason}; node is running but Unavailable${unmarked ? ' and not marked as cloned' : ''}`, 'error');
 }
 
@@ -1330,6 +1525,308 @@ async function cloneApplications(): Promise<void> {
 	});
 }
 
+/** The leader's `hdb_nodes` rows; a leader that refuses to list them reads as restricted, so nothing is restored. */
+async function leaderNodeRows(): Promise<unknown[]> {
+	try {
+		const rows = await readLeaderForSnapshot("the leader's node rows", () =>
+			leaderRequest({
+				operation: OPERATIONS_ENUM.SEARCH_BY_VALUE,
+				database: SYSTEM_SCHEMA_NAME,
+				table: 'hdb_nodes',
+				search_attribute: 'name',
+				search_value: '*',
+				get_attributes: ['*'],
+			})
+		);
+		if (Array.isArray(rows)) return rows;
+		log(`The leader's node rows came back in a shape this node cannot read; copying instead of restoring snapshots`);
+	} catch (error) {
+		if (snapshotRestoreRetries(error)) throw error;
+		log(`The leader refused to list its node rows (${error}); copying instead of restoring snapshots`, 'error');
+	}
+	return [{ replicates: false }];
+}
+
+let simulatedLeaderReadFailures = parseInt(process.env.CLONE_SIMULATE_LEADER_READ_FAILURES, 10) || 0;
+
+/** Unlike `leaderVersion`, a passing fault is waited out: an unknown release means every database is copied. */
+async function snapshotLeaderVersion(): Promise<string | undefined> {
+	if (probedLeaderVersion !== undefined) return probedLeaderVersion;
+	try {
+		const registration: any = await readLeaderForSnapshot("the leader's release", () =>
+			leaderRequest({ operation: 'registration_info' })
+		);
+		if (registration?.version != null) probedLeaderVersion = String(registration.version);
+	} catch (error) {
+		if (snapshotRestoreRetries(error)) throw error;
+		log(`The leader refused to report its release (${error})`, 'error');
+	}
+	return probedLeaderVersion;
+}
+
+/**
+ * A leader read the snapshot step depends on, retried within the snapshot wait while its failure may clear, so a
+ * passing fault never turns into a row copy. A refusal (4xx) is the caller's to judge.
+ */
+async function readLeaderForSnapshot<T>(what: string, read: () => Promise<T>): Promise<T> {
+	const backoff = createBackoff({
+		initialMs: SNAPSHOT_RETRY_MIN_DELAY_MS,
+		minMs: SNAPSHOT_RETRY_MIN_DELAY_MS,
+		maxMs: SNAPSHOT_RETRY_MAX_DELAY_MS,
+		budgetMs: parseInt(process.env.CLONE_SIMULATE_SNAPSHOT_WAIT_LIMIT_MS, 10) || SNAPSHOT_WAIT_LIMIT_MS,
+	});
+	for (;;) {
+		try {
+			// Test hook: fails this many leader reads with a 503 before letting them through
+			if (simulatedLeaderReadFailures > 0) {
+				simulatedLeaderReadFailures--;
+				throw Object.assign(new Error('Simulated leader read failure'), { statusCode: 503 });
+			}
+			return await read();
+		} catch (error) {
+			throwIfLeaderAuthFailure(error);
+			if (!snapshotRestoreRetries(error)) throw error;
+			const delay = backoff.nextDelay();
+			if (delay === undefined)
+				throw new Error(
+					`Could not read ${what} to clone from a snapshot (${error}). Setup resumes on the next start; set CLONE_SKIP_SNAPSHOT=true to copy every database row by row instead`,
+					{ cause: error }
+				);
+			log(`Could not read ${what} to clone from a snapshot (${error}); trying again in ${delay}ms`);
+			await sleep(delay);
+		}
+	}
+}
+
+/**
+ * Must run before `cloneSchemas` creates the databases empty. A database it does not restore is left to the base
+ * copy, unless the restore left it reserved: then setup stops, and the next start finishes that restore.
+ */
+async function cloneSnapshots(
+	leaderName: unknown,
+	shardedDatabases: readonly string[],
+	readRestrictedRoutes: () => Promise<boolean>
+): Promise<void> {
+	const { restoreJoinSnapshot, databasesReservedByRestore, SnapshotJoinBlocked } =
+		await import('../../dataLayer/restoreArchive.ts');
+	const { getThisNodeName } = await import('../../server/nodeName.ts');
+	const finish = async (dbName: string, restart: (() => void) | undefined) => {
+		if (!restart) return;
+		restartPlanned = true;
+		// the restart closes the stores shortly after, so the status write must land first
+		await cloneStatus?.flush();
+		restart();
+		throw new Error(`Restarting to load the components an interrupted restore of '${dbName}' kept off`);
+	};
+	const { databases } = await import('../../resources/databases.ts');
+	const { readSnapshotJoin } = await import('../../resources/auditStore.ts');
+	// before anything below can skip it: nothing else finishes a restore an earlier attempt left reserving a database
+	for (const dbName of databasesReservedByRestore()) {
+		if (typeof leaderName !== 'string' || !leaderName)
+			throw new SnapshotJoinBlocked(`Database '${dbName}' is reserved by an unfinished restore`);
+		const { restart } = await restoreJoinSnapshot(
+			dbName,
+			() => Promise.reject(new SnapshotJoinBlocked(`Database '${dbName}' is reserved by an unfinished restore`)),
+			snapshotJoinIdentity(leaderName, getThisNodeName())
+		);
+		log(`Finished the interrupted restore of database '${dbName}' from the leader's snapshot`);
+		cloneStatus?.database(dbName, {
+			method: 'snapshot',
+			state: 'restored',
+			restoreStep: undefined,
+			finishedAt: Date.now(),
+		});
+		if (!restart) await proveRestored(dbName);
+		await finish(dbName, restart);
+	}
+	const skipped = (reason: string) => {
+		// an earlier attempt's unfinished snapshots are copied by this one
+		for (const [name, entry] of Object.entries(cloneStatus?.record.databases ?? {}))
+			if (entry.state === 'waiting' || entry.state === 'restoring')
+				cloneStatus!.database(name, {
+					method: 'copy',
+					state: 'copying',
+					reason,
+					bytesReceived: undefined,
+					restoreStep: undefined,
+				});
+		cloneStatus?.update({ snapshotsSkipped: reason });
+	};
+	if (skipSnapshot) return skipped('CLONE_SKIP_SNAPSHOT is set');
+	if (typeof leaderName !== 'string' || !leaderName)
+		return skipped('the clone authenticates with a certificate, or the leader reported no node name');
+	if ((process.env.HARPER_STORAGE_ENGINE || envMgr.get(CONFIG_PARAMS.STORAGE_ENGINE)) === 'lmdb')
+		return skipped('this node uses LMDB');
+	const version = await snapshotLeaderVersion();
+	if (!leaderSnapshotJoins(version, packageJson.version)) {
+		const reason = `the leader runs ${version ?? 'an unknown release'}, and only a leader on this node's release line (${packageJson.version}) serves a snapshot it can join`;
+		log(`Databases are copied, not restored from a snapshot: ${reason}`);
+		return skipped(reason);
+	}
+	// cloneSchemas needs the same answer next, so a refusal here would stop setup there anyway
+	const allDb = await readLeaderForSnapshot("the leader's databases", () =>
+		leaderRequest({ operation: OPERATIONS_ENUM.DESCRIBE_ALL })
+	);
+	const restrictedRoutes = await readRestrictedRoutes();
+	if (cloneStatus?.record.snapshotsSkipped) cloneStatus.update({ snapshotsSkipped: undefined });
+	const identity = snapshotJoinIdentity(leaderName, getThisNodeName());
+	for (const dbName of Object.keys(allDb ?? {})) {
+		const describe = allDb[dbName];
+		if (!describe || typeof describe !== 'object' || dbName === SYSTEM_SCHEMA_NAME) continue;
+		if (!isReplicatedDatabase(dbName)) continue;
+		const refusal = snapshotCloneRefusal({
+			describe,
+			sharded: shardedDatabases.includes(dbName),
+			existsLocally: Object.keys(databases[dbName] ?? {}).length > 0,
+			restrictedRoutes,
+		});
+		const loaded: any = Object.values(databases[dbName] ?? {})[0];
+		const joined = loaded?.auditStore && readSnapshotJoin(loaded.auditStore);
+		if (joined?.source === identity.sourceName && joined.node === identity.nodeName) {
+			log(`Database '${dbName}' was already restored from the leader's snapshot`);
+			cloneStatus?.database(dbName, { method: 'snapshot', state: 'restored', restoreStep: undefined });
+			await proveRestored(dbName);
+			continue;
+		}
+		if (refusal) {
+			log(`Database '${dbName}' is not restored from a snapshot: ${refusal}`);
+			cloneStatus?.database(dbName, {
+				method: 'copy',
+				state: 'copying',
+				reason: refusal,
+				bytesReceived: undefined,
+				restoreStep: undefined,
+			});
+			continue;
+		}
+		const started = Date.now();
+		let restart: (() => void) | undefined;
+		// Test hook: shortens the wait for a source that is still receiving a base copy
+		const waitLimitMs = parseInt(process.env.CLONE_SIMULATE_SNAPSHOT_WAIT_LIMIT_MS, 10) || SNAPSHOT_WAIT_LIMIT_MS;
+		const backoff = createBackoff({
+			initialMs: SNAPSHOT_RETRY_MIN_DELAY_MS,
+			minMs: SNAPSHOT_RETRY_MIN_DELAY_MS,
+			maxMs: SNAPSHOT_RETRY_MAX_DELAY_MS,
+			budgetMs: waitLimitMs,
+		});
+		for (;;) {
+			const progress: { archiveBytes: number; step?: string; stepDone?: number } = { archiveBytes: 0 };
+			const attemptStarted = Date.now();
+			let sentSessionId = leaderSessionId;
+			cloneStatus?.database(dbName, {
+				method: 'snapshot',
+				state: 'restoring',
+				reason: undefined,
+				bytesReceived: 0,
+				restoreStep: undefined,
+				startedAt: started,
+			});
+			let lastLogged = attemptStarted;
+			const sample = setInterval(() => {
+				const step = progress.step && `${progress.step}${progress.stepDone ? ` (${progress.stepDone} done)` : ''}`;
+				cloneStatus?.progress(dbName, progress.archiveBytes, step);
+				if (Date.now() - lastLogged < SNAPSHOT_PROGRESS_LOG_INTERVAL_MS || progress.archiveBytes === 0) return;
+				lastLogged = Date.now();
+				log(
+					`Restoring database '${dbName}' from the leader's snapshot: ${(progress.archiveBytes / 1e6).toFixed(1)} MB received${step ? `, now ${step}` : ''}, ${Math.round((lastLogged - attemptStarted) / 1000)}s in`
+				);
+			}, SNAPSHOT_PROGRESS_SAMPLE_MS).unref();
+			try {
+				const restored = await restoreJoinSnapshot(
+					dbName,
+					async () => {
+						// Test hook: holds the download open so a test can stop the clone mid-restore
+						const downloadDelayMs = parseInt(process.env.CLONE_SIMULATE_SNAPSHOT_DOWNLOAD_DELAY_MS, 10);
+						if (downloadDelayMs > 0) {
+							log(`Holding the snapshot download of '${dbName}' for ${downloadDelayMs}ms`);
+							await sleep(downloadDelayMs);
+						}
+						sentSessionId = leaderSessionId;
+						return requestLeaderSnapshot(leaderHTTPTarget(), dbName);
+					},
+					identity,
+					progress
+				);
+				log(`Restored database '${dbName}' from the leader's snapshot in ${Date.now() - started}ms`);
+				clearInterval(sample);
+				cloneStatus?.database(dbName, {
+					state: 'restored',
+					bytesReceived: progress.archiveBytes || undefined,
+					restoreStep: undefined,
+					finishedAt: Date.now(),
+				});
+				restart = restored.restart;
+				if (!restart) await proveRestored(dbName);
+				break;
+			} catch (err) {
+				if (err instanceof SnapshotJoinBlocked) {
+					cloneStatus?.database(dbName, { restoreStep: undefined });
+					throw err;
+				}
+				if (await replaceRefusedLeaderSession(err, sentSessionId)) continue;
+				throwIfLeaderAuthFailure(err);
+				if (!snapshotRestoreRetries(err)) {
+					log(`Could not restore database '${dbName}' from the leader's snapshot (${err}); copying instead`, 'error');
+					cloneStatus?.database(dbName, {
+						method: 'copy',
+						state: 'copying',
+						reason: String(err),
+						bytesReceived: undefined,
+						restoreStep: undefined,
+					});
+					break;
+				}
+				const delay = backoff.nextDelay();
+				cloneStatus?.database(dbName, { state: 'waiting', reason: String(err), restoreStep: undefined });
+				if (delay === undefined)
+					throw new Error(
+						`Could not restore database '${dbName}' from the leader's snapshot in ${Date.now() - started}ms: ${err}. Setup resumes on the next start; set CLONE_SKIP_SNAPSHOT=true to copy every database row by row instead`,
+						{ cause: err }
+					);
+				log(
+					`Database '${dbName}' cannot be restored from the leader's snapshot yet (${err}); trying again in ${delay}ms`
+				);
+				clearInterval(sample);
+				await sleep(delay);
+			} finally {
+				clearInterval(sample);
+			}
+		}
+		await finish(dbName, restart);
+	}
+	cloneStatus?.listedEveryDatabase();
+}
+
+/**
+ * Records the own-log proof for a database this clone setup restored, a retried attempt included: since the
+ * restore only this setup has written to it.
+ */
+async function proveRestored(dbName: string): Promise<void> {
+	const { databases } = await import('../../resources/databases.ts');
+	const { proveOwnLogWhole } = await import('../../resources/auditStore.ts');
+	// Test hook: holds the window in which a peer asks before the proof exists
+	const simulatedDelayMs = parseInt(process.env.CLONE_SIMULATE_OWN_LOG_PROOF_DELAY_MS, 10);
+	if (simulatedDelayMs > 0) await sleep(simulatedDelayMs);
+	const tables: any[] = Object.values(databases[dbName] ?? {});
+	if (tables.length > 0)
+		proveOwnLogWhole(
+			tables[0].primaryStore.rootStore,
+			tables.every((table) => table.audit === true)
+		);
+}
+
+/** A resumed attempt skips the snapshot step, so it proves the databases this setup restored here. */
+async function proveJoinedDatabases(): Promise<void> {
+	const { databases } = await import('../../resources/databases.ts');
+	const { readSnapshotJoin } = await import('../../resources/auditStore.ts');
+	const { getThisNodeName } = await import('../../server/nodeName.ts');
+	for (const [dbName, tables] of Object.entries(databases)) {
+		const table: any = Object.values(tables ?? {})[0];
+		if (table?.auditStore && readSnapshotJoin(table.auditStore)?.node === getThisNodeName())
+			await proveRestored(dbName);
+	}
+}
+
 /**
  * Pre-create the leader's user databases and tables on this clone so the replication subsystem
  * has them registered locally when `setNode` is called. Without this, the v5 clone never sets
@@ -1430,24 +1927,287 @@ async function cloneSchemas(shardedDatabases: readonly string[]): Promise<void> 
 	}
 }
 
+function leaderSessionPath(): string {
+	return join(rootPath, 'tmp', 'clone-leader-session.json');
+}
+
+/**
+ * Saved so a clone restarted after its token expired can still reach the leader. A leader that cannot issue a
+ * session leaves the clone on its token, as before.
+ */
+async function openSessionForClone(): Promise<void> {
+	try {
+		const opened = await openLeaderSession(leaderHTTPTarget());
+		if ('reason' in opened) {
+			log(`Using the leader token for every leader request (${opened.reason}); a clone that outlasts it will fail`);
+			return;
+		}
+		if (!(await adoptLeaderSession(opened))) return;
+		log(
+			`Opened a leader session for the rest of the clone${opened.expiresAt ? `, renewed before it expires at ${new Date(opened.expiresAt).toISOString()}` : ''}`
+		);
+	} catch (error) {
+		log(`Could not open a leader session (${error}); using the leader token for every leader request`);
+	}
+}
+
+/**
+ * Saves a session before using it, so every session this node uses can be closed after a restart. One that cannot be
+ * saved is closed at once and not used; the session it would replace stays recorded until the end.
+ */
+async function adoptLeaderSession(session: OpenedLeaderSession): Promise<boolean> {
+	const record = { leaderURL, createdAt: Date.now(), ...session };
+	// the session being replaced is recorded first, so no moment leaves it without a handle on disk
+	const replaced =
+		leaderSessionId && leaderSessionId !== session.sessionId
+			? { leaderURL, sessionId: leaderSessionId, createdAt: Date.now(), expiresAt: leaderSessionExpiresAt }
+			: undefined;
+	// so is any saved session whose retirement could not be recorded, which is not the one in use
+	const onDisk = readSavedLeaderSession(leaderSessionPath());
+	const retiring = onDisk && onDisk.sessionId !== leaderSessionId ? onDisk : undefined;
+	if ((replaced && !noteUnclosedSession(replaced)) || (retiring && !noteUnclosedSession(retiring))) {
+		log('Could not record the leader session being replaced; keeping it and closing the new one', 'error');
+		await closeOrRecord(record);
+		return false;
+	}
+	try {
+		saveLeaderSession(leaderSessionPath(), record);
+	} catch (error) {
+		log(`Could not save the leader session (${error}); not using it`, 'error');
+		if (replaced) forgetUnclosedSession(replaced.sessionId);
+		await closeOrRecord(record);
+		return false;
+	}
+	leaderSessionId = session.sessionId;
+	leaderSessionExpiresAt = session.expiresAt;
+	scheduleLeaderSessionRenewal();
+	return true;
+}
+
+function unclosedSessionsPath(): string {
+	return join(rootPath, 'tmp', 'clone-leader-sessions-unclosed.json');
+}
+
+// kept in memory too, so a session is still closed at the end when its record could not be written
+let unclosedSessions: SavedLeaderSession[] | undefined;
+// saved sessions being logged out, never chosen as the credential
+const retiringSessionIds = new Set<string>();
+
+/** True when the record is on disk. */
+function noteUnclosedSession(session: SavedLeaderSession): boolean {
+	unclosedSessions ??= readUnclosedLeaderSessions(unclosedSessionsPath());
+	if (!unclosedSessions.some(({ sessionId }) => sessionId === session.sessionId)) unclosedSessions.push(session);
+	try {
+		saveUnclosedLeaderSessions(unclosedSessionsPath(), unclosedSessions);
+		return true;
+	} catch (error) {
+		log(`Could not record a leader session to close (${error})`, 'error');
+		return false;
+	}
+}
+
+/** Recorded before the logout is sent, so a stop during the exchange still leaves the session to close. */
+async function closeOrRecord(session: SavedLeaderSession): Promise<void> {
+	noteUnclosedSession(session);
+	try {
+		await closeLeaderSession(session.leaderURL, session.sessionId, !allowSelfSigned);
+		forgetUnclosedSession(session.sessionId);
+	} catch {
+		noteUnclosedSession(session);
+	}
+}
+
+/**
+ * Moves a saved session to the list of sessions to log out. The active file keeps it until the list is written,
+ * and meanwhile it is never chosen as the credential.
+ */
+function retireSavedSession(saved: SavedLeaderSession): void {
+	retiringSessionIds.add(saved.sessionId);
+	if (!noteUnclosedSession(saved)) return;
+	try {
+		removeSavedLeaderSession(leaderSessionPath());
+	} catch (error) {
+		log(`Could not remove the saved leader session (${error})`, 'error');
+	}
+}
+
+function forgetUnclosedSession(sessionId: string): void {
+	unclosedSessions = (unclosedSessions ?? []).filter((session) => session.sessionId !== sessionId);
+	try {
+		saveUnclosedLeaderSessions(unclosedSessionsPath(), unclosedSessions);
+	} catch (error) {
+		log(`Could not update the leader sessions left to close (${error})`, 'error');
+	}
+}
+
+/** Closes every recorded session the leader has not confirmed closed; a failure stays recorded for the next start. */
+async function closeUnclosedSessions(): Promise<void> {
+	unclosedSessions ??= readUnclosedLeaderSessions(unclosedSessionsPath());
+	// a fixed set: a renewal can add the session in use while this runs, and rolls it back if its save fails
+	for (const session of unclosedSessions.slice()) {
+		if (session.sessionId === leaderSessionId) continue;
+		try {
+			await closeLeaderSession(session.leaderURL, session.sessionId, !allowSelfSigned);
+			unclosedSessions = unclosedSessions.filter(({ sessionId }) => sessionId !== session.sessionId);
+		} catch (error) {
+			log(`Could not close an earlier leader session (${error}); a later start retries`, 'error');
+		}
+	}
+	try {
+		saveUnclosedLeaderSessions(unclosedSessionsPath(), unclosedSessions);
+	} catch (error) {
+		log(`Could not update the leader sessions left to close (${error})`, 'error');
+	}
+}
+
+// setTimeout's longest delay; a longer wait is taken in steps
+const MAX_TIMER_DELAY_MS = 2 ** 31 - 1;
+
+/** Renews at half the remaining lifetime, so a failed attempt still has time to retry before the session lapses. */
+function scheduleLeaderSessionRenewal(delay?: number): void {
+	clearTimeout(leaderSessionRenewal);
+	if (!leaderSessionId || leaderSessionExpiresAt === undefined) return;
+	delay ??= Math.max(leaderSessionExpiresAt - Date.now(), 0) / 2;
+	leaderSessionRenewal = setTimeout(
+		() => {
+			leaderSessionRenewing = renewLeaderSessionNow().finally(() => (leaderSessionRenewing = undefined));
+		},
+		Math.min(delay, MAX_TIMER_DELAY_MS)
+	).unref();
+}
+
+/**
+ * A renewal already running can adopt a new session and reschedule, so it is awaited, for a bounded time, before
+ * the timer is cleared again. One that answers later closes its new session instead of adopting it.
+ */
+async function stopLeaderSessionRenewal(): Promise<void> {
+	leaderSessionGeneration++;
+	clearTimeout(leaderSessionRenewal);
+	if (leaderSessionRenewing) {
+		const abort = new AbortController();
+		await Promise.race([
+			leaderSessionRenewing,
+			sleep(RENEWAL_STOP_WAIT_MS, undefined, { signal: abort.signal, ref: false }).catch(() => {}),
+		]);
+		abort.abort();
+	}
+	clearTimeout(leaderSessionRenewal);
+}
+
+async function renewLeaderSessionNow(): Promise<void> {
+	if (!leaderSessionId || leaderSessionExpiresAt === undefined) return;
+	const remaining = leaderSessionExpiresAt - Date.now();
+	if (remaining > 2 * MAX_TIMER_DELAY_MS) return scheduleLeaderSessionRenewal();
+	const generation = leaderSessionGeneration;
+	try {
+		const renewed = await renewLeaderSession(leaderURL, leaderSessionId, !allowSelfSigned);
+		if ('reason' in renewed) throw new Error(renewed.reason);
+		if (generation !== leaderSessionGeneration)
+			return void (await closeOrRecord({ leaderURL, createdAt: Date.now(), ...renewed }));
+		// The old session stays open until the clone ends: requests and replication streams it authenticated keep running.
+		if (!(await adoptLeaderSession(renewed))) throw new Error('the renewed session could not be saved');
+		log(
+			`Renewed the leader session until ${renewed.expiresAt ? new Date(renewed.expiresAt).toISOString() : 'it is closed'}`
+		);
+	} catch (error) {
+		if (!leaderSessionId || generation !== leaderSessionGeneration) return;
+		const retryIn = Math.min(60_000, Math.max(leaderSessionExpiresAt - Date.now(), 0) / 4);
+		log(`Could not renew the leader session (${error}); retrying in ${Math.round(retryIn / 1000)}s`, 'error');
+		if (retryIn >= 1000) scheduleLeaderSessionRenewal(retryIn);
+	}
+}
+
+/** Closes the session in use and, in the background, every earlier one; any the leader does not confirm stays recorded. */
+async function endLeaderSession(): Promise<void> {
+	await stopLeaderSessionRenewal();
+	if (leaderSessionId) {
+		const current = { leaderURL, sessionId: leaderSessionId, createdAt: Date.now(), expiresAt: leaderSessionExpiresAt };
+		let closed = false;
+		try {
+			await closeLeaderSession(leaderURL, leaderSessionId, !allowSelfSigned);
+			closed = true;
+		} catch (error) {
+			log(`Could not close the leader session (${error}); a later start retries`, 'error');
+		}
+		leaderSessionId = undefined;
+		if (closed) {
+			try {
+				removeSavedLeaderSession(leaderSessionPath());
+			} catch (error) {
+				log(`Could not remove the saved leader session (${error})`, 'error');
+			}
+		} else retireSavedSession(current);
+	}
+	// an earlier leader that answers slowly must not hold up completion
+	void closeUnclosedSessions();
+}
+
+/**
+ * Gives way once to the leader token when the leader refuses the session mid-clone, such as a saved session it
+ * revoked after an inconclusive startup probe. Not before install, where a saved session file would mark the root
+ * as pre-existing.
+ */
+async function replaceRefusedLeaderSession(error: unknown, sentSessionId: string | undefined): Promise<boolean> {
+	if (!leaderSessionId || !isLeaderAuthFailure(error)) return false;
+	// a renewal replaced the session the request carried: the current one is tried, and the allowance kept
+	if (sentSessionId !== leaderSessionId) return true;
+	if (!leaderSessionReplaceable || !leaderToken) return false;
+	leaderSessionReplaceable = false;
+	log(`The leader refused the leader session (${error}); opening a new one with the leader token`);
+	await stopLeaderSessionRenewal();
+	// a 401 does not prove the session closed, so it is kept to log out
+	retireSavedSession({
+		leaderURL,
+		sessionId: leaderSessionId,
+		createdAt: Date.now(),
+		expiresAt: leaderSessionExpiresAt,
+	});
+	leaderSessionId = undefined;
+	leaderSessionExpiresAt = undefined;
+	await openSessionForClone();
+	return true;
+}
+
+function throwIfLeaderAuthFailure(error: unknown): void {
+	if (!isLeaderAuthFailure(error)) return;
+	throw new LeaderAuthenticationError(
+		`The leader rejected this clone's ${leaderSessionId ? 'session' : 'credentials'} (${error}); fix the leader credentials and restart to resume`,
+		{ cause: error }
+	);
+}
+
 /**
  * Send a request to the leader node for the given operation, using either WebSockets or HTTP based on the useWS flag
  * @param operation
  */
-function leaderRequest(
+async function leaderRequest(
 	operation: { operation: string; [key: string]: any },
 	deadlineMs?: number
 ): Promise<Record<string, any>> {
-	return requestLeader(
-		usingCertAuth
-			? { replicationURL: leaderReplicationURL, rejectUnauthorized: !allowSelfSigned }
-			: { http: leaderHTTPTarget() },
-		operation,
-		deadlineMs
-	);
+	const send = () =>
+		requestLeader(
+			usingCertAuth
+				? { replicationURL: leaderReplicationURL, rejectUnauthorized: !allowSelfSigned }
+				: { http: leaderHTTPTarget() },
+			operation,
+			deadlineMs
+		);
+	const sentSessionId = leaderSessionId;
+	try {
+		return await send();
+	} catch (error) {
+		if (!(await replaceRefusedLeaderSession(error, sentSessionId))) throw error;
+		return send();
+	}
 }
 
 function leaderHTTPTarget(): LeaderHTTPTarget {
+	if (leaderSessionId)
+		return {
+			url: leaderURL,
+			cookie: sessionCookieFor(leaderURL, leaderSessionId),
+			rejectUnauthorized: !allowSelfSigned,
+		};
 	return {
 		url: leaderURL,
 		authorization: leaderToken
@@ -1461,7 +2221,15 @@ async function requestApplicationPackage(project: string, withNodeModules: boole
 	const operation = { operation: OPERATIONS_ENUM.PACKAGE_COMPONENT, project, skip_node_modules: !withNodeModules };
 	if (!withNodeModules) return (await leaderRequest(operation, LEADER_PACKAGE_DEADLINE_MS)).payload;
 	// Bounded by socket inactivity, not a total: an archive that keeps arriving may legitimately take a long time.
-	return readPackageResponse(await postToLeader(leaderHTTPTarget(), { ...operation, stream: true }));
+	const fetchPackage = async () =>
+		readPackageResponse(await postToLeader(leaderHTTPTarget(), { ...operation, stream: true }));
+	const sentSessionId = leaderSessionId;
+	try {
+		return await fetchPackage();
+	} catch (error) {
+		if (!(await replaceRefusedLeaderSession(error, sentSessionId))) throw error;
+		return fetchPackage();
+	}
 }
 
 let probedLeaderVersion: string | undefined;
@@ -1487,6 +2255,7 @@ async function leaderVersion(): Promise<string | undefined> {
 			}
 			log(`Leader version probe got no version (attempt ${attempt}/3)`);
 		} catch (err) {
+			throwIfLeaderAuthFailure(err);
 			log(`Leader version probe failed (attempt ${attempt}/3): ${err}`);
 		}
 		if (attempt < 3) {

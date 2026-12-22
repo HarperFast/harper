@@ -5,7 +5,7 @@ const path = require('node:path');
 
 const envMgr = require('#src/utility/environment/environmentManager');
 const hdbTerms = require('#src/utility/hdbTerms');
-const { startWorker } = require('#src/server/threads/manageThreads');
+const { resetPreloadModules, startWorker } = require('#src/server/threads/manageThreads');
 
 const FIXTURES = path.join(__dirname, 'preloadSafeMode-fixtures');
 const WORKER_FIXTURE = path.join(FIXTURES, 'worker.cjs');
@@ -44,6 +44,7 @@ describe('worker preloads in safe mode', () => {
 		envMgr.setProperty(hdbTerms.CONFIG_PARAMS.THREADS_PRELOAD, path.join(FIXTURES, 'import.cjs'));
 		envMgr.setProperty(hdbTerms.CONFIG_PARAMS.THREADS_PRELOADREQUIRE, path.join(FIXTURES, 'require.cjs'));
 		process.env.HARPER_SAFE_MODE = '1';
+		resetPreloadModules();
 	});
 
 	after(() => {
@@ -51,6 +52,7 @@ describe('worker preloads in safe mode', () => {
 		envMgr.setProperty(hdbTerms.CONFIG_PARAMS.THREADS_PRELOADREQUIRE, originalPreloadRequire);
 		if (originalSafeMode === undefined) delete process.env.HARPER_SAFE_MODE;
 		else process.env.HARPER_SAFE_MODE = originalSafeMode;
+		resetPreloadModules();
 	});
 
 	it('does not load or add flags for threads.preload and threads.preloadRequire modules', async function () {

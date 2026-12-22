@@ -52,6 +52,7 @@ export type ParentToChild =
 export type ChildToParent =
 	| { type: 'ready'; pid: number }
 	| { type: 'destroying' }
+	| { type: 'step'; step: string; done?: number }
 	| { type: 'refused'; reason: 'busy' | 'target-busy' }
 	| { type: 'result'; result: any }
 	| { type: 'error'; name?: string; message: string; statusCode?: number; phase?: string; cause?: string };
@@ -62,6 +63,8 @@ export interface RestoreChildOptions {
 	/** When set, the child re-reads the receipt and proceeds only if it still names this attempt. */
 	receipt?: ReceiptAuthorization;
 	timeoutMs?: number;
+	/** The step the child is on, and how many items of it are done where it counts them. */
+	onStep?: (step: string, done?: number) => void;
 	/** How long a child that has reported may take to exit before it is killed. */
 	exitGraceMs?: number;
 	heapMb?: number;
@@ -88,26 +91,90 @@ export function restoreChildSlotLockPath(): string {
 	return join(getHdbBasePath(), RESTORE_CHILD_SLOT_FILE);
 }
 
-// flags that would run their own code in place of the child's script
-const SCRIPT_FLAGS = new Set(['-e', '--eval', '-p', '--print']);
+// What the child must not inherit: code to run in place of its script, a heap percentage (which would
+// override the child's own heap size), and its debugger, each with its value. Node takes a value from the
+// next argument only when it does not start with `-` (so `--print --eval <script>` is two flags), and
+// another `--inspect` flag's only after `=`.
+const DROPPED_FLAGS = new Set([
+	'-e',
+	'--eval',
+	'-p',
+	'--print',
+	'-pe',
+	'--max-old-space-size-percentage',
+	'--inspect-port',
+	'--debug-port',
+	'--inspect-publish-uid',
+]);
+// The parent's `--max-old-space-size` is kept, as its operand need not follow it (`--max_old_space_size
+// --conditions=x -0`), and V8 takes the child's own, which comes last. V8 refuses that second one only under
+// these, so the child does not inherit them.
+const CONTRADICTION_CHECK_FLAGS = new Set([
+	'--abort-on-contradictory-flags',
+	'--exit-on-contradictory-flags',
+	'--allow-overwriting-for-next-flag',
+]);
 
-/** The parent's runtime flags, minus its heap size, debugger, and any code it was told to evaluate. */
-export function childExecArgv(parentExecArgv: string[]): string[] {
+/** The parent's runtime flags, minus its heap percentage, debugger, contradiction checks, and any code it was told to evaluate, then the child's heap size when given. */
+export function childExecArgv(parentExecArgv: string[], heapMb?: number): string[] {
 	const kept: string[] = [];
 	for (let i = 0; i < parentExecArgv.length; i++) {
 		const arg = parentExecArgv[i];
-		if (SCRIPT_FLAGS.has(arg)) {
-			i++;
+		const equals = arg.indexOf('=');
+		let name = equals === -1 ? arg : arg.slice(0, equals);
+		if (name.startsWith('--')) name = '--' + name.slice(2).replaceAll('_', '-');
+		if (CONTRADICTION_CHECK_FLAGS.has(name)) continue;
+		const dropped = DROPPED_FLAGS.has(name);
+		if (!dropped && !name.startsWith('--inspect')) {
+			kept.push(arg);
 			continue;
 		}
-		if (/^(--eval|--print)=/.test(arg) || arg.startsWith('--max-old-space-size') || arg.startsWith('--inspect')) {
-			// the space-separated form carries its value as the next argument, which must go too
-			if ((arg === '--max-old-space-size' || arg === '--inspect-port') && i + 1 < parentExecArgv.length) i++;
-			continue;
-		}
-		kept.push(arg);
+		if (dropped && equals === -1 && !parentExecArgv[i + 1]?.startsWith('-')) i++;
 	}
+	if (heapMb !== undefined) kept.push(`--max-old-space-size=${heapMb}`);
 	return kept;
+}
+
+// Node's own NODE_OPTIONS tokenizer, not a shell's.
+function splitNodeOptions(nodeOptions: string): string[] {
+	const args: string[] = [];
+	let quoted = false;
+	let startsArg = true;
+	for (let i = 0; i < nodeOptions.length; i++) {
+		let char = nodeOptions[i];
+		if (char === '\\' && quoted) char = nodeOptions[++i] ?? '';
+		else if (char === ' ' && !quoted) {
+			startsArg = true;
+			continue;
+		} else if (char === '"') {
+			quoted = !quoted;
+			continue;
+		}
+		if (startsArg) args.push(char);
+		else args[args.length - 1] += char;
+		startsArg = false;
+	}
+	return args;
+}
+
+function quoteNodeOption(arg: string): string {
+	return /[ "]/.test(arg) ? `"${arg.replace(/[\\"]/g, '\\$&')}"` : arg;
+}
+
+/** Node applies NODE_OPTIONS to every process it starts, so a heap percentage there would override the child's heap size. */
+export function childNodeOptions(nodeOptions: string | undefined): string | undefined {
+	if (!nodeOptions) return nodeOptions;
+	return childExecArgv(splitNodeOptions(nodeOptions)).map(quoteNodeOption).join(' ');
+}
+
+/** Windows reads NODE_OPTIONS under any capitalization, so each one there is filtered. */
+export function childEnvironment(parentEnv: NodeJS.ProcessEnv, platform: NodeJS.Platform = process.platform) {
+	const env = { ...parentEnv };
+	for (const key of Object.keys(env)) {
+		if (key === 'NODE_OPTIONS' || (platform === 'win32' && key.toUpperCase() === 'NODE_OPTIONS'))
+			env[key] = childNodeOptions(env[key]);
+	}
+	return env;
 }
 
 function childScriptPath(): string {
@@ -174,7 +241,7 @@ export function runRestoreChild<T = any>(
 		blockCacheSize: CHILD_BLOCK_CACHE_BYTES,
 		writeBufferManagerSize: CHILD_WRITE_BUFFER_BYTES,
 	};
-	const execArgv = [...childExecArgv(process.execArgv), `--max-old-space-size=${options.heapMb ?? DEFAULT_HEAP_MB}`];
+	const execArgv = childExecArgv(process.execArgv, options.heapMb ?? DEFAULT_HEAP_MB);
 	const rootPath = getEnvCliRootPath();
 	let forked: ChildProcess | undefined;
 	const run = new Promise<T>((resolve, reject) => {
@@ -182,7 +249,7 @@ export function runRestoreChild<T = any>(
 		try {
 			child = fork(childScriptPath(), [], {
 				env: {
-					...process.env,
+					...childEnvironment(process.env),
 					// the offline CLI can name its installation in argv alone, which a fork does not inherit
 					...(rootPath ? { [CONFIG_PARAMS.ROOTPATH.toUpperCase()]: rootPath } : {}),
 					HARPER_RESTORE_CHILD_SPEC: JSON.stringify(spec),
@@ -248,7 +315,12 @@ export function runRestoreChild<T = any>(
 				if (message?.type === 'ready' || message?.type === 'destroying') kill();
 				return;
 			}
-			if (message?.type === 'ready') {
+			if (message?.type === 'step') {
+				// progress is advisory: an observer that fails must not touch the restore
+				try {
+					Promise.resolve(options.onStep?.(message.step, message.done)).catch(() => {});
+				} catch {}
+			} else if (message?.type === 'ready') {
 				const authorize: ParentToChild = { type: 'authorize', command, args, receipt: options.receipt };
 				child.send(authorize);
 			} else if (message?.type === 'destroying') {

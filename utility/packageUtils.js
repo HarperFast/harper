@@ -66,6 +66,10 @@ function loadNativePackage(name, entryPath = '') {
 	return require(name);
 }
 
+function resolveNativePackage(name) {
+	return require.resolve(name);
+}
+
 function loadRuntimeModule(relativePath) {
 	return require(join(__dirname, '..', relativePath + RUNTIME_FILE_EXT));
 }
@@ -107,6 +111,7 @@ module.exports = {
 	RUNTIME_SRC_ROOT,
 	RUNTIME_FILE_EXT,
 	loadNativePackage,
+	resolveNativePackage,
 	loadRuntimeModule,
 	getRuntimeModuleURL,
 };
