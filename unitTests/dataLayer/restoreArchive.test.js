@@ -2288,10 +2288,10 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 			const staged = stagingLeft(fixture.name);
 			const [blobRoot] = getBlobPathsForDatabaseName(fixture.name);
 			const blobs = statSync(blobRoot).ino;
+			// the blob the live write superseded is reclaimed on a timer, and a copy taken after that lacks it
+			await waitFor(() => filesUnder(blobRoot, () => true).length === 1);
 			const replaced = filesUnder(blobRoot, () => true).map((path) => relative(blobRoot, path));
-			assert.ok(replaced.length > 0, 'precondition: the swap replaces blob files');
 			const configured = env.get(CONFIG_PARAMS.STORAGE_BLOBPATHS);
-			// the same number of blob paths, so only the staged destinations tell the moved root apart
 			env.setProperty(CONFIG_PARAMS.STORAGE_BLOBPATHS, [join(scratch, `${fixture.name}-moved-blobs`)]);
 			try {
 				await boot(fixture.name);
