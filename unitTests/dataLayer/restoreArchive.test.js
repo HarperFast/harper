@@ -2247,7 +2247,6 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 			await requestRestoreOnRestart(fixture, { retain_previous: false });
 			const staged = stagingLeft(fixture.name);
 			const [blobRoot] = getBlobPathsForDatabaseName(fixture.name);
-			// a blob root linked to a volume that is gone by the restart
 			const target = join(scratch, `${fixture.name}-lost-volume`);
 			rmSync(blobRoot, { recursive: true });
 			symlinkSync(target, blobRoot, 'junction');
@@ -2272,6 +2271,7 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 			await boot(fixture.name);
 			assert.strictEqual(readRestoreReceipt(fixture.dir).kind, 'absent');
 			assert.deepStrictEqual(await snapshot(loadedItems(fixture.name)), fixture.archived);
+			assert.deepStrictEqual(stagingLeft(fixture.name), []);
 		});
 
 		it('refuses an upload without on_restart over a pending restart restore of a backup, before reading it', async function () {

@@ -250,12 +250,12 @@ database directory and next to each blob root), and installed by rename (harper#
   and `previous/` exist, and whether the destination is the staged directory's recorded inode, decide
   the action (`partAction`); a retry after any crash, on any route, runs the same table, and every
   other combination fails closed. Each entry is read as the rename meets it (`lstat`): a link at a
-  destination, live or dangling, is refused before anything is renamed (`assertNotLink`), since the
+  destination, live or dangling, is refused before anything is renamed (`unlinkedEntry`), since the
   rename would replace it and leave its target on the old files; at `previous/` only while the
   destination is present, so a swap stopped after moving a link aside still resumes. `previous/` sits in the part's own area so the move aside never
   crosses a filesystem; a part on another filesystem than its destination is refused, never copied. Destinations
-  at or inside one another are refused too (`assertDestinationsApart`): moving one aside would carry
-  another's installed part away after destruction began.
+  at or inside one another are refused too (`assertDestinationsApart`), by target and by entry: moving one
+  aside would carry another's installed part, or a link to it, away after destruction began.
 - **An engine-only archive is checked on both sides of the close (`isEngineOnly`).** Each proof
   replays over placeholder roots and reads the referenced files in the live roots (each header, and a
   compressed body in full, as any blob assessment does), so nothing the child runs (audit cleanup included) can remove a live

@@ -259,7 +259,6 @@ describe('archive staging', function () {
 			assert.strictEqual(readFileSync(join(databaseDir, 'content'), 'utf8'), 'live');
 			for (const part of record.parts) assert.ok(existsSync(part.staged), `${part.staged} is still staged`);
 
-			// with the link removed, the swap installs a directory there
 			rmSync(blobRoots[0]);
 			verifyStagedSwap(record, databaseDir, blobRoots);
 			applyStagedSwap(record);
@@ -285,16 +284,26 @@ describe('archive staging', function () {
 				rmSync(destination);
 				renameSync(target, destination);
 			}
+			// refused as a link, not as the overlap the link makes
+			rmSync(blobRoots[0], { recursive: true });
+			symlinkSync(databaseDir, blobRoots[0], 'junction');
+			assert.throws(
+				() => verifyStagedSwap(record, databaseDir, blobRoots),
+				(error) => error.statusCode === 409 && error.message.includes(`${blobRoots[0]} is a symbolic link to `)
+			);
 			for (const part of record.parts) assert.ok(existsSync(part.staged), `${part.staged} is still staged`);
 		});
 
-		it('refuses a link where a present destination would be moved aside, and resumes past one already moved there', function () {
-			stage();
+		it('refuses a link where a present destination would be moved aside, and resumes past one already moved there', async function () {
+			const plan = stage();
 			const engine = statSync(databaseDir).ino;
 			symlinkSync(join(root, 'nowhere'), record.parts[1].previous, 'junction');
 			assert.throws(
 				() => verifyStagedSwap(record, databaseDir, blobRoots),
-				(error) => error.statusCode === 409 && error.message.includes(`${record.parts[1].previous} is a symbolic link`)
+				(error) =>
+					error.statusCode === 409 &&
+					error.message.includes(`${record.parts[1].previous} is a symbolic link`) &&
+					/Move that link out of the staging area/.test(error.message)
 			);
 			assert.strictEqual(statSync(databaseDir).ino, engine, 'the database directory was not moved aside');
 			rmSync(record.parts[1].previous);
@@ -307,6 +316,12 @@ describe('archive staging', function () {
 			applyStagedSwap(record);
 			assert.strictEqual(readFileSync(join(blobRoots[0], 'content'), 'utf8'), 'staged blobs');
 			assert.deepStrictEqual(assertStagedSwapInstalled(record).length, record.parts.length);
+			await removeStagingArea(plan.areas);
+			assert.strictEqual(
+				readFileSync(join(target, 'content'), 'utf8'),
+				'live',
+				'removing the staging unlinked the link only'
+			);
 		});
 
 		it('refuses at admission a database directory that is a link, before creating anything', function () {
@@ -340,7 +355,6 @@ describe('archive staging', function () {
 					() => withBlobs.admitManifest(null),
 					(error) => error.statusCode === 409 && error.message.includes(`${blobRoot} is a symbolic link to `)
 				);
-				// an engine-only restore keeps the blob roots as they are and renames none
 				const engineOnly = archiveRouter(plan, { acceptIncompatible: true, allowEngineOnly: true, onManifest() {} });
 				engineOnly.admitManifest(null);
 				assert.strictEqual(engineOnly.engineOnly, true);
@@ -453,6 +467,15 @@ describe('archive staging', function () {
 				() => createStagingAreas(planStaging(dir, [join(root, 'alias', 'orders')], mintStagingId())),
 				/ is also /
 			);
+			// a blob root inside the database directory, linked out of it: the engine's rename would carry the link away
+			mkdirSync(join(root, 'volume'), { recursive: true });
+			mkdirSync(dir, { recursive: true });
+			symlinkSync(join(root, 'volume'), join(dir, 'blobs'), 'junction');
+			assert.throws(
+				() => createStagingAreas(planStaging(dir, [join(dir, 'blobs')], mintStagingId())),
+				(error) => error.statusCode === 400 && /orders.blobs is inside \S*orders:/.test(error.message)
+			);
+			rmSync(dir, { recursive: true });
 			// a sibling whose name only starts with the other's is apart
 			createStagingAreas(planStaging(dir, [`${dir}-blobs`], mintStagingId()));
 

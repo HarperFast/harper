@@ -200,11 +200,17 @@ function deviceOf(path: string): number {
  */
 function assertDestinationsApart(destinations: string[]): void {
 	// through symlinks, as far as the path exists: two spellings of one directory are one destination
-	const paths = destinations.map((destination) => {
-		const path = resolve(destination);
+	const throughLinks = (path: string) => {
 		const existing = existsSync(path) ? path : nearestExistingAncestor(path);
 		return join(realpathSync(existing), relative(existing, path));
-	});
+	};
+	const resolved = destinations.map((destination) => resolve(destination));
+	// and by the entry a rename moves, which a link at the leaf would hide from the first
+	assertApart(resolved.map(throughLinks));
+	assertApart(resolved.map((path) => join(throughLinks(dirname(path)), basename(path))));
+}
+
+function assertApart(paths: string[]): void {
 	for (const [index, path] of paths.entries()) {
 		const other = paths.find(
 			(candidate, at) => at !== index && (candidate === path ? at > index : candidate.startsWith(path + sep))
@@ -222,7 +228,7 @@ function assertDestinationsApart(destinations: string[]): void {
  * (`admitManifest`), since an engine-only restore never renames one.
  */
 export function createStagingAreas(plan: StagingPlan): void {
-	assertNotLink(plan.parts[0].destination);
+	unlinkedEntry(plan.parts[0].destination);
 	assertDestinationsApart(plan.parts.map((part) => part.destination));
 	for (const part of plan.parts) {
 		mkdirAgainstRemoval(part.staged);
@@ -616,7 +622,7 @@ export function archiveRouter(
 				engineOnly = true;
 				excludedBy = 'allow_engine_only restores an archive with no manifest without its blobs';
 			}
-			if (!engineOnly) for (const part of blobParts) assertNotLink(part.destination);
+			if (!engineOnly) for (const part of blobParts) unlinkedEntry(part.destination);
 			options.onManifest(manifest, waived);
 		},
 		route(segments, kind): EntryDestination | null {
@@ -710,11 +716,21 @@ function statIfPresent(path: string, followLink = true) {
 }
 
 /**
- * A rename replaces a link at its destination rather than following it, so restoring over one would leave
- * the directory it names on its old files. Refused whether or not that directory exists.
+ * The entry at a destination, as a rename meets it. A rename replaces a link rather than following it, so
+ * restoring over one would leave the directory it names on its old files.
  */
-function assertNotLink(path: string): void {
-	if (!statIfPresent(path, false)?.isSymbolicLink()) return;
+function unlinkedEntry(path: string) {
+	const entry = statIfPresent(path, false);
+	if (entry?.isSymbolicLink()) {
+		throw linkRefusal(
+			path,
+			'a restore installs each directory by renaming it into place, which would replace the link rather than what it points to. Replace the link with the directory itself, or remove a link whose target is gone, then retry'
+		);
+	}
+	return entry;
+}
+
+function linkRefusal(path: string, reason: string): ClientError {
 	let described = '';
 	try {
 		described = ` to ${readlinkSync(path)}`;
@@ -722,10 +738,7 @@ function assertNotLink(path: string): void {
 	} catch {
 		// only the description is lost (a link removed since, a loop); the lstat decided the refusal
 	}
-	throw new ClientError(
-		`Cannot restore the archive while ${path} is a symbolic link${described}: a restore installs each directory by renaming it into place, which would replace the link rather than what it points to. Replace the link with the directory itself, or remove a link whose target is gone, then retry`,
-		409
-	);
+	return new ClientError(`Cannot restore the archive while ${path} is a symbolic link${described}: ${reason}`, 409);
 }
 
 /** The recorded directory itself, never a link to it, which a rename would install as a link. */
@@ -788,10 +801,8 @@ export function assertStagedSwapInstalled(record: StagedRecord): InstalledPart[]
 /** Decided from the disk alone, so a retry after any crash runs the same table. */
 function partAction(part: StagedPart): PartAction {
 	const staged = statIfPresent(part.staged, false) !== undefined;
-	// the entries the renames meet, not what a link there names
-	assertNotLink(part.destination);
-	const destination = statIfPresent(part.destination, false) !== undefined;
-	const previous = statIfPresent(part.previous, false) !== undefined;
+	const destination = unlinkedEntry(part.destination) !== undefined;
+	const previous = statIfPresent(part.previous, false);
 	if (!staged) {
 		if (destination && installedHere(part)) return 'installed';
 		throw new Error(
@@ -804,7 +815,12 @@ function partAction(part: StagedPart): PartAction {
 	if (!destination) return 'install';
 	if (previous) {
 		// only here: with the destination gone, a link here is one an earlier swap moved aside, which removing the staging unlinks
-		assertNotLink(part.previous);
+		if (previous.isSymbolicLink()) {
+			throw linkRefusal(
+				part.previous,
+				`it occupies the path ${part.destination} is moved aside to. Move that link out of the staging area without changing what it points to, then resume the restore`
+			);
+		}
 		throw new Error(
 			`${part.destination} exists although its replaced generation was already moved to ${part.previous}; the swap stops rather than replace it`
 		);
@@ -876,6 +892,8 @@ export function verifyStagedSwap(record: StagedRecord, databaseDir: string, blob
 		);
 	}
 	assertStagedRootCount(record, blobRoots);
+	// before the checks that follow links, so a linked part is refused as one
+	for (const part of record.parts) unlinkedEntry(part.destination);
 	assertDestinationsApart([databaseDir, ...blobRoots]);
 	assertRocksDestination(record.database, databaseDir);
 	for (const part of record.parts) assertRenamable(part, partAction(part));
