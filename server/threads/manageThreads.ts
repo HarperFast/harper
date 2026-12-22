@@ -36,6 +36,7 @@ import harperLogger from '../../utility/logging/harper_logger.ts';
 import { randomBytes } from 'node:crypto';
 import { getFullTextRuntimeConfiguration } from '../../resources/indexes/fullTextRuntimeConfiguration.ts';
 import { getMonotonicClockBuffer } from '../../utility/lmdb/commonUtility.ts';
+import { getFeatureActivationWorkerData } from '../../upgrade/featureActivation.ts';
 import { _assignPackageExport } from '../../globals.js';
 import { PACKAGE_ROOT, PRODUCT_NAME, RUNTIME_FILE_EXT } from '../../utility/packageUtils.js';
 import { resolvePreloadModules } from './resolvePreload.ts';
@@ -300,12 +301,12 @@ export {
 };
 
 (connectedPorts as any).onMessageByType = onMessageByType;
-(connectedPorts as any).sendToThread = function (threadId?: any, message?: any) {
+(connectedPorts as any).sendToThread = function (threadId?: any, message?: any, transferList?: any[]) {
 	if (!message?.type) throw new Error('A message with a type must be provided');
 	const port = connectedPorts.find((port) => port.threadId === threadId);
 	if (!port) return false;
 	try {
-		port.postMessage(message);
+		port.postMessage(message, transferList);
 		return true;
 	} catch (err) {
 		// Port may have closed between find() and postMessage() — treat as unreachable.
@@ -712,6 +713,7 @@ function registerWorkerDataProvider(name?: any, provider?: any) {
 registerWorkerDataProvider('configOverrides', () => envMgr.getConfigOverrides());
 registerWorkerDataProvider('fullTextRuntimeConfiguration', () => getFullTextRuntimeConfiguration(false));
 registerWorkerDataProvider('monotonicClock', getMonotonicClockBuffer);
+registerWorkerDataProvider('featureActivation', getFeatureActivationWorkerData);
 function collectProvidedWorkerData(options?: any) {
 	if (workerDataProviders.size === 0) return undefined;
 	let provided;

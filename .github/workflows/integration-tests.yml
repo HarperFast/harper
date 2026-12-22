@@ -183,16 +183,20 @@ jobs:
           mkdir -p /tmp/harper-legacy-530-prerelease
           npm install --ignore-scripts --prefix /tmp/harper-legacy-530-prerelease harper@5.3.0-beta.2
 
-      - name: Install harper@5.2.15 and harper@5.3.1 for minor upgrade and rollback tests
+      - name: Install harper@5.2.15, harper@5.3.1 and harper@5.4.6 for minor upgrade, rollback and release gate tests
         timeout-minutes: 5
         env:
           NPM_CONFIG_LOGLEVEL: http
           NPM_CONFIG_TIMING: 'true'
           NPM_CONFIG_LOGS_DIR: /tmp/harper-integration-test-logs/npm-installs
         run: |
-          mkdir -p /tmp/harper-prev-minor-52 /tmp/harper-prev-minor-53
+          mkdir -p /tmp/harper-prev-minor-52 /tmp/harper-prev-minor-53 /tmp/harper-prev-minor-54
           npm install --ignore-scripts --prefix /tmp/harper-prev-minor-52 harper@5.2.15
           npm install --ignore-scripts --prefix /tmp/harper-prev-minor-53 harper@5.3.1
+          # The release gate's target is installed from a checked-in lock, so a red gate is never a
+          # transitive dependency that moved between two runs of one commit.
+          cp integrationTests/upgrade/previous-minor/package.json integrationTests/upgrade/previous-minor/package-lock.json /tmp/harper-prev-minor-54/
+          npm ci --ignore-scripts --prefix /tmp/harper-prev-minor-54
 
       # The SSH deploy-key suite (security/qa581-ssh-deploy-key) starts its own unprivileged sshd with
       # an isolated config on a free loopback port; it only needs the binary. The runner image ships
@@ -217,9 +221,12 @@ jobs:
           HARPER_LEGACY_VERSION_PATH: /tmp/harperdb-legacy/node_modules/harperdb
           HARPER_LEGACY_51_PATH: /tmp/harper-legacy-51/node_modules/harper/dist/bin/harper.js
           HARPER_LEGACY_530_PRERELEASE_PATH: /tmp/harper-legacy-530-prerelease/node_modules/harper/dist/bin/harper.js
-          # Pinned releases of the previous minor and of package.json's own minor; re-pin both when
-          # package.json's minor advances.
-          HARPER_PREVIOUS_MINOR_PATH: /tmp/harper-prev-minor-52/node_modules/harper:/tmp/harper-prev-minor-53/node_modules/harper
+          # Pinned releases of earlier minors. The last is the minor before package.json's, the release
+          # gate's target (integrationTests/upgrade/release-gate.test.ts): re-pin it in
+          # integrationTests/upgrade/previous-minor when package.json's minor advances. The gate fails,
+          # rather than skips, when that install is missing.
+          HARPER_PREVIOUS_MINOR_PATH: /tmp/harper-prev-minor-52/node_modules/harper:/tmp/harper-prev-minor-53/node_modules/harper:/tmp/harper-prev-minor-54/node_modules/harper
+          HARPER_TEST_REQUIRE_PREVIOUS_MINOR: '1'
           HARPER_INTEGRATION_TEST_INSTALL_SCRIPT: dist/bin/harper.js
           HARPER_FULLTEXT_UPGRADE_ROOT: ${{ runner.temp }}/fulltext-upgrade
           # Linux runners have working inotify, so the file-watch-dependent TLS regression
