@@ -5,6 +5,7 @@
 //   node pro/build-tools/proPackage.mts manifest            print the package.json
 //   node pro/build-tools/proPackage.mts lock                print the matching package-lock.json
 //   node pro/build-tools/proPackage.mts assemble <dir>      lay out the package to pack in <dir>
+//   node pro/build-tools/proPackage.mts check <dir>         check an extracted archive against the package contract
 //
 // Why the manifest is derived and how the entry works: pro/build-tools/DESIGN.md.
 import { cpSync, existsSync, globSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
@@ -24,8 +25,14 @@ export const PRO_DEFAULT_CONFIG = 'pro/static/defaultConfig.yaml';
 const sorted = (record: Record<string, string>) =>
 	Object.fromEntries(Object.entries(record).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
 
-/** pro's package.json: its own identity, runtime dependencies and files, plus everything of harper's. */
+/** pro's package.json: its own identity, runtime dependencies and files, plus everything of harper's, at harper's version. */
 export function proManifest(rootManifest: Manifest, template: Manifest): Manifest {
+	// One version for both packages, bumped once in the root package.json.
+	if (template.version !== undefined && template.version !== rootManifest.version) {
+		throw new Error(
+			`pro/package.pro.json version ${template.version} must match package.json (${rootManifest.version}); omit it to use package.json's`
+		);
+	}
 	for (const group of ['dependencies', 'optionalDependencies'] as const) {
 		for (const [name, spec] of Object.entries<string>(template[group] ?? {})) {
 			if (rootManifest.dependencies?.[name] ?? rootManifest.optionalDependencies?.[name]) {
@@ -44,13 +51,16 @@ export function proManifest(rootManifest: Manifest, template: Manifest): Manifes
 	const devDependencies = { ...rootManifest.devDependencies };
 	for (const name of Object.keys({ ...dependencies, ...optionalDependencies })) delete devDependencies[name];
 	// The published contract: main and bin name harper's bin, which hands control to pro's entry.
-	const coreBin = String(rootManifest.bin?.harper ?? '').replace(/^\.\//, '');
+	const coreBin = harperBin(rootManifest);
 	for (const path of [template.main, ...Object.values(template.bin ?? {})]) {
 		if (path !== coreBin) throw new Error(`pro/package.pro.json main and bin must be ${coreBin}, not ${path}`);
 	}
 	if (PRO_ENTRY === coreBin) throw new Error(`pro's entry cannot be harper's bin (${coreBin})`);
-	const { files: proFiles = [], ...identity } = template;
+	const { files: proFiles = [], version: _version, name, productName, ...identity } = template;
 	return {
+		name,
+		...(productName === undefined ? {} : { productName }),
+		version: rootManifest.version,
 		...identity,
 		// harper's package leaves pro's build out (`!dist/pro`); pro's ships it.
 		files: [...rootManifest.files.filter((pattern: string) => pattern !== '!dist/pro'), ...proFiles],
@@ -139,10 +149,63 @@ export function assemble(directory: string, repo = root) {
 	return directory;
 }
 
+/** The installed-package contract of an extracted archive: what service definitions, provisioners and core's
+ *  bin rely on. Returns the problems found; an empty list means the archive keeps the contract. */
+export function packageContractProblems(directory: string, coreBin = harperBin(readJson(join(root, 'package.json')))) {
+	const pkg = readJson(join(directory, 'package.json'));
+	const problems: string[] = [];
+	if (pkg.name !== '@harperfast/harper-pro') problems.push(`name is ${pkg.name}, not @harperfast/harper-pro`);
+	if (pkg.main !== coreBin) problems.push(`main is ${pkg.main}, not ${coreBin}`);
+	for (const command of ['harper', 'harperdb']) {
+		if (pkg.bin?.[command] !== coreBin) problems.push(`bin.${command} is ${pkg.bin?.[command]}, not ${coreBin}`);
+	}
+	for (const field of ['default', 'types']) {
+		if (typeof pkg.exports?.['.']?.[field] !== 'string') problems.push(`exports['.'].${field} is missing`);
+	}
+	if (pkg.harper?.entry !== PRO_ENTRY) problems.push(`harper.entry is ${pkg.harper?.entry}, not ${PRO_ENTRY}`);
+	if (pkg.harper?.defaultConfig !== PRO_DEFAULT_CONFIG) {
+		problems.push(`harper.defaultConfig is ${pkg.harper?.defaultConfig}, not ${PRO_DEFAULT_CONFIG}`);
+	}
+	const assets = [
+		...Object.values<string>(pkg.bin ?? {}),
+		pkg.main,
+		pkg.exports?.['.']?.default,
+		pkg.exports?.['.']?.types,
+		pkg.harper?.entry,
+		pkg.harper?.defaultConfig,
+		'static/defaultConfig.yaml',
+		'dist/bin/harperdb.js',
+		'studio/web/index.html',
+	];
+	// A field that names no path is already reported above.
+	const missing = assets.filter((asset) => typeof asset === 'string' && !existsSync(join(directory, asset)));
+	if (missing.length) problems.push(`missing ${missing.join(', ')}`);
+	const template = pkg.harper?.defaultConfig;
+	if (
+		typeof template === 'string' &&
+		!missing.includes(template) &&
+		!missing.includes('static/defaultConfig.yaml') &&
+		!readFileSync(join(directory, 'static/defaultConfig.yaml')).equals(readFileSync(join(directory, template)))
+	) {
+		problems.push('static/defaultConfig.yaml is not the Pro configuration template');
+	}
+	return problems;
+}
+
+function harperBin(rootManifest: Manifest) {
+	return String(rootManifest.bin?.harper ?? '').replace(/^\.\//, '');
+}
+
 if (resolve(process.argv[1] ?? '') === fileURLToPath(import.meta.url)) {
 	const [command, target] = process.argv.slice(2);
 	if (command === 'manifest') console.log(JSON.stringify(manifest(), null, '\t'));
 	else if (command === 'lock') console.log(JSON.stringify(lock(), null, '\t'));
 	else if (command === 'assemble' && target) console.log(assemble(resolve(target)));
-	else throw new Error('Usage: proPackage.mts manifest | lock | assemble <dir>');
+	else if (command === 'check' && target) {
+		const problems = packageContractProblems(resolve(target));
+		if (problems.length) {
+			console.error(`The Harper Pro archive breaks the package contract:\n  ${problems.join('\n  ')}`);
+			process.exitCode = 1;
+		} else console.log('Harper Pro archive keeps the package contract');
+	} else throw new Error('Usage: proPackage.mts manifest | lock | assemble <dir> | check <dir>');
 }

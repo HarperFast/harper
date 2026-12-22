@@ -42,6 +42,7 @@ import {
 	lastMetadata,
 	METADATA,
 	HAS_ADDITIONAL_AUDIT_REFS,
+	VERSION_REUSED,
 } from '../resources/RecordEncoder.ts';
 
 export async function compactOnStart() {
@@ -1155,7 +1156,9 @@ export async function copyDbToRocks(sourceRootStore, sourceDatabase: string, tar
 							// entry fields are set by handleLocalTimeForGets for patched stores
 							const sourceMeta = lastMetadata;
 							if (version) {
-								const metadataFlags = entryMetadataFlags ?? sourceMeta?.[METADATA] ?? 0;
+								// it speaks only for readers of the source store, and RocksDB full-text search and
+								// history carry would treat every migrated row that had it as unverifiable
+								const metadataFlags = (entryMetadataFlags ?? sourceMeta?.[METADATA] ?? 0) & ~VERSION_REUSED;
 								setNextEncoding(
 									version,
 									metadataFlags,

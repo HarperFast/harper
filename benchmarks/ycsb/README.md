@@ -63,6 +63,11 @@ projection of each.
 npm run build   # the test spawns dist/bin/harper.js
 ```
 
+To benchmark another build, set `HARPER_INTEGRATION_TEST_INSTALL_SCRIPT` to its
+`harper.js`, for example `dist/pro/bin/harper.js` after `npm run pro:build`. A
+relative path resolves from the current directory, so run from the repository
+root as below.
+
 On macOS/Windows, configure loopback addresses once (Linux has them by default):
 
 ```sh
@@ -102,20 +107,31 @@ not per rep. The cluster runner defaults this to 3 to dampen its higher variance
 - JSON: `benchmarks/ycsb/results/ycsb-single-node-<timestamp>.json` plus a stable
   `ycsb-single-node-latest.json`. The `results/` directory is git-ignored.
 
-The JSON includes `meta` (git commit/branch, node version, platform),
+The JSON includes `meta` (git commit/branch, node version, platform, and the
+Harper binary booted as `harperBin`),
 `config` (scale, threads, engine), `load`, and per-workload throughput +
 latency stats — enough to diff runs across nights.
 
-### Trend tracking & regression alerts
+### Trend tracking
 
 The nightly workflow feeds results to
 [`github-action-benchmark`](https://github.com/benchmark-action/github-action-benchmark)
 via `to-benchmark-json.mts` (throughput as bigger-is-better, p99 latency as
-smaller-is-better). History is pushed to the `gh-pages` branch and a regression
-beyond the configured threshold comments on the commit and `@`-mentions the
-maintainer. **Enable GitHub Pages on `gh-pages` to view the trend dashboard.**
-Thresholds are deliberately generous to absorb shared-runner variance — tighten
-them once the benchmark runs on a fixed/self-hosted runner.
+smaller-is-better). A run at `standard` scale with the default workloads compares
+its numbers in the job summary with the newest entry from a different commit, and
+on `main` pushes them to the `gh-pages` history. Every run's summary names the
+runner's CPU model. **Enable GitHub Pages on `gh-pages` to view the trend
+dashboard.** Nothing alerts on a regression: shared
+`ubuntu-latest` runners differ by up to ~2.7x on the same commit, so judge a drop
+across several nights, not one. Alerting can return once the benchmark runs on a
+fixed/self-hosted runner.
+
+Pull requests run the `quick` scale (`ycsb-single-node.yml`), except drafts and
+pull requests targeting `v5.0`, which skip it. Each run writes its numbers, the
+runner's CPU model and any failed requests to the job summary, and uploads the
+raw JSON as the `ycsb-single-node-results` artifact. PR runs are not compared
+against the trend: shared runners differ by up to ~2.7x on the same commit, so a
+single PR run against a single baseline alerts on unrelated changes.
 
 ## Notes
 

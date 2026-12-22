@@ -1,5 +1,5 @@
 /**
- * PhysicalHashAggregate: groups all input rows in a Map keyed on JSON-serialised
+ * PhysicalHashAggregate: groups all input rows in a Map keyed on the
  * group-key values, then finalises accumulators and yields one output row per
  * group.
  *
@@ -20,8 +20,10 @@ import type { Row, SqlEngineContext } from '../types.ts';
 import type { PhysicalOp } from './op.ts';
 import type { AggFn, Accumulator } from '../functions/registry.ts';
 import { compileExpr } from '../expressions/compile.ts';
+import { valueKey } from '../expressions/values.ts';
 import { functionRegistry } from '../functions/registry.ts';
 import { EngineUnsupportedError } from '../errors.ts';
+import { EventLoopBudget } from '../../utility/eventLoopBudget.ts';
 
 export interface AggOpSpec {
 	name: string;
@@ -97,13 +99,15 @@ async function* runAggregate(
 	type Entry = { keys: unknown[]; accs: Accumulator[] };
 	const groups = new Map<string, Entry>();
 	let rowCount = 0;
+	const budget = new EventLoopBudget();
+	budget.pause();
 
 	for await (const row of input.execute(ctx)) {
 		if (++rowCount > maxHashRows) {
 			throw new EngineUnsupportedError(`aggregate exceeded maxHashRows (${maxHashRows})`);
 		}
 		const keyVals = groupKeyEvals.map((fn) => fn(row));
-		const groupKey = JSON.stringify(keyVals);
+		const groupKey = valueKey(keyVals);
 
 		let entry = groups.get(groupKey);
 		if (!entry) {
@@ -128,7 +132,11 @@ async function* runAggregate(
 		return;
 	}
 
+	const aggregated = budget.pauseNow();
+	if (aggregated) await aggregated;
 	for (const { keys, accs } of groups.values()) {
+		const pause = budget.pause();
+		if (pause) await pause;
 		const outputRow: Row = {};
 		for (let i = 0; i < groupKeyNames.length; i++) {
 			outputRow[groupKeyNames[i]] = keys[i];

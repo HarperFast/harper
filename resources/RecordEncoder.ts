@@ -157,10 +157,11 @@ export const RECEIVED_IDENTITY_REF = 0x80000000;
 // copy it into an audit entry's previous refs, where it later reads as missing history. Each degrades that row to
 // the behavior before boundaries existed, and only rows that held a delete under a record-less or later write carry one.
 const COPIED_DELETE_REF = 0x40000000;
-// A resequenced write keeps the (newer) version it merged onto, so one version identifies two
-// different stored values and version equality proves nothing. The metadata word this is set in is
-// the same header word the VerificationTable reads at value offset 8 — ACTION_32_BIT is the tag
-// byte its predicate requires — so the bit is what stops the native layer vouching for the version.
+// A resequenced write keeps the (newer) version it merged onto (RocksDB) or a version no newer than it
+// (LMDB), so one version can identify two different stored values and version equality proves nothing.
+// The metadata word this is set in is the same header word the RocksDB VerificationTable reads at value
+// offset 8 — ACTION_32_BIT is the tag byte its predicate requires — so the bit is what stops the native
+// layer vouching for the version.
 export const VERSION_REUSED = constants.VERSION_NOT_UNIQUE_FLAG;
 // The bit is persisted in every resequenced record, so a rocksdb-js that moved it down onto one of
 // the flags above (or up into the tag byte) would silently change what records already on disk
@@ -1140,7 +1141,6 @@ export function recordUpdater(
 		const auditExpiresAt = options?.auditExpiresAt ?? expiresAt;
 		// A rewrite of the unchanged value keeps the row's own answer: its version still identifies that value.
 		if (
-			isRocksDB &&
 			record !== undefined &&
 			(options?.unchangedValue
 				? existingEntry?.metadataFlags & VERSION_REUSED
@@ -1177,7 +1177,13 @@ export function recordUpdater(
 				metadataInNextEncoding |= HAS_RESIDENCY_ID;
 			} else residencyIdAtNextEncoding = 0;
 			if (residencyId) extendedType |= HAS_CURRENT_RESIDENCY_ID;
-			const recordNodeId = options?.recordNodeId ?? options?.nodeId ?? (audit ? getThisNodeId(auditStore) : undefined);
+			// An absent row id reads as 0, which is another node's id unless this database's own id is 0.
+			let recordNodeId = options?.recordNodeId ?? options?.nodeId;
+			let thisNodeId: number | undefined;
+			if (recordNodeId == null) {
+				thisNodeId = options?.thisNodeId ?? getThisNodeId(auditStore);
+				if (audit || thisNodeId) recordNodeId = thisNodeId;
+			}
 			if (recordNodeId >= 0) {
 				nodeIdAtNextEncoding = recordNodeId;
 				metadataInNextEncoding |= HAS_NODE_ID;
@@ -1280,7 +1286,7 @@ export function recordUpdater(
 					store.encoder.structureUpdate = null;
 				}
 				const structureVersion = store.encoder.structures.length + (store.encoder.typedStructs?.length ?? 0);
-				const nodeId = options?.nodeId ?? getThisNodeId(auditStore) ?? 0;
+				const nodeId = options?.nodeId ?? thisNodeId ?? getThisNodeId(auditStore) ?? 0;
 				const viaNodeId = options?.viaNodeId ?? nodeId;
 				if (resolveRecord && existingEntry?.localTime) {
 					let replacingId = existingEntry.localTime;

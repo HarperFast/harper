@@ -3,10 +3,12 @@ import {
 	ORIGIN_CURSOR_OVERLAP_MS,
 	PendingOriginFloors,
 	PendingRouteState,
+	advertisedCopyFence,
 	buildOriginCursorVector,
 	checkpointGradeRow,
 	collectRelayableCertificates,
 	copyBoundReservation,
+	copyFenceFor,
 	cursorBelowFloor,
 	encodeOriginCertificate,
 	mergePersistedCopyBounds,
@@ -31,6 +33,42 @@ const names = new Map([
 const nameForId = (id) => names.get(id);
 const nameToId = { peer: 1, relayed: 2, other: 3 };
 const isMember = () => true;
+
+describe('copyFenceFor', () => {
+	const NOW = T + 1000;
+	it('fences a copy at its start, or at a relayed origin anchor above it', () => {
+		assert.strictEqual(copyFenceFor(T, undefined, 0, NOW), T);
+		assert.strictEqual(copyFenceFor(T, new Map([['relayed', T - 50]]), 0, NOW), T);
+		assert.strictEqual(
+			copyFenceFor(
+				T,
+				new Map([
+					['relayed', T + 50],
+					['other', T + 20],
+				]),
+				0,
+				NOW
+			),
+			T + 50
+		);
+	});
+	it("takes a leader's advertised fence above both", () => {
+		assert.strictEqual(copyFenceFor(T, new Map([['relayed', T + 50]]), T + 80, NOW), T + 80);
+		assert.strictEqual(copyFenceFor(T, undefined, T - 80, NOW), T);
+	});
+	it('fences at now a copy from a leader that advertises no fence, or one that is not a position', () => {
+		for (const missing of [undefined, null, Infinity, NaN, '9', -1])
+			assert.strictEqual(copyFenceFor(T, new Map([['relayed', T + 50]]), missing, NOW), NOW);
+	});
+});
+
+describe('advertisedCopyFence', () => {
+	it("raises the sender's fence to what its log prunes removed, and to now when that is unknown", () => {
+		assert.strictEqual(advertisedCopyFence(T, T - 50, T + 100), T);
+		assert.strictEqual(advertisedCopyFence(T, T + 50, T + 100), T + 50);
+		assert.strictEqual(advertisedCopyFence(0, undefined, T + 100), T + 100);
+	});
+});
 
 describe('cursorBelowFloor', () => {
 	it('is the greatest float64 below the floor, so an exclusive start at it still delivers the floor key', () => {
@@ -451,6 +489,22 @@ describe('level-2 certificates (harper-pro#922 items 3–4)', () => {
 		]);
 	});
 
+	it('PendingRouteState marks a log answer as answered whole, and drops the mark with the certification', () => {
+		const state = new PendingRouteState();
+		state.certifiedFrom(1, 0, 'g1', true);
+		state.certifiedFrom(2, T - 5, 'g1', true);
+		const ev1 = {};
+		state.attachTo(ev1);
+		assert.deepStrictEqual(ev1.originRouteStates, [
+			[1, 0, undefined, undefined, 'g1', undefined, true],
+			[2, T - 5, undefined, undefined, 'g1'],
+		]);
+		state.partialHistory(1, true);
+		const ev2 = {};
+		state.attachTo(ev2);
+		assert.deepStrictEqual(ev2.originRouteStates[0], [1, undefined, true, undefined, 'g1', undefined]);
+	});
+
 	it('PendingRouteState tracks pending revocations and checkpointGradeRow rejects holes, partialHistory, and revocations', () => {
 		const state = new PendingRouteState();
 		assert.strictEqual(state.hasPendingRevocation(3), false);
@@ -704,6 +758,69 @@ describe('level-2 certificates (harper-pro#922 items 3–4)', () => {
 		]);
 	});
 
+	it('restoreCompletedCopyPass marks the route its own origin copied whole, and clears the mark on any other copy', () => {
+		const pass = (fields) => ({
+			passId: 5,
+			startTime: T,
+			resumed: false,
+			resumedWithWidening: false,
+			seqDurableAtCopyStart: true,
+			completeReceived: true,
+			restored: false,
+			originGenerations: new Map([[1, 'g1']]),
+			routeId: 1,
+			...fields,
+		});
+		const restored = (fields) => {
+			const routeState = new PendingRouteState();
+			routeState.partialHistory(1, true, 'g1');
+			restoreCompletedCopyPass(pass(fields), 5, new Set([1]), routeState);
+			const ev = { remoteNodeIds: [1] };
+			routeState.attachTo(ev);
+			return ev.originRouteStates;
+		};
+		assert.deepStrictEqual(restored({ wholeOwnGeneration: 'g1', tailProven: 'g1' }), [
+			[1, undefined, true, undefined, 'g1'],
+			[1, undefined, false, undefined, 'g1', undefined, undefined, 'g1'],
+		]);
+		// no clean scan of the tail behind the anchor yet, or one that fell back: the copy proves nothing whole
+		for (const fields of [{ wholeOwnGeneration: 'g1' }, { wholeOwnGeneration: 'g1', tailProven: false }, {}])
+			assert.deepStrictEqual(restored(fields), [
+				[1, undefined, true, undefined, 'g1'],
+				[1, undefined, false, undefined, 'g1', undefined, undefined, false],
+			]);
+		// a copy that resumed with new tables, or over part of the tables, leaves the route partial and unmarked
+		for (const fields of [{ resumedWithWidening: true }, { fullCoverage: false }])
+			assert.deepStrictEqual(restored({ ...fields, wholeOwnGeneration: 'g1' }), [
+				[1, undefined, true, undefined, 'g1'],
+			]);
+	});
+
+	it('keeps a clearing whole-by-copy mark but drops a granting one when only safety marks are retained', () => {
+		const granting = new PendingRouteState();
+		granting.partialHistory(1, true, 'g1');
+		granting.partialHistory(1, false, 'g1');
+		granting.copiedWhole(1, 'g1');
+		granting.retainOnlySafetyMarks();
+		const ev = { remoteNodeIds: [1] };
+		granting.attachTo(ev);
+		assert.deepStrictEqual(ev.originRouteStates, [
+			[1, undefined, true, undefined, 'g1'],
+			[1, undefined, false, undefined, 'g1', undefined, undefined, undefined],
+		]);
+		const clearing = new PendingRouteState();
+		clearing.partialHistory(1, true, 'g1');
+		clearing.partialHistory(1, false, 'g1');
+		clearing.copiedWhole(1, false);
+		clearing.retainOnlySafetyMarks();
+		const cleared = { remoteNodeIds: [1] };
+		clearing.attachTo(cleared);
+		assert.deepStrictEqual(cleared.originRouteStates, [
+			[1, undefined, true, undefined, 'g1'],
+			[1, undefined, false, undefined, 'g1', undefined, undefined, false],
+		]);
+	});
+
 	it('restoreCompletedCopyPass preserves pre-existing holes on origins whose partialHistory is cleared', () => {
 		const routeState = new PendingRouteState();
 		const partialMarked = new Map([
@@ -912,6 +1029,32 @@ describe('level-2 certificates (harper-pro#922 items 3–4)', () => {
 		assert.strictEqual(loaded.get(1), T + 500);
 		assert.strictEqual(loaded.get(2), T + 900);
 		// a malformed row is not read as no bound: the relay that reads it certifies nothing
+		// a copy's fence commits with its reservation, rises with each pass and is never lowered by settling
+		const fenceRow = () => dbisDB.getSync([Symbol.for('copyFence'), 7]);
+		assert.strictEqual(
+			await persistMergedCopyBounds(dbisDB, new Map([[2, T + 300]]), 7, rootStore, 'p7', T + 300),
+			true
+		);
+		assert.deepStrictEqual(fenceRow(), { fence: T + 300 });
+		assert.deepStrictEqual(dbisDB.getSync([Symbol.for('copyBound'), 7, 'reserved', 'p7']), { 2: T + 300 });
+		assert.strictEqual(await settleCopyBounds(dbisDB, new Map([[2, T + 120]]), 7, rootStore, 'p7'), true);
+		assert.deepStrictEqual(fenceRow(), { fence: T + 300 });
+		assert.strictEqual(await persistMergedCopyBounds(dbisDB, new Map(), 7, rootStore, 'p8', T + 200), false);
+		assert.deepStrictEqual(fenceRow(), { fence: T + 300 });
+		assert.strictEqual(await persistMergedCopyBounds(dbisDB, new Map(), 7, rootStore, 'p9', T + 400), true);
+		assert.deepStrictEqual(fenceRow(), { fence: T + 400 });
+		store.set(keyOf([Symbol.for('copyFence'), 8]), { fence: 'x' });
+		await assert.rejects(
+			() => persistMergedCopyBounds(dbisDB, new Map(), 8, rootStore, 'p', T + 500),
+			(error) => error.statusCode === 410
+		);
+		store.delete(keyOf([Symbol.for('copyFence'), 8]));
+		for (const key of [
+			[Symbol.for('copyFence'), 7],
+			[Symbol.for('copyBound'), 7],
+		])
+			store.delete(keyOf(key));
+
 		const corrupt = { ...dbisDB, getRange: () => [{ key: [Symbol.for('copyBound'), 4], value: { 2: 'x' } }] };
 		assert.throws(
 			() => mergePersistedCopyBounds(new Map(), corrupt),

@@ -136,6 +136,17 @@ export class CrossThreadStatusCollector {
 	 * Returns a Map with component names namespaced by worker index
 	 */
 	public async collect(registry: ComponentStatusRegistry): Promise<Map<string, ComponentStatusSummary>> {
+		return (await this.collectReport(registry)).statuses;
+	}
+
+	/**
+	 * Like collect(), and also says whether every expected thread answered: a timeout or a failed
+	 * broadcast resolves with the answers that did arrive, or with this thread's statuses alone.
+	 */
+	public async collectReport(
+		registry: ComponentStatusRegistry
+	): Promise<{ statuses: Map<string, ComponentStatusSummary>; complete: boolean }> {
+		let timedOut = false;
 		try {
 			// Ensure listener is attached
 			this.attachListener();
@@ -171,6 +182,7 @@ export class CrossThreadStatusCollector {
 				const timeoutHandle = setTimeout(() => {
 					if (!resolved) {
 						resolved = true;
+						timedOut = true;
 						const collectedResponses = this.awaitingResponses.get(requestId) || new Map();
 						this.awaitingResponses.delete(requestId);
 						// Log timeout with diagnostic info
@@ -226,7 +238,7 @@ export class CrossThreadStatusCollector {
 			}
 
 			logger.debug?.(`Collected component status from ${collectedResponses.length + 1} threads (including local)`);
-			return aggregatedStatuses;
+			return { statuses: aggregatedStatuses, complete: !timedOut };
 		} catch (error) {
 			if (error instanceof ITCError) {
 				logger.error?.(`ITC failure during component status collection: ${error.message}`);
@@ -240,7 +252,7 @@ export class CrossThreadStatusCollector {
 			);
 
 			// Fallback to local status only
-			return this.getLocalStatusOnly(registry);
+			return { statuses: this.getLocalStatusOnly(registry), complete: false };
 		}
 	}
 
@@ -293,6 +305,21 @@ export class CrossThreadStatusCollector {
 			this.cleanupTimer = null;
 		}
 	}
+}
+
+// countMain: whether the main thread serves requests (`threads.count: 0`). Otherwise the HTTP workers run
+// the same env gates and application loads and serve the traffic, and a replaced worker takes its
+// failures with it, whereas main keeps what it recorded until it next reloads the application, which
+// restarting the workers does not do. A failure main records for a worker that cannot report it, such as a
+// dedicated worker that never started, counts either way.
+export function failedLoads(threadStatuses: Map<string, ComponentStatusSummary>, countMain = true): string[] {
+	const failed = new Set<string>();
+	for (const [statusKey, status] of threadStatuses) {
+		if (!status.loadFailed) continue;
+		const { componentName, threadLabel } = parseStatusKey(statusKey);
+		if (countMain || threadLabel !== 'main' || status.loadFailedOnWorker) failed.add(componentName);
+	}
+	return [...failed];
 }
 
 /**

@@ -2,7 +2,7 @@
  * PhysicalHashJoin: equi-join via an in-memory hash table on the right (inner)
  * side.
  *
- * Build phase materializes the right input into a Map keyed on the JSON-encoded
+ * Build phase materializes the right input into a Map keyed on the
  * join-key tuple (bounded by maxHashRows). Probe phase streams the left
  * (outer) input, looks up each left row's key tuple, and emits the merged row
  * for every matching right row. An optional `residual` predicate (the
@@ -20,6 +20,8 @@ import type { ExprNode } from '../parser/ast.ts';
 import type { PhysicalOp } from './op.ts';
 import type { Row, SqlEngineContext } from '../types.ts';
 import { compileExpr, compilePredicate, neverEqual } from '../expressions/compile.ts';
+import { valueKey } from '../expressions/values.ts';
+import { EventLoopBudget } from '../../utility/eventLoopBudget.ts';
 import { EngineUnsupportedError } from '../errors.ts';
 
 export interface HashJoinOptions {
@@ -54,6 +56,7 @@ export function physicalHashJoin(left: PhysicalOp, right: PhysicalOp, opts: Hash
 				else buckets.set(key, [rrow]);
 			}
 
+			const budget = new EventLoopBudget();
 			for await (const lrow of left.execute(ctx)) {
 				const key = keyTuple(leftKeyEvals, lrow);
 				let matched = false;
@@ -61,6 +64,8 @@ export function physicalHashJoin(left: PhysicalOp, right: PhysicalOp, opts: Hash
 					const bucket = buckets.get(key);
 					if (bucket) {
 						for (const rrow of bucket) {
+							const pause = budget.pause();
+							if (pause) await pause;
 							const merged = { ...lrow, ...rrow };
 							if (residual && !residual(merged)) continue;
 							matched = true;
@@ -79,8 +84,8 @@ export function physicalHashJoin(left: PhysicalOp, right: PhysicalOp, opts: Hash
 /**
  * Serializes the join key. Returns undefined if any key component is null/
  * undefined or NaN — SQL equi-joins never match on NULL, and NaN is never equal
- * to itself (without this guard JSON.stringify coerces NaN → "null", letting two
- * NaN keys collide and match).
+ * to itself (without this guard the key of NaN is "null", letting two NaN keys
+ * collide and match).
  */
 function keyTuple(evals: Array<(row: Row) => unknown>, row: Row): string | undefined {
 	const vals: unknown[] = [];
@@ -89,7 +94,7 @@ function keyTuple(evals: Array<(row: Row) => unknown>, row: Row): string | undef
 		if (neverEqual(v)) return undefined;
 		vals.push(v);
 	}
-	return JSON.stringify(vals);
+	return valueKey(vals);
 }
 
 function nullFill(lrow: Row, rightNullKeys: string[]): Row {

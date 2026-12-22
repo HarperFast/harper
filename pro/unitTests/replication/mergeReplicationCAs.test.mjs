@@ -1,12 +1,3 @@
-/**
- * Coverage for the replicated-operation TLS trust fix. Replicated operations
- * (replicateOperation → sendOperationToNode) open a transient connection outside the subscription
- * context where `replicationCertificateAuthorities` is kept populated by monitorNodeCAs, so that set
- * may not yet contain the target peer's CA. mergeReplicationCAs lets the operation path add the peer's
- * specific CA (its hdb_nodes.ca) so a node whose replication cert is signed by a CA absent from the
- * local static cert store is still trusted — matching how the subscription path trusts each node's CA.
- */
-
 import { expect } from 'chai';
 import { mergeReplicationCAs } from '#src/pro/replication/replicationConnection';
 import { replicationCertificateAuthorities } from '#src/pro/replication/replicator';

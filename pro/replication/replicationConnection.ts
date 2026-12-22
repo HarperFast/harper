@@ -78,6 +78,7 @@ import {
 	tableDropEpoch,
 	stampTableCreatedTime,
 	tableLifecycleTime,
+	databaseStorageExists,
 } from '../../resources/databases.ts';
 import { TableGenerationDroppedError, DatabaseShardingHeldError } from '../../utility/errors/hdbError.ts';
 import { validateDropMarkers, mergeDropMarkers, rowsAround, MAX_DROP_MARKERS_PER_FRAME } from './tableLifecycle.ts';
@@ -100,14 +101,28 @@ import {
 	readOriginClosedFloor,
 	getDatabaseGeneration,
 	getAuditFloor,
+	getLogPurgeBound,
 	getLogPurgeBounds,
 	getLogPurgeTrackedFrom,
+	awaitOwnLogProof,
+	ownLogProvenWhole,
+	ownLogRevoked,
+	readSnapshotJoin,
+	type SnapshotJoin,
 } from '../../resources/auditStore.ts';
 import { isValidFloor, originFloorsDurable } from '../../resources/originClosedFloor.ts';
 import {
 	COPY_BOUND_KEY,
 	type CopyBoundChange,
+	copyPassLockKey,
+	requesterHoldsOwnWrites,
+	generationsNamedFor,
+	originsHeldWhole,
+	positionBefore,
+	copyFenceAtLeast,
+	fenceUnfencedCopies,
 	readCopyBounds,
+	readCopyFence,
 	readOriginStateEpoch,
 	writeCopyBounds,
 } from '../../resources/subscriptionCheckpoint.ts';
@@ -184,6 +199,7 @@ import { CLUSTER_RECORD_LOCKS_ENABLED } from './recordLockConfig.ts';
 import { requiresLegacyCopyVerification, verifyLegacyCopyBaseline } from './legacyCopy.ts';
 import { getThisNodeName } from '../../server/nodeName.ts';
 import { isDedicatedPoolWorker } from '../../server/threads/workerPools.ts';
+import { broadcast, onMessageByType } from '../../server/threads/manageThreads.js';
 import * as env from '../../utility/environment/environmentManager.js';
 import { CONFIG_PARAMS, THREAD_TYPES } from '../../utility/hdbTerms.ts';
 import { registerBlobSend, noteBlobSendProgress, endBlobSend, isDrainingBlobSends } from './blobSendDrain.ts';
@@ -203,6 +219,7 @@ import {
 	peerSupportsOriginCursors,
 	peerSupportsOwnOriginRecovery,
 	peerSupportsBlobResend,
+	peerSupportsLogAnswer,
 	peerSupportsOriginFloors,
 	peerCertifiesCheckpointFloors,
 	peerSupportsRecordLocks,
@@ -231,7 +248,7 @@ import { threadId, workerData } from 'node:worker_threads';
 import harperLogger from '../../utility/logging/harper_logger.js';
 const { forComponent, errorToString } = harperLogger;
 import { disconnectedFromNode, connectedToNode, ensureNode } from './subscriptionManager.ts';
-import { materializeOperationResponse } from './materializeOperationResponse.ts';
+import { materializeOperationResponse, withRequestId } from './materializeOperationResponse.ts';
 import { deferSubscribeUntilSessionForTest, subscribeDeferralAllowedForTest } from './subscribeDeferralForTest.ts';
 import {
 	copyStartHoldDatabaseForTest,
@@ -286,10 +303,13 @@ import { FrameWriter } from './frameWriter.ts';
 import { isExplicitDatabaseSubscription, tableReplicates } from './replicatedDatabases.ts';
 import {
 	cloneAttemptSource,
+	cloneHoldsNewDatabases,
+	cloneMayProveJoinedDatabases,
 	liveCloneAttempt,
 	reportCloneCopyFailure as postCloneCopyFailure,
 } from '../cloneNode/cloneAttempt.ts';
 import { createBackoff, type Backoff, type BackoffOptions } from './backoff.ts';
+import { redactUrlCredentials } from '../../utility/urlCredentials.ts';
 import {
 	CopyStallTracker,
 	COPY_STALL_HOLD_MIN_MS,
@@ -356,6 +376,12 @@ const OWN_ORIGIN_RETRY_MAX_MS = 300_000;
 // advertising `confirmationMarkers`.
 const CONFIRMATION_MARKER = 152;
 const CONFIRMATION_MARKER_ACK = 153;
+// sender -> receiver: a snapshot-born node answers a request with no position for it from its own log, which is
+// its whole history; carries the replay start and this database's generation. Sent only to a `noCursor` request.
+const LOG_ANSWER = 154;
+// sender -> receiver: the copy anchored on the sender's own log of this generation holds every row it has of its own,
+// proven by a clean scan of the tail; `false` withdraws the mark from the route
+const ROUTE_WHOLE = 155;
 // Identifies the table ordering the leader copies in (see orderTablesForCopy). The resume skip-loop
 // trusts that every table before the cursor's currentTable was already copied — only true if the
 // resume runs under the SAME order that built the cursor. Bump this whenever orderTablesForCopy
@@ -396,6 +422,9 @@ export { CONNECTION_STATE_CONNECTED } from './sharedStatusSlots.ts';
 // Deliberately outside the 16-bit WebSocket close-code space so it can never collide with a real one, and
 // so an operator reading `lastConnectionError` can tell "the owning worker died" from "the peer closed us".
 export const WORKER_EXIT_ERROR_CODE = 100_001;
+// The owning worker is alive but its event loop has not turned over for WORKER_SILENCE_THRESHOLD_MS
+// (replicationWorkers.ts), so the main thread rebinds its subscriptions as if it had exited (harper#4923).
+export const WORKER_STALLED_ERROR_CODE = 100_002;
 // LIVENESS_STALE_MS is defined below, after PING_TIMEOUT, so it can be derived from the configured
 // keepalive window rather than a fixed default.
 export type ConnectionTruth = {
@@ -462,10 +491,14 @@ export function formatTruthSnapshot(truth: ConnectionTruth | undefined, now: num
 //
 // The CALLER owns the ownership guard. Refusing to overwrite a state that is not CONNECTED keeps this
 // idempotent across both writers and stops it rewriting a real close code with the inferred one.
-export function stampWorkerExitDown(status: Float64Array | undefined, now: number = Date.now()): boolean {
+export function stampWorkerExitDown(
+	status: Float64Array | undefined,
+	now: number = Date.now(),
+	code: number = WORKER_EXIT_ERROR_CODE
+): boolean {
 	if (!status || status[CONNECTION_STATE_POSITION] !== CONNECTION_STATE_CONNECTED) return false;
 	status[CONNECTION_STATE_POSITION] = CONNECTION_STATE_DOWN;
-	status[LAST_ERROR_CODE_POSITION] = WORKER_EXIT_ERROR_CODE;
+	status[LAST_ERROR_CODE_POSITION] = code;
 	status[LAST_ERROR_TIME_POSITION] = now;
 	return true;
 }
@@ -841,6 +874,134 @@ export function retainedLogCoversStart(
 }
 
 /**
+ * Why a node still owes a base copy to a requester that holds no position for it; undefined when the node joined
+ * its cluster from a snapshot in this process, so its own log from the join floor is its whole history, and
+ * every other origin it holds reaches the requester directly (`excluded`) or by replay from the requester's own
+ * cursor for it (`originCursors`, which a removed origin has). The caller then resumes from below the floor.
+ */
+export function logAnswerRefusal(state: {
+	thisNodeName: string;
+	requesterName: string | undefined;
+	/** The requester's database is the one whose writes this node recorded, or this node holds none of them. */
+	requesterHistoryIntact: boolean;
+	joined: SnapshotJoin | undefined;
+	ownLogWhole: boolean;
+	/** An inbound copy records the origins it carried, so no record of this node's id means none of its rows came by copy. */
+	recordsCopyBounds: boolean;
+	ownRowsCopiedIn: boolean;
+	heldOrigins: Iterable<string>;
+	excluded: readonly string[] | undefined;
+	/** Where the requester's own cursor for each origin starts the replay. */
+	originCursors: { get(name: string): number | undefined } | undefined;
+	/** Origins the requester holds whole, each with the floor it holds it through and the generation it holds. */
+	wholeOrigins: Readonly<Record<string, readonly [number, string]>> | undefined;
+	/** Every generation of an origin this node's route rows name. */
+	generationsHeld: (name: string) => ReadonlySet<string>;
+	/** The highest version of an origin's rows a copy wrote here, which this node's log does not hold. */
+	copiedThrough: (name: string) => number | undefined;
+	plainRequest: boolean;
+	peerRecordsPosition: boolean;
+	peerAppliesLogAnswer: boolean;
+}): string | undefined {
+	if (!state.plainRequest) return "the request asks for more than this node's own log";
+	if (state.joined?.node !== state.thisNodeName || !isValidFloor(state.joined.floor))
+		return 'this node did not join from a snapshot';
+	if (!state.ownLogWhole) return 'its log is not proven to hold every write it made';
+	if (!state.recordsCopyBounds || state.ownRowsCopiedIn) return 'rows of its own may have arrived by copy';
+	if (!state.peerRecordsPosition) return 'the requester cannot record a position without a copy';
+	if (!state.peerAppliesLogAnswer) return 'the requester does not apply a log answer';
+	if (!state.excluded) return 'the request excludes no origin';
+	for (const name of state.heldOrigins) {
+		if (name === 'local' || name === state.thisNodeName) continue;
+		// a requester always excludes itself, so its own writes are left out only when it still holds them
+		if (name === state.requesterName) {
+			if (state.requesterHistoryIntact) continue;
+			return 'the requester may have lost writes of its own that this node holds';
+		}
+		if (state.excluded.includes(name)) continue;
+		const start = state.originCursors?.get(name);
+		if (start === undefined) return `the requester has no other route to ${name}`;
+		const claim = state.wholeOrigins && Object.hasOwn(state.wholeOrigins, name) ? state.wholeOrigins[name] : undefined;
+		const through = claim?.[0];
+		if (!isValidFloor(through)) return `the requester does not hold the whole history of ${name}`;
+		// rows of another incarnation under the same name are no part of what the requester holds whole
+		const held = state.generationsHeld(name);
+		if (held.size === 0) return `this node cannot name the generation of ${name} it holds`;
+		if (held.size > 1) return `this node holds rows of more than one generation of ${name}`;
+		if (!held.has(claim![1])) return `the requester holds the whole history of another generation of ${name}`;
+		// the start is exclusive and the floor's own key can be a transaction still open at the origin
+		if (start >= through) return `the requester's cursor for ${name} is not below the history it holds whole`;
+		// a replay sends no row a copy wrote, and the requester may lack the transaction at its own floor
+		const copied = state.copiedThrough(name);
+		if (copied !== undefined && copied >= through)
+			return `this node holds rows of ${name} by copy that the requester's whole history does not reach`;
+	}
+	return undefined;
+}
+
+interface CopyPassHold {
+	pass: string;
+	lockKey: unknown[];
+	rootStore: any;
+	/** Frames of the pass sent to the apply loop that have neither committed nor been aborted. */
+	inFlight: number;
+	ended: boolean;
+	released: boolean;
+}
+
+const COPY_PASS_UNLOCK_RETRIES = 6;
+
+function releaseIdleCopyPassHold(hold: CopyPassHold, attempt = 0): void {
+	if (!hold.ended || hold.inFlight > 0 || hold.released) return;
+	try {
+		hold.rootStore.unlock(hold.lockKey);
+		hold.released = true;
+	} catch (error) {
+		// closing the database released its locks
+		if (hold.rootStore.isOpen?.() === false) return void logger.debug?.('A base copy pass lock closed with its store');
+		// nothing settles an ended pass again, so only a retry can still release it
+		if (attempt < COPY_PASS_UNLOCK_RETRIES) {
+			logger.debug?.('Could not release a base copy pass lock; retrying', error);
+			setTimeout(releaseIdleCopyPassHold, 1000 << attempt, hold, attempt + 1).unref();
+		} else
+			logger.warn?.(
+				'Could not release a base copy pass lock; snapshots of this database for joining nodes are refused until it is released or this node restarts',
+				error
+			);
+	}
+}
+
+/** Releases a frame's share of `hold` once, whichever of the frame's exits reports first. */
+function copyPassFrameSettler(hold: CopyPassHold): () => void {
+	let settled = false;
+	return () => {
+		if (settled) return;
+		settled = true;
+		hold.inFlight--;
+		releaseIdleCopyPassHold(hold);
+	};
+}
+
+/** An unreadable copy bound proves nothing whole, so the request claims no origin. */
+function wholeOriginsOrNone(auditStore: any, dbisDB: any): Record<string, [number, string]> {
+	if (!auditStore || !dbisDB) return {};
+	try {
+		return originsHeldWhole(auditStore, dbisDB);
+	} catch {
+		return {};
+	}
+}
+
+function parseWholeOrigins(value: unknown): Record<string, [number, string]> | undefined {
+	if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+	const whole: Record<string, [number, string]> = {};
+	for (const [name, claim] of Object.entries(value))
+		if (Array.isArray(claim) && isValidFloor(claim[0]) && typeof claim[1] === 'string')
+			whole[name] = [claim[0], claim[1]];
+	return whole;
+}
+
+/**
  * A receiver that owns sharding slots this node cannot copy (`restricted`) refuses every base copy, so a start this
  * node cannot vouch for replays what is retained there instead (harper-pro#1278).
  */
@@ -1183,13 +1344,19 @@ const SUBSCRIPTION_SETUP_TIMEOUT_MS = positiveMsOr(
 );
 const SEND_SUBSCRIPTION_SETUP_BUDGET_MS = SEND_SUBSCRIPTION_RESOLVE_TIMEOUT * 2 + PING_INTERVAL;
 const TEST_FORCE_ORIGIN_FLOORS_LEVEL_1 = process.env.HARPER_TEST_FORCE_ORIGIN_FLOORS_LEVEL_1 === '1';
-const getLocalCapabilities = (store?: any) =>
-	buildLocalCapabilities(
+// Test-only: the bag of a released build that certifies floors but predates `LOG_ANSWER`.
+const TEST_OMIT_LOG_ANSWER = process.env.HARPER_TEST_OMIT_LOG_ANSWER_CAPABILITY === '1';
+const getLocalCapabilities = (store?: any) => {
+	const local = buildLocalCapabilities(
 		SEND_SUBSCRIPTION_SETUP_BUDGET_MS,
 		CLUSTER_RECORD_LOCKS_ENABLED,
 		STORAGE_IS_ROCKSDB,
 		!TEST_FORCE_ORIGIN_FLOORS_LEVEL_1 && originFloorsDurable(store?.rootStore ?? RocksDatabase.prototype)
 	);
+	if (!TEST_OMIT_LOG_ANSWER) return local;
+	const { logAnswer: _omitted, ...released } = local;
+	return released;
+};
 // Shared by every socket in this worker thread, so one peer cannot emit a warn line per socket per
 // window by sending a single unrecognized frame on each. Per-socket counts stay on each connection.
 const unknownCommandWarnThrottle = createThrottleState();
@@ -1198,7 +1365,11 @@ const unknownCommandWarnThrottle = createThrottleState();
 // millisecond, and an NTP step backwards would make every later session compare older.
 let nextConnectionSessionOrdinal = 0;
 const TEST_OMIT_CAPABILITIES = process.env.HARPER_TEST_OMIT_REPLICATION_CAPABILITIES === '1';
+// Test-only: the tail behind a copy anchored on this node's own log fails once, as a broken boundary would.
+const TEST_FAIL_TAIL_AFTER_COPY = process.env.HARPER_TEST_FAIL_TAIL_AFTER_COPY === '1';
 const TEST_ORIGIN_FLOOR_INTERVAL_MS = Number(process.env.HARPER_TEST_ORIGIN_FLOOR_INTERVAL_MS);
+// Test-only: certify no floor to any peer, so a receiver resumes with none (harper-pro#1454).
+const TEST_WITHHOLD_ORIGIN_FLOORS = process.env.HARPER_TEST_WITHHOLD_ORIGIN_FLOORS === '1';
 /** Authorized drop markers for a database not open on this thread yet: they cannot be recorded until it is. */
 const markersAwaitingDatabase = new Map<string, TableDropMarker[]>();
 /** Clears the held list a pass recorded, unless an overlapping pass has since merged in markers it has not. */
@@ -1216,6 +1387,13 @@ export function heldDropMarkersFor(databaseName: string): readonly TableDropMark
 function advertisedCreatedTime(table: any): number | undefined {
 	return TEST_OMIT_CAPABILITIES ? undefined : (table.createdTime ?? catalogCreatedTime(table));
 }
+// A stamp lands in the catalog and on the stamping thread's class; every other thread's class learns it here, so a
+// sender there sees it change and resends the table's structure.
+const TABLE_STAMPED = 'replication-table-stamped';
+onMessageByType(TABLE_STAMPED, ({ databaseName, tableName, createdTime }) => {
+	const table: any = getDatabases()?.[databaseName]?.[tableName];
+	if (table && table.createdTime === undefined && Number.isFinite(createdTime)) table.createdTime = createdTime;
+});
 /** A peer's table-level expiration or eviction, in seconds: unset unless positive and a representable deadline. */
 function peerTableSeconds(value: unknown): number | undefined {
 	return typeof value === 'number' && value > 0 && !Number.isNaN(new Date(Date.now() + value * 1000).getTime())
@@ -1479,11 +1657,10 @@ export function shouldCloseOnRecordDecodeFailure(tableDecoder: unknown): boolean
  * `.map()`-ing it), so at this point that array is itself empty — keying the decision on
  * `connection.nodeSubscriptions` would be a no-op: it is empty in BOTH the genuine-unsubscribe and the
  * spurious-empty cases (a later repopulating `subscribe()` would have cleared `delayedClose` before this
- * timer fired). The two — and only two — code paths that drive an empty `subscribe([])` are:
- *   - replicator.assignReplicationSource on DATABASE REMOVAL (`subscribe([], false)` then delete from the
- *     connection map) — the local database is gone. Genuinely terminal → finish.
- *   - subscribeToNode's `nodes.filter(shouldReplicateFromNode)` collapsing to `[]` while the database is
- *     still present — e.g. the harper-pro#470 self-record gate misread emptied the filter for a
+ * timer fired). An empty `subscribe([])` comes from subscribeToNode's `nodes.filter(shouldReplicateFromNode)`
+ * collapsing to `[]` (a drop itself unsubscribes, `retireDroppedDatabase`). Two cases follow:
+ *   - the local database is gone, e.g. on a thread the drop has not reached (#5262). Genuinely terminal → finish.
+ *   - the database is still present — e.g. the harper-pro#470 self-record gate misread emptied the filter for a
  *     STILL-desired peer. Finishing THAT close strands the still-wanted peer at `connected:false` with no
  *     reconnect (the observed permanent wedge on a 4-node preprod cluster). Must stay retryable.
  *
@@ -3446,6 +3623,10 @@ export function collectLastTxnTimes(seqEntries: Iterable<{ value: any }>): Map<a
  * what may have landed late rather than skip it. Not a proven bound — harper-pro#922's closed floor replaces it.
  */
 export const ORIGIN_CURSOR_OVERLAP_MS = 60_000;
+/** How long a node still cloning holds a peer's request for the proof that follows its restore. */
+const OWN_LOG_PROOF_WAIT_MS = Number(process.env.HARPER_TEST_OWN_LOG_PROOF_WAIT_MS) || 60_000;
+// Test-only: holds a peer's request for this node's log, so an inbound copy can start before it is answered.
+const LOG_ANSWER_DELAY_MS_FOR_TEST = Number(process.env.HARPER_TEST_LOG_ANSWER_DELAY_MS) || 0;
 
 /**
  * How often a sender certifies floors to one peer: the idle wake of its subscription loop and the minimum interval
@@ -3492,6 +3673,89 @@ export function raiseStatusSlot(status: Float64Array, position: number, value: n
  */
 export function resumeStartWithFloor(position: number, closedFloor: unknown): number {
 	return isValidFloor(closedFloor) ? cursorBelowFloor(closedFloor) : position;
+}
+
+/**
+ * What a receiver with no valid floor for a sender asks it to resume its own log past (harper-pro#1454): the highest
+ * key applied from it. Those frames arrive in the sender's append order from a proven start, so everything appended
+ * before that entry is held whatever its key, while a key filter at the received maximum drops a lower-keyed entry
+ * appended after it.
+ */
+export function ownLogResumeAnchor(ownState: any): number | undefined {
+	return isValidFloor(ownState?.closedFloor) || !isValidFrameTxnLogKey(ownState?.originLogKey)
+		? undefined
+		: ownState.originLogKey;
+}
+
+/** Honored only by a store whose log reads can resume past an exact entry, and never on a copy. */
+export function ownLogAppendAnchor(ownSubscription: any, resumesPastEntries: boolean): number | undefined {
+	if (!resumesPastEntries || !(ownSubscription?.startTime > 1)) return undefined;
+	return isValidFrameTxnLogKey(ownSubscription.resumeAfter) ? ownSubscription.resumeAfter : undefined;
+}
+
+/** The key filter on this node's rows in an append-order read or a forced copy: none but an `add_node` start_time cutoff. */
+export function ownLogFilterStart(ownSubscription: any): number {
+	return isValidFrameTxnLogKey(ownSubscription?.startCutoff) ? ownSubscription.startCutoff : 0;
+}
+
+/**
+ * The generation a full copy of this node's own rows proves the receiver holds whole, if any. Anchored on its own
+ * log's exact boundary, or with its own log empty, the copy holds every row this node has of its own; a projection,
+ * a start_time cutoff or a table the copy does not send leaves some out.
+ */
+export function copyEarnsWholeRoute(copy: {
+	projection: boolean;
+	anchoredInLogOrder: boolean;
+	anchoredOnOwnLog: boolean;
+	ownLogEmpty: boolean;
+	filterStart: number;
+	/** Walks the catalog, so it is asked only once every cheaper condition holds. */
+	sendsEveryTable: boolean | (() => boolean);
+	ownGeneration: unknown;
+	peerTakesLogAnswer: boolean;
+}): string | undefined {
+	return !copy.projection &&
+		copy.anchoredInLogOrder &&
+		copy.filterStart === 0 &&
+		(copy.anchoredOnOwnLog || copy.ownLogEmpty) &&
+		typeof copy.ownGeneration === 'string' &&
+		copy.peerTakesLogAnswer &&
+		(typeof copy.sendsEveryTable === 'function' ? copy.sendsEveryTable() : copy.sendsEveryTable)
+		? copy.ownGeneration
+		: undefined;
+}
+
+export function ownLogPastAnchorRange(anchor: number) {
+	return {
+		log: 'local',
+		start: anchor,
+		exactStart: true,
+		resumeAfterExactStart: true,
+		snapshot: false,
+		trackCorruptTransactions: true,
+	};
+}
+
+/**
+ * Whether a corrupt frame cut the transaction keyed `key` short in `range`: core records the key of the transaction
+ * whose last returned entry did not end it (`trackCorruptTransactions`).
+ */
+export function cutByCorruptFrame(range: any, key: number): boolean {
+	return range?.corruptFrameStop?.breaks > 0 && range.corruptFrameStop.truncatedVersions?.has(key) === true;
+}
+
+const NO_STOPPED_RANGES: readonly any[] = [];
+
+/** Own-log entries yielded per pass before the other logs are served; a live local tail would otherwise starve them. */
+export const OWN_LOG_SLICE_ENTRIES = 1000;
+
+export function ownLogReadFailed(range: any): boolean {
+	return range?.exactStartFailures?.size > 0 || range?.failedLogs?.size > 0 || range?.corruptFrameStop?.breaks > 0;
+}
+
+/** A slice ends only with a transaction, since a frame carries one. */
+export function endsOwnLogSlice(count: number, entry: { endTxn?: boolean }): boolean {
+	return count >= OWN_LOG_SLICE_ENTRIES && entry.endTxn === true;
 }
 
 /**
@@ -3627,7 +3891,17 @@ type OriginRouteState = [
 	hole: boolean | undefined,
 	generation?: string,
 	fullCoverage?: boolean,
+	// the origin answered with its whole log of `generation`, so a route that holds nothing of it starts there
+	answeredWhole?: boolean,
+	// a completed copy from the origin itself: the origin generation whose every row it held the copy carried, or
+	// false when the copy proves no such thing
+	copiedWhole?: string | false,
 ];
+function dropAnsweredWhole(mark: OriginRouteState): void {
+	if (mark.length <= 6) return;
+	if (mark[7] === undefined) mark.length = 6;
+	else mark[6] = undefined;
+}
 type PendingRouteMarkEntry = {
 	mark: OriginRouteState;
 	clearCertifiedFirst: boolean;
@@ -3676,6 +3950,8 @@ export class PendingRouteState {
 			for (const [, entry] of batch.marks ?? []) {
 				entry.mark[1] = undefined;
 				entry.mark[5] = undefined;
+				dropAnsweredWhole(entry.mark);
+				if (entry.mark[7] !== false) entry.mark[7] = undefined;
 			}
 		}
 		if (!this.marks) return;
@@ -3688,6 +3964,8 @@ export class PendingRouteState {
 			} else {
 				entry.mark[1] = undefined;
 				entry.mark[5] = undefined;
+				dropAnsweredWhole(entry.mark);
+				if (entry.mark[7] !== false) entry.mark[7] = undefined;
 				if (!isPartialTrue) entry.mark[2] = isClear ? false : undefined;
 			}
 		}
@@ -3701,11 +3979,15 @@ export class PendingRouteState {
 	hasPendingRevocation(originId: number): boolean {
 		return this.revocations?.has(originId) === true;
 	}
-	certifiedFrom(originId: number, start: number, generation?: string): void {
+	certifiedFrom(originId: number, start: number, generation?: string, answeredWhole?: boolean): void {
 		const entry = this.entry(originId, generation);
 		if (entry.mark[2] === true) return;
 		if (!(entry.mark[1] <= start)) {
 			entry.mark[1] = start;
+			entry.version = ++this.nextVersion;
+		}
+		if (answeredWhole && start === 0 && entry.mark[6] !== true) {
+			entry.mark[6] = true;
 			entry.version = ++this.nextVersion;
 		}
 	}
@@ -3714,6 +3996,7 @@ export class PendingRouteState {
 		const version = ++this.nextVersion;
 		if (partial) {
 			entry.mark[1] = undefined;
+			dropAnsweredWhole(entry.mark);
 			entry.clearCertifiedFirst = true;
 			entry.clearVersion = version;
 		}
@@ -3723,6 +4006,12 @@ export class PendingRouteState {
 	hole(originId: number, generation?: string): void {
 		const entry = this.entry(originId, generation);
 		entry.mark[3] = true;
+		entry.version = ++this.nextVersion;
+	}
+	copiedWhole(originId: number, generation: string | false): void {
+		const entry = this.entry(originId, undefined);
+		if (entry.mark[7] === generation) return;
+		entry.mark[7] = generation;
 		entry.version = ++this.nextVersion;
 	}
 	fullCoverage(originId: number, generation: string): void {
@@ -3969,6 +4258,7 @@ export class PendingRouteState {
 						if (sent.mark[2] === true) {
 							current.mark[2] = true;
 							current.mark[1] = undefined;
+							dropAnsweredWhole(current.mark);
 						} else {
 							current.mark[2] = false;
 						}
@@ -3977,8 +4267,10 @@ export class PendingRouteState {
 					current.mark[2] = false;
 				}
 				if (sent.mark[3] === true) current.mark[3] = true;
+				if (current.mark[7] === undefined && sent.mark[7] !== undefined) current.mark[7] = sent.mark[7];
 				if (typeof sent.mark[1] === 'number' && current.mark[2] !== true && sent.mark[2] !== true) {
 					if (!(current.mark[1] <= sent.mark[1])) current.mark[1] = sent.mark[1];
+					if (sent.mark[6] === true && current.mark[1] === 0) current.mark[6] = true;
 				}
 			}
 		}
@@ -4247,12 +4539,19 @@ type CopyPassState = {
 	holedOrigins?: ReadonlySet<number> | ReadonlyMap<number, string | undefined>;
 	/** The `[seq, id]` row this pass's marks were written to. */
 	routeId?: number;
+	/** The sender's generation, when the sender anchored this copy on its own log's exact boundary. */
+	wholeOwnGeneration?: string;
+	/** What the sender's tail after the copy proved: the generation it holds whole, or `false` when it fell back. */
+	tailProven?: string | false;
 };
 
 /**
  * Restores `partialHistory: false` once a full base copy has both received `COPY_COMPLETE` and durably
  * reached `copyStartTime` in the current pass. Never sets `certifiedFrom`: base-copy rows are applied
  * without audit entries (`isCopyApply`), so `certifiedFrom` is earned only by a later floor-only resume.
+ * A copy the sender anchored on its own log's exact boundary marks the route as holding every row the sender has of
+ * its own (`copiedWhole`) once a clean scan of the tail behind it proves the generation (`ROUTE_WHOLE`); any other
+ * completed copy clears that mark.
  */
 export function restoreCompletedCopyPass(
 	pass: CopyPassState | undefined,
@@ -4277,6 +4576,13 @@ export function restoreCompletedCopyPass(
 			}
 		}
 		partialMarked.clear();
+		if (pass.routeId !== undefined)
+			pendingRouteState.copiedWhole(
+				pass.routeId,
+				typeof pass.wholeOwnGeneration === 'string' && pass.tailProven === pass.wholeOwnGeneration
+					? pass.wholeOwnGeneration
+					: false
+			);
 	}
 	return true;
 }
@@ -4390,16 +4696,104 @@ async function writeCopyBoundRows(
 	return writeCopyBounds(root, peerId, change);
 }
 
-/** Reserves `bounds` for a pass in progress; resolves true once a raised reservation is committed. */
+/**
+ * Reserves `bounds` for a pass in progress, and raises the peer's copy fence to `fence`, in one commit; resolves true
+ * once a raised reservation or fence is committed.
+ */
 export function persistMergedCopyBounds(
 	dbisDB: DbisStore | undefined,
 	bounds: ReadonlyMap<number, number>,
 	peerId = 0,
 	rootStore?: any,
-	pass: number | string = 0
+	pass: number | string = 0,
+	fence?: number
 ): Promise<boolean> {
-	if (!dbisDB?.put || bounds.size === 0) return Promise.resolve(false);
-	return writeCopyBoundRows(dbisDB, peerId, rootStore, { raise: validBounds(bounds), at: ['reserved', pass] });
+	if (!dbisDB?.put || (bounds.size === 0 && fence === undefined)) return Promise.resolve(false);
+	return writeCopyBoundRows(dbisDB, peerId, rootStore, { raise: validBounds(bounds), at: ['reserved', pass], fence });
+}
+
+/**
+ * Where a copy's skipped log ends: the copy start, a relayed origin's anchor above it, from which this node resumes
+ * that origin's log (`drainCopyOriginAnchors`), or the fence the leader advertised (`advertisedCopyFence`, 0 when it has
+ * none and pruned nothing). A leader from before copy fences advertises none and may have pruned history above its
+ * copy start, so that copy, or one advertising anything but a position, is fenced at `now`.
+ */
+export function copyFenceFor(
+	copyStart: number,
+	originAnchors: ReadonlyMap<string, number> | undefined,
+	leaderFence: unknown,
+	now: number
+): number {
+	let fence = copyStart;
+	for (const anchor of originAnchors?.values() ?? []) if (anchor > fence) fence = anchor;
+	const advertised = leaderFence === 0 || isValidFrameTxnLogKey(leaderFence) ? (leaderFence as number) : now;
+	if (advertised > fence) fence = advertised;
+	return fence;
+}
+
+/**
+ * Why this thread must not send a base copy of a database, or undefined. A copy is complete by construction, so one
+ * iterated from a catalog holding none of the database's tables would arrive empty and marked complete; the peer
+ * reconnects instead, and the new connection binds the live catalog.
+ */
+export function copyNotHeldReason(
+	databaseName: string,
+	boundTables: Record<string, any> | undefined,
+	liveTables: Record<string, any> | undefined,
+	holdsNewDatabases: boolean,
+	storageExists: () => boolean
+): string | undefined {
+	const holdsTables = (catalog: Record<string, any> | undefined) =>
+		Object.values(catalog ?? {}).some((table: any) => table?.attributes);
+	if (databaseName === 'system' || holdsTables(boundTables)) return;
+	if (holdsNewDatabases) return 'this worker has not loaded the tables the clone restored';
+	// a loaded database that has no tables yet
+	if (boundTables && boundTables === liveTables) return;
+	if (!holdsTables(liveTables) && !storageExists()) return;
+	return boundTables
+		? 'this connection bound an earlier instance of the database'
+		: 'this connection opened before the database loaded here';
+}
+
+const copyRefusals = new Map<string, number>();
+const COPY_REFUSAL_WARN_AT = 10;
+
+/**
+ * The fence a copy from this node advertises: its own copy fence, raised to what its log prunes removed, since the
+ * receiver cannot serve history this node no longer holds. A bound it cannot read is taken as `now`, which covers
+ * every pruned key while clocks agree within the retention period (the clock limit the SSE reference states).
+ */
+export function advertisedCopyFence(ownFence: number, purgeBound: number | undefined, now: number): number {
+	return Math.max(ownFence, purgeBound ?? now);
+}
+
+/**
+ * The fence a copy from this node passes on, once any copy it holds with no fence is fenced. One it still cannot place
+ * (an unreadable row) is taken as no lower than anything it can read; a read failure never stops the copy.
+ */
+async function leaderCopyFence(dbisDB: DbisStore | undefined, rootStore: any): Promise<number> {
+	if (!dbisDB) return 0;
+	try {
+		await fenceUnfencedCopies(rootStore, Date.now());
+		const fence = readCopyFence(dbisDB);
+		if (Number.isFinite(fence)) return fence;
+	} catch {}
+	try {
+		return copyFenceAtLeast(dbisDB, Date.now());
+	} catch {
+		return Date.now();
+	}
+}
+
+const fencedRoots = new WeakSet<object>();
+/** Once per process and database: fences the copies a build that kept no fence applied, so their gap is refused. */
+function fenceEarlierCopiesOnce(rootStore: any): void {
+	if (!rootStore || fencedRoots.has(rootStore)) return;
+	fencedRoots.add(rootStore);
+	fenceUnfencedCopies(rootStore, Date.now()).catch((error) => {
+		fencedRoots.delete(rootStore);
+		logger.warn?.('could not fence the copies applied before copy fences were kept', error);
+	});
 }
 
 const HOLE_ROW = 'hole';
@@ -4499,7 +4893,8 @@ export function buildOriginCursorVector(
 	/** Called with each origin resumed floor-only (a level-2 row on a level-2 route), its start and generation. */
 	floorOnly?: (originId: number, start: number, generation: string) => void,
 	/** Highest copied record version per origin from an audit-less base copy; a floor at or below it must not resume floor-only. */
-	minFloorOnlyStart?: ReadonlyMap<number, number>
+	minFloorOnlyStart?: ReadonlyMap<number, number>,
+	ownId = 0
 ): Record<string, number> {
 	const cursorOf = (node: any, allowFloorOnly: boolean, member: boolean): number | undefined => {
 		const position = isValidFrameTxnLogKey(node?.originLogKey) ? node.originLogKey : undefined;
@@ -4526,14 +4921,14 @@ export function buildOriginCursorVector(
 	const cursors = new Map<string, number>();
 	const peerNodes = seqRows.get(peerId)?.nodes;
 	for (const node of Array.isArray(peerNodes) ? peerNodes : []) {
-		if (!node || typeof node !== 'object' || node.id === 0 || (admits && !admits(peerId, node.id))) continue;
+		if (!node || typeof node !== 'object' || node.id === ownId || (admits && !admits(peerId, node.id))) continue;
 		const name = nameForId(node.id);
 		if (name === undefined) continue;
 		const cursor = cursorOf(node, true, isMember(name));
 		if (cursor !== undefined) cursors.set(name, cursor);
 	}
 	for (const [id, row] of seqRows) {
-		if (id === peerId || id === 0 || (admits && !admits(id, id))) continue;
+		if (id === peerId || id === ownId || (admits && !admits(id, id))) continue;
 		const name = nameForId(id);
 		if (name === undefined || cursors.has(name) || isMember(name)) continue;
 		const ownNodes = Array.isArray(row.nodes) ? row.nodes : [];
@@ -4583,8 +4978,12 @@ export interface OwnOriginRecoveryRange {
 }
 
 // replication/DESIGN.md note 39: re-applying a held own write would log it again under a fresh local key
-export function isHeldOwnWrite(held: { version?: number; nodeId?: number } | undefined, version: number): boolean {
-	return held !== undefined && held.version === version && !held.nodeId;
+export function isHeldOwnWrite(
+	held: { version?: number; nodeId?: number } | undefined,
+	version: number,
+	ownId = 0
+): boolean {
+	return held !== undefined && held.version === version && (held.nodeId ?? 0) === ownId;
 }
 
 const ownMessageIdentity = (tableId: number, id: any, version: number) =>
@@ -5056,12 +5455,10 @@ type NodeSubscription = {
 let replicationSecureContext: tls.SecureContext & { caCount?: number; derivedFromContext?: tls.SecureContext };
 
 /**
- * Build the trusted-CA list for a replication TLS connection: the replication CA set (root CAs plus
- * every peer's hdb_nodes.ca, kept current by monitorNodeCAs) combined with the secure context's own
- * CAs. `nodeCA` explicitly adds a specific peer's CA — used for replicated operations
- * (replicateOperation → sendOperationToNode), which run on the main thread. monitorNodeCAs populates
- * replicationCertificateAuthorities only on the replication worker threads, so on the main thread that
- * set holds just the root CAs — it never contains peer CAs, hence the explicit per-peer CA here.
+ * Build the trusted-CA list for a replication TLS connection: the replication CA set (every hdb_nodes row's
+ * ca, plus the public root CAs unless replication.enableRootCAs is false, kept current on each dialing thread
+ * by monitorNodeCAs) combined with the secure context's own CAs, plus `nodeCA`, the target peer's own CA, for
+ * an operation dial (sendOperationToNode).
  */
 export function mergeReplicationCAs(availableCAs?: Iterable<string>, nodeCA?: string): string[] {
 	const cas = [...replicationCertificateAuthorities, ...(availableCAs ?? [])];
@@ -5073,6 +5470,8 @@ export async function createWebSocket(
 	url: string,
 	options: {
 		authorization?: string;
+		// a session on the target, which authenticates through the same HTTP fallback as `authorization`
+		cookie?: string;
 		rejectUnauthorized?: boolean;
 		serverName?: string;
 		nodeCA?: string;
@@ -5082,7 +5481,7 @@ export async function createWebSocket(
 		handshakeTimeout?: number;
 	}
 ): Promise<ReplicationWebSocket> {
-	const { authorization, rejectUnauthorized, nodeCA } = options || {};
+	const { authorization, cookie, rejectUnauthorized, nodeCA } = options || {};
 
 	const node_name = getThisNodeName();
 	let secureContext;
@@ -5117,6 +5516,9 @@ export async function createWebSocket(
 	if (authorization) {
 		headers.Authorization = authorization;
 	}
+	if (cookie) {
+		headers.Cookie = cookie;
+	}
 	const wsOptions: Record<string, any> = {
 		headers,
 		localAddress: node_name?.startsWith('127.0') ? node_name : undefined, // this is to make sure we use the correct network interface when doing our local loopback testing
@@ -5138,12 +5540,7 @@ export async function createWebSocket(
 		wsOptions.checkServerIdentity = (_host, cert) => tls.checkServerIdentity(checkHost, cert);
 	if (secureContext) {
 		if (nodeCA) {
-			// Replicated operations (replicateOperation → sendOperationToNode) run on the main thread.
-			// monitorNodeCAs populates replicationCertificateAuthorities only on the replication worker
-			// threads, so on the main thread it holds just the root CAs and never the peers' CAs. Trust
-			// this peer's specific CA (its hdb_nodes.ca) explicitly — the same per-node CA the worker
-			// subscription path trusts. Built fresh rather than reusing replicationSecureContext: the CA is
-			// per-target and this is a cold path (deploy/cert/add_node), not the hot subscription path.
+			// the CA is per-target, so the shared replicationSecureContext cannot carry it
 			wsOptions.secureContext = tls.createSecureContext({
 				...secureContext.options,
 				ca: mergeReplicationCAs(secureContext.options.availableCAs?.values(), nodeCA),
@@ -5170,6 +5567,63 @@ export async function createWebSocket(
 
 const INITIAL_RETRY_TIME = 500;
 const MAX_RETRY_TIME = 30_000;
+const AUTH_REJECTION_PERSISTENCE_MS = 30_000;
+const AUTH_RETRY_INITIAL_MS = 30_000;
+export const AUTH_RETRY_MAX_MS = 600_000;
+// Added to twice the next delay: the entry outlives one missed attempt, not a dialer that stopped.
+const AUTH_STATUS_GRACE_MS = 60_000;
+// 1008 alone cannot classify: it also carries internal faults and the dialer's own empty-subscription close.
+const POLICY_CLOSE_REASONS = [
+	/^Unauthorized\b/,
+	/^Node name mismatch/,
+	/^no hdb_nodes entry for /,
+	/^Access to database .* is not permitted/,
+	/^certificate not accepted/,
+];
+const TLS_TRUST_ERROR_CODES = new Set([
+	'UNABLE_TO_VERIFY_LEAF_SIGNATURE',
+	'UNABLE_TO_GET_ISSUER_CERT_LOCALLY',
+	'UNABLE_TO_GET_ISSUER_CERT',
+	'SELF_SIGNED_CERT_IN_CHAIN',
+	'DEPTH_ZERO_SELF_SIGNED_CERT',
+	'CERT_HAS_EXPIRED',
+	'CERT_NOT_YET_VALID',
+	'ERR_TLS_CERT_ALTNAME_INVALID',
+]);
+export function isAuthRejection(
+	closeCode: number | undefined,
+	reason: string | undefined,
+	socketErrorCode?: string
+): boolean {
+	if (socketErrorCode !== undefined && TLS_TRUST_ERROR_CODES.has(socketErrorCode)) return true;
+	return (
+		closeCode === 1008 && typeof reason === 'string' && POLICY_CLOSE_REASONS.some((pattern) => pattern.test(reason))
+	);
+}
+// The upgrade's authentication rejects with a 4xx when it refuses the peer's credentials; anything else is a fault
+// on this side, which must close with 1011 so the dialer keeps its transient schedule instead of pacing a refusal.
+export function authorizationFailureClose(error: unknown): [number, string] {
+	const statusCode = (error as { statusCode?: unknown } | null | undefined)?.statusCode;
+	return typeof statusCode === 'number' && statusCode >= 400 && statusCode < 500
+		? [1008, 'Unauthorized']
+		: [1011, 'Authorization failed'];
+}
+function describeTlsTrustError(url: string, error: NodeJS.ErrnoException): string {
+	if (error.code === 'SELF_SIGNED_CERT_IN_CHAIN')
+		return `this server does not have a certificate authority for the certificate provided by ${url} (${error.code})`;
+	if (error.code === 'UNABLE_TO_VERIFY_LEAF_SIGNATURE')
+		return `the certificate provided by ${url} is not trusted; this node needs to be added to the cluster, or a certificate authority needs to be added (${error.code})`;
+	return `the certificate provided by ${url} was refused: ${error.message} (${error.code})`;
+}
+type AuthRejection = {
+	key: string;
+	code: number;
+	reason: string;
+	count: number;
+	since: number;
+	reported: boolean;
+	clearedAt?: number;
+};
 const COPY_STALL_ATTEMPTS = 5;
 const COPY_FLUSH_RETRY_INITIAL_MS = 250;
 const COPY_FLUSH_RETRY_MAX_MS = 30_000;
@@ -5181,6 +5635,16 @@ export class NodeReplicationConnection extends EventEmitter implements PrivatePa
 	socket: ReplicationWebSocket;
 	startTime: number;
 	retryBackoff?: Backoff;
+	authBackoff?: Backoff;
+	authRejection?: AuthRejection;
+	pendingReconnect?: { cancel: () => void };
+	acceptanceTimer?: ReturnType<typeof setTimeout>;
+	// past the peer's own authorization re-probe budget, which starts after the subscription request
+	acceptanceDelayMs = AUTH_REJECTION_PERSISTENCE_MS + SEND_AUTH_REPROBE_BUDGET_MS;
+	closeRejected = false;
+	clearedRejection?: AuthRejection;
+	authBackoffEscalated = false;
+	now = Date.now;
 	creditedDurableSequence = 0;
 	sendFailed = false;
 	progressWhileSendFailed = false;
@@ -5224,6 +5688,10 @@ export class NodeReplicationConnection extends EventEmitter implements PrivatePa
 	configuredNodeName?: string;
 	// The subscription half of this connection's key; differs from `url` only for a proxied failover subscription.
 	subscriptionUrl?: string;
+	// The main thread's assignment this connection serves, set from the subscribe-to-node that placed it; a
+	// primary subscription's reports carry it so a retired owner's late report cannot speak for its
+	// replacement. A proxied failover subscription has none — those reports are not owner-fenced.
+	assignment?: number;
 	// Shared-memory connection-health buffer for this outbound (db, peer) link, stashed by replicateOverWS
 	// once resolved so close()/forceReconnect() can record DOWN/error without re-resolving auditStore (W1).
 	sharedStatus?: Float64Array;
@@ -5324,9 +5792,13 @@ export class NodeReplicationConnection extends EventEmitter implements PrivatePa
 		this.socket.on('open', () => {
 			this.socket._socket.unref();
 			// in normal startup, just use info, but adjust log level to warn if we were previously disconnected, because there was a warn message on the disconnect and we want to keep symmetry
-			logger[this.isConnected ? 'info' : 'warn']?.(
-				`Connected to ${this.url}${dial.path === PATH_PRIVATE ? ` at its private address ${dial.url}` : ''}, db: ${this.databaseName}`
-			);
+			const connected = `Connected to ${this.url}${dial.path === PATH_PRIVATE ? ` at its private address ${dial.url}` : ''}, db: ${this.databaseName}`;
+			if (this.authRejection?.reported)
+				logger.debug?.(
+					`${connected}; awaiting the peer's decision after ${this.authRejection.count} rejected attempt(s)`
+				);
+			else logger[this.isConnected ? 'info' : 'warn']?.(connected);
+			if (this.authRejection && this.socket === socket) this.armAcceptance(socket);
 			// Reset backoff on progress (onFrameSent / onDurableProgress), not here on open: a leg that reopens and
 			// immediately fails to send (an oversized frame throws and closes it) must keep escalating toward the
 			// 30 s cap instead of hot-looping at 500 ms and accumulating native TLS state (harper-pro#339).
@@ -5338,6 +5810,7 @@ export class NodeReplicationConnection extends EventEmitter implements PrivatePa
 					url: this.url,
 					threadId,
 					subscriptionUrl: this.subscriptionUrl,
+					assignment: this.assignment,
 					// This socket has learned nothing yet, so anything the main-thread entry still holds came
 					// from the socket this one replaces. Only the connect edge sets it; a reconcile
 					// up-correction replays the same path and must not blank a live socket's capabilities.
@@ -5387,24 +5860,20 @@ export class NodeReplicationConnection extends EventEmitter implements PrivatePa
 			}
 		});
 		let socketError: string | undefined;
+		let socketErrorCode: string | undefined;
 		this.socket.on('error', (error: NodeJS.ErrnoException & { isHandled?: boolean }) => {
 			socketError = error.message;
 			const privateFailure = dial.path === PATH_PRIVATE && !socket.peerIdentified;
 			if (privateFailure) this.abandonForPath(attemptSession);
 			sessionReject(error);
-			// reported once per outage, by the close
+			// reported once per outage, by the close; a private-path failure says nothing about the peer's policy
 			if (privateFailure) return;
-			if (error.code === 'SELF_SIGNED_CERT_IN_CHAIN') {
-				logger.warn?.(
-					`Can not connect to ${this.url}, this server does not have a certificate authority for the certificate provided by ${this.url}`
-				);
+			socketErrorCode = error.code;
+			if (TLS_TRUST_ERROR_CODES.has(error.code)) {
+				socketError = describeTlsTrustError(this.url, error);
 				error.isHandled = true;
 			} else if (error.code !== 'ECONNREFUSED') {
-				if (error.code === 'UNABLE_TO_VERIFY_LEAF_SIGNATURE')
-					logger.error?.(
-						`Can not connect to ${this.url}, the certificate provided by ${this.url} is not trusted, this node needs to be added to the cluster, or a certificate authority needs to be added`
-					);
-				else logger.error?.(`Error in connection to ${this.url} due to ${error.message}`);
+				logger.error?.(`Error in connection to ${this.url} due to ${error.message}`);
 			}
 		});
 		if (dial.path === PATH_PRIVATE) {
@@ -5437,7 +5906,13 @@ export class NodeReplicationConnection extends EventEmitter implements PrivatePa
 			// helper, which left the connection silently dead and required hdb_nodes churn to
 			// recover. Those now fall through to the retry path below.
 			const intentional = this.intentionallyUnsubscribed;
-			this.reportDisconnected(intentional, code ?? 0);
+			const reason = redactUrlCredentials(reasonBuffer?.toString() || socketError || '');
+			const authRejected = !intentional && isAuthRejection(code, reason, socketErrorCode);
+			if (!intentional) this.retries++;
+			if (authRejected) this.noteAuthRejection(code ?? 0, reason);
+			const rejectionWait = this.persistentRejection(authRejected) !== undefined;
+			this.closeRejected = authRejected;
+			this.reportDisconnected(intentional, code ?? 0, reason, rejectionWait);
 			this.removeAllListeners('subscriptions-updated');
 			this.removeAllListeners('exclusion-origins-updated');
 
@@ -5447,8 +5922,7 @@ export class NodeReplicationConnection extends EventEmitter implements PrivatePa
 				this.emit('finished');
 				return;
 			}
-			if (++this.retries % 20 === 1) {
-				const reason = reasonBuffer?.toString();
+			if (!authRejected && this.retries % 20 === 1) {
 				logger.warn?.(
 					`${session ? 'Disconnected from' : 'Failed to connect to'} ${this.url} (db: "${this.databaseName}"), due to ${
 						reason ? '"' + reason + '" ' : ''
@@ -5477,23 +5951,131 @@ export class NodeReplicationConnection extends EventEmitter implements PrivatePa
 			minMs: INITIAL_RETRY_TIME,
 			random: this.random,
 		});
-		const delay = this.retryBackoff.nextDelay();
+		const rejection = this.persistentRejection(this.closeRejected);
+		this.closeRejected = false;
+		const delay = rejection ? this.nextAuthRetryDelay() : this.retryBackoff.nextDelay();
 		if (delay === undefined) return;
 		const { holdMs, transition } = this.copyStall.noteClosed();
+		const wait = Math.max(delay, holdMs);
+		this.armReconnect(wait, holdMs, rejection ? delay : 0);
+		if (rejection) this.reportAuthRejection(rejection, wait);
+		this.reportStuckCopy(transition);
+	}
+	// A close that is not itself a rejection continues an episode only once that episode is reported: an old,
+	// unreported rejection must not turn a later outage into a slow, reported one.
+	persistentRejection(closeRejected = false): AuthRejection | undefined {
+		const rejection = this.authRejection;
+		return rejection &&
+			(closeRejected || rejection.reported) &&
+			this.now() - rejection.since >= AUTH_REJECTION_PERSISTENCE_MS
+			? rejection
+			: undefined;
+	}
+	nextAuthRetryDelay() {
+		this.authBackoff ??= createBackoff({
+			initialMs: AUTH_RETRY_INITIAL_MS,
+			maxMs: AUTH_RETRY_MAX_MS,
+			minMs: AUTH_RETRY_INITIAL_MS,
+			random: this.random,
+		});
+		return this.authBackoff.nextDelay();
+	}
+	// A copy hold that ends early must not let a rejected link redial before its own delay (floorMs) is up.
+	armReconnect(delayMs: number, holdMs = 0, floorMs = 0) {
+		this.pendingReconnect?.cancel();
+		const armedAt = this.now();
 		const reconnect = () => {
+			this.pendingReconnect = undefined;
 			stopWakeWatch?.();
 			this.connect();
 		};
-		const timer = this.setReconnectTimer(reconnect, Math.max(delay, holdMs)).unref();
+		const timer = this.setReconnectTimer(reconnect, delayMs).unref();
 		// A leg held while this node's owned copy runs has been waiting for it to finish, and may have minutes left.
 		const stopWakeWatch = holdMs
 			? onShardingRecoveryChange((database) => {
 					if (database !== this.databaseName) return;
 					clearTimeout(timer);
-					reconnect();
+					const remaining = armedAt + floorMs - this.now();
+					if (remaining > 0) this.armReconnect(remaining);
+					else reconnect();
 				})
 			: undefined;
-		this.reportStuckCopy(transition);
+		this.pendingReconnect = {
+			cancel: () => {
+				clearTimeout(timer);
+				stopWakeWatch?.();
+				this.pendingReconnect = undefined;
+			},
+		};
+	}
+	// A rejection returning within the slow cap of an acceptance continues that episode: the peer's authorization
+	// watch can refuse after its setup ack, and a fresh episode would restart the 30 s grace every time.
+	revivedRejection(): AuthRejection | undefined {
+		const cleared = this.clearedRejection;
+		this.clearedRejection = undefined;
+		return cleared?.clearedAt !== undefined && this.now() - cleared.clearedAt < AUTH_RETRY_MAX_MS ? cleared : undefined;
+	}
+	noteAuthRejection(code: number, reason: string) {
+		const previous = this.authRejection ?? this.revivedRejection();
+		if (!previous) this.resetAuthBackoff();
+		this.authRejection = {
+			key: previous?.key ?? this.authStatusKey(),
+			code,
+			reason,
+			count: (previous?.count ?? 0) + 1,
+			since: previous?.since ?? this.now(),
+			reported: previous?.reported ?? false,
+		};
+	}
+	peerLabel() {
+		// the dialed peer: subscribeToNode sets nodeName to the origin a proxied failover link relays for
+		return this.configuredNodeName ?? this.nodeName ?? redactUrlCredentials(this.url);
+	}
+	authStatusKey() {
+		// a database name may contain '.' but never '/'; '@' would read as a thread label in the status collection
+		return `replication.connection.${this.peerLabel().replaceAll('@', '_')}/${this.databaseName}`;
+	}
+	reportAuthRejection(rejection: AuthRejection, waitMs: number) {
+		const { code, reason, count, since } = rejection;
+		const message = `Replication to ${this.peerLabel()} (${redactUrlCredentials(this.url)}, db: "${this.databaseName}") rejected ${count} time${count === 1 ? '' : 's'} since ${new Date(since).toISOString()}: code ${code}${reason ? ` "${reason}"` : ''}; next attempt in ${Math.round(waitMs / 1000)}s`;
+		// A retrieval connection is never unsubscribed, so an entry it raised could never resolve, and it would share
+		// the subscription link's key.
+		if (this.nodeSubscriptions === undefined) {
+			logger.warn?.(message);
+			return;
+		}
+		rejection.reported = true;
+		const expires = Math.ceil((waitMs * 2 + AUTH_STATUS_GRACE_MS) / 1000);
+		(logger.status?.({ problem: rejection.key, expires }) ?? harperLogger).error(message);
+	}
+	// A session that merely stayed open can still be refused, so only durable progress restarts the schedule.
+	clearAuthRejection(how: 'accepted' | 'open' | 'unsubscribed') {
+		const rejection = this.authRejection;
+		if (!rejection) return;
+		this.authRejection = undefined;
+		// an unreported episode that real progress cleared was formation noise, not a refusal worth resuming
+		this.clearedRejection = rejection.reported || how === 'open' ? { ...rejection, clearedAt: this.now() } : undefined;
+		if (how === 'open') this.authBackoffEscalated = true;
+		else this.resetAuthBackoff();
+		if (!rejection.reported) return;
+		const status = logger.status?.({ resolves: rejection.key });
+		if (how === 'unsubscribed') return;
+		(status ?? harperLogger).warn(
+			`Replication to ${this.peerLabel()} (db: "${this.databaseName}") accepted again after ${rejection.count} rejected attempt${rejection.count === 1 ? '' : 's'}`
+		);
+	}
+	resetAuthBackoff() {
+		this.authBackoffEscalated = false;
+		this.authBackoff?.reset();
+	}
+	armAcceptance(socket: ReplicationWebSocket) {
+		clearTimeout(this.acceptanceTimer);
+		this.acceptanceTimer = setTimeout(() => {
+			if (this.socket !== socket || socket.readyState !== WebSocket.OPEN || !this.authRejection) return;
+			// an empty subscription gives the peer nothing to accept
+			if (this.nodeSubscriptions?.length !== 0) this.clearAuthRejection('open');
+		}, this.acceptanceDelayMs);
+		this.acceptanceTimer.unref?.();
 	}
 	reportStuckCopy(transition: StuckCopyTransition | undefined) {
 		if (!transition) return;
@@ -5542,6 +6124,11 @@ export class NodeReplicationConnection extends EventEmitter implements PrivatePa
 	onDurableProgress(sequence: number) {
 		if (!(sequence > this.creditedDurableSequence) || !isValidReplicationClock(sequence)) return;
 		this.creditedDurableSequence = sequence;
+		if (this.authRejection) this.clearAuthRejection('accepted');
+		else if (this.authBackoffEscalated) {
+			this.resetAuthBackoff();
+			if (!this.clearedRejection?.reported) this.clearedRejection = undefined;
+		}
 		this.reportStuckCopy(this.copyStall.noteDurableProgress());
 		if (this.sendFailed) this.progressWhileSendFailed = true;
 		else this.resetRetryBackoff();
@@ -5580,24 +6167,39 @@ export class NodeReplicationConnection extends EventEmitter implements PrivatePa
 			deferSubscribeUntilSessionForTest(this, nodeSubscriptions, replicateTablesByDefault)
 		)
 			return;
+		const restored = this.nodeSubscriptions?.length === 0 && nodeSubscriptions?.length > 0;
 		this.nodeSubscriptions = nodeSubscriptions;
 		this.replicateTablesByDefault = replicateTablesByDefault;
 		this.emit('subscriptions-updated', nodeSubscriptions);
+		// the peer judges the restored request afresh, so it gets the full acceptance window from now
+		if (restored && this.authRejection && this.socket?.readyState === WebSocket.OPEN) this.armAcceptance(this.socket);
+	}
+	describeDisconnect(finished: boolean, closeCode?: number, closeReason?: string, rejectionWait = false) {
+		const report: {
+			name?: string;
+			database: string;
+			url: string;
+			finished: boolean;
+			closeCode?: number;
+			closeReason?: string;
+			rejected?: boolean;
+			assignment?: number;
+		} = { name: this.nodeName, database: this.databaseName, url: this.url, finished, assignment: this.assignment };
+		if (closeCode !== undefined) report.closeCode = closeCode;
+		if (closeReason) report.closeReason = closeReason;
+		if (rejectionWait) report.rejected = true;
+		return report;
 	}
 	// Every isConnected true -> false transition goes through here: the main thread's failover and wedge
 	// reconcile only learn of a down link from this report. The shared-memory DOWN stamp covers a disconnect
 	// message that is never processed (W1 / harper-pro#431). 0 is a failure with no close code; forceReconnect
 	// passes none because the socket it tears down has not closed.
-	reportDisconnected(finished: boolean, closeCode?: number) {
-		if (!this.isConnected) return;
-		if (this.nodeSubscriptions) {
-			disconnectedFromNode({
-				name: this.nodeName,
-				database: this.databaseName,
-				url: this.url,
-				finished,
-			});
-		}
+	reportDisconnected(finished: boolean, closeCode?: number, closeReason?: string, rejectionWait = false) {
+		// A link in a rejection wait reports every attempt, reopened or not: the main thread then holds its latest
+		// reason and close time, which is what keeps the wedge reconcile off it.
+		if (!this.isConnected && !rejectionWait) return;
+		if (this.nodeSubscriptions)
+			disconnectedFromNode(this.describeDisconnect(finished, closeCode, closeReason, rejectionWait));
 		this.isConnected = false;
 		if (this.sharedStatus && this.nodeSubscriptions !== undefined) {
 			this.sharedStatus[CONNECTION_STATE_POSITION] = CONNECTION_STATE_DOWN;
@@ -5610,11 +6212,14 @@ export class NodeReplicationConnection extends EventEmitter implements PrivatePa
 	}
 	unsubscribe() {
 		this.intentionallyUnsubscribed = true;
+		this.clearAuthRejection('unsubscribed');
+		this.pendingReconnect?.cancel();
+		clearTimeout(this.acceptanceTimer);
 		privatePaths.forget(this.dial?.pathKey, this);
 		// No later attempt will settle readers still waiting for a session. An open session is already settled,
 		// and its close handler still needs isConnected to report the disconnect.
 		if (!this.liveSession) {
-			this.reportDisconnected(true, 1008);
+			this.reportDisconnected(true, 1008, 'No longer subscribed');
 			this.sessionReject?.(new Error(`Replication connection to ${this.url} was unsubscribed`));
 		}
 		this.socket?.close(1008, 'No longer subscribed');
@@ -5839,6 +6444,23 @@ function configuredPeerIdentity(
 const isErrorStatus = (status: unknown): status is number =>
 	Number.isInteger(status) && (status as number) >= 400 && (status as number) <= 599;
 
+const peerAnswerStatuses = new WeakMap<Error, number>();
+
+/** A local failure can carry a `statusCode` too, so only a status decoded from a peer's answer is returned. */
+export function peerAnswerStatus(error: unknown): number | undefined {
+	return peerAnswerStatuses.get(error as Error);
+}
+
+// Earlier versions send and read the session's `requestId` inside the body, so it is taken off here, not moved.
+function takeRequestId(frame: any): unknown {
+	if (frame === null || typeof frame !== 'object') return undefined;
+	const requestId = frame.requestId;
+	delete frame.requestId;
+	return requestId;
+}
+
+const encodeOperationResponse = (answer: unknown) => encode([OPERATION_RESPONSE, answer]);
+
 function operationErrorAnswer(requestId: unknown, error: unknown) {
 	const text = errorToString(error);
 	// the requester reads an answer without error text as a success
@@ -5857,12 +6479,13 @@ function operationErrorAnswer(requestId: unknown, error: unknown) {
  * The operations API reports `statusCode` as the HTTP status, so only an error status is taken from a peer. A peer
  * from before answers carried one names a refusal by its class alone, and 400 is that class's default.
  */
-function operationAnswerError(answer: { error: unknown; statusCode?: unknown }) {
+export function operationAnswerError(answer: { error: unknown; statusCode?: unknown }) {
 	// text a peer did not send must not name an error class, which callers match on
 	const text = typeof answer.error === 'string' ? answer.error : 'The peer answered with an error that is not text';
 	const error: Error & { statusCode?: number } = new Error(text);
 	if (isErrorStatus(answer.statusCode)) error.statusCode = answer.statusCode;
 	else if (/^ClientError\b/.test(text)) error.statusCode = 400;
+	if (error.statusCode !== undefined) peerAnswerStatuses.set(error, error.statusCode);
 	return error;
 }
 
@@ -6852,6 +7475,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 	const txnStream = {};
 	// true while a frame's records are queued without its end_txn; an end_txn queued meanwhile would close it
 	let frameOpen = false;
+	let frameSettle: (() => void) | undefined;
 	let drainEndTxnDeferred = false;
 	let sendPingInterval, lastPingTime;
 	let receiveWatchdog: { reset: () => void; stop: () => void } | undefined;
@@ -7993,6 +8617,8 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 	let copyWasResumed = false;
 	let copyResumedWithWidening = false;
 	let requestIsCopy = false;
+	/** The peer's id when the latest request asked it, with no position for it, to answer from its log. */
+	let logAnswerAskedOf: number | undefined;
 	const holesByPass = new Map<
 		string,
 		{ revision: number; origins: Set<number>; lossKey: number; slot?: (string | number)[] }
@@ -8033,6 +8659,9 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 	 * that pass's settle, so one copied into this row would outlive it.
 	 */
 	const passReservedBounds = new Map<number, number>();
+	/** The copy fence this pass must commit before it applies a row, and the highest one it has committed. */
+	let passFence = 0;
+	let committedFence = 0;
 	/** What is committed in a `[copyBound, *]` row; a copied row above it waits for `persistCopyBounds`. */
 	const committedCopyBounds = new Map<number, number>();
 	/** The exact highest version this pass copied per origin, carried in the copy cursor across a resume. */
@@ -8044,12 +8673,34 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 	let copyPassToken = '';
 	let committedPass: string | undefined;
 	let settledPass: string | undefined;
+	/**
+	 * The lock a node taking a snapshot for a joining node reads to tell this pass from a dead one, released once no
+	 * row of the pass can still commit. It finds the pass by its reservation row, so the pass writes one before any
+	 * row of it commits.
+	 */
+	let copyPassHold: CopyPassHold | undefined;
+	let copyPassHoldRequired = false;
+	let passOwnReservationWritten = true;
+	function takeCopyPassHold(pass: string): CopyPassHold | undefined {
+		const stores = getDatabaseStores();
+		const rootStore = (auditStore ?? stores.auditStore)?.rootStore ?? (stores.dbisDB as any)?.rootStore;
+		const lockKey = copyPassLockKey(pass);
+		if (typeof rootStore?.tryLock !== 'function' || !rootStore.tryLock(lockKey)) return undefined;
+		return { pass, lockKey, rootStore, inFlight: 0, ended: false, released: false };
+	}
+	function endCopyPassHold(hold: CopyPassHold | undefined): void {
+		if (!hold || hold.ended) return;
+		hold.ended = true;
+		releaseIdleCopyPassHold(hold);
+	}
+	ws.once('close', () => endCopyPassHold(copyPassHold));
 	let lastCopyBoundLoadEpoch = -1;
 	let copyBoundPersist: Promise<boolean> | undefined;
 	let lastCopyBoundWarnAt = 0;
 	function loadPersistedCopyBounds(cursor?: DbisCursor): void {
 		if (!supportsCheckpointFloors()) return;
 		const { dbisDB } = getDatabaseStores();
+		fenceEarlierCopiesOnce((auditStore ?? getDatabaseStores().auditStore)?.rootStore);
 		// a reservation counts as committed only for its own pass, which a later settle may drop
 		if (committedPass !== copyPassToken) {
 			committedCopyBounds.clear();
@@ -8083,6 +8734,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 		return copyFromNodeId ?? (remoteNodeName && store ? getIdOfRemoteNode(remoteNodeName, store) : undefined) ?? 0;
 	}
 	const copyBoundsCommitted = () => {
+		if (!passOwnReservationWritten || !(committedFence >= passFence)) return false;
 		for (const [originId, bound] of passReservedBounds) {
 			if (!(committedCopyBounds.get(originId)! >= bound)) return false;
 		}
@@ -8091,13 +8743,27 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 	/**
 	 * A copy-applied row's frame key is below the copy start, so reserving the start for every known origin covers the
 	 * pass with one commit, the origins it carries no rows for included. A row no committed bound covers waits for it.
+	 * A node joining by snapshot in this process leaves its own id out: its join was refused unless the source held no
+	 * row of its name, so a row of its origin that a copy brings is one of its own writes, which its log holds. After a
+	 * restart, or once a write skips its log, it reserves as any node does.
 	 */
-	function reserveCopyStartBounds(copyStart: number): void {
+	function reserveCopyStartBounds(copyStart: number, fence: number): void {
 		if (!(copyStart > 0)) return;
+		if (fence > passFence) passFence = fence;
 		const store = auditStore ?? getDatabaseStores().auditStore;
 		const ids = [0, ...Object.values(store ? exportIdMapping(store) : {})];
+		let joined: ReturnType<typeof readSnapshotJoin>;
+		try {
+			joined = store && readSnapshotJoin(store);
+		} catch {
+			// an unreadable stamp leaves every origin reserved, as for a node that never joined
+		}
+		const joinedHere =
+			joined?.node === getThisNodeName() &&
+			(ownLogProvenWhole(store.rootStore) || (cloneMayProveJoinedDatabases() && !ownLogRevoked(store.rootStore)));
+		const ownId = joinedHere ? getThisNodeId(store) : undefined;
 		for (const originId of ids) {
-			if (typeof originId !== 'number') continue;
+			if (typeof originId !== 'number' || originId === ownId) continue;
 			if (!(passReservedBounds.get(originId)! >= copyStart)) passReservedBounds.set(originId, copyStart);
 			if (!(maxCopiedVersionByOrigin.get(originId)! >= copyStart)) {
 				maxCopiedVersionByOrigin.set(originId, copyStart);
@@ -8123,17 +8789,26 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 				while (!copyBoundsCommitted()) {
 					if (connectionSuperseded() || wsClosed) return false;
 					const reserved = new Map(passReservedBounds);
+					const fence = passFence;
 					const pass = copyPassToken;
 					if (!dbisDB) return false;
+					// a reservation with no lock reads as a dead pass, so the pass writes none until it holds its lock
+					if (copyPassHoldRequired && copyPassHold?.pass !== pass) {
+						copyPassHold = takeCopyPassHold(pass);
+						if (!copyPassHold) return false;
+					}
 					const advanced = await persistMergedCopyBounds(
 						dbisDB,
 						reserved,
 						peerId,
 						store?.rootStore ?? (dbisDB as any).rootStore,
-						pass
+						pass,
+						fence > 0 ? fence : undefined
 					);
 					if (advanced) logger.debug?.(connectionId, 'committed copy bounds for', databaseName, reserved);
-					if (pass !== copyPassToken) continue;
+					if (pass !== copyPassToken || connectionSuperseded() || wsClosed) continue;
+					passOwnReservationWritten = true;
+					if (fence > committedFence) committedFence = fence;
 					loadPersistedCopyBounds();
 					for (const [originId, bound] of reserved) {
 						if (!(committedCopyBounds.get(originId)! >= bound)) committedCopyBounds.set(originId, bound);
@@ -8185,6 +8860,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 			const rootStore = store?.rootStore ?? (dbisDB as any)?.rootStore;
 			await settleCopyBounds(dbisDB, copiedVersionByOrigin, peerId, rootStore, pass);
 			settledPass = pass;
+			if (copyPassHold?.pass === pass) endCopyPassHold(copyPassHold);
 			if (copyPassToken === pass) {
 				committedCopyBounds.clear();
 				lastCopyBoundLoadEpoch = -1;
@@ -8214,6 +8890,8 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 		}
 	}
 	let currentCopyPass: CopyPassState | undefined;
+	/** The latest copy pass on this connection, when the sender anchored it on its own log. */
+	let anchoredCopyPass: CopyPassState | undefined;
 	function tryRestoreCopyPass(pass: CopyPassState | undefined, eventForImmediateTake?: any, deferFlush = false): void {
 		// the marks are shared with a replacement connection, whose own pass owns them now
 		if (connectionSuperseded()) return;
@@ -8407,6 +9085,14 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 	// already-applied tail and we drop its entry so nothing newer is ever treated as a duplicate.
 	// Keyed by the *local* node id (matching `event.nodeId` = remoteShortIdToLocalId.get(...)).
 	const leadingDupCursorByNode: Map<number, number> = new Map();
+	const ownNodeIds = new WeakMap<object, number>();
+	function ownNodeIdOf(store: any): number {
+		// a legacy root with no audit path leaves a table without a store
+		if (!store) return getThisNodeId(store);
+		let ownNodeId = ownNodeIds.get(store);
+		if (ownNodeId === undefined) ownNodeIds.set(store, (ownNodeId = getThisNodeId(store)));
+		return ownNodeId;
+	}
 
 	/**
 	 * Decide whether an incoming record is a *provably-already-applied* leading duplicate that can be
@@ -8603,7 +9289,8 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 	function checkAuthorization(): boolean {
 		authorizationFinished = true;
 		if (!authorization) {
-			logger.error?.(connectionId, 'No authorization provided');
+			// already logged and closed by the upgrade handler
+			if (ws.readyState === WebSocket.OPEN) logger.error?.(connectionId, 'No authorization provided');
 			// don't send disconnect because we want the client to potentially retry
 			close(1008, 'Unauthorized');
 			return false;
@@ -8666,7 +9353,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 					authorizationFinished = true;
 					logger.error?.(connectionId, 'Authorization failed', error);
 					// don't send disconnect because we want the client to potentially retry
-					close(1008, 'Unauthorized');
+					close(...authorizationFailureClose(error));
 					return;
 				}
 				if (!checkAuthorization()) return;
@@ -8912,6 +9599,15 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 									refuseDeadDefinition(newDatabaseName, tableDefinition, 'DB_SCHEMA');
 									continue;
 								}
+								if (newDatabaseName !== 'system' && !databases[newDatabaseName] && cloneHoldsNewDatabases()) {
+									logger.info?.(
+										connectionId,
+										'Not creating database',
+										newDatabaseName,
+										'until this clone has decided on its snapshot'
+									);
+									continue;
+								}
 								try {
 									if (databaseName === 'system') {
 										// the system connection allows us to create new databases (which wouldn't otherwise have an existing connection)
@@ -8975,13 +9671,14 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 					case DISCONNECT:
 						close();
 						break;
-					case OPERATION_REQUEST:
+					case OPERATION_REQUEST: {
+						const requestId = takeRequestId(data);
 						try {
 							if (data?.operation === SHARDING_BOOTSTRAP_OPERATION) {
 								receiveShardingBootstrap(data, authorization)
 									.then(
-										(response) => answerOperation(data, { ...response, requestId: data.requestId }),
-										(error) => answerOperationError(data, error)
+										(response) => answerOperation(data, { ...response, requestId }),
+										(error) => answerOperationError(data, requestId, error)
 									)
 									.catch((error) => logger.warn?.('Could not answer private sharding bootstrap request', error));
 								break;
@@ -9003,30 +9700,32 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 										logger.debug?.('Requested request from finished', remoteNodeName, response);
 										// Drain streaming responses (e.g. get_analytics) into a concrete value so this
 										// single replication message can be encoded — see materializeOperationResponse.
-										response = await materializeOperationResponse(response);
-										response.requestId = data.requestId;
-										answerOperation(data, response);
+										answerOperationResult(data, requestId, await materializeOperationResponse(response));
 									} catch (error) {
 										logger.debug?.('Failed encoding operation response for', remoteNodeName, error);
-										answerOperationError(data, error);
+										answerOperationError(data, requestId, error);
 									}
 								},
 								(error) => {
 									logger.debug?.('Failed requested operation from', remoteNodeName, error);
-									answerOperationError(data, error);
+									answerOperationError(data, requestId, error);
 								}
 							);
 						} catch (error) {
-							answerOperationError(data, error);
+							answerOperationError(data, requestId, error);
 						}
 						break;
+					}
 					case OPERATION_RESPONSE: {
-						const pending = awaitingResponse.get(data.requestId);
+						const requestId = takeRequestId(data);
+						const pending = awaitingResponse.get(requestId);
 						logger.debug?.('Received completed operation request', remoteNodeName, data);
 						if (!pending) break;
-						if (data.error) pending.reject(operationAnswerError(data));
+						// Read before the entry is retired: if the answer throws here, the closing socket still rejects it.
+						const refusal = data.error ? operationAnswerError(data) : undefined;
+						awaitingResponse.delete(requestId);
+						if (refusal) pending.reject(refusal);
 						else pending.resolve(data);
-						awaitingResponse.delete(data.requestId);
 						break;
 					}
 					case TABLE_FIXED_STRUCTURE:
@@ -9217,6 +9916,11 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 						copyModeStartTime = data; // copyStartTime anchor chosen by the leader
 						copyPassToken = `${data}:${randomUUID()}`;
 						passReservedBounds.clear();
+						endCopyPassHold(copyPassHold);
+						copyPassHoldRequired = copyApplyActive() && supportsCheckpointFloors();
+						copyPassHold = copyPassHoldRequired ? takeCopyPassHold(copyPassToken) : undefined;
+						passOwnReservationWritten = !copyPassHoldRequired;
+						passFence = committedFence = 0;
 						const copyMarkOrigins = new Map<number, string | undefined>();
 						// only an engine that can certify a checkpoint has a route history to mark partial; a sharding
 						// projection publishes no route state (its end_txn carries no remote ids), so there is nothing to mark
@@ -9273,13 +9977,39 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 						copyModeOrderVersion = message[2];
 						copyOriginAnchors = !projectionCopy && recordsOriginCursors() ? parseOriginKeyMap(message[3]) : undefined;
 						copyFromNodeId = getIdOfRemoteNode(remoteNodeName, auditStore);
+						const anchoredGeneration = message[4]?.anchoredGeneration;
+						anchoredCopyPass = undefined;
+						// only a grant after a clean scan of the tail (ROUTE_WHOLE) makes it a mark
+						if (
+							currentCopyPass &&
+							typeof anchoredGeneration === 'string' &&
+							!projectionCopy &&
+							copyFromNodeId !== undefined &&
+							currentCopyPass.routeId === copyFromNodeId
+						) {
+							currentCopyPass.wholeOwnGeneration = anchoredGeneration;
+							anchoredCopyPass = currentCopyPass;
+						}
 						noteCopyStall((tracker) =>
 							tracker.noteCopyStart(
 								copyStartKey(readDbisCursorSync(getDatabaseStores().dbisDB, 'copyCursor', copyFromNodeId), encode)
 							)
 						);
 						loadPersistedCopyBounds();
-						if (copyApplyActive() && supportsCheckpointFloors()) reserveCopyStartBounds(copyModeStartTime);
+						if (copyApplyActive() && supportsCheckpointFloors()) {
+							reserveCopyStartBounds(
+								copyModeStartTime,
+								copyFenceFor(copyModeStartTime, copyOriginAnchors, message[4]?.copyFence, Date.now())
+							);
+							// a copy that applies no row still skipped the log below its start
+							if (!(await persistCopyBounds()) || wsClosed || connectionSuperseded()) {
+								if (!connectionSuperseded()) {
+									wsClosed = true;
+									ws.close(1011, 'Copy fence persistence failed');
+								}
+								return;
+							}
+						}
 						if (
 							copyStartHoldDatabaseForTest &&
 							copyStartHoldDatabaseForTest === databaseName &&
@@ -9350,6 +10080,48 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 							databaseName ? `(db: "${databaseName}")` : '',
 							new Date(copyModeStartTime)
 						);
+						break;
+					}
+					case LOG_ANSWER: {
+						// the sender replays its whole log, so this route holds its history from the first entry; a
+						// copy that starts later replaces this mark (COPY_START marks partial history)
+						const peerId = logAnswerAskedOf;
+						if (peerId === undefined || inCopyMode || !isValidFrameTxnLogKey(data)) break;
+						const generation = typeof message[2] === 'string' ? message[2] : undefined;
+						logAnswerAskedOf = undefined;
+						if (partialMarked.has(peerId) || pendingRouteState.hasPendingPartialHistory(peerId)) break;
+						pendingRouteState.certifiedFrom(peerId, 0, generation, true);
+						optimisticCertifiedOrigins.set(peerId, { start: 0, generation });
+						// held only in memory until written, and the joiner's first restart drops this connection
+						flushRouteState();
+						break;
+					}
+					case ROUTE_WHOLE: {
+						const generation = typeof data === 'string' ? data : false;
+						const pass = anchoredCopyPass;
+						if (generation === false) {
+							if (pass) pass.tailProven = false;
+							const routeId = routeRowId();
+							if (routeId !== undefined) {
+								pendingRouteState.copiedWhole(routeId, false);
+								flushRouteState();
+							}
+							break;
+						}
+						if (!pass || pass.wholeOwnGeneration !== generation || pass.tailProven === false) {
+							logger.debug?.(
+								connectionId,
+								`ignoring a whole-route mark from ${remoteNodeName}: no matching anchored copy`
+							);
+							break;
+						}
+						pass.tailProven = generation;
+						logger.debug?.(connectionId, `${remoteNodeName} proved its copy whole`, pass.restored);
+						// a pass not yet restored grants it when it is (restoreCompletedCopyPass)
+						if (pass.restored && pass.routeId !== undefined && !connectionSuperseded()) {
+							pendingRouteState.copiedWhole(pass.routeId, generation);
+							flushRouteState();
+						}
 						break;
 					}
 					case OWN_ORIGIN_SENT: {
@@ -9769,7 +10541,10 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 									nodeId: entry.nodeId,
 									// the writer by name: the reader's retrieval socket has no map for this node's ids, and an
 									// id this node cannot name is left unnamed rather than claimed
-									originNode: entry.nodeId ? getNodeNameForId(table.auditStore, entry.nodeId, true) : server.hostname,
+									originNode:
+										(entry.nodeId ?? 0) === ownNodeIdOf(table.auditStore)
+											? server.hostname
+											: getNodeNameForId(table.auditStore, entry.nodeId ?? 0, true),
 									user: entry.user,
 								};
 								// every uncertified answer encodes as before
@@ -9909,6 +10684,16 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 						// `missing` whenever the first entry's key differs from the cursor — which is the ordinary,
 						// healthy case for a plain resume. Only a log we actually asked to resume past can fail closed.
 						let boundaryLogName: string | undefined;
+						// Until a drained pass proves a floor, `ownLogRange` reads this node's log past the receiver's anchor
+						// in append order with no key filter, and the other logs' range excludes it (harper-pro#1454).
+						let ownLogAnchor: number | undefined;
+						let ownLogFromStart = false;
+						let ownLogRange: any;
+						let ownLogRangeFailed = false;
+						let ownLogMaxKeySent = 0;
+						// an own-log range stopped at a corrupt frame, reported and recovered like the main range
+						let ownLogCorruptRange: any;
+						const ownLogSlice = { drained: true };
 						let subscribedNodeIds: Array<boolean | { startTime: number; endTime?: number }> | undefined; // map of node IDs to their subscription time ranges
 						// `liveStartByLog` is the live incremental range's own map, so an `includeNodes` update reaches the range
 						let originFloors: Map<string, number> | undefined;
@@ -10123,15 +10908,51 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 								return { table };
 							}
 						};
+						const liveTableSet = (included: (table: any) => unknown) => {
+							const live = getDatabases()[databaseName] ?? {};
+							return Object.keys(live)
+								.filter((name) => included(live[name]))
+								.sort()
+								.join('\0');
+						};
+						const sentTableSet = () => liveTableSet(tableToTableEntry);
+						const replicatingTableSet = () =>
+							liveTableSet((table) => table && tableReplicates(liveDeclaration(table, table.tableName)));
 						const sourceReadiness =
 							receiverLayout && !restrictedSendingOrigins
 								? shardingNativeRoots(databaseName).map(({ root }) => shardingBaselineState(root, databaseName))
 								: [];
 						const sourceNotReady = (word: Int32Array) => Atomics.load(word, 0) !== 1;
-						const currentTransaction = { txnLogKey: 0 };
+						// `open`: origins whose part of the queued transaction has had no closing entry read, sent or filtered out
+						const currentTransaction = { txnLogKey: 0, open: new Set<number>() };
+						const trackOpenTransaction = (auditRecord) => {
+							if (auditRecord.endTxn === true) currentTransaction.open.delete(auditRecord.nodeId);
+							else currentTransaction.open.add(auditRecord.nodeId);
+						};
 						let tableById;
 						let currentSequenceId = Infinity; // the last sequence number in the audit log that we have processed, set this with a finite number from the subscriptions
 						let sentSequenceId; // the last sequence number we have sent
+						// The queued frame holds part of a transaction a corrupt frame cut short: sent, the peer would commit half
+						// a source transaction and its cursor would pass the rest, so the whole frame is withheld. A frame whose
+						// every origin read its closing entry is whole, even when another log's cut transaction shares its key.
+						const dropTransactionCutByCorruptFrame = (stoppedRange?: any): boolean => {
+							const key = currentTransaction.txnLogKey;
+							if (
+								currentTransaction.open.size === 0 ||
+								(!cutByCorruptFrame(auditLogIterable, key) &&
+									!cutByCorruptFrame(ownLogRange, key) &&
+									!cutByCorruptFrame(ownLogCorruptRange, key) &&
+									!cutByCorruptFrame(stoppedRange, key))
+							)
+								return false;
+							logger.warn?.(
+								connectionId,
+								`Withholding transaction ${key} from ${remoteNodeName} on ${databaseName}: a corrupt transaction-log frame cut it short`
+							);
+							frame.position = frame.encodingStart;
+							currentTransaction.txnLogKey = 0;
+							return true;
+						};
 						const sendAuditRecord = (
 							auditRecord,
 							cursor,
@@ -10140,8 +10961,9 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 						) => {
 							if (closed || wsClosed) return;
 							if (sourceReadiness.some(sourceNotReady)) throw new Error('Sharding source completeness was revoked');
+							if (auditRecord.txnLogKey === currentTransaction.txnLogKey) trackOpenTransaction(auditRecord);
 							if (auditRecord.type === 'end_txn') {
-								if (currentTransaction.txnLogKey) {
+								if (currentTransaction.txnLogKey && !dropTransactionCutByCorruptFrame()) {
 									if (frame.encodingBuffer[frame.encodingStart] !== 66) {
 										logger.error?.(
 											new Error('Invalid encoding of message to'),
@@ -10396,9 +11218,16 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 							if (!invalidationEntry && encodeCopy) auditRecord.encoded = encodeCopy();
 							const typedStructs = encoder.typedStructs;
 							const structures = encoder.structures;
-							if (typedStructs?.length != tableEntry.typed_length || structures.length != tableEntry.structure_length) {
+							// A table stamped since its structure went out (an upgraded node's unstamped generation, judged newer than
+							// a drop) is sent again: the peer refused the unstamped one and skips its records until it sees the stamp.
+							if (
+								typedStructs?.length != tableEntry.typed_length ||
+								structures.length != tableEntry.structure_length ||
+								table.createdTime !== tableEntry.createdTime
+							) {
 								tableEntry.typed_length = typedStructs?.length;
 								tableEntry.structure_length = structures.length;
+								tableEntry.createdTime = table.createdTime;
 								// the structure used for encoding records has changed, so we need to send the new structure
 								logger.debug?.(connectionId, 'send table struct', tableEntry.typed_length, tableEntry.structure_length);
 								if (!tableEntry.sentName) {
@@ -10429,7 +11258,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 							}
 							if (currentTransaction.txnLogKey !== txnLogKey) {
 								// send the queued transaction
-								if (currentTransaction.txnLogKey) {
+								if (currentTransaction.txnLogKey && !dropTransactionCutByCorruptFrame()) {
 									if (DEBUG_MODE)
 										logger.trace?.(connectionId, 'new txn log key, sending queued txn', currentTransaction.txnLogKey);
 									if (frame.encodingBuffer[frame.encodingStart] !== 66) {
@@ -10438,6 +11267,8 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 									sendQueuedData();
 								}
 								currentTransaction.txnLogKey = txnLogKey;
+								currentTransaction.open.clear();
+								trackOpenTransaction(auditRecord);
 								frame.encodingStart = frame.position;
 								frame.writeFloat64(txnLogKey);
 							}
@@ -10715,6 +11546,11 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 									subscribedNodeIds[localId] = { startTime, endTime };
 									if (subscription !== ownOriginRange) subscribedNodeName = name;
 								}
+								// a peer that refuses copies skips the anchor probe, so a missing anchor would reconnect forever
+								ownLogAnchor = ownLogAppendAnchor(
+									ownSubscription,
+									auditStore.reusableIterable === true && !refusesCopies
+								);
 								// Only a multi-log range reads unlisted origins, and only per-origin logs carry their keys.
 								if (excludedNodes && auditStore.reusableIterable === true) {
 									const nameToId = sentIdMapping(auditStore, getThisNodeName());
@@ -10730,6 +11566,97 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 									// left undefined without floors, so the per-record predicate pays one check
 									originFloorById = originFloors.size > 0 ? [] : undefined;
 									for (const [name, floor] of originFloors) originFloorById[nameToId[name]] = floor;
+								}
+								if (ownSubscription?.noCursor === true && currentSequenceId === 0) {
+									let refusal: string | undefined;
+									let joined: SnapshotJoin | undefined;
+									const ownId = getThisNodeId(auditStore);
+									// a peer can ask while this process is still between the restore and its proof
+									let stampedHere = false;
+									if (cloneMayProveJoinedDatabases()) {
+										try {
+											stampedHere = readSnapshotJoin(auditStore)?.node === getThisNodeName();
+										} catch {
+											// an unreadable stamp is read again below, where it refuses the log answer
+										}
+									}
+									if (stampedHere) {
+										if (!ownLogProvenWhole(auditStore.rootStore))
+											logger.debug?.(
+												connectionId,
+												`Waiting for this node's own-log proof of ${databaseName} before answering ${remoteNodeName}`
+											);
+										await awaitOwnLogProof(
+											auditStore.rootStore,
+											OWN_LOG_PROOF_WAIT_MS,
+											() => closed || wsClosed || connectionSuperseded()
+										);
+										if (closed || wsClosed || connectionSuperseded()) return;
+									}
+									if (LOG_ANSWER_DELAY_MS_FOR_TEST > 0) {
+										await delay(LOG_ANSWER_DELAY_MS_FOR_TEST);
+										if (closed || wsClosed || connectionSuperseded()) return;
+									}
+									try {
+										joined = readSnapshotJoin(auditStore);
+										const held = (auditStore.loadLogs?.() ?? []).map((log: any) => log?.name).filter(Boolean);
+										const copyBounds = mergePersistedCopyBounds(new Map(), getDatabaseStores().dbisDB);
+										const localIds = exportIdMapping(auditStore);
+										refusal = logAnswerRefusal({
+											thisNodeName: getThisNodeName(),
+											requesterName: remoteNodeName,
+											requesterHistoryIntact: requesterHoldsOwnWrites(
+												auditStore,
+												getDatabaseStores().dbisDB,
+												remoteNodeName,
+												ownSubscription.generation,
+												joined,
+												Object.values(getDatabases()[databaseName] ?? {}).every((table: any) => table?.audit === true)
+											),
+											joined,
+											ownLogWhole: ownLogProvenWhole(auditStore.rootStore),
+											recordsCopyBounds: supportsCheckpointFloors(),
+											ownRowsCopiedIn: copyBounds.has(ownId),
+											heldOrigins: [...held, ...Object.keys(exportIdMapping(auditStore))],
+											excluded: excludedNodes,
+											originCursors: originFloors,
+											wholeOrigins: parseWholeOrigins(ownSubscription.wholeOrigins),
+											generationsHeld: (name) => generationsNamedFor(auditStore, getDatabaseStores().dbisDB, name),
+											copiedThrough: (name) =>
+												Object.hasOwn(localIds, name) ? copyBounds.get(localIds[name]) : undefined,
+											plainRequest:
+												databaseName !== 'system' &&
+												!restrictedSendingOrigins &&
+												!refusesCopies &&
+												!ownSubscription.isLeader &&
+												!ownSubscription.copyResume &&
+												!ownSubscription.shardingProjection &&
+												ownSubscription.startCutoff === undefined &&
+												nodeSubscriptions.every(
+													(subscription) => subscription === ownSubscription || subscription === ownOriginRange
+												),
+											peerRecordsPosition: certifiesCheckpointFloors(),
+											peerAppliesLogAnswer: peerCapabilitiesLearned && peerSupportsLogAnswer(peerCapabilities),
+										});
+									} catch (error) {
+										refusal = `its join record could not be read (${(error as Error).message})`;
+									}
+									if (refusal) {
+										const message = `copying ${databaseName} to ${remoteNodeName}: ${refusal}`;
+										// a snapshot-born node normally answers from its log; Fabric logs at warn, and a copy here must be seen
+										if (joined?.node === getThisNodeName()) logger.warn?.(connectionId, message);
+										else logger.debug?.(connectionId, message);
+									} else {
+										const start = positionBefore(joined!.floor);
+										ownSubscription.startTime = start;
+										subscribedNodeIds[ownId] = { startTime: start, endTime: ownSubscription.endTime };
+										currentSequenceId = start;
+										ws.send(encode([LOG_ANSWER, start, getDatabaseGeneration(auditStore)?.id]));
+										logger.info?.(
+											connectionId,
+											`Replaying this node's log of ${databaseName} to ${remoteNodeName} from its snapshot join, with no base copy`
+										);
+									}
 								}
 
 								sendDBSchema(databaseName, subscriptionSetupRequestId);
@@ -10808,6 +11735,19 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 								const lastKnownGenerations = new Map<string, string>();
 								const revokedSent = new Set<string>();
 								let floorEmissionLatchedRange: unknown;
+								// the generation a copy anchored on this node's own log offers, until a clean scan of the tail proves it
+								let wholeTailOwed: string | undefined;
+								// the range the copy left to tail: a scan of it, and of no rebuilt one, proves the copy whole
+								let wholeTailRange: unknown;
+								// the replicating tables the copy sent; the grant is withheld if the set changes before it
+								let wholeTableSet: string | undefined;
+								const withdrawRouteWhole = () => {
+									wholeTailOwed = undefined;
+									wholeTailRange = undefined;
+									wholeTableSet = undefined;
+									if (peerCapabilitiesLearned && peerSupportsLogAnswer(peerCapabilities) && !closed && !wsClosed)
+										ws.send(encode([ROUTE_WHOLE, false]));
+								};
 								// set once a scan may have skipped an entry: no later marker on this connection proves delivery
 								let markersUnproven = false;
 								const stopMarkers = () => {
@@ -10819,6 +11759,31 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 											`A transaction-log scan for ${remoteNodeName} may have skipped an entry; writes waiting for confirmation from it time out until this connection reconnects`
 										);
 								};
+								// No more of this node's log goes out here: a key-filtered read could deliver a later entry past one it
+								// skipped, and the peer would resume past both. A corrupt frame is handled as on the main range, which
+								// sends every transaction before it and withholds the one it cut short; any other failure closes before
+								// the pending frame is flushed, and returns true so the peer resumes from what it holds.
+								const failOwnLogRead = (): boolean => {
+									const range = ownLogRange;
+									ownLogRangeFailed = true;
+									stopMarkers();
+									ownLogRange = undefined;
+									subscribedNodeIds[getThisNodeId(auditStore)] = false;
+									if (range.corruptFrameStop?.breaks > 0) {
+										ownLogCorruptRange = range;
+										return false;
+									}
+									logger.error?.(
+										connectionId,
+										`The append-order read of this node's log for ${remoteNodeName} on ${databaseName} failed; this node's writes are not sent on this connection, which reconnects`
+									);
+									range[Symbol.iterator]().return?.();
+									if (!supersededOrClosed()) {
+										closed = true;
+										close(1011, "this node's log could not be read in append order; reconnecting");
+									}
+									return true;
+								};
 								let attachedNextTransaction: Promise<void> | undefined;
 								let wakeSenderFailed: ((error: unknown) => void) | undefined;
 								const originCertifies = (name: string): number => {
@@ -10828,6 +11793,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 									return level >= 1 ? level : 0;
 								};
 								const captureOriginFloors = (): Map<string, OriginCertificate> | undefined => {
+									if (TEST_WITHHOLD_ORIGIN_FLOORS) return undefined;
 									let floors: Map<string, OriginCertificate> | undefined;
 									try {
 										const thisNodeName = getThisNodeName();
@@ -10937,7 +11903,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 								// A commit landed after the stop while reconnects were in their floor: still owed once it ends.
 								let sendLogRecoveryPending = false;
 								let sendLogRecoveryTimer: ReturnType<typeof setTimeout> | undefined;
-								let reportedMidLogBreakRange: unknown;
+								const reportedMidLogBreakRanges = new WeakSet<object>();
 								// A `return` from inside the loop (close, rejection) still runs this finally, so a timer
 								// armed in the exiting pass can never outlive it to wake a later, superseding loop that
 								// reused the connection-wide `wakeSender`.
@@ -11089,17 +12055,43 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 													currentSequenceId = 0;
 												}
 											}
-											// the copy filters rows at or below the start, which holds only for a position taken from this
-											// copy; another subscription's start of 0 can have made it a copy already
-											if (otherGeneration && currentSequenceId === 0) {
+											if (ownLogAnchor !== undefined && currentSequenceId > 0 && !refusesCopies) {
+												const failure = rangeBoundaryFailure(auditStore, ownLogPastAnchorRange(ownLogAnchor));
+												if (failure) {
+													const purgedThrough = getLogPurgeBounds(auditStore, 'local')?.get('local');
+													const trackedFrom = getLogPurgeTrackedFrom(auditStore);
+													// past an anchor that may be purged the entries the peer lacks may be gone too, and only a copy restores them
+													if (!(purgedThrough < ownLogAnchor && trackedFrom <= ownLogAnchor)) {
+														logger.warn?.(
+															`Peer ${remoteNodeName} holds no floor for this node on ${databaseName} and resumes this node's log past an entry (${ownLogAnchor}) that may be purged; forcing a bounded base-copy resync.`
+														);
+														currentSequenceId = 0;
+													} else {
+														logger.warn?.(
+															connectionId,
+															`${remoteNodeName} holds no floor for this node on ${databaseName}, and this node's log cannot resume past the entry it names (${ownLogAnchor}); resending the log from its oldest retained entry`,
+															failure instanceof Error ? failure : undefined
+														);
+														ownLogFromStart = true;
+													}
+												}
+											}
+											// The copy filters this node's rows at or below the start, which holds only for a position taken
+											// from this copy. A start the receiver asked for is a key maximum or a floor, and a row keyed below
+											// it can have been appended after the receiver's last apply, so on a copy this pass forced (another
+											// generation, a purged anchor, retention, or another subscription's start of 0) only an
+											// `add_node` start_time cutoff still filters them (harper-pro#1454).
+											if (currentSequenceId === 0) {
 												const ownId = getThisNodeId(auditStore);
 												const own = subscribedNodeIds[ownId];
-												if (typeof own === 'object') subscribedNodeIds[ownId] = { ...own, startTime: 0 };
+												if (typeof own === 'object' && own.startTime > 0)
+													subscribedNodeIds[ownId] = { ...own, startTime: ownLogFilterStart(ownSubscription) };
 											}
 											// a projection goes only to a receiver that asked for it, so it is accepted too
 											if (currentSequenceId > 0 || sendingProjection) subscriptionResidencySender?.replaying();
 											if (currentSequenceId === 0) {
 												copying = true;
+												ownLogAnchor = undefined;
 												const legacyCopy = await probeLegacyCopy();
 												if (legacyCopy) copyResume = undefined;
 												if (closed || wsClosed) return;
@@ -11197,6 +12189,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 														log: excludedNodes ? undefined : logName,
 														excludeLogs: excludedNodes,
 														snapshot: false,
+														trackCorruptTransactions: true,
 													};
 													let anchors = relayedAnchors;
 													let relayedRange: any;
@@ -11234,6 +12227,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 														startByLog: new Map([[logName, copyStartTime], ...(relayedAnchors ?? [])]),
 														excludeLogs: excludedNodes,
 														snapshot: false,
+														trackCorruptTransactions: true,
 													};
 													let anchors = relayedAnchors;
 													let unusable = boundaryFailure(boundaryRange);
@@ -11292,27 +12286,81 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 													});
 													if (closed || wsClosed) return;
 												}
+												// The copy holds every entry of this node's own log through an anchor that names one, so a
+												// follower with no floor yet resumes this log past it (harper-pro#1454).
+												const copyAnchors =
+													anchoredInLogOrder && boundaryLogName === logName && anchorKey !== 0
+														? new Map([...(relayedAnchors ?? []), [getThisNodeName(), copyStartTime]])
+														: relayedAnchors;
+												// the copy below iterates `tables`, so that is the catalog to check
+												const notHeldHere = copyNotHeldReason(
+													databaseName,
+													tables,
+													getDatabases()[databaseName],
+													cloneHoldsNewDatabases(),
+													() => databaseStorageExists(databaseName)
+												);
+												const refusalKey = `${databaseName}\0${remoteNodeName}`;
+												if (notHeldHere) {
+													const refusals = (copyRefusals.get(refusalKey) ?? 0) + 1;
+													copyRefusals.set(refusalKey, refusals);
+													const message = `Not copying ${databaseName} to ${remoteNodeName}: ${notHeldHere}`;
+													if (refusals === 1) logger.info?.(message);
+													else if (refusals === COPY_REFUSAL_WARN_AT)
+														logger.warn?.(
+															`${message} (refused ${refusals} times; no thread here has offered the copy yet)`
+														);
+													else logger.debug?.(message);
+													wsClosed = true;
+													close(1013, 'Database not held whole on this thread');
+													return;
+												}
+												copyRefusals.delete(refusalKey);
+												logger.info?.(`Starting a base copy of ${databaseName} to ${remoteNodeName}`);
+												const copyAuditStore = auditStore ?? getDatabaseStores().auditStore;
+												const copyFence = advertisedCopyFence(
+													await leaderCopyFence(getDatabaseStores().dbisDB, copyAuditStore?.rootStore),
+													getLogPurgeBound(copyAuditStore),
+													Date.now()
+												);
+												if (closed || wsClosed) return;
+												const ownGeneration = getDatabaseGeneration(auditStore)?.id;
+												wholeTailOwed = copyEarnsWholeRoute({
+													projection: sendingProjection,
+													anchoredInLogOrder,
+													anchoredOnOwnLog: Boolean(copyAnchors?.has(getThisNodeName())),
+													ownLogEmpty: anchorKey === 0,
+													filterStart: ownLogFilterStart(ownSubscription),
+													sendsEveryTable: () => sentTableSet() === replicatingTableSet(),
+													ownGeneration,
+													peerTakesLogAnswer: peerCapabilitiesLearned && peerSupportsLogAnswer(peerCapabilities),
+												});
+												// so the first floor certified after the copy is sent again, from a scan of the tail
+												wholeTailRange = wholeTailOwed !== undefined ? auditLogIterable : undefined;
+												wholeTableSet = wholeTailOwed !== undefined ? sentTableSet() : undefined;
+												if (wholeTailOwed !== undefined) connectionCertifiedFloors.delete(getThisNodeName());
+												logger.debug?.(
+													connectionId,
+													`copy of ${databaseName} to ${remoteNodeName} ${wholeTailOwed !== undefined ? 'is' : 'is not'} anchored on this node's own log`
+												);
+												const copyStartOptions = {
+													...(sendingProjection && { shardingProjection: true }),
+													copyFence,
+													...(wholeTailOwed !== undefined && { anchoredGeneration: wholeTailOwed }),
+												};
 												// Tell the follower a bulk copy is starting, its anchor, and the copy-cursor version, so it tracks
 												// a resume cursor a later leader can validate before trusting the skip or the anchor.
 												ws.send(
 													encode(
-														relayedAnchors?.size &&
-															peerCapabilitiesLearned &&
-															peerSupportsOriginCursors(peerCapabilities)
+														copyAnchors?.size && peerCapabilitiesLearned && peerSupportsOriginCursors(peerCapabilities)
 															? [
 																	COPY_START,
 																	copyStartTime,
 																	COPY_ORDER_VERSION,
-																	Object.fromEntries(relayedAnchors),
-																	sendingProjection ? { shardingProjection: true } : undefined,
+																	Object.fromEntries(copyAnchors),
+																	copyStartOptions,
 																]
-															: [
-																	COPY_START,
-																	copyStartTime,
-																	COPY_ORDER_VERSION,
-																	undefined,
-																	sendingProjection ? { shardingProjection: true } : undefined,
-																]
+															: [COPY_START, copyStartTime, COPY_ORDER_VERSION, undefined, copyStartOptions]
 													)
 												);
 												// Test-only (#453): one-shot stall here leaves the follower in copy mode with no
@@ -11412,11 +12460,8 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 																.includes(remoteNodeName)
 														)
 															continue;
-														// same origin normalization as recordNodeId below: undefined means we authored it
-														if (
-															withheldOriginNodeId !== undefined &&
-															(entry.nodeId ?? nodeId) === withheldOriginNodeId
-														) {
+														// same origin normalization as recordNodeId below: a row with no id reads as id 0
+														if (withheldOriginNodeId !== undefined && (entry.nodeId ?? 0) === withheldOriginNodeId) {
 															withheldRecordCount++;
 															continue;
 														}
@@ -11432,8 +12477,8 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 														// The record's ORIGIN, not ours: stamping a copy with the copier's id
 														// re-attributes every copied record, so it can never tie against its true
 														// origin on the follower. `entry.nodeId` is this node's local id for that
-														// origin (undefined/0 = us) — the same id space the wire uses.
-														const recordNodeId = entry.nodeId ?? nodeId;
+														// origin (absent reads as 0, as the encoder writes it) — the same id space the wire uses.
+														const recordNodeId = entry.nodeId ?? 0;
 														const copyTxnLogKey = getCopyTxnLogKey(entry, auditStore, table.tableId, recordNodeId);
 														const isReplica = Boolean(entry.metadataFlags & REPLICA);
 														const isStub = Boolean(entry.metadataFlags & (INVALIDATED | REPLICA));
@@ -11582,26 +12627,73 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 											boundaryLogName = undefined;
 											auditLogIterable = deadAuditIterableForTest;
 										} else if (!(auditStore.reusableIterable && auditLogIterable)) {
-											// No append-order resume here — only the copy's own pre-positioned range above does that. A
-											// reconnect resumes with the subscription's startTime at the anchor key, and
-											// `matchesSubscription` below requires that startTime to be BELOW an entry's key, so an
-											// older-keyed entry this range would correctly yield is dropped by the subscription predicate
-											// anyway. Delivering it needs that predicate to carry append-order mode too (harper-pro#876).
+											// This range starts each log at a key, and a log read from a key skips every lower-keyed entry
+											// appended after it. Only the copy's pre-positioned range above, and `ownLogRange` for a
+											// receiver with no floor, resume past an entry in append order (harper-pro#876, #1454).
 											boundaryLogName = undefined;
-											const relabeled = originFloors?.size ? namesSentUnderAnotherId(auditStore) : undefined;
-											liveStartByLog = new Map([
-												[logName, currentSequenceId || 1],
-												...[...(originFloors ?? [])].filter(([name]) => !relabeled?.has(name)),
-											]);
-											auditLogIterable = auditStore.getRange({
-												start: currentSequenceId || 1,
-												exclusiveStart: true,
-												exactStart: false,
-												log: excludedNodes ? undefined : logName,
-												startByLog: liveStartByLog,
-												excludeLogs: excludedNodes,
-												snapshot: false, // don't want to use a snapshot, and we want to see new entries
-											});
+											const ownLogSent = excludedNodes
+												? !excludedNodes.includes(getThisNodeName())
+												: logName === 'local';
+											if (ownLogAnchor !== undefined && !ownLogRange && ownLogSent) {
+												ownLogRange = auditStore.getRange(
+													ownLogFromStart
+														? { log: 'local', start: 0, snapshot: false, trackCorruptTransactions: true }
+														: ownLogPastAnchorRange(ownLogAnchor)
+												);
+												// the peer holds every own key up to its anchor, so a handoff below it would resend them
+												ownLogMaxKeySent = ownLogAnchor;
+												ownLogAnchor = undefined;
+												const ownId = getThisNodeId(auditStore);
+												const own = subscribedNodeIds[ownId];
+												if (typeof own === 'object')
+													subscribedNodeIds[ownId] = { ...own, startTime: ownLogFilterStart(ownSubscription) };
+												if (excludedNodes && !excludedNodes.includes('local')) excludedNodes.push('local');
+											}
+											if (ownLogRange && !excludedNodes) auditLogIterable = ownLogRange;
+											else {
+												const relabeled = originFloors?.size ? namesSentUnderAnotherId(auditStore) : undefined;
+												liveStartByLog = new Map([
+													[logName, currentSequenceId || 1],
+													...[...(originFloors ?? [])].filter(([name]) => !relabeled?.has(name)),
+												]);
+												auditLogIterable = auditStore.getRange({
+													start: currentSequenceId || 1,
+													exclusiveStart: true,
+													exactStart: false,
+													log: excludedNodes ? undefined : logName,
+													startByLog: liveStartByLog,
+													excludeLogs: excludedNodes,
+													snapshot: false, // don't want to use a snapshot, and we want to see new entries
+													trackCorruptTransactions: true, // a transaction a corrupt frame cuts short is withheld
+												});
+											}
+										}
+										const ownLogSliced = ownLogRange !== undefined && ownLogRange !== auditLogIterable;
+										// read before the scan: every own key below it has settled, so a drained slice delivered them
+										const ownFloorAtPassStart = ownLogSliced ? readOriginClosedFloor(auditStore) : undefined;
+										if (ownLogSliced) {
+											// a cut pass skipped the end-of-pass flush; a failed own read must not drop another log's transaction
+											if (frame.position - frame.encodingStart > 8)
+												sendAuditRecord({ type: 'end_txn' }, currentSequenceId);
+											ownLogSlice.drained = false;
+											const own = ownLogRange[Symbol.iterator]();
+											for (let count = 0; ; count++) {
+												const next = own.next();
+												if (next.done) {
+													ownLogSlice.drained = true;
+													break;
+												}
+												const key: number = next.value.txnLogKey;
+												const status = getSharedStatus();
+												if (key > status[SENDING_TIME_POSITION]) status[SENDING_TIME_POSITION] = key;
+												if (key > currentSequenceId) currentSequenceId = key;
+												if (key > ownLogMaxKeySent) ownLogMaxKeySent = key;
+												await sendAuditRecord(next.value, key);
+												if (closed || wsClosed) return;
+												if (endsOwnLogSlice(count, next.value)) break;
+											}
+											// before a record of another log can flush the frame a failure cut short
+											if (ownLogReadFailed(ownLogRange) && failOwnLogRead()) return;
 										}
 										for (const auditRecord of auditLogIterable) {
 											const key: number = auditRecord.txnLogKey;
@@ -11626,6 +12718,35 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 											if (key > auditSubscription.startTime) auditSubscription.startTime = key; // don't double send
 										}
 										if (closed || wsClosed) return;
+										if (
+											ownLogRange &&
+											ownLogRange === auditLogIterable &&
+											ownLogReadFailed(ownLogRange) &&
+											failOwnLogRead()
+										)
+											return;
+										if (ownLogSliced && ownLogRange) {
+											// a cut slice left entries of this log unsent, so this pass proves nothing: send the rest now
+											if (!ownLogSlice.drained) continue;
+											// Every own key below the floor is delivered, so the other logs' range carries this log from just below
+											// it. Only once the floor passes every key already sent: that range then resends none of them, however
+											// long a held transaction keeps the floor low.
+											if (isValidFloor(ownFloorAtPassStart) && ownFloorAtPassStart > ownLogMaxKeySent) {
+												const start = Math.max(
+													cursorBelowFloor(ownFloorAtPassStart),
+													ownLogFilterStart(ownSubscription)
+												);
+												ownLogRange[Symbol.iterator]().return?.();
+												ownLogRange = undefined;
+												const ownId = getThisNodeId(auditStore);
+												const own = subscribedNodeIds[ownId];
+												if (typeof own === 'object') subscribedNodeIds[ownId] = { ...own, startTime: start };
+												liveStartByLog?.set('local', start);
+												const index = excludedNodes.indexOf('local');
+												if (index !== -1) excludedNodes.splice(index, 1);
+												auditLogIterable.addLog?.('local');
+											}
+										}
 										// Backstop for the pre-COPY_START probe, which pulled a different iterable. Every failure signal
 										// counts, not just the boundary one: a local iterator that dies mid-pass leaves the reusable
 										// iterable exhausted while the follower's cursor keeps advancing. Drop the append-order range and
@@ -11634,7 +12755,8 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 										const range: any = auditLogIterable;
 										if (
 											boundaryLogName &&
-											(range?.exactStartFailures?.size > 0 ||
+											((TEST_FAIL_TAIL_AFTER_COPY && wholeTailOwed !== undefined) ||
+												range?.exactStartFailures?.size > 0 ||
 												range?.failedLogs?.size > 0 ||
 												range?.corruptFrameStop?.breaks > 0)
 										) {
@@ -11644,9 +12766,12 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 												databaseName,
 												boundaryLogName
 											);
+											// before the range that holds the evidence is dropped, so the next pass cannot flush a cut transaction
+											if (currentTransaction.txnLogKey) dropTransactionCutByCorruptFrame();
 											boundaryLogName = undefined;
 											auditLogIterable = undefined;
 											stopMarkers();
+											withdrawRouteWhole();
 											if (originFloors?.size) {
 												({ originFloors, originFloorById } = applyRelayedAnchorFloors(
 													originFloors,
@@ -11680,6 +12805,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 														end: ownOriginRange.endTime,
 														exclusiveStart: true,
 														snapshot: false,
+														trackCorruptTransactions: true,
 													})
 												: [];
 											for (const auditRecord of recoveryRange) {
@@ -11698,6 +12824,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 												await sendAuditRecord(auditRecord, auditRecord.txnLogKey);
 											}
 											if (closed || wsClosed) return;
+											if (currentTransaction.txnLogKey) dropTransactionCutByCorruptFrame(recoveryRange);
 											if (frame.position - frame.encodingStart > 8)
 												sendAuditRecord({ type: 'end_txn' }, currentSequenceId);
 											settleOwnOriginRange(ownOriginRange, recoveryRange);
@@ -11707,17 +12834,26 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 										// peer's durable and per-origin cursors position the next range, which a sender-side reseed
 										// cannot do safely (harper-pro#876). The stopped range stays in place until then, so the
 										// certification check below still sees its failure.
-										if (range?.corruptFrameStop?.breaks > 0 && auditStore.reusableIterable) {
-											if (range.corruptFrameStop.midLogBreak) {
+										const stoppedRanges =
+											range?.corruptFrameStop?.breaks > 0 || ownLogCorruptRange
+												? [...new Set([range, ownLogCorruptRange])].filter(
+														(stopped: any) => stopped?.corruptFrameStop?.breaks > 0
+													)
+												: NO_STOPPED_RANGES;
+										// a torn tail recovers by reconnecting, even while another log is held at a mid-log break
+										const tornTailStopped = stoppedRanges.some((stopped: any) => !stopped.corruptFrameStop.midLogBreak);
+										if (stoppedRanges.length > 0 && auditStore.reusableIterable) {
+											for (const stopped of stoppedRanges) {
+												if (!stopped.corruptFrameStop.midLogBreak || reportedMidLogBreakRanges.has(stopped)) continue;
+												reportedMidLogBreakRanges.add(stopped);
+												logger.error?.(
+													connectionId,
+													`Replication send to ${remoteNodeName} (db: "${databaseName}") stopped at a mid-log corrupt transaction-log frame; entries behind it are not sent on this connection. Repair the transaction log or re-clone this node.`
+												);
+											}
+											if (!tornTailStopped) {
 												// Core's fail-stop: no fresh range can cross a mid-log break, so reconnecting would only churn.
 												sendLogRecoveryPending = false;
-												if (reportedMidLogBreakRange !== range) {
-													reportedMidLogBreakRange = range;
-													logger.error?.(
-														connectionId,
-														`Replication send to ${remoteNodeName} (db: "${databaseName}") stopped at a mid-log corrupt transaction-log frame; entries behind it are not sent on this connection. Repair the transaction log or re-clone this node.`
-													);
-												}
 											} else if (sendLogStopGeneration === undefined) {
 												sendLogStopGeneration = nextTransaction;
 											} else if (
@@ -11768,13 +12904,45 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 												liveRange?.corruptFrameStop?.breaks > 0
 											) {
 												// a scan that may have skipped an entry can certify nothing more on this range
-												if (floorEmissionLatchedRange !== liveRange)
+												if (floorEmissionLatchedRange !== liveRange) {
 													logger.warn?.(
 														connectionId,
 														`A transaction-log scan for ${remoteNodeName} reported a failure; origin floors are no longer certified on this connection until it reconnects`
 													);
+													withdrawRouteWhole();
+												}
 												floorEmissionLatchedRange = liveRange;
-											} else if (floorEmissionLatchedRange !== liveRange) certifyOriginFloors(capturedFloors);
+											} else if (floorEmissionLatchedRange !== liveRange && !ownLogRangeFailed) {
+												certifyOriginFloors(capturedFloors);
+												// this scan read the tail from the copy's anchor in append order through the floor it certified
+												if (wholeTailOwed !== undefined && wholeTableSet !== sentTableSet()) {
+													logger.debug?.(
+														connectionId,
+														`the tables sent to ${remoteNodeName} changed after the copy; the route is not marked whole`
+													);
+													withdrawRouteWhole();
+												} else if (
+													wholeTailOwed !== undefined &&
+													wholeTailRange !== undefined &&
+													auditLogIterable === wholeTailRange &&
+													connectionCertifiedFloors.has(getThisNodeName()) &&
+													!closed &&
+													!wsClosed
+												) {
+													ws.send(encode([ROUTE_WHOLE, wholeTailOwed]));
+													logger.debug?.(
+														connectionId,
+														`the tail behind the copy to ${remoteNodeName} is proven; marking the route whole`
+													);
+													wholeTailOwed = undefined;
+												} else if (wholeTailOwed !== undefined)
+													logger.debug?.(
+														connectionId,
+														`the tail behind the copy to ${remoteNodeName} is not proven yet`,
+														auditLogIterable === wholeTailRange,
+														connectionCertifiedFloors.has(getThisNodeName())
+													);
+											}
 											capturedFloors = undefined;
 										}
 										let markersProven = false;
@@ -11847,7 +13015,8 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 								// code — so a second close here would only overwrite the reason.
 								if (closed || wsClosed) return;
 								closed = true;
-								close(1008, 'Error handling subscription to node ' + error);
+								// 1011, never 1008: an internal fault must stay on the transient retry schedule
+								close(1011, 'Error handling subscription to node ' + error);
 							});
 						break;
 					}
@@ -11888,6 +13057,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 			// Read only after proving the header is there: a body shorter than its own 8-byte header is
 			// malformed, and getFloat64 would throw a RangeError past every graceful path below.
 			const frameTxnLogKey = body.byteLength >= 8 ? decoder.getFloat64(0) : NaN;
+			const ownNodeId = ownNodeIdOf(auditStore);
 			if (!isValidFrameTxnLogKey(frameTxnLogKey)) {
 				// Hold rather than skip, as the missing-table-decoder path does: nothing durable or
 				// status-visible has moved yet, so closing leaves the cursor where it was and the peer
@@ -11932,7 +13102,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 						continue;
 					}
 					const Table = tableDecoder?.table;
-					if (Table?.residency && origin === 0 && isResidencyRecord(record.type)) {
+					if (Table?.residency && origin === ownNodeId && isResidencyRecord(record.type)) {
 						if (!messageIsCopyFrame || !isValidRecordVersion(record.version)) {
 							recordAction(true, DECODE_HOLD_METRIC, databaseName + '.self-origin');
 							recordShardingWait(databaseName, getThisNodeName(), true);
@@ -12054,6 +13224,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 					return;
 				}
 				const localSourceNodeId = translateOrigin(auditRecord.nodeId);
+				const fromThisNode = localSourceNodeId === ownNodeId;
 				if (localSourceNodeId === undefined) {
 					// past the per-connection cap, or not an id at all: hold rather than mint without bound
 					recordAction(true, DECODE_HOLD_METRIC, databaseName + '.origin');
@@ -12262,11 +13433,11 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 					}
 				}
 				if (
-					localSourceNodeId === 0 &&
+					fromThisNode &&
 					ownOriginRecoveryRequested !== undefined &&
 					!messageIsCopyFrame &&
 					!(auditRecord.extendedType & HAS_BLOBS) &&
-					(isHeldOwnWrite(readLocalEntry(tableDecoder, id), auditRecord.version) ||
+					(isHeldOwnWrite(readLocalEntry(tableDecoder, id), auditRecord.version, localSourceNodeId) ||
 						(auditRecord.type === 'message' &&
 							isHeldOwnMessage(
 								(frameOwnMessages ??= ownMessagesLoggedAt(auditStore, frameTxnLogKey)),
@@ -12282,7 +13453,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 					messageIsCopyFrame &&
 					copyApplyActive() &&
 					(frameTxnLogKey < copyModeStartTime ||
-						(tableDecoder.table?.residency && localSourceNodeId === 0) ||
+						(tableDecoder.table?.residency && fromThisNode) ||
 						(STORAGE_IS_ROCKSDB && auditRecord.type === 'invalidate'));
 				event = undefined; // reset before each decode attempt
 				let receivedBlobs: any[] | undefined;
@@ -12488,7 +13659,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 				// clone Available with rows still uncopied. The watermark is advanced to copyStartTime by the
 				// single end_txn after the whole copy (the REMOTE_SEQUENCE_UPDATE branch above).
 				// this node's own writes returned after a restart carry its clock, not the sender's position
-				if (!inCopyMode && !recordedFrameTxnLogKey && localSourceNodeId !== 0) {
+				if (!inCopyMode && !recordedFrameTxnLogKey && !fromThisNode) {
 					recordedFrameTxnLogKey = true;
 					replicationSharedStatus[RECEIVED_VERSION_POSITION] = Math.max(
 						// the sender's log position, the same domain lastSequenceIdReceived reports
@@ -12571,7 +13742,10 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 						const version = auditRecord.version;
 						if (!(copiedVersionByOrigin.get(event.nodeId)! >= version))
 							copiedVersionByOrigin.set(event.nodeId, version);
-						const committed = committedCopyBounds.get(event.nodeId)! >= version;
+						const committed =
+							passOwnReservationWritten &&
+							committedCopyBounds.get(event.nodeId)! >= version &&
+							committedFence >= passFence;
 						if (!committed && !(passReservedBounds.get(event.nodeId)! >= version)) {
 							const reserved = copyBoundReservation(version, copyModeStartTime);
 							passReservedBounds.set(event.nodeId, reserved);
@@ -12593,7 +13767,15 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 					}
 					if (messageIsCopyFrame && event.table) lastCopyFrameKey = { table: event.table, id: event.id };
 					maybeFailApplyForTest(event);
-					tableSubscriptionToReplicator.send(event);
+					if (!frameOpen && copyPassHold) {
+						// a row of an ended pass could commit after its lock is gone, while a snapshot lists the pass as dead
+						if (!copyPassHold.ended) {
+							copyPassHold.inFlight++;
+							// the apply loop settles a frame it took up; one the queue refused or dropped first never commits
+							frameSettle = event.onAbandoned = event.onDropped = copyPassFrameSettler(copyPassHold);
+						} else if (messageIsCopyFrame) return;
+					}
+					if (tableSubscriptionToReplicator.send(event) === false && !frameOpen) frameSettle?.();
 					frameOpen = true;
 					// Per-record backpressure: a single large WS message can synchronously decode
 					// thousands of records, each holding a decoded value object and a closure over
@@ -12785,7 +13967,9 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 				},
 			};
 			pendingRouteState.attachTo(endTxnEvent);
+			if (frameSettle) endTxnEvent.onSettled = frameSettle;
 			tableSubscriptionToReplicator.send(endTxnEvent);
+			frameSettle = undefined;
 			frameOpen = false;
 			if (drainEndTxnDeferred) {
 				drainEndTxnDeferred = false;
@@ -12825,8 +14009,9 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 		} finally {
 			if (frameOpen) {
 				frameOpen = false;
-				tableSubscriptionToReplicator.send({ type: 'abort_txn', txnStream });
+				tableSubscriptionToReplicator.send({ type: 'abort_txn', txnStream, onSettled: frameSettle });
 			}
+			frameSettle = undefined;
 			if (postSeqWriteCheckDeferred) {
 				enqueuePostSeqWriteBarrier();
 			}
@@ -12868,6 +14053,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 					database: databaseName,
 					url: options.url,
 					latency,
+					assignment: options.connection?.assignment,
 					...metadata,
 				});
 				commitConnectionMetadata(metadata);
@@ -12917,6 +14103,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 			// connectedToNode assigns latency unconditionally, so omitting it here would blank the
 			// cluster_status latency for this link until the next pong.
 			latency: options.connection.latency,
+			assignment: options.connection.assignment,
 			...metadata,
 		});
 		commitConnectionMetadata(metadata);
@@ -12932,6 +14119,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 		if (instanceRetired) return;
 		instanceRetired = true;
 		wsClosed = true;
+		endCopyPassHold(copyPassHold);
 		stopShardingConfigurationWatch();
 		unregisterHomesDigestAnnouncer?.();
 		if (residencySender && code === 1011 && reasonBuffer?.toString() === OWNED_SLOTS_COPY_REFUSAL) {
@@ -13009,7 +14197,10 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 			// through to NodeReplicationConnection's normal retry path instead of marking the
 			// connection as finished or emitting 'finished' (which would remove it from the
 			// worker's connections map).
-			if (intentional && options.connection) options.connection.intentionallyUnsubscribed = true;
+			if (intentional && options.connection) {
+				options.connection.intentionallyUnsubscribed = true;
+				options.connection.clearAuthRejection?.('unsubscribed');
+			}
 			logger.debug?.(connectionId, 'closing', remoteNodeName, databaseName, code, reason);
 			ws.close(code, truncateCloseReason(reason));
 			if (intentional) options.connection?.emit('finished'); // synchronously indicate that the connection is finished, so it is not accidentally reused
@@ -13019,19 +14210,23 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 	}
 	// The requester stops waiting at its own deadline or when it restarts, and this node's work goes on,
 	// so an answer can be ready after its connection is gone. A send then drops it without a trace.
+	function canAnswerOperation(request): boolean {
+		if (ws.readyState === WebSocket.OPEN) return true;
+		logger.warn?.(
+			`${request?.operation ?? 'An operation'} requested by ${remoteNodeName ?? authorization?.name} finished after its connection closed; the answer was not delivered`
+		);
+		return false;
+	}
 	function answerOperation(request, answer) {
-		if (ws.readyState !== WebSocket.OPEN) {
-			logger.warn?.(
-				`${request?.operation ?? 'An operation'} requested by ${remoteNodeName ?? authorization?.name} finished after its connection closed; the answer was not delivered`
-			);
-			return;
-		}
-		ws.send(encode([OPERATION_RESPONSE, answer]));
+		if (canAnswerOperation(request)) ws.send(encodeOperationResponse(answer));
+	}
+	function answerOperationResult(request, requestId, result) {
+		if (canAnswerOperation(request)) ws.send(withRequestId(result, requestId, encodeOperationResponse));
 	}
 	// An encode or send failure in a detached promise reaction must not become an unhandled rejection.
-	function answerOperationError(request, error) {
+	function answerOperationError(request, requestId, error) {
 		try {
-			answerOperation(request, operationErrorAnswer(request?.requestId, error));
+			answerOperation(request, operationErrorAnswer(requestId, error));
 		} catch (sendError) {
 			logger.warn?.('Could not answer a failed operation request from', remoteNodeName, sendError);
 		}
@@ -13813,7 +15008,8 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 							optimisticCertifiedOrigins.set(originId, { start, generation });
 						}
 					: undefined,
-				maxCopiedVersionByOrigin
+				maxCopiedVersionByOrigin,
+				getThisNodeId(store)
 			);
 		} catch (error) {
 			// Without cursors every unlisted origin starts at 0, as it would without the capability.
@@ -13906,6 +15102,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 		requestedNodeNames = [];
 		lastSentBareFloorCursors.clear();
 		requestIsCopy = false;
+		logAnswerAskedOf = undefined;
 		copyWasResumed = false;
 		copyResumedWithWidening = false;
 		let directFloorOnlyNodeId: number | undefined;
@@ -14005,6 +15202,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 				let floorOnlyStart: number | undefined;
 				let floorOnlyGeneration: string | undefined;
 				let floorBoundedStart = false;
+				let ownLogResumeAfter: number | undefined;
 				if (copyCursor) requestIsCopy = true;
 				const allNodes: any[] = (sequenceEntry?.nodes ?? [])
 					.filter((state: any) => state && typeof state.id === 'number')
@@ -14167,6 +15365,13 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 						startTime = resumeStartWithFloor(startTime, ownState?.closedFloor);
 						floorBoundedStart = isValidFloor(ownState?.closedFloor);
 					}
+					// a revocation pending clears the floor this row holds, so only the peer's log order is proven
+					if (!floorBoundedStart && floorOnlyStart === undefined && !restrictedOrigins)
+						ownLogResumeAfter = ownLogResumeAnchor(
+							nodeId !== undefined && pendingRouteState.hasPendingRevocation(nodeId)
+								? { ...ownState, closedFloor: undefined }
+								: ownState
+						);
 				}
 				if (copyCursor) {
 					copyWasResumed = !copyCursor.restartFullCopy;
@@ -14246,6 +15451,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 					directFloorOnlyStart = startTime;
 					directFloorOnlyGeneration = floorOnlyGeneration;
 				}
+				let cursorless = false;
 				if (forceFullCopyOnWidening) {
 					startTime = 0;
 				} else if (startTime === 1) {
@@ -14272,6 +15478,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 							);
 						}
 						startTime = 0; // use this to indicate that we want to fully copy
+						cursorless = true;
 					}
 				}
 				let shardingProjection = false;
@@ -14317,6 +15524,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 						shardingCertificate(databaseName) !== ownedCopyPending.layout
 					) {
 						startTime = 0;
+						cursorless = false;
 						logger.warn?.(
 							`Requesting full copy of database ${databaseName} from ${getNodeURL(node)}: its owned copy was not certified`
 						);
@@ -14380,6 +15588,16 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 				}
 				// a full copy's rows carry no audit entries either, so its request proves no prefix for anyone
 				if (startTime === 0) requestIsCopy = true;
+				// the zero has one cause, a source this node holds no position for: a sender whose log is
+				// its whole history may answer from it; every other zero is owed its copy
+				const asksLogAnswer =
+					cursorless &&
+					startTime === 0 &&
+					!copyCursor &&
+					!shardingProjection &&
+					certifiesOriginFloors() &&
+					peerSupportsLogAnswer(peerCapabilities);
+				if (asksLogAnswer && node.name === remoteNodeName) logAnswerAskedOf = nodeId;
 				return {
 					name: node.name,
 					replicateByDefault,
@@ -14391,6 +15609,18 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 					refusesCopies: restrictedOrigins,
 					copyResume, // present only when resuming an interrupted bulk copy
 					...(floorOnlyStart !== undefined && startTime === floorOnlyStart && { floorGeneration: floorOnlyGeneration }),
+					// an older sender ignores it and filters its log by `startTime`
+					...(ownLogResumeAfter !== undefined &&
+						startTime > 1 &&
+						!copyResume &&
+						!shardingProjection && { resumeAfter: ownLogResumeAfter }),
+					// carried on its own, so a copy the sender forces still honors it
+					...(startCutoff !== undefined && { startCutoff }),
+					...(asksLogAnswer && {
+						noCursor: true,
+						wholeOrigins: wholeOriginsOrNone(auditStore, dbisDB),
+						generation: getDatabaseGeneration(auditStore)?.id,
+					}),
 				};
 			});
 		if (
@@ -14685,8 +15915,13 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 			peerCapabilitiesLearned && peerSupportsTableLifecycle(peerCapabilities)
 				? getTableDrops(databaseName)
 						.filter((marker) => tableSentToPeer(marker.table))
-						// a receiver keeps the first MAX_DROP_MARKERS_PER_FRAME; the newest are the ones a peer most likely missed
-						.sort((a, b) => b.droppedTime - a.droppedTime)
+						// a receiver keeps the first MAX_DROP_MARKERS_PER_FRAME: a live table's own drop first, since a node's
+						// position ids name it, then the newest, the ones a peer most likely missed
+						.sort(
+							(a, b) =>
+								Number(Boolean(database?.[b.table])) - Number(Boolean(database?.[a.table])) ||
+								b.droppedTime - a.droppedTime
+						)
 						.slice(0, MAX_DROP_MARKERS_PER_FRAME)
 				: [];
 		const frame: any[] = [DB_SCHEMA, tableDefinitions, databaseName, subscriptionSetupRequestId];
@@ -14795,11 +16030,22 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 				: undefined;
 		if (peerStamp === undefined && !rows.newer) return;
 		if (connectionSuperseded()) return;
-		if (stampTableCreatedTime(localTable, peerStamp ?? tableLifecycleTime(droppedTime)))
+		const createdTime = peerStamp ?? tableLifecycleTime(droppedTime);
+		if (stampTableCreatedTime(localTable, createdTime)) {
 			logger.warn?.(
 				connectionId,
 				`Stamped ${schemaDatabaseName}.${localTable.tableName} as a generation newer than the drop ${remoteNodeName} relays: it was created on a build that kept no stamp and holds no row older than the drop`
 			);
+			broadcast({
+				type: TABLE_STAMPED,
+				databaseName: schemaDatabaseName,
+				tableName: localTable.tableName,
+				createdTime,
+			}).catch((error) =>
+				// an unhandled rejection would surface far from here; the stamp on this thread stands either way
+				logger.warn?.(connectionId, 'could not tell the other threads about the table stamp', error)
+			);
+		}
 	}
 	/** A peer's marker for a definition, while its database is not open here to record it in. */
 	function frameRetires(markers: Array<{ table: string; droppedTime: number }>, definition: any) {

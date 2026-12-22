@@ -1,0 +1,224 @@
+A request whose headers were parsed while the response before it was still pending closed the connection,
+losing that response: uWebSockets refused asynchronous pipelining. The parser now stops at the message
+boundary while a dispatched request awaits its response, and keeps what follows in HttpParser::deferred.
+The connection reads on, so that a client leaving is noticed, until 64 KiB is deferred, and then reads no
+more. Once the response completes, the deferred bytes are parsed on the loop's next iteration, outside the
+call that completed it, and reading resumes. Requests are answered in order, as Node queues them. A
+replayed request's headers and request deadlines start at its replay, and a replayed WebSocket upgrade
+leaves the connection to its WebSocket context.
+
+--- a/src/HttpContext.h
++++ b/src/HttpContext.h
+@@ -27,6 +27,7 @@
+ #include "WebSocketData.h"
+ 
+ #include <string_view>
++#include <algorithm>
+ #include <iostream>
+ #include "MoveOnlyFunction.h"
+ 
+@@ -46,6 +47,9 @@ private:
+     /* Minimum allowed receive throughput per second (clients uploading less than 16kB/sec get dropped) */
+     static const int HTTP_RECEIVE_THROUGHPUT_BYTES = 16 * 1024;
+ 
++    /* How much of what follows a request awaiting its response is read ahead */
++    static const size_t MAX_DEFERRED_BYTES = 64 * 1024;
++
+     us_loop_t *getLoop() {
+         return us_socket_context_loop(SSL, getSocketContext());
+     }
+@@ -66,6 +70,58 @@ private:
+         return (HttpContextData<SSL> *) us_socket_context_ext(SSL, getSocketContext(s));
+     }
+ 
++    /* The data handler, which also parses the bytes of a request deferred behind a response */
++    static inline thread_local us_socket_t *(*httpDataHandler)(us_socket_t *, char *, int) = nullptr;
++
++    /* Connections whose response completed with a request deferred behind it: they parse it on the loop's next
++     * iteration, outside the call that completed the response */
++    static inline thread_local std::vector<us_socket_t *> replayQueue;
++    static inline thread_local bool replayScheduled = false;
++
++    static void replayDeferred(us_socket_t *s) {
++        HttpResponseData<SSL> *httpResponseData = (HttpResponseData<SSL> *) us_socket_ext(SSL, s);
++        if (httpResponseData->replayQueued) {
++            return;
++        }
++        httpResponseData->replayQueued = true;
++        replayQueue.push_back(s);
++        if (!replayScheduled) {
++            replayScheduled = true;
++            ((Loop *) us_socket_context_loop(SSL, us_socket_context(SSL, s)))->defer(replayQueued);
++        }
++    }
++
++    /* A connection that closes while queued leaves a null entry */
++    static void replayQueued() {
++        replayScheduled = false;
++        for (size_t i = 0; i < replayQueue.size(); i++) {
++            us_socket_t *s = replayQueue[i];
++            if (!s) {
++                continue;
++            }
++            HttpResponseData<SSL> *httpResponseData = (HttpResponseData<SSL> *) us_socket_ext(SSL, s);
++            httpResponseData->replayQueued = false;
++            std::string data = std::move(httpResponseData->deferred);
++            httpResponseData->deferred.clear();
++            size_t length = data.length();
++            /* The parser fences past the end of what it is given, as a read buffer's padding allows */
++            data.resize(length + MINIMUM_HTTP_POST_PADDING);
++            /* The deferred request begins now, for its headers and request deadlines */
++            httpResponseData->nextStart = 0;
++            us_socket_context_t *context = us_socket_context(SSL, s);
++            /* An upgrade adopts the socket into another context, possibly at the same address, and destroys
++             * this extension */
++            if (httpDataHandler(s, data.data(), (int) length) != s || us_socket_is_closed(SSL, s) || us_socket_context(SSL, s) != context) {
++                continue;
++            }
++            /* Read on, unless another request was deferred or the application paused a body */
++            if (!httpResponseData->deferred.length() && !(httpResponseData->state & HttpResponseData<SSL>::HTTP_READ_HELD)) {
++                ((HttpResponse<SSL> *) s)->resume();
++            }
++        }
++        replayQueue.clear();
++    }
++
+     /* Init the HttpContext by registering libusockets event handlers */
+     HttpContext<SSL> *init() {
+         /* Handle socket connections */
+@@ -126,6 +182,10 @@ private:
+ 
+             ((HttpResponse<SSL> *) s)->setConnectionData(nullptr);
+ 
++            if (httpResponseData->replayQueued) {
++                std::replace(replayQueue.begin(), replayQueue.end(), s, (us_socket_t *) nullptr);
++            }
++
+             /* Destruct socket ext */
+             httpResponseData->~HttpResponseData<SSL>();
+ 
+@@ -133,7 +193,7 @@ private:
+         });
+ 
+         /* Handle HTTP data streams */
+-        us_socket_context_on_data(SSL, getSocketContext(), [](us_socket_t *s, char *data, int length) {
++        httpDataHandler = [](us_socket_t *s, char *data, int length) -> us_socket_t * {
+ 
+             // total overhead is about 210k down to 180k
+             // ~210k req/sec is the original perf with write in data
+@@ -187,16 +247,16 @@ private:
+ 
+                 httpResponseData->offset = 0;
+ 
+-                /* Are we not ready for another request yet? Terminate the connection.
+-                 * Important for denying async pipelining until, if ever, we want to suppot it.
+-                 * Otherwise requests can get mixed up on the same connection. We still support sync pipelining. */
++                /* The parser defers a request while the one before it awaits its response (HttpParser::deferring),
++                 * so requests cannot get mixed up on the connection; close one that would */
+                 if (httpResponseData->state & HttpResponseData<SSL>::HTTP_RESPONSE_PENDING) {
+                     us_socket_close(SSL, (us_socket_t *) s, 0, nullptr);
+                     return nullptr;
+                 }
+ 
+-                /* Mark pending request and emit it */
++                /* Mark pending request and emit it; a request after it waits for its response */
+                 httpResponseData->state = HttpResponseData<SSL>::HTTP_RESPONSE_PENDING;
++                httpResponseData->deferring = true;
+ 
+                 bool asksToClose = httpRequest->isAncient();
+                 if (!asksToClose && httpRequest->getHeader("connection").data()) {
+@@ -355,6 +415,11 @@ private:
+ 
+             /* We need to uncork in all cases, except for nullptr (closed socket, or upgraded socket) */
+             if (returnedSocket != nullptr) {
++                /* Reading on while a request is deferred notices the client leaving; past a bound, the
++                 * connection reads no more until the response completes */
++                if (httpResponseData->deferred.length() >= MAX_DEFERRED_BYTES) {
++                    ((AsyncSocket<SSL> *) s)->pause();
++                }
+                 if (httpContextData->timedReceive) {
+                     ((HttpResponse<SSL> *) s)->timedParsed();
+                 }
+@@ -405,7 +470,8 @@ private:
+ 
+             /* We cannot return nullptr to the underlying stack in any case */
+             return s;
+-        });
++        };
++        us_socket_context_on_data(SSL, getSocketContext(), httpDataHandler);
+ 
+         /* Handle HTTP write out (note: SSL_read may trigger this spuriously, the app need to handle spurious calls) */
+         us_socket_context_on_writable(SSL, getSocketContext(), [](us_socket_t *s) {
+--- a/src/HttpParser.h
++++ b/src/HttpParser.h
+@@ -213,6 +213,16 @@ public:
+         return fallback.length() != 0;
+     }
+ 
++    /* Set while a dispatched request's response is pending: the next request is not parsed until it
++     * completes, and the bytes from its start are kept in deferred, to be parsed then. Bytes arriving while
++     * some are deferred follow them there */
++    bool deferring = false;
++    std::string deferred;
++
++    bool defersRequests() {
++        return deferring || deferred.length();
++    }
++
+ private:
+     std::string fallback;
+     /* This guy really has only 30 bits since we reserve two highest bits to chunked encoding parsing state */
+@@ -502,7 +512,7 @@ private:
+         data[length] = '\r';
+         data[length + 1] = 'a'; /* Anything that is not \n, to trigger "invalid request" */
+ 
+-        for (unsigned int consumed; length && (consumed = getHeaders(data, data + length, req->headers, reserved, err)); ) {
++        for (unsigned int consumed; length && !defersRequests() && (consumed = getHeaders(data, data + length, req->headers, reserved, err)); ) {
+             data += consumed;
+             length -= consumed;
+             consumedTotal += consumed;
+@@ -843,7 +853,9 @@ public:
+         data += consumed.first;
+         length -= consumed.first;
+ 
+-        if (length) {
++        if (length && defersRequests()) {
++            deferred.append(data, length);
++        } else if (length) {
+             if (length < MAX_FALLBACK_SIZE) {
+                 fallback.append(data, length);
+             } else {
+--- a/src/HttpResponse.h
++++ b/src/HttpResponse.h
+@@ -216,7 +216,10 @@ private:
+             httpResponseData->state |= HttpResponseData<SSL>::HTTP_DISCARDING;
+             httpResponseData->state &= ~HttpResponseData<SSL>::HTTP_READ_HELD;
+         }
+-        if (!(httpResponseData->state & HttpResponseData<SSL>::HTTP_READ_HELD)) {
++        if (httpResponseData->deferred.length() && !(httpResponseData->state & HttpResponseData<SSL>::HTTP_DISCARDING)) {
++            /* A request was deferred behind this response: it is parsed next, and reading resumes after it */
++            HttpContext<SSL>::replayDeferred((us_socket_t *) this);
++        } else if (!(httpResponseData->state & HttpResponseData<SSL>::HTTP_READ_HELD)) {
+             Super::resume();
+         }
+         settleReceiveDeadline(!Super::isPaused());
+--- a/src/HttpResponseData.h
++++ b/src/HttpResponseData.h
+@@ -41,6 +41,7 @@ struct HttpResponseData : AsyncSocketData<SSL>, HttpParser {
+ 
+         /* We are done with this request */
+         state &= ~HttpResponseData<SSL>::HTTP_RESPONSE_PENDING;
++        deferring = false;
+     }
+ 
+     /* Caller of onWritable. It is possible onWritable calls markDone so we need to borrow it.
+@@ -131,6 +132,9 @@ private:
+     ProxyParser proxyParser;
+ #endif
+ 
++    /* Whether the connection waits in HttpContext's queue to parse its deferred bytes */
++    bool replayQueued = false;
++
+     /* The application's value for this connection (HttpResponse::setConnectionData), released through its
+      * context's releaseConnectionData when the connection closes or upgrades */
+     void *connectionData = nullptr;

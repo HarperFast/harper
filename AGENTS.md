@@ -87,7 +87,7 @@ Static methods (`Resource.get`, `Resource.put`, `Resource.post`, `Resource.delet
 `Table.ts` is the database table implementation (over ten thousand lines, one giant `makeTable()` factory) — the most complex file in the codebase. **Find code through [resources/MAP.md](resources/MAP.md) instead of reading top-to-bottom, and read the [resources/DESIGN.md](resources/DESIGN.md) note before changing code it names.**
 
 **Data Layer** (`dataLayer/`)  
-Legacy translation modules plus SQL translation (`sqlTranslator/`) via AlaSQL; these should be avoided. The storage engine is selectable via `HARPER_STORAGE_ENGINE=lmdb`.
+Legacy translation modules plus legacy SQL (`sqlTranslator/`); these should be avoided. The storage engine is selectable via `HARPER_STORAGE_ENGINE=lmdb`.
 
 **Configuration** (`config/`)  
 YAML-based. `configUtils.js` parses config; `RootConfigWatcher.ts` enables hot reload. Environment variables override YAML values.
@@ -114,10 +114,11 @@ Use this to land in the right folder before grepping. Every top-level folder is 
 
 - **`bin/`** — CLI entry points. `harper.js` is the executable; `run.js` initializes and runs the server; `cliOperations.js` translates CLI args → API operations. Tests: `unitTests/bin/`. **Don't look here for** business logic.
 - **`security/`** — auth, authz, certificate handling, context. Entry: `jsLoader.ts` exposes `getContext()`, `getResponse()`, `getUser()`; `user.ts` for User/Role; `certificateVerification/` for TLS validation; `data_objects/` for permission/role models. **See [security/DESIGN.md](security/DESIGN.md).** Tests: `unitTests/security/`.
-- **`sqlTranslator/`** — SQL → internal operations via AlaSQL AST. Entry: `sqlTranslator/index.js` exports `evaluateSQL`, `processAST`, `convertSQLToAST`, `checkASTPermissions`. **Legacy — avoid for new code.** Tests: `unitTests/sqlTranslator/`.
+- **`sqlTranslator/`** — SQL parsing (`parser/`), permission checks on the parsed AST, and legacy SQL's in-memory engine (`memoryEngine/`). Entry: `sqlTranslator/index.js` exports `evaluateSQL`, `processAST`, `convertSQLToAST`, `checkASTPermissions`. **Legacy — avoid for new code.** Tests: `unitTests/sqlTranslator/`.
 - **`validation/`** — input shape validation (Joi + `validate.js`). Entry: `validationWrapper.js`. **Not authorization** — that's in `security/`. Tests: `unitTests/validation/`.
 - **`upgrade/`** — version-upgrade orchestration. Entry: `directivesManager.js` exports `processDirectives()`. Per-version logic in `directives/`. Tests: `integrationTests/upgrade/`.
 - **`launchServiceScripts/`** — thin launchers that delegate to `server/operationsServer.ts`. `checkNodeVersion.js` is the pre-flight Node version check.
+- **`native/`** — Harper's native addon, `harper.node`, whose only part today is a Node-API binding over uWebSockets (vendored in `deps/`, see `deps/VERSION`; C++ in `src/`). Its JavaScript (`lib/addon.ts` loads the addon, `lib/uws.ts` wraps the uWS part) compiles into harper's `dist/`; the binary never ships in harper's package but in the `@harperfast/harper-<target>` platform packages each release publishes at its own version. A checkout loads its own build: `npm run build:native`, `npm run test:native`. CI and release: `.github/workflows/native-build.yml`, `release.yaml` ([.github/DESIGN.md](.github/DESIGN.md)). Tests: `native/test/` (`node:test`). See [native/README.md](native/README.md).
 - **`json/`** — system schema definitions. `systemSchema.json` defines built-in tables (`hdb_user`, `hdb_role`, `hdb_permission`). Loaded at startup; no code.
 
 ### Harper Pro (`pro/`)
@@ -150,7 +151,7 @@ Find code by symbol instead of reading files top-to-bottom:
 
 - **Symbols:** `npm run outline -- <file|dir>` prints a file's nested declarations (classes, functions, methods, and the declarations inside factories such as `makeTable()`) and its `// #section:` markers, with line ranges; `npm run outline -- resources/Table.ts` takes under a second. In Claude sessions the LSP tool's document and workspace symbol lookups do the same.
 - **Concepts:** a directory's `MAP.md` points each file and each question a reader brings at the symbols that answer it. Claude Code loads it through that directory's `CLAUDE.md`; Codex and Gemini do not, so read the directory's map from the list below before its source.
-- **Invariants:** the directory's `DESIGN.md`, indexed from [DESIGN.md](DESIGN.md): why the code is the way it is, kept within the byte budgets that file sets.
+- **Invariants:** the directory's `DESIGN.md`, indexed from [DESIGN.md](DESIGN.md): why the code is the way it is, kept within the byte budgets that file sets. CI judges a pull request as its head merged onto the base branch's current tip; before pushing, `git fetch origin main && git rebase origin/main && npm run check:design-docs -- --base origin/main` does the same for your commits.
 
 Directory maps (`npm run check:design-docs` requires every `MAP.md` to be linked here): [resources/MAP.md](resources/MAP.md).
 

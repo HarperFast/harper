@@ -688,6 +688,23 @@ describe('liveSubscriptionAuth.ts registerLiveSubscription', () => {
 			assert.strictEqual(recheck.calls.length, 2, 'the new role targets the user');
 		});
 
+		it('keeps a queued role change for a name whose tokens then map to another role', async () => {
+			let release;
+			const gate = new Promise((resolve) => (release = resolve));
+			register({ username: 'provider:gate', recordlessRoleId: 'gate_role', recheck: () => gate, revoke: spyFn() });
+			const running = _notifyUserChange(change({ roleIds: ['gate_role'] }));
+			const recheck = spyFn(async () => true);
+			register({ username: 'provider:widens', recordlessRoleId: 'role_a', recheck, revoke: spyFn() });
+			// queued behind the running pass
+			const queued = _notifyUserChange(change({ roleIds: ['role_a'] }));
+			register({ username: 'provider:widens', recordlessRoleId: 'role_b', recheck: async () => true, revoke: spyFn() });
+			const before = recheck.calls.length;
+			release(true);
+			await running;
+			await queued;
+			assert.ok(recheck.calls.length > before, 'the change queued for role_a rechecks the name');
+		});
+
 		it('re-indexes a role reassigned while a pass is under way', async () => {
 			await testUtils.seedUsers([
 				{ username: 'mid_mover', active: true, role: targetRole('mid_old') },

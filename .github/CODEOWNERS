@@ -4,7 +4,8 @@
 
 # Harper Pro
 /pro/ @kriszyp
-/pro/.github/ @HarperFast/developers @HarperFast/devops
+/.github/workflows/release.yaml @HarperFast/developers @HarperFast/devops
+/.github/scripts/release-*.sh @HarperFast/developers @HarperFast/devops
 /.github/workflows/pro-* @HarperFast/developers @HarperFast/devops
 /.github/scripts/retry.sh @HarperFast/developers @HarperFast/devops
 /.github/scripts/check-free-disk.sh @HarperFast/developers @HarperFast/devops

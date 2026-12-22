@@ -4,6 +4,7 @@ const { table, tables } = require('#src/resources/databases');
 const { loadGQLSchema } = require('#src/resources/graphql');
 const { open } = require('lmdb');
 const {
+	auditRetention: configuredAuditRetention,
 	setAuditRetention,
 	openAuditStore,
 	readAuditEntry,
@@ -29,6 +30,8 @@ const { join } = require('node:path');
 const { waitFor } = require('../waitFor');
 const { transaction } = require('#src/resources/transaction');
 const { getIdOfRemoteNode } = require('#src/resources/nodeIdMapping');
+const { getThisNodeName } = require('#src/server/nodeName');
+const { pack } = require('msgpackr');
 const { AUDIT_STORE_NAME } = require('#src/utility/lmdb/terms');
 const harperLogger = require('#js/utility/logging/harper_logger');
 const { logger } = require('#src/utility/logging/logger');
@@ -63,6 +66,9 @@ describe('Audit log', () => {
 	});
 	afterEach(function () {
 		setAuditRetention(60000);
+	});
+	after(function () {
+		setAuditRetention(configuredAuditRetention, 10_000);
 	});
 	it('check log after writes and prune', async () => {
 		events = [];
@@ -1781,7 +1787,12 @@ describe('Audit log', () => {
 
 	it('addLogToMaps assigns nodeId 0 to the local log and populates nodeLogs[0]', () => {
 		const fakeLog = { query: () => null, addEntry: () => null, on: () => null };
-		const fakeRoot = { useLog: () => fakeLog, on: () => null, listLogs: () => [] };
+		const fakeRoot = {
+			useLog: () => fakeLog,
+			on: () => null,
+			listLogs: () => [],
+			getBinarySync: () => pack({ remoteNameToId: { [getThisNodeName()]: 0 } }),
+		};
 		const store = new RocksTransactionLogStore(fakeRoot);
 		store.nodeLogs = [];
 		const nodeId = store.addLogToMaps('local', fakeLog);
@@ -1923,6 +1934,7 @@ describe('Audit cleanup retirement', () => {
 		setAuditRetention(60_000, 10_000);
 	});
 	after(function () {
+		setAuditRetention(configuredAuditRetention, 10_000);
 		for (const directory of scratchDirs) rmSync(directory, { recursive: true, force: true });
 	});
 

@@ -125,6 +125,7 @@ With dedicated replication threads:
 - When `replication.threads` is not set and an application registers `setResidency`, `setResidencyById` or `setComputedAttribute` on an indexed attribute at startup, no replication threads start, and a warning names the tables. These hooks are deprecated in v5.4.0.
 - `threads.count: 0` (no worker threads) ignores the setting.
 - On macOS and Windows, which lack `SO_REUSEPORT`, only one replication thread listens on the replication port; the others carry outbound subscriptions.
+- A replication thread whose event loop stops yielding has its subscriptions moved to another replication thread. When it is the only replication thread, Harper recycles it instead, once it has gone 120 seconds without reporting and at most once every 10 minutes: it terminates the thread and starts a fresh one when the thread exits, and each recycle counts toward the limit of 50 unexpected restarts, which a thread and its replacements share. A thread blocked inside native code may never exit; Harper then raises the `threads.recycle-stuck` status, and a process restart recovers the node. On Bun, or once the restart limit is spent, the thread is not recycled and Harper raises one `replication.recycle-refused` status naming the reason.
 - Changing the number of threads takes effect only on a full `restart` of Harper; `restart_service` does not start or stop replication threads. An unscoped `restart_service` does restart the existing replication threads, and deploying or dropping a component does not.
 
 Schema-defined [sharding](./residency.md) runs on application, operations and dedicated replication threads; it is an alternative to the thread-local residency setters.
@@ -216,6 +217,8 @@ replication:
         - 1769F7D6A
         - QA69C7E2S
 ```
+
+Removing a node does not remove its CA from the ones Harper trusts for replication: each thread keeps every CA it has loaded from `hdb_nodes` rows for as long as that thread runs.
 
 ### Insecure IP-Based Authentication
 
@@ -542,7 +545,7 @@ replication:
 - **An explicit count that meets the minimum** (`X-Replicate-To: *;confirm=<k>` or `replicatedConfirmation`) keeps its own rules: it is [refused or timed out](./sharding.md#replication-control-via-rest-header) as without locks, and waits up to `confirmationTimeout` while its peers are down.
 - **The lock is not held longer:** it is released when the commit lands on this node, before the wait.
 - **When confirmation fails,** the error carries `replicationUnconfirmed: true` and `retryable: false` ([details](./sharding.md#confirmation-failure-after-a-local-commit)). The write is committed on this node. A transaction's lock is already released, so the next holder can have it and may already see the write. A `hold: true` lock stays held until `unlock()` or its lease either way.
-- **Limits:** confirmation means the peer applied this write, even when concurrent commits reach the log out of key order. Two cases are weaker. A peer on an earlier version that cannot report this, such as v5.4.0, acknowledges only the highest log key it has applied, so a write can count as confirmed while still in flight when a newer write logged before it has already arrived there; upgrading every peer removes this. And when a link reconnects by resuming from the highest key the peer received, because the peer has no usable delivery checkpoint from this node, a write not sent yet whose key is below that one is skipped on that link whenever it commits, and can still count as confirmed. It is not a quorum: in a cluster of three or more, the next holder can be admitted through a peer that did not confirm. A power loss between the local commit and the acknowledgment can still lose the write, and the caller then sees no success.
+- **Limits:** confirmation means the peer applied this write, even when concurrent commits reach the log out of key order. Two cases are weaker. A peer on an earlier version that cannot report this, such as v5.4.0, acknowledges only the highest log key it has applied, so a write can count as confirmed while still in flight when a newer write logged before it has already arrived there; upgrading every peer removes this. And when a link reconnects while the peer has no usable delivery checkpoint from this node, this version resumes it past the last write the peer applied, in log order, so a write not sent yet is sent whenever it commits. If either node runs an earlier version, or the peer has received nothing from this node since a base copy that found this node's log empty, the link resumes from the highest key the peer received instead: a write not sent yet whose key is below that one is skipped on that link, and can still count as confirmed. It is not a quorum: in a cluster of three or more, the next holder can be admitted through a peer that did not confirm. A power loss between the local commit and the acknowledgment can still lose the write, and the caller then sees no success.
 - **Cost:** each locked commit waits one replication round trip.
 - The value is read at startup, so restart a node after changing it.
 

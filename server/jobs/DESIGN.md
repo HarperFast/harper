@@ -6,7 +6,7 @@ what survived the death, not by what killed it:
 
 - The **process** is gone — crash, `restart`, `HARPER_EXIT_ON_RESTART` under an orchestrator. The next
   boot's `reconcileInterruptedJobs()` claims every unfinished row whose `owner_instance` is not this
-  process's, which is all of them (harper#2635).
+  process's, which is all of them (harper#2635), bar a `deferred_to` row a restore receipt still names.
 - The **thread** is gone but the process is not. The boot sweep cannot see these: the row still carries
   the running process's own `owner_instance`, and the sweep only runs at boot. `startJobWorker`'s exit
   hook settles them instead, via `settleAbandonedJob()`.
@@ -25,3 +25,9 @@ it repeats any effects the first run applied, and a replacement started after th
 settle that fails is logged and not retried in-process; the next boot's sweep claims the row. These are **options** rather than listeners the caller attaches to the
 returned worker because `startCopy()` restarts through the same options object: a listener bound to the
 first worker never reaches the replacements, which can die the same way.
+
+Main also decides, in one order, between starting a job's worker and withdrawing a job whose queuing
+thread exited first (`markJobWorkerStarted` / `withdrawUnstartedJob`): a `START_JOB` that arrives for a
+withdrawn job is dropped, since its row was settled and a restore's staged archive removed. A sibling's
+`REMOVE_PORT` can report the exit before main has read the dead thread's messages, so neither side may
+assume the other has run.

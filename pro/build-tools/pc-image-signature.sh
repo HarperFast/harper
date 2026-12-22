@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Deterministic content signature over the pointer-compression base image's build
-# inputs. publish-node-pc-image records a `sig-<hash>` tag from it; the daily
-# check-node-pc-image-drift job recomputes it from the repo pins and probes for
+# inputs. pro-publish-node-pc-image.yaml records a `sig-<hash>` tag from it; the daily
+# pro-check-node-pc-image-drift.yaml job recomputes it from the repo pins and probes for
 # that tag. Both call THIS script so their hashes agree byte-for-byte — do not
 # reimplement the formula in either workflow.
 #

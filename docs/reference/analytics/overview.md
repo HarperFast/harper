@@ -135,31 +135,45 @@ Example aggregate entry:
 }
 ```
 
+<VersionBadge type="changed" version="v5.4.0" />
+
+Gauges that each thread reports and aggregation sums across threads (`memory`, `read-transaction-queue-depth`, `write-transaction-queue-depth`, `mqtt-connections`, and `ws-connections`) carry the aggregation `period` on their aggregate rows; before v5.4.0 it read `0`. Aggregate `memory` and queue-depth rows also no longer carry `threadId`, which held the sum of the reporting threads' ids. Raw entries keep their `threadId`.
+
 ## Standard Metrics
 
 Harper automatically tracks the following metrics for all services. Applications can also define custom metrics via [`server.recordAnalytics()`](../http/api.md#serverrecordanalyticsvalue-metric-path-method-type).
 
 ### HTTP Metrics
 
-| `metric`           | `path`        | `method`       | `type`                      | Unit  | Description                              |
-| ------------------ | ------------- | -------------- | --------------------------- | ----- | ---------------------------------------- |
-| `duration`         | resource path | request method | `cache-hit` or `cache-miss` | ms    | Duration of request handler              |
-| `duration`         | route path    | request method | `fastify-route`             | ms    | Duration of Fastify route handler        |
-| `duration`         | operation     |                | `operation`                 | ms    | Duration of Operations API operation     |
-| `success`          | resource path | request method |                             | %     | Percentage of successful requests        |
-| `success`          | route path    | request method | `fastify-route`             | %     |                                          |
-| `success`          | operation     |                | `operation`                 | %     |                                          |
-| `bytes-sent`       | resource path | request method |                             | bytes | Response bytes sent                      |
-| `bytes-sent`       | route path    | request method | `fastify-route`             | bytes |                                          |
-| `bytes-sent`       | operation     |                | `operation`                 | bytes |                                          |
-| `transfer`         | resource path | request method | `operation`                 | ms    | Duration of response transfer            |
-| `transfer`         | route path    | request method | `fastify-route`             | ms    |                                          |
-| `transfer`         | operation     |                | `operation`                 | ms    |                                          |
-| `socket-routed`    |               |                |                             | %     | Percentage of sockets immediately routed |
-| `tls-handshake`    |               |                |                             | ms    | TLS handshake duration                   |
-| `tls-reused`       |               |                |                             | %     | Percentage of TLS sessions reused        |
-| `cache-hit`        | table name    |                |                             | %     | Percentage of cache hits                 |
-| `cache-resolution` | table name    |                |                             | ms    | Duration of resolving uncached entries   |
+| `metric`             | `path`        | `method`       | `type`                      | Unit  | Description                                                                                                                   |
+| -------------------- | ------------- | -------------- | --------------------------- | ----- | ----------------------------------------------------------------------------------------------------------------------------- |
+| `duration`           | resource path | request method | `cache-hit` or `cache-miss` | ms    | Duration of request handler                                                                                                   |
+| `duration`           | route path    | request method | `fastify-route`             | ms    | Duration of Fastify route handler                                                                                             |
+| `duration`           | operation     |                | `operation`                 | ms    | Duration of Operations API operation                                                                                          |
+| `request-time`       | resource path | request method | `cache-hit` or `cache-miss` | ms    | Time from dispatch to response ready, request queue wait included (see [`request-time`](#request-time))                       |
+| `request-time`       | route path    | request method | `fastify-route`             | ms    |                                                                                                                               |
+| `request-time`       | operation     |                | `operation`                 | ms    |                                                                                                                               |
+| `duration-by-thread` |               |                |                             | ms    | `duration` per worker thread across all its requests, in `hdb_analytics` only (see [per-thread metrics](#per-thread-metrics)) |
+| `success`            | resource path | request method |                             | %     | Percentage of successful requests                                                                                             |
+| `success`            | route path    | request method | `fastify-route`             | %     |                                                                                                                               |
+| `success`            | operation     |                | `operation`                 | %     |                                                                                                                               |
+| `bytes-sent`         | resource path | request method |                             | bytes | Response bytes sent                                                                                                           |
+| `bytes-sent`         | route path    | request method | `fastify-route`             | bytes |                                                                                                                               |
+| `bytes-sent`         | operation     |                | `operation`                 | bytes |                                                                                                                               |
+| `transfer`           | resource path | request method | `operation`                 | ms    | Duration of response transfer                                                                                                 |
+| `transfer`           | route path    | request method | `fastify-route`             | ms    |                                                                                                                               |
+| `transfer`           | operation     |                | `operation`                 | ms    |                                                                                                                               |
+| `socket-routed`      |               |                |                             | %     | Percentage of sockets immediately routed                                                                                      |
+| `tls-handshake`      |               |                |                             | ms    | TLS handshake duration                                                                                                        |
+| `tls-reused`         |               |                |                             | %     | Percentage of TLS sessions reused                                                                                             |
+| `cache-hit`          | table name    |                |                             | %     | Percentage of cache hits                                                                                                      |
+| `cache-resolution`   | table name    |                |                             | ms    | Duration of resolving uncached entries                                                                                        |
+
+#### `request-time`
+
+<VersionBadge version="v5.4.0" />
+
+`request-time` measures from when Harper dispatches a request to when its response is ready, before the body is sent: the handler time that `duration` records, plus any wait in the HTTP request queue that [`http.requestQueueLimit`](../http/configuration.md#httprequestqueuelimit) bounds. It is recorded only for requests that pass through that queue, which are those with a method other than `GET`, `HEAD`, and `OPTIONS`, and only when analytics is enabled as the request arrives. It does not include the TLS handshake, request parsing, or any wait for the event loop before dispatch; [`event-loop-delay`](#per-thread-metrics) covers that wait. For a request that Node's HTTP server hands to a Fastify route, it also includes the Harper request chain that ran first, such as authentication; a request the uWS backend hands to Fastify records no `request-time`. Raw entries carry `mean` and `distribution` in milliseconds and a `count` of requests, and aggregate rows add percentiles. It is not recorded on Bun.
 
 ### MQTT / WebSocket Metrics
 
@@ -172,6 +186,91 @@ Harper automatically tracks the following metrics for all services. Applications
 | `connection`       | `ws`   | `connect`    |        | %     | Percentage of successful WebSocket connections   |
 | `connection`       | `ws`   | `disconnect` |        | %     | Percentage of explicit WebSocket disconnects     |
 | `bytes-sent`       | topic  | mqtt command | `mqtt` | bytes | Bytes sent for a given MQTT command and topic    |
+
+#### MQTT Refusals, Disconnects, and Delivery Health
+
+<VersionBadge version="v5.5.0" />
+
+| `metric`                | `path` | `method`                                         | Unit  | Description                                                                          |
+| ----------------------- | ------ | ------------------------------------------------ | ----- | ------------------------------------------------------------------------------------ |
+| `mqtt-refused`          | reason | `connect`, `certificate`, `subscribe`, `publish` | count | A refused connection, client certificate, SUBSCRIBE filter, or PUBLISH, by reason    |
+| `mqtt-disconnect`       | cause  |                                                  | count | The end of an accepted connection, by cause                                          |
+| `mqtt-backpressure`     |        |                                                  | count | Deliveries that found the connection's socket buffer full and waited for it to drain |
+| `mqtt-delivery-latency` |        |                                                  | ms    | Time from a message's write to its delivery being written to a subscriber, sampled   |
+| `mqtt-subscriptions`    |        |                                                  | count | Subscriptions held by connected sessions (gauge, `subscriptions`)                    |
+| `mqtt-backlog`          |        |                                                  | count | Unacknowledged and queued messages of connected sessions (gauge, see below)          |
+| `mqtt-backlog-peak`     |        |                                                  | count | The largest backlog of any one connected session (gauge, see below)                  |
+
+The `mqtt-refused`, `mqtt-disconnect`, and `mqtt-backpressure` rows count events: read `count` (equal to `total`). Any `ratio` they carry is 1 and is not a success rate. The existing `connection` rows keep their success percentages.
+
+`mqtt-refused` methods:
+
+- `connect`: the connection was refused, once per connection. This includes a TLS handshake that Harper rejected on the MQTT secure port, which never reaches MQTT, and a connection that sent anything other than a valid CONNECT first. A TLS handshake that fails on the HTTP port, which MQTT over WebSocket shares, is not counted. A connection that a worker turns away because it is [shutting down](../mqtt/overview.md) is counted under `shutdown`.
+- `certificate`: the client certificate failed verification after the handshake ([`mtls.certificateVerification`](../security/certificate-verification.md)), failed TLS verification when `mtls.required` is off, or names no user. The connection continues, and can still be admitted by the credentials in its CONNECT; if it is then refused, that refusal is counted too, under `connect`.
+- `subscribe`: one refused filter in a SUBSCRIBE packet.
+- `publish`: one refused PUBLISH, at any QoS. A QoS 2 PUBLISH past the Receive Maximum ends the connection instead, and is counted as a `protocol-error` disconnect.
+
+Every `path` value is one of these, so the number of rows is bounded and a row never names a client, user, topic, or certificate:
+
+| Reason                    | Refused because                                                                                                                        |
+| ------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
+| `bad-credentials`         | The username and password were rejected, or the WebSocket upgrade's credentials were                                                   |
+| `authentication-required` | The CONNECT carried no credentials and `mqtt.requireAuthentication` is on                                                              |
+| `not-authorized`          | `authorizeClient` or the resource's permissions denied it                                                                              |
+| `certificate-missing`     | A client certificate is required and none was presented                                                                                |
+| `certificate-untrusted`   | The certificate does not chain to a trusted certificate authority                                                                      |
+| `certificate-expired`     | The certificate is expired or not yet valid                                                                                            |
+| `certificate-revoked`     | The certificate was revoked                                                                                                            |
+| `certificate-unverified`  | Revocation could not be checked and verification fails closed, or, over WebSocket, verification failed                                 |
+| `tls-handshake`           | The TLS handshake failed for another reason, such as no shared protocol version or cipher                                              |
+| `protocol-error`          | A packet before the CONNECT, a malformed packet, a second CONNECT, or more data than Harper holds for a connection it has not accepted |
+| `protocol-version`        | The CONNECT asked for an unsupported MQTT protocol version                                                                             |
+| `shutdown`                | The worker was shutting down or restarting: a CONNECT answered with `0x88` (server unavailable), or a new connection closed on arrival |
+| `session-failure`         | The session could not be started, such as an earlier connection for the client id not finishing in time                                |
+| `topic-invalid`           | No resource serves the topic                                                                                                           |
+| `payload-invalid`         | The PUBLISH payload could not be decoded in the connection's content type                                                              |
+| `server-error`            | The server failed the request, including an authentication backend failing                                                             |
+
+A TLS client that disconnects before completing the handshake (as a TCP health check does) is not counted.
+
+`mqtt-disconnect` counts each connection whose CONNECT was accepted exactly once, so refused connections are not disconnects:
+
+| Cause               | The connection ended because                                                                                                        |
+| ------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
+| `client-disconnect` | The client sent DISCONNECT                                                                                                          |
+| `connection-lost`   | The client closed or lost the connection without DISCONNECT                                                                         |
+| `keepalive-timeout` | The client sent nothing for one and a half keepalive intervals                                                                      |
+| `takeover`          | A newer connection with the same client id took over the session                                                                    |
+| `shutdown`          | Harper or its worker threads shut down or restarted; counted when the shutdown starts, before the close lands                       |
+| `protocol-error`    | After its CONNECT was accepted, the client sent a malformed packet, sent a second CONNECT, or broke a limit such as Receive Maximum |
+| `socket-error`      | The socket failed                                                                                                                   |
+| `server-error`      | Harper ended the session after a delivery or subscription failure                                                                   |
+
+A forced exit that skips the shutdown sequence can lose the last second of these counts.
+
+`mqtt-delivery-latency` samples about one delivery in 31 on each thread, alternating strides of 31 and 30 so a fixed fan-out does not always sample the same subscriber, and at most 1,000 per second, so its cost does not grow with traffic. It measures from the write's transaction timestamp to the moment Harper writes the delivery to the subscriber's connection, not to the client receiving it. That timestamp is taken when the transaction starts writing, so time a transaction stays open before it commits is included. It is compared with the server's clock, so a write replicated from another node shifts by the clock difference between the two, and a `table.lock()` floor ahead of the clock (up to `storage.maxLockClockSkew`) can make a delay read as 0. A delivery that is never written, because the connection closed first, is not sampled. It covers deliveries of writes, including a durable session catching up after it reconnects, and skips retained state sent when a subscription starts and messages an application resource yields without a transaction timestamp.
+
+`mqtt-subscriptions`, `mqtt-backlog` and `mqtt-backlog-peak` are gauges each thread computes from its connected sessions when it reports. Aggregation sums `mqtt-subscriptions` and `mqtt-backlog` across threads, like `mqtt-connections`. It keeps one `mqtt-backlog-peak` row per thread, with a `thread` field, since a sum of maxima would overstate them: take the largest value across threads.
+
+| Row                 | Field               | Description                                                                            |
+| ------------------- | ------------------- | -------------------------------------------------------------------------------------- |
+| `mqtt-backlog`      | `unacknowledged`    | QoS 1 and 2 deliveries awaiting acknowledgement (in a durable session, every one sent) |
+| `mqtt-backlog`      | `queued`            | Messages waiting in subscriptions to be sent                                           |
+| `mqtt-backlog`      | `waitingOnDrain`    | Connections whose socket buffer is full at the moment of the report                    |
+| `mqtt-backlog-peak` | `maxUnacknowledged` | The most any one session on the thread has unacknowledged                              |
+| `mqtt-backlog-peak` | `maxQueued`         | The most any one session on the thread has queued                                      |
+
+These cover connected sessions only. A durable session whose client is disconnected holds no state in memory, so the messages it will receive when it reconnects are not counted. A thread reports these gauges each second while it has a connected session. When its last session leaves it reports zeros for two seconds, then none until a session connects; an aggregated row covering that moment can still show earlier values, so treat a thread with no newer row as 0. Being sampled once a report, a queue that fills and empties between reports is not seen.
+
+### Subscription Metrics
+
+<VersionBadge version="v5.4.4" />
+
+| `metric`                | `path`                                  | `method` | `type` | Unit  | Description                                                                                                                                                                                                              |
+| ----------------------- | --------------------------------------- | -------- | ------ | ----- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `subscription-overflow` | `sse`, `ws`, `mqtt`, `ndjson` or `http` |          |        | count | Subscribers disconnected for falling more than [`subscriptions.maxQueuedEvents`](../configuration/options.md#subscriptions) behind; `http` is a subscription streamed in any other format (JSON, CBOR, MessagePack, CSV) |
+
+An MQTT connection closed for an overflow is also counted in `mqtt-disconnect`, under the `server-error` cause.
 
 ### Replication Metrics
 
@@ -227,6 +326,21 @@ write load. However, a wedged commit contributes no sample until it settles —
 [`write-transaction-queue-depth`](#transaction-queue-depth-metrics) stays elevated instead. Use this
 distribution with the server log: the "Rejecting writes on this thread" error is the authoritative
 signal when the guard trips. Tune the threshold against a baseline for your workload.
+
+### Per-Thread Metrics
+
+<VersionBadge version="v5.4.0" />
+
+| `metric`             | Key attributes              | Other    | Unit | Description                                                                                |
+| -------------------- | --------------------------- | -------- | ---- | ------------------------------------------------------------------------------------------ |
+| `event-loop-delay`   | `mean`, `maxDelay`, `count` | `thread` | ms   | How late the thread's event loop ran a 20 ms timer, on average and at worst                |
+| `duration-by-thread` | `mean`, `count`             | `thread` | ms   | Handler `duration` across every request one worker thread handled, in `hdb_analytics` only |
+
+Each `hdb_analytics` row names its thread in `thread`, the thread's `worker_threads` `threadId`, which changes when a worker is replaced. In `hdb_raw_analytics` the same id is the entry's `threadId`.
+
+`event-loop-delay` comes from Node's [`monitorEventLoopDelay`](https://nodejs.org/api/perf_hooks.html#perf_hooksmonitoreventloopdelayoptions), which fires a timer every 20 ms. `mean` and `maxDelay` are the milliseconds by which it fired late, so an idle thread reads about 0, and `count` is the number of timer firings, not requests. A thread writes an entry only in a second in which it recorded other analytics. The measurement restarts with each report, and again when activity resumes after a quiet gap of more than a second, so a stall during that gap is not reported. A stall that begins in the same loop turn as that restart, or as a report's flush, is not measured either. An `hdb_analytics` row carries the count-weighted `mean`, the largest `maxDelay` in the period, and the summed `count`, with no percentiles. It is not recorded on Bun.
+
+`duration-by-thread` exists only in `hdb_analytics`: aggregation combines every `duration` entry a thread recorded in the period into one row for that thread, with the total `count` and the count-weighted `mean`, and keeps no percentiles. The per-path detail for each thread stays in `hdb_raw_analytics`, whose raw entries carry their `threadId`. The `duration` rows are unchanged, so do not add the two together.
 
 ### Resource Usage Metrics
 

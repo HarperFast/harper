@@ -33,6 +33,7 @@ const OPERATION_API_NAME_ALIASES = new Map([
 	['package_custom_function_project', 'package_component'],
 	['deploy_custom_function_project', 'deploy_component'],
 	['delete_records_before', 'delete_files_before'],
+	['restore_backup_archive', 'restore_backup'],
 ]);
 
 const STRUCTURE_TABLE_OPERATIONS = new Set(['create_table', 'drop_table', 'create_attribute', 'drop_attribute']);

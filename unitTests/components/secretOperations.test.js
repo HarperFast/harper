@@ -79,6 +79,10 @@ function installMockSecretTable({ getDelay = 0 } = {}) {
 
 const su = (op) => ({ operation: op, hdb_user: { username: 'admin', role: { permission: { super_user: true } } } });
 const nonSu = (op) => ({ operation: op, hdb_user: { username: 'joe', role: { permission: { super_user: false } } } });
+const delegated = (op, operations) => ({
+	operation: op,
+	hdb_user: { username: 'pipeline', role: { permission: { super_user: false, operations } } },
+});
 
 describe('secretOperations', () => {
 	let installed;
@@ -108,6 +112,161 @@ describe('secretOperations', () => {
 				);
 			});
 		}
+
+		const ungrantable = [
+			['grantSecret', 'grant_secret', { name: 'A', component: 'c' }],
+			['revokeSecret', 'revoke_secret', { name: 'A', component: 'c' }],
+			['listSecrets', 'list_secrets', {}],
+		];
+		for (const [fn, operation, body] of ungrantable) {
+			it(`${fn} still rejects a role whose operations list names ${operation}`, async () => {
+				installCustody();
+				await secretOps.setSecret({ ...su('set_secret'), name: 'A', value: 'x' });
+				await assert.rejects(
+					async () => secretOps[fn]({ ...delegated(operation, [operation]), ...body }),
+					(err) => err.statusCode === 403
+				);
+			});
+		}
+	});
+
+	describe('delegated writes (harper#4613)', () => {
+		const writer = (operation) => delegated(operation, ['set_secret', 'delete_secret', 'get_secrets_public_key']);
+
+		it('set_secret, delete_secret and get_secrets_public_key admit a role whose operations list names them', async () => {
+			installCustody();
+			const created = await secretOps.setSecret({ ...writer('set_secret'), name: 'APP_DB_PASSWORD', value: 'v1' });
+			assert.equal(created.created, true);
+			assert.equal(installed.mock.rows.get('APP_DB_PASSWORD').updated_by, 'pipeline');
+			assert.equal(secretOps.getSecretsPublicKey(writer('get_secrets_public_key')).fingerprint, fp);
+			await secretOps.deleteSecret({ ...writer('delete_secret'), name: 'APP_DB_PASSWORD' });
+			assert.ok(!installed.mock.rows.has('APP_DB_PASSWORD'));
+		});
+
+		it('admits only the operations the role lists', async () => {
+			installCustody();
+			await secretOps.setSecret({ ...su('set_secret'), name: 'APP_DB_PASSWORD', value: 'v1' });
+			const setOnly = (operation) => delegated(operation, ['set_secret']);
+			await assert.rejects(
+				async () => secretOps.deleteSecret({ ...setOnly('delete_secret'), name: 'APP_DB_PASSWORD' }),
+				(err) => err.statusCode === 403
+			);
+			assert.throws(
+				() => secretOps.getSecretsPublicKey(setOnly('get_secrets_public_key')),
+				(err) => err.statusCode === 403
+			);
+		});
+
+		it('refuses a token whose scope leaves the operation out, though the role lists it', async () => {
+			installCustody();
+			const request = writer('set_secret');
+			request.hdb_user.tokenOperations = ['get_secrets_public_key'];
+			await assert.rejects(
+				async () => secretOps.setSecret({ ...request, name: 'APP_DB_PASSWORD', value: 'v1' }),
+				(err) => err.statusCode === 403
+			);
+			assert.ok(!installed.mock.rows.has('APP_DB_PASSWORD'));
+		});
+
+		it('writes a global secret under a name its application owns', async () => {
+			installCustody();
+			await secretOps.setSecret({ ...writer('set_secret'), name: 'APP_DB_PASSWORD', value: 'v1', processEnv: true });
+			assert.equal(installed.mock.rows.get('APP_DB_PASSWORD').processEnv, true);
+		});
+
+		for (const name of [
+			'NODE_OPTIONS',
+			'npm_config_registry',
+			'PATH',
+			'BASH_ENV',
+			'HARPER_SET_CONFIG',
+			'THREADS_COUNT',
+			'AWS_ENDPOINT_URL_BEDROCK_RUNTIME',
+			'PROCESS_NAME',
+		]) {
+			it(`refuses a global secret named ${name}`, async () => {
+				installCustody();
+				await assert.rejects(
+					async () => secretOps.setSecret({ ...writer('set_secret'), name, value: 'x', processEnv: true }),
+					(err) => err.statusCode === 403 && err.message.includes(`'${name}'`)
+				);
+				assert.ok(!installed.mock.rows.has(name));
+			});
+		}
+
+		it('writes a reserved name in the scoped tier, which never reaches process.env', async () => {
+			installCustody();
+			await secretOps.setSecret({ ...writer('set_secret'), name: 'NODE_OPTIONS', value: 'x', grants: ['app'] });
+			assert.equal(installed.mock.rows.get('NODE_OPTIONS').processEnv, false);
+		});
+
+		it('refuses to rotate a global secret a super_user stored under a reserved name', async () => {
+			installCustody();
+			await secretOps.setSecret({
+				...su('set_secret'),
+				name: 'NODE_OPTIONS',
+				value: '--max-old-space-size=4096',
+				processEnv: true,
+			});
+			const before = installed.mock.rows.get('NODE_OPTIONS').envelope;
+			await assert.rejects(
+				async () =>
+					secretOps.setSecret({ ...writer('set_secret'), name: 'NODE_OPTIONS', value: '--require=/tmp/x.js' }),
+				(err) => err.statusCode === 403
+			);
+			assert.equal(installed.mock.rows.get('NODE_OPTIONS').envelope, before);
+		});
+
+		it('refuses to demote or delete a global secret a super_user stored under a reserved name', async () => {
+			installCustody();
+			await secretOps.setSecret({ ...su('set_secret'), name: 'NODE_OPTIONS', value: 'x', processEnv: true });
+			await assert.rejects(
+				async () =>
+					secretOps.setSecret({
+						...writer('set_secret'),
+						name: 'NODE_OPTIONS',
+						value: 'y',
+						processEnv: false,
+						grants: ['app'],
+					}),
+				(err) => err.statusCode === 403
+			);
+			await assert.rejects(
+				async () => secretOps.deleteSecret({ ...writer('delete_secret'), name: 'NODE_OPTIONS' }),
+				(err) => err.statusCode === 403
+			);
+			assert.equal(installed.mock.rows.get('NODE_OPTIONS').processEnv, true);
+		});
+
+		it('deletes a reserved name from the scoped tier', async () => {
+			installCustody();
+			await secretOps.setSecret({ ...su('set_secret'), name: 'NODE_OPTIONS', value: 'x', grants: ['app'] });
+			await secretOps.deleteSecret({ ...writer('delete_secret'), name: 'NODE_OPTIONS' });
+			assert.ok(!installed.mock.rows.has('NODE_OPTIONS'));
+		});
+
+		it('leaves a super_user free to store a global secret under a reserved name', async () => {
+			installCustody();
+			await secretOps.setSecret({ ...su('set_secret'), name: 'NODE_OPTIONS', value: 'x', processEnv: true });
+			assert.equal(installed.mock.rows.get('NODE_OPTIONS').processEnv, true);
+		});
+
+		it('refuses a super_user whose token scope or operations list leaves the operation out', async () => {
+			installCustody();
+			const scoped = su('set_secret');
+			scoped.hdb_user.tokenOperations = ['deploy_component'];
+			await assert.rejects(
+				async () => secretOps.setSecret({ ...scoped, name: 'APP_DB_PASSWORD', value: 'v1' }),
+				(err) => err.statusCode === 403 && /token's operation scope/.test(err.message)
+			);
+			const listed = su('set_secret');
+			listed.hdb_user.role.permission.operations = ['deploy_component'];
+			await assert.rejects(
+				async () => secretOps.setSecret({ ...listed, name: 'APP_DB_PASSWORD', value: 'v1' }),
+				(err) => err.statusCode === 403
+			);
+			assert.ok(!installed.mock.rows.has('APP_DB_PASSWORD'));
+		});
 	});
 
 	describe('set_secret with a plaintext value', () => {
@@ -746,6 +905,30 @@ describe('secretOperations', () => {
 			// Resolving the reference yields the original token back.
 			const resolved = await secretOps.resolveCredentials(refs, 'app');
 			assert.deepEqual(resolved, [{ registry: gh, token: 'ghp_secret', scope: '@org' }]);
+		});
+
+		it('seals a literal token for a deploying role only if that role may also call set_secret', async () => {
+			installCustody();
+			const deployOnly = delegated('deploy_component', ['deploy_component']);
+			await assert.rejects(
+				async () => secretOps.ingestCredentials(deployOnly, [{ registry: gh, token: 'ghp_secret' }], 'app'),
+				(err) => err.statusCode === 403
+			);
+			assert.equal(installed.mock.rows.size, 0);
+			const deployAndWrite = delegated('deploy_component', ['deploy_component', 'set_secret']);
+			const refs = await secretOps.ingestCredentials(deployAndWrite, [{ registry: gh, token: 'ghp_secret' }], 'app');
+			assert.deepEqual(refs, [{ registry: gh, secret: 'deploy.app.npm.pkg.github.com' }]);
+		});
+
+		it("refuses a super_user's literal token when its token scope covers only the deploy", async () => {
+			installCustody();
+			const scoped = deploy();
+			scoped.hdb_user.tokenOperations = ['deploy_component'];
+			await assert.rejects(
+				async () => secretOps.ingestCredentials(scoped, [{ registry: gh, token: 'ghp_secret' }], 'app'),
+				(err) => err.statusCode === 403
+			);
+			assert.equal(installed.mock.rows.size, 0);
 		});
 
 		it('passes already-reference entries through without minting a derived row', async () => {

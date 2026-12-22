@@ -1,6 +1,6 @@
 # resources/ — map
 
-Where things are in `resources/`. The rules live in [DESIGN.md](DESIGN.md): read the note before you change code it names. To list the symbols in a file, run `npm run outline -- <file>` or use the LSP tool's document/workspace symbol lookup. `grep -n '#section:' resources/Table.ts` lists the sections of the `makeTable()` factory.
+Where things are in `resources/`. The rules live in [DESIGN.md](DESIGN.md): read the note before you change code it names. To list the symbols in a file, run `npm run outline -- <file>` or the LSP tool's symbol lookup. `grep -n '#section:' resources/Table.ts` lists the sections of the `makeTable()` factory.
 
 ## Files
 
@@ -11,9 +11,9 @@ Where things are in `resources/`. The rules live in [DESIGN.md](DESIGN.md): read
 - `databases.ts` — catalog, table declarations, index backfill, close/drop, `prepareLmdbCompaction`
 - `RecordEncoder.ts`, `asBinary.ts` — record metadata encoding, `entryMap`, `RecordObject`
 - `PrimaryRocksDatabase.ts`, `RocksIndexStore.ts` — RocksDB primary and index stores
-- `RocksTransactionLogStore.ts`, `auditStore.ts` — per-origin transaction logs; audit records, audit floor, per-log purge bounds, database generation
+- `RocksTransactionLogStore.ts`, `auditStore.ts` — per-origin transaction logs; audit records and floor, log purge bounds, generation, snapshot join
 - `replayLogs.ts`, `replayLogsGuards.ts` — crash replay of the transaction logs
-- `transactionBroadcast.ts`, `IterableEventQueue.ts` — commit notification fan-out; subscription queues
+- `transactionBroadcast.ts`, `IterableEventQueue.ts` — commit notification fan-out; subscription queues, `limitQueued`
 - `subscriptionCheckpoint.ts`, `originClosedFloor.ts` — per-origin subscription checkpoints; the certified local log floor
 - `transactionLogAbortMarkers.ts` — the process-latched abort-marker and write-intent settings (`latchAbortMarkers`, `latchWriteIntents`)
 - `search.ts` — FIQL parsing, condition planning and estimation, index scans, joins

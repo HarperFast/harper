@@ -19,7 +19,7 @@ it stops at `firstForPeriod + toPeriod` so one cycle's main-thread msgpackr deco
   a backlog longer than one window and every report written while the cycle ran, because nothing
   reads below the cursor again.
 - **A cycle that reads nothing leaves it where it is.** An empty scan is not proof that nothing is
-  there: worker report delivery does not await its `primaryStore.put`, so a report can be uncommitted and
+  there: worker report delivery does not await its table `put`, so a report can be uncommitted and
   invisible to the scan while carrying a key older than anything the cycle could compare against. No
   wall-clock reading is safe to put in the cursor for the same reason.
 
@@ -98,6 +98,12 @@ thread record carries nothing but measures and its `count`, which the thread cou
 the fold keeps `total`/`ratio` on non-thread actions only, so a `ratio` on a thread record is
 always a caller's measure.
 
+### A bucketed read returns the mean stored row (`resources/analytics/read.ts`)
+
+`get_analytics` with `bucket_ms` folds rows into one per (epoch bucket, node, series) in `bucketResults`. A stored row's measures can be gauges or per-period deltas (the RocksDB counters, `resource-usage`) with nothing to tell them apart, so every numeric measure, `count` and `period` included, is averaged: when every folded row carries both, the mean of deltas over the mean of periods is their rate, exactly. Only per-observation statistics (`mean`, `median`, `pN`) weigh by `count`; `ratio` is recomputed as Σtotal/Σcount over every row carrying both, because a single-sample period is stored without one, and a peer's row folds into itself; `max[A-Z]` measures take the max (`MAX_MEASURE_NAME`, shared with the writer); a `cumulative` series is replaced by its newest row; `bucketRows` restores the total of a per-period counter that every folded row carries, and weighs only a peer's response, since a stored row's `bucketRows` is a caller's measure.
+
+A bucket is emitted when the stream passes it only when a two-sided window pins the scan to primary-key order, so `get()` closes an open end (the operation requires `start_time`); any other shape, an `or` of id ranges included, can revisit a bucket, so all are held to the end. With an explicit `get_attributes` the search also reads the series attributes, `count`, `total` and `cumulative` (`withBucketInputs`), because a projection pushed into the search would merge series and drop weights; the folded row is projected back. The coordinator of a `replicated` query folds every peer's rows again, weighting by `bucketRows`, so a peer that ignores `bucket_ms` cannot return raw rows into a bucketed response. Pinned by `bucketedRead.test.js` and the `bucketResults` cases in `read.test.js`.
+
 ## Full-text collection follows actual handle ownership
 
 `fullTextTelemetry.ts` keeps private per-handle baselines and carries exact counters into a stable worker/index/role series. `nativeFullTextTelemetry.test.js` pins reader churn, wrap/precision, optional recording unions and peer-gauge aggregation; cached aggregate names include null leaves, so a live peer's queue age survives a newest null observation. `nativeFullTextTelemetryClose.test.js` holds backend close across live-peer timer ticks and recording changes: closing handles are neither sampled nor reconfigured until settlement. Completed registrations release references; inactive groups remain until their final row drains. Pending export has a 128-row bound with explicit drop counts. Graceful HTTP/job exit reuses the serialized analytics flush after owner cleanup, drains pending rows and samples open handles without overflowing that bound (`nativeFullTextTelemetryShutdown.test.js`).
@@ -106,4 +112,4 @@ always a caller's measure.
 
 `watchFullTextTelemetryConfiguration` initializes and reloads through the shared watcher's nested root, environment overlay and transactional `refreshConfigSubtree`; it never reads the missing camel-case flat aggregate. Invalid edits retain valid policy. Missing files retain valid policy and overrides, matching the root watcher; valid edits retire only changed overrides. `fullTextTelemetryConfiguration.test.js` pins initialization, override retirement and deletion/recreation. Native runtime/query policy remains frozen separately. Binding telemetry types are structural: `buildDist.test.mjs` checks compilation and emitted declarations without the optional package.
 
-Final main-thread analytics flush awaits its own raw write and the raw store’s existing commit barrier for worker reports. This is commit completion, not a new disk-sync guarantee; the process shutdown deadline still bounds it. `describe_metric` omits null-valued attributes from inferred metadata rather than describing unavailable scalar observations as objects; stored rows and `get_analytics` retain their null values.
+Final main-thread analytics flush joins pending table writes, including received worker reports still loading their records, before sampling the raw-store commit barrier. This is commit completion, not a new disk-sync guarantee; the process shutdown deadline still bounds it. `describe_metric` omits null-valued attributes from inferred metadata rather than describing unavailable scalar observations as objects; stored rows and `get_analytics` retain their null values.

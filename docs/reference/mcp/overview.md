@@ -23,13 +23,16 @@ Harper implements the [Model Context Protocol](https://modelcontextprotocol.io) 
 
 ## Protocol versions supported
 
-| Version      | Status     | Notes                                                                                  |
-| ------------ | ---------- | -------------------------------------------------------------------------------------- |
-| `2025-06-18` | Preferred  | The version Harper reports in the `initialize` response.                               |
-| `2025-03-26` | Backcompat | Accepted for clients that pin to the earlier rev.                                      |
-| Other        | Negotiated | Per spec, Harper responds with the preferred version; clients downgrade or disconnect. |
+| Version      | Status     | Notes                                                                                                                               |
+| ------------ | ---------- | ----------------------------------------------------------------------------------------------------------------------------------- |
+| `2025-11-25` | Preferred  | <VersionBadge version="v5.5.0" /> Answered to a client that asks for it, and to any client that asks for a version not listed here. |
+| `2025-06-18` | Supported  | Answered to a client that asks for it; the preferred version before 5.5.0.                                                          |
+| `2025-03-26` | Backcompat | Accepted for clients that pin to the earlier rev.                                                                                   |
+| Other        | Negotiated | Per spec, Harper responds with the preferred version; clients downgrade or disconnect.                                              |
 
-The negotiation behavior follows the MCP spec's "server MUST respond with a value it does support" rule, so newer SDKs (which may default to a later protocol version Harper does not yet implement) connect cleanly by accepting the downgrade.
+A client gets the version it asks for when Harper supports it, and the preferred version otherwise, as the MCP lifecycle requires. Every later request on the session must carry that version in `MCP-Protocol-Version` or omit the header; any other value gets `400`, once the request passes the method checks (a `DELETE` with [`allowClientDelete`](./configuration.md#mcpsessionallowclientdelete) off gets `405` first). A [stateless](./configuration.md#mcpapplicationstateless) endpoint accepts any supported version on each request.
+
+Harper treats the client's declared capabilities the same way under every version. In particular, a tool's server-to-client requests follow the 2025-11-25 rules for every client: an elicitation is sent only in a mode the client declared (`elicitation: {}` means form mode only), and a sampling request with `tools` only to a client that declared `sampling.tools`. See [Server-to-client requests](./tools-and-resources.md#server-to-client-requests).
 
 ## The two profiles
 

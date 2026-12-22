@@ -28,6 +28,8 @@ Full-text request work limits (`storage.fullText.maxRawHitsPerRequest`, `storage
 
 Additional properties correspond to configuration keys in underscore-separated format (e.g. `logging_level` for `logging.level`, `clustering_enabled` for `clustering.enabled`).
 
+A root component's `package` and `port` are set with `<component>_package` and `<component>_port`. The component name is kept whole, even when it contains `_`: `my_component_package` sets `my_component.package`. The one exception is a component's own nested port: when the part before `_<key>_port` names a component that already has a `package`, or whose `_package` or `_port` is in the same call, the port nests under it, so `my-app_network_port` sets `my-app.network.port`.
+
 For full-text settings, use individual parameter names such as `storage_fullText_maxRawHitsPerRequest`, `storage_fullText_query_maxQueryTerms`, `storage_fullText_query_maxQueryClauses`, `storage_fullText_query_maxFuzzyDistance`, or `storage_fullText_runtime_maxSearchThreads`. `set_configuration` does not accept a whole `storage_fullText` object; use `storage.fullText` as the section name only in the YAML configuration file.
 
 :::warning Replicate cluster-appropriate parameters only
@@ -64,7 +66,7 @@ A replicated call sends the exact same values to every node. Do not include node
 
 ### Response: 200 (replicated)
 
-The `replicated` array reports per-node outcomes. A failed peer appears as `{ "status": "failed", "reason": "...", "node": "..." }` while `message` still reports overall success — always check the array when replicating.
+The `replicated` array reports per-node outcomes. A failed peer appears as `{ "status": "failed", "reason": "...", "node": "..." }` while `message` still reports overall success — always check the array when replicating. <VersionBadge type="changed" version="v5.5.0" /> When the peer answered with an error that has an HTTP status, such as a `400` for a configuration parameter it does not recognize, its entry also has `statusCode`, the status that peer decided. A peer that could not be reached or did not answer has no `statusCode`. A peer older than v5.4.2 sends only its error's text, so its entry has `statusCode` only for a `ClientError`, which reads as `400`.
 
 ```json
 {

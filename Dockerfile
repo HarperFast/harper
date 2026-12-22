@@ -1,5 +1,5 @@
-ARG NODE_BUILD_VERSION=24
-ARG NODE_VERSION=24
+ARG NODE_BUILD_VERSION=26
+ARG NODE_VERSION=26
 
 FROM docker.io/node:${NODE_BUILD_VERSION} AS build
 
@@ -8,6 +8,8 @@ WORKDIR /usr/src/harper
 COPY . .
 
 RUN env NO_USE_GIT=true npm run package
+
+RUN npm run build:native && node native/scripts/pack.mts current native-pack
 
 FROM docker.io/node:${NODE_VERSION} AS run
 
@@ -71,6 +73,15 @@ RUN <<-EOF
   npm cache clean --force
   mkdir -p /home/harperdb/harper
   chown harperdb:harperdb /home/harperdb/harper
+EOF
+
+# The release publishes this platform package with the image, so npm cannot have installed it yet; check
+# that Harper loads it.
+RUN --mount=type=bind,from=build,source=/usr/src/harper,target=/tmp/harper-source <<-EOF
+  set -e
+  sh /tmp/harper-source/native/scripts/installPlatform.sh /tmp/harper-source/native-pack "$NPM_CONFIG_PREFIX/lib/node_modules/harper"
+  cd "$NPM_CONFIG_PREFIX/lib/node_modules/harper"
+  node -e "require('./dist/native/lib/uws.js').App().close()"
 EOF
 
 # Harper config parameters

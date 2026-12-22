@@ -127,6 +127,22 @@ describe('jobOwnership', function () {
 			assert.match(job.message, /an earlier Harper process/);
 		});
 
+		it('settles a deferred job no restore record names as withdrawn, not as interrupted', async function () {
+			const id = await seedJob({ owner_instance: randomUUID(), owner_pid: 999999, deferred_to: 'restore-intent' });
+			seeded.push(id);
+
+			assert.strictEqual(await reconcileInterruptedJobs(), 1);
+
+			const job = await jobTable().get(id);
+			assert.strictEqual(job.status, JOB_STATUS_ENUM.ERROR);
+			assert.match(
+				job.message,
+				/cancelled, or replaced by another restore of the database, so this job did not complete it/
+			);
+			assert.doesNotMatch(job.message, /outcome is unknown|999999/, 'its process exited by design');
+			assert.strictEqual(job.deferred_to ?? null, null);
+		});
+
 		it('leaves a job this process still owns alone', async function () {
 			const id = await seedJob({ owner_instance: JOB_OWNER_INSTANCE_ID, owner_pid: process.pid });
 			seeded.push(id);
@@ -234,19 +250,20 @@ describe('jobOwnership', function () {
 		});
 
 		it('get_job does not expose the internal owner bookkeeping', async function () {
-			const id = await seedJob({ owner_instance: JOB_OWNER_INSTANCE_ID, owner_pid: process.pid });
+			const id = await seedJob({ owner_instance: JOB_OWNER_INSTANCE_ID, owner_pid: process.pid, staging_id: 'staged' });
 			seeded.push(id);
 
 			const [job] = await jobs.handleGetJob({ id });
 			for (const attribute of JOB_OWNER_ATTRIBUTES) {
 				assert.ok(!(attribute in job), `${attribute} must not be returned to clients`);
 			}
+			assert.ok(!('staging_id' in job), 'a staging id begins with the process incarnation');
 			assert.strictEqual(job.id, id);
 		});
 
 		it('get_jobs_by_start_date does not expose it either', async function () {
 			const start = Date.now();
-			const id = await seedJob({ owner_instance: JOB_OWNER_INSTANCE_ID, owner_pid: process.pid });
+			const id = await seedJob({ owner_instance: JOB_OWNER_INSTANCE_ID, owner_pid: process.pid, staging_id: 'staged' });
 			seeded.push(id);
 
 			const result = await jobs.handleGetJobsByStartDate({

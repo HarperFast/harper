@@ -1,0 +1,147 @@
+/**
+ * A node whose only replication worker stops yielding has no sibling to move its subscriptions to
+ * (harper#5189). The subscriber runs one dedicated replication worker and a stall far longer than the recycle
+ * threshold. This proves the recycle and replication afterwards; the stall is an Atomics.wait, which terminate()
+ * interrupts, so it does not cover a predecessor blocked in native code that never exits.
+ */
+import { suite, test, before, after } from 'node:test';
+import assert from 'node:assert';
+import {
+	startHarper,
+	teardownHarper,
+	setupHarperWithFixture,
+	getNextAvailableLoopbackAddress,
+} from '@harperfast/integration-testing';
+import { join } from 'node:path';
+import { sendOperation, readLog, waitForCondition, workerStallInjectorThreads } from './clusterShared.mjs';
+
+process.env.HARPER_INTEGRATION_TEST_INSTALL_SCRIPT = join(
+	import.meta.dirname ?? new URL('.', import.meta.url).pathname,
+	'..',
+	'..',
+	'..',
+	'dist',
+	'pro',
+	'bin',
+	'harper.js'
+);
+
+const DB = 'data';
+const TABLE = 'RecycleTest';
+const CONNECT_TIMEOUT_MS = 60_000;
+const POLL_MS = 500;
+// Longer than the recycle (silence 120s + a reconcile tick + replacement boot + reconnect): the stall must not
+// self-release first, or the subscription would recover without a recycle. A recycled worker is terminated,
+// which ends it sooner.
+const STALL_MS = 300_000;
+const RECYCLE_TIMEOUT_MS = 220_000;
+
+function nodeConfig(hostname) {
+	return {
+		config: {
+			analytics: { aggregatePeriod: -1 },
+			logging: { colors: false, console: true, level: 'debug' },
+			// Pinned: CI's cluster legs set replication.threads, which would replace the threads.count default.
+			replication: { securePort: hostname + ':9933', databases: [DB], threads: 1 },
+		},
+	};
+}
+
+async function dataSocket(subscriber, signal) {
+	const status = await sendOperation(subscriber, { operation: 'cluster_status' }, { signal });
+	for (const connection of status.connections ?? []) {
+		for (const socket of connection.database_sockets ?? []) if (socket.database === DB) return socket;
+	}
+	return undefined;
+}
+
+async function hasRow(node, id, signal) {
+	const result = await sendOperation(
+		node,
+		{ operation: 'search_by_hash', database: DB, table: TABLE, hash_values: [id], get_attributes: ['id'] },
+		{ signal }
+	);
+	return Array.isArray(result) && result.length === 1;
+}
+
+async function waitForReplicated(subscriber, peer, id, description) {
+	await sendOperation(peer, { operation: 'insert', database: DB, table: TABLE, records: [{ id, v: id }] });
+	await waitForCondition((signal) => hasRow(subscriber, id, signal), {
+		timeoutMs: CONNECT_TIMEOUT_MS,
+		pollMs: POLL_MS,
+		description,
+	});
+}
+
+suite('Sole replication worker recycle (harper#5189)', { timeout: 600_000 }, (ctx) => {
+	before(async () => {
+		ctx.nodes = [];
+		const peerCtx = { name: ctx.name, harper: { hostname: await getNextAvailableLoopbackAddress() } };
+		await startHarper(peerCtx, nodeConfig(peerCtx.harper.hostname));
+		ctx.nodes.push(peerCtx.harper);
+		const subscriberCtx = { name: ctx.name, harper: { hostname: await getNextAvailableLoopbackAddress() } };
+		const subscriberOptions = nodeConfig(subscriberCtx.harper.hostname);
+		subscriberOptions.env = { HARPER_TEST_WORKER_STALL: '1', HARPER_TEST_WORKER_STALL_MS: String(STALL_MS) };
+		subscriberOptions.config.threads = workerStallInjectorThreads({ count: 2 });
+		await setupHarperWithFixture(subscriberCtx, join(import.meta.dirname, 'fixture-worker-stall'), subscriberOptions);
+		ctx.nodes.push(subscriberCtx.harper);
+
+		for (const node of ctx.nodes) {
+			await sendOperation(node, {
+				operation: 'create_table',
+				database: DB,
+				table: TABLE,
+				primary_key: 'id',
+				attributes: [
+					{ name: 'id', type: 'ID' },
+					{ name: 'v', type: 'String' },
+				],
+			});
+		}
+	});
+
+	after(async () => {
+		await Promise.all((ctx.nodes ?? []).map((node) => teardownHarper({ harper: node }).catch(() => {})));
+	});
+
+	test('recycles the only replication worker after it stops yielding', async () => {
+		const [peer, subscriber] = ctx.nodes;
+		await sendOperation(subscriber, {
+			operation: 'add_node',
+			hostname: peer.hostname,
+			port: 9933,
+			rejectUnauthorized: false,
+			authorization: subscriber.admin,
+		});
+		await waitForReplicated(subscriber, peer, 'before', 'the seed row to replicate before the stall');
+		const owning = await waitForCondition(
+			async (signal) => {
+				const socket = await dataSocket(subscriber, signal);
+				return socket?.connected === true && socket.threadId ? socket : false;
+			},
+			{ timeoutMs: CONNECT_TIMEOUT_MS, pollMs: POLL_MS, description: 'a connected owner thread' }
+		);
+
+		await fetch(`${subscriber.httpURL}/StallWorker/${owning.threadId}`, {
+			signal: AbortSignal.timeout(3_000),
+		}).catch(() => {});
+
+		const recovered = await waitForCondition(
+			async (signal) => {
+				const socket = await dataSocket(subscriber, signal);
+				return socket?.connected === true && socket.threadId !== owning.threadId ? socket : false;
+			},
+			{
+				timeoutMs: RECYCLE_TIMEOUT_MS,
+				pollMs: POLL_MS,
+				description: 'the subscription to reconnect on the replacement of the recycled replication worker',
+			}
+		);
+		assert.notStrictEqual(recovered.threadId, owning.threadId);
+		assert.ok(
+			new RegExp(`Recycling worker thread ${owning.threadId}:`).test(await readLog(subscriber)),
+			'the subscriber must log that it recycled the stalled replication worker'
+		);
+		await waitForReplicated(subscriber, peer, 'after-recycle', 'a write to replicate on the replacement worker');
+	});
+});

@@ -4,11 +4,13 @@ Invariants the code cannot state, why, and what enforces them; [MAP.md](MAP.md) 
 
 ## Full-text declarations and reader snapshots
 
-Declarations compile to `fullTextIndexes`, never `attributes` (no stored value). One reader lease per search; only an idle reader reloads (`fullTextQueryIndex.test.js`). A native snapshot is not a record snapshot: hydration re-checks versions. Native budgets fix before `startHTTPThreads()`.
+Declarations compile to `fullTextIndexes`, never `attributes` (no stored value). One reader lease per search; only an idle reader reloads (`fullTextQueryIndex.test.js`). A native snapshot is not a record snapshot: hydration re-checks versions.
 
 ## A bare nullish id is never a collection target for `get` or `delete`
 
 `transactional()` 400s a bare `null`/`undefined` id (a bare-null delete once emptied a table). Gaps: `{ id: undefined }`, function-form `defineResource` (`deleteNullResourceApi.test.js`).
+
+`Table.delete(x)` stays overloaded for JS callers: an object is a query (`{}` and a `Date` match the whole table), a typed array is a composite key of its bytes. The `delete` operation promises delete-by-key behind table-level delete only, so `ResourceBridge.deleteRecords` admits a caller-supplied id only through `isRecordId`, before its first delete (Joi misses the SQL and internal callers). **A key read back from storage is dispatched as `{ id }`** (`records`, `deleteRecordsBefore`, the SQL engine's `runDelete`): the bare-array form is split at its first object part, so it cannot name a key with a binary or nested part. A one-part array unwraps only for a string (`['a']` and `'a'` are one stored key, `[5]` and `5` two; `deleteNullPrimaryKey.test.js`).
 
 ## A primitive-id static get skips instance dispatch only behind its gate
 
@@ -22,8 +24,9 @@ Declarations compile to `fullTextIndexes`, never `attributes` (no stored value).
 - `receivedIdentityRefs` holds received identities, never log keys: unaudited, the only re-delivery proof ([receipt rules](receipt-rules.md)). **Never "fix" a log key to the version** (`auditRefKinds.test.js`).
 - LMDB merges keep the older version (`noAuditOutOfOrderPatch.test.js`). Duplicates use committed identity; only minted keys mark a retry's own staging (`readsOwnStaging`, `replicatedRetryDuplicate.test.js`).
 - RocksDB's watermark stalls at uncommitted entries, so ref walks pass `followingCommittedRef`. Gap: history walks follow one chain, plus late messages (#3977).
+- Merged single-key reads use `onlyStartKey` to stop each origin at its first different key: a lower key later in one log can hide another origin's match (`historyReader.test.js`, `outOfOrderFullPut.test.js`).
 - A replicated publish is skipped only on its logged entry (`isMessageLogged`), at or below the record's version, with abort markers on; in history older than the process only a record vouches for it (`replicatedPublishRedelivery.test.js`).
-- **A record's version never moves back**: a message older than it keeps the version and refs its entry, which history walks reach by `isLateEntry` (`latePublishVersionRegression.test.js`).
+- **A record's version never moves back**: older messages keep it; only audited RocksDB tables reference them for history. Unaudited late publishes keep existing locators and receipts, without late-message replay (`isLateEntry`, `latePublishVersionRegression.test.js`).
 - `FULL_WRITE_HEAD`: the head replaced the record and is unchanged since; any other write clears it (`fullWriteHead.test.js`).
 - `NULL_RECORD`: the stored record is null, in the metadata word for fixed-offset readers (a compaction filter). Only the encode hook sets or clears it and decode hides it; it does not mean removable, and older rows lack it (`nullRecordFlag.test.js`).
 - Named-log misses never fall back to `local`; `local` reads filter by `nodeId` (`auditLog.test.js`).
@@ -32,7 +35,7 @@ Declarations compile to `fullTextIndexes`, never `attributes` (no stored value).
 
 ## Request admission authorizes exactly what the dispatch runs
 
-`transactional()` drops client `checkPermission` and gives a QUERY `select` to `allowRead`; only that projection is searched (`permissions.test.js`). In false mode `search`/`query`/`get` await `Table.search`'s `SEARCH_AUTHORIZATION` verdict, so a denial is never a truncated success (`asyncAllowReadSearchResults.test.js`); array PUT, query DELETE and publish take one each (`staticResourceDispatch.ts`). `rowFilter` is rechecked on the materialized record, before `limit`. A sort's `text` reaches the model only after admission (`embedSortTexts`), so a denied read never calls a paid backend. A streaming `Table.search` result stays synchronous (`dataLayer/search.ts` `for await`s it), so `#searchAfterEmbedding` returns a deferred iterable and runs `#searchSorted` in its own `transaction()`: a model call has no deadline, and the monitor tears down a snapshot reserved across one (`sortTextEmbedding.test.js`). REST reads and `search_by_conditions` await its `SEARCH_OPENING` (`searchOpening`) before choosing a status, since a failure after the first byte can only cut the response off; a write keeps its status, which must not deny what it committed. Refusals that need no plan come before the call; which sort leads is the plan's choice, so a leading index's checks (`searchDistance`) run first only when no condition can lead.
+`transactional()` drops client `checkPermission` and gives a QUERY `select` to `allowRead`; only that projection is searched (`permissions.test.js`). In false mode `search`/`query`/`get` await `Table.search`'s `SEARCH_AUTHORIZATION` verdict, so a denial is never a truncated success (`asyncAllowReadSearchResults.test.js`); array PUT, query DELETE and publish take one each (`staticResourceDispatch.ts`). `rowFilter` is rechecked on the materialized record, before `limit`. A sort's `text` reaches the model only after admission (`embedSortTexts`), so a denied read never calls a paid backend. A streaming `Table.search` result stays synchronous (`dataLayer/search.ts` `for await`s it), so `#searchAfterEmbedding` returns a deferred iterable and runs `#searchSorted` in its own `transaction()`: a model call has no deadline, and the monitor tears down a snapshot reserved across one (`sortTextEmbedding.test.js`). Its read starts only when read or when its opening is awaited, and a `concat`'s opening awaits every joined model call before starting any (`startJoinedOpening`); how REST and `search_by_conditions` handle its `SEARCH_OPENING` is in [server/DESIGN.md](../server/DESIGN.md#search-openings). A result that cannot take the symbol (a frozen transform) keeps its opening in `sealedOpenings`. Refusals that need no plan come before the call; which sort leads is the plan's choice, so a leading index's checks (`searchDistance`) run first only when no condition can lead.
 
 ## Array PUT is a collection dispatch that settles every element before it fails
 
@@ -52,7 +55,7 @@ Each element gets its own target (`elementTargetFactory`) without `checkPermissi
 
 ## Database generation and resumable positions
 
-**No readable copy keeps its source's generation; a collection position resumes only in the current generation, with a finite cursor >= the resume floor** (`isResumablePosition`, RocksDB); below the floor a single-record resume needs a complete history walk. Rechecked at each replay yield (pruning raises the floor before deleting); checkpoint only after `resumeVerified`. Gaps: filesystem copies, base-copy back-fill before `reload`, commits below a recorded position (#2928; `databaseGeneration.test.js`).
+**No readable copy keeps its source's generation; a collection position resumes only in the current generation (portable ones: `server/serverHelpers/DESIGN.md`), with a finite cursor >= the resume floor** (`isResumablePosition`, RocksDB); below the floor a single-record resume needs a complete history walk. Rechecked at each replay yield (pruning raises the floor before deleting); checkpoint only after `resumeVerified`. Gaps: filesystem copies, base-copy back-fill before `reload`, late refs hidden by a pruned head at or below a single-record cursor, commits below a recorded position (#2928; `databaseGeneration.test.js`).
 
 ## Origin-closed timestamp floor
 
@@ -120,7 +123,7 @@ Same-thread waiters reuse only a committed, kept, plain-data fill (`isSharableRe
 
 ## getFromSource() keeps source versions separate from fill ordering
 
-A source's `lastModified` caps at local time: the version is the last-writer-wins token. A first fill replaces a raced record only with a strictly greater version; executing-node tie-breaks let replicas diverge at one version. A non-advancing RocksDB version carries `VERSION_REUSED`; renumbering needs a migration (`caching-rocks-database.test.js`). On LMDB one `ifVersion` guards all fill puts (`sourceFillConditionalWrite.test.js`).
+A source's `lastModified` caps at local time: the version is the last-writer-wins token. A first fill replaces a raced record only with a strictly greater version; executing-node tie-breaks let replicas diverge at one version. A non-advancing version carries `VERSION_REUSED` on either engine; renumbering needs a migration (`caching-rocks-database.test.js`). On LMDB an older write stores its own version, so the version can step back, and the next advancing write clears the flag even when it steps forward onto a version an earlier state held: a reader stamped with that version then misses the change; left open rather than spend a record flag (#4483). On LMDB one `ifVersion` guards all fill puts (`sourceFillConditionalWrite.test.js`). A RocksDB transaction's version is its clock, set at its first read and pinned by its first write, so a fill it reads must order below that clock or its later write loses. Decided when the fill resolves, as a write during the source call can pin the clock: an unpinned clock moves past the fill (`advanceClockPast`), the read taking the native clock and the write's reservation issuing the key, while the fill keeps its fetch-time version so successive fills stay in fetch order; a pinned clock caps a fill the transaction started just below it (`pinnedClock`), unless the caller set `context.timestamp` or the cap would not advance past the record's version (`writeAfterEnsureLoaded.test.js`). Left open for a pinned transaction (#4546): waiting on another request's fill, refreshing a record already within one step of its clock, and an overlapping fetch that started earlier can each leave the fill above its write.
 
 ## getFromSource() record locks outlive neither their handle nor a close
 
@@ -216,7 +219,7 @@ A self-committing `ImmediateTransaction` reports `OPEN` with no commit owner. **
 
 ## Schema migration and `runIndexing` internals
 
-`runIndexing` checkpoints only after the writes it covers settle; a failure sets `indexingFailed` (503, never partial). **Set `dbi.isIndexing` on any dbi created mid-build**: `resetDatabases()` reopens tables (`indexBuildAbandonment.test.js`). A `@computed` index rebuilds on `computationChanged` (`requestComputedIndexRepair`; `computedRedeclare.test.js`). Every reload, the declaring thread's own included, replaces live attributes with catalog rows, so a declaration rewrites a row when any declared field differs (`DECLARED_METADATA_FIELDS`), and a build writes only its own fields, under the declarations' lock, over a row that still carries its id (`putIndexBuildRow`). A reload unregisters an index no row opens but never drops its store: other threads still write to it until they reload (`initStores`; `declaredSchemaCatalog.test.js`).
+`runIndexing` reads a chunk and writes its plain-index entries in one transaction (`indexChunk`), so none comes from a replaced row; custom indexes and index-unaware writers aren't covered (`indexBackfillConcurrentWrites.test.js`). It checkpoints only after the writes it covers settle; a failure sets `indexingFailed` (503, never partial). **Set `dbi.isIndexing` on any dbi created mid-build**: `resetDatabases()` reopens tables (`indexBuildAbandonment.test.js`). A `@computed` index rebuilds on `computationChanged` (`requestComputedIndexRepair`; `computedRedeclare.test.js`). Every reload, the declaring thread's own included, replaces live attributes with catalog rows, so a declaration rewrites a row when any declared field differs (`DECLARED_METADATA_FIELDS`), and a build writes only its own fields, under the declarations' lock, over a row that still carries its id (`putIndexBuildRow`). A reload unregisters an index no row opens but never drops its store: other threads still write to it until they reload (`initStores`; `declaredSchemaCatalog.test.js`).
 
 ## Cluster-origin table definitions are additive-only
 
@@ -250,7 +253,7 @@ A bare `<table>/` row may lack `name` and `isPrimaryKey` (#3225), so use `isPrim
 
 `put` can resolve before the commit saves the blob: finalize source-derived state after `storageInfo.saving` settles.
 
-**On RocksDB a write is encoded before its stream ends**, record and log entry both without the size, and a staged log entry cannot be replaced. So once a commit has waited for a blob `save()` noted as unsized (`blobsAwaitingSize`), it re-stages that handle's writes on a fresh one (`stagedBeforeBlobSizes`, `openReplayTransaction`) and aborts the original unsubmitted. A copy decoded from the first staging is a separate instance: `withRestagedBlobSizes` sizes it by file id, in the re-stage and in the replacement's retry rounds (`streamedBlobDescriptorSize.test.js`). Nested blobs, which no commit waits for, stay unsized, and a `sourceApply` is never re-staged, a policy until harper#4329: most of its writes do not await their blobs.
+**On RocksDB a write is encoded before its stream ends**, record and log entry both without the size, and a staged log entry cannot be replaced. So once a commit has waited for a blob `save()` noted as unsized (`blobsAwaitingSize`), it re-stages that handle's writes on a fresh one (`stagedBeforeBlobSizes`, `openReplayTransaction`) and aborts the original unsubmitted. A copy decoded from the first staging is a separate instance: `withRestagedBlobSizes` sizes it by file id, in the re-stage and in the replacement's retry rounds (`streamedBlobDescriptorSize.test.js`). Nested blobs, which no commit waits for, stay unsized, and a `sourceApply` is never re-staged, a policy until #4329: most of its writes do not await their blobs.
 
 ## Table drops, the `dropping` tombstone, ghost tables, and lifecycle stamps
 
@@ -268,7 +271,7 @@ Tables share logs and purges delete whole files, so a table-scoped purge is 400 
 
 Replay reads bases with `uncachedRead`: cached WeakRefs kept the backlog alive (#2950). Its guards prove neither durability nor peer completeness: copy and verify before re-cloning (#2951).
 
-Replay starts at the recorded flush position, which can trail the store, so it re-delivers writes rows already hold. Re-applying one at its own version sets `VERSION_REUSED` (full-text search then drops the row) and folds an `add` twice. The replayed entry is in the log either way, so a log lookup proves nothing (`isReDeliveredDuplicate`); `replayRowHolds` takes proof from the committed row only: its refs, its head's log key (a version is one only when no ref names another head), or its predecessors' keys and refs reaching the write's key from its origin. An edge recorded without an origin resolves, above the audit floor, to the one origin's entry at that key with the version the successor recorded (`originLessEntry`); two origins there decline it. A row without refs proves the replayed write at its own key and version: live apply discards a peer's update or relocate at that identity unlogged, a `local` key is never a caller's value (`reserveLocalKey`), and a delete or invalidate also needs the row to show how its transaction ended. A predecessor present only as a base copy has no entry, so a lost write at its key and version is taken as held ([harper#4658](https://github.com/HarperFast/harper/issues/4658)). The store holds a transaction whole, and its column families flush together (rocksdb-js `atomic_flush`), so a held row's index entries are held too; once a frame's write to a record re-applies, its later writes to that record do, and a full put or delete fills an owner stub its own frame did not leave. Without proof, or past the depth cap, the write applies as before (`replayHeldWrites.test.js`).
+Replay starts at the recorded flush position, which can trail the store, so it re-delivers writes rows already hold. Re-applying one at its own version sets `VERSION_REUSED` (full-text search then drops the row) and folds an `add` twice. The replayed entry is in the log either way, so a log lookup proves nothing (`isReDeliveredDuplicate`); `replayRowHolds` takes proof from the committed row only: its refs, its head's log key (a version is one only when no ref names another head), or its predecessors' keys and refs reaching the write's key from its origin. An edge recorded without an origin resolves, above the audit floor, to the one origin's entry at that key with the version the successor recorded (`originLessEntry`); two origins there decline it. A row without refs proves the replayed write at its own key and version: live apply discards a peer's update or relocate at that identity unlogged, a `local` key is never a caller's value (`reserveLocalKey`), and a delete or invalidate also needs the row to show how its transaction ended. A predecessor present only as a base copy has no entry, so a lost write at its key and version is taken as held (#4658). The store holds a transaction whole, and its column families flush together (rocksdb-js `atomic_flush`), so a held row's index entries are held too; once a frame's write to a record re-applies, its later writes to that record do, and a full put or delete fills an owner stub its own frame did not leave. Without proof, or past the depth cap, the write applies as before (`replayHeldWrites.test.js`).
 
 ## Query-plan range estimation blends statistical estimates by confidence
 
@@ -287,7 +290,7 @@ Branched applications declare via `scopedTableFactory`; branch classes keep the 
 
 ## Ordering an in-memory result set reads each record at most twice
 
-`transformToOrderedSelect` resolves sort keys once per row; the comparator never reads the store (#2675). A content sort reloads a stub (`prepareForSort`), so sorted and unsorted reads match.
+`transformToOrderedSelect` resolves sort keys once per row; the comparator never reads the store (#2675). A content sort reloads a stub once (`prepareForSort`) and serves that answer.
 
 ## A related-table read uses the related table's own database link
 
@@ -301,11 +304,11 @@ A read transaction belongs to one database, so a related read uses the related t
 
 Closing a dbi after its environment is a use-after-free, so `closeDatabase` closes only the root, once; only `closed` counts (`lmdbCloseCompletion.test.js`). lmdb-js double-frees on a failed open: **every `.mdb` under the storage paths must be LMDB** (#2669).
 
-Startup compaction closes and unregisters the source graph before replacing the LMDB file. `prepareLmdbCompaction` requires a single root outside `system` and checks that no other registered root opens the same inode. The catalog reload then opens new stores and table classes without disturbing other roots.
+Startup compaction closes and unregisters the source graph before replacing the LMDB file; `prepareLmdbCompaction` requires one root outside `system` whose inode no other registered root opens. The catalog reload then opens new stores and table classes without disturbing other roots.
 
 ## A root whose handles are closing is never handed out
 
-For the whole of a `closeDatabaseGraph` call its roots and names are counted in `closingDatabaseRoots` and `closingDatabaseNames`: a rescan skips them (`databaseRootUnavailable`, `openUnlessBlocked`) but keeps the database and its `definedDatabases` root mapping for the close to unregister, and `openDatabaseRoot` throws `DatabaseClosingError`, so nothing outside the captured graph attaches to it. A close that throws after its handles began closing hands its roots to `incompleteDatabaseCloses` before the counts drop, and `openDatabaseRoot` refuses that record's names too, since an alias's computed path is not its root's. An LMDB root's `close()` frees its read transaction before the environment closes, and a read in between renews the freed transaction (`closingDatabaseRoot.test.js`).
+Throughout a `closeDatabaseGraph` call its roots and names are counted in `closingDatabaseRoots` and `closingDatabaseNames`: a rescan skips them (`databaseRootUnavailable`, `openUnlessBlocked`) but keeps the database and its `definedDatabases` root mapping for the close to unregister, and `openDatabaseRoot` throws `DatabaseClosingError`, so nothing outside the captured graph attaches to it. A close that throws after its handles began closing hands its roots to `incompleteDatabaseCloses` before the counts drop, and `openDatabaseRoot` refuses that record's names too, since an alias's computed path is not its root's. An LMDB root's `close()` frees its read transaction before the environment closes, and a read in between renews the freed transaction (`closingDatabaseRoot.test.js`).
 
 ## RocksDB teardown closes every wrapper the database opened
 
@@ -321,7 +324,7 @@ Each reused wrapper is recorded in `ownedRocksStores` and closed before the root
 
 ## A read keeps a fetched record as a local replica and never relocates it
 
-Replicas are RocksDB-only audit-free `REPLICA` rows with the stub's identity (`_storeReplica`, harper-pro#436). **Admission keeps only the stub's own head write, and only when no later fold can change it** (`answersStub`, #3640). The header deadline slides independently of record expiry. Cleanup demotes overdue or undated replicas. Demote all replicas before downgrade (`residencyReplicas.test.js`). Pressure reclaim visits keys within the cutoff in primary-key order (formerly oldest deadline first), with a 30 s age floor (`replicaStorageReclamation.test.js`).
+Replicas are RocksDB-only audit-free `REPLICA` rows with the stub's identity (`_storeReplica`, harper-pro#436). **Admission keeps only the stub's own head write, and only when no later fold can change it** (`answersStub`, #3640). The header deadline slides independently of record expiry. Cleanup demotes overdue or undated replicas. Demote all replicas before downgrade (`residencyReplicas.test.js`). Pressure reclaim visits keys within the cutoff in primary-key order, with a 30 s age floor (`replicaStorageReclamation.test.js`).
 
 ## `replicatedConfirmation` counts only the residents of each written record
 
@@ -331,9 +334,9 @@ Peers acknowledge a position even for a stub, so `confirmationTarget` counts onl
 
 `replicationUnconfirmed` is `retryable: false`: the writes committed locally, so a replay could duplicate them. A nested commit's flag never vouches for an enclosing scope (`replicationConfirmationOutcome.test.js`).
 
-## This node's short id is 0, confirmed per audit store
+## This node's short id comes from the mapping
 
-`getIdMappingRecord` maps this node to 0 (`thisNodeId.test.js`).
+`getThisNodeId` is the stored `ownNodeId`, else 0 (`thisNodeId.test.js`).
 
 ## Query primary-key identity is the stored encoding
 
