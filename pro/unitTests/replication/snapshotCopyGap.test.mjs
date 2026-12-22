@@ -244,4 +244,28 @@ describe('A base copy pass a database begins receiving', function () {
 			undefined
 		);
 	});
+
+	it('does not count a pass against the node that sent it', async () => {
+		const T = table({
+			table: 'CopyPassSender',
+			database: 'copy_pass_sender',
+			audit: true,
+			attributes: [{ name: 'id', isPrimaryKey: true }],
+		});
+		const rootStore = T.primaryStore.rootStore;
+		const joiner = getIdOfRemoteNode('snapshot-joiner', T.auditStore);
+		const member = getIdOfRemoteNode('other-member', T.auditStore);
+		const atSnapshot = receivedCopiesMark(T.dbisDB, 'snapshot-joiner');
+		const gapFor = (name) => snapshotCopyGap(atSnapshot, true, () => receivedCopiesMark(T.dbisDB, name));
+		const begin = (peer, pass, from) =>
+			persistMergedCopyBounds(T.dbisDB, new Map(), peer, rootStore, pass, undefined, true, from);
+
+		assert.strictEqual(await begin(joiner, 'own-pass', 'snapshot-joiner'), true);
+		assert.strictEqual(gapFor('snapshot-joiner'), undefined, 'the joiner holds every row it copied here');
+		assert.match(gapFor('another-joiner'), /after that snapshot/);
+		assert.strictEqual(await begin(member, 'member-pass', 'other-member'), true);
+		assert.match(gapFor('snapshot-joiner'), /after that snapshot/);
+		assert.strictEqual(await begin(joiner, 'own-pass-2', 'snapshot-joiner'), true);
+		assert.match(gapFor('snapshot-joiner'), /after that snapshot/, "the member's pass still shows");
+	});
 });

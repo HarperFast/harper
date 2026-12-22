@@ -4916,7 +4916,7 @@ async function writeCopyBoundRows(
 /**
  * Reserves `bounds` for a pass in progress, and raises the peer's copy fence to `fence`, in one commit; resolves true
  * once a raised reservation, fence or pass row is committed. `begins` records the pass as the latest this database
- * received.
+ * received, sent by the node named `from`.
  */
 export function persistMergedCopyBounds(
 	dbisDB: DbisStore | undefined,
@@ -4925,7 +4925,8 @@ export function persistMergedCopyBounds(
 	rootStore?: any,
 	pass: number | string = 0,
 	fence?: number,
-	begins = false
+	begins = false,
+	from?: string
 ): Promise<boolean> {
 	if (!dbisDB?.put || (bounds.size === 0 && fence === undefined && !begins)) return Promise.resolve(false);
 	return writeCopyBoundRows(dbisDB, peerId, rootStore, {
@@ -4933,6 +4934,7 @@ export function persistMergedCopyBounds(
 		at: ['reserved', pass],
 		fence,
 		begins: begins ? String(pass) : undefined,
+		beginsFrom: begins && from ? from : undefined,
 	});
 }
 
@@ -9096,7 +9098,8 @@ export function replicateOverWS(
 						pass,
 						fence > 0 ? fence : undefined,
 						// with the pass's first commit, which lands before any of its rows
-						!passOwnReservationWritten
+						!passOwnReservationWritten,
+						remoteNodeName
 					);
 					if (advanced) logger.debug?.(connectionId, 'committed copy bounds for', databaseName, reserved);
 					if (pass !== copyPassToken || connectionSuperseded() || wsClosed) continue;
@@ -12333,7 +12336,7 @@ export function replicateOverWS(
 													presentedCopies === undefined
 														? undefined
 														: snapshotCopyGap(presentedCopies, supportsCheckpointFloors(), () =>
-																receivedCopiesMark(getDatabaseStores().dbisDB)
+																receivedCopiesMark(getDatabaseStores().dbisDB, remoteNodeName)
 															);
 												const decision = retentionResumeDecision(
 													forceCopy,

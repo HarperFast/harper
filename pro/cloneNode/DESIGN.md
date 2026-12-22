@@ -109,8 +109,10 @@ gained after that position, and a pass the source begins receiving afterwards wr
 earned by receiving cannot show which passes the requester holds; a snapshot can. Each pass writes its token as the
 database's latest (`[copyPass]`, read as `receivedCopiesMark`) in the commit that reserves it, so the snapshot holds
 the row as it stood, and `stampSnapshotJoin` keeps its mark in the join record (`sourceCopies`), since this node's own
-passes rewrite the row. While its route to the source still stands on the join start, with nothing received and no
-copy cursor, the clone presents that mark (`snapshotCopiesToPresent`). The source sends a base copy instead of a
+passes rewrite the row. The row also names the pass's sender and the latest pass before it from any other node, and
+the mark a node is given leaves out the passes that node sent: it holds every row it copied to the source, and a clone
+that sends its source a copy would otherwise be copied back to. While its route to the source still stands on the join
+start, with nothing received and no copy cursor, the clone presents that mark (`snapshotCopiesToPresent`). The source sends a base copy instead of a
 replay when the mark differs from its own or cannot be read (`snapshotCopyGap`), after any pass it is still receiving
 has ended (`awaitNoLiveCopyPass`), because a copy walked during one misses the rows applied behind the walk. A copy
 ends at the source's last entry and the clone keeps the higher position, so behind a source idle since the snapshot the

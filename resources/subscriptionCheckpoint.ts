@@ -186,22 +186,37 @@ export interface CopyBoundChange {
 	fence?: number;
 	/** The pass this change begins, recorded as the latest this database received (`receivedCopiesMark`). */
 	begins?: string;
+	/** The name of the node sending the pass `begins` names. */
+	beginsFrom?: string;
 }
 
-/**
- * Names the base copy passes this database has begun receiving, by the token of the latest. A snapshot of it that
- * holds another mark lacks rows no replay of this node's log delivers, since a pass's rows carry no log entry. A
- * malformed row throws: read as absent, it would equal the mark of a database that received nothing.
- */
+/** Whether `value` has the form of a `receivedCopiesMark`. */
 export function isReceivedCopiesMark(value: unknown): value is string {
 	return value === NO_COPIES_RECEIVED || (typeof value === 'string' && value.length > 1 && value[0] === '+');
 }
 
-export function receivedCopiesMark(dbisDb: any): string {
+/**
+ * Names the base copy passes this database has begun receiving from nodes other than `except`, by the token of the
+ * latest. A snapshot of it that holds another mark lacks rows no replay of this node's log delivers, since a pass's
+ * rows carry no log entry. A pass `except` sent is left out: that node holds every row it copied here. A malformed
+ * row throws: read as absent, it would equal the mark of a database that received nothing.
+ */
+export function receivedCopiesMark(dbisDb: any, except?: string): string {
 	const row = dbisDb.getSync([COPY_PASS_KEY]);
 	if (row === undefined) return NO_COPIES_RECEIVED;
-	if (typeof row?.pass !== 'string' || row.pass.length === 0) throw unreadableCopyBound();
-	return '+' + row.pass;
+	if (!isCopyPassRow(row)) throw unreadableCopyBound();
+	if (except === undefined || row.from !== except) return '+' + row.pass;
+	return row.before === undefined ? NO_COPIES_RECEIVED : '+' + row.before;
+}
+
+/** `[copyPass]`: the latest pass, its sender when named, and the latest pass before it from any other sender. */
+type CopyPassRow = { pass: string; from?: string; before?: string };
+
+function isCopyPassRow(row: any): row is CopyPassRow {
+	const token = (value: unknown) => typeof value === 'string' && value.length > 0;
+	return (
+		token(row?.pass) && (row.from === undefined || token(row.from)) && (row.before === undefined || token(row.before))
+	);
 }
 
 /**
@@ -213,7 +228,7 @@ export function receivedCopiesMark(dbisDb: any): string {
 export async function writeCopyBounds(
 	rootStore: any,
 	peerId: number,
-	{ raise, at = [], release = [], fence, begins }: CopyBoundChange
+	{ raise, at = [], release = [], fence, begins, beginsFrom }: CopyBoundChange
 ): Promise<boolean> {
 	const epoch = epochWord(rootStore);
 	if (!epoch) {
@@ -238,6 +253,8 @@ export async function writeCopyBounds(
 	if (fence !== undefined && !isCopyBound(fence)) throw new Error(`Invalid copy fence: ${fence}`);
 	if (begins !== undefined && !(typeof begins === 'string' && begins.length > 0))
 		throw new Error(`Invalid copy pass: ${begins}`);
+	if (beginsFrom !== undefined && !(typeof beginsFrom === 'string' && beginsFrom.length > 0 && begins !== undefined))
+		throw new Error(`Invalid copy pass sender: ${beginsFrom}`);
 	const dbisDb = rootStore.dbisDb;
 	const rowKey = [COPY_BOUND_KEY, peerId, ...at];
 	const fenceKey = [COPY_FENCE_KEY, peerId];
@@ -267,7 +284,20 @@ export async function writeCopyBounds(
 			if (existing !== undefined && !isCopyBound(existing?.fence)) throw unreadableCopyBound();
 			if (!(existing?.fence >= fence)) fenceRow = { fence };
 		}
-		const passRow = begins !== undefined && dbisDb.getSync(passKey)?.pass !== begins ? { pass: begins } : undefined;
+		let passRow: CopyPassRow | undefined;
+		if (begins !== undefined) {
+			const latest = dbisDb.getSync(passKey);
+			if (latest === undefined)
+				passRow = beginsFrom === undefined ? { pass: begins } : { pass: begins, from: beginsFrom };
+			// what a malformed row named is unknown, so the pass replacing it is left out of no node's mark
+			else if (!isCopyPassRow(latest)) passRow = { pass: begins };
+			else if (latest.pass !== begins) {
+				const before = beginsFrom !== undefined && latest.from === beginsFrom ? latest.before : latest.pass;
+				passRow = { pass: begins };
+				if (beginsFrom !== undefined) passRow.from = beginsFrom;
+				if (before !== undefined) passRow.before = before;
+			}
+		}
 		return { row, removals, fenceRow, passRow };
 	};
 	let changed = false;

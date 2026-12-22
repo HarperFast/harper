@@ -475,6 +475,13 @@ describe('Joining a cluster from a copy of another node’s database', function 
 		const plain = await stampSnapshotJoin(untouched.path, identity());
 		assert.ok(typeof plain.sourceCopies === 'string' && plain.sourceCopies.length > 0);
 		assert.notStrictEqual(plain.sourceCopies, joined.sourceCopies);
+
+		// a pass the joining node itself once sent the source is not one its copy can lack
+		const own = await sourceCopy({
+			prepare: (Node, dbis) =>
+				dbis.put(PASS, { pass: 'sent-by-the-joiner', from: JOINER, before: 'before-the-snapshot' }),
+		});
+		assert.strictEqual((await stampSnapshotJoin(own.path, identity())).sourceCopies, joined.sourceCopies);
 	});
 
 	describe('refuses, leaving the copy as it was', () => {

@@ -2162,7 +2162,7 @@ export async function stampSnapshotJoin(path: string, identity: SnapshotJoinIden
 				}
 				let sourceCopies: string;
 				try {
-					sourceCopies = receivedCopiesMark(catalogue);
+					sourceCopies = receivedCopiesMark(catalogue, nodeName);
 				} catch {
 					throw new SnapshotJoinRefused('The copy holds an unreadable record of the base copies the source received');
 				}
