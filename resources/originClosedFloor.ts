@@ -626,7 +626,8 @@ export function raiseUnresumableThrough(rootStore: RocksDatabase, key: number | 
 }
 
 /**
- * Counts a reload marker that reserves its key in a transaction of its own, until `reloadSettled`. Called before the
+ * Counts a reload marker until `reloadSettled`: one in a transaction of its own until that settles, one in a caller's
+ * until its key is reserved and `reloadJoined` holds a sample above it. Called before the
  * marker raises `WORD_UNRESUMABLE`, which a stream reads before `reloadInFlight`, so one that samples the raised word
  * sees the count. Returns whether it counted, for the caller to settle only then.
  */
@@ -636,7 +637,7 @@ export function reloadPending(rootStore: RocksDatabase): boolean {
 	return true;
 }
 
-/** A reload marker reserved `key` in a caller's transaction, which this process does not see settle. */
+/** A reload marker reserved a key at or below `key` in a caller's transaction, which this process does not see settle. */
 export function reloadJoined(rootStore: RocksDatabase, key: number | undefined): void {
 	if (typeof rootStore?.getUserSharedBuffer !== 'function' || !isValidFloor(key)) return;
 	storeMax(registryFor(rootStore).words, WORD_RELOAD_JOINED, key);

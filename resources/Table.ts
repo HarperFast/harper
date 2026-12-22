@@ -12680,11 +12680,19 @@ export function makeTable(options): TableResourceClass {
 			let written: ReturnType<typeof write>;
 			try {
 				// counted and raised before the transaction reserves the marker's key, which is above this sample
-				if (isRocksDB && !joined) {
+				if (isRocksDB) {
 					counted = reloadPending(auditStore.rootStore);
 					raiseUnresumableThrough(auditStore.rootStore, auditStore.rootStore.getMonotonicTimestamp());
 				}
 				written = write();
+				if (isRocksDB && joined) {
+					// the caller's transaction reserved the key in write(), below this sample: no floor passes the sample
+					// until the marker is appended or aborted, so the latch takes over from the count before it settles
+					const reserved = auditStore.rootStore.getMonotonicTimestamp();
+					reloadJoined(auditStore.rootStore, reserved);
+					raiseUnresumableThrough(auditStore.rootStore, reserved);
+					settle();
+				}
 			} catch (error) {
 				settle();
 				throw error;

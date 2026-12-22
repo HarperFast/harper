@@ -7,6 +7,7 @@ const { Resource } = require('#src/resources/Resource');
 const { Resources } = require('#src/resources/Resources');
 const { RequestTarget } = require('#src/resources/RequestTarget');
 const { transaction } = require('#src/resources/transaction');
+const { DatabaseTransaction } = require('#src/resources/DatabaseTransaction');
 const { persistOriginClosedFloor, raiseAuditFloor } = require('#src/resources/auditStore');
 const { getIdOfRemoteNode } = require('#src/resources/nodeIdMapping');
 const {
@@ -973,6 +974,48 @@ describe('Table event stream resume (harper#515)', function () {
 			assert.ok(unresumableThrough(rootStore) > before, 'and one already open sees the word rise');
 			await written;
 			assert.strictEqual(reloadInFlight(rootStore), false, 'the count is settled once the marker commits');
+		});
+
+		it("holds a reload marker joined to a caller's transaction in flight from the call, before that commits", async () => {
+			const T = tableInOwnDatabase();
+			const rootStore = T.auditStore.rootStore;
+			await T.put('a', { value: 'a' });
+			const before = unresumableThrough(rootStore);
+			const context = { transaction: new DatabaseTransaction() };
+			// another thread's stream can open between any two steps, so the marker is in flight before save() reserves its key
+			const saves = [];
+			const save = DatabaseTransaction.prototype.save;
+			DatabaseTransaction.prototype.save = function (...args) {
+				saves.push(reloadInFlight(rootStore));
+				return save.apply(this, args);
+			};
+			try {
+				T.writeReloadMarker(context);
+			} finally {
+				DatabaseTransaction.prototype.save = save;
+			}
+			assert.deepStrictEqual(saves, [true], 'the key is reserved in the call, while the marker is in flight');
+			const returnedAt = rootStore.getMonotonicTimestamp();
+			// the caller's transaction has reserved the marker's key and not committed
+			assert.strictEqual(reloadInFlight(rootStore), true, 'a stream opening now marks every event');
+			assert.ok(unresumableThrough(rootStore) > before, 'and one already open sees the word rise');
+			const raised = unresumableThrough(rootStore);
+			await context.transaction.commit({ doneWriting: true });
+			assert.strictEqual(unresumableThrough(rootStore), raised, 'the key reserved in the call is below the sample');
+			assert.strictEqual(reloadInFlight(rootStore), true, 'until a floor passes the marker');
+			publishOriginFloor(rootStore, Math.max(returnedAt, unresumableThrough(rootStore)) + 1);
+			assert.strictEqual(reloadInFlight(rootStore), false, 'the count was settled in the call, so the floor clears it');
+		});
+
+		it("leaves nothing counted when a caller's transaction holding a reload marker aborts", async () => {
+			const T = tableInOwnDatabase();
+			const rootStore = T.auditStore.rootStore;
+			await T.put('a', { value: 'a' });
+			const context = { transaction: new DatabaseTransaction() };
+			T.writeReloadMarker(context);
+			context.transaction.abort();
+			publishOriginFloor(rootStore, rootStore.getMonotonicTimestamp() + 1);
+			assert.strictEqual(reloadInFlight(rootStore), false);
 		});
 
 		it('samples the clock about once per millisecond for a write ahead of it, not once per stream', async () => {
