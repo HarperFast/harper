@@ -158,7 +158,10 @@ describe('a repair request names the copy it can use, so a donor holding another
 		});
 		assert.deepStrictEqual(repairExpectation({ version: 5, nodeId: 9 }, 'me', { a: 3 }), { version: 5 });
 		// this node's own writes may carry its stored non-zero id (harper#5204)
-		assert.deepStrictEqual(repairExpectation({ version: 5, nodeId: 7 }, 'me', { a: 3 }, 7), { version: 5, originNode: 'me' });
+		assert.deepStrictEqual(repairExpectation({ version: 5, nodeId: 7 }, 'me', { a: 3 }, 7), {
+			version: 5,
+			originNode: 'me',
+		});
 	});
 
 	it('a donor serves the bytes only for the named version and origin; a request naming nothing is served as before', () => {
