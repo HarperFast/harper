@@ -10,9 +10,10 @@
  * budgets it correctly; the copy-progress watchdog must stand down without transport evidence.
  *
  * Reproduced deterministically by SIGSTOPping the source process:
- *   - the subscriber runs recordConcurrency=1 plus the one-shot commit-delay hook, so the copy
- *     reliably parks mid-flight (source blocked on socket drain, most of the copy unsent) exactly
- *     as on the incident night;
+ *   - the subscriber runs recordConcurrency=0 plus the one-shot commit-delay hook: the first copy
+ *     batch opens the commit-backlog pause before its held commit starts, so the copy reliably
+ *     parks mid-flight (source blocked on socket drain, most of the copy unsent) exactly as on the
+ *     incident night;
  *   - the source is SIGSTOPped while the delayed commit holds the pause open, so when the commit
  *     lands and the subscriber resumes (re-arming the watchdog), the kernel-buffered frames drain
  *     and then nothing more can arrive — an armed, unpaused, fully dark window;
@@ -71,7 +72,7 @@ function nodeStartOptions(node, { copyTimeoutMs, delayCommits = false }) {
 				pingTimeout: PING_TIMEOUT_MS,
 				copyTimeout: copyTimeoutMs,
 				blobTimeout: COPY_STALL_TIMEOUT_MS,
-				recordConcurrency: 1,
+				recordConcurrency: delayCommits ? 0 : 1,
 			},
 		},
 		env: delayCommits
