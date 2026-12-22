@@ -510,8 +510,14 @@ async function assertCreatableBelow(databaseName: string, path: string, role: st
 	}
 	const target = await resolvedKind(ancestor);
 	if (target === 'directory') return;
+	// with no entry the walk reached a root that is gone, as a Windows drive whose volume was lost
+	const remedy = !entry
+		? 'Reconnect its volume'
+		: entry.isSymbolicLink()
+			? 'Restore what it points to'
+			: 'Move it aside';
 	throw new ClientError(
-		`Cannot restore database '${databaseName}' while ${ancestor}, where its ${role} ${path} would be created, is ${await describeEntry(ancestor, entry, target)}: the restore would fail after it began replacing the database. ${entry?.isSymbolicLink() ? 'Restore what it points to' : 'Move it aside'}, or correct storage.path or storage.blobPaths, then retry.`,
+		`Cannot restore database '${databaseName}' while ${ancestor}, where its ${role} ${path} would be created, is ${await describeEntry(ancestor, entry, target)}: the restore would fail after it began replacing the database. ${remedy}, or correct storage.path or storage.blobPaths, then retry.`,
 		409
 	);
 }
@@ -544,7 +550,8 @@ async function describeEntry(
 	entry: Awaited<ReturnType<typeof lstat>> | undefined,
 	target?: ResolvedKind
 ): Promise<string> {
-	return entry?.isSymbolicLink() ? `a symbolic link${await describeLink(path, target)}` : 'not a directory';
+	if (!entry) return 'missing';
+	return entry.isSymbolicLink() ? `a symbolic link${await describeLink(path, target)}` : 'not a directory';
 }
 
 async function describeLink(path: string, target?: ResolvedKind): Promise<string> {

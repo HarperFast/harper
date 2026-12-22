@@ -595,6 +595,20 @@ describe('blobBackup', function () {
 				refusal(/not-a-dir, where its database directory .* would be created, is not a directory/)
 			);
 		});
+
+		it('names a drive that no longer exists as missing, not as something to move aside', async function () {
+			const drive = [...'ZYXWVUTSRQPONMLKJIHGFED'].map((letter) => `${letter}:\\`).find((root) => !existsSync(root));
+			if (process.platform !== 'win32' || !drive) this.skip();
+			mkdirSync(databaseDir);
+			await assert.rejects(
+				assertRestoreDestinationsUsable('testdb', databaseDir, [join(drive, 'blobs', 'testdb')]),
+				(error) => {
+					refusal(/where its blob path .* would be created, is missing: .* Reconnect its volume, or correct/)(error);
+					assert.doesNotMatch(error.message, /Move it aside/);
+					return true;
+				}
+			);
+		});
 	});
 
 	describe('assertBlobSnapshotRestorable', function () {
