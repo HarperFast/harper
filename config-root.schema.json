@@ -1294,7 +1294,7 @@
 				},
 				"replicate": {
 					"type": "boolean",
-					"description": "Replicate aggregated analytics across cluster. While true, analytics.history stays off. Default: false"
+					"description": "Replicate aggregated analytics across cluster. While true, analytics.history stays off. Restart Harper after changing it. Default: false"
 				},
 				"history": {
 					"type": "boolean",

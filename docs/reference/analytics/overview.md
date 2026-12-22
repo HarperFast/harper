@@ -470,7 +470,7 @@ Type: `boolean`
 
 Default: `false`
 
-When enabled, aggregate analytics entries are replicated across the cluster so a single peer can answer aggregate queries for the whole topology. Enable when running a centralized analytics consumer; leave disabled in large clusters to avoid replication overhead for high-cardinality metrics. Set it on every node: a node without it neither sends its entries nor takes those of others. While it is `true`, [`analytics.history`](#analyticshistory) stays off.
+When enabled, aggregate analytics entries are replicated across the cluster so a single peer can answer aggregate queries for the whole topology. Enable when running a centralized analytics consumer; leave disabled in large clusters to avoid replication overhead for high-cardinality metrics. Set it on every node, and restart Harper after changing it: a node without it neither sends its entries nor takes those of others. While it is `true`, [`analytics.history`](#analyticshistory) stays off.
 
 Before v5.5.0, a configuration without the key replicated, which is possible on a node first installed on 4.5 or earlier. Such a node stops replicating `hdb_analytics` when it is upgraded to v5.5.0, whatever `rollbackVersion` says; set the key to `true` before the upgrade to keep it replicating. See [what a cluster sees during a rolling upgrade](/release-notes/v5-lincoln/5.5#queries-on-the-analytics-tables-see-no-new-rows-after-the-upgrade).
 
