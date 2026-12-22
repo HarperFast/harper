@@ -1672,7 +1672,6 @@ describe('analytics history reads', function () {
 		it('hands over at an edge of the buckets that answer the older time, so none is counted twice or left out', async () => {
 			store = new HistoryStore(directory, tiersFrom([{ retention: '7d' }, { period: 600, retention: '30d' }]));
 			store.firstKey = top - 40 * DAY;
-			// tiers 1 and 2 both begin inside a tier-3 bucket, tier 1 inside tier 2's first
 			const kept = top - 2 * HOUR + 25 * MINUTE;
 			await fill(1, kept, top, 1);
 			await fill(2, kept - 5 * MINUTE, top, 10);
@@ -1688,13 +1687,42 @@ describe('analytics history reads', function () {
 			]);
 		});
 
+		for (const [periodSeconds, bucketSeconds] of [
+			[60, 45],
+			[700, 600],
+			[1200, 600],
+		])
+			it(`reads each ${periodSeconds}-second period once across the handover to a ${bucketSeconds}-second tier 2`, async () => {
+				const [period, bucket] = [periodSeconds * 1000, bucketSeconds * 1000];
+				const tiers = tiersFrom([{ retention: '7d' }, { period: bucketSeconds, retention: '30d' }], {
+					periodMs: period,
+					finestMs: period,
+				});
+				const keys = Array.from({ length: 12 }, (_, i) => (Math.floor(top / period) - 12 + i) * period);
+				const startTime = Math.floor(keys[0] / bucket) * bucket;
+				// no bucket is as long as a period, so each holds one
+				const buckets = keys.map((key) => Math.floor(key / bucket) * bucket);
+				for (let dropped = 1; dropped <= 6; dropped++) {
+					store = new HistoryStore(path.join(directory, String(dropped)), tiers);
+					store.firstKey = top - 40 * DAY;
+					const state = stateFromRow({ metric, path: 'p', count: 1, period });
+					const entry = new Map([[metric, [{ labels: { metric, path: 'p' }, state }]]]);
+					for (const key of buckets) await store.writeFolded(1, key, entry);
+					for (const key of keys.slice(dropped)) await store.writeFolded(0, key, entry);
+					for (const conditions of [[], [{ attribute: 'count', comparator: 'greater_than', value: 0 }]]) {
+						const ids = (await read(startTime, { conditions })).map(([id]) => id);
+						assert.strictEqual(ids.length, 12, `${dropped} dropped: ${ids.map((id) => (id - startTime) / 1000)}`);
+					}
+					await store.close();
+				}
+			});
+
 		it('asks no coarser tier whose entries all lie outside the missing time', async () => {
 			store = new HistoryStore(directory, tiersFrom([{ retention: '7d' }, { period: 600, retention: '30d' }]));
 			store.firstKey = top - 40 * DAY;
 			const kept = top - 2 * HOUR + 35 * MINUTE;
 			await fill(1, kept, top, 1);
 			await fill(2, kept - 5 * MINUTE, top, 10);
-			// tier 3 stops before the window
 			await fill(3, top - 5 * HOUR, top - 3 * HOUR, 60);
 			assert.deepStrictEqual(await read(top - 2 * HOUR), [
 				[kept - 5 * MINUTE, 10],

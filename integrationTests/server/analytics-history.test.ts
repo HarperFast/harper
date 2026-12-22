@@ -461,13 +461,13 @@ suite('analytics history across a stop (harper#5438)', (ctx: ContextWithHarper) 
 });
 
 suite('analytics history after aggregatePeriod changes', (ctx: ContextWithHarper) => {
-	// 5-second buckets in tier 2; the default finest window divides neither period, so each period is written to tier 1
+	// 6-second buckets in tier 2; the default finest window divides neither period, so each period is written to tier 1
 	const configWith = (aggregatePeriod: number) => ({
 		threads: { count: 1 },
 		analytics: {
 			aggregatePeriod,
 			history: true,
-			historyTiers: [{ retention: '1h' }, { period: 5, retention: '1d' }, { period: 3600, retention: '30d' }],
+			historyTiers: [{ retention: '1h' }, { period: 6, retention: '1d' }, { period: 3600, retention: '30d' }],
 		},
 	});
 	const metric = 'history-period';
@@ -498,10 +498,10 @@ suite('analytics history after aggregatePeriod changes', (ctx: ContextWithHarper
 	});
 
 	test('reads the time before the change from tier 2, and the time after it from the new tier 1', async () => {
-		const start = Math.ceil(Date.now() / 5000) * 5000;
+		const start = Math.ceil(Date.now() / 6000) * 6000;
 		// each bucket is in tier 2 once a later one has begun
 		const enough = (found: any[]) => found.length >= 4;
-		const before = (await readUntil({ start_time: start, bucket_ms: 5000 }, enough, 'four buckets')).slice(0, 2);
+		const before = (await readUntil({ start_time: start, bucket_ms: 6000 }, enough, 'four buckets')).slice(0, 2);
 		await killHarper(ctx);
 		await startHarper(ctx, { config: configWith(2) });
 		const rows = await readUntil(

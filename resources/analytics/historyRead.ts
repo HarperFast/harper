@@ -310,10 +310,15 @@ async function* plan(
 	if (tableFrom < tableTo) yield { from: tableFrom, to: tableTo };
 }
 
-/** The time an entry of a tier covers: its bucket, or the whole aggregation period it holds where that is longer. */
-function entrySpan(store: HistoryStore, tierIndex: number): number {
+/**
+ * The time an entry of a tier covers: its bucket, which takes whole aggregation periods by their keys. Beside windows of
+ * the finest tier, a longer period it holds counts whole, since its windows are keyed past the bucket.
+ */
+function entrySpan({ store, usable }: PlanContext, tierIndex: number): number {
 	const { period } = store.tiers[tierIndex];
-	return tierIndex > store.periodTier ? Math.max(period, store.tiers[store.periodTier].period) : period;
+	return tierIndex > store.periodTier && usable[0] < store.periodTier
+		? Math.max(period, store.tiers[store.periodTier].period)
+		: period;
 }
 
 /**
@@ -339,8 +344,8 @@ async function* heldEntries(
 	const parts = [{ index: usableIndex, from: start }];
 	for (let index = usableIndex + 1; index < usable.length && oldest > reach; index++) {
 		const older = store.oldestKey(usable[index], start);
-		if (!(older < oldest)) continue;
-		const span = entrySpan(store, usable[index]);
+		if (!(older < Math.min(oldest, end))) continue;
+		const span = entrySpan(context, usable[index]);
 		parts[parts.length - 1].from = Math.ceil(oldest / span) * span;
 		parts.push({ index, from: start });
 		oldest = older;
@@ -368,7 +373,7 @@ async function* storeEntries(
 ): AsyncGenerator<Piece> {
 	const { store, metric } = context;
 	const tierIndex = context.usable[usableIndex];
-	const span = entrySpan(store, tierIndex);
+	const span = entrySpan(context, tierIndex);
 	const finer = usableIndex > 0;
 	let cursor = from;
 	for (const entry of store.entries(tierIndex, from, metric, context.folds, to)) {
