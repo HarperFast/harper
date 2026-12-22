@@ -118,7 +118,7 @@ The commit encodes the shared record after the fill resolves, so **copy a resolv
 
 ## getFromSource() waiters share a fill that stored nothing
 
-Same-thread waiters reuse only a committed, kept, plain-data fill (`isSharableRecord`); a source's `noCacheStore` never shares, a request's only with `noCacheStore` waiters. A thrown native Error is shared as the one error, each waiter choosing a stale record over it by its own context (`staleOnError`); a source's or a preset `noCacheStore` (read-only, dropping, issuance failure) shares no failure, since a preset hides the source's own, and neither does a fill running when such a fill rejected with that same error, so a nested private error stays private when rethrown (`unsharedFailures`); other threads never share (`sourceFillCoalescing.test.js`). `cleanup` installs terminal `unavailableResource` on drop or unload: waking waiters use that 404 and failed-fill warnings stop, even across a later close. Only an unretired class gets `closedResource` from `cleanup({ closing: true })`.
+Same-thread waiters reuse committed, kept, plain-data fills (`isSharableRecord`); source `noCacheStore` never shares, request's only with `noCacheStore` waiters. Native Errors share (`staleOnError` per waiter); source/preset `noCacheStore` (read-only, drop, issuance) and fills active when it threw (`unsharedFailures`) share no failure; other threads never share (`sourceFillCoalescing.test.js`). `cleanup` sets terminal `unavailableResource` on drop/unload (waiters 404, no warnings across close); unretired classes get `closedResource` (`closing: true`).
 
 ## getFromSource() keeps source versions separate from fill ordering
 
@@ -126,7 +126,7 @@ Same-thread waiters reuse only a committed, kept, plain-data fill (`isSharableRe
 
 ## getFromSource() record locks outlive neither their handle nor a close
 
-Closing the owning handle releases the fill's lock (`releaseRecordLock` ignores closed stores); otherwise `releaseFill` frees it once, at commit or when its hold ends: the source `timeout`, or `LOCK_TIMEOUT` without one. A deadline that finds nothing published publishes a 504 before that release, even after the leader answered, since its waiters would otherwise refetch; the fill then publishes nothing more, and its throttle-queued call is dropped (`expireFill`, `sourceFillTimeout.test.js`). Time decides expiry, not callback order. A waiter that another thread's fill leaves with nothing waits at most one timeout across retries (`waitingSince`), since threads share no fill; a same-thread fill it then leads or joins keeps the full timeout, because all its waiters share that deadline (`parkedAt`). Waiters never unlock; they recheck on timeout, as a close notifies no other thread (`cacheFillClose.test.js`, `sourceFillLockTenure.test.js`).
+Closing the handle frees the lock (`releaseRecordLock` ignores closed stores); else `releaseFill` frees it at commit or hold end (`timeout`, else `LOCK_TIMEOUT`). Past deadline with nothing published, `expireFill` publishes 504 before release (even post-resolve), halts publication, drops queued calls (`sourceFillTimeout.test.js`); time decides expiry. Cross-thread waits cap at `timeout` (`waitingSince`); same-thread fills led/joined keep full `timeout` (`parkedAt`). Waiters never unlock, rechecking on timeout (`cacheFillClose.test.js`, `sourceFillLockTenure.test.js`).
 
 ## Blob orphan cleanup: pre-saved files outlive cancelled commits
 
