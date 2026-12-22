@@ -1,0 +1,5 @@
+type Gadget @table @export {
+	id: ID @primaryKey
+	name: String @indexed
+	phase: String
+}

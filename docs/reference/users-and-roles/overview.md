@@ -83,7 +83,7 @@ Operations normally restricted to `super_user` can be selectively granted by inc
 
 List an aliased operation by its canonical name. `create_database`, `drop_database`, `describe_schema`, `search_by_hash`, `add_component`, `package_component`, `deploy_component`, and `delete_files_before` each grant their legacy spelling too (`create_schema`, `drop_schema`, `describe_database`, `search_by_id`, `add_custom_function_project`, `package_custom_function_project`, `deploy_custom_function_project`, `delete_records_before`), but a list that names only the legacy spelling grants neither.
 
-A few `super_user` operations cannot be granted by listing them: `grant_secret`, `revoke_secret` and `list_secrets`, the OIDC trust-policy operations, the PR preview operations (`enable_previews`, `disable_previews`, `get_preview_policy`), `get_deployment_payload`, the managed-backup operations (`create_backup`, `list_backups`, `verify_backup`, `delete_backup`, `purge_backups`, `restore_backup`), `get_backup`, `read_transaction_log`, and the legacy `catchup`. A role can still store these names, since `add_role` and `alter_role` check only that each entry is a known operation or group name, but a call to one from that role is refused. When auditing roles, don't read a listed name as a grant.
+A few `super_user` operations cannot be granted by listing them: `grant_secret`, `revoke_secret` and `list_secrets`, the OIDC trust-policy operations, the PR preview operations (`enable_previews`, `disable_previews`, `get_preview_policy`), `get_deployment_payload`, the managed-backup operations (`create_backup`, `list_backups`, `verify_backup`, `delete_backup`, `purge_backups`, `restore_backup`), `get_backup`, `read_transaction_log`, [`activate_features`](../configuration/upgrades.md#activating), and the legacy `catchup`. A role can still store these names, since `add_role` and `alter_role` check only that each entry is a known operation or group name, but a call to one from that role is refused. When auditing roles, don't read a listed name as a grant.
 
 <VersionBadge type="changed" version="v5.5.0" /> `set_secret`, `delete_secret` and `get_secrets_public_key` are granted as listed, with a limit on the names of global secrets: see [Delegating secret writes](../security/secrets.md#delegating-secret-writes). Earlier releases refused them to any role that is not `super_user`.
 
@@ -273,6 +273,8 @@ Each table entry defines CRUD access:
 <VersionBadge type="changed" version="v5.4.0" />
 
 Subscriptions follow the same rule. When `attribute_permissions` is non-empty, each record or message a role receives over SSE, WebSocket or MQTT holds only the stored attributes it may read. Computed and relationship attributes are left out of these messages, even when the role may read them.
+
+If a role change takes away read on a stored attribute the role could read when a subscription opened, Harper ends that subscription, as it does when the role loses read on the table. This covers an `alter_role` that narrows `attribute_permissions` (or adds them to a role that had none) and an `alter_user` that moves the user to a narrower role. Reconnect to subscribe with the new list; on an MQTT connection that authenticated before the change, a `SUBSCRIBE` to a table the role lost attributes on is refused until the client reconnects. A change that only adds readable attributes leaves an open subscription delivering the attributes it started with.
 
 **Relationship attributes:**
 

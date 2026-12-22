@@ -80,6 +80,10 @@ struct AsyncSocketData {
     unsigned char receiveDeadline = NO_DEADLINE;
     unsigned char sendDeadline = NO_DEADLINE;
 
+    /* A timed receive deadline (TemplatedApp::receiveDeadlines) falls at this steady-clock millisecond;
+     * receiveDeadline then only wakes the socket to compare. 0 for a deadline kept in ticks */
+    uint64_t receiveDue = 0;
+
     /* A send failed in a way every later one would */
     bool sendFailed = false;
 

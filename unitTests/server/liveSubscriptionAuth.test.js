@@ -2043,5 +2043,463 @@ describe('liveSubscriptionAuth.ts registerLiveSubscription', () => {
 			assert.notStrictEqual(context.user, user);
 			assert.ok(userModule.isCurrentUser(context.user));
 		});
+
+		describe('attribute read permissions', () => {
+			let Notes;
+			let Parents;
+			const roleId = 'notes_role';
+			const narrowerRoleId = 'notes_narrower_role';
+
+			before(() => {
+				const NoteParents = table({
+					table: 'ReauthNoteParents',
+					database: 'test',
+					attributes: [{ name: 'id', isPrimaryKey: true }, { name: 'name' }],
+				});
+				Parents = class extends NoteParents {
+					subscribe() {
+						const subscription = fakeSubscription();
+						subscription.endSpy = subscription.end;
+						return subscription;
+					}
+				};
+				const Table = table({
+					table: 'ReauthNotes',
+					database: 'test',
+					attributes: [
+						{ name: 'id', isPrimaryKey: true },
+						{ name: 'title' },
+						{ name: 'note' },
+						{ name: 'parentId' },
+						{ name: 'parent', relationship: { from: 'parentId' }, definition: { tableClass: NoteParents } },
+					],
+				});
+				Notes = class extends Table {
+					subscribe() {
+						const subscription = fakeSubscription();
+						// registration wraps end()
+						subscription.endSpy = subscription.end;
+						return subscription;
+					}
+				};
+			});
+
+			const notesRole = (id, readable, superUser = false) => ({
+				id,
+				role: id,
+				permission: {
+					super_user: superUser,
+					test: {
+						tables: {
+							ReauthNotes: {
+								read: true,
+								insert: false,
+								update: false,
+								delete: false,
+								attribute_permissions: (readable ?? []).map((attribute_name) => ({
+									attribute_name,
+									read: true,
+									insert: false,
+									update: false,
+								})),
+							},
+							ReauthNoteParents: { read: true, insert: false, update: false, delete: false, attribute_permissions: [] },
+						},
+					},
+				},
+			});
+
+			const tableRole = (tableName, readable) => ({
+				id: roleId,
+				role: roleId,
+				permission: {
+					super_user: false,
+					test: {
+						tables: {
+							[tableName]: {
+								read: true,
+								insert: false,
+								update: false,
+								delete: false,
+								attribute_permissions: readable.map((attribute_name) => ({
+									attribute_name,
+									read: true,
+									insert: false,
+									update: false,
+								})),
+							},
+						},
+					},
+				},
+			});
+
+			async function subscribeAs(user, shape = {}, authorize = true) {
+				const context = authorize ? { user, authorize: true } : { user };
+				const target = new RequestTarget('/topic');
+				target.id = 'topic';
+				Object.assign(target, shape);
+				const subscription = await Notes.subscribe(target, undefined, context);
+				handles.push({ unregister: () => subscription.end() });
+				return subscription;
+			}
+			const ended = (subscription) => subscription.endSpy.calls.length > 0;
+
+			it('ends a subscription once its role can no longer read an attribute it could at admission', async () => {
+				// a condition through `parent` needs it readable
+				await testUtils.seedUsers([
+					{ username: 'notes_user', active: true, role: notesRole(roleId, ['title', 'note', 'parent']) },
+				]);
+				const user = await resolve('notes_user');
+				const shared = await subscribeAs(user);
+				const selected = await subscribeAs(user, { select: ['title', 'note'] });
+				const related = await subscribeAs(user, { conditions: [{ attribute: ['parent', 'name'], value: 'x' }] });
+				await _notifyUserChange(change({ roleIds: [roleId] }));
+				assert.ok(![shared, selected, related].some(ended), 'an unchanged role keeps every subscription');
+
+				await testUtils.seedUsers([
+					{ username: 'notes_user', active: true, role: notesRole(roleId, ['title', 'parent']) },
+				]);
+				await _notifyUserChange(change({ roleIds: [roleId] }));
+
+				assert.ok(ended(shared), 'the subscription the role decision is shared for ends');
+				assert.ok(ended(selected), 'a subscription with a caller select ends');
+				assert.ok(ended(related), 'a subscription filtered through a relationship ends');
+				assert.strictEqual(_liveSubscriptionCount(), 0);
+			});
+
+			it('ends a subscription once its user moves to a role that reads fewer attributes', async () => {
+				const narrower = notesRole(narrowerRoleId, ['title']);
+				await testUtils.seedUsers([
+					{ username: 'notes_mover', active: true, role: notesRole(roleId, ['title', 'note']) },
+					{ username: 'notes_placeholder', active: true, role: narrower },
+				]);
+				const subscription = await subscribeAs(await resolve('notes_mover'));
+
+				await testUtils.seedUsers([
+					{ username: 'notes_mover', active: true, role: narrowerRoleId },
+					{ username: 'notes_placeholder', active: true, role: narrower },
+				]);
+				await _notifyUserChange(change({ usernames: ['notes_mover'] }));
+
+				assert.ok(ended(subscription));
+			});
+
+			it('keeps a subscription its role can still read in full, whatever its target', async () => {
+				await testUtils.seedUsers([
+					{ username: 'notes_keeper', active: true, role: notesRole(roleId, ['title', 'note', 'parent']) },
+					{ username: 'notes_super', active: true, role: notesRole('notes_super_role', undefined, true) },
+				]);
+				const user = await resolve('notes_keeper');
+				const kept = [
+					await subscribeAs(user),
+					await subscribeAs(user, { select: ['title', 'parent'] }),
+					// authorization rewrites a relationship property into a select of the related record
+					await subscribeAs(user, { property: 'parent' }),
+					await subscribeAs(user, { conditions: [{ attribute: ['parent', 'name'], value: 'x' }] }),
+					await subscribeAs(user, {}, false),
+					await subscribeAs(await resolve('notes_super')),
+				];
+				const reseed = (readable) =>
+					testUtils.seedUsers([
+						{ username: 'notes_keeper', active: true, role: notesRole(roleId, readable) },
+						{ username: 'notes_super', active: true, role: notesRole('notes_super_role', undefined, true) },
+					]);
+				await _sweepNow();
+				await _sweepNow();
+				assert.deepStrictEqual(
+					kept.map(ended),
+					kept.map(() => false),
+					'an unchanged role'
+				);
+
+				await reseed(['title', 'note', 'parent', 'parentId']);
+				await _sweepNow();
+				assert.deepStrictEqual(
+					kept.map(ended),
+					kept.map(() => false),
+					'a widened role'
+				);
+
+				await reseed(undefined);
+				await _sweepNow();
+				assert.deepStrictEqual(
+					kept.map(ended),
+					kept.map(() => false),
+					'a role no longer restricted'
+				);
+
+				await reseed(['title']);
+				await _sweepNow();
+				assert.deepStrictEqual(
+					kept.map(ended),
+					[true, true, true, true, true, false],
+					'a narrowed role, below admission'
+				);
+			});
+
+			it('ends a subscription filtered through a relationship once its role cannot read the related attribute', async () => {
+				const role = (parentReadable) => {
+					const filtering = notesRole(roleId, ['title', 'parent']);
+					filtering.permission.test.tables.ReauthNoteParents.attribute_permissions = parentReadable.map(
+						(attribute_name) => ({ attribute_name, read: true, insert: false, update: false })
+					);
+					return filtering;
+				};
+				await testUtils.seedUsers([{ username: 'notes_filtering', active: true, role: role(['name']) }]);
+				const subscription = await subscribeAs(await resolve('notes_filtering'), {
+					conditions: [{ attribute: ['parent', 'name'], value: 'x' }],
+				});
+				await _sweepNow();
+				assert.ok(!ended(subscription));
+
+				await testUtils.seedUsers([{ username: 'notes_filtering', active: true, role: role(['id']) }]);
+				await _sweepNow();
+
+				assert.ok(ended(subscription));
+			});
+
+			it('ends a subscription admitted without attribute restrictions once its role gains them', async () => {
+				await testUtils.seedUsers([{ username: 'notes_open', active: true, role: notesRole(roleId, undefined) }]);
+				const subscription = await subscribeAs(await resolve('notes_open'));
+
+				await testUtils.seedUsers([
+					{ username: 'notes_open', active: true, role: notesRole(roleId, ['title', 'note']) },
+				]);
+				await _sweepNow();
+
+				assert.ok(ended(subscription));
+			});
+
+			it('compares each subscription with what its role could read when it was admitted', async () => {
+				const seedRole = (readable) =>
+					testUtils.seedUsers([{ username: 'notes_twice', active: true, role: notesRole(roleId, readable) }]);
+				await seedRole(['title']);
+				const narrowAdmission = await subscribeAs(await resolve('notes_twice'));
+				await seedRole(['title', 'note']);
+				await _sweepNow();
+				const wideAdmission = await subscribeAs(await resolve('notes_twice'));
+				assert.ok(!ended(narrowAdmission), 'widening keeps the earlier subscription');
+
+				await seedRole(['title']);
+				await _sweepNow();
+
+				assert.ok(!ended(narrowAdmission), 'admitted with title alone, it can still read everything it could');
+				assert.ok(ended(wideAdmission), 'admitted with note, it ends');
+			});
+
+			it('ends a subscription whose allowRead override defers to the table once its role narrows', async () => {
+				class Deferring extends Notes {
+					allowRead(user, target, context) {
+						return super.allowRead(user, target, context);
+					}
+				}
+				await testUtils.seedUsers([
+					{ username: 'notes_deferring', active: true, role: notesRole(roleId, ['title', 'note']) },
+				]);
+				const context = { user: await resolve('notes_deferring'), authorize: true };
+				const subscription = await Deferring.subscribe('topic', undefined, context);
+				handles.push({ unregister: () => subscription.end() });
+
+				await testUtils.seedUsers([{ username: 'notes_deferring', active: true, role: notesRole(roleId, ['title']) }]);
+				await _sweepNow();
+
+				assert.ok(ended(subscription));
+			});
+
+			it('rejects a subscription admitted by a role that lost an attribute before it registered', async () => {
+				await testUtils.seedUsers([
+					{ username: 'notes_stale', active: true, role: notesRole(roleId, ['title', 'note']) },
+				]);
+				const user = await resolve('notes_stale');
+				await databases.system.hdb_role.put(notesRole(roleId, ['title']));
+
+				await assert.rejects(subscribeAs(user), { statusCode: 403 });
+				assert.strictEqual(_liveSubscriptionCount(), 0);
+			});
+
+			it('rejects an async subscription whose shared context was refreshed by a sibling recheck after narrowing', async () => {
+				await testUtils.seedUsers([
+					{ username: 'notes_shared_ctx', active: true, role: notesRole(roleId, ['title', 'note']) },
+				]);
+				const context = { user: await resolve('notes_shared_ctx'), authorize: true };
+				const sibling = await Parents.subscribe('topic', undefined, context);
+				handles.push({ unregister: () => sibling.end() });
+
+				let admitted = false;
+				let release;
+				const gate = new Promise((resolveGate) => {
+					release = resolveGate;
+				});
+				let pendingSubscription;
+				class AsyncNotes extends Notes {
+					async subscribe() {
+						admitted = true;
+						await gate;
+						pendingSubscription = super.subscribe();
+						return pendingSubscription;
+					}
+				}
+
+				context.authorize = true;
+				const pending = AsyncNotes.subscribe('topic', undefined, context);
+				await waitFor(() => admitted, { message: 'subscribe never started after allowRead' });
+				await testUtils.seedUsers([{ username: 'notes_shared_ctx', active: true, role: notesRole(roleId, ['title']) }]);
+				await _sweepNow();
+				assert.ok(!ended(sibling));
+				assert.ok(userModule.isCurrentUser(context.user), 'the sibling recheck refreshed context.user');
+				release();
+
+				await assert.rejects(pending, { statusCode: 403 });
+				assert.ok(ended(pendingSubscription));
+				assert.strictEqual(_liveSubscriptionCount(), 1);
+			});
+
+			it('admits a stale principal whose role still reads every attribute it read', async () => {
+				await testUtils.seedUsers([{ username: 'notes_stale_ok', active: true, role: notesRole(roleId, ['title']) }]);
+				const user = await resolve('notes_stale_ok');
+				await databases.system.hdb_role.put(notesRole(roleId, ['title', 'note']));
+
+				const subscription = await subscribeAs(user);
+
+				assert.ok(!ended(subscription));
+				assert.strictEqual(_liveSubscriptionCount(), 1);
+			});
+
+			it('counts a stored attribute that resolves through its index, and not a computed one', async () => {
+				// an HNSW index gives its attribute a property resolver, yet the vector is stored and a select delivers it
+				const Vectors = table({
+					table: 'ReauthVectorNotes',
+					database: 'test',
+					audit: true,
+					attributes: [
+						{ name: 'id', isPrimaryKey: true },
+						{ name: 'title' },
+						{
+							name: 'embedding',
+							type: 'Array',
+							indexed: { type: 'HNSW', distance: 'euclidean', quantization: 'none' },
+						},
+						{ name: 'shout', computed: true },
+					],
+				});
+				Vectors.setComputedAttribute('shout', (record) => record.title?.toUpperCase());
+				const seedRole = (readable) =>
+					testUtils.seedUsers([
+						{ username: 'vector_reader', active: true, role: tableRole('ReauthVectorNotes', readable) },
+					]);
+				await seedRole(['title', 'embedding', 'shout']);
+				const context = { user: await resolve('vector_reader'), authorize: true };
+				const events = [];
+				const target = new RequestTarget('/vector-1');
+				target.id = 'vector-1';
+				target.select = ['title', 'embedding'];
+				target.listener = (event) => events.push(event);
+				const subscription = await Vectors.subscribe(target, undefined, context);
+				let closed = false;
+				subscription.on('close', () => (closed = true));
+				handles.push({ unregister: () => subscription.end() });
+				await Vectors.put('vector-1', { title: 'first', embedding: [1, 0] });
+				await waitFor(() => events.some((event) => event.value?.title === 'first'));
+				assert.deepStrictEqual(events.find((event) => event.value?.title === 'first').value.embedding, [1, 0]);
+
+				await seedRole(['title', 'embedding']);
+				await _sweepNow();
+				assert.ok(!closed, 'a computed attribute is not stored, so no delivery carried it');
+
+				await seedRole(['title', 'shout']);
+				await _sweepNow();
+				assert.ok(closed, 'the role lost the vector the subscription delivers');
+			});
+
+			it('ends a subscription an allowRead override admits once its role loses read on the table', async () => {
+				class Admitting extends Notes {
+					allowRead() {
+						return true;
+					}
+				}
+				const unreadable = (id) => {
+					const role = notesRole(id, ['title']);
+					role.permission.test.tables.ReauthNotes.read = false;
+					return role;
+				};
+				const noneRoleId = 'notes_none_role';
+				await testUtils.seedUsers([
+					{ username: 'notes_admitted_reader', active: true, role: notesRole(roleId, ['title', 'note']) },
+					{ username: 'notes_admitted_none', active: true, role: unreadable(noneRoleId) },
+				]);
+				const subscribe = async (username) => {
+					const context = { user: await resolve(username), authorize: true };
+					const subscription = await Admitting.subscribe('topic', undefined, context);
+					handles.push({ unregister: () => subscription.end() });
+					return subscription;
+				};
+				const reader = await subscribe('notes_admitted_reader');
+				const none = await subscribe('notes_admitted_none');
+				await _sweepNow();
+				assert.ok(!ended(reader) && !ended(none), 'unchanged roles keep both');
+
+				await testUtils.seedUsers([
+					{ username: 'notes_admitted_reader', active: true, role: unreadable(roleId) },
+					{ username: 'notes_admitted_none', active: true, role: notesRole(noneRoleId, ['title']) },
+				]);
+				await _sweepNow();
+
+				assert.ok(ended(reader), 'its role reads none of what it read, though the override still admits it');
+				assert.ok(ended(none), 'admitted with no read on the table, it may carry any attribute');
+			});
+
+			it('keeps a subscription whose sealed table never stored the attribute its role lost', async () => {
+				const Sealed = table({
+					table: 'ReauthSealedNotes',
+					database: 'test',
+					sealed: true,
+					attributes: [{ name: 'id', isPrimaryKey: true }, { name: 'title' }, { name: 'note' }],
+				});
+				class SealedNotes extends Sealed {
+					subscribe() {
+						const subscription = fakeSubscription();
+						subscription.endSpy = subscription.end;
+						return subscription;
+					}
+				}
+				const seedRole = (readable) =>
+					testUtils.seedUsers([
+						{ username: 'sealed_reader', active: true, role: tableRole('ReauthSealedNotes', readable) },
+					]);
+				await seedRole(['title', 'note', 'undeclared']);
+				const context = { user: await resolve('sealed_reader'), authorize: true };
+				const subscription = await SealedNotes.subscribe('topic', undefined, context);
+				handles.push({ unregister: () => subscription.end() });
+
+				await seedRole(['title', 'note']);
+				await _sweepNow();
+				assert.ok(!ended(subscription), 'a sealed table stores no undeclared attribute');
+
+				await seedRole(['title']);
+				await _sweepNow();
+				assert.ok(ended(subscription));
+			});
+
+			it('registers a subscription whose handler authenticated a request that arrived with no user', async () => {
+				await testUtils.seedUsers([
+					{ username: 'notes_late_user', active: true, role: notesRole(roleId, ['title', 'note']) },
+				]);
+				const user = await resolve('notes_late_user');
+				const context = {};
+				class Authenticating extends Notes {
+					subscribe() {
+						context.user = user;
+						return super.subscribe();
+					}
+				}
+				const subscription = await Authenticating.subscribe('topic', undefined, context);
+				handles.push({ unregister: () => subscription.end() });
+				assert.strictEqual(_liveSubscriptionCount(), 1);
+
+				await testUtils.seedUsers([{ username: 'notes_late_user', active: true, role: notesRole(roleId, ['title']) }]);
+				await _sweepNow();
+				assert.ok(ended(subscription));
+			});
+		});
 	});
 });

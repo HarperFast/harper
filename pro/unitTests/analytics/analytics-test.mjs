@@ -6,8 +6,15 @@ import analytics, { recordAction } from '#src/resources/analytics/write';
 import { spawn } from 'node:child_process';
 
 describe('Analytics profiling user code', () => {
+	const receivedReports = [];
+	let stopReceiving;
+	const reportsSince = (start) => receivedReports.filter((report) => report.time >= start);
+
 	before(async () => {
 		await setupTestApp();
+		stopReceiving = analytics.onAnalyticsReport((threadId, metrics) =>
+			receivedReports.push({ time: Date.now(), metrics })
+		);
 		analytics.setAnalyticsEnabled(true);
 		analytics.analyticsDelay = 50; // let's make this fast
 		userCodeFolders.push(new URL('../testApp/', import.meta.url).toString());
@@ -22,11 +29,8 @@ describe('Analytics profiling user code', () => {
 		assert.equal(response.status, 204);
 		await captureProfile();
 		await new Promise((resolve) => setTimeout(resolve, 100));
-		const analyticsResults = await databases.system.hdb_raw_analytics.search({
-			conditions: [{ attribute: 'id', comparator: 'greater_than_equal', value: start }],
-		});
 		let userUsageRecorded, harperUsageRecorded;
-		for await (let { metrics } of analyticsResults) {
+		for (const { metrics } of reportsSince(start)) {
 			userUsageRecorded ??= metrics.find(({ metric, path }) => metric === 'cpu-usage' && path === 'user');
 			harperUsageRecorded ??= metrics.find(({ metric, path }) => metric === 'cpu-usage' && path === 'harper');
 		}
@@ -34,7 +38,7 @@ describe('Analytics profiling user code', () => {
 		assert(harperUsageRecorded, 'harper cpu-usage was recorded in analytics');
 	});
 
-	it('stores the profiler-sampling marker in the raw row of the report that overlapped the sampler', async () => {
+	it('puts the profiler-sampling marker in the report that overlapped the sampler', async () => {
 		await captureProfile(-1);
 		await captureProfile(10000);
 		const start = Date.now();
@@ -44,21 +48,15 @@ describe('Analytics profiling user code', () => {
 		const deadline = Date.now() + 5000;
 		while (!probe && Date.now() < deadline) {
 			await new Promise((resolve) => setTimeout(resolve, 50));
-			// the raw table exists once core has stored its first report
-			const rawAnalytics = databases.system.hdb_raw_analytics;
-			if (!rawAnalytics) continue;
-			const rows = await rawAnalytics.search({
-				conditions: [{ attribute: 'id', comparator: 'greater_than_equal', value: start }],
-			});
-			for await (const { metrics } of rows) {
+			for (const { metrics } of reportsSince(start)) {
 				const probeHere = metrics.find(({ metric }) => metric === 'marker-probe');
 				if (!probeHere) continue;
 				probe = probeHere;
 				marker = metrics.find(({ metric }) => metric === PROFILER_SAMPLING_METRIC);
 			}
 		}
-		assert(probe, 'the report carrying the probe action was stored');
-		assert(marker, 'profiler-sampling is in the same raw row as the probe');
+		assert(probe, 'the report carrying the probe action was recorded');
+		assert(marker, 'profiler-sampling is in the same report as the probe');
 		assert.isAtLeast(marker.total, 50, `sampled ${marker?.total}ms since the previous report`);
 		await captureProfile(-1);
 	});
@@ -80,11 +78,8 @@ describe('Analytics profiling user code', () => {
 		await captureProfile();
 		await new Promise((resolve) => setTimeout(resolve, 100));
 
-		const analyticsResults = await databases.system.hdb_raw_analytics.search({
-			conditions: [{ attribute: 'id', comparator: 'greater_than_equal', value: start }],
-		});
 		let childProcessTime = 0;
-		for await (let { metrics } of analyticsResults) {
+		for (const { metrics } of reportsSince(start)) {
 			for (let { metric, method, mean } of metrics) {
 				if (metric === 'cpu-usage' && method === 'child-processes') {
 					childProcessTime += mean;
@@ -96,6 +91,7 @@ describe('Analytics profiling user code', () => {
 	});
 
 	after(() => {
+		stopReceiving?.();
 		analytics.setAnalyticsEnabled(false);
 	});
 });

@@ -191,6 +191,7 @@ const DESTRUCTIVE_OPERATIONS: ReadonlySet<string> = new Set([
 	'fence_preview_releases',
 	'restart',
 	'restart_service',
+	'activate_features',
 	'set_configuration',
 	'remove_node',
 	'restore_backup',
