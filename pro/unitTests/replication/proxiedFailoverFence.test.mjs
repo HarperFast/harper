@@ -125,6 +125,12 @@ describe('retireProxy', () => {
 		assert.strictEqual(closed.length, 1);
 		assert.strictEqual(closed[0].url, peerUrl);
 	});
+	it('contains a main-thread close that rejects', async () => {
+		const node = failedNode();
+		proxyOwners.set(proxyOwnerKey('data', peerUrl, node), { onMain: true, assignment: 3 });
+		retireProxy('data', peerUrl, node, [], () => Promise.reject(new Error('closed')));
+		await new Promise((resolve) => setImmediate(resolve));
+	});
 	it('posts nothing to an owner that has exited', () => {
 		const exited = worker(2);
 		const node = failedNode();

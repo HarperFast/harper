@@ -352,7 +352,7 @@ describe('findSilentProxies', () => {
 		const entry = { worker: healthy, url: B.url, nodes: [B, proxied('a', stalled)], unsubscribed: true };
 		assert.deepStrictEqual(findSilentProxies(map(entry), [healthy], [healthy, stalled]), []);
 	});
-	it('ignores the primary, proxies on responsive or exited workers, and every proxy while the whole pool is kept', () => {
+	it('ignores the primary, proxies on responsive workers, and every proxy while the whole pool is kept', () => {
 		const entry = { worker: stalled, url: B.url, nodes: [B, proxied('a', healthy)] };
 		assert.deepStrictEqual(findSilentProxies(map(entry), [healthy], [healthy, stalled]), []);
 		const onStalled = { worker: healthy, url: B.url, nodes: [B, proxied('a', stalled)] };

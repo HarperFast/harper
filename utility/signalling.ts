@@ -1,19 +1,30 @@
-import * as serverItcHandlersModule from '../server/itc/serverHandlers.ts';
 ('use strict');
 
 import * as hdbTerms from './hdbTerms.ts';
 import hdbLogger from '../utility/logging/harper_logger.ts';
 import ITCEventObject from '../server/itc/utility/ITCEventObject.js';
-let serverItcHandlers;
-import { sendItcEvent, sendItcEventStrict } from '../server/threads/itc.ts';
+import { getServerItcHandlers, sendItcEvent, sendItcEventStrict } from '../server/threads/itc.ts';
 
-// Await BOTH the local handler and the cross-worker broadcast. The local handler is what
-// rebuilds THIS thread's cache; firing it un-awaited let the originating worker return success
-// before its own cache caught up, so the next request it served observed stale state even though
-// the op awaited propagation to the other workers — the originator half of #1497. Both legs
-// resolve without rejecting (each handler has its own try/catch; the broadcast always resolves),
-// so Promise.all is safe here. Destructive abort/completion can order peers first so the local
-// admission fence remains in place until remote workers have processed the same transition.
+// Starts the leg in the caller's turn, as a direct call would; a synchronous throw (a failed first
+// load of the handlers) must not stop the other leg from starting.
+function settleable(start: () => unknown): Promise<unknown> {
+	try {
+		return Promise.resolve(start());
+	} catch (error) {
+		return Promise.reject(error);
+	}
+}
+
+// On success, await BOTH the local handler and the cross-worker broadcast. The local handler is
+// what rebuilds THIS thread's cache; firing it un-awaited let the originating worker return
+// success before its own cache caught up, so the next request it served observed stale state even
+// though the op awaited propagation to the other workers — the originator half of #1497. On the
+// concurrent path, a restore close failure from either leg is raised at once (the catch below
+// rethrows it), without waiting for the other; any other failure waits for the peers first.
+// Destructive abort/completion can order peers first so the local admission fence remains in
+// place until remote workers have processed the same transition; later rounds reach a worker that
+// joined during the first one, which would otherwise keep its inherited fence, so they run even if
+// the local handler failed.
 export async function signalSchemaChange(
 	message: any,
 	{
@@ -22,24 +33,35 @@ export async function signalSchemaChange(
 		peerRounds = 1,
 	}: { peersFirst?: boolean; includeJobWorkers?: boolean | 'active'; peerRounds?: number } = {}
 ) {
+	let peerLeg: Promise<unknown> | undefined;
 	try {
 		hdbLogger.debug('signalSchemaChange called with message:', message);
-		serverItcHandlers = serverItcHandlers || serverItcHandlersModule.default;
 		const itcEventSchema = new ITCEventObject(hdbTerms.ITC_EVENT_TYPES.SCHEMA, message);
 		if (peersFirst) {
 			await sendItcEvent(itcEventSchema, includeJobWorkers);
-			await serverItcHandlers.schema(itcEventSchema);
+			const localFailure = await settleable(() => getServerItcHandlers().default.schema(itcEventSchema)).then(
+				() => undefined,
+				(error) => ({ error })
+			);
 			for (let round = 1; round < peerRounds; round++) {
 				await new Promise(setImmediate);
 				await sendItcEvent(itcEventSchema, includeJobWorkers);
 			}
-		} else
-			await Promise.all([serverItcHandlers.schema(itcEventSchema), sendItcEvent(itcEventSchema, includeJobWorkers)]);
+			if (localFailure) throw localFailure.error;
+		} else {
+			const localLeg = settleable(() => getServerItcHandlers().default.schema(itcEventSchema));
+			peerLeg = settleable(() => sendItcEvent(itcEventSchema, includeJobWorkers));
+			await Promise.all([localLeg, peerLeg]);
+		}
 	} catch (err) {
 		hdbLogger.error(err);
 		if (message?.operation === hdbTerms.OPERATIONS_ENUM.RESTORE_BACKUP && message.restorePhase === 'close') {
 			throw err;
 		}
+		// The caller was told the change propagated, so a local failure still waits for the peers.
+		await peerLeg?.catch((peerError) => {
+			if (peerError !== err) hdbLogger.error(peerError);
+		});
 	}
 }
 
@@ -64,7 +86,7 @@ export async function signalSchemaChangeToPeers(message: any): Promise<void> {
  */
 export function signalResourcesRegistered() {
 	try {
-		serverItcHandlersModule.resourceHandler();
+		getServerItcHandlers().resourceHandler();
 	} catch (err) {
 		hdbLogger.error(err);
 	}
