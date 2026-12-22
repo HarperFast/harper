@@ -200,8 +200,11 @@ describe('a rolling restart that reaches a worker being recycled (harper#5189)',
 	it('leaves it to the crash restart its exit takes, instead of marking that exit intentional', async () => {
 		const worker = recyclingWorker(9101);
 		assert.strictEqual(recycleWorker(worker, 'test'), true);
+		const listening = worker.listenerCount('exit');
 		const restarting = restartWorkers(TYPE, 1, true);
-		setImmediate(() => exitWorker(worker)); // the terminate lands
+		// Exits only once the restart waits on it, so the case covers that wait.
+		while (worker.listenerCount('exit') === listening) await new Promise(setImmediate);
+		exitWorker(worker);
 		const result = await restarting;
 		assert.notStrictEqual(worker.wasShutdown, true, 'its exit must still count as unexpected');
 		assert.deepStrictEqual(worker.posted, []);
@@ -218,6 +221,24 @@ describe('a rolling restart that reaches a worker being recycled (harper#5189)',
 			const result = await restartWorkers(TYPE, 1, true);
 			assert.deepStrictEqual(result, { workersKeptOnOldCode: 0, replacementsNotStarted: 1 });
 			assert.notStrictEqual(worker.wasShutdown, true);
+		} finally {
+			setTerminateTimeout(timeout);
+		}
+	});
+
+	it('reports a worker whose terminate rejected as kept on old code', async () => {
+		const worker = recyclingWorker(9104);
+		let rejectTerminate;
+		worker.terminate = () => new Promise((_, reject) => (rejectTerminate = reject));
+		assert.strictEqual(recycleWorker(worker, 'test'), true);
+		const timeout = getTerminateTimeout();
+		setTerminateTimeout(50);
+		try {
+			const restarting = restartWorkers(TYPE, 1, true);
+			const listening = worker.listenerCount('exit');
+			while (worker.listenerCount('exit') <= listening) await new Promise(setImmediate);
+			rejectTerminate(new Error('terminate failed'));
+			assert.deepStrictEqual(await restarting, { workersKeptOnOldCode: 1, replacementsNotStarted: 0 });
 		} finally {
 			setTerminateTimeout(timeout);
 		}
