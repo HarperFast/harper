@@ -21,7 +21,7 @@ Index of every design note: [DESIGN.md](../DESIGN.md).
 A feature the previous minor cannot read registers with `registerGatedFeature`: off by default while `rollbackVersion` names an earlier version, until `activate_features` (restart-bound: the next start). Symbol comments state the rules, except:
 
 - A feature tolerates being off over its own data: the key or a `false` can arrive later.
-- Per node: a replicated format cannot register until senders write for the lowest peer's `rollbackVersion`.
+- Per node: a replicated format must not register until senders write for the lowest peer's `rollbackVersion`.
 - Each minor, re-pin `integrationTests/upgrade/previous-minor` and its `integration-tests.yml` step.
 
 ## Opening a source LMDB DBI for migration must thread through `compression`
