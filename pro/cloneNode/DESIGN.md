@@ -112,12 +112,13 @@ the row as it stood, and `stampSnapshotJoin` keeps its mark in the join record (
 passes rewrite the row. While its route to the source still stands on the join start, with nothing received and no
 copy cursor, the clone presents that mark (`snapshotCopiesToPresent`). The source sends a base copy instead of a
 replay when the mark differs from its own or cannot be read (`snapshotCopyGap`), after any pass it is still receiving
-has ended (`awaitNoLiveCopyPass`), because a copy walked during one misses the rows applied behind the walk. That copy
-ends above the clone's start (`snapshotRepairEnd`): a copy ends at the source's last entry, the clone keeps the higher
-position, and behind a source idle since the snapshot it would stay on the join start and be copied to on every
-reconnect. A stamp the clone cannot read presents a mark that matches nothing. Once the clone has received on that
-route it asks as any member does: a pass that begins later, or during the copy, is not covered (harper#5173,
-harper#5032), and neither is a delete the source made between the snapshot and the copy (harper#4860).
+has ended (`awaitNoLiveCopyPass`), because a copy walked during one misses the rows applied behind the walk. A copy
+ends at the source's last entry and the clone keeps the higher position, so behind a source idle since the snapshot the
+row stays on the join start: the clone records that a copy from the source finished (`[baseCopyComplete, id]`, written
+before the copy cursor is removed) and presents nothing from then on. A stamp the clone cannot read presents a mark
+that matches nothing, until that record exists. Not covered: a pass that begins after the clone has received on the
+route, or during the copy (harper#5173, harper#5032), and a delete the source made between the snapshot and the copy,
+which a base copy does not carry (harper#4860).
 
 A node that joined this way owes no base copy to a requester holding no position for it
 (`logAnswerRefusal` in `replication/replicationConnection.ts`): it resumes that requester from just below the

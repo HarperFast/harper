@@ -110,7 +110,7 @@ import {
 	readSnapshotJoin,
 	type SnapshotJoin,
 } from '../../resources/auditStore.ts';
-import { isValidFloor, originFloorsDurable, timestampAbove } from '../../resources/originClosedFloor.ts';
+import { isValidFloor, originFloorsDurable } from '../../resources/originClosedFloor.ts';
 import {
 	COPY_BOUND_KEY,
 	type CopyBoundChange,
@@ -943,11 +943,12 @@ export function logAnswerRefusal(state: {
 }
 
 /**
- * The mark a request to `sourceName` presents while this node's route to the source of its snapshot join still
- * stands on the join start: nothing has arrived on it, so what this node holds of the source is the snapshot, and
- * the source compares the base copy passes the snapshot holds with its own (`snapshotCopyGap`). A join stamped by a
- * build that kept no mark presents an empty one, which matches nothing, as does a stamp that cannot be read
- * (`joined` null): the route may stand on a join start, and only a copy is safe from there.
+ * The mark a request to `sourceName` presents while what this node holds of the source of its snapshot join is still
+ * the snapshot: its route to the source stands on the join start, with nothing received on it, and no base copy from
+ * the source has finished here (`copied`) or is being resumed. The source compares the base copy passes the snapshot
+ * holds with its own (`snapshotCopyGap`). A join stamped by a build that kept no mark presents an empty one, which
+ * matches nothing, as does a stamp that cannot be read (`joined` null): the route may stand on a join start, and only
+ * a copy is safe from there.
  */
 export function snapshotCopiesToPresent(
 	joined: SnapshotJoin | null | undefined,
@@ -955,13 +956,16 @@ export function snapshotCopiesToPresent(
 	sourceName: string,
 	sourceId: number | undefined,
 	row: { seqId?: number } | undefined,
-	copyCursor: unknown
+	copyCursor: unknown,
+	copied: () => boolean
 ): string | undefined {
-	if (copyCursor) return undefined;
-	if (joined === null) return typeof row?.seqId === 'number' ? '' : undefined;
-	if (joined?.node !== thisNodeName || joined.source !== sourceName || joined.sourceId !== sourceId) return undefined;
-	if (!isValidFloor(joined.floor) || row?.seqId !== positionBefore(joined.floor)) return undefined;
-	return typeof joined.sourceCopies === 'string' ? joined.sourceCopies : '';
+	if (copyCursor || joined === undefined || typeof row?.seqId !== 'number') return undefined;
+	if (joined !== null) {
+		if (joined.node !== thisNodeName || joined.source !== sourceName || joined.sourceId !== sourceId) return undefined;
+		if (!isValidFloor(joined.floor) || row.seqId !== positionBefore(joined.floor)) return undefined;
+	}
+	if (copied()) return undefined;
+	return typeof joined?.sourceCopies === 'string' ? joined.sourceCopies : '';
 }
 
 /**
@@ -987,26 +991,30 @@ export function snapshotCopyGap(
 }
 
 /**
- * The position a copy sent to repair a snapshot ends at: above the requester's start, which the copy holds too. A
- * copy ends at its anchor, this node's last entry, and the requester keeps the higher of that and what it stored. On
- * a node idle since before the snapshot that leaves the stored join start, and the requester would present its
- * snapshot's mark, and be copied to, on every reconnect.
+ * Resolves whether no base copy pass into this database is live, after waiting up to `timeoutMs` for that. A scan
+ * that fails says nothing either way, so it resolves false and the caller asks again.
  */
-export function snapshotRepairEnd(copyStartTime: number, requestedStart: number | undefined): number {
-	return requestedStart > 0 ? Math.max(copyStartTime, timestampAbove(requestedStart)) : copyStartTime;
-}
-
-/** Resolves whether no base copy pass into this database is live, after waiting up to `timeoutMs` for that. */
 export async function awaitNoLiveCopyPass(rootStore: any, timeoutMs: number, stop?: () => boolean): Promise<boolean> {
 	const deadline = performance.now() + timeoutMs;
 	// `stop` first: a closed subscription's database may be gone, and the scan would read a retired store
 	while (!stop?.()) {
-		if (!copyReservations(rootStore).some((reservation) => reservation.live)) return true;
-		if (performance.now() >= deadline) return false;
-		await delay(COPY_PASS_POLL_MS);
+		try {
+			if (!copyReservations(rootStore).some((reservation) => reservation.live)) return true;
+		} catch {
+			return false;
+		}
+		const remaining = deadline - performance.now();
+		if (remaining <= 0) return false;
+		await delay(Math.min(COPY_PASS_POLL_MS, remaining));
 	}
 	return false;
 }
+
+/**
+ * `[baseCopyComplete, peerId]`: a base copy from the peer finished in this database, which joined from a snapshot.
+ * From then on what this node holds of the peer is that copy, not the snapshot.
+ */
+const BASE_COPY_COMPLETE = Symbol.for('baseCopyComplete');
 
 const snapshotJoins = new WeakMap<object, SnapshotJoin | undefined>();
 /** A database's join stamp, which nothing rewrites once the database is open; null when it cannot be read. */
@@ -7209,6 +7217,18 @@ export function replicateOverWS(
 				});
 				return;
 			}
+			const joinedStore = auditStore ?? getDatabaseStores().auditStore;
+			if (copyFromNodeId !== undefined && joinedStore && snapshotJoinOf(joinedStore) !== undefined) {
+				try {
+					// written ahead of the cursor's removal: if only the removal survived a crash, this node would present
+					// its snapshot once more and be copied to again
+					getDatabaseStores().dbisDB?.put([BASE_COPY_COMPLETE, copyFromNodeId], { copyStartTime: copyModeStartTime });
+				} catch (error) {
+					logger.warn?.(connectionId, 'failed to persist base copy completion', databaseName, error);
+					close(1011, 'Failed to persist base copy completion');
+					return;
+				}
+			}
 			const cloneAttempt = process.env.HARPER_CLONE_ATTEMPT;
 			if (cloneAttempt && copyFromNodeId !== undefined) {
 				try {
@@ -12170,8 +12190,6 @@ export function replicateOverWS(
 									logger.debug?.(connectionId, 'certified origin floors to', remoteNodeName, rising);
 								};
 								let isFirst = true;
-								// the requester's start, when this pass copies because its snapshot predates a base copy
-								let snapshotRepairStart: number | undefined;
 								// The generation pending when the scan that first saw a torn-tail stop began. Only a commit
 								// after it can need delivery past the tear.
 								let sendLogStopGeneration: Promise<unknown> | undefined;
@@ -12332,7 +12350,6 @@ export function replicateOverWS(
 															return;
 														}
 														logger.warn?.(`${asked}; forcing a bounded base-copy resync.`);
-														snapshotRepairStart = ownSubscription.startTime;
 														currentSequenceId = 0;
 													} else if (shouldWarnUnvouchedReplay(databaseName, remoteNodeName, snapshotGap))
 														logger.warn?.(
@@ -12913,7 +12930,7 @@ export function replicateOverWS(
 													logger.warn?.(
 														`Copied ${databaseName} to ${remoteNodeName} without ${withheldRecordCount} record(s) that peer originated (harper-pro#737)`
 													);
-												currentSequenceId = snapshotRepairEnd(copyStartTime, snapshotRepairStart);
+												currentSequenceId = copyStartTime;
 												if (!currentTransaction.txnLogKey) {
 													// no records pending (none sent, or the last batch landed on a checkpoint flush):
 													// force a txn so the end_txn below still carries the sequence update
@@ -15532,14 +15549,15 @@ export function replicateOverWS(
 				loadPersistedCopyBounds(copyCursor);
 				mergeCopyBoundRecordInto(copiedVersionByOrigin, copyCursor?.maxCopiedVersionByOrigin);
 				const snapshotCopies =
-					connectedNode === node && typeof sequenceEntry?.seqId === 'number' && auditStore
+					connectedNode === node && auditStore
 						? snapshotCopiesToPresent(
 								snapshotJoinOf(auditStore),
 								getThisNodeName(),
 								node.name,
 								nodeId,
 								sequenceEntry,
-								copyCursor
+								copyCursor,
+								() => dbisDB?.getSync([BASE_COPY_COMPLETE, nodeId]) !== undefined
 							)
 						: undefined;
 				const cloneAttempt = process.env.HARPER_CLONE_ATTEMPT;

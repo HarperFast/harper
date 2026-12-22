@@ -15,7 +15,6 @@ import {
 	settleCopyBounds,
 	snapshotCopiesToPresent,
 	snapshotCopyGap,
-	snapshotRepairEnd,
 } from '#src/pro/replication/replicationConnection';
 import { setMainIsWorker } from '#js/server/threads/manageThreads';
 
@@ -28,8 +27,9 @@ describe('A node that joined from a snapshot, asking the source it was taken fro
 	const onJoinStart = { seqId: positionBefore(FLOOR) };
 	const present = (overrides = {}) => {
 		const state = { joined, node: 'clone', source: 'leader', sourceId: 0, row: onJoinStart, cursor: undefined };
-		Object.assign(state, overrides);
-		return snapshotCopiesToPresent(state.joined, state.node, state.source, state.sourceId, state.row, state.cursor);
+		Object.assign(state, { copied: false }, overrides);
+		const { node, source, sourceId, row, cursor, copied } = state;
+		return snapshotCopiesToPresent(state.joined, node, source, sourceId, row, cursor, () => copied);
 	};
 
 	it('presents the mark of its snapshot while nothing has arrived on that route', () => {
@@ -48,6 +48,21 @@ describe('A node that joined from a snapshot, asking the source it was taken fro
 		assert.strictEqual(present({ joined: null, row: { seqId: FLOOR + 5 } }), '');
 		assert.strictEqual(present({ joined: null, row: undefined }), undefined);
 		assert.strictEqual(present({ joined: null, cursor: { copyStartTime: 1, currentTable: 'Item' } }), undefined);
+		assert.strictEqual(present({ joined: null, copied: true }), undefined, 'one copy ends it');
+	});
+	it('presents nothing once a base copy from the source has finished here, though its route still stands on the join start', () => {
+		// a copy ends at the source's last entry, and behind an idle source that is below the join start
+		assert.strictEqual(present({ copied: true }), undefined);
+	});
+	it('reads whether a copy finished only for a route still on the join start', () => {
+		const unread = () => assert.fail('read the completed-copy record');
+		const args = [joined, 'clone', 'leader', 0];
+		assert.strictEqual(snapshotCopiesToPresent(...args, { seqId: FLOOR + 5 }, undefined, unread), undefined);
+		assert.strictEqual(
+			snapshotCopiesToPresent(undefined, 'clone', 'leader', 0, onJoinStart, undefined, unread),
+			undefined
+		);
+		assert.strictEqual(snapshotCopiesToPresent(...args, onJoinStart, { currentTable: 'Item' }, unread), undefined);
 	});
 	for (const [label, overrides] of [
 		['once anything has arrived on the route', { row: { seqId: FLOOR + 5 } }],
@@ -113,20 +128,6 @@ describe('A source deciding whether a snapshot it gave still holds what its log 
 	});
 });
 
-describe('The position a copy sent to repair a snapshot ends at', () => {
-	const START = positionBefore(1_700_000_000_000);
-
-	it('is above the requester’s start when this node has been idle since before the snapshot', () => {
-		const end = snapshotRepairEnd(START - 60_000, START);
-		assert.ok(end > START, 'the requester stores it over its join start, and stops presenting its snapshot');
-		assert.ok(end - START < 1, 'and skips nothing later than the start it asked from');
-	});
-	it('is the copy’s own anchor when that is later, and for a copy that repairs no snapshot', () => {
-		assert.strictEqual(snapshotRepairEnd(START + 60_000, START), START + 60_000);
-		assert.strictEqual(snapshotRepairEnd(START - 60_000, undefined), START - 60_000);
-	});
-});
-
 describe('Waiting for the base copy a database is receiving to end', () => {
 	const reservation = (pass) => ({ key: [Symbol.for('copyBound'), 1, 'reserved', pass] });
 	function store(passes, live) {
@@ -159,6 +160,19 @@ describe('Waiting for the base copy a database is receiving to end', () => {
 	it('reads nothing once told to stop, as the database may be gone by then', async () => {
 		const retired = { dbisDb: { getRange: () => assert.fail('scanned a retired store') }, hasLock: () => true };
 		assert.strictEqual(await awaitNoLiveCopyPass(retired, 60_000, () => true), false);
+	});
+	it('resolves false on a scan that fails, and by its bound rather than a poll later', async () => {
+		const dropped = {
+			dbisDb: {
+				getRange: () => {
+					throw new Error('closed');
+				},
+			},
+		};
+		assert.strictEqual(await awaitNoLiveCopyPass(dropped, 60_000), false);
+		const started = performance.now();
+		assert.strictEqual(await awaitNoLiveCopyPass(store(['running'], new Set(['running'])), 50), false);
+		assert.ok(performance.now() - started < 400, 'waited a whole poll past its bound');
 	});
 });
 
