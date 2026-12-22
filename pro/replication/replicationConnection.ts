@@ -14394,8 +14394,8 @@ export function replicateOverWS(
 			if (frameSettle) endTxnEvent.onSettled = frameSettle;
 			endTxnBorrowHolds = frameBorrowHolds;
 			frameBorrowHolds = undefined;
-			// a held stream runs neither onCommit nor onFailure. A queue closed with this event in it leaves the holds to
-			// their age cap: core may still be committing an earlier transaction of this frame that needs them.
+			// a held stream runs neither onCommit nor onFailure. A queue closed with this event still buffered releases
+			// nothing, so the holds' shared count stays raised: core may be committing an earlier transaction of this frame.
 			if (frameQueuedCopyRows || endTxnBorrowHolds) {
 				const release = () => {
 					if (frameQueuedCopyRows) releaseQueuedCopyRows(frameQueuedCopyRows);
