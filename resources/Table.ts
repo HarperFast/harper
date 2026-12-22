@@ -18943,13 +18943,10 @@ function pairRanges(levels: string[]): Array<{ start: any; end: any }> {
 				ranges.push({ start: [first], end: [first, MAXIMUM_KEY] });
 				continue;
 			}
-			// the next element is the next level, or a string that starts with it
+			// the next element is the next level, or a string that continues it past a '/'
 			for (const next of joinedAs(levels[to])) {
-				ranges.push(
-					typeof next === 'string'
-						? { start: [first, next], end: [first, next + '0'] }
-						: { start: [first, next], end: [first, next, MAXIMUM_KEY] }
-				);
+				ranges.push({ start: [first, next], end: [first, next, MAXIMUM_KEY] });
+				if (typeof next === 'string') ranges.push({ start: [first, next + '/'], end: [first, next + '0'] });
 			}
 		}
 	}

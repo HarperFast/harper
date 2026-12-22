@@ -122,7 +122,11 @@ describe('a string-path prefix subscription reads one scope on every path', () =
 		it(`reads no rows of ${label}'s siblings that share its first key element`, async () => {
 			const { T } = await populated();
 			const writes = [];
-			for (let i = 0; i < 1000; i++) writes.push(T.put(['org', 'other', i], { value: i }));
+			for (let i = 0; i < 500; i++) {
+				writes.push(T.put(['org', 'other', i], { value: i }));
+				// '-', '.' and ' ' sort below the '0' that follows a '/'
+				writes.push(T.put(['org', `p1${'-. '[i % 3]}other`, i], { value: i }));
+			}
 			await Promise.all(writes);
 			await T.put([...levels, 'x'], { value: 'in scope' });
 			let read = 0;
