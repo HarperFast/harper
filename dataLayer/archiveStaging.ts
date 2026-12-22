@@ -261,7 +261,9 @@ function removeEmptyStagedDir(stagedDir: string): void {
 
 /** One entry at a time, so deleting a large tree never starves the threadpool a serving thread uses. Never rejects. */
 export async function removeStagingArea(areas: Iterable<string>): Promise<void> {
-	for (const area of areas) {
+	// the area holding the record last: the others are found by it, and admission refuses while it exists
+	const holdsRecord = (area: string) => Number(existsSync(join(area, STAGED_RECORD)));
+	for (const area of [...areas].sort((a, b) => holdsRecord(a) - holdsRecord(b))) {
 		try {
 			const failures = await rimrafSteadily(area);
 			if (failures.length > 0) throw new AggregateError(failures, `${failures.length} entries could not be removed`);

@@ -15,7 +15,7 @@ import { readSnapshotJoin, type SnapshotJoinIdentity } from '../resources/auditS
 import { getBlobPathsForDatabaseName } from '../resources/blob.ts';
 import { assertNoReplicationPeers } from '../server/replicationMembership.ts';
 import { extractArchiveStream } from './archiveExtraction.ts';
-import { acquireExtractionLock } from './archiveExtractionLock.ts';
+import { acquireExtractionLock, receiptHoldsStaging } from './archiveExtractionLock.ts';
 import {
 	archiveRouter,
 	assertRocksDestination,
@@ -27,6 +27,7 @@ import {
 	readStagedRecord,
 	removeStagingArea,
 	stagedAreas,
+	stagedAreasOfReceipt,
 	stagingBudgets,
 	QUOTA_BUDGET,
 	stagingDirFor,
@@ -48,11 +49,14 @@ import {
 } from './restorePublication.ts';
 import {
 	backupDirForDatabase,
+	getDatabaseName,
 	readRestoreRequest,
 	requireRocksRootStore,
 	requireSuperUser,
+	restoreTargetDir,
 	validateDatabaseName,
 } from './rocksdbBackup.ts';
+import { currentJobId, jobStagingId, unfinishedJobsOwnedHere } from '../server/jobs/jobOwnership.ts';
 
 const SHA256_PATTERN = /^[0-9a-f]{64}$/i;
 // an archive names no source database, and resume/cancel act on a record, not an upload
@@ -132,12 +136,37 @@ interface StagedArchive {
 }
 
 /**
+ * Under the extraction lock, which an earlier extraction holds until its job row names its area: an archive
+ * of the database already staged for a restore still queued or running, whose claim would refuse this one
+ * or be refused by it. A deferred row is a restart restore that has its receipt, which
+ * `admitOverEarlierReceipt` judges, after this scan, since a row is deferred only once its receipt exists.
+ * A row whose area is gone stages nothing, as when settling it failed after the area was removed.
+ */
+async function assertNoRestoreQueued(databaseName: string, databaseDir: string): Promise<void> {
+	const ownJob = currentJobId();
+	for await (const job of unfinishedJobsOwnedHere()) {
+		if (job.type !== OPERATIONS_ENUM.RESTORE_BACKUP || job.deferred_to != null || job.request == null) continue;
+		const stagingId = jobStagingId(job);
+		if (stagingId === undefined || String(job.id) === ownJob) continue;
+		// by directory, not name: another name of the same database stages beside it
+		if (!existsSync(stagingDirFor(databaseDir, stagingId))) continue;
+		throw new ClientError(
+			`An archive restore of database '${databaseName}' is already queued or running as job ${job.id}; send this archive once that job has finished`,
+			409
+		);
+	}
+}
+
+/**
  * Extracts `input` into a fresh staging area beside each destination, one extraction at a time per
  * instance, and writes its `staged.json` last. On any failure the area is removed before the extraction
  * lock is released, and before the error propagates unless `removeInBackground`, which a client waiting
  * on the refusal needs; the stream is consumed or destroyed either way. A function is called to open the
  * stream only once the upload is admitted. An acquisition is opened in a scope created here, so whatever
- * it opened is torn down before the area is removed and the lock released, on every outcome.
+ * it opened is torn down before the area is removed and the lock released, on every outcome. `online`
+ * refuses the archive, under the lock, while another restore of the database is queued or running or its
+ * receipt does not admit it; `handOff` runs before the lock is released, so the job row it writes names the
+ * area before anything else can run.
  */
 export async function stageArchive(
 	input: Readable | (() => Readable) | ArchiveAcquisition,
@@ -152,6 +181,8 @@ export async function stageArchive(
 		contentLength?: number;
 		removeInBackground?: boolean;
 		progress?: { archiveBytes: number };
+		online?: { onRestart: boolean };
+		handOff?: (staged: StagedArchive) => Promise<void>;
 	}
 ): Promise<StagedArchive> {
 	const plan = planStaging(target.databaseDir, target.blobRoots, mintStagingId());
@@ -170,6 +201,10 @@ export async function stageArchive(
 		let manifest: BackupArchiveManifest | null = null;
 		let waived: string[] = [];
 		try {
+			if (target.online) {
+				await assertNoRestoreQueued(target.databaseName, target.databaseDir);
+				await assertTargetAdmitsArchive(target.databaseName, target.databaseDir, 'online', target.online.onRestart);
+			}
 			createStagingAreas(plan);
 			const budgets = await stagingBudgets(plan);
 			let contentLength = target.contentLength;
@@ -228,7 +263,9 @@ export async function stageArchive(
 				created_at: Date.now(),
 			};
 			writeStagedRecord(plan.stagingDir, record);
-			return { stagingDir: plan.stagingDir, record };
+			const staged = { stagingDir: plan.stagingDir, record };
+			await target.handOff?.(staged);
+			return staged;
 		} catch (error) {
 			if (stream && !stream.destroyed) stream.destroy();
 			await scope?.settle();
@@ -267,7 +304,8 @@ export async function restoreBackupFromUpload(
 	assertNoReplicationPeers(options.databaseName);
 	await assertTargetAdmitsArchive(options.databaseName, databaseDir, 'online', options.onRestart);
 	const contentLength = Number((payload as any).requestContentLength);
-	const { stagingDir, record } = await stageArchive(payload, {
+	let queued: { message: string; job_id: string };
+	const { record } = await stageArchive(payload, {
 		databaseName: options.databaseName,
 		databaseDir,
 		blobRoots,
@@ -277,14 +315,27 @@ export async function restoreBackupFromUpload(
 		restoredFrom: 'upload',
 		contentLength: Number.isFinite(contentLength) && contentLength > 0 ? contentLength : undefined,
 		removeInBackground: true,
+		online: { onRestart: options.onRestart },
+		handOff: async ({ stagingDir }) => {
+			queued = await executeJob({ ...rest, staging_id: basename(stagingDir) });
+		},
 	});
-	try {
-		const queued = await executeJob({ ...rest, staging_id: basename(stagingDir) });
-		return { ...queued, archive_sha256: record.archive.sha256 };
-	} catch (error) {
-		await removeStagingArea(stagedAreas(record));
-		throw error;
-	}
+	return { ...queued!, archive_sha256: record.archive.sha256 };
+}
+
+/**
+ * For a restore job that will not run again: the archive it staged, unless a receipt took it over, since
+ * then only settle, cancel or the startup sweep removes it.
+ */
+export async function releaseUnclaimedStaging(request: any, stagingId: string): Promise<void> {
+	// an archive restore takes no target_database
+	const databaseName = getDatabaseName(request);
+	const databaseDir = restoreTargetDir(databaseName, databaseName);
+	const stagingDir = stagingDirFor(databaseDir, stagingId);
+	if (receiptHoldsStaging(stagingDir)) return;
+	await removeStagingArea(
+		stagedAreasOfReceipt({ staging_dir: stagingDir, database: databaseName, database_path: databaseDir })
+	);
 }
 
 export function assertStagedArchiveQueued(databaseName: string, databaseDir: string, stagingId: unknown): void {

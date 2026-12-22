@@ -261,8 +261,14 @@ database directory and next to each blob root), and installed by rename (harper#
 - **The blob id counter never falls below a restored reference.** `getNextFileId` seeds from the
   files in the roots, so a proof raises the `blob-file-id-floor` audit metadata to the highest id
   its records reference (`raiseBlobFileIdFloor`), and the seed takes the higher of the two.
-- **Staging is owned by its receipt.** Until a receipt names an area, only its creator removes it (the
-  upload handler, or the job that fails before the claim). After, only settle, cancel and the startup
+- **Staging is owned by its receipt.** Until a receipt names an area, it is owned by its extraction (the
+  lock), then by its job row: the extraction lock is released only after the row names the area
+  (`stageArchive`'s `handOff`; a pull records its id on its own row), so an online stage refuses a second
+  archive of the database while such a row is unfinished (`assertNoRestoreQueued`). An owner that dies is
+  cleaned up on main: an exited thread's held extraction (`releaseExtractionOfExitedThread`) withdraws a
+  row no worker was started for, so a late `START_JOB` is dropped (`withdrawUnstartedJob`), and a dead job
+  worker's staging is removed before its row is settled (`settleAbandonedJob`), so the row refuses a retry
+  meanwhile; a row refuses only while the area it names exists. After, only settle, cancel and the startup
   sweep do; a new restore over a non-terminal staged receipt is refused naming `resume`/`cancel`, so a
   successor never removes one. Nor does a resume: failing with nothing replaced, it keeps the receipt it
   resumed (`abandonOrRelease`), where a first attempt releases its own claim; with no marker that lasts
@@ -283,9 +289,13 @@ database directory and next to each blob root), and installed by rename (harper#
   A record or charge that cannot be read is not one that charges nothing: it stays until its own
   time says it is too old to matter, and until then an admission that meets it is refused with 503. A charge is the payload written under the quota's root (`quota_bytes`, counted even with no fresh report, which a later one can predate), with nothing taken off for the generation it replaced. A file linked into place whole, not
   an flock: a deploy's worker restarts would strand an flock taken on an HTTP worker. A stale lock is
-  taken over only under a
-  reclaim marker named for its owner. Whoever finds a lock abandoned removes all its parts or none, by
-  whether a receipt names the engine area; the main thread does so when the holding thread exits.
+  taken over by replacing it, under an OS lock held only across synchronous code, with the contender's
+  own, which lists the stale owner's areas as `abandoned` until they are removed (`takeOverStaleLock`), so a
+  contender that dies strands no marker; a worker terminated inside that synchronous section leaves the OS
+  lock held, refusing takeovers until restart. Startup removes a lock only if it still names the owner it
+  read, under the same OS lock. Whoever finds a lock abandoned removes each extraction's
+  parts all or none, by whether a receipt names its engine area; the main thread does so when the holding
+  thread exits.
 
 ### Pulled archives: Harper writes a source's credentials to no durable record (`dataLayer/restorePull.ts`)
 
