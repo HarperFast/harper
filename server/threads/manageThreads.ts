@@ -2061,6 +2061,8 @@ async function replaceWorkers(
 		const platformCanPreStartReplacement = process.platform !== 'win32' && process.platform !== 'darwin' && !isBun;
 		// Its crash restart replaces it; marking it shut down would cancel that (see DESIGN.md, recycleWorker).
 		const leftToRecycle = (worker) => startReplacementThreads && worker.recycled === true;
+		// Awaited before this resolves, so a caller reading "every worker replaced" is not told so over a recycle stuck.
+		const leftToCrashRestart = new Set<any>();
 		if (startReplacementThreads) await untilNoCertificationArmed();
 		const restarting = workers.slice(0);
 		// Worker 0 is replaced first, so its replacement is the canary, and what an application runs only in worker 0
@@ -2090,15 +2092,14 @@ async function replaceWorkers(
 		const deferredUntilAnswered = new Set();
 		// a worker that exited on its own mid-restart is spliced out of `workers` and auto-restarted onto the new
 		// code (see the exit handler above); it is not still on the previous code even though this loop never got to it.
-		// A recycling worker's crash restart boots on the live release, which a failed check leaves the old one.
-		const untouchedAfter = (index, releaseRefused = false) =>
+		const untouchedAfter = (index) =>
 			restarting
 				.slice(index + 1)
 				.filter(
 					(other) =>
 						(!name || typeMatches(name, other.name)) &&
 						!other.wasShutdown &&
-						(releaseRefused || !leftToRecycle(other)) &&
+						!leftToRecycle(other) &&
 						workers.includes(other)
 				).length;
 		for (let index = 0; index < restarting.length; index++) {
@@ -2111,7 +2112,10 @@ async function replaceWorkers(
 			// A refusal ends the rollout wherever it was decided, including by a crash restart's canary.
 			if (certification?.decision && refusesRelease(certification.decision)) break;
 			if ((name && !typeMatches(name, worker.name)) || worker.wasShutdown) continue; // filter by type, if specified
-			if (leftToRecycle(worker)) continue;
+			if (leftToRecycle(worker)) {
+				leftToCrashRestart.add(worker);
+				continue;
+			}
 			// a one-shot worker is left to finish: a copy would re-run its work without what only its first spawn was given
 			if (startReplacementThreads && worker.replaceable === false) continue;
 			// exited on its own since the snapshot; its exit handler restarts it (or holds that start for a decision)
@@ -2127,7 +2131,11 @@ async function replaceWorkers(
 					continue;
 				}
 				await untilDecidedDeploysAnswer(worker, onProgress);
-				if (!workers.includes(worker) || leftToRecycle(worker)) continue;
+				if (!workers.includes(worker)) continue;
+				if (leftToRecycle(worker)) {
+					leftToCrashRestart.add(worker);
+					continue;
+				}
 			}
 			const overlapping = OVERLAPPING_RESTART_TYPES.indexOf(worker.name) > -1;
 			const canPreStartReplacement = platformCanPreStartReplacement && !worker.application;
@@ -2263,7 +2271,7 @@ async function replaceWorkers(
 					onProgress?.();
 					// A later replacement that fails its check ends the rollout, as a rejection does.
 					if (checks) {
-						workersKeptOnOldCode += untouchedAfter(index, true);
+						workersKeptOnOldCode += untouchedAfter(index);
 						break;
 					}
 					continue;
@@ -2282,7 +2290,10 @@ async function replaceWorkers(
 			}
 			if (startReplacementThreads) await untilNoCertificationArmed();
 			else worker.wasPermanentlyStopped = true;
-			if (leftToRecycle(worker)) continue;
+			if (leftToRecycle(worker)) {
+				leftToCrashRestart.add(worker);
+				continue;
+			}
 			harperLogger.trace('sending shutdown request to ', worker.threadId);
 			// the worker exited on its own while we were starting its replacement — nothing left to
 			// shut down (its overlapping replacement, if any, is already up). Skip to the next worker.
@@ -2345,10 +2356,30 @@ async function replaceWorkers(
 		// replacements that could only be started once their predecessor released its exclusive ports.
 		replacementsNotStarted =
 			(await Promise.all(replacementsStarting)).filter((started) => !started).length + heldReplacementsNotStarted;
+		for (const exited of await Promise.all([...leftToCrashRestart].map(recycledWorkerExits)))
+			if (!exited) replacementsNotStarted++;
 		return certification
 			? { workersKeptOnOldCode, replacementsNotStarted, certification: certification.decision }
 			: { workersKeptOnOldCode, replacementsNotStarted };
 	}
+}
+/**
+ * Whether a worker left to its recycle exits within the restart's bound, so its crash restart can start its slot on
+ * the new code. One still running (stuck in native code, or a terminate that rejected) still serves the old code.
+ */
+function recycledWorkerExits(worker): Promise<boolean> {
+	if (!workers.includes(worker)) return Promise.resolve(true);
+	return new Promise((resolve) => {
+		const timer = setTimeout(() => {
+			worker.off('exit', exited);
+			resolve(false);
+		}, threadTerminationTimeout * 2).unref();
+		const exited = () => {
+			clearTimeout(timer);
+			resolve(true);
+		};
+		worker.once('exit', exited);
+	});
 }
 function typeMatches(name, workerName) {
 	return Array.isArray(name) ? name.includes(workerName) : workerName === name;

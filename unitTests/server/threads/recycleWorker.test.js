@@ -165,7 +165,7 @@ describe('recycleWorker', () => {
 });
 
 describe('a rolling restart that reaches a worker being recycled (harper#5189)', () => {
-	// The overlapping type the race is on: a pre-started replacement on Linux, a post-shutdown one elsewhere.
+	// An overlapping type, as the race needs.
 	const TYPE = 'replication';
 	let tracked = [];
 	function recyclingWorker(threadId) {
@@ -174,9 +174,12 @@ describe('a rolling restart that reaches a worker being recycled (harper#5189)',
 			worker.posted.push(message.type);
 			if (message.type === 'shutdown') setImmediate(() => exitWorker(worker));
 		};
+		// A copy that dies before it starts, so a regression fails at once rather than at the start backstop.
 		worker.startCopy = () => {
 			worker.copies++;
-			return stalledWorker({ name: TYPE });
+			const copy = stalledWorker({ name: TYPE });
+			setImmediate(() => copy.emit('exit'));
+			return copy;
 		};
 		workers.push(worker);
 		tracked.push(worker);
@@ -197,11 +200,27 @@ describe('a rolling restart that reaches a worker being recycled (harper#5189)',
 	it('leaves it to the crash restart its exit takes, instead of marking that exit intentional', async () => {
 		const worker = recyclingWorker(9101);
 		assert.strictEqual(recycleWorker(worker, 'test'), true);
-		const result = await restartWorkers(TYPE, 1, true);
+		const restarting = restartWorkers(TYPE, 1, true);
+		setImmediate(() => exitWorker(worker)); // the terminate lands
+		const result = await restarting;
 		assert.notStrictEqual(worker.wasShutdown, true, 'its exit must still count as unexpected');
 		assert.deepStrictEqual(worker.posted, []);
 		assert.strictEqual(worker.copies, 0, 'no replacement of the rollout’s own beside the crash restart');
-		assert.strictEqual(result.workersKeptOnOldCode, 0);
+		assert.deepStrictEqual(result, { workersKeptOnOldCode: 0, replacementsNotStarted: 0 });
+	});
+
+	it('reports its slot as not replaced when it has not exited by the restart’s bound', async () => {
+		const worker = recyclingWorker(9103);
+		assert.strictEqual(recycleWorker(worker, 'test'), true);
+		const timeout = getTerminateTimeout();
+		setTerminateTimeout(50);
+		try {
+			const result = await restartWorkers(TYPE, 1, true);
+			assert.deepStrictEqual(result, { workersKeptOnOldCode: 0, replacementsNotStarted: 1 });
+			assert.notStrictEqual(worker.wasShutdown, true);
+		} finally {
+			setTerminateTimeout(timeout);
+		}
 	});
 
 	it('still stops it when the restart only stops workers', async () => {
