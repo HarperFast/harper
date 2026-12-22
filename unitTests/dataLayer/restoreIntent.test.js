@@ -241,7 +241,6 @@ describeUnlessLmdb('restore_backup on_restart', function () {
 		}
 	}
 
-	/** A junction on Windows, which needs no privilege. */
 	function linkBlobRoot(name) {
 		const root = getBlobPathsForDatabaseName(name)[0];
 		const target = `${root}-elsewhere`;

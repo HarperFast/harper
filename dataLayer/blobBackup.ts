@@ -511,7 +511,7 @@ async function assertCreatableBelow(databaseName: string, path: string, role: st
 	const target = await resolvedKind(ancestor);
 	if (target === 'directory') return;
 	throw new ClientError(
-		`Cannot restore database '${databaseName}' while ${ancestor}, where its ${role} ${path} would be created, is ${await describeEntry(ancestor, entry, target)}: the restore would fail after it began replacing the database. Restore what it points to, or correct storage.path or storage.blobPaths, then retry.`,
+		`Cannot restore database '${databaseName}' while ${ancestor}, where its ${role} ${path} would be created, is ${await describeEntry(ancestor, entry, target)}: the restore would fail after it began replacing the database. ${entry?.isSymbolicLink() ? 'Restore what it points to' : 'Move it aside'}, or correct storage.path or storage.blobPaths, then retry.`,
 		409
 	);
 }

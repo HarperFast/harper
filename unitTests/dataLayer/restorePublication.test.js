@@ -845,7 +845,6 @@ describeUnlessLmdb('restore publication', function () {
 			while (undoLinks.length > 0) await undoLinks.pop()();
 		});
 
-		/** Leaves a junction on Windows, which needs no privilege. */
 		function linkInPlace(path, target = `${path}-elsewhere`, { database } = {}) {
 			renameSync(path, target);
 			undoLinks.push(async () => {
@@ -894,6 +893,7 @@ describeUnlessLmdb('restore publication', function () {
 				const fixture = await unflushedDatabase();
 				const target = linkInPlace(fixture.blobRoot);
 				const before = filesUnder(target);
+				const opened = getDatabases()[fixture.name].Items;
 
 				await assert.rejects(restoreAs(route, fixture), (error) => {
 					assert.strictEqual(error.phase, undefined, 'refused at admission, before the database was closed');
@@ -902,7 +902,9 @@ describeUnlessLmdb('restore publication', function () {
 				assertNothingClaimed(fixture);
 				assert.ok(lstatSync(fixture.blobRoot).isSymbolicLink(), 'the link is still there');
 				assert.deepStrictEqual(filesUnder(target), before, 'the blobs it points to are as they were');
-				assert.deepStrictEqual(await snapshot(loadedItems(fixture.name)), fixture.live);
+				// online, the table that was open stays open, so no rescan can hide an outage
+				const items = route === 'online' ? opened : loadedItems(fixture.name);
+				assert.deepStrictEqual(await snapshot(items), fixture.live);
 			});
 
 			it(`${route}: refuses a blob root linked once the restore was admitted, in its process before the purge`, async function () {
@@ -922,7 +924,7 @@ describeUnlessLmdb('restore publication', function () {
 				}
 				assertNothingClaimed(fixture);
 				assert.ok(lstatSync(fixture.blobRoot).isSymbolicLink());
-				// online, the restore closed the database, so it must have reopened it without a rescan
+				// online, the refusal's reload reopened what the restore closed; a rescan here could do it instead
 				const items = route === 'online' ? getDatabases()[fixture.name]?.Items : loadedItems(fixture.name);
 				assert.deepStrictEqual(await snapshot(items), fixture.live);
 				assert.ok(Object.keys(filesUnder(target)).length > 0);
