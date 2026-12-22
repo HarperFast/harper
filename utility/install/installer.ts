@@ -1035,7 +1035,7 @@ async function createAdminUser(role, adminUser) {
 	if (adminUser) {
 		try {
 			adminUser.role = roleResponse.role;
-			await userOps.addUser(adminUser);
+			await userOps.addUser({ ...adminUser, [userOps.BOOTSTRAP_USER]: true });
 		} catch (err) {
 			err.message = `Error creating user - ${err}`;
 			throw err;

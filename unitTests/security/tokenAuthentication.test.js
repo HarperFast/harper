@@ -1094,8 +1094,8 @@ describe('a token without iat_ms is judged by whole-second iat (harper#1564)', (
 			'getJWTRSAKeys',
 			async () => new JWTRSAKeys(PUBLIC_KEY_VALUE, PRIVATE_KEY_VALUE, PASSPHRASE_VALUE)
 		);
-		await testUtils.seedUsers([{ username: USERNAME, active: true }]);
-		createdTime = databases.system.hdb_user.primaryStore.getEntry(USERNAME).value.__createdtime__;
+		createdTime = Date.now();
+		await testUtils.seedUsers([{ username: USERNAME, active: true, credentials_since: createdTime }]);
 	});
 
 	after(async () => {
@@ -1111,8 +1111,8 @@ describe('a token without iat_ms is judged by whole-second iat (harper#1564)', (
 	it('refuses a self-mint for a user recreated after the request authenticated', async () => {
 		const authenticated = await user.findAndValidateUser(USERNAME, undefined, false);
 		await databases.system.hdb_user.delete(USERNAME);
-		await databases.system.hdb_user.put({ username: USERNAME, active: true });
-		createdTime = databases.system.hdb_user.primaryStore.getEntry(USERNAME).value.__createdtime__;
+		createdTime += 1000;
+		await databases.system.hdb_user.put({ username: USERNAME, active: true, credentials_since: createdTime });
 		await assert.rejects(token_auth.createTokens({ hdb_user: authenticated }), {
 			message: 'invalid credentials',
 		});
@@ -1128,6 +1128,17 @@ describe('a token without iat_ms is judged by whole-second iat (harper#1564)', (
 			);
 		await assert.rejects(token_auth.validateOperationToken(sign(createdTime - 1)), { message: 'invalid token' });
 		assert.strictEqual((await token_auth.validateOperationToken(sign(createdTime))).username, USERNAME);
+	});
+
+	it('does not check a user whose record has no credentials_since, as an install creates on every node', async () => {
+		await testUtils.seedUsers([{ username: 'bootstrap_user', active: true }]);
+		const token = jwt.sign(
+			{ username: 'bootstrap_user', super_user: false, iat_ms: 1 },
+			{ key: PRIVATE_KEY_VALUE, passphrase: PASSPHRASE_VALUE },
+			{ algorithm: 'RS256', subject: 'operation', expiresIn: '1h' }
+		);
+		assert.strictEqual((await token_auth.validateOperationToken(token)).username, 'bootstrap_user');
+		await testUtils.seedUsers([{ username: USERNAME, active: true, credentials_since: createdTime }]);
 	});
 
 	it('accepts one issued in the second the record was created', async () => {
@@ -1160,13 +1171,6 @@ describe('test validateRefreshToken function', () => {
 
 		const validate_user_stub = sandbox.stub(user, 'findAndValidateUser').callsFake(async (u, _pw) => ({ username: u }));
 
-		await testUtils.seedUsers(
-			new Map([
-				['HDB_ADMIN', { username: 'HDB_ADMIN', active: true }],
-				['old_user', { username: 'old_user', active: false }],
-			])
-		);
-
 		token_timeout = setTokenTimeout(CONFIG_PARAMS.AUTHENTICATION_REFRESHTOKENTIMEOUT, '-1');
 		expired_user_tokens = await token_auth.createTokens({ username: 'EXPIRED', password: 'cool' });
 		token_timeout();
@@ -1174,9 +1178,18 @@ describe('test validateRefreshToken function', () => {
 		hdb_admin_tokens = await token_auth.createTokens({ username: 'HDB_ADMIN', password: 'cool' });
 		old_user_tokens = await token_auth.createTokens({ username: 'old_user', password: 'notcool' });
 		non_user_tokens = await token_auth.createTokens({ username: 'non_user', password: 'notcool' });
-		await databases.system.hdb_user.patch('HDB_ADMIN', {
-			refresh_token: password_function.hash(hdb_admin_tokens.refresh_token, password_function.HASH_FUNCTION.SHA256),
-		});
+		const user_map = new Map([
+			[
+				'HDB_ADMIN',
+				{
+					username: 'HDB_ADMIN',
+					active: true,
+					refresh_token: password_function.hash(hdb_admin_tokens.refresh_token, password_function.HASH_FUNCTION.SHA256),
+				},
+			],
+			['old_user', { username: 'old_user', active: false }],
+		]);
+		await testUtils.seedUsers(user_map);
 
 		validate_user_stub.restore();
 		jwt_spy = sandbox.spy(jwt, 'verify');
@@ -1312,20 +1325,28 @@ describe('test refreshOperationToken function', () => {
 
 		let validate_user_stub = sandbox.stub(user, 'findAndValidateUser').callsFake(async (u, _pw) => ({ username: u }));
 
-		await testUtils.seedUsers(
-			new Map([
-				['HDB_ADMIN', { username: 'HDB_ADMIN', active: true, role: { permission: { super_user: true } } }],
-				['old_user', { username: 'old_user', active: false }],
-			])
-		);
-
 		hdb_admin_tokens = await token_auth.createTokens({ username: 'HDB_ADMIN', password: 'cool' });
 		old_user_tokens = await token_auth.createTokens({ username: 'old_user', password: 'notcool' });
 		non_user_tokens = await token_auth.createTokens({ username: 'non_user', password: 'notcool' });
 		validate_user_stub.restore();
-		await databases.system.hdb_user.patch('HDB_ADMIN', {
-			refresh_token: password_function.hash(hdb_admin_tokens.refresh_token, password_function.HASH_FUNCTION.SHA256),
-		});
+
+		await testUtils.seedUsers(
+			new Map([
+				[
+					'HDB_ADMIN',
+					{
+						username: 'HDB_ADMIN',
+						active: true,
+						role: { permission: { super_user: true } },
+						refresh_token: password_function.hash(
+							hdb_admin_tokens.refresh_token,
+							password_function.HASH_FUNCTION.SHA256
+						),
+					},
+				],
+				['old_user', { username: 'old_user', active: false }],
+			])
+		);
 
 		jwt_spy = sandbox.spy(jwt, 'verify');
 		validate_user_spy = sandbox.spy(user, 'findAndValidateUser');

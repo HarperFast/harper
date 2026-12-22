@@ -123,6 +123,7 @@ describe('authentication session helpers', function () {
 				{
 					username: USERNAME,
 					active: true,
+					credentials_since: Date.now(),
 					role: { role: 'recreated_session_role', permission: { super_user: false } },
 				},
 			]);
@@ -133,7 +134,7 @@ describe('authentication session helpers', function () {
 
 		it('refuses a session signed in before its user record was created', async () => {
 			await recreatedUser();
-			const createdTime = databases.system.hdb_user.primaryStore.getEntry(USERNAME).value.__createdtime__;
+			const createdTime = databases.system.hdb_user.primaryStore.getEntry(USERNAME).value.credentials_since;
 			await databases.system.hdb_session.put({ id, user: USERNAME, signedInAt: createdTime - 1 });
 			const { user } = await authenticate(remoteRequest({ cookie: cookieFor(id) }));
 			assert.strictEqual(user, undefined);
@@ -141,7 +142,7 @@ describe('authentication session helpers', function () {
 
 		it('accepts a session signed in when or after its user record was created', async () => {
 			await recreatedUser();
-			const createdTime = databases.system.hdb_user.primaryStore.getEntry(USERNAME).value.__createdtime__;
+			const createdTime = databases.system.hdb_user.primaryStore.getEntry(USERNAME).value.credentials_since;
 			await databases.system.hdb_session.put({ id, user: USERNAME, signedInAt: createdTime });
 			const { user } = await authenticate(remoteRequest({ cookie: cookieFor(id) }));
 			assert.strictEqual(user?.username, USERNAME);
@@ -149,6 +150,7 @@ describe('authentication session helpers', function () {
 
 		it('refuses a session stored without signedInAt before its user record was created', async () => {
 			await databases.system.hdb_session.put({ id, user: USERNAME });
+			await new Promise((resolve) => setTimeout(resolve, 5));
 			await recreatedUser();
 			const { user } = await authenticate(remoteRequest({ cookie: cookieFor(id) }));
 			assert.strictEqual(user, undefined);
@@ -156,6 +158,7 @@ describe('authentication session helpers', function () {
 
 		it('keeps refusing a session that a write in its refused request spreads', async () => {
 			await databases.system.hdb_session.put({ id, user: USERNAME });
+			await new Promise((resolve) => setTimeout(resolve, 5));
 			await recreatedUser();
 			await authenticate(remoteRequest({ cookie: cookieFor(id) }), (request) =>
 				request.session.update({ ...request.session, cart: ['widget'] })
@@ -167,6 +170,7 @@ describe('authentication session helpers', function () {
 
 		it('does not re-date a session that a request authenticated another way rewrites', async () => {
 			await databases.system.hdb_session.put({ id, user: USERNAME });
+			await new Promise((resolve) => setTimeout(resolve, 5));
 			await recreatedUser();
 			const basicAdmin = `Basic ${Buffer.from('admin:password').toString('base64')}`;
 			const other = await authenticate(remoteRequest({ cookie: cookieFor(id), authorization: basicAdmin }), (request) =>

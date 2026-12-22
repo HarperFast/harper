@@ -15,7 +15,14 @@ const { HTTP_STATUS_CODES, AUTHENTICATION_ERROR_MSGS } = hdbErrors;
 import logger from '../utility/logging/harper_logger.ts';
 import { withoutSystemGrants } from './systemRolePermissions.ts';
 import * as password from '../utility/password.ts';
-import { findAndValidateUser, getSuperUser, isLocalPrincipal, userRecordCreatedTime, type User } from './user.ts';
+import {
+	findAndValidateUser,
+	getSuperUser,
+	isLocalPrincipal,
+	isRecordBacked,
+	userCredentialsSince,
+	type User,
+} from './user.ts';
 import { attachScopeToToken, attachScopeToUser, hasOperationScope } from './operationScope.ts';
 import {
 	WORKLOAD_IDENTITY_CLAIM,
@@ -46,12 +53,12 @@ const refreshTokenTimeout = (): StringValue => env.get(CONFIG_PARAMS.AUTHENTICAT
 // still override via expires_in.
 const LOGIN_TOKEN_TIMEOUT: StringValue = '1m';
 const RSA_ALGORITHM: Algorithm = 'RS256';
-// `iat` in milliseconds: whole seconds cannot order a token against a user record created in the same second
+// `iat` in milliseconds: whole seconds cannot order a token against a `credentials_since` in the same second
 const ISSUED_MS_CLAIM = 'iat_ms';
 
-/** No earlier than `user`'s record, so a clock behind the node that created it cannot date a credential before it. */
+/** No earlier than `user`'s `credentials_since`, so a clock behind the node that set it cannot date a credential before it. */
 function issuedAt(startedAt: number, user: User | undefined): number {
-	return Math.max(startedAt, userRecordCreatedTime(user) ?? 0);
+	return Math.max(startedAt, userCredentialsSince(user) ?? 0);
 }
 
 const TOKEN_TYPE = {
@@ -228,8 +235,12 @@ export async function createTokens(authObj: AuthObject): Promise<JWTTokens> {
 		}
 		user = await findAndValidateUser(authObj.username, authObj.password, validatePassword);
 		// a self-mint is for the record the request authenticated as, not one recreated under its name since
-		const authenticatedCreated = credentialFree && !localMintUsername && userRecordCreatedTime(authObj.hdb_user);
-		if (authenticatedCreated && authenticatedCreated !== userRecordCreatedTime(user)) {
+		if (
+			credentialFree &&
+			!localMintUsername &&
+			isRecordBacked(authObj.hdb_user) &&
+			userCredentialsSince(authObj.hdb_user) !== userCredentialsSince(user)
+		) {
 			throw new ClientError(AUTHENTICATION_ERROR_MSGS.INVALID_CREDENTIALS, HTTP_STATUS_CODES.UNAUTHORIZED);
 		}
 	} catch (err) {
@@ -443,13 +454,13 @@ export async function createOperationToken(
 	);
 }
 
-/** Whether a token was issued before its user's record was created (security/DESIGN.md). */
+/** Whether a token was issued before its user's `credentials_since` (security/DESIGN.md). */
 function issuedBeforeUser(token: JwtPayload, user: User): boolean {
-	const createdTime = userRecordCreatedTime(user);
-	if (createdTime === undefined) return false;
+	const since = userCredentialsSince(user);
+	if (since === undefined) return false;
 	const issuedMs = token[ISSUED_MS_CLAIM];
-	if (typeof issuedMs === 'number') return issuedMs < createdTime;
-	return typeof token.iat === 'number' && (token.iat + 1) * 1000 <= createdTime;
+	if (typeof issuedMs === 'number') return issuedMs < since;
+	return typeof token.iat === 'number' && (token.iat + 1) * 1000 <= since;
 }
 
 const DEFERRED_WARN_CAUSE = Symbol('deferredWarnCause');

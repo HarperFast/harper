@@ -21,7 +21,8 @@ export {
 	listUsers,
 	listUsersExternal,
 	findAndValidateUser,
-	userRecordCreatedTime,
+	userCredentialsSince,
+	BOOTSTRAP_USER,
 	getUserImpl,
 	getUserWithRole,
 	providerPrincipal,
@@ -158,6 +159,8 @@ const USER_ATTRIBUTE_ALLOWLIST = {
 	password: true,
 };
 const passwordHashCache = new Map();
+/** Marks the user an install creates, which every node of a cluster creates for itself (security/DESIGN.md). */
+const BOOTSTRAP_USER = Symbol('bootstrap user');
 const promiseDelete = promisify(delete_.delete_);
 const { USER_TABLE_NAME, ROLE_TABLE_NAME } = terms.SYSTEM_TABLE_NAMES;
 
@@ -187,6 +190,8 @@ async function addUser(user: User | any): Promise<string> {
 	cleanUser.password = await password.hash(cleanUser.password, hashFunction);
 	cleanUser.hash_function = hashFunction;
 	cleanUser.role = searchRole[0].id;
+	// an operator's add_user, after a drop_user of the name included, ends every credential issued before it
+	if (!user[BOOTSTRAP_USER]) cleanUser.credentials_since = Date.now();
 
 	const insertResponse = await insert.insert({
 		operation: 'insert',
@@ -606,8 +611,8 @@ export interface UserProvenance {
 	recordless?: boolean;
 	/** An identity-provider principal: its `provider:id` name is not an hdb_user's, so only its role is checked. */
 	identityProvider?: true;
-	/** The hdb_user record's `__createdtime__`, which a recreated user under the same name replaces. */
-	createdTime?: number;
+	/** The hdb_user record's `credentials_since`: a credential issued before it is an earlier user's of the name. */
+	credentialsSince?: number;
 }
 
 // An own property of a user this module built, so a spread copy carries it without a WeakMap write
@@ -626,19 +631,18 @@ function provenanceOf(username: string, entries: UserEntries): UserProvenance {
 		userStamp: stampOf(entries.user),
 		roleId: entries.user?.value.role,
 		roleStamp: stampOf(entries.role),
-		createdTime: createdTimeOf(entries.user?.value),
+		credentialsSince: credentialsSinceOf(entries.user?.value),
 	};
 }
 
-function createdTimeOf(record: any): number | undefined {
-	const created = record?.__createdtime__;
-	const time = typeof created === 'number' ? created : created instanceof Date ? created.getTime() : undefined;
-	return Number.isFinite(time) && time > 0 ? time : undefined;
+function credentialsSinceOf(record: any): number | undefined {
+	const since = record?.credentials_since;
+	return typeof since === 'number' && Number.isFinite(since) && since > 0 ? since : undefined;
 }
 
-/** The `__createdtime__` of the hdb_user record `user` was resolved from, if it was resolved from one. */
-function userRecordCreatedTime(user: User | undefined): number | undefined {
-	return (user as any)?.[PROVENANCE]?.createdTime;
+/** The `credentials_since` of the hdb_user record `user` was resolved from, if it was resolved from one. */
+function userCredentialsSince(user: User | undefined): number | undefined {
+	return (user as any)?.[PROVENANCE]?.credentialsSince;
 }
 
 function userView(username: string, entries: UserEntries): User {

@@ -8,7 +8,7 @@ import {
 	isLocalPrincipal,
 	localPrincipal,
 	trackUserRecords,
-	userRecordCreatedTime,
+	userCredentialsSince,
 	userRecordVersions,
 	type User,
 	type UserRole,
@@ -854,22 +854,22 @@ function storedSignInTime(session): number | undefined {
 	return typeof session.getUpdatedTime === 'function' ? validTime(session.getUpdatedTime()) : undefined;
 }
 
-/** Only a login dates a sign-in, so no write can date an earlier user's row after a recreated user's record. */
+/** Only a login dates a sign-in, so no write can date an earlier user's row after a recreated user's `credentials_since`. */
 function signInTimeOf(storedUser, storedAt: number | undefined, updated, signingIn, requestUser): number {
 	const supplied = validTime(updated.signedInAt);
 	if (signingIn && supplied !== undefined) return supplied;
 	if (storedUser === updated.user && storedAt !== undefined) return storedAt;
 	const actingUser = signingIn ?? requestUser;
-	const created = actingUser?.username === updated.user ? userRecordCreatedTime(actingUser) : undefined;
+	const created = actingUser?.username === updated.user ? userCredentialsSince(actingUser) : undefined;
 	return Math.max(Date.now(), created ?? 0);
 }
 
-/** Whether a session was signed in before its user's record was created (security/DESIGN.md). */
+/** Whether a session was signed in before its user's `credentials_since` (security/DESIGN.md). */
 function signedInBeforeUser(session, user: User | undefined): boolean {
-	const createdTime = userRecordCreatedTime(user);
-	if (createdTime === undefined) return false;
+	const since = userCredentialsSince(user);
+	if (since === undefined) return false;
 	const signedInAt = storedSignInTime(session);
-	return signedInAt !== undefined && signedInAt < createdTime;
+	return signedInAt !== undefined && signedInAt < since;
 }
 
 function clearSessionValues(session) {
@@ -907,7 +907,7 @@ async function loginWithSession(this: SessionState, username: string, password?:
 	this.publishAfterWrite = true;
 	this.signingIn = user;
 	const stored: { user: unknown; signedInAt?: number } = { user: user && (user.getId?.() ?? user.username) };
-	if (stored.user != null) stored.signedInAt = Math.max(signInStarted, userRecordCreatedTime(user) ?? 0);
+	if (stored.user != null) stored.signedInAt = Math.max(signInStarted, userCredentialsSince(user) ?? 0);
 	try {
 		// a login whose session was not stored has not signed anyone in
 		await request.session.update(stored);

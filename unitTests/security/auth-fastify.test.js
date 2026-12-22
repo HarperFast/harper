@@ -10,7 +10,6 @@ const password_function = require('#src/utility/password');
 const user = require('#src/security/user');
 const insert = require('#src/dataLayer/insert');
 const env = require('#src/utility/environment/environmentManager');
-const { databases } = require('#src/resources/databases');
 const { CONFIG_PARAMS } = require('#src/utility/hdbTerms');
 
 const serverModule = require('#src/server/Server');
@@ -354,13 +353,6 @@ describe('test authorize function for JWT', () => {
 			return { message: 'updated 1 of 1', update_hashes: ['1'], skipped_hashes: [] };
 		});
 
-		await testUtils.seedUsers(
-			new Map([
-				['HDB_ADMIN', { username: 'HDB_ADMIN', active: true }],
-				['old_user', { username: 'old_user', active: false }],
-			])
-		);
-
 		op_token_timeout = setTokenTimeout(CONFIG_PARAMS.AUTHENTICATION_OPERATIONTOKENTIMEOUT, '-1');
 		r_token_timeout = setTokenTimeout(CONFIG_PARAMS.AUTHENTICATION_REFRESHTOKENTIMEOUT, '-1');
 		expired_user_tokens = await token_auth.createTokens({ username: 'EXPIRED', password: 'cool' });
@@ -372,9 +364,18 @@ describe('test authorize function for JWT', () => {
 		hdb_admin_tokens = await token_auth.createTokens({ username: 'HDB_ADMIN', password: 'cool' });
 		old_user_tokens = await token_auth.createTokens({ username: 'old_user', password: 'notcool' });
 		non_user_tokens = await token_auth.createTokens({ username: 'non_user', password: 'notcool' });
-		await databases.system.hdb_user.patch('HDB_ADMIN', {
-			refresh_token: password_function.hash(hdb_admin_tokens.refresh_token, password_function.HASH_FUNCTION.SHA256),
-		});
+		const user_map = new Map([
+			[
+				'HDB_ADMIN',
+				{
+					username: 'HDB_ADMIN',
+					active: true,
+					refresh_token: password_function.hash(hdb_admin_tokens.refresh_token, password_function.HASH_FUNCTION.SHA256),
+				},
+			],
+			['old_user', { username: 'old_user', active: false }],
+		]);
+		await testUtils.seedUsers(user_map);
 
 		sandbox.restore();
 	});
