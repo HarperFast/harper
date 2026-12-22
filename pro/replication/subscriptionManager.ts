@@ -234,6 +234,17 @@ const connectionReplicationMap = new Map<string, DBReplicationStatusMap>();
 let nextAssignment = 0;
 // Proxies a staggered sweep move is pending for, by proxyOwnerKey, so a later tick does not schedule them twice.
 const pendingProxyMoves = new Set<string>();
+// When the next proxy move may dial, shared by every tick and the primary-move path (paceProxyMove).
+let nextProxyMoveAt = 0;
+
+/**
+ * The delay before a proxy move queued at `now` may run, and the next free slot: moves run `RECONNECT_STAGGER_MS`
+ * apart across every tick and path, so a worker that owned proxies for many databases does not dial them all at once.
+ */
+export function paceProxyMove(now: number, nextFreeAt: number): { delay: number; nextFreeAt: number } {
+	const fireAt = Math.max(now, nextFreeAt);
+	return { delay: fireAt - now, nextFreeAt: fireAt + RECONNECT_STAGGER_MS };
+}
 let lastReconcileAt: number | undefined;
 // The live workers that read silent on the previous reconcile tick, and those the latest tick confirmed
 // silent across two ticks. Only the reconcile updates these (updateSilenceTracking); every other placement
@@ -2118,15 +2129,9 @@ export async function startOnMainThread(options) {
 				if (hostedProxies) {
 					// Kept in the entry, apart from the primary's payload, so a restored node still tears its proxy down.
 					dbReplicationWorkers.get(databaseName).nodes = withHostedProxies(nodes, hostedProxies);
-					for (const proxied of retiredProxies ?? []) {
-						// Contained per proxy, so one failed placement neither strands the rest nor skips the primary's
-						// setup below; it is left with no worker, which the reconcile places again.
-						try {
-							connectToNextWorker(proxied, databaseName, nodes[0]);
-						} catch (error) {
-							logger.warn('Error moving failover subscription', databaseName, proxied.name, 'via', node.name, error);
-						}
-					}
+					// Placed again through the same paced queue as the reconcile's sweep, which rechecks each when it runs.
+					const replacement = dbReplicationWorkers.get(databaseName);
+					for (const proxied of retiredProxies ?? []) queueProxyMove(replacement, databaseName, proxied);
 				}
 			}
 			if (shouldSubscribe) {
@@ -2569,6 +2574,19 @@ export async function startOnMainThread(options) {
 	}
 	// Contained per proxy, like the truth pass: this tick's stale and wedge recovery still has to run. Rechecked
 	// when it runs, since a staggered move can find its proxy moved, retired or back on a responsive worker.
+	// Queue a proxy's move on the shared pace, once per proxy until it runs; false when one is already queued.
+	function queueProxyMove(entry: any, database: string, node: any): boolean {
+		const key = proxyOwnerKey(database, entry.url, node);
+		if (pendingProxyMoves.has(key)) return false;
+		pendingProxyMoves.add(key);
+		// Monotonic, so a clock stepped back cannot push the queue's next slot out by the step.
+		const { delay, nextFreeAt } = paceProxyMove(performance.now(), nextProxyMoveAt);
+		nextProxyMoveAt = nextFreeAt;
+		const move = () => moveSilentProxy(key, entry, database, node);
+		if (delay === 0) move();
+		else setTimeout(move, delay).unref();
+		return true;
+	}
 	function moveSilentProxy(key: string, entry: any, database: string, node: any) {
 		pendingProxyMoves.delete(key);
 		try {
@@ -2720,17 +2738,9 @@ export async function startOnMainThread(options) {
 			(database, entry, node) => proxyWorker(database, entry.url, node)
 		);
 		let movedProxies: string[] | undefined;
-		let delay = 0;
 		for (const { entry, database, node } of silentProxies) {
-			const key = proxyOwnerKey(database, entry.url, node);
-			if (pendingProxyMoves.has(key)) continue;
-			pendingProxyMoves.add(key);
-			(movedProxies ??= []).push(`${database}/${node.name} via ${entry.url}`);
-			// Spaced like the stale path's setups, so moving many proxies does not open every catch-up dial at once.
-			const move = () => moveSilentProxy(key, entry, database, node);
-			if (delay === 0) move();
-			else setTimeout(move, delay).unref();
-			delay += RECONNECT_STAGGER_MS;
+			if (queueProxyMove(entry, database, node))
+				(movedProxies ??= []).push(`${database}/${node.name} via ${entry.url}`);
 		}
 		if (movedProxies)
 			logger.warn(

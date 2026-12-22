@@ -4,6 +4,7 @@ import {
 	findSilentProxies,
 	isProxiedReport,
 	isRetiredSessionReport,
+	paceProxyMove,
 	planHostedProxyMoves,
 	proxyOwnerKey,
 	proxyOwners,
@@ -255,5 +256,26 @@ describe('planHostedProxyMoves', () => {
 		const live = { name: 'a', endTime: 2000 };
 		const hosted = [{ name: 'd' }, { name: 'e', endTime: 500 }, { name: 'x' }, live];
 		assert.deepStrictEqual(planHostedProxyMoves(hosted, target, 1000), [live]);
+	});
+});
+
+describe('paceProxyMove', () => {
+	it('runs a move at once when the queue is idle, and spaces the next ones after it', () => {
+		let next = 0;
+		const delays = [];
+		for (let i = 0; i < 3; i++) {
+			const paced = paceProxyMove(1000, next);
+			delays.push(paced.delay);
+			next = paced.nextFreeAt;
+		}
+		assert.deepStrictEqual(delays, [0, 50, 100]);
+	});
+	it('carries the spacing into a later tick that comes before the queue drains', () => {
+		const first = paceProxyMove(1000, 0);
+		const second = paceProxyMove(1000, first.nextFreeAt);
+		assert.deepStrictEqual(paceProxyMove(1020, second.nextFreeAt), { delay: 80, nextFreeAt: 1150 });
+	});
+	it('starts afresh once the queue has drained', () => {
+		assert.deepStrictEqual(paceProxyMove(5000, 1100), { delay: 0, nextFreeAt: 5050 });
 	});
 });
