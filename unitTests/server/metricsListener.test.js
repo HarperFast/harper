@@ -488,7 +488,6 @@ describe('metrics listener', function () {
 					},
 				});
 				const thrown = [];
-				// an uncaught throw from the handler would end the process, so it is taken here
 				const [handle] = server.listeners('request');
 				server.off('request', handle);
 				server.on('request', (request, response) => {

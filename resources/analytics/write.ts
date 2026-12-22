@@ -76,7 +76,6 @@ interface Action {
 	};
 }
 
-// by actionKey, or by the action it is the `other` of
 let activeActions = new Map<string | Action, Action>();
 // activeActions by recordAction's arguments as given. A tuple enters only once activeActions already holds
 // its action, so an action recorded once in a window is never indexed.

@@ -1717,6 +1717,25 @@ describe('analytics history reads', function () {
 				}
 			});
 
+		it('reads tier 1 alone when it lacks no period of the window, though a tier-2 bucket starts before its first', async () => {
+			const period = 90000;
+			store = new HistoryStore(directory, tiersFrom([{ retention: '7d' }], { periodMs: period, finestMs: period }));
+			store.firstKey = top - 40 * DAY;
+			const startTime = top - 2 * HOUR + 10 * MINUTE;
+			const first = Math.ceil(startTime / period) * period;
+			assert.ok(first > startTime);
+			const entry = (rows) => {
+				const state = stateFromRow({ metric, path: 'p', count: 1, period });
+				state.rows = rows;
+				return new Map([[metric, [{ labels: { metric, path: 'p' }, state }]]]);
+			};
+			for (let key = first; key < top; key += period) await store.writeFolded(0, key, entry(1));
+			for (let key = startTime; key < top; key += 10 * MINUTE) await store.writeFolded(1, key, entry(7));
+			const found = await read(startTime);
+			assert.strictEqual(found.length, Math.ceil((top - first) / period));
+			assert.ok(found.every(([, bucketRows]) => bucketRows === undefined));
+		});
+
 		it('asks no coarser tier whose entries all lie outside the missing time', async () => {
 			store = new HistoryStore(directory, tiersFrom([{ retention: '7d' }, { period: 600, retention: '30d' }]));
 			store.firstKey = top - 40 * DAY;

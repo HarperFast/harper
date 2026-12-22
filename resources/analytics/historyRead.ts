@@ -336,8 +336,9 @@ async function* heldEntries(
 ): AsyncGenerator<Piece> {
 	const { store, usable } = context;
 	if (usableIndex === usable.length - 1) return yield* storeEntries(context, start, end, usableIndex, budget);
-	// a tier that has expired nothing since the cutover holds every cycle of its oldest bucket
-	const reach = Math.max(start, store.firstKey);
+	// nothing is missing before the first entry the tier can have in the window, nor, of its oldest bucket, before the cutover
+	const grid = store.tiers[usable[usableIndex]].period || 1;
+	const reach = Math.max(Math.ceil(start / grid) * grid, store.firstKey);
 	let oldest = Infinity;
 	for (let index = usableIndex; index >= 0 && oldest > reach; index--)
 		oldest = Math.min(oldest, store.oldestKey(usable[index]) ?? Infinity);

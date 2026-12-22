@@ -3,8 +3,7 @@
  * history store, and the part of a window before the store's first record still comes from hdb_analytics, which gets
  * no row once the setting is on. The node runs first with the setting off (table rows only, no store directory),
  * then restarts with it on. A new install that does not set it is a second suite: the store from the first cycle
- * on, then `rollbackVersion` set over a store that already holds records, then `activate_features`. The last suite
- * changes `analytics.aggregatePeriod`, which starts an empty tier 1.
+ * on, then `rollbackVersion` set over a store that already holds records, then `activate_features`.
  *
  *   npm run build && npm run test:integration -- "integrationTests/server/analytics-history.test.ts"
  */
