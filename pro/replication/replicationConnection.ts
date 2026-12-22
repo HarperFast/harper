@@ -1010,10 +1010,7 @@ export async function awaitNoLiveCopyPass(rootStore: any, timeoutMs: number, sto
 	return false;
 }
 
-/**
- * `[baseCopyComplete, peerId]`: a base copy from the peer finished in this database, which joined from a snapshot.
- * From then on what this node holds of the peer is that copy, not the snapshot.
- */
+/** Keyed by peer id on a database that joined from a snapshot: what this node holds of the peer is a finished copy. */
 const BASE_COPY_COMPLETE = Symbol.for('baseCopyComplete');
 
 const snapshotJoins = new WeakMap<object, SnapshotJoin | undefined>();
@@ -1025,7 +1022,8 @@ function snapshotJoinOf(auditStore: any): SnapshotJoin | null | undefined {
 		const joined = readSnapshotJoin(auditStore);
 		snapshotJoins.set(rootStore, joined);
 		return joined;
-	} catch {
+	} catch (error) {
+		logger.warn?.('Could not read the snapshot join record of a database; its direct routes ask for a copy', error);
 		return null;
 	}
 }
@@ -12230,6 +12228,7 @@ export function replicateOverWS(
 															error
 														)
 												));
+											const presentedCopies = ownSubscription?.snapshotCopies;
 											if (currentSequenceId > 0) {
 												const oldestLogName = subscribedNodeName === getThisNodeName() ? 'local' : subscribedNodeName;
 												// Mirror the replay scope below (single log, or all non-excluded logs) and take the
@@ -12282,7 +12281,6 @@ export function replicateOverWS(
 																getAuditFloor(auditStore)
 															));
 												const forceCopy = forceRetentionCopyForTest(databaseName);
-												const presentedCopies = ownSubscription?.snapshotCopies;
 												const coversRetained = (
 													oldest: number | undefined,
 													bounds: Map<string, number> | undefined,
@@ -12333,22 +12331,6 @@ export function replicateOverWS(
 												if (snapshotGap !== undefined) {
 													const asked = `Peer ${remoteNodeName} requested replication of database ${databaseName} from its snapshot join, and ${snapshotGap}`;
 													if (decision === 'copy') {
-														// a copy walked now would miss the rows a live pass applies behind the walk
-														const settled = await awaitNoLiveCopyPass(
-															auditStore.rootStore,
-															COPY_PASS_SETTLE_WAIT_MS,
-															() => closed || wsClosed || connectionSuperseded()
-														);
-														if (closed || wsClosed || connectionSuperseded()) return;
-														if (!settled) {
-															logger.warn?.(
-																connectionId,
-																`${asked}; this node is still receiving a base copy, so it closes for the peer to ask again once that copy has ended.`
-															);
-															wsClosed = true;
-															close(1013, 'Receiving a base copy');
-															return;
-														}
 														logger.warn?.(`${asked}; forcing a bounded base-copy resync.`);
 														currentSequenceId = 0;
 													} else if (shouldWarnUnvouchedReplay(databaseName, remoteNodeName, snapshotGap))
@@ -12416,6 +12398,25 @@ export function replicateOverWS(
 											}
 											// a projection goes only to a receiver that asked for it, so it is accepted too
 											if (currentSequenceId > 0 || sendingProjection) subscriptionResidencySender?.replaying();
+											if (currentSequenceId === 0 && presentedCopies !== undefined) {
+												// a copy walked now would miss the rows a live pass applies behind the walk; a retry of an interrupted
+												// repair asks from 0 and still presents its snapshot, so the wait is not only for a start this pass zeroed
+												const settled = await awaitNoLiveCopyPass(
+													auditStore.rootStore,
+													COPY_PASS_SETTLE_WAIT_MS,
+													() => closed || wsClosed || connectionSuperseded()
+												);
+												if (closed || wsClosed || connectionSuperseded()) return;
+												if (!settled) {
+													logger.warn?.(
+														connectionId,
+														`Peer ${remoteNodeName} is owed a base copy of ${databaseName} over its snapshot join while this node is still receiving one; closing so the peer asks again once that copy has ended.`
+													);
+													wsClosed = true;
+													close(1013, 'Receiving a base copy');
+													return;
+												}
+											}
 											if (currentSequenceId === 0) {
 												copying = true;
 												ownLogAnchor = undefined;
@@ -12950,7 +12951,8 @@ export function replicateOverWS(
 													currentSequenceId
 												);
 												// The full copy is done — tell the follower to clear its resume cursor and fall back to
-												// normal audit-log replication from the persisted seqId (which is copyStartTime).
+												// normal audit-log replication from the persisted seqId (copyStartTime, or the position it
+												// already stored when that is higher).
 												ws.send(encode([COPY_COMPLETE]));
 												copying = false;
 												if (sendingProjection) return;
@@ -15557,7 +15559,14 @@ export function replicateOverWS(
 								nodeId,
 								sequenceEntry,
 								copyCursor,
-								() => dbisDB?.getSync([BASE_COPY_COMPLETE, nodeId]) !== undefined
+								() => {
+									try {
+										return dbisDB?.getSync([BASE_COPY_COMPLETE, nodeId]) !== undefined;
+									} catch {
+										// a record that cannot be read vouches for no copy
+										return false;
+									}
+								}
 							)
 						: undefined;
 				const cloneAttempt = process.env.HARPER_CLONE_ATTEMPT;

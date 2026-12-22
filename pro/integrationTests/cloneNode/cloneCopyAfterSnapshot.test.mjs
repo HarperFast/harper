@@ -38,7 +38,6 @@ const FIRST_FLOOR_MS = 12_000;
 const HOLD_MS = 90_000;
 const RESTORED = `Restored database '${DATABASE}' from the leader's snapshot`;
 
-/** The time a log line was written, from its leading ISO timestamp. */
 function lineTime(log, text) {
 	const index = log.indexOf(text);
 	ok(index >= 0, `no log line holds: ${text}`);
@@ -231,7 +230,7 @@ suite(
 		// how long the leader holds the first commit of the copy it receives, which keeps that pass live
 		const PASS_MS = 90_000;
 		const JOIN_HOLD_MS = 60_000;
-		const ASKED_AGAIN = 'this node is still receiving a base copy, so it closes for the peer to ask again';
+		const ASKED_AGAIN = `is owed a base copy of ${DATABASE} over its snapshot join while this node is still receiving one`;
 
 		after(() => teardownStarted(started));
 

@@ -158,8 +158,10 @@ describe('Waiting for the base copy a database is receiving to end', () => {
 		assert.strictEqual(await waiting, false);
 	});
 	it('reads nothing once told to stop, as the database may be gone by then', async () => {
-		const retired = { dbisDb: { getRange: () => assert.fail('scanned a retired store') }, hasLock: () => true };
+		let scans = 0;
+		const retired = { dbisDb: { getRange: () => (scans++, []) }, hasLock: () => true };
 		assert.strictEqual(await awaitNoLiveCopyPass(retired, 60_000, () => true), false);
+		assert.strictEqual(scans, 0);
 	});
 	it('resolves false on a scan that fails, and by its bound rather than a poll later', async () => {
 		const dropped = {
