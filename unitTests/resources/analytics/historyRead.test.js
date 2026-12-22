@@ -20,7 +20,9 @@ const { get, getOp, listMetrics, describeMetric } = require('#src/resources/anal
 const {
 	getHistoryStore,
 	closeHistoryStore,
-	writeHistoryCycle,
+	appendHistoryWindow,
+	writeHistoryPeriod,
+	drainHistoryForExit,
 	historyStorePath,
 	resetHistoryForTests,
 	HISTORY_DIR,
@@ -31,7 +33,7 @@ const { __setReadOnlyModeForTest } = require('#src/resources/readOnlyMode');
 const { EventLoopBudget } = require('#src/utility/eventLoopBudget');
 const { activateFeatures, resetFeatureActivationForTests } = require('#src/upgrade/featureActivation');
 const { chooseTier, readHistory } = require('#src/resources/analytics/historyRead');
-const { stateFromRow } = require('#src/resources/analytics/historyBlock');
+const { stateFromRow, REPORT_ROW, SUMMED } = require('#src/resources/analytics/historyBlock');
 const { HistoryStore, MAX_SERIES_PER_ENTRY } = require('#src/resources/analytics/historyStore');
 const { Histogram, RELATIVE_ERROR, binValues } = require('#src/resources/analytics/historyHistogram');
 const analytics = require('#src/resources/analytics/write');
@@ -422,8 +424,10 @@ describe('analytics history reads', function () {
 				id
 			);
 		};
-		// the first report a process receives clears that table, which is not a cycle's doing
+		// the first report a process receives clears that table, which is not a cycle's doing; a cycle then sets the
+		// period the windows below open with
 		analytics.addAnalyticsReport({ threadId: 1, metrics: [] });
+		await analytics.runAggregationCycle(300, 300);
 		// a report an upgrade left in the table releases before 5.5 stored reports in
 		const leftover = storedReportsTable();
 		await leftover.primaryStore.put(1, {
@@ -469,7 +473,8 @@ describe('analytics history reads', function () {
 			written.push(value.metric);
 		assert.deepStrictEqual(written, ['history-e2e-marker'], 'no cycle wrote a row to hdb_analytics');
 		await databases.system.hdb_analytics.delete([marker, nodeId]);
-		assert.ok(entry.key > before && entry.key < marker, 'the entry is keyed by a time its cycle minted');
+		// a period of one window: its entry is keyed by the window's start, on the clock its reports arrived by
+		assert.ok(entry.key >= Math.floor(before / 300) * 300 && entry.key < marker, 'the entry is keyed by its window');
 		assert.ok([...getHistoryStore().entries(0, 0, 'resource-usage')].length >= 2, 'the later cycle is stored too');
 
 		const heardRows = heard.flat().filter((row) => row.metric === 'history-e2e');
@@ -505,12 +510,20 @@ describe('analytics history reads', function () {
 		let listening = true;
 		analytics.onAnalyticsAggregate((rows) => listening && heard.push(...[...rows].map((row) => row.path)));
 		analytics.addAnalyticsReport({ threadId: 1, metrics: [{ metric, path: reportPath, count: 1, total: 1 }] });
+		// [whether it worked a period, ms] per cycle, for a failure to show
+		const cycles = [];
 		await waitFor(
 			async () => {
-				await analytics.runAggregationCycle(300, 300);
+				const started = performance.now();
+				cycles.push([await analytics.runAggregationCycle(300, 300), Math.round(performance.now() - started)]);
 				return heard.includes(reportPath) || (await delay(350), false);
 			},
-			{ timeout: 30000, message: `the cycle with ${reportPath} ran` }
+			{
+				timeout: 30000,
+				message: () =>
+					`the cycle with ${reportPath} ran: cycles ${JSON.stringify(cycles.slice(0, 5))}, waiting ` +
+					`${JSON.stringify(analytics.waitingAnalytics())}, heard ${JSON.stringify(heard)}`,
+			}
 		);
 		listening = false;
 	}
@@ -613,7 +626,13 @@ describe('analytics history reads', function () {
 				// the next process opens it
 				resetHistoryForTests(TIERS);
 				await cycleReporting(metric, 'three');
-				assert.strictEqual(getHistoryStore().firstKey > before, true);
+				const { firstKey } = getHistoryStore();
+				assert.strictEqual(firstKey > before, true);
+				// every row the table took stays below the cutover, the main thread's late ones too
+				let newestRow = -Infinity;
+				for (const key of databases.system.hdb_analytics.primaryStore.getKeys({ start: [before], end: [Infinity] }))
+					newestRow = Math.max(newestRow, key[0]);
+				assert.ok(newestRow < firstKey, `table row ${newestRow} is not below the cutover ${firstKey}`);
 				await readsAs(['one', 'two', 'three']);
 			} finally {
 				await closeHistoryStore();
@@ -630,6 +649,197 @@ describe('analytics history reads', function () {
 		fs.writeFileSync(path.join(historyStorePath(), 'CURRENT'), 'not a manifest name');
 		resetHistoryForTests(TIERS);
 		assert.deepStrictEqual(await collect(get('history-never-written', { startTime: 0 })), []);
+	});
+
+	describe('with a finest tier under tier 1', () => {
+		const WINDOW = 100;
+		const PERIOD = 300;
+		// finest windows keep a second; tier 1 an hour
+		const FINE = [
+			{ name: 'finest', period: WINDOW, retention: 1000, finest: true },
+			{ name: 'tier-1', period: PERIOD, retention: 3600000 },
+			{ name: 'tier-1200', period: 1200, retention: 3600000 },
+		];
+		const metric = 'history-fine';
+		beforeEach(async () => {
+			resetHistoryForTests(FINE);
+			// no live report from now on, and a cycle takes the ones waiting: reports seeded into windows already over
+			// then open those windows, and the cycle after takes them
+			analytics.setAnalyticsEnabled(false);
+			// a process's first report sets the configured period; the cycle below then sets this one
+			analytics.addAnalyticsReport({ threadId: 1, metrics: [] });
+			await delay(PERIOD + 50);
+			await analytics.runAggregationCycle(PERIOD, PERIOD);
+			await closeHistoryStore();
+			fs.rmSync(historyStorePath(), { recursive: true, force: true });
+			resetHistoryForTests(FINE);
+			// the windows seeded below are older than the table rows earlier tests wrote, and may be in a period a live
+			// report planned with the earlier tiers
+			analytics.forgetAggregationForTests();
+		});
+		afterEach(() => analytics.setAnalyticsEnabled(true));
+
+		/** Two threads' reports in each of three periods, each window of them `count` and `total` a report. */
+		function seedPeriods(base) {
+			for (let window = 0; window < 9; window++)
+				for (const threadId of [1, 2])
+					analytics.addAnalyticsReport(
+						{ threadId, metrics: [{ metric, path: 'p', count: window + 1, total: 2 * (window + 1) }] },
+						base + window * WINDOW + threadId
+					);
+		}
+
+		async function readAt(now, options) {
+			const realNow = Date.now;
+			Date.now = () => now;
+			try {
+				return await collect(get(metric, options));
+			} finally {
+				Date.now = realNow;
+			}
+		}
+
+		it('stores an entry a window, calls the aggregate listeners once a period, and rolls each period up as it ends', async () => {
+			const calls = [];
+			let listening = true;
+			analytics.onAnalyticsAggregate((rows) => {
+				const mine = [...rows].filter((row) => row.metric === metric);
+				if (listening && mine.length) calls.push(mine);
+			});
+			// three periods already over, so one cycle takes all their windows
+			const base = (Math.floor(getNextMonotonicTime() / PERIOD) - 6) * PERIOD;
+			seedPeriods(base);
+			await analytics.runAggregationCycle(PERIOD, PERIOD);
+			listening = false;
+
+			const periodCount = (first) => 2 * (3 * first + 6);
+			assert.deepStrictEqual(
+				calls.map((rows) => rows.map(({ count, total, period }) => ({ count, total, period }))),
+				[0, 3, 6].map((first) => [{ count: periodCount(first), total: 2 * periodCount(first), period: PERIOD }]),
+				'one call a period, with the period row its windows add up to'
+			);
+			const store = getHistoryStore();
+			assert.deepStrictEqual(
+				[...store.entries(0, base, metric)]
+					.filter((entry) => entry.blocks.get(metric))
+					.map((entry) => [entry.key, entry.blocks.get(metric).row(0, {}).count]),
+				Array.from({ length: 9 }, (_, window) => [base + window * WINDOW, 2 * (window + 1)]),
+				'a finest entry a window, keyed by its start'
+			);
+			assert.deepStrictEqual(
+				[...store.entries(1, base, metric)]
+					.filter((entry) => entry.blocks.get(metric))
+					.map((entry) => [entry.key, entry.blocks.get(metric).row(0, {}).count]),
+				[0, 3, 6].map((first) => [base + first * WINDOW, periodCount(first)]),
+				'each period in tier 1 as it ended'
+			);
+		});
+
+		it('reads a row a period without bucket_ms, however recent, and the windows only for a shorter bucket_ms', async () => {
+			const base = (Math.floor(getNextMonotonicTime() / PERIOD) - 6) * PERIOD;
+			seedPeriods(base);
+			await analytics.runAggregationCycle(PERIOD, PERIOD);
+			// as of a moment when the finest tier's second reaches back to the third period, not to the first
+			const endTime = base + 3 * PERIOD;
+			const now = endTime + 700;
+			const periods = [0, 3, 6].map((first) => [base + first * WINDOW, 2 * (3 * first + 6), PERIOD, undefined]);
+			const shape = (rows) => rows.map((row) => [row.id, row.count, row.period, row.bucketRows]);
+			assert.deepStrictEqual(shape(await readAt(now, { startTime: base, endTime })), periods);
+			// inside the finest tier's reach too
+			assert.deepStrictEqual(shape(await readAt(now, { startTime: base + 2 * PERIOD, endTime })), periods.slice(2));
+
+			const windows = [6, 7, 8].map((window) => [base + window * WINDOW, 2 * (window + 1), WINDOW, 1]);
+			assert.deepStrictEqual(
+				shape(await readAt(now, { startTime: base + 2 * PERIOD, endTime, bucketMs: WINDOW })),
+				windows
+			);
+
+			// a condition on a measure is checked on the rows the read returns or folds: periods, or windows
+			const busy = { additionalConditions: [{ attribute: 'count', comparator: 'greater_than_equal', value: 16 }] };
+			assert.deepStrictEqual(shape(await readAt(now, { startTime: base, endTime, ...busy })), periods.slice(1));
+			assert.deepStrictEqual(
+				shape(await readAt(now, { startTime: base + 2 * PERIOD, endTime, bucketMs: WINDOW, ...busy })),
+				windows.slice(1)
+			);
+
+			// a bucket_ms shorter than the period, from before the finest tier's reach or from the start: tier 1, each row in
+			// its bucket
+			for (const startTime of [base, undefined]) {
+				const bucketed = await readAt(now, { startTime, endTime, bucketMs: 150 });
+				assert.deepStrictEqual(
+					bucketed.map((row) => [row.id, row.period]),
+					[0, 3, 6].map((first) => [base + first * WINDOW, PERIOD]),
+					`from ${startTime}`
+				);
+			}
+			// a bucket of whole periods takes them from tier 1 alone, inside the finest tier's reach too
+			assert.deepStrictEqual(shape(await readAt(now, { startTime: base + 2 * PERIOD, endTime, bucketMs: PERIOD })), [
+				[base + 2 * PERIOD, 2 * (3 * 6 + 6), PERIOD, 1],
+			]);
+		});
+
+		it('leaves the period still running out of a read, but for its windows with a shorter bucket_ms', async () => {
+			await analytics.runAggregationCycle(PERIOD, PERIOD);
+			const running = Math.floor(getNextMonotonicTime() / PERIOD) * PERIOD;
+			await getHistoryStore().writeCycle({
+				min: running,
+				rows: [{ row: { metric, path: 'p', count: 5, total: 10, period: WINDOW } }],
+			});
+			const read = async (options) =>
+				(await collect(get(metric, { startTime: running, ...options }))).map((row) => [row.id, row.count]);
+			assert.deepStrictEqual(await read({}), []);
+			assert.deepStrictEqual(await read({ bucketMs: PERIOD }), []);
+			assert.deepStrictEqual(await read({ bucketMs: WINDOW }), [[running, 5]]);
+		});
+
+		it('rolls up the first period a new store holds as that period ends', async () => {
+			const base = (Math.floor(getNextMonotonicTime() / PERIOD) - 1) * PERIOD;
+			analytics.addAnalyticsReport({ threadId: 1, metrics: [{ metric, path: 'p', count: 4, total: 8 }] }, base + 1);
+			await analytics.runAggregationCycle(PERIOD, PERIOD);
+			assert.deepStrictEqual(
+				[...getHistoryStore().entries(1, base, metric)]
+					.filter((entry) => entry.blocks.get(metric))
+					.map((entry) => [entry.key, entry.blocks.get(metric).row(0, {}).count]),
+				[[base, 4]]
+			);
+		});
+
+		it('counts the reports of each window the store did not take as dropped', async () => {
+			const store = getHistoryStore();
+			const { writeCycle } = store;
+			store.writeCycle = function (cycle) {
+				if (cycle.rows.some(({ row }) => row.metric === metric)) return Promise.reject(new Error('no space to append'));
+				return writeCycle.call(this, cycle);
+			};
+			const base = (Math.floor(getNextMonotonicTime() / PERIOD) - 6) * PERIOD;
+			const dropped = analytics.waitingAnalytics().droppedReports;
+			seedPeriods(base);
+			await analytics.runAggregationCycle(PERIOD, PERIOD);
+			// two reports in each of nine windows, every third the last of its period
+			assert.strictEqual(analytics.waitingAnalytics().droppedReports - dropped, 18);
+		});
+
+		it('hands the listeners rows of their own, when a window is a period too', async () => {
+			resetHistoryForTests(FINE.slice(1));
+			analytics.forgetAggregationForTests();
+			let changed = 0;
+			analytics.onAnalyticsAggregate((rows) => {
+				for (const row of rows) {
+					if (row.metric !== metric || row.path !== 'changed') continue;
+					row.count = 99;
+					changed++;
+				}
+			});
+			const base = (Math.floor(getNextMonotonicTime() / PERIOD) - 1) * PERIOD;
+			analytics.addAnalyticsReport(
+				{ threadId: 1, metrics: [{ metric, path: 'changed', count: 1, total: 1 }] },
+				base + 1
+			);
+			await analytics.runAggregationCycle(PERIOD, PERIOD);
+			assert.strictEqual(changed, 1);
+			const [entry] = [...getHistoryStore().entries(0, base, metric)].filter((found) => found.blocks.get(metric));
+			assert.strictEqual(entry.blocks.get(metric).row(0, {}).count, 1);
+		});
 	});
 
 	describe('the default', () => {
@@ -650,7 +860,9 @@ describe('analytics history reads', function () {
 			resetHistoryForTests(TIERS);
 			startAs(rollbackVersion);
 		}
-		const pathsSince = async (metric, startTime) => (await collect(get(metric, { startTime }))).map((row) => row.path);
+		// from the start of the window `startTime` is in: an entry is in a read by its key, its window's start
+		const pathsSince = async (metric, startTime) =>
+			(await collect(get(metric, { startTime: Math.floor(startTime / 300) * 300 }))).map((row) => row.path);
 
 		before(() => setProperty(CONFIG_PARAMS.ANALYTICS_HISTORY, undefined));
 		after(() => {
@@ -723,7 +935,19 @@ describe('analytics history reads', function () {
 			const activatedAt = getNextMonotonicTime();
 			await cycleReporting(metric, 'activated');
 			assert.deepStrictEqual(await tableMetricsSince(activatedAt), [], 'the table gets no more rows');
-			assert.ok(getHistoryStore().firstKey >= activatedAt);
+			// a period that ended while the features were being activated is worked after it, so it is the store's
+			assert.ok(
+				getHistoryStore().firstKey >= Math.floor(activatedAt / 300) * 300 - 300,
+				'the cutover is in the period of the activation, or the one before'
+			);
+			// without the deleted markers of the helper above
+			let newestRow = -Infinity;
+			for (const { key, value } of databases.system.hdb_analytics.primaryStore.getRange({
+				start: [start],
+				end: [Infinity],
+			}))
+				if (value?.metric) newestRow = Math.max(newestRow, key[0]);
+			assert.ok(newestRow > start && newestRow < getHistoryStore().firstKey, 'the table keeps every row it took');
 			assert.deepStrictEqual(await pathsSince(metric, start), ['held', 'activated']);
 		});
 
@@ -770,7 +994,7 @@ describe('analytics history reads', function () {
 		assert.ok(getHistoryStore());
 		const running = (async () => {
 			await delay(50);
-			await writeHistoryCycle({ min: at, rows: [{ row: { metric: 'history-shutdown', path: 'p', count: 1 } }] });
+			await writeHistoryPeriod({ min: at, rows: [{ row: { metric: 'history-shutdown', path: 'p', count: 1 } }] });
 		})();
 		await closeHistoryStore(running);
 		resetHistoryForTests(TIERS);
@@ -836,7 +1060,7 @@ describe('analytics history reads', function () {
 			const write = async (path) => {
 				at = Math.max(Date.now(), at + 1);
 				// a series the store does not know, so the flush after it has something to write
-				await writeHistoryCycle({ min: at, rows: [{ row: { metric, path, count: 1 } }] });
+				await writeHistoryPeriod({ min: at, rows: [{ row: { metric, path, count: 1 } }] });
 			};
 			const since = at;
 			const paths = () =>
@@ -887,12 +1111,28 @@ describe('analytics history reads', function () {
 		store.assertWritable = async () => {
 			throw Object.assign(new Error('no space left on device'), { code: 'ENOSPC' });
 		};
-		await writeHistoryCycle(cycle());
+		await writeHistoryPeriod(cycle());
 		assert.deepStrictEqual(calls, ['maintain']);
 		store.assertWritable = assertWritable;
-		await writeHistoryCycle(cycle());
+		await writeHistoryPeriod(cycle());
 		assert.strictEqual(calls[1], 'writeCycle');
 		assert.strictEqual([...store.entries(0, 0, 'history-full')].length, 1);
+	});
+
+	it('appends no window, in a period or at exit, while the store cannot be written, and says which it did not take', async () => {
+		const store = getHistoryStore();
+		store.assertWritable = async () => {
+			throw Object.assign(new Error('permission denied'), { code: 'EACCES' });
+		};
+		let writes = 0;
+		store.writeCycle = store.flushForExit = async () => writes++;
+		const window = (path) => ({ min: Date.now(), rows: [{ row: { metric: 'history-blocked', path, count: 1 } }] });
+		assert.strictEqual(await appendHistoryWindow(window('a')), false);
+		assert.strictEqual(await writeHistoryPeriod(window('b')), false);
+		const waiting = [window('c'), window('d')];
+		assert.deepStrictEqual([...(await drainHistoryForExit(waiting))], waiting);
+		assert.strictEqual(writes, 0);
+		assert.ok(store.closing);
 	});
 
 	it('flushes every cycle and purges hourly although every rollup throws', async function () {
@@ -927,7 +1167,7 @@ describe('analytics history reads', function () {
 		try {
 			for (let i = 0; i < 3; i++) {
 				fresh.push(Math.max(Date.now(), (fresh.at(-1) ?? 0) + 1));
-				await writeHistoryCycle(cycleAt(fresh[i], 20 + i));
+				await writeHistoryPeriod(cycleAt(fresh[i], 20 + i));
 			}
 		} finally {
 			analyticsLogger.warn = originalWarn;
@@ -938,7 +1178,7 @@ describe('analytics history reads', function () {
 			Array(6).fill(['Rolling up analytics history failed', failure]),
 			'one tier’s failed rollup does not stop the next, each is reported, and nothing else is'
 		);
-		assert.strictEqual(calls.flush, 3, 'a flush on every cycle');
+		assert.strictEqual(calls.flush, 4, 'a flush on every cycle, and one that seals the new store');
 		assert.strictEqual(calls.purgeLogs, 1, 'one purge within the hour');
 		const remaining = [...store.entries(0, 0, metric)].map((entry) => entry.key);
 		assert.ok(remaining.length < 23, `purged, ${remaining.length} entries left`);
@@ -965,7 +1205,7 @@ describe('analytics history reads', function () {
 		const warnings = [];
 		analyticsLogger.warn = (...args) => warnings.push(args);
 		try {
-			await writeHistoryCycle({
+			await writeHistoryPeriod({
 				min: Date.now(),
 				rows: [{ row: { metric: 'history-both-fail', path: 'p', count: 1 } }],
 			});
@@ -1223,6 +1463,66 @@ describe('analytics history reads', function () {
 			bucketed.map((row) => row.bucketRows),
 			[4]
 		);
+	});
+
+	it('coalesces the rows a node condition keeps, not into one it leaves out', async () => {
+		const metric = 'history-node-coalesce';
+		const base = Math.floor(Date.now() / 1000) * 1000 - 20000;
+		await databases.system.hdb_analytics.put([base, nodeId + 1], { metric, path: 'a', count: 7, src: 'table' });
+		await cycle(base + 100, rows(metric, 'a', 1), { history: false });
+		await cycle(base + 200, rows(metric, 'a', 2), { history: false });
+		await cycle(base + 1000, rows(metric, 'a', 3));
+		const additionalConditions = [{ attribute: 'node', comparator: 'equals', value: server.hostname }];
+		const read = await collect(
+			get(metric, { startTime: base - 1, endTime: base + 2000, coalesceTime: true, additionalConditions })
+		);
+		// the aggregate period of this file is an hour, so each takes the first kept row's time
+		assert.deepStrictEqual(
+			read.map((row) => [row.id, row.count]),
+			[1, 2, 3].map((count) => [base + 100, count])
+		);
+	});
+
+	it('counts a period once in buckets shorter than it, when tier 2 is shorter too', async () => {
+		fs.mkdirSync(path.dirname(historyStorePath()), { recursive: true });
+		const directory = fs.mkdtempSync(path.join(path.dirname(historyStorePath()), 'long-period-'));
+		// as a one-hour period over the default 10-minute tier 2
+		const store = new HistoryStore(directory, [
+			{ name: 'finest', period: 100, retention: 3600000, finest: true },
+			{ name: 'tier-1', period: 1200, retention: 3600000 },
+			{ name: 'tier-2', period: 300, retention: 3600000 },
+		]);
+		try {
+			const metric = 'history-long-period';
+			const base = Math.floor((Date.now() - 60000) / 1200) * 1200;
+			for (let window = 0; window < 12; window++)
+				await store.writeCycle({
+					min: base + window * 100,
+					rows: [{ row: { metric, path: 'p', count: 1, total: 1, period: 100 }, flags: REPORT_ROW | SUMMED }],
+				});
+			await store.seal();
+			for (const tier of [0, 1]) assert.strictEqual(await store.rollup(tier, base + 1200), 1);
+			for (const conditions of [[], [{ attribute: 'count', comparator: 'greater_than', value: 0 }]]) {
+				const read = await collect(
+					readHistory(store, metric, {
+						startTime: base,
+						endTime: base + 1200,
+						bucketMs: 300,
+						conditions,
+						hostname: async () => server.hostname,
+						tableRead: async () => [],
+					})
+				);
+				assert.strictEqual(
+					read.reduce((sum, row) => sum + row.count * row.bucketRows, 0),
+					12,
+					JSON.stringify(conditions)
+				);
+			}
+		} finally {
+			await store.close();
+			fs.rmSync(directory, { recursive: true, force: true });
+		}
 	});
 
 	it('answers get_attributes, label conditions, the log filter and coalesce_time from the store as the table does', async () => {

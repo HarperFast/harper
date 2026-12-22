@@ -94,6 +94,8 @@ describe('system database growth from analytics aggregates, analytics.history of
 		setProperty(CONFIG_PARAMS.ANALYTICS_REPLICATE, false);
 		// an hour, so the scheduler a first report starts never runs a cycle of its own
 		setProperty(CONFIG_PARAMS.ANALYTICS_AGGREGATEPERIOD, 3600);
+		// tier 1 alone: a cycle is an entry of it
+		setProperty(CONFIG_PARAMS.ANALYTICS_HISTORYFINESTPERIOD, 3600);
 	});
 
 	after(async () => {

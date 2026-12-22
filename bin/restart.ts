@@ -36,6 +36,7 @@ const RESTART_RESPONSE = `Restarting ${PRODUCT_NAME}. This may take up to ${hdbT
 const INVALID_SERVICE_ERR = 'Invalid service';
 // setTimeout fires at once past a signed 32-bit delay
 const MAX_TIMER_MS = 2 ** 31 - 1;
+const ANALYTICS_EXIT_DRAIN_MS = 5000;
 const ISOLATED_TOPOLOGY_REQUEST_TIMEOUT_MS = 5000;
 
 let calledFromCli;
@@ -113,6 +114,20 @@ async function restart(req: any) {
 					await shutdownWorkersNow();
 					const { closeServers } = await import('../server/threads/threadServer.ts');
 					await closeServers();
+					// the analytics main received and no cycle stored; the workers ended without their last report. Bounded,
+					// and never in the way of the restart
+					const { flushAnalyticsForExit } = await import('../resources/analytics/write.ts');
+					const drained = await Promise.race([
+						flushAnalyticsForExit().then(
+							() => true,
+							(error) => (hdbLogger.warn('Storing analytics before the restart failed', error), true)
+						),
+						delay(ANALYTICS_EXIT_DRAIN_MS, false),
+					]);
+					if (!drained)
+						hdbLogger.warn(
+							`Analytics were still being stored after ${ANALYTICS_EXIT_DRAIN_MS} ms; restarting without what was left`
+						);
 				}
 				await processMan.cleanupChildrenProcesses(false);
 				// remove pid file so it doesn't trip up the launch

@@ -13,6 +13,17 @@ interface Measure {
 	weight: number;
 }
 
+// Flags of a finest window's series, which decide how windows add up to a period (`addWindow`).
+// a report row: its `period` is its window's length
+export const REPORT_ROW = 1;
+// a report row whose `count` and `total` are the window's amounts, not a gauge (`byThread`) or a cumulative series
+export const SUMMED = 2;
+// a report row whose reported buckets were refused, so the period gets no percentiles, as a direct fold gives it none
+export const UNBINNED = 4;
+const FLAGS = REPORT_ROW | SUMMED | UNBINNED;
+// the amounts of a summed row; its other numbers are means
+const AMOUNTS = new Set(['count', 'total']);
+
 /** One series in one entry, or an accumulator of several: each per-row and per-observation measure is the weighted mean
  * of the rows that carry it, as `bucketResults` folds stored rows. */
 export interface SeriesState {
@@ -24,30 +35,48 @@ export interface SeriesState {
 	// `ratio` is totalSum / totalCount over the rows that carry `total` and a positive `count`, as bucketResults takes it
 	totalCount: number;
 	totalSum: number;
+	// set on a finest window's series only
+	flags: number;
 }
 
 export function newState(): SeriesState {
-	return { rows: 0, numbers: new Map(), others: new Map(), cumulative: false, totalCount: 0, totalSum: 0 };
+	return { rows: 0, numbers: new Map(), others: new Map(), cumulative: false, totalCount: 0, totalSum: 0, flags: 0 };
 }
 
 /**
  * A stored row (a cycle's `hdb_analytics` row, or one read back from the table) as one-row state. `histogram` is the
- * cycle's merged bucket counts for the series, which the state takes over.
+ * cycle's merged bucket counts for the series, which the state takes over. A finest window's row also gives its
+ * `flags` and, for a summed row, each mean's `weights`: the samples that carried it, which `PeriodAggregate` weighed it
+ * by (default: `count`).
  */
-export function stateFromRow(row: Record<string, any>, histogram?: Histogram): SeriesState {
+export function stateFromRow(
+	row: Record<string, any>,
+	histogram?: Histogram,
+	flags = 0,
+	weights?: Record<string, number>
+): SeriesState {
 	const state = newState();
 	state.rows = 1;
-	const count = typeof row.count === 'number' && row.count > 0 ? row.count : 0;
+	state.flags = flags & FLAGS;
+	const summed = (state.flags & SUMMED) !== 0;
+	// a window's only report of a series leaves its row without `count`; the next report would have made it 1
+	const count = typeof row.count === 'number' && row.count > 0 ? row.count : summed ? 1 : 0;
 	for (const attribute in row) {
 		if (SERIES_ATTRIBUTE_SET.has(attribute) || NOT_A_MEASURE.has(attribute)) continue;
 		const value = row[attribute];
 		if (value === undefined) continue;
 		if (typeof value === 'number') {
 			const kind = attribute === 'ratio' ? RATIO : measureKind(attribute);
-			state.numbers.set(attribute, { kind, value, weight: kind === PER_OBSERVATION ? count : 1 });
+			let weight = kind === PER_OBSERVATION ? count : 1;
+			if (summed && (kind === PER_OBSERVATION || kind === PER_ROW) && !AMOUNTS.has(attribute) && attribute !== 'period')
+				weight = weights?.[attribute] ?? count;
+			state.numbers.set(attribute, { kind, value, weight });
 		} else state.others.set(attribute, value);
 	}
 	state.cumulative = row.cumulative === true;
+	// as `PeriodAggregate` takes a report's `count: 0`
+	if (summed && !(state.numbers.get('count')?.value > 0))
+		state.numbers.set('count', { kind: measureKind('count'), value: 1, weight: 1 });
 	if (count > 0 && Number.isFinite(row.total)) {
 		state.totalCount = count;
 		state.totalSum = row.total;
@@ -56,7 +85,7 @@ export function stateFromRow(row: Record<string, any>, histogram?: Histogram): S
 	return state;
 }
 
-function cloneState(state: SeriesState): SeriesState {
+export function cloneState(state: SeriesState): SeriesState {
 	const numbers = new Map<string, Measure>();
 	for (const [name, measure] of state.numbers) numbers.set(name, { ...measure });
 	let histogram: Histogram | undefined;
@@ -180,6 +209,104 @@ export function foldState(target: SeriesState, source: SeriesState): SeriesState
 	return target;
 }
 
+function sampledAt(state: SeriesState): number {
+	return state.numbers.get('sampledAt')?.value ?? -Infinity;
+}
+
+/**
+ * Folds a finest window's state, which is newer, into `target`, the state of the aggregation period its windows add up
+ * to (finish it with `periodRowState`). A summed series adds its amounts and folds every mean by the samples that
+ * carried it, which is what folding the period's reports directly gives; a gauge keeps `foldState`'s mean over windows;
+ * a cumulative series keeps its newest sample, as `PeriodAggregate` does.
+ */
+export function addWindow(target: SeriesState, source: SeriesState): SeriesState {
+	if (target.rows === 0) return Object.assign(target, cloneState(source));
+	if (source.cumulative && target.cumulative) {
+		if (sampledAt(source) < sampledAt(target)) {
+			target.rows += source.rows;
+			return target;
+		}
+		return foldState(target, source);
+	}
+	if (!(source.flags & target.flags & SUMMED)) {
+		const flags = source.flags & target.flags;
+		foldState(target, source);
+		target.flags = flags;
+		return target;
+	}
+	return addSummed(target, source, false);
+}
+
+/**
+ * Adds `source` into `target`, both summed: amounts add, and so do the other per-row measures when `perRowAdds` (the
+ * `(other)` series of one window, which carries the amounts of the series in it), else those fold by their weights.
+ */
+function addSummed(target: SeriesState, source: SeriesState, perRowAdds: boolean): SeriesState {
+	if ((source.flags | target.flags) & UNBINNED) {
+		withoutPercentileSource(target);
+		source = withoutPercentileSource(cloneState(source));
+		target.flags |= UNBINNED;
+	} else source = mergePercentiles(target, source);
+	for (const [name, measure] of source.numbers) {
+		const existing = target.numbers.get(name);
+		if (!existing) {
+			target.numbers.set(name, { ...measure });
+			target.others.delete(name);
+		} else if (measure.kind === MAX) {
+			if (measure.value > existing.value) existing.value = measure.value;
+		} else if (measure.kind === NEWEST || measure.kind === RATIO) existing.value = measure.value;
+		else if (AMOUNTS.has(name)) existing.value += measure.value;
+		else if (perRowAdds && measure.kind === PER_ROW && name !== 'period') {
+			existing.value += measure.value;
+			existing.weight += measure.weight;
+		} else foldMean(existing, measure);
+	}
+	for (const [name, value] of source.others) if (!target.numbers.has(name)) target.others.set(name, value);
+	target.rows += source.rows;
+	target.totalCount += source.totalCount;
+	target.totalSum += source.totalSum;
+	target.flags &= source.flags | UNBINNED;
+	return target;
+}
+
+function asGauge(state: SeriesState): SeriesState {
+	for (const measure of state.numbers.values()) if (measure.kind === PER_ROW) measure.weight = state.rows;
+	state.flags &= ~SUMMED;
+	return state;
+}
+
+function withoutPercentileSource(state: SeriesState): SeriesState {
+	state.histogram = undefined;
+	for (const name of PERCENTILE_NAMES) state.numbers.delete(name);
+	return state;
+}
+
+/**
+ * The state of the aggregation-period row that windows folded by `addWindow` add up to: what `stateFromRow` builds from
+ * that row. One row; per-row weights 1 and per-observation weights its count; `ratio` from the totals; a report row's
+ * `period` the period's length, as a period row's is whatever part of it the series reported in.
+ */
+export function periodRowState(state: SeriesState, period: number): SeriesState {
+	const periodMeasure = state.numbers.get('period');
+	if (periodMeasure && state.flags & REPORT_ROW) periodMeasure.value = period;
+	if (state.rows > 1) {
+		state.numbers.delete('ratio');
+		if (state.totalCount > 0 && Number.isFinite(state.totalSum))
+			state.numbers.set('ratio', { kind: RATIO, value: state.totalSum / state.totalCount, weight: 1 });
+	}
+	state.rows = 1;
+	return storedRowState(state);
+}
+
+/** A finest window's state as one stored row (mutated): each mean weighs as a row's, by `count` or by the row. */
+export function storedRowState(state: SeriesState): SeriesState {
+	const countMeasure = state.numbers.get('count');
+	const count = countMeasure && countMeasure.value > 0 ? countMeasure.value : 0;
+	for (const measure of state.numbers.values()) measure.weight = measure.kind === PER_OBSERVATION ? count : 1;
+	state.flags = 0;
+	return state;
+}
+
 /**
  * Adds `source`, another series of the same entry, into `target` (mutated): the `(other)` series of a capped metric.
  * Per-row measures are summed and taken per period over the entry's `periods`, so `(other)` reads as one series
@@ -188,10 +315,19 @@ export function foldState(target: SeriesState, source: SeriesState): SeriesState
  */
 export function mergeSeries(target: SeriesState, source: SeriesState, periods?: number): SeriesState {
 	const rows = periods ?? Math.max(target.rows, source.rows);
-	if (target.rows === 0 && (periods === undefined || source.cumulative))
+	if (target.rows === 0 && (periods === undefined || source.cumulative || source.flags & SUMMED))
 		return Object.assign(target, cloneState(source), { rows });
-	if (target.cumulative && source.cumulative) mergeCumulative(target, source);
-	else mergeSummed(target, source, periods);
+	// a finest window's summed series: amounts by value, each mean's samples as its weight, so `addWindow` folds the
+	// overflow series across windows as it folds any other
+	if (source.flags & target.flags & SUMMED) addSummed(target, source, true);
+	else {
+		// a gauge among them: the overflow series is a gauge, whose per-row measures weigh by rows
+		if (target.flags & SUMMED) asGauge(target);
+		if (source.flags & SUMMED) source = asGauge(cloneState(source));
+		if (target.cumulative && source.cumulative) mergeCumulative(target, source);
+		else mergeSummed(target, source, periods);
+		target.flags &= source.flags;
+	}
 	target.rows = rows;
 	target.numbers.delete('ratio');
 	if (rows === 1 && target.totalCount > 0)
@@ -571,6 +707,16 @@ export function encodeBlock(block: Block): Buffer {
 		writeBuckets(writer, histogram.positive);
 		writeBuckets(writer, histogram.negative);
 	}
+	// optional, last, so a block written without it decodes unchanged
+	const flagged = [];
+	states.forEach((state, index) => state.flags && flagged.push(index));
+	if (flagged.length) {
+		writer.varuint(flagged.length);
+		for (const index of flagged) {
+			writer.varuint(index);
+			writer.u8(states[index].flags);
+		}
+	}
 	return writer.result();
 }
 
@@ -611,6 +757,8 @@ export class DecodedBlock {
 	totalCounts?: Float64Array;
 	totalSums?: Float64Array;
 	histograms?: Map<number, Histogram>;
+	// a finest window's series flags (REPORT_ROW, SUMMED, UNBINNED), read with the histograms
+	flags?: Map<number, number>;
 	#states?: SeriesState[];
 	#count?: Column;
 	#total?: Column;
@@ -718,6 +866,7 @@ export class DecodedBlock {
 		state.totalSum = this.#totalSum(index);
 		state.cumulative = state.others.get('cumulative') === true;
 		state.histogram = this.histograms?.get(index);
+		state.flags = this.flags?.get(index) ?? 0;
 		return state;
 	}
 }
@@ -770,6 +919,15 @@ export function decodeBlock(bytes: Uint8Array, histograms = true): DecodedBlock 
 		readBuckets(reader, histogram.positive);
 		readBuckets(reader, histogram.negative);
 		block.histograms.set(index, histogram);
+	}
+	if (reader.position < bytes.length) {
+		const flaggedCount = reader.count(2);
+		block.flags = new Map();
+		for (let f = 0; f < flaggedCount; f++) {
+			const index = reader.varuint();
+			if (index >= seriesCount) throw new RangeError('Analytics history block has flags for no series');
+			block.flags.set(index, reader.u8());
+		}
 	}
 	return block;
 }

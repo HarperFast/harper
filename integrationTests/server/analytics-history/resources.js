@@ -22,3 +22,12 @@ export class HistoryRead extends Resource {
 		return { isMainThread, rows };
 	}
 }
+
+export class HistoryTag extends Resource {
+	static loadAsInstance = false;
+	async post(_target, body) {
+		const { metric, path } = await body;
+		server.recordAnalytics(1, metric, path);
+		return { isMainThread };
+	}
+}
