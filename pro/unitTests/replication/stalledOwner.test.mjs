@@ -27,6 +27,7 @@ import {
 	noteOwnReport,
 	proxiedReportAwaitsOwn,
 	pendingSelfCatchupNode,
+	inPoolMinusSilent,
 	poolMinusSilent,
 	reconcileEntryWithTruth,
 	stalledOwnerRetirements,
@@ -104,6 +105,26 @@ describe('poolMinusSilent', () => {
 	it('keeps the whole pool when every member is silent, so nothing is unsubscribed with nowhere to go', () => {
 		const pool = [silent(1), silent(2)];
 		assert.deepStrictEqual(poolMinusSilent(pool, pool), pool);
+	});
+});
+
+describe('inPoolMinusSilent', () => {
+	const eligible = (worker) => worker.replication;
+	const member = (threadId) => ({ threadId, replication: true });
+	it('agrees with poolMinusSilent for every member and every silent set', () => {
+		const a = member(1);
+		const b = member(2);
+		const http = { threadId: 3, replication: false };
+		const candidates = [a, http, b];
+		for (const silentSet of [[], [a], [b], [a, b], [a, http]]) {
+			const pool = poolMinusSilent(candidates.filter(eligible), silentSet);
+			for (const worker of [a, b, http, member(4)])
+				assert.strictEqual(
+					inPoolMinusSilent(worker, candidates, silentSet, eligible),
+					pool.includes(worker),
+					`thread ${worker.threadId} with [${silentSet.map((w) => w.threadId)}] silent`
+				);
+		}
 	});
 });
 

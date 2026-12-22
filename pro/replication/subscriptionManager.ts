@@ -15,9 +15,11 @@ import {
 	recycleWorker,
 	canRecycleWorker,
 	lastingRecycleRefusal,
+	workers,
 } from '../../server/threads/manageThreads.js';
 import { collectRecordLockStatus } from './recordLockTransport.ts';
 import {
+	isReplicationWorker,
 	isWorkerSilent,
 	replicationWorkers,
 	WORKER_RECYCLE_SILENCE_MS,
@@ -274,6 +276,23 @@ export function poolMinusSilent(pool: any[], silent: any[]): any[] {
 	if (silent.length === 0) return pool;
 	const responsive = pool.filter((worker) => !silent.includes(worker));
 	return responsive.length > 0 ? responsive : pool;
+}
+
+/**
+ * Whether `worker` is in `poolMinusSilent` of the `eligible` members of `candidates`, without building either
+ * array: the main thread asks this on every forwarded record-lock RPC.
+ */
+export function inPoolMinusSilent(
+	worker: any,
+	candidates: readonly any[],
+	silent: readonly any[],
+	eligible: (worker: any) => boolean
+): boolean {
+	if (!eligible(worker) || !candidates.includes(worker)) return false;
+	if (!silent.includes(worker)) return true;
+	// The whole pool is kept when every member is silent.
+	for (const candidate of candidates) if (eligible(candidate) && !silent.includes(candidate)) return false;
+	return true;
 }
 
 /**
@@ -1660,7 +1679,9 @@ export async function startOnMainThread(options) {
 	setSessionHolderReader((nodeName, database) => {
 		const node = nodeMap.get(nodeName);
 		const entry = node ? connectionReplicationMap.get(getNodeURL(node))?.get(database) : undefined;
-		if (!entry || hasDeadOwner(entry, placementPool())) return undefined;
+		if (!entry) return undefined;
+		if (entry.worker && !inPoolMinusSilent(entry.worker, workers, confirmedSilentWorkers, isReplicationWorker))
+			return undefined;
 		return entry.worker;
 	});
 	// Round-robin regardless of record-lock ownership: a control entry applied off the coordinating
@@ -1846,8 +1867,9 @@ export async function startOnMainThread(options) {
 					}
 				}
 			}
-			if (!dbReplicationWorkers || !url) return;
+			// Before the early return: a proxy relaying it does not depend on this node holding an entry of its own.
 			retireProxiesOf(hostname);
+			if (!dbReplicationWorkers || !url) return;
 			for (const [database, entry] of dbReplicationWorkers) {
 				// The proxies it relayed go to the next relay before its own session is torn down.
 				moveHostedProxies(entry, database, hostname, true);
