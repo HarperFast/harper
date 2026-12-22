@@ -881,11 +881,10 @@ export function assertStagedPartsUnlinked(record: StagedRecord): void {
 }
 
 /**
- * Before anything is destroyed: the record is proven, every destination is where current configuration
- * puts it and is not LMDB, and every part is either already installed or still staged and renamable.
+ * A restart restore checks this before its rollback copy too: the copy is taken from the destinations
+ * configuration names, so it covers what the swap replaces only while they are the recorded ones.
  */
-export function verifyStagedSwap(record: StagedRecord, databaseDir: string, blobRoots: string[]): void {
-	if (record.state !== 'proven') throw new Error('The staged archive has not been proven');
+export function assertStagedDestinations(record: StagedRecord, databaseDir: string, blobRoots: string[]): void {
 	const blobParts = record.parts.filter((part) => part.kind === 'blobs');
 	const expected = [databaseDir, ...(isEngineOnly(record) ? [] : blobRoots)].map((path) => resolve(path));
 	const recorded = [record.parts[0].destination, ...blobParts.map((part) => part.destination)].map((path) =>
@@ -893,10 +892,19 @@ export function verifyStagedSwap(record: StagedRecord, databaseDir: string, blob
 	);
 	if (record.parts[0].kind !== 'engine' || expected.join('\n') !== recorded.join('\n')) {
 		throw new ClientError(
-			`The archive was staged for ${recorded.join(', ')}, but this instance now places database '${record.database}' at ${expected.join(', ')} (storage.path or storage.blobPaths changed); restore the archive again`,
+			`The archive was staged for ${recorded.join(', ')}, but this instance now places database '${record.database}' at ${expected.join(', ')} (storage.path or storage.blobPaths changed); put the setting back, then resume the restore if it is still pending, or restore the archive again`,
 			409
 		);
 	}
+}
+
+/**
+ * Before anything is destroyed: the record is proven, every destination is where current configuration
+ * puts it and is not LMDB, and every part is either already installed or still staged and renamable.
+ */
+export function verifyStagedSwap(record: StagedRecord, databaseDir: string, blobRoots: string[]): void {
+	if (record.state !== 'proven') throw new Error('The staged archive has not been proven');
+	assertStagedDestinations(record, databaseDir, blobRoots);
 	assertStagedRootCount(record, blobRoots);
 	assertStagedPartsUnlinked(record);
 	assertDestinationsApart([databaseDir, ...blobRoots]);

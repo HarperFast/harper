@@ -214,7 +214,7 @@ restore and the next startup applies it, before anything can open the target.
   (`createPreRestoreBackup`, the one backup allowed past the reservation; `pre_restore_for` lets a
   retry, or this attempt once its child fails after the manifest, adopt it) and pins it. Only the copy's
   own failure, a conflict aside, is terminal (`preRestoreBackupFailed`); a pin failure uses the budget. A
-  staged archive's linked destination is refused before the copy, terminally (`assertStagedPartsUnlinked`). Then `applyProveAndCommit`, the step online and offline restores share,
+  staged archive's moved or linked destination is refused before the copy, terminally (`runRestartAttempt`). Then `applyProveAndCommit`, the step online and offline restores share,
   with the engine-lock probe on: it aborts only on a lock conflict, so a corrupt old directory stays
   replaceable.
 - **Failure never exits.** The receipt keeps its error and the target stays blocked; the next restart
