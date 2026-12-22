@@ -136,6 +136,7 @@ export async function extractArchiveStream(
 	let admittedPayload = 0;
 	let largestChunk = 0;
 	let nonZeroEnd = 0;
+	let entriesEnd = 0;
 	const meter = new Transform({
 		transform(chunk: Buffer, _encoding, callback) {
 			result.inflatedBytes += chunk.length;
@@ -150,7 +151,9 @@ export async function extractArchiveStream(
 				);
 				return;
 			}
-			for (let index = chunk.length - 1; index >= 0; index--) {
+			// only a byte past the last entry's end decides anything; one before it is that entry's
+			const scanFrom = Math.max(0, entriesEnd - (result.inflatedBytes - chunk.length));
+			for (let index = chunk.length - 1; index >= scanFrom; index--) {
 				if (chunk[index] !== 0) {
 					nonZeroEnd = result.inflatedBytes - chunk.length + index + 1;
 					break;
@@ -218,7 +221,6 @@ export async function extractArchiveStream(
 	};
 
 	let manifestDecided = false;
-	let entriesEnd = 0;
 	try {
 		for await (const entry of extract) {
 			const stream = entry as Readable;
