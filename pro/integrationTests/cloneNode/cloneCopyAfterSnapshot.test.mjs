@@ -1,0 +1,204 @@
+import { suite, test, after } from 'node:test';
+import { ok, deepStrictEqual } from 'node:assert';
+import { join } from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { getNextAvailableLoopbackAddress, killHarper, startHarper } from '@harperfast/integration-testing';
+import { logMark, readLog, readLogSince, sendOperation, waitForCondition } from '../cluster/clusterShared.mjs';
+import {
+	DATABASE,
+	assertRestoredFromSnapshot,
+	cloneOptions,
+	copyStartLine,
+	nodeConfig,
+	put,
+	remove,
+	rows,
+	startCloneContext,
+	startSeededLeader,
+	teardownStarted,
+	waitForAvailable,
+	waitForLogLine,
+	waitForSameRows,
+	withAdminAuthorization,
+} from './snapshotShared.mjs';
+
+process.env.HARPER_INTEGRATION_TEST_INSTALL_SCRIPT = join(
+	import.meta.dirname,
+	'..',
+	'..',
+	'..',
+	'dist',
+	'pro',
+	'bin',
+	'harper.js'
+);
+
+// a database records its first origin-closed floor on a 5s tick, and one without a floor is copied
+const FIRST_FLOOR_MS = 12_000;
+// how long the joiner waits between restoring the snapshot and joining the leader
+const HOLD_MS = 90_000;
+const RESTORED = `Restored database '${DATABASE}' from the leader's snapshot`;
+
+/** The time a log line was written, from its leading ISO timestamp. */
+function lineTime(log, text) {
+	const index = log.indexOf(text);
+	ok(index >= 0, `no log line holds: ${text}`);
+	const start = log.lastIndexOf('\n', index) + 1;
+	const time = Date.parse(log.slice(start, start + 24));
+	ok(Number.isFinite(time), `no timestamp on log line: ${log.slice(start, start + 120)}`);
+	return time;
+}
+
+/**
+ * A leader and a member that agree on the seed, then rows only the member holds: the leader was down while the
+ * member took them, and the member stopped before the leader came back. The member joined by snapshot and had
+ * written nothing before, so the leader holds no position for it, and on its next start the member, whose restart
+ * lost the proof that its log is its whole history, sends the leader a base copy.
+ */
+async function startLeaderBehindItsMember(ctx, expected, started) {
+	const leaderCtx = { name: ctx.name, harper: await startSeededLeader(ctx, expected) };
+	started.push(leaderCtx);
+	await sleep(FIRST_FLOOR_MS);
+	const memberCtx = await startCloneContext(ctx, leaderCtx.harper);
+	started.push(memberCtx);
+	await waitForAvailable(memberCtx.harper);
+	await assertRestoredFromSnapshot(memberCtx.harper, leaderCtx.harper);
+	await waitForSameRows([leaderCtx.harper, memberCtx.harper], expected, 'the leader and the member to agree');
+	await sleep(FIRST_FLOOR_MS);
+
+	const leaderHostname = leaderCtx.harper.hostname;
+	await killHarper(leaderCtx);
+	const added = Array.from({ length: 500 }, (_, i) => ({ id: `member-new-${i}`, value: `member-new-${i}` }));
+	const updated = Array.from({ length: 100 }, (_, i) => ({ id: `seed-${i * 10}`, value: `member-updated-${i}` }));
+	await put(memberCtx.harper, added);
+	await put(memberCtx.harper, updated);
+	// the copy sends the end of the member's log again, which the leader logs: the updates must not be that entry
+	const last = [{ id: 'member-last', value: 'member-last' }];
+	await put(memberCtx.harper, last);
+	await sleep(FIRST_FLOOR_MS / 2);
+	await killHarper(memberCtx);
+
+	await startHarper(leaderCtx, { config: nodeConfig(leaderHostname), env: { HARPER_NO_FLUSH_ON_EXIT: true } });
+	const leader = withAdminAuthorization(leaderCtx.harper);
+	deepStrictEqual(await rows(leader), expected, 'the leader restarted with only the seed');
+	for (const { id, value } of [...added, ...updated, ...last]) expected.set(id, value);
+	await sleep(FIRST_FLOOR_MS);
+
+	/** Starts the member, which copies into the leader, and resolves when that copy began once the leader holds its rows. */
+	const copyIntoLeader = async () => {
+		const mark = await logMark(memberCtx.harper);
+		await startHarper(memberCtx, {
+			config: nodeConfig(memberCtx.harper.hostname),
+			env: { HARPER_NO_FLUSH_ON_EXIT: true },
+		});
+		const line = copyStartLine(leader);
+		const log = await waitForCondition(
+			async () => {
+				const text = await readLogSince(memberCtx.harper, mark);
+				return text.includes(line) && text;
+			},
+			{ timeoutMs: 60_000, pollMs: 100, description: 'the member to begin a base copy into the leader' }
+		);
+		await waitForSameRows([leader], expected, "the leader to hold the member's rows", 60_000);
+		return lineTime(log, line);
+	};
+	/** The member is gone for good, so its rows can only reach a joiner through the leader. */
+	const removeMember = async () => {
+		const { hostname } = memberCtx.harper;
+		await killHarper(memberCtx);
+		await sendOperation(leader, { operation: 'remove_node', hostname, force: true });
+		const left = await sendOperation(leader, {
+			operation: 'search_by_value',
+			database: 'system',
+			table: 'hdb_nodes',
+			search_attribute: 'name',
+			search_value: '*',
+			get_attributes: ['name'],
+		});
+		ok(!left.some(({ name }) => name === hostname), JSON.stringify(left));
+	};
+	return { leader, copyIntoLeader, removeMember };
+}
+
+/** Writes made on the leader after the join reach the joiner, so the route is live and only history could be missing. */
+async function assertLiveWritesReach(leader, joiner, expected) {
+	await put(leader, [{ id: 'after-join', value: 'from-leader' }]);
+	expected.set('after-join', 'from-leader');
+	await remove(leader, ['seed-5']);
+	expected.delete('seed-5');
+	await waitForSameRows([leader, joiner], expected, 'the joiner to follow the leader');
+}
+
+suite(
+	'Clone Node - a base copy into the leader after the snapshot reaches the joiner (harper#5204)',
+	{ timeout: 900_000 },
+	(ctx) => {
+		const expected = new Map();
+		const started = [];
+
+		after(() => teardownStarted(started));
+
+		test('a joiner whose snapshot predates the copy is copied to, and holds what the leader holds', async () => {
+			const { leader, copyIntoLeader, removeMember } = await startLeaderBehindItsMember(ctx, expected, started);
+			const hostname = await getNextAvailableLoopbackAddress();
+			const joinerCtx = { name: ctx.name, harper: { hostname } };
+			await startHarper(
+				joinerCtx,
+				await cloneOptions(leader, hostname, { env: { CLONE_SIMULATE_AFTER_SNAPSHOT_DELAY_MS: HOLD_MS } })
+			);
+			started.push(joinerCtx);
+			const joiner = joinerCtx.harper;
+			await waitForLogLine(joiner, RESTORED, undefined, 60_000);
+			const restoredAt = lineTime(await readLog(joiner), RESTORED);
+			ok(!(await rows(leader)).has('member-new-0'), "the leader lacked the member's rows at the snapshot");
+
+			const mark = await logMark(leader);
+			const copyBeganAt = await copyIntoLeader();
+			await removeMember();
+			ok(copyBeganAt > restoredAt, 'the copy into the leader began after the joiner restored the snapshot');
+			const margin = restoredAt + HOLD_MS - Date.now();
+			ok(margin > 2_000, `the copy must settle before the joiner joins the leader, with ${margin}ms left`);
+
+			await waitForAvailable(joiner, 240_000);
+			await waitForSameRows([leader, joiner], expected, 'the joiner to hold what the leader holds', 60_000);
+			const leaderLog = await readLogSince(leader, mark);
+			ok(
+				leaderLog.includes(`Peer ${hostname} requested replication of database ${DATABASE} from its snapshot join`),
+				`the leader did not say why it copied to the joiner: ${leaderLog.slice(-4000)}`
+			);
+			ok(leaderLog.includes(copyStartLine(joiner)), 'the leader sent the joiner a base copy');
+			await assertLiveWritesReach(leader, joiner, expected);
+		});
+	}
+);
+
+suite(
+	'Clone Node - a base copy into the leader before the snapshot leaves the joiner its replay (harper#5204)',
+	{ timeout: 900_000 },
+	(ctx) => {
+		const expected = new Map();
+		const started = [];
+
+		after(() => teardownStarted(started));
+
+		test('a joiner whose snapshot holds the copy resumes from the leader with no base copy', async () => {
+			const { leader, copyIntoLeader, removeMember } = await startLeaderBehindItsMember(ctx, expected, started);
+			await copyIntoLeader();
+			// the pass settles once its rows are durable
+			await sleep(5_000);
+			await removeMember();
+			await sleep(5_000);
+
+			const mark = await logMark(leader);
+			const joinerCtx = await startCloneContext(ctx, leader);
+			started.push(joinerCtx);
+			const joiner = joinerCtx.harper;
+			await waitForAvailable(joiner, 240_000);
+			await assertRestoredFromSnapshot(joiner, leader);
+			await waitForSameRows([leader, joiner], expected, 'the joiner to hold what the leader holds', 60_000);
+			await assertLiveWritesReach(leader, joiner, expected);
+			const leaderLog = await readLogSince(leader, mark);
+			ok(!leaderLog.includes(copyStartLine(joiner)), 'the leader sent the joiner a base copy it did not need');
+		});
+	}
+);
