@@ -232,6 +232,14 @@ describe('SQL ILIKE, NOT ILIKE, ~~* and !~~* match case-insensitively on both en
 			const rows = await sql('auto', `SELECT id FROM ${TABLE} WHERE name ILIKE 'keep%'`);
 			assert.deepStrictEqual(sorted(rows.map((row) => row.id)), ['k1', 'k2', 'k3']);
 		});
+
+		it('runs a lone ILIKE on v2 under auto with full scans allowed, where LIKE stays case-sensitive', async () => {
+			const where = "name ILIKE 'KEEP%' OR name LIKE 'DROP%'";
+			await assertMatches('legacy', where, ['d4', 'd5', 'k1', 'k2', 'k3']);
+			configUtils.updateConfigObject(CONFIG_PARAMS.SQL_ALLOWFULLSCAN, true);
+			await assertMatches('auto', where, ['k1', 'k2', 'k3']);
+			await assertMatches('new', where, ['k1', 'k2', 'k3']);
+		});
 	});
 
 	describe('LIKE keeps its semantics', () => {
