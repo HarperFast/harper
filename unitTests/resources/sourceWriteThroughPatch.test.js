@@ -889,6 +889,30 @@ describe('Incremental writes through a caching table to its source', function ()
 					await assertOrigin(origin, 'aborted', { title: 'kept by the source', price: 20, revision: 'v2' });
 				});
 
+				(isLMDB ? it.skip : it)('find the record invalidated when the store rejects the commit', async function () {
+					await warm('unstored');
+					const { Transaction } = require('@harperfast/rocksdb-js');
+					const targetDb = Table.primaryStore.store.db;
+					const originalCommit = Transaction.prototype.commit;
+					let rejected = 0;
+					Transaction.prototype.commit = async function (...args) {
+						if (this.store?.db !== targetDb) return originalCommit.apply(this, args);
+						Transaction.prototype.commit = originalCommit;
+						rejected++;
+						throw Object.assign(new Error('terminal storage error'), { code: 'ERR_IO' });
+					};
+					try {
+						await assert.rejects(Table.patch('unstored', { title: 'kept by the source' }), /terminal storage error/);
+					} finally {
+						Transaction.prototype.commit = originalCommit;
+					}
+					assert.strictEqual(rejected, 1);
+					await assertOrigin(origin, 'unstored', { title: 'kept by the source' });
+					await waitFor(() => isStub(Table, 'unstored'));
+					await Table.patch('unstored', { price: 20 });
+					await assertOrigin(origin, 'unstored', { title: 'kept by the source', price: 20 });
+				});
+
 				it('find the record invalidated when a later write of the transaction fails while committing', async function () {
 					await warm('rolled-back');
 					await warm('uncommittable');

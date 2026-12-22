@@ -2388,7 +2388,7 @@ export class DatabaseTransaction implements Transaction {
 	 * commits share one DatabaseTransaction, only the writes staged on `committedTransaction` are
 	 * removed while another native commit is still in flight.
 	 */
-	clearWrites(committedTransaction?: RocksTransaction, fromAbort = false): void {
+	clearWrites(committedTransaction?: RocksTransaction, fromAbort = false, stored = !fromAbort): void {
 		if (committedTransaction) this.releaseActiveCommitHandle(committedTransaction);
 		const isImmediateCommit = Boolean((committedTransaction as RocksTransactionWithRetry | undefined)?.immediateCommit);
 		const hasSiblingInFlight = this.hasSiblingCommitInFlight(committedTransaction);
@@ -2402,7 +2402,7 @@ export class DatabaseTransaction implements Transaction {
 				if (!write || this.isWriteOwnedByActiveCommit(write, committedTransaction, hasSiblingInFlight, fromAbort))
 					continue;
 				write.releaseResidencyMapFence?.();
-				write.sourceWriteSettled?.(!fromAbort && Boolean(write.saved) && !write.skipped);
+				write.sourceWriteSettled?.(stored && Boolean(write.saved) && !write.skipped);
 				if (fromAbort && !write.saved) write.dropped = true;
 				this.detachWrite(write);
 			}
@@ -2421,7 +2421,7 @@ export class DatabaseTransaction implements Transaction {
 		for (const write of this.writes) {
 			if (!write) continue;
 			write.releaseResidencyMapFence?.();
-			write.sourceWriteSettled?.(!fromAbort && Boolean(write.saved) && !write.skipped);
+			write.sourceWriteSettled?.(stored && Boolean(write.saved) && !write.skipped);
 			// a hold instance still pointing at it restages its changes at its next save()
 			if (fromAbort && !write.saved) write.dropped = true;
 			if (write.stagedIn === this) write.stagedIn = undefined;
@@ -2861,6 +2861,7 @@ export class DatabaseTransaction implements Transaction {
 			// leaves `writesByKey` pointing at a write that was refused, so a caller that catches this 409
 			// and stages the same key again would take the rejected operation as its merge basis.
 			operation.releaseResidencyMapFence?.();
+			operation.sourceWriteSettled?.(false);
 			this.detachWrite(operation);
 			throw lockNotHeldError(lockHandle);
 		}
@@ -4243,7 +4244,8 @@ export class DatabaseTransaction implements Transaction {
 										);
 									}
 								}
-								this.clearWrites(transaction);
+								// nothing of this handle was stored: a write that reached its source must not count as held by the cache
+								this.clearWrites(transaction, false, false);
 								releaseTransactionLockHolds(transaction);
 								if (
 									(!isImmediateCommit || this.open !== TRANSACTION_STATE.OPEN) &&
