@@ -1,0 +1,147 @@
+/**
+ * A worker resumed from a stall holds its subscription-truth writes until a round trip to the main thread
+ * shows every retirement posted while it was stalled has run (harper#5328 item 1): the shared status buffer
+ * records no owner, so the retired owner's queued pong or handshake would otherwise stamp CONNECTED over its
+ * replacement.
+ */
+import assert from 'node:assert';
+import { MessageChannel } from 'node:worker_threads';
+import { once } from 'node:events';
+import {
+	answerResumeBarrier,
+	createResumeFence,
+	ownsSubscriptionTruth,
+	RESUME_BARRIER_MESSAGE,
+	RESUME_FENCE_GAP_MS,
+} from '#src/pro/replication/resumeFence';
+import { WORKER_SILENCE_THRESHOLD_MS } from '#src/pro/replication/replicationWorkers';
+
+function fenceAt(clock, options = {}) {
+	const posted = [];
+	const fence = createResumeFence({ now: () => clock.now, post: (message) => posted.push(message), ...options });
+	return { fence, posted };
+}
+
+describe('resume fence on subscription-truth writes', () => {
+	it('is shorter than the silence the main thread relocates on', () => {
+		assert.ok(RESUME_FENCE_GAP_MS < WORKER_SILENCE_THRESHOLD_MS);
+	});
+
+	it('holds nothing while the event loop keeps turning', () => {
+		const clock = { now: 0 };
+		const { fence, posted } = fenceAt(clock);
+		for (let i = 0; i < 60; i++) {
+			clock.now += 1_000;
+			fence.tick();
+			assert.strictEqual(fence.fenced(), false);
+		}
+		assert.deepStrictEqual(posted, []);
+	});
+
+	it('holds a write the resumed loop runs before its timer, until the barrier reply', () => {
+		const clock = { now: 0 };
+		const { fence, posted } = fenceAt(clock);
+		clock.now = RESUME_FENCE_GAP_MS;
+		assert.strictEqual(fence.fenced(), true, 'a pong handled before the timer must not stamp');
+		assert.deepStrictEqual(posted, [{ type: RESUME_BARRIER_MESSAGE, id: 1 }]);
+		clock.now += 5;
+		fence.tick();
+		assert.strictEqual(fence.fenced(), true, 'the timer turning again does not lift it');
+		assert.strictEqual(posted.length, 1, 'one barrier per resume');
+		fence.release(1);
+		assert.strictEqual(fence.fenced(), false);
+	});
+
+	it('holds a write the resumed loop runs after its timer', () => {
+		const clock = { now: 0 };
+		const { fence, posted } = fenceAt(clock);
+		clock.now = WORKER_SILENCE_THRESHOLD_MS + 10_000;
+		fence.tick();
+		assert.strictEqual(posted.length, 1);
+		assert.strictEqual(fence.fenced(), true);
+		fence.release(posted[0].id);
+		assert.strictEqual(fence.fenced(), false);
+	});
+
+	it('ignores a reply to an earlier barrier', () => {
+		const clock = { now: 0 };
+		const { fence, posted } = fenceAt(clock, { liftAfterMs: 1_000 });
+		clock.now = RESUME_FENCE_GAP_MS;
+		fence.tick();
+		clock.now += 1_000; // the first barrier lifts unanswered
+		assert.strictEqual(fence.fenced(), false);
+		clock.now += RESUME_FENCE_GAP_MS;
+		assert.strictEqual(fence.fenced(), true);
+		assert.deepStrictEqual(
+			posted.map(({ id }) => id),
+			[1, 2]
+		);
+		fence.release(1);
+		assert.strictEqual(fence.fenced(), true, 'a late reply to barrier 1 does not lift barrier 2');
+		fence.release(2);
+		assert.strictEqual(fence.fenced(), false);
+	});
+
+	it('lifts a barrier the main thread never answers', () => {
+		const clock = { now: 0 };
+		const { fence } = fenceAt(clock, { liftAfterMs: 2_000 });
+		clock.now = RESUME_FENCE_GAP_MS;
+		assert.strictEqual(fence.fenced(), true);
+		clock.now += 1_999;
+		assert.strictEqual(fence.fenced(), true);
+		clock.now += 1;
+		assert.strictEqual(fence.fenced(), false);
+	});
+
+	it('holds nothing when the barrier cannot be posted', () => {
+		const clock = { now: 0 };
+		const fence = createResumeFence({
+			now: () => clock.now,
+			post() {
+				throw new Error('port closed');
+			},
+		});
+		clock.now = RESUME_FENCE_GAP_MS;
+		assert.strictEqual(fence.fenced(), false);
+	});
+
+	it('gates on the owner marker first (no fence runs on a thread without a parent port)', () => {
+		assert.strictEqual(ownsSubscriptionTruth(undefined), false);
+		assert.strictEqual(ownsSubscriptionTruth({ nodeSubscriptions: undefined }), false);
+		assert.strictEqual(ownsSubscriptionTruth({ nodeSubscriptions: [] }), true);
+	});
+
+	it('the reply reaches the worker after every retirement posted before it', async () => {
+		// The main thread posts the retirement while the worker is stalled, then answers the barrier the
+		// resumed worker sends; the worker must see the retirement first.
+		const { port1: main, port2: worker } = new MessageChannel();
+		const seen = [];
+		const clock = { now: 0 };
+		const fence = createResumeFence({ now: () => clock.now, post: (message) => worker.postMessage(message) });
+		const ownerConnection = { nodeSubscriptions: [{ name: 'peer' }] };
+		const owns = () => ownerConnection.nodeSubscriptions !== undefined && !fence.fenced();
+		main.postMessage({ type: 'unsubscribe-from-node', clearStatus: true });
+		main.on('message', (message) => {
+			if (message.type === RESUME_BARRIER_MESSAGE) answerResumeBarrier(message, main);
+		});
+		clock.now = RESUME_FENCE_GAP_MS + 1;
+		assert.strictEqual(owns(), false, 'held from the first write after the stall');
+		const released = new Promise((resolve) => {
+			worker.on('message', (message) => {
+				if (message.type === 'unsubscribe-from-node') {
+					seen.push('retired');
+					ownerConnection.nodeSubscriptions = undefined;
+				} else if (message.type === RESUME_BARRIER_MESSAGE) {
+					seen.push('released');
+					fence.release(message.id);
+					resolve();
+				}
+			});
+		});
+		await released;
+		assert.deepStrictEqual(seen, ['retired', 'released']);
+		assert.strictEqual(owns(), false, 'the retired session never regains the write');
+		main.close();
+		await once(worker, 'close');
+	});
+});

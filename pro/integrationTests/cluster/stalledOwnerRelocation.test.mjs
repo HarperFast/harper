@@ -242,8 +242,13 @@ suite('Stalled-owner subscription relocation (harper#4923)', { timeout: 450_000 
 			CONNECT_TIMEOUT_MS,
 			'replication to keep flowing on the new owner after the stalled worker resumes'
 		);
-		// Not `connected`: the old owner's socket close can briefly stamp the link DOWN before its unsubscribe
-		// drains (DESIGN item 10).
+		// The resumed owner holds its shared-buffer writes until its retirement has run (resumeFence.ts).
+		await waitForCondition(async () => (await readLog(subscriber)).includes('Replication worker resumed after'), {
+			timeoutMs: CONNECT_TIMEOUT_MS,
+			pollMs: POLL_MS,
+			description: 'the resumed owner to fence its subscription-truth writes',
+		});
+		// Not `connected`: the new owner can itself reconnect inside this window.
 		const fenceDeadline = Date.now() + 5_000;
 		do {
 			// A full probe timeout even near the deadline, so the last probe is not cut short into a false failure.
