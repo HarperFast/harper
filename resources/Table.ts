@@ -12469,13 +12469,13 @@ export function makeTable(options): TableResourceClass {
 						abortMarkersEnabled() &&
 						options?.nodeId != null &&
 						(evictsRecords() || !audit) &&
-						Number.isFinite((context as any)?.timestamp) &&
-						options.nodeId !== getThisNodeId(auditStore)
+						Number.isFinite((context as any)?.timestamp)
 					) {
 						const origin = appliedOrigin(committedBy, options.nodeId, (context as any).timestamp);
-						// a key at or below the maximum cannot move it
+						// a key at or below the maximum cannot move it; this node's own id is never looked up
 						if (origin.above && !origin.raised) {
-							raiseAppliedMessageKey(auditStore, options.nodeId, (context as any).timestamp);
+							if (options.nodeId !== getThisNodeId(auditStore))
+								raiseAppliedMessageKey(auditStore, options.nodeId, (context as any).timestamp);
 							origin.raised = true;
 						}
 					}
@@ -16741,7 +16741,7 @@ export function makeTable(options): TableResourceClass {
 		version: number,
 		unvouched: boolean
 	): boolean {
-		if (txnLogKey === undefined || nodeId == null) return false;
+		if (!Number.isFinite(txnLogKey) || nodeId == null) return false;
 		// an unnamed origin's entries sit in `local` under minted keys, never at its received key
 		if (!auditStore.logById(nodeId) || nodeId === getThisNodeId(auditStore)) return false;
 		if (unvouched && !auditStore.abortMarkedHistory) return false;
