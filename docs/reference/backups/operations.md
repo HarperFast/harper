@@ -182,7 +182,7 @@ Previously the restore deleted the database first, so a backup this version coul
 As of v5.4.0, every restore records its decision on disk before it changes anything, does the work in a separate process, and publishes the restored database only after that process has proven it. A crash at any point leaves one of three states:
 
 - **The database as it was**, if the restore stopped before it replaced anything. The next writable start discards the unfinished restore and loads the database normally.
-- **The restored database**, if the restore was proven before the crash. The next writable start, or the next `restore_backup` of that database, finishes publishing it without repeating the work. A read-only start (`HARPER_READONLY`, `--readonly`, or `storage.readOnly`) skips startup restore settlement and leaves restore records on disk until the next writable start. If `system` itself has a committed or abandoned restore waiting to settle, a read-only start cannot load `system` and exits until a writable start finishes it.
+- **The restored database**, if the restore was proven before the crash. The next writable start, or the next `restore_backup` of that database, finishes publishing it without repeating the work. A read-only start (`HARPER_READONLY`, `--readonly`, or `storage.readOnly`) skips startup restore settlement and leaves restore records on disk until the next writable start. If a restore of `system` still blocks it, a read-only start cannot load `system` and exits; start Harper writable to settle that restore.
 - **A blocked database**, if the restore stopped while replacing files. Harper refuses to load it and logs an incomplete-restore error. Recover by rerunning `restore_backup` for the same database and backup; do not try to load or hand-repair the directory. A backup the interrupted restore was using stays protected from `delete_backup` and `purge_backups` until a restore succeeds, unless the restore used `immutable_source`, which pins nothing. As of v5.5.0, a rerun with `immutable_source` keeps protecting the backups earlier attempts were using, and when a rerun succeeds Harper removes their protection from the repository, `immutable_source` included. If Harper cannot remove a protection file, for example on a read-only repository, it logs an error, and that backup is protected again while any later restore of the database is running or stopped. A restore over a database whose drop did not finish fails with status code 409 and asks you to retry `drop_database` first.
 
 ### Replication peers
@@ -223,7 +223,7 @@ Unless `retain_previous` is `false`, the startup first takes a managed backup of
 
 #### Failed attempts
 
-A startup that cannot apply the restore records the error, leaves the database unloaded, and tries again at the next restart, up to 3 attempts. After the third, or at once if the node has [replication peers](#replication-peers) or the backup has more blob roots than this start's [`storage.blobPaths`](../configuration/options.md#storage), or an archive's database directory or blob root is a [symbolic link](#what-it-checks-and-when-the-database-is-replaced), or the check Harper runs before starting the restore finds a blob path or database directory of a managed backup's restore that it [refuses](#what-a-restore-checks), the restore stops and its job ends in `ERROR`. The database stays unloaded until one of these finishes or withdraws it:
+A startup that cannot apply the restore records the error, leaves the database unloaded, and tries again at the next restart, up to 3 attempts. A read-only start applies, retries and settles nothing and does not count as an attempt; the next writable start does that work. After the third attempt, or at once if the node has [replication peers](#replication-peers) or the backup has more blob roots than this start's [`storage.blobPaths`](../configuration/options.md#storage), or an archive's database directory or blob root is a [symbolic link](#what-it-checks-and-when-the-database-is-replaced), or the check Harper runs before starting the restore finds a blob path or database directory of a managed backup's restore that it [refuses](#what-a-restore-checks), the restore stops and its job ends in `ERROR`. The database stays unloaded until one of these finishes or withdraws it:
 
 - `resume: true` runs it again with the options it was requested with and its attempt count reset, and restarts Harper. Its job continues the restore, and the earlier job, if it had not already failed, ends in `ERROR`.
 - Another request with `on_restart: true` replaces the pending restore, with the same or another `backup_id`. This is also how to change an option. The replaced restore's job ends in `ERROR`.
@@ -258,7 +258,7 @@ Starting Harper would run a pending restore, so to withdraw one while Harper is 
 harper restore_backup database=data cancel=true
 ```
 
-This changes only the files: it restarts nothing, always reports `restarting: false`, and the restore's job is marked failed when Harper next starts. With Harper stopped, the CLI refuses `on_restart=true`, `resume=true` and `retain_previous=true`, which need the server running; passing them as `false` is the same as omitting them.
+This changes only the files: it restarts nothing, always reports `restarting: false`, and the restore's job is marked failed when Harper next starts writable. With Harper stopped, the CLI refuses `on_restart=true`, `resume=true` and `retain_previous=true`, which need the server running; passing them as `false` is the same as omitting them.
 
 #### An unreadable restore record
 
@@ -278,7 +278,7 @@ The same applies while any restore record cannot be read. For that boot Harper s
 A restore (<database>) has not published, so this boot starts in safe mode and loads no component. Finish it with restore_backup for that database: resume=true or another backup_id with on_restart=true, or, once it has stopped retrying, an ordinary restore; Harper restarts by itself once no restore keeps components off. cancel=true withdraws a restore that had not begun replacing the database.
 ```
 
-The operations API keeps running, so finish or withdraw the restore as [above](#failed-attempts). Once no restore keeps components off, Harper restarts by itself and loads them. An ordinary restore that does so reports `restarting: true` in its result. If you start Harper with `HARPER_SAFE_MODE` already set, Harper keeps your value, across its own restarts too, and does not log this message.
+The operations API keeps running, so finish or withdraw the restore as [above](#failed-attempts). A read-only server refuses `restore_backup`, so start Harper writable first. Once no restore keeps components off, Harper restarts by itself and loads them. An ordinary restore that does so reports `restarting: true` in its result. If you start Harper with `HARPER_SAFE_MODE` already set, Harper keeps your value, across its own restarts too, and does not log this message.
 
 An incomplete restore that is not a restart restore, including one an earlier version of Harper left, blocks only its own database ([if a restore is interrupted](#if-a-restore-is-interrupted)).
 

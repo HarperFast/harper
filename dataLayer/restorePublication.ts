@@ -820,7 +820,7 @@ export async function finishCommittedRestoresBeforeStartup(roots?: string[]): Pr
 		for (const { read } of scanRestoreReceipts(roots)) {
 			if (read.kind !== 'valid' || read.receipt.database !== 'system') continue;
 			if (
-				(read.receipt.state === 'committed' && !read.receipt.job_id) ||
+				(read.receipt.state === 'committed' && restoreMarkerPresent(read.receipt.database_path)) ||
 				claimAbandonedBeforeDestruction(read.receipt)
 			) {
 				logger.error(

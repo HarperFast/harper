@@ -8,6 +8,7 @@ const path = require('node:path');
 const environment = require('#src/utility/environment/environmentManager');
 const hdbTerms = require('#src/utility/hdbTerms');
 const { getHdbPid, isProcessRunning } = require('#src/utility/processManagement/processManagement');
+const { generateMainServerConfig } = require('#src/utility/processManagement/servicesConfig');
 
 describe('process management PID file', () => {
 	let originalHdbPath;
@@ -32,5 +33,34 @@ describe('process management PID file', () => {
 		assert.equal(isProcessRunning(1), true);
 		fs.writeFileSync(path.join(testHdbPath, hdbTerms.HDB_PID_FILE), '1\n');
 		assert.equal(getHdbPid(), undefined);
+	});
+});
+
+describe('main server config for a launched process', () => {
+	let originalArgv;
+	let originalReadOnlyEnv;
+
+	beforeEach(() => {
+		originalArgv = process.argv;
+		originalReadOnlyEnv = process.env.HARPER_READONLY;
+		delete process.env.HARPER_READONLY;
+	});
+
+	afterEach(() => {
+		process.argv = originalArgv;
+		if (originalReadOnlyEnv === undefined) delete process.env.HARPER_READONLY;
+		else process.env.HARPER_READONLY = originalReadOnlyEnv;
+	});
+
+	for (const flag of ['--readonly', '--read-only']) {
+		it(`carries ${flag} to the new process, which does not get this one's arguments`, () => {
+			process.argv = [...originalArgv.slice(0, 2), 'start', flag];
+			assert.strictEqual(generateMainServerConfig().env.HARPER_READONLY, 'true');
+		});
+	}
+
+	it('leaves a launch without the flag writable', () => {
+		process.argv = [...originalArgv.slice(0, 2), 'start'];
+		assert.strictEqual(generateMainServerConfig().env.HARPER_READONLY, undefined);
 	});
 });

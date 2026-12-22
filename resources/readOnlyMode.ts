@@ -14,6 +14,10 @@ export function __setReadOnlyModeForTest(value: boolean | undefined): void {
 	_isReadOnlyMode = value;
 }
 
+export function hasReadOnlyFlag(): boolean {
+	return process.argv.includes('--readonly') || process.argv.includes('--read-only');
+}
+
 export function isReadOnlyMode(): boolean {
 	if (_isReadOnlyMode !== undefined) return _isReadOnlyMode;
 	const envReadOnly = process.env.HARPER_READONLY;
@@ -21,7 +25,7 @@ export function isReadOnlyMode(): boolean {
 		_isReadOnlyMode = true;
 		return true;
 	}
-	if (process.argv.includes('--readonly') || process.argv.includes('--read-only')) {
+	if (hasReadOnlyFlag()) {
 		_isReadOnlyMode = true;
 		return true;
 	}

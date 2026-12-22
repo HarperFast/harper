@@ -1622,6 +1622,40 @@ describe('read-only startup restore hooks (engine-independent)', function () {
 		assert.match(matching[0], /writable boot is required/i);
 	});
 
+	it('logs no error for a committed system receipt whose marker is already cleared, since system loads', async function () {
+		const systemDir = join(tempRoot, 'system');
+		mkdirSync(systemDir, { recursive: true });
+		const lock = acquireRestoreLock(systemDir);
+		try {
+			writeRestoreReceipt(
+				lock,
+				newRestoreReceipt({
+					route: 'offline',
+					state: 'committed',
+					database: 'system',
+					database_path: systemDir,
+					source_database: 'system',
+					backup_dir: join(tempRoot, 'backups'),
+					backup_id: 1,
+					options: {},
+				})
+			);
+		} finally {
+			releaseRestoreLock(lock);
+		}
+		const before = treeSnapshot([tempRoot]);
+
+		__setReadOnlyModeForTest(true);
+		const { lines, foreign } = await captureLog('error', () => finishCommittedRestoresBeforeStartup([tempRoot]));
+
+		assert.deepStrictEqual(treeSnapshot([tempRoot]), before);
+		assert.ok(lines.includes(foreign), 'positive control: foreign error captured');
+		assert.deepStrictEqual(
+			lines.filter((line) => /skipping pre-startup restore settlement/i.test(line)),
+			[]
+		);
+	});
+
 	it('still reports restore safe mode for a pending on_restart receipt whose earlier attempt already started', async function () {
 		const dbName = `ro_started_${process.pid}_${Date.now()}`;
 		const dbDir = join(tempRoot, dbName);
