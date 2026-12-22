@@ -8,8 +8,6 @@ const { deflateSync, gzipSync } = require('node:zlib');
 const { ArchiveGunzip } = require('#src/dataLayer/archiveGunzip');
 const { waitFor } = require('../waitFor.js');
 
-const turn = () => new Promise((resolve) => setImmediate(resolve));
-
 function* chunksOf(bytes, size) {
 	for (let start = 0; start < bytes.length; start += size) yield bytes.subarray(start, start + size);
 }
@@ -116,26 +114,35 @@ describe('the decompression stage of an archive extraction', function () {
 	describe('destroyed, settles the pipeline it is in', function () {
 		const premature = () => Object.assign(new Error('Premature close'), { code: 'ERR_STREAM_PREMATURE_CLOSE' });
 		const tail = Buffer.alloc(8 * 1024, 1);
-		const states = {
-			'before any byte': { chunks: [], ends: false },
-			'holding one byte': { chunks: [Buffer.from([0x1f])], ends: false },
-			'with a write waiting for its reader': { chunks: [plain, plain], ends: false },
-			'with a gzip write waiting for its reader': { chunks: [gzipSync(Buffer.alloc(4 * 1024 * 1024))], ends: false },
-			'with the rest of a plain archive buffered': { chunks: [tail, tail], ends: true },
-			'with the rest of a gzip archive buffered': { chunks: [gzipSync(Buffer.alloc(24 * 1024))], ends: true },
+		const idle = async () => {
+			for (let turns = 0; turns < 10; turns++) await new Promise((resolve) => setImmediate(resolve));
 		};
-		for (const [state, { chunks, ends }] of Object.entries(states)) {
+		const writeBlocked = (stage) =>
+			waitFor(() => stage.readableLength >= stage.readableHighWaterMark && stage.writableLength > 0);
+		const tailBuffered = (stage) => waitFor(() => stage.writableFinished && stage.readableLength > 0);
+		const states = {
+			'before any byte': { chunks: [], reached: idle },
+			'holding one byte': { chunks: [Buffer.from([0x1f])], reached: idle },
+			'with a write waiting for its reader': { chunks: [plain, plain, plain], reached: writeBlocked },
+			'with a gzip write waiting for its reader': {
+				chunks: [gzipSync(Buffer.alloc(4 * 1024 * 1024))],
+				reached: writeBlocked,
+			},
+			'with the rest of a plain archive buffered': { chunks: [tail, tail, null], reached: tailBuffered },
+			'with the rest of a gzip archive buffered': {
+				chunks: [gzipSync(Buffer.alloc(24 * 1024)), null],
+				reached: tailBuffered,
+			},
+		};
+		for (const [state, { chunks, reached }] of Object.entries(states)) {
 			it(state, async function () {
 				for (const reason of [undefined, premature(), new Error('refused')]) {
 					const source = new Readable({ read() {} });
 					for (const chunk of chunks) source.push(chunk);
-					if (ends) source.push(null);
 					const stage = new ArchiveGunzip();
-					// takes one chunk and never calls back
 					const sink = new Writable({ highWaterMark: 1, write() {} });
 					const settled = assert.rejects(pipeline(source, stage, sink));
-					if (ends) await waitFor(() => stage.writableFinished && stage.readableLength > 0);
-					else for (let turns = 0; turns < 10; turns++) await turn();
+					await reached(stage);
 					sink.destroy(reason);
 					await settled;
 					assert.ok(source.destroyed && stage.destroyed);

@@ -132,12 +132,12 @@ This is the inverse of the entries below — a dependency we took deliberate ste
 
 ## gunzip-maybe
 
-- Need for usage: Used by deploy component to accept a gzipped or a plain tarball. Not used by an archive restore (`dataLayer/archiveGunzip.ts`): destroyed by a premature close with the rest of its input buffered, its legacy streams leave `pipeline` waiting forever
+- Need for usage: Used by deploy component to accept a tarball that is plain, gzipped, raw-deflated or compressed more than once. Not used by an archive restore (`dataLayer/archiveGunzip.ts`): destroyed by a premature close with the rest of its input buffered, its legacy streams leave `pipeline` waiting forever
 - Size/memory cost: Approximately 320B
 - Security: None
 - Overlap: None
 - Can be deferred: Potentially, we could load it on-demand
-- Eventual removal: We could write code to read the first bytes to determine what type of file it is and choose whether to gunzip it or not
+- Eventual removal: `dataLayer/archiveGunzip.ts` reads the first bytes to choose whether to gunzip. Sharing it with deploys would stop them accepting raw deflate and repeated compression
 
 ## argon2id
 

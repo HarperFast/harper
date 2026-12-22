@@ -31,7 +31,10 @@ export class ArchiveGunzip extends Duplex {
 		if (head.length < 2) {
 			this.#head = head;
 			callback();
-		} else this.#startDecoder(head).write(head, callback);
+			return;
+		}
+		this.#head = Buffer.alloc(0);
+		this.#startDecoder(head).write(head, callback);
 	}
 
 	override _final(callback: (error?: Error | null) => void) {
