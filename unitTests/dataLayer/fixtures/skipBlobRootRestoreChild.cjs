@@ -1,8 +1,7 @@
 'use strict';
 
-// Preloaded (--require) into a real restore child. Its swap skips blob root 0 and installs every other part,
-// as a regression in the swap's loop would, while the staged record stays whole. It writes the file named by
-// HARPER_SKIP_BLOB_ROOT_FILE once the swap is replaced, so a test can tell the regression was injected.
+// Preloaded (--require) into a real restore child: its swap skips blob root 0, as a regression in the
+// swap's loop would, with the staged record whole. HARPER_SKIP_BLOB_ROOT_FILE says the patch took.
 const { writeFileSync } = require('node:fs');
 
 if (process.env.HARPER_RESTORE_CHILD_SPEC && process.send) {

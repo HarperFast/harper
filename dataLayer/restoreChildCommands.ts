@@ -79,7 +79,6 @@ export interface RestoreEvidence {
 	durability: 'full' | 'no-directory-fsync';
 	/** A staged proof's stores read to their end, beyond the primary stores the blob assessment reads. */
 	stores_read?: string[];
-	/** A staged archive's parts, each found after the swap to be the directory its proof recorded. */
 	installed_parts?: InstalledPart[];
 }
 
@@ -506,9 +505,9 @@ async function proveStaged(args: ProveStagedArgs): Promise<Pick<StagedRecord, 'g
  * The staged branch of apply-and-prove: verify that the proven parts are still staged or already
  * installed and still belong where configuration puts them, rename each into place, then check that
  * every part is the directory the staged proof recorded and that what opens at the destination is the
- * generation it stamped. An engine-only archive
- * installs its engine part alone, after its references are checked again against the blob roots here,
- * unless its staged proof found none: the staged engine part cannot gain one.
+ * generation it stamped. An engine-only archive installs its engine part alone, after its references
+ * are checked again against the blob roots here, unless its staged proof found none: the staged engine
+ * part cannot gain one.
  */
 async function applyStagedAndProve(args: ApplyAndProveArgs): Promise<RestoreEvidence> {
 	const { isEngineOnly, readStagedRecord, verifyStagedSwap, applyStagedSwap, assertStagedSwapInstalled } =

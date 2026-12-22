@@ -184,13 +184,21 @@ describe('archive staging', function () {
 			rmSync(record.parts[0].staged, { recursive: true });
 			renameSync(impostor, record.parts[0].staged);
 			assert.throws(() => verifyStagedSwap(record, databaseDir, blobRoots), /not the one the staged proof recorded/);
+
+			rmSync(root, { recursive: true, force: true });
+			stage();
+			// a link to the recorded directory, which a rename would install as a link
+			const moved = `${record.parts[1].staged}.moved`;
+			renameSync(record.parts[1].staged, moved);
+			symlinkSync(moved, record.parts[1].staged, 'junction');
+			assert.throws(() => verifyStagedSwap(record, databaseDir, blobRoots), /not the one the staged proof recorded/);
 		});
 
 		it('confirms after the swap that every recorded part is installed, from the disk and not the swap', function () {
 			stage();
 			assert.throws(() => assertStagedSwapInstalled(record), /did not install the database directory .* still staged/);
 
-			// a swap that installs the engine part and skips the first blob root, with the record whole
+			// as a swap whose loop skipped a part would leave it
 			applyStagedSwap({ ...record, parts: record.parts.filter((part) => part.index !== 0) });
 			assert.throws(
 				() => assertStagedSwapInstalled(record),
@@ -208,7 +216,6 @@ describe('archive staging', function () {
 				{ kind: 'blobs', index: 1, ino: record.parts[2].ino },
 			]);
 
-			// with the staged directory gone, a destination that is not it, or a link to it, still fails
 			const [, , second] = record.parts;
 			const elsewhere = join(root, 'elsewhere');
 			renameSync(second.destination, elsewhere);
