@@ -98,10 +98,11 @@ A socket that finds the row moved resumes as any route does and is certified at 
 from the join floor. A request on that floorless row that asks from past the join start also queues a clear of
 `certifiedFrom` that names no generation (`clearSnapshotJoinStart`), so the row records it and core refuses a start
 arriving afterwards: an earlier request's start can still be committing when the row is read, and the later start
-leaves a gap behind it. A write another worker began before it lost the route is not ordered against that clear, so
-the socket clears again when a certificate finds the start stored. Two orderings remain: a stale write that lands
-between that read and core's own read of the row, and one that lands after a further reconnect, whose socket
-remembers no voided start. Closing them needs ordered `[seq, peer]` writes. A refusal under 500 leaves the database to the base copy, except 401, which stops setup, and 408 and 429; anything else
+leaves a gap behind it. Core reads the row and commits from that read
+with no lock across workers (`replication/DESIGN.md` item 33, row ownership), so a write another worker began before
+it lost the route can land over the clear and restore the start: the socket clears again when a certificate finds
+the start stored. Until then, or if the socket is replaced first, the start stands. Closing that needs core to read
+the row inside the transaction that writes it. A refusal under 500 leaves the database to the base copy, except 401, which stops setup, and 408 and 429; anything else
 (a source still receiving a base copy, a fault, a lost connection) takes a later snapshot until
 `SNAPSHOT_WAIT_LIMIT_MS`, then stops setup (`snapshotRestoreRetries`). A failure that leaves the destination
 reserved (`SnapshotJoinBlocked`) also stops setup before `setNode`, so the next start finishes that restore.

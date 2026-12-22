@@ -56,7 +56,6 @@ describe('snapshotJoinRoute', () => {
 
 	it('is marked moved once anything has been received on it, as on a socket replaced before the first certificate', () => {
 		const received = FLOOR + 500;
-		// what core's updater leaves after one applied transaction: the row and its copy mark move together
 		const moved = { seqId: received, nodes: [{ id: 7, wholeByCopy: [GENERATION, received], originLogKey: received }] };
 		assert.deepStrictEqual(startOf(moved), { start: START, generation: GENERATION, moved: true });
 	});
@@ -500,7 +499,6 @@ describe('A snapshot join certifies its route from the source', function () {
 		assert.strictEqual(node().certifiedFrom, undefined, 'the replacement asked from past the floor it certifies');
 	});
 
-	// parks core between taking the first certificate's floor and writing the row
 	async function holdCertificateWrite(joined, position, floor) {
 		const subscription = databaseSubscriptions.get(joined.database);
 		const send = subscription.send;
@@ -582,7 +580,7 @@ describe('A snapshot join certifies its route from the source', function () {
 		assert.strictEqual((await joined.request(replacement.socket)).startTime, received);
 		await until(() => node()?.partialHistory === false, 'the clear to be recorded');
 
-		// the previous owner read the row before the clear and commits its certificate after it, unordered across workers
+		// the previous owner read the row before the clear and wrote its certificate after it
 		const staleFloor = received - 5000;
 		await Records.dbisDB.put([SEQ, peerId], {
 			seqId: row().seqId,

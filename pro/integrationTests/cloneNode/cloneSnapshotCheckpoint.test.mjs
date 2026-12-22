@@ -4,7 +4,8 @@
  * The snapshot gives the clone the leader's log whole below the join floor, but no certified start for its route
  * from the leader. The clone's first request asks from that floor, and the leader's first certificate must then
  * certify the route from there: otherwise the clone issues no `harper-checkpoint` and refuses every token with 410
- * until some later reconnect. Nothing here restarts the clone or drops its link.
+ * until some later reconnect. Nothing here restarts the clone or drops its link, and a reconnect could only certify
+ * from a later floor, so the stored start being exactly the join position shows which socket earned it.
  *
  *   npm run pro:test:integration -- pro/integrationTests/cloneNode/cloneSnapshotCheckpoint.test.mjs
  */
@@ -15,9 +16,8 @@ import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { unpack } from 'msgpackr';
 import { startHarper, getNextAvailableLoopbackAddress } from '@harperfast/integration-testing';
-import { readLog, stopAndTeardownNodes, waitForCondition } from '../cluster/clusterShared.mjs';
+import { stopAndTeardownNodes, waitForCondition } from '../cluster/clusterShared.mjs';
 import {
-	DATABASE,
 	assertRestoredFromSnapshot,
 	nodeConfig,
 	put,
@@ -135,14 +135,6 @@ const checkpointAfter = (stream, id) => {
 	return frames.slice(from).find((frame) => frame.event === 'harper-checkpoint' && frame.id)?.id;
 };
 
-async function requestsTo(node, peer) {
-	const requested = new RegExp(
-		`Starting time recorded in db ${peer.hostname.replaceAll('.', '\\.')} \\d+ ${DATABASE} `,
-		'g'
-	);
-	return ((await readLog(node)).match(requested) ?? []).length;
-}
-
 suite('Clone Node - a snapshot join serves checkpoints on the socket it joined on', { timeout: 900_000 }, (ctx) => {
 	before(async () => {
 		const leaderCtx = { name: ctx.name, harper: { hostname: await getNextAvailableLoopbackAddress() } };
@@ -166,7 +158,7 @@ suite('Clone Node - a snapshot join serves checkpoints on the socket it joined o
 			Array.from({ length: 200 }, (_, i) => ({ id: `seed-${i}`, value: `leader-${i}` }))
 		);
 		await sleep(FIRST_FLOOR_MS);
-		ctx.clone = await startClone(ctx, ctx.leader, { env: FLOOR_ENV, logLevel: 'debug' });
+		ctx.clone = await startClone(ctx, ctx.leader, { env: FLOOR_ENV });
 		await waitForAvailable(ctx.clone);
 		await assertRestoredFromSnapshot(ctx.clone, ctx.leader);
 	});
@@ -189,7 +181,6 @@ suite('Clone Node - a snapshot join serves checkpoints on the socket it joined o
 		equal(state.originGeneration, joined.sourceGeneration);
 		equal(state.certifiedFrom, positionBefore(joined.floor), JSON.stringify(state));
 		ok(state.closedFloor >= joined.floor, JSON.stringify(state));
-		equal(await requestsTo(node, leader), 1, 'the socket that asked from the join floor is the one certified');
 	}
 
 	async function assertResumesLeaderToken(node, tag) {
@@ -251,7 +242,6 @@ suite('Clone Node - a snapshot join serves checkpoints on the socket it joined o
 			[]
 		);
 		resumed.close();
-		equal(await requestsTo(node, leader), 1, `${node.hostname} never reconnected to the leader`);
 	}
 
 	test('the leader’s first certificate certifies the route from just below the join floor', () =>
@@ -262,10 +252,9 @@ suite('Clone Node - a snapshot join serves checkpoints on the socket it joined o
 
 	test('a node joining the cluster while it is written to is certified and resumes a token that accounts for all three nodes', async () => {
 		const { leader, clone } = ctx;
-		ctx.second = await whileWriting([leader, clone], new Map(), async () => {
-			const second = await startClone(ctx, leader, { namedTo: [leader, clone], env: FLOOR_ENV, logLevel: 'debug' });
-			await waitForAvailable(second);
-			return second;
+		await whileWriting([leader, clone], new Map(), async () => {
+			ctx.second = await startClone(ctx, leader, { namedTo: [leader, clone], env: FLOOR_ENV });
+			await waitForAvailable(ctx.second);
 		});
 		await assertRestoredFromSnapshot(ctx.second, leader);
 		await assertCertifiedFromJoin(ctx.second);

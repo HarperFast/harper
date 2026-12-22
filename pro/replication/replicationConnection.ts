@@ -4500,6 +4500,8 @@ export class PendingRouteState {
 
 /** Keeps the floors a sequence update carried until the blob rule lets them be persisted. */
 type ReceivedOriginFloor = [number, number, boolean, string?, boolean?];
+/** As core's updater takes it: a floor with the start its own request proved (`updateRecordedSequenceId`). */
+type CertifiedOriginFloor = [number, number, boolean, string | undefined, boolean | undefined, number];
 export class PendingOriginFloors {
 	private pending: Map<number, ReceivedOriginFloor> | undefined;
 	private generations = new Map<number, string>();
@@ -4552,7 +4554,7 @@ export class PendingOriginFloors {
 		if (!this.pending?.size || blocked) return;
 		const batch = new Map(this.pending);
 		this.pending.clear();
-		const floors: unknown[][] = [...batch.values()];
+		const floors: (ReceivedOriginFloor | CertifiedOriginFloor)[] = [...batch.values()];
 		const floor = startOrigin === undefined ? undefined : batch.get(startOrigin);
 		const start = floor && certifiedStart?.(floor);
 		if (floor && start !== undefined)
@@ -8536,6 +8538,8 @@ export function replicateOverWS(
 			connectionSuperseded() ||
 			!certifiesSnapshotJoin(candidate, floor) ||
 			!certifiesCheckpointFloors() ||
+			restrictedOrigins ||
+			!options.connection?.exclusionOrigins?.includes(remoteNodeName) ||
 			partialMarked.has(candidate.originId) ||
 			holedOrigins.has(candidate.originId) ||
 			pendingRouteState.hasPendingPartialHistory(candidate.originId) ||
@@ -8569,11 +8573,9 @@ export function replicateOverWS(
 		);
 	}
 	/**
-	 * A request that asks from past the join start voids one an earlier request earned: that row write can still be
-	 * committing when this request reads the row, and what this request asks for leaves a gap behind it. The marks
-	 * name no generation, so the floorless row records them and core refuses a start that arrives afterwards. A write
-	 * another worker began before it lost the route can still land over them, so the socket remembers what it voided
-	 * and clears again when a certificate finds it stored.
+	 * A request that asks from past the join start leaves a gap behind a start an earlier request earned, whose row
+	 * write may still be committing. The marks name no generation, so the floorless row records them
+	 * (`cloneNode/DESIGN.md`).
 	 */
 	let voidedSnapshotJoin: { originId: number; start: number } | undefined;
 	function clearSnapshotJoinStart(originId: number, holed = false): void {
@@ -9233,7 +9235,6 @@ export function replicateOverWS(
 				if (
 					voidedSnapshotJoin?.originId === id &&
 					state?.certifiedFrom <= voidedSnapshotJoin.start &&
-					// the route's marks belong to a replacement once there is one
 					!connectionSuperseded()
 				)
 					clearSnapshotJoinStart(id, state.hole === true);
@@ -15549,8 +15550,7 @@ export function replicateOverWS(
 							(priorJoinCandidate?.originId === nodeId && priorJoinCandidate.start === joinRoute.start)) &&
 						mayCertifySnapshotJoin(nodeId, joinRoute.start)
 					) {
-						// nothing has arrived on this route, so the position the join wrote is still below a floor of the
-						// source's own: asked for as one, and never raised by a relayed transaction time
+						// still below a floor of the source's own, so never raised by a relayed transaction time
 						startTime = joinRoute.start;
 						floorOnlyStart = startTime;
 						floorOnlyGeneration = joinRoute.generation;
