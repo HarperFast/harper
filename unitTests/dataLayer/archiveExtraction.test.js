@@ -549,10 +549,15 @@ describe('archive extraction from a stream', function () {
 			},
 		});
 		const device = String(require('node:fs').statSync(engine()).dev);
-		await waitFor(() => held, { timeout: 10000 });
-		assert.strictEqual(completed(device), 100, 'the held write is charged and not completed');
-		held();
+		let whileHeld;
+		try {
+			await waitFor(() => held, { timeout: 10000 });
+			whileHeld = completed(device);
+		} finally {
+			held?.();
+		}
 		const result = await extraction;
+		assert.strictEqual(whileHeld, 100, 'the held write is charged and not completed');
 		assert.strictEqual(completed(device), result.charged.get(device));
 		assert.strictEqual(completed('another budget'), 0);
 	});

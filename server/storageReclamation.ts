@@ -184,13 +184,16 @@ export type StorageSpaceStats = {
  * Get available/free/size storage stats for a path, preferring a fresh quota-status.json (see
  * getQuotaStatus) over statfs. statfs describes the filesystem, which is misleading whenever
  * the data directory is quota-limited on a larger shared volume (#1976). A caller that needs the
- * report these numbers came from passes it as `status`, read once; null means it found none.
+ * report these numbers came from passes the fresh one it read as `status`, or null for none: it judged
+ * freshness once, so a report that ages out under its later calls does not switch them to statfs.
  */
 export async function getStorageSpaceStats(path: string, status?: QuotaStatusData | null): Promise<StorageSpaceStats> {
 	const rootPath = envMgr.get(CONFIG_PARAMS.ROOTPATH);
-	if (status === undefined) status = await getQuotaStatus();
+	const judged = status !== undefined;
+	if (!judged) status = await getQuotaStatus();
 	if (
-		isFreshQuotaStatus(status) &&
+		status &&
+		(judged ? isValidQuotaStatus(status) : isFreshQuotaStatus(status)) &&
 		rootPath &&
 		// Checked last: it's the only async/IO-bound condition, so short-circuit it behind the
 		// cheap synchronous checks above.

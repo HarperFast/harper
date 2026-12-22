@@ -377,10 +377,12 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 		return { archive: rewritten, cut: rewritten.indexOf(marker) + Math.ceil(body.length / 512) * 512 };
 	}
 
-	/** Moves an archive's time back past the quota report's lag, so a report stamped now measured it. */
+	/** Moves an archive's times back past the quota report's lag, so a report stamped now measured it. */
 	function predateReport(file) {
 		const record = JSON.parse(readFileSync(file, 'utf8'));
-		record.created_at = Date.now() - QUOTA_REPORT_LAG_MS - 1000;
+		const shift = record.created_at - (Date.now() - QUOTA_REPORT_LAG_MS - 1000);
+		record.created_at -= shift;
+		record.quota_written = record.quota_written?.map(([at, bytes]) => [at - shift, bytes]);
 		writeFileSync(file, JSON.stringify(record));
 	}
 
@@ -1272,9 +1274,19 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 			it('samples, while it extracts, the bytes under the quota root whose writes have completed', async function () {
 				fixture = await seededDatabase({ gzip: false, flushed: false });
 				const half = Math.floor(fixture.archive.length / 2);
+				const metaDir = join(fixture.dir, '..', RESTORE_META_DIR);
+				const onDisk = (path) => {
+					const stats = statSync(path);
+					if (!stats.isDirectory()) return stats.size;
+					let bytes = 0;
+					for (const entry of readdirSync(path)) bytes += onDisk(join(path, entry));
+					return bytes;
+				};
+				const before = existsSync(metaDir) ? onDisk(metaDir) : 0;
 				async function* paused() {
 					yield fixture.archive.subarray(0, half);
-					// models elapsed time: samples are taken once a second
+					// once part of the archive is written, long enough for two of the samples taken once a second
+					await waitFor(() => existsSync(metaDir) && onDisk(metaDir) > before, { timeout: 10000 });
 					await delay(2500);
 					yield fixture.archive.subarray(half);
 				}
@@ -1305,6 +1317,7 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 				sampled([]);
 				await assert.rejects(stage(), (error) => error.statusCode === 507);
 				// all but 1000 bytes were written before the report measured
+				report(Date.now());
 				sampled([
 					[Date.now() - QUOTA_REPORT_LAG_MS - 60000, 10],
 					[Date.now() - QUOTA_REPORT_LAG_MS - 1000, quotaBytes - 1000],
@@ -1342,12 +1355,30 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 					[Date.now() - QUOTA_REPORT_LAG_MS - 1000, quotaBytes - 1000],
 				]);
 				await assert.rejects(stage(), (error) => error.statusCode === 507);
+				// nor bytes that fall, though they fall after the measurement
+				sampled([
+					[Date.now() - QUOTA_REPORT_LAG_MS - 1000, quotaBytes - 1000],
+					[Date.now() - QUOTA_REPORT_LAG_MS + 30000, quotaBytes - 500],
+					[Date.now() - QUOTA_REPORT_LAG_MS + 40000, quotaBytes - 800],
+				]);
+				await assert.rejects(stage(), (error) => error.statusCode === 507);
+				// nor is an archive finished before the measurement if a sample is later than its own time: a
+				// clock stepped back under it, and it is charged whole
+				report(Date.now(), { measuredAt: Date.now() - 10000 });
+				sampled([[Date.now() - 5000, quotaBytes - 1000]]);
+				const stepped = JSON.parse(readFileSync(file, 'utf8'));
+				writeFileSync(file, JSON.stringify({ ...stepped, created_at: Date.now() - 20000 }));
+				await assert.rejects(stage(), (error) => error.statusCode === 507);
+				writeFileSync(file, JSON.stringify({ ...stepped, created_at: Date.now() - 20000, quota_written: [] }));
+				await admitted();
+				report(Date.now());
 				// and a record with no time of its own is charged as if written since
 				sampled([]);
 				const timeless = JSON.parse(readFileSync(file, 'utf8'));
 				writeFileSync(file, JSON.stringify({ ...timeless, created_at: null }));
 				await assert.rejects(stage(), (error) => error.statusCode === 507);
 				// a charge an installed archive keeps is judged by the same samples
+				report(Date.now());
 				sampled([[Date.now() - QUOTA_REPORT_LAG_MS - 1000, quotaBytes - 1000]]);
 				const charge = join(stagingDir, '..', '..', `${basename(stagingDir)}.charge`);
 				renameSync(file, charge);

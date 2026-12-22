@@ -368,8 +368,7 @@ async function stagedSinceReport(measuredAt: number | undefined, plan: StagingPl
 		recorded.add(id);
 		if (bytes === 0) return;
 		if (measuredAt === undefined) charges.set(id, bytes);
-		else if (!(Number.isFinite(record.created_at) && record.created_at < measuredAt))
-			charges.set(id, bytes - writtenBy(record, bytes, measuredAt));
+		else if (!measuredAfter(record, measuredAt)) charges.set(id, bytes - writtenBy(record, bytes, measuredAt));
 	};
 	for (const location of locations) {
 		for (const name of await listDirAsync(location)) {
@@ -405,22 +404,39 @@ async function stagedSinceReport(measuredAt: number | undefined, plan: StagingPl
 }
 
 /**
- * Of `quota_bytes`, what the record's samples show was written before `measuredAt`. 0 unless every sample
- * is valid and both its times and its bytes never decrease: a clock that stepped back leaves no order to trust.
+ * The record's samples when every one is valid, neither their times nor their bytes ever decrease, and
+ * none is later than `created_at`, which extraction stamps after its last sample; undefined otherwise:
+ * a clock that stepped back leaves no order to trust. A record with no samples has none to distrust.
  */
-function writtenBy(record: any, quotaBytes: number, measuredAt: number): number {
-	const samples = record.quota_written;
-	if (!Array.isArray(samples)) return 0;
-	let written = 0;
+function trustedSamples(record: any, quotaBytes: number): [number, number][] | undefined {
+	const samples = record.quota_written ?? [];
+	if (!Array.isArray(samples)) return undefined;
 	let lastAt = -Infinity;
+	let lastBytes = 0;
 	for (const sample of samples) {
-		if (!Array.isArray(sample)) return 0;
+		if (!Array.isArray(sample)) return undefined;
 		const [at, bytes] = sample;
-		if (!Number.isFinite(at) || !Number.isFinite(bytes) || at < lastAt || bytes < written || bytes > quotaBytes)
-			return 0;
+		if (!Number.isFinite(at) || !Number.isFinite(bytes) || at < lastAt || bytes < lastBytes || bytes > quotaBytes)
+			return undefined;
 		lastAt = at;
-		if (at < measuredAt) written = bytes;
+		lastBytes = bytes;
 	}
+	return lastAt > record.created_at ? undefined : samples;
+}
+
+/** Whether the report measured after the whole archive was written, so it counts all of it. */
+function measuredAfter(record: any, measuredAt: number): boolean {
+	return (
+		Number.isFinite(record.created_at) &&
+		record.created_at < measuredAt &&
+		trustedSamples(record, record.archive?.quota_bytes) !== undefined
+	);
+}
+
+/** Of `quota_bytes`, what the record's samples show was written before `measuredAt`; 0 unless they are trusted. */
+function writtenBy(record: any, quotaBytes: number, measuredAt: number): number {
+	let written = 0;
+	for (const [at, bytes] of trustedSamples(record, quotaBytes) ?? []) if (at < measuredAt) written = bytes;
 	return written;
 }
 
@@ -601,7 +617,7 @@ export async function keepInstalledCharge(stagingDir: string): Promise<void> {
 	const reportPath = quotaStatusPath();
 	if (!reportPath || !pathPresent(reportPath)) return;
 	const measuredAt = quotaMeasuredAt(await getQuotaStatus());
-	if (measuredAt !== undefined && measuredAt > record.created_at) return;
+	if (measuredAt !== undefined && measuredAfter(record, measuredAt)) return;
 	renameDurably(join(stagingDir, STAGED_RECORD), chargePath(stagingDir));
 }
 
