@@ -642,6 +642,8 @@ async function prepareShutdownWills(
 
 /** Behind schedule by more than this, the closes left are spread over the time left instead of catching up at once. */
 const DISCONNECT_LAG_LIMIT_MS = 50;
+/** How long a run of closes already due may hold the event loop, which still serves the worker's other clients. */
+const DISCONNECT_TURN_MS = 10;
 async function closeLiveConnections(deadlineMs: number, signal: AbortSignal | undefined, workerRestart: boolean) {
 	const disconnectPacket = generate({ cmd: 'disconnect', reasonCode: SERVER_SHUTTING_DOWN } as any, {
 		protocolVersion: 5,
@@ -652,15 +654,19 @@ async function closeLiveConnections(deadlineMs: number, signal: AbortSignal | un
 	const windowMs = signal?.aborted ? 0 : Math.max(0, Math.min(getMqttDisconnectWindowMs(), deadlineMs - Date.now()));
 	if (workerRestart && windowMs > 0 && liveConnections.size > 0) extendShutdownDeadline(Date.now() + windowMs);
 	let shareStart = performance.now();
+	let turnStart = shareStart;
 	const windowEnd = shareStart + windowMs;
 	for (const connection of liveConnections) {
 		const now = performance.now();
 		if (now - shareStart > DISCONNECT_LAG_LIMIT_MS) shareStart = Math.min(now, windowEnd);
 		const share = (windowEnd - shareStart) / liveConnections.size;
-		const wait = shareStart + Math.random() * share - now;
+		const due = shareStart + Math.random() * share;
 		shareStart += share;
 		// a share can be shorter than a timer's millisecond; the connections already due then close in this turn
-		if (wait > 0 && !signal?.aborted) await delay(wait, undefined, { signal }).catch(() => {});
+		if ((due > now || now - turnStart > DISCONNECT_TURN_MS) && now < windowEnd && !signal?.aborted) {
+			await delay(Math.max(1, due - now), undefined, { signal }).catch(() => {});
+			turnStart = performance.now();
+		}
 		if (liveConnections.has(connection)) closeForShutdown(connection, disconnectPacket);
 	}
 }
@@ -674,7 +680,9 @@ function closeForShutdown(connection: MqttConnection, disconnectPacket: Buffer) 
 		// recorded now: the close events can arrive after the exit flush has sent its last report
 		markClose(connection.socket, MQTT_REASON.SHUTDOWN);
 		recordConnectionEnd(connection, closeCauseOf(connection.socket));
-		if (!alreadyClosing && connection.mqttOptions.protocolVersion >= 5) connection.send(disconnectPacket);
+		// [MQTT-3.14.0-1]: no DISCONNECT may precede a successful CONNACK
+		if (!alreadyClosing && connection.session && connection.mqttOptions.protocolVersion >= 5)
+			connection.send(disconnectPacket);
 	} catch (error) {
 		mqttLog.debug?.('Could not notify MQTT connection of shutdown', error);
 	} finally {

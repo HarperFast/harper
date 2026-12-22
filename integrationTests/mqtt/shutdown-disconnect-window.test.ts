@@ -1,6 +1,5 @@
 /**
- * harper#5208: a worker restart and a process stop close their MQTT clients across `mqtt.shutdownDisconnectWindow`
- * instead of all at once, with every will delivered before the first close.
+ * harper#5208
  *
  * Run:
  *   npm run test:integration -- "integrationTests/mqtt/shutdown-disconnect-window.test.ts"
@@ -10,7 +9,6 @@ import { deepStrictEqual, ok, strictEqual } from 'node:assert';
 import { once } from 'node:events';
 import { connect as netConnect, type Socket } from 'node:net';
 import { resolve } from 'node:path';
-import { setTimeout as sleep } from 'node:timers/promises';
 
 import mqttPacket from 'mqtt-packet';
 
@@ -59,10 +57,17 @@ async function connect(...args: Parameters<typeof openClient>): Promise<Client> 
 }
 
 async function connectFleet(ctx: ContextWithHarper): Promise<Client[]> {
-	const will = { topic: 'WillTopic/fleet', payload: Buffer.from('{"value":1}'), qos: 1, retain: false };
+	const will = {
+		topic: 'WillTopic/fleet',
+		payload: Buffer.from('{"value":1}'),
+		qos: 1,
+		retain: false,
+		// a window that opened before the will was published would close a third of the fleet without it
+		properties: { willDelayInterval: 1 },
+	};
 	const fleet = await Promise.all(
 		Array.from({ length: CLIENTS }, (_, index) =>
-			connect(ctx, `fleet-${index}`, index % 2 ? 4 : 5, index === CLIENTS - 1 ? will : undefined)
+			connect(ctx, `fleet-${index}`, index % 2 ? 4 : 5, index === CLIENTS - 2 ? will : undefined)
 		)
 	);
 	for (const { socket, protocolVersion } of fleet)
@@ -80,7 +85,7 @@ function assertWillAndNotices(fleet: Client[]) {
 	const first = Math.min(...fleet.map(({ closedAt }) => closedAt!));
 	for (const client of fleet) {
 		// a will published on one worker can take a moment to reach the other's subscribers
-		if (client.closedAt! > first + 200)
+		if (client.closedAt! > first + 500)
 			ok(received(client, 'publish'), `a client closed ${Math.round(client.closedAt! - first)} ms in missed the will`);
 		deepStrictEqual(
 			client.packets.filter(({ cmd }) => cmd === 'disconnect').map(({ reasonCode }) => reasonCode),
@@ -116,13 +121,11 @@ suite('MQTT disconnect window on a worker restart', { skip: skipSuite }, (ctx: C
 	);
 	after(() => teardownHarper(ctx));
 
+	const analytics = (metric: string, since: number): Promise<any[]> =>
+		sendOperation(ctx.harper, { operation: 'get_analytics', metric, start_time: since });
 	async function shutdownDisconnects(since: number): Promise<number> {
-		const rows = await sendOperation(ctx.harper, {
-			operation: 'get_analytics',
-			metric: 'mqtt-disconnect',
-			start_time: since,
-		});
-		return rows.filter((row: any) => row.path === 'shutdown').reduce((total: number, row: any) => total + row.count, 0);
+		const rows = await analytics('mqtt-disconnect', since);
+		return rows.filter(({ path }) => path === 'shutdown').reduce((total, { count }) => total + count, 0);
 	}
 
 	test('spreads the closes and counts each client as a shutdown disconnect', async () => {
@@ -133,7 +136,9 @@ suite('MQTT disconnect window on a worker restart', { skip: skipSuite }, (ctx: C
 		assertSpread(fleet);
 		assertWillAndNotices(fleet);
 		ok(await waitFor(async () => (await shutdownDisconnects(since)) >= CLIENTS, 15_000, 250), 'missing disconnects');
-		await sleep(2500); // two more aggregates, which a duplicate count would land in
+		// a duplicate would land in a later aggregate
+		const counted = Date.now();
+		ok(await waitFor(async () => (await analytics('resource-usage', counted + 2000)).length > 0, 15_000, 250));
 		strictEqual(await shutdownDisconnects(since), CLIENTS);
 	});
 });

@@ -9,6 +9,7 @@ const { generate, parser: makeParser } = require('mqtt-packet');
 
 const env = require('#src/utility/environment/environmentManager');
 const { CONFIG_PARAMS } = require('#src/utility/hdbTerms');
+const { server } = require('#src/server/Server');
 const mqtt = require('#src/server/mqtt');
 const { closeCauseOf } = require('#src/server/mqttMetrics');
 const {
@@ -25,7 +26,9 @@ describe('MQTT disconnect window at shutdown', function () {
 	this.timeout(30_000);
 	let listener, closes, turn, turnTimer, onClose;
 
-	before(() => {
+	before(async () => {
+		testUtils.setupTestDBPath();
+		await testUtils.ensureSystemTables();
 		// settings already present, so no process-wide shutdown drain is registered
 		mqtt.handleApplication({
 			options: { getAll: () => ({ webSocket: {} }) },
@@ -144,6 +147,45 @@ describe('MQTT disconnect window at shutdown', function () {
 		// a schedule that caught up would close the 12 connections due during the stall here
 		const together = closes.filter(({ at }) => at >= stallEnd && at < stallEnd + 5).length;
 		assert.ok(together < 6, `${together} connections closed as the stall ended`);
+	});
+
+	it('lets other work run between closes that are all due', async () => {
+		await connectMany(200);
+		setWindow(300);
+		let longest = 0;
+		let lastBeat = performance.now();
+		const beat = setInterval(() => {
+			longest = Math.max(longest, performance.now() - lastBeat);
+			lastBeat = performance.now();
+		}, 1);
+		// closing costs more than each connection's 1.5 ms share
+		onClose = () => {
+			const until = performance.now() + 1.6;
+			while (performance.now() < until);
+		};
+		await mqtt.disconnectClientsForShutdown(Date.now() + 10_000);
+		await new Promise((resolve) => setTimeout(resolve, 5));
+		clearInterval(beat);
+		assert.ok(longest < 150, `the closes held the event loop for ${longest} ms`);
+	});
+
+	it('sends no DISCONNECT to an MQTT 5 client whose CONNECT is still being answered', async () => {
+		const { getUser } = server;
+		let admit;
+		server.getUser = () => new Promise((resolve) => (admit = resolve));
+		try {
+			const pending = Object.assign(open(), { protocolVersion: 5 });
+			await new Promise((resolve) => setImmediate(resolve));
+			const credentials = { username: 'pending', password: Buffer.from('pending') };
+			pending.receive({ cmd: 'connect', protocolVersion: 5, clientId: 'window-pending', clean: true, ...credentials });
+			assert.ok(await waitFor(() => admit));
+			await mqtt.disconnectClientsForShutdown(Date.now() + 1000);
+			assert.strictEqual(closes.length, 1);
+			assert.deepStrictEqual(packetsSentTo(pending), []);
+			admit();
+		} finally {
+			server.getUser = getUser;
+		}
 	});
 
 	it('does not wait for a client that has already left', async () => {
