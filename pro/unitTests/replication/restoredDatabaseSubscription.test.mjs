@@ -2,6 +2,7 @@
 // a failed restore does.
 import assert from 'node:assert';
 import { EventEmitter } from 'node:events';
+import { mock } from 'node:test';
 import { decode, encode } from 'msgpackr';
 import { closeDatabase, databases, resetDatabases, table } from '#src/resources/databases';
 import { server } from '#src/server/Server';
@@ -19,6 +20,7 @@ import { retireClosedSubscriptionsOnSchemaEvents, setReplicator } from '#src/pro
 
 const SUBSCRIPTION_REQUEST = 129;
 const NODE_NAME = 140;
+const SEQUENCE_ID_UPDATE = 143;
 
 class Socket extends EventEmitter {
 	readyState = 1;
@@ -71,11 +73,12 @@ function declare(database, tableName) {
 	return table({ database, table: tableName, audit: true, attributes: [{ name: 'id', isPrimaryKey: true }] });
 }
 
-async function restoreInPlace(database, Table) {
+async function restoreInPlace(database, Table, afterClose) {
 	const databaseDir = Table.primaryStore.rootStore.path;
 	const restoreToken = `${database}-restore`;
 	const message = { originator: 0, operation: 'restore_backup', schema: database, databaseDir, restoreToken };
 	await schemaHandler({ type: 'schema', message: { ...message, restorePhase: 'close' } });
+	afterClose?.();
 	await schemaHandler({ type: 'schema', message: { ...message, restorePhase: 'reload', generationReplaced: false } });
 	return databases[database];
 }
@@ -120,12 +123,13 @@ describe('replication subscription across an online restore', function () {
 		const stale = databaseSubscriptions.get(database);
 		assert.strictEqual(stale.tableById[Dropped.tableId], Dropped);
 
-		const reloaded = await restoreInPlace(database, Rows);
+		const reloaded = await restoreInPlace(database, Rows, () => {
+			assert.strictEqual(stale.retired, true, 'retired by the close phase');
+			assert.strictEqual(stale.closed, true, 'its queue is closed, ending the old apply loop');
+			assert.strictEqual(databaseSubscriptions.get(database), undefined);
+		});
 
 		assert.notStrictEqual(reloaded.Rows, Rows, 'the reload builds new table classes');
-		assert.strictEqual(stale.retired, true, 'retired by the close phase');
-		assert.strictEqual(stale.closed, true, 'its queue is closed, ending the old apply loop');
-		assert.strictEqual(databaseSubscriptions.get(database), undefined);
 
 		setReplicator(database, reloaded.Rows, {});
 		const fresh = databaseSubscriptions.get(database);
@@ -156,10 +160,11 @@ describe('replication subscription across an online restore', function () {
 		assert.strictEqual(socket.closedWith, undefined);
 		const framesBefore = socket.sent.length;
 
-		await restoreInPlace(database, Rows);
+		await restoreInPlace(database, Rows, () => {
+			assert.strictEqual(socket.closedWith?.code, 1011, 'closed by the retirement, with no further peer frame');
+			assert.match(socket.closedWith.reason, /was retired/);
+		});
 
-		assert.strictEqual(socket.closedWith?.code, 1011, 'closed by the retirement, with no further peer frame');
-		assert.match(socket.closedWith.reason, /was retired/);
 		assert.deepStrictEqual(
 			socket.sent.slice(framesBefore).filter((frame) => Buffer.isBuffer(frame)),
 			[],
@@ -270,5 +275,47 @@ describe('replication subscription across an online restore', function () {
 		const placeholder = subscriptionForDatabase(database, subscriptions);
 		assert.ok(placeholder.then);
 		resetDatabases();
+	});
+});
+
+describe('replication subscription wait timeout', () => {
+	afterEach(() => mock.timers.reset());
+	const settle = async () => {
+		for (let i = 0; i < 20; i++) await new Promise((resolve) => setImmediate(resolve));
+	};
+
+	it('delivers no queued frame after the one the wait abandoned', async () => {
+		const database = 'subscriptionWaitTimeout';
+		const subscriptions = new Map();
+		createPendingDatabaseSubscription(database, subscriptions);
+		const socket = new Socket();
+		// a real socket emits 'close' only once the peer answers
+		socket.close = (code, reason) => {
+			socket.readyState = 2;
+			socket.closedWith ??= { code, reason };
+		};
+		replicateOverWS(socket, { databaseSubscriptions: subscriptions }, { name: `${database}-peer`, replicates: true });
+		socket.emit(
+			'message',
+			encode([NODE_NAME, `${database}-peer`, database, [], buildLocalCapabilities(90_000, false, true)])
+		);
+		await until(() => socket.sent.some((frame) => frame[0] === NODE_NAME), 'handshake');
+
+		mock.timers.enable({ apis: ['setTimeout'] });
+		socket.emit('message', encode([SEQUENCE_ID_UPDATE, 1000]));
+		socket.emit('message', encode([SEQUENCE_ID_UPDATE, 2000]));
+		await settle();
+		mock.timers.tick(60_000);
+		await settle();
+		assert.strictEqual(socket.closedWith?.code, 1011, 'the first wait timed out');
+
+		const delivered = [];
+		const queue = { send: (event) => delivered.push(event) };
+		const pending = subscriptions.get(database);
+		subscriptions.set(database, queue);
+		pending?.ready(queue);
+		await settle();
+
+		assert.deepStrictEqual(delivered, [], 'a later position would move the resume cursor past the abandoned one');
 	});
 });

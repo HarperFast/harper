@@ -281,6 +281,7 @@ for (const failedRestore of [false, true]) {
 						description: 'Later on B',
 					});
 				else equal(await tableExists(b, 'Later'), false, 'the table the restore removed never reaches B');
+				deepStrictEqual(await fixture(b, { action: 'snapshot' }), expectedOnA, 'no row the restore rolled back');
 
 				const eventsOnA = openEvents(a);
 				const eventsOnB = openEvents(b);

@@ -9303,6 +9303,8 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 			);
 			// 1011 (internal error), no `finish`: same transient-close semantics as an inbound message error,
 			// so the normal retry path reconnects with backoff and re-streams from the durable cursor.
+			// inbound off first: a queued frame applied now would move the cursor past this abandoned one
+			wsClosed = true;
 			close(1011, `No local subscription registered for database ${databaseName}`);
 			return false;
 		}
