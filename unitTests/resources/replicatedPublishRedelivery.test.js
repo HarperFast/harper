@@ -5,7 +5,7 @@ const { waitFor } = require('../waitFor.js');
 const { table } = require('#src/resources/databases');
 const { setMainIsWorker } = require('#src/server/threads/manageThreads');
 const { transaction } = require('#src/resources/transaction');
-const { getIdOfRemoteNode } = require('#src/resources/nodeIdMapping');
+const { getIdOfRemoteNode, getThisNodeId } = require('#src/resources/nodeIdMapping');
 const { setAbortMarkersForTests } = require('#src/resources/transactionLogAbortMarkers');
 const {
 	establishAbortMarkedHistory,
@@ -577,6 +577,13 @@ describe('Re-delivered replicated publishes', function () {
 			assert.equal(Topics.auditStore.abortMarkedHistory.baseline.size, 0);
 			assert.deepEqual(read, [false, true, true, false]);
 			assert.deepEqual(deliveries, ['expiring/6:1', 'expiring/6:1']);
+		});
+
+		it("keeps no applied-key maximum for this node's own id", async () => {
+			const own = getThisNodeId(Topics.auditStore);
+			Topics.auditStore.appliedKeyWords?.delete(own);
+			await apply(originClock(), [{ id: 'expiring/own/1', n: 1 }], own);
+			assert.equal(Topics.auditStore.appliedKeyWords?.has(own) ?? false, false);
 		});
 
 		it('reads no log for publishes above every key this process applied, and once for a late transaction', async () => {

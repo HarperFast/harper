@@ -430,7 +430,14 @@ type LogPosition = { sequence: number; offset: number };
 const NULL_WITH_TIMESTAMP = new Uint8Array(9);
 NULL_WITH_TIMESTAMP[8] = 0xc0; // null
 const sourceWriteTypes = new Set(['put', 'patch', 'delete', 'publish', 'message', 'invalidate', 'relocate']);
-type AppliedOrigin = { nodeId: number; key: number; above: boolean; raised: boolean; next?: AppliedOrigin };
+type AppliedOrigin = {
+	nodeId: number;
+	key: number;
+	peer: boolean;
+	above: boolean;
+	raised: boolean;
+	next?: AppliedOrigin;
+};
 const appliedOriginsByTransaction = new WeakMap<object, AppliedOrigin>();
 const loggedMessagesByTransaction = new WeakMap<
 	object,
@@ -12442,40 +12449,23 @@ export function makeTable(options): TableResourceClass {
 					// recommits the batch its first attempt staged; an earlier process can have logged an unmarked aborted batch,
 					// so without a record to vouch only an entry this process wrote counts.
 					const vouched = existingEntry !== undefined && precedes <= 0;
-					if (
-						committedBy?.sourceApply &&
-						!committedBy.isReplay &&
-						isRocksDB &&
-						abortMarkersEnabled() &&
-						!(retry && write.appendedAuditEntry === true) &&
-						(vouched || evictsRecords() || !audit) &&
-						isMessageLogged(
-							committedBy,
-							(context as any)?.timestamp,
-							id,
-							options?.nodeId,
-							options?.version ?? txnTime,
-							!vouched
-						)
-					) {
-						write.skipped = true;
-						return;
-					}
-					// only a table that can drop records looks a message up without a record, so only its publishes count
-					if (
-						committedBy?.sourceApply &&
-						!committedBy.isReplay &&
-						isRocksDB &&
-						abortMarkersEnabled() &&
-						options?.nodeId != null &&
-						(evictsRecords() || !audit) &&
-						Number.isFinite((context as any)?.timestamp)
-					) {
-						const origin = appliedOrigin(committedBy, options.nodeId, (context as any).timestamp);
-						// a key at or below the maximum cannot move it; this node's own id is never looked up
-						if (origin.above && !origin.raised) {
-							if (options.nodeId !== getThisNodeId(auditStore))
-								raiseAppliedMessageKey(auditStore, options.nodeId, (context as any).timestamp);
+					if (committedBy?.sourceApply && !committedBy.isReplay && isRocksDB && abortMarkersEnabled()) {
+						const originKey = (context as any)?.timestamp;
+						// only a table that can drop records looks a message up without a record, so only its publishes count
+						const origin =
+							(evictsRecords() || !audit) && options?.nodeId != null && Number.isFinite(originKey)
+								? appliedOrigin(committedBy, options.nodeId, originKey)
+								: undefined;
+						if (
+							!(retry && write.appendedAuditEntry === true) &&
+							(vouched || (origin?.peer && !origin.above)) &&
+							isMessageLogged(committedBy, originKey, id, options?.nodeId, options?.version ?? txnTime, !vouched)
+						) {
+							write.skipped = true;
+							return;
+						}
+						if (origin?.above && !origin.raised) {
+							raiseAppliedMessageKey(auditStore, origin.nodeId, originKey);
 							origin.raised = true;
 						}
 					}
@@ -16710,18 +16700,21 @@ export function makeTable(options): TableResourceClass {
 	}
 
 	/**
-	 * The applying transaction's record of an origin transaction: whether its key is above every key the process
-	 * logged a publish at for that origin, settled before its own publishes raise the maximum. One per origin key,
-	 * usually the only one, so later messages match it without allocating.
+	 * The applying transaction's record of an origin transaction: whether it is a peer, and whether its
+	 * key is above every key the process logged a publish at for that origin, settled before its own publishes raise
+	 * the maximum. One per origin key, usually the only one, so later messages match it without allocating.
 	 */
 	function appliedOrigin(applying: DatabaseTransaction, nodeId: number, key: number): AppliedOrigin {
 		const first = appliedOriginsByTransaction.get(applying);
 		for (let origin = first; origin; origin = origin.next)
 			if (origin.key === key && origin.nodeId === nodeId) return origin;
+		// this node's own id is never looked up; a peer's log can be created by the publish itself
+		const peer = nodeId !== getThisNodeId(auditStore);
 		const origin: AppliedOrigin = {
 			nodeId,
 			key,
-			above: !mayHaveLoggedMessage(auditStore, nodeId, key),
+			peer,
+			above: peer && !mayHaveLoggedMessage(auditStore, nodeId, key),
 			raised: false,
 			next: first,
 		};
@@ -16743,9 +16736,9 @@ export function makeTable(options): TableResourceClass {
 	): boolean {
 		if (!Number.isFinite(txnLogKey) || nodeId == null) return false;
 		// an unnamed origin's entries sit in `local` under minted keys, never at its received key
-		if (!auditStore.logById(nodeId) || nodeId === getThisNodeId(auditStore)) return false;
-		if (unvouched && !auditStore.abortMarkedHistory) return false;
-		if (unvouched && appliedOrigin(applying, nodeId, txnLogKey).above) return false;
+		if (!auditStore.logById(nodeId)) return false;
+		// an unvouched caller settled the origin as a peer at or below the applied maximum
+		if (unvouched ? !auditStore.abortMarkedHistory : nodeId === getThisNodeId(auditStore)) return false;
 		const originKey = `${nodeId}:${txnLogKey}`;
 		let byOriginKey = loggedMessagesByTransaction.get(applying);
 		if (!byOriginKey) loggedMessagesByTransaction.set(applying, (byOriginKey = new Map()));
