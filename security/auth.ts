@@ -774,13 +774,13 @@ function updateSession(this: SessionState, updatedSession) {
 		(isLocalPrincipal(actingUser) && updatedSession.user === actingUser.username)
 	)
 		delete updatedSession.user;
+	const storedUser = this.storedSession?.user ?? null;
+	const storedAt = storedUser === null ? undefined : storedSignInTime(this.storedSession);
 	if (updatedSession.user != null)
-		updatedSession.signedInAt = signInTimeOf(this.storedSession, updatedSession, signingIn, request.user);
-	const stored = this.storedSession;
-	// the snapshot later writes date from changes only when this write signs someone in or out
+		updatedSession.signedInAt = signInTimeOf(storedUser, storedAt, updatedSession, signingIn, request.user);
 	const signInChanged =
-		(updatedSession.user ?? null) !== (stored?.user ?? null) ||
-		(updatedSession.user != null && updatedSession.signedInAt !== storedSignInTime(stored));
+		(updatedSession.user ?? null) !== storedUser ||
+		(updatedSession.user != null && updatedSession.signedInAt !== storedAt);
 	const sessions = getSessionTable();
 	let written;
 	if (pendingPrincipal || endingSession || signsOut) {
@@ -849,20 +849,16 @@ const validTime = (time: unknown): number | undefined =>
 /** A session row's sign-in: its `signedInAt`, else (an earlier release's row) its last write. */
 function storedSignInTime(session): number | undefined {
 	if (session == null) return undefined;
-	const writtenAt = typeof session.getUpdatedTime === 'function' ? session.getUpdatedTime() : undefined;
-	return validTime(session.signedInAt) ?? validTime(writtenAt);
+	const signedInAt = validTime(session.signedInAt);
+	if (signedInAt !== undefined) return signedInAt;
+	return typeof session.getUpdatedTime === 'function' ? validTime(session.getUpdatedTime()) : undefined;
 }
 
-/**
- * The `signedInAt` a session write stores. Only a login dates a sign-in by what it supplies; any other write to the same
- * user keeps the stored date, and a new user gets the current time clamped to its record, so no write can date an
- * earlier user's row after a recreated user's record.
- */
-function signInTimeOf(stored, updated, signingIn, requestUser): number {
+/** Only a login dates a sign-in, so no write can date an earlier user's row after a recreated user's record. */
+function signInTimeOf(storedUser, storedAt: number | undefined, updated, signingIn, requestUser): number {
 	const supplied = validTime(updated.signedInAt);
 	if (signingIn && supplied !== undefined) return supplied;
-	const storedAt = stored?.user === updated.user ? storedSignInTime(stored) : undefined;
-	if (storedAt !== undefined) return storedAt;
+	if (storedUser === updated.user && storedAt !== undefined) return storedAt;
 	const actingUser = signingIn ?? requestUser;
 	const created = actingUser?.username === updated.user ? userRecordCreatedTime(actingUser) : undefined;
 	return Math.max(Date.now(), created ?? 0);

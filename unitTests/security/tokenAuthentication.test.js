@@ -1118,6 +1118,18 @@ describe('a token without iat_ms is judged by whole-second iat (harper#1564)', (
 		});
 	});
 
+	it('orders a token with iat_ms by the millisecond within the creation second', async () => {
+		const iat = Math.floor(createdTime / 1000);
+		const sign = (iatMs) =>
+			jwt.sign(
+				{ username: USERNAME, super_user: false, iat, iat_ms: iatMs },
+				{ key: PRIVATE_KEY_VALUE, passphrase: PASSPHRASE_VALUE },
+				{ algorithm: 'RS256', subject: 'operation', expiresIn: '1h' }
+			);
+		await assert.rejects(token_auth.validateOperationToken(sign(createdTime - 1)), { message: 'invalid token' });
+		assert.strictEqual((await token_auth.validateOperationToken(sign(createdTime))).username, USERNAME);
+	});
+
 	it('accepts one issued in the second the record was created', async () => {
 		const user = await token_auth.validateOperationToken(legacyToken(Math.floor(createdTime / 1000)));
 		assert.strictEqual(user.username, USERNAME);
