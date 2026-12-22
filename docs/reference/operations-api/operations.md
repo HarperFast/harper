@@ -372,6 +372,8 @@ All bulk import/export operations are asynchronous and return a job ID. Use [`ge
 
 Exports query results to a local path on the server. Formats: `json` or `csv`.
 
+<VersionBadge type="changed" version="v5.5.0" /> A `Bytes` value is written as `{"$base64": "..."}`, which every write to a `Bytes` attribute decodes. See [Bytes in JSON and CSV](../database/schema.md#bytes-in-json-and-csv).
+
 <VersionBadge type="changed" version="v5.4.0" /> If the query fails partway through a `json` export, the job ends with status `ERROR` and the partial file is removed. Before v5.4.0, the job completed and the file could hold a complete-looking array ending in an `error` element.
 
 ```json
@@ -426,6 +428,8 @@ Ingests CSV from a URL.
 ### `export_to_s3`
 
 Exports query results to an AWS S3 bucket as JSON or CSV.
+
+<VersionBadge type="changed" version="v5.5.0" /> A `Bytes` value is written as `{"$base64": "..."}`. See [Bytes in JSON and CSV](../database/schema.md#bytes-in-json-and-csv).
 
 ```json
 {
@@ -2137,7 +2141,7 @@ Detailed documentation: [Configuration Overview](../configuration/overview.md)
 
 Updates configuration parameters in `harper-config.yaml`. Most changes require a restart (`restart` or `restart_service`) to take effect. See [Set Configuration](../configuration/operations.md#set-configuration) for full-text restart requirements.
 
-Supports `"replicated": true` <VersionBadge version="v5.2.0" /> to apply the same change to all cluster nodes in one call; per-node outcomes are returned in the response's `replicated` array. Only send cluster-appropriate parameters when replicating — node-local parameters (ports, `node.hostname`, file paths, TLS material, `replication.hostname`/`url`/`routes`) would overwrite every peer's local values. To apply the change cluster-wide, follow with `restart_service` using `"replicated": true` (which restarts nodes one at a time); `restart_service` restarts only worker threads, though, so changes to [`threads.v8Flags`](../configuration/options.md#applying-v8-flags), `storage.fullText.query.*`, `storage.fullText.runtime.*`, [`storage.rocks.transactionLogAbortMarkers`](../database/storage-tuning.md#storagerockstransactionlogabortmarkers) or [`storage.rocks.transactionLogWriteIntents`](../database/storage-tuning.md#storagerockstransactionlogwriteintents) take effect only after a `restart` sent to each node in turn (`restart` does not replicate). See [Configuration Operations](../configuration/operations.md#set-configuration) for details.
+Supports `"replicated": true` <VersionBadge version="v5.2.0" /> to apply the same change to all cluster nodes in one call; per-node outcomes are returned in the response's `replicated` array. Only send cluster-appropriate parameters when replicating — node-local parameters (ports, `node.hostname`, file paths, TLS material, `replication.hostname`/`url`/`routes`) would overwrite every peer's local values. To apply the change cluster-wide, follow with `restart_service` using `"replicated": true` (which restarts nodes one at a time); `restart_service` restarts only worker threads, though, so changes to [`threads.v8Flags`](../configuration/options.md#applying-v8-flags), `storage.fullText.query.*`, `storage.fullText.runtime.*`, [`rollbackVersion`](../configuration/options.md#rollbackversion), [`storage.rocks.transactionLogAbortMarkers`](../database/storage-tuning.md#storagerockstransactionlogabortmarkers) or [`storage.rocks.transactionLogWriteIntents`](../database/storage-tuning.md#storagerockstransactionlogwriteintents) take effect only after a `restart` sent to each node in turn (`restart` does not replicate). See [Configuration Operations](../configuration/operations.md#set-configuration) for details.
 
 ```json
 {
@@ -2175,14 +2179,15 @@ Returns the Studio settings written with `set_configuration` (`studio_navigation
 
 Operations for restarting Harper and managing system state.
 
-| Operation            | Description                                       | Role Required |
-| -------------------- | ------------------------------------------------- | ------------- |
-| `restart`            | Restarts the Harper instance                      | super_user    |
-| `restart_service`    | Restarts a specific Harper service                | super_user    |
-| `system_information` | Returns detailed host system metrics              | super_user    |
-| `set_status`         | Sets an application-specific status value         | super_user    |
-| `get_status`         | Returns one status value, or the instance summary | super_user    |
-| `clear_status`       | Removes a status entry                            | super_user    |
+| Operation            | Description                                        | Role Required |
+| -------------------- | -------------------------------------------------- | ------------- |
+| `restart`            | Restarts the Harper instance                       | super_user    |
+| `restart_service`    | Restarts a specific Harper service                 | super_user    |
+| `system_information` | Returns detailed host system metrics               | super_user    |
+| `set_status`         | Sets an application-specific status value          | super_user    |
+| `get_status`         | Returns one status value, or the instance summary  | super_user    |
+| `clear_status`       | Removes a status entry                             | super_user    |
+| `activate_features`  | Removes `rollbackVersion`, turning on what it held | super_user    |
 
 ### `restart`
 
@@ -2264,7 +2269,7 @@ Manage application status values. The status types are fixed — `primary`, `mai
 
 Values are **persisted**, stored in the `hdb_status` table in the `system` database, so they survive a restart. That table is declared `replicate: false`, so a status set on one node stays on that node and does not propagate to peers — which is what makes these values usable as node-local coordination markers.
 
-These are a coordination primitive for your own automation: Harper core stores and returns them but does not change its own behavior based on them, so they are not a substitute for a real health check. A `get_status` call with no `id` additionally returns Harper-derived state, including a `restartRequired` flag that tracks pending component and code restarts (not configuration changes).
+These are a coordination primitive for your own automation: Harper core stores and returns them but does not change its own behavior based on them, so they are not a substitute for a real health check. A `get_status` call with no `id` additionally returns Harper-derived state, including a `restartRequired` flag that tracks pending component and code restarts (not configuration changes) and, from v5.5.0, features that wait for a restart after [`activate_features`](#activate_features) released them.
 
 On Harper Fabric, the `status-check` component answers the load balancer from `get_status {id: 'availability'}`, so that value decides whether a node receives traffic; a component that reads the `hdb_status` record directly does not see a drain from `status.drainOnLoadFailure`. See [Load Balancing and Node Availability](/fabric/load-balancing).
 
@@ -2288,14 +2293,15 @@ With an `id`, it returns that one status record:
 { "operation": "get_status" }
 ```
 
-| Field                     | Description                                                                                                                                                                                                                                                                                                                                         |
-| ------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `systemStatus`            | Every status record: those set with `set_status`, and from v5.5.0 the `clone` record a cloning Harper Pro node keeps about its own progress                                                                                                                                                                                                         |
-| `componentStatus`         | Per-component health, aggregated across threads: `name` plus a `status` of `healthy`, `warning`, `error`, `loading`, or `unknown`. An application reports under its own name, and what it loads under `<application>.<component>`, nesting as packages nest                                                                                         |
-| `componentStatusComplete` | `false` when a worker thread it asks (job workers are not asked; see [Component status](#component-status)) did not answer in time, or the request to the workers failed, so `componentStatus` is missing statuses (v5.5.0)                                                                                                                         |
-| `restartRequired`         | Whether a restart is pending on this node — set by a deploy that did not restart (see [Deploying without a restart](#deploying-without-a-restart)) or by a component install that succeeded after startup stopped waiting for it (v5.3.0; see [`deployment.startupInstallTimeout`](../configuration/options.md#deployment)), and cleared on restart |
-| `middlewareChains`        | The resolved HTTP, upgrade, and WebSocket middleware order (v5.2.0). Present only when the request passes `middleware: true`                                                                                                                                                                                                                        |
-| `components`              | The component statuses as a tree (v5.4.0). Present only when the request passes `components: true`; see [Component tree](#component-tree)                                                                                                                                                                                                           |
+| Field                     | Description                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| ------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `systemStatus`            | Every status record: those set with `set_status`, and from v5.5.0 the `clone` record a cloning Harper Pro node keeps about its own progress                                                                                                                                                                                                                                                                                                                                              |
+| `componentStatus`         | Per-component health, aggregated across threads: `name` plus a `status` of `healthy`, `warning`, `error`, `loading`, or `unknown`. An application reports under its own name, and what it loads under `<application>.<component>`, nesting as packages nest                                                                                                                                                                                                                              |
+| `componentStatusComplete` | `false` when a worker thread it asks (job workers are not asked; see [Component status](#component-status)) did not answer in time, or the request to the workers failed, so `componentStatus` is missing statuses (v5.5.0)                                                                                                                                                                                                                                                              |
+| `restartRequired`         | Whether a restart is pending on this node — set by a deploy that did not restart (see [Deploying without a restart](#deploying-without-a-restart)) or by a component install that succeeded after startup stopped waiting for it (v5.3.0; see [`deployment.startupInstallTimeout`](../configuration/options.md#deployment)), and cleared on restart. Also `true` while a feature in `featureActivation` is `restart-pending` (v5.5.0), which only a restart of the Harper process clears |
+| `featureActivation`       | The running version, the `rollbackVersion` in force (`null` when none, `"invalid"` for a value that is not a version) and each of Harper's version-gated features with its state: `held`, `restart-pending`, `active` or `configured` (v5.5.0). See [Feature Activation](../configuration/upgrades.md#checking-what-is-held)                                                                                                                                                             |
+| `middlewareChains`        | The resolved HTTP, upgrade, and WebSocket middleware order (v5.2.0). Present only when the request passes `middleware: true`                                                                                                                                                                                                                                                                                                                                                             |
+| `components`              | The component statuses as a tree (v5.4.0). Present only when the request passes `components: true`; see [Component tree](#component-tree)                                                                                                                                                                                                                                                                                                                                                |
 
 `restartRequired` is per node: it reports the node that served the request, not the cluster.
 
@@ -2374,6 +2380,43 @@ With `components: true` and no `id`, `get_status` also returns `components`, the
 ```
 
 A node where a key ends has `status`, `message` (the entry's `latestMessage`), `error`, `source`, `lastChecked` and `occurrenceCount`; it has no `abnormalities` or `loadedAt`. A node with keys below it has `children`. The flat `componentStatus` list is returned either way.
+
+### `activate_features`
+
+<VersionBadge version="v5.5.0" />
+
+Removes the [`rollbackVersion`](../configuration/options.md#rollbackversion) setting from this node's configuration file and from the running process, which turns on the features it was holding off since an upgrade. It takes no parameters and acts only on the node that receives it. It needs a `super_user`: a role's `operations` list cannot grant it.
+
+```json
+{ "operation": "activate_features" }
+```
+
+```json
+{
+	"message": "Removed rollbackVersion (5.4) and activated 1 feature(s)",
+	"runningVersion": "5.5.0",
+	"activated": [
+		{
+			"name": "exampleFeature",
+			"version": "5.5",
+			"description": "What the feature does",
+			"restartRequired": true,
+			"enabled": false,
+			"state": "restart-pending"
+		}
+	],
+	"restartRequired": ["exampleFeature"]
+}
+```
+
+| Field             | Description                                                                                                                             |
+| ----------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
+| `message`         | What was done. With no `rollbackVersion` set: `Nothing to activate: rollbackVersion is not set`, and nothing changes                    |
+| `runningVersion`  | The version of this node                                                                                                                |
+| `activated`       | The features this call released, as `get_status` reports them. One with `restartRequired: false` is already on                          |
+| `restartRequired` | The names of the released features that turn on only when the Harper process next starts ([`restart`](#restart), not `restart_service`) |
+
+It answers `409` and changes nothing when `HARPER_SET_CONFIG`, `HARPER_CONFIG` or `HARPER_DEFAULT_CONFIG` sets `rollbackVersion`, since the next start would put the key back: remove it from the variable and restart. It answers `500` and turns nothing on when the configuration file cannot be read or written. See [Feature Activation](../configuration/upgrades.md#feature-activation) for the whole procedure and for what the rollback guarantee covers.
 
 ---
 

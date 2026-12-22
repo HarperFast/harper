@@ -30,7 +30,8 @@ import {
 import { getHdbBasePath } from '../utility/environment/environmentManager.ts';
 import { getConfigPath } from '../config/configUtils.ts';
 import { getBackupDirPath } from '../config/configHelpers.ts';
-import { CONFIG_PARAMS, OPERATIONS_ENUM, PROCESS_NAME_ENV_PROP } from '../utility/hdbTerms.ts';
+import { CONFIG_PARAMS, OPERATIONS_ENUM } from '../utility/hdbTerms.ts';
+import { currentJobId } from '../server/jobs/jobOwnership.ts';
 import { ClientError, ServerError } from '../utility/errors/hdbError.ts';
 import { copyReservations } from '../resources/subscriptionCheckpoint.ts';
 import * as signalling from '../utility/signalling.ts';
@@ -137,7 +138,7 @@ export function getBackupsRoot(): string {
 	return getBackupDirPath(getHdbBasePath());
 }
 
-function getDatabaseName(request: any): string {
+export function getDatabaseName(request: any): string {
 	const databaseName = request.database || request.schema || 'data';
 	validateDatabaseName(databaseName);
 	return databaseName;
@@ -768,17 +769,11 @@ export function readRestoreRequest(request: any, { offline = false, archive = fa
  * unloaded (recovering an interrupted restore) or empty (no table to resolve a root store from —
  * Object.keys skips the DEFINED_TABLES symbol).
  */
-function restoreTargetDir(databaseName: string, targetDatabase: string): string {
+export function restoreTargetDir(databaseName: string, targetDatabase: string): string {
 	const loaded = targetDatabase === databaseName ? getDatabases()[databaseName] : undefined;
 	return loaded != null && Object.keys(loaded).length > 0
 		? requireRocksRootStore(databaseName, OPERATIONS_ENUM.RESTORE_BACKUP).path
 		: resolveDatabasePath(targetDatabase);
-}
-
-/** The id of the job this thread is running, or undefined outside a job worker. */
-function currentJobId(): string | undefined {
-	const processName = process.env[PROCESS_NAME_ENV_PROP];
-	return processName?.startsWith('JOB-') ? processName.slice(4) : undefined;
 }
 
 /**

@@ -1,0 +1,25 @@
+# Fixture for HarperFast/harper#1467: BytesSource is exported and re-imported into each empty target table.
+type BytesSource @table {
+	id: ID @primaryKey
+	data: Bytes
+	note: String
+}
+type BytesTarget @table {
+	id: ID @primaryKey
+	data: Bytes
+	note: String
+}
+type BytesCsvTarget @table {
+	id: ID @primaryKey
+	data: Bytes
+	note: String
+}
+type BytesInlineTarget @table {
+	id: ID @primaryKey
+	data: Bytes
+	note: String
+}
+type BytesBadTarget @table {
+	id: ID @primaryKey
+	data: Bytes
+}

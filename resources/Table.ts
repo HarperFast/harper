@@ -1626,6 +1626,7 @@ interface TableResourceClass {
 	_authorizeRelatedSelection(property: any, user: User, checkPermission: any, context: Context): any;
 	_authorizeSelectedRelationships(select: any[], user: User): any[];
 	_referencesRelationship(target: RequestTarget): boolean;
+	_readableAttributes(user: User): ReadonlySet<string> | null | undefined;
 	_readableInFull(user: User, target?: RequestTarget): boolean;
 	_inReadAdmission<T>(authorize: () => T): T;
 	_proveReadableInFull(): any;
@@ -2789,6 +2790,7 @@ export function makeTable(options): TableResourceClass {
 	let hasRelationships = false;
 	// a stored table permission (stable per role record version) -> that permission with the primary key's implicit grant
 	let primaryKeyGranted = new WeakMap<object, any>();
+	let readableAttributeSets = new WeakMap<object, ReadonlySet<string>>();
 	let declaredAttributeNames: Set<string>;
 	let deferComputedIndexRepair = false;
 	// The resolver each declared function `from` installed, with its source hash (databases.ts); an attribute,
@@ -3504,6 +3506,33 @@ export function makeTable(options): TableResourceClass {
 		}
 		static _referencesRelationship(target: RequestTarget): boolean {
 			return hasRelationships && someRelationshipPath(target, undefined, false);
+		}
+		/**
+		 * The stored attributes the role may read here: undefined when attribute permissions do not narrow its read, null
+		 * when it has no read on the table.
+		 */
+		static _readableAttributes(user: User): ReadonlySet<string> | null | undefined {
+			const tablePermission = user?.role?.permission ? getTablePermissions(user) : undefined;
+			if (!tablePermission?.read) return null;
+			if (!(tablePermission.attribute_permissions?.length > 0)) return undefined;
+			let readable = readableAttributeSets.get(tablePermission);
+			if (!readable) {
+				// what a delivery can carry: a custom-indexed (HNSW) attribute is stored, though it has a property resolver
+				// and the default select omits it; a resolved attribute is a prototype getter, a full-text field query-only,
+				// and a sealed table stores no undeclared one
+				const resolved = primaryStore.encoder.resolvedAttributeNames;
+				const stored = new Set<string>();
+				for (const { attribute_name: name, read } of tablePermission.attribute_permissions)
+					if (
+						read &&
+						!resolved?.has(name) &&
+						!fullTextFieldNames?.has(name) &&
+						(!sealed || declaredAttributeNames.has(name))
+					)
+						stored.add(name);
+				readableAttributeSets.set(tablePermission, (readable = stored));
+			}
+			return readable;
 		}
 		static _authorizeRelatedSelection(property: any, user: User, checkPermission: any, context: Context): any {
 			const relatedTable = propertyResolvers[property?.name || property]?.definition?.tableClass;
@@ -12827,6 +12856,8 @@ export function makeTable(options): TableResourceClass {
 							case 'Bytes':
 								if (!(value instanceof Uint8Array)) {
 									if (typeof value === 'string') return Buffer.from(value);
+									const decoded = decodeBytesObject(value);
+									if (decoded) return decoded;
 									addError(
 										name,
 										'type',
@@ -13234,6 +13265,7 @@ export function makeTable(options): TableResourceClass {
 			// class-construction snapshot would otherwise go stale.
 			declaredAttributeNames = new Set((this.attributes as any[]).map((attribute) => attribute.name));
 			primaryKeyGranted = new WeakMap();
+			readableAttributeSets = new WeakMap();
 			// Declarations are refused before they are saved; here a descriptor an earlier build
 			// accepted must still load, so a violation is logged and the table keeps working.
 			try {
@@ -16809,7 +16841,7 @@ export function makeTable(options): TableResourceClass {
 		let thisNodeId: number;
 		try {
 			thisNodeId = getThisNodeId(auditStore);
-			inheritedTimestamp = context?.timestamp || context?.transaction?.timestamp;
+			inheritedTimestamp = context?.timestamp || (isRocksDB ? undefined : context?.transaction?.timestamp);
 			fillKey = writeKeyId(id);
 			sourceTimestamp = inheritedTimestamp;
 			if (!sourceTimestamp) {
@@ -16932,7 +16964,7 @@ export function makeTable(options): TableResourceClass {
 			let removedRecordWithBlobs;
 			const commitPromise = transaction(sourceContext, async (_txn) => {
 				const start = performance.now();
-				let updatedRecord, createdTimeToAssign, sourceVersion;
+				let updatedRecord, createdTimeToAssign, sourceVersion, uncappedAtPin: number;
 				let reusedCachedRecord = false;
 				let hasChanges, invalidated;
 				try {
@@ -17061,7 +17093,16 @@ export function makeTable(options): TableResourceClass {
 					const requesterPin = pinnedClock(requesterLink);
 					if (requesterPin > 0) {
 						const cap = timestampBelow(requesterPin);
-						if (sourceVersion > cap && !(existingVersion >= cap)) sourceVersion = cap;
+						if (sourceVersion > cap && !(existingVersion >= cap)) {
+							let committedVersion: number | undefined;
+							try {
+								committedVersion = committedEntry(id)?.version;
+							} catch (error) {
+								logger.debug?.(`Capping a source fill in ${tableName}: the committed version could not be read`, error);
+							}
+							if (committedVersion > requesterPin) uncappedAtPin = requesterPin;
+							else sourceVersion = cap;
+						}
 					}
 					resolved = true;
 					const resolvedVersion =
@@ -17173,6 +17214,9 @@ export function makeTable(options): TableResourceClass {
 							// The source wrote this key through its context: that write is ahead of the fill in this
 							// transaction, and LMDB's optimistic path reads existingEntry as committed, which cannot show it.
 							(!isRocksDB && followsAppliedWrite(sourceWrite)) ||
+							// An uncapped fill is stored only over a record above its requester's pin, or it would outrank
+							// that requester's own write; the record seen at resolve can be gone by now.
+							(uncappedAtPin && !(racedVersion > uncappedAtPin)) ||
 							(racedVersion !== existingVersion &&
 								// Revalidations retain exact-CAS semantics; first fills use deterministic ordering.
 								(existingVersion != null || !updatedRecord || !replacesRacedRecord))
@@ -18825,6 +18869,89 @@ export function coerceType(value: any, attribute: any, name?: string): any {
 		error.statusCode = 400;
 		throw error;
 	}
+}
+const BASE64_CHARACTERS = /^[A-Za-z0-9+/]*$/;
+/**
+ * The bytes of a JSON form of a Bytes value, or undefined if the value is not one. The forms are what export writes,
+ * `{"$base64": "..."}`, and the two a Buffer or Uint8Array serialized to before that:
+ * `{"type":"Buffer","data":[...]}` and `{"0": 65, "1": 66, ...}`. A string is not decoded here: it is the UTF-8 text of the bytes.
+ */
+function decodeBytesObject(value: any): Buffer | undefined {
+	if (!value || typeof value !== 'object') return;
+	const prototype = Object.getPrototypeOf(value);
+	if (prototype !== Object.prototype && prototype !== null) return;
+	const keys = Object.keys(value);
+	if (keys.length === 1 && keys[0] === '$base64') return decodeBase64(value.$base64);
+	let numbers = value;
+	let length = keys.length;
+	if (length === 2 && value.type === 'Buffer' && Array.isArray(value.data)) {
+		numbers = value.data;
+		length = numbers.length;
+	}
+	// a sparse array is caught at its ends before it can size an allocation
+	if (length > 0 && !(isOwnByte(numbers, 0) && isOwnByte(numbers, length - 1))) return;
+	// n keys that are all 0..n-1; each value is read once, so the bytes are the ones that were checked
+	const bytes = Buffer.allocUnsafe(length);
+	for (let i = 0; i < length; i++) {
+		if (!Object.prototype.propertyIsEnumerable.call(numbers, i)) return;
+		const byte = numbers[i];
+		if (!isByte(byte)) return;
+		bytes[i] = byte;
+	}
+	return bytes;
+}
+function isOwnByte(numbers: any, index: number) {
+	return Object.prototype.propertyIsEnumerable.call(numbers, index) && isByte(numbers[index]);
+}
+/**
+ * The value of a CSV cell for a Bytes attribute: an exported cell (a JSON form of Bytes, or a JSON array of them for an
+ * array of Bytes) is decoded, any other text stays text. A cell that is meant as a form but malformed throws, so the load
+ * fails before it writes a row.
+ */
+export function decodeBytesCell(value: any, attribute: any): any {
+	if (typeof value !== 'string') return value;
+	const text = value.trim();
+	const elementCell = attribute.type === 'array' && attribute.elements?.type === 'Bytes';
+	if (elementCell ? !(text.startsWith('[') && text.endsWith(']')) : !(text.startsWith('{') && text.endsWith('}')))
+		return value;
+	let parsed;
+	try {
+		parsed = JSON.parse(text);
+	} catch {
+		return value;
+	}
+	const decodeForm = (form: any) => {
+		if (form == null && attribute.elements?.nullable === false)
+			throw new ClientError(`Property ${attribute.name} does not allow null elements`);
+		if (form == null) return form;
+		// as a Bytes write stores text, and out of reach of the file loader's JSON autocast
+		if (typeof form === 'string') return Buffer.from(form);
+		const decoded = decodeBytesObject(form);
+		if (!decoded) throw new ClientError(`Invalid Bytes value ${stringify(form)} in attribute ${attribute.name}`);
+		return decoded;
+	};
+	if (elementCell) return Array.isArray(parsed) ? parsed.map(decodeForm) : value;
+	// an object that is none of the forms is ordinary text
+	return isBytesForm(parsed) ? decodeForm(parsed) : value;
+}
+function isBytesForm(value: any) {
+	return (
+		Object.hasOwn(value, '$base64') ||
+		(value.type === 'Buffer' && 'data' in value) ||
+		Object.hasOwn(value, '0') ||
+		Object.keys(value).length === 0
+	);
+}
+// a scan rather than a regex over the groups, which overflows the stack on a multi-megabyte value
+function decodeBase64(text: any): Buffer | undefined {
+	if (typeof text !== 'string') return;
+	const padding = text.endsWith('==') ? 2 : text.endsWith('=') ? 1 : 0;
+	if (padding ? text.length % 4 !== 0 : text.length % 4 === 1) return;
+	if (!BASE64_CHARACTERS.test(padding ? text.slice(0, -padding) : text)) return;
+	return Buffer.from(text, 'base64');
+}
+function isByte(value: any): boolean {
+	return Number.isInteger(value) && value >= 0 && value <= 255;
 }
 // This is a simple function to throw on NaNs that can come out of parseInt, parseFloat, etc.
 function rejectNaN(value: number) {

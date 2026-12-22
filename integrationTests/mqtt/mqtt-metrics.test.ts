@@ -1,6 +1,6 @@
 /**
- * MQTT refusal reasons and delivery-health analytics (harper#5206, harper#5207), read back from
- * `system.hdb_raw_analytics` on a running Harper: a client with an untrusted certificate, a wrong
+ * MQTT refusal reasons and delivery-health analytics (harper#5206, harper#5207), read back with
+ * `get_analytics` from a running Harper that aggregates every second: a client with an untrusted certificate, a wrong
  * password and an `authorizeClient` denial each count once under their own `mqtt-refused` reason; a
  * client that stops sending is disconnected as `keepalive-timeout`; a worker restart counts each live
  * connection as a `shutdown` disconnect; a consumer that stops reading raises `mqtt-backpressure` and
@@ -35,6 +35,7 @@ import {
 
 const FIXTURE_PATH = resolve(import.meta.dirname, 'mqtt-metrics');
 const MQTTS_PORT = 8883;
+const AGGREGATE_PERIOD_SECONDS = 1;
 // the skip every sibling MQTT suite carries
 const skipSuite = process.env.HARPER_RUNTIME === 'bun' || process.platform === 'win32';
 
@@ -93,6 +94,7 @@ suite('MQTT refusal and delivery-health analytics', { skip: skipSuite }, (ctx: C
 				// No securePort: the harness binds it on this node's own address. A bare port binds every interface,
 				// where it answers other suites' nodes' addresses on 8883 too, and the harness refuses to start them.
 				mqtt: { network: { mtls: { user: 'CN', required: true } } },
+				analytics: { aggregatePeriod: AGGREGATE_PERIOD_SECONDS },
 				tls: { certificateAuthority: caPath },
 				authentication: { authorizeLocal: false },
 			},
@@ -114,35 +116,38 @@ suite('MQTT refusal and delivery-health analytics', { skip: skipSuite }, (ctx: C
 		await rm(certsPath, { recursive: true, force: true, maxRetries: 3 });
 	});
 
-	async function rowsSince(since: number): Promise<any[]> {
-		const response = await client
-			.req()
-			.send({
-				operation: 'search_by_conditions',
-				database: 'system',
-				table: 'hdb_raw_analytics',
-				conditions: [{ search_attribute: 'id', search_type: 'between', search_value: [since, Date.now() + 60_000] }],
-			})
-			.expect(200);
+	/** The aggregate rows of `metric` stored at or after `since` (ms since epoch); each holds one period's reports. */
+	async function rowsSince(since: number, metric: string): Promise<any[]> {
+		const response = await client.req().send({ operation: 'get_analytics', metric, start_time: since }).expect(200);
 		return response.body;
-	}
-	/** Every metric entry the workers reported at or after `since` (ms since epoch). */
-	async function reportedSince(since: number): Promise<any[]> {
-		return (await rowsSince(since)).flatMap((row: any) => row.metrics ?? []);
 	}
 	async function counted(since: number, metric: string, path?: string, method?: string): Promise<number> {
 		let total = 0;
-		for (const entry of await reportedSince(since))
-			if (entry.metric === metric && entry.path === path && entry.method === method) total += entry.count;
+		for (const row of await rowsSince(since, metric))
+			if (row.path === path && row.method === method) total += row.count;
 		return total;
 	}
-	/** Waits for the count to reach `expected`, then for a report a full period later, so a late duplicate would be seen. */
+	/**
+	 * A time from which aggregate rows hold only later activity. A row is stored at its cycle, after what it counts,
+	 * and a cycle takes one period, so this waits for more cycles than periods can be waiting here.
+	 */
+	async function quietSince(): Promise<number> {
+		const reported = Date.now() + 2_000 * AGGREGATE_PERIOD_SECONDS;
+		ok(
+			await waitFor(async () => (await rowsSince(reported, 'resource-usage')).length >= 3),
+			'no aggregation cycles took the earlier activity'
+		);
+		return Date.now();
+	}
+	/** Waits for the count to reach `expected`, then for a period aggregated wholly after that, so a late duplicate would be seen. */
 	async function assertCount(since: number, expected: number, metric: string, path?: string, method?: string) {
 		await waitFor(async () => (await counted(since, metric, path, method)) >= expected);
 		const reachedAt = Date.now();
 		ok(
-			await waitFor(async () => (await rowsSince(reachedAt + 1_100)).length > 0),
-			'no analytics report after the count was reached'
+			await waitFor(
+				async () => (await rowsSince(reachedAt + 2_000 * AGGREGATE_PERIOD_SECONDS, 'resource-usage')).length > 0
+			),
+			'no aggregation cycle after the count was reached'
 		);
 		strictEqual(await counted(since, metric, path, method), expected, `${metric} ${path ?? ''} ${method ?? ''}`);
 	}
@@ -214,7 +219,7 @@ suite('MQTT refusal and delivery-health analytics', { skip: skipSuite }, (ctx: C
 	});
 
 	test('each refused connection counts once under its own reason', async () => {
-		const since = Date.now();
+		const since = await quietSince();
 		await refused({ ...untrusted });
 		const wrongPassword = await refused({ username: ctx.harper.admin.username, password: 'wrong password' });
 		strictEqual(wrongPassword.code, 0x86);
@@ -231,7 +236,7 @@ suite('MQTT refusal and delivery-health analytics', { skip: skipSuite }, (ctx: C
 	});
 
 	test('a client that stops sending is disconnected as a keepalive timeout', async () => {
-		const since = Date.now();
+		const since = await quietSince();
 		const quiet = await rawConnect('quiet', { keepalive: 1 });
 		ok(await waitFor(() => quiet.closed, 6_000), 'the server kept a client that sent nothing past 1.5 keepalives');
 		await assertCount(since, 1, 'mqtt-disconnect', 'keepalive-timeout');
@@ -239,7 +244,7 @@ suite('MQTT refusal and delivery-health analytics', { skip: skipSuite }, (ctx: C
 	});
 
 	test('a consumer that stops reading raises the backpressure count and the backlog gauge', async () => {
-		const since = Date.now();
+		const since = await quietSince();
 		const slow = await rawConnect('slow-consumer', { clean: false });
 		slow.socket.write(
 			mqttPacket.generate({ cmd: 'subscribe', messageId: 1, subscriptions: [{ topic: 'MetricsFeed/big', qos: 1 }] })
@@ -261,9 +266,7 @@ suite('MQTT refusal and delivery-health analytics', { skip: skipSuite }, (ctx: C
 		ok(await waitFor(async () => (await counted(since, 'mqtt-backpressure')) > 0), 'no delivery found the socket full');
 		ok(
 			await waitFor(async () =>
-				(await reportedSince(since)).some(
-					(entry) => entry.metric === 'mqtt-backlog' && (entry.unacknowledged > 0 || entry.waitingOnDrain > 0)
-				)
+				(await rowsSince(since, 'mqtt-backlog')).some((row) => row.unacknowledged > 0 || row.waitingOnDrain > 0)
 			),
 			'the backlog gauge never rose'
 		);
@@ -272,7 +275,7 @@ suite('MQTT refusal and delivery-health analytics', { skip: skipSuite }, (ctx: C
 
 	test('a worker restart counts each live connection as a shutdown disconnect', async () => {
 		await closeAll();
-		const since = Date.now();
+		const since = await quietSince();
 		await rawConnect('shutdown-a');
 		await rawConnect('shutdown-b');
 		await client.req().send({ operation: 'restart_service', service: 'http_workers' }).expect(200);

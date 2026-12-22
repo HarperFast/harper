@@ -2,7 +2,7 @@
 
 Backup and restore, version gating, system-table bootstrap, storage migration and the legacy SQL executor.
 
-**Read this when:** touching `rocksdbBackup.ts`, `restoreMarker.ts`, `blobBackup.ts`, `restoreArchive.ts`, `archiveStaging.ts`, `restorePull.ts`, `archiveSources/`, `hdbInfoController.ts`, `bin/copyDb.ts`, `json/systemSchema.json` or `SQLSearch.ts`.
+**Read this when:** touching `rocksdbBackup.ts`, `restoreMarker.ts`, `blobBackup.ts`, `restoreArchive.ts`, `archiveStaging.ts`, `restorePull.ts`, `archiveSources/`, `hdbInfoController.ts`, `upgrade/featureActivation.ts`, `bin/copyDb.ts`, `json/systemSchema.json` or `SQLSearch.ts`.
 
 Index of every design note: [DESIGN.md](../DESIGN.md).
 
@@ -15,6 +15,14 @@ Index of every design note: [DESIGN.md](../DESIGN.md).
 - `CONFIRM_DOWNGRADE` (env var or `--CONFIRM_DOWNGRADE`; argv wins, `assignCMDENVVariables`) answers non-interactively. With no override and no TTY the prompt throws rather than blocking (#2046). `upgradeCertsPrompt()` has the same guard, honoring `GENERATE_CERTS` first. Upgrades never prompt (`bin/upgrade.ts`).
 - Enforced by `integrationTests/upgrade/minor-downgrade.test.ts` against each release in `HARPER_PREVIOUS_MINOR_PATH`. Known exception (#3102): a table created on 5.3.0+ reads as empty on 5.2.x, and rows 5.2.x writes to it vanish on re-upgrade. Before a downgrade from 5.5, [drain replicas](../docs/reference/database/schema.md#replicaexpiration-and-replicarefreshfraction) on each node. Older builds misread the deadline field in their row headers.
 - A suite that sets the override through `process.argv` leaks it to later files in the same mocha process; save and restore it (`unitTests/dataLayer/hdbInfoController.test.js`).
+
+### `rollbackVersion` holds one-way features off (`upgrade/featureActivation.ts`)
+
+A feature the previous minor cannot read registers with `registerGatedFeature`: off by default while `rollbackVersion` names an earlier version, until `activate_features` (restart-bound: the next start). Symbol comments state the rules, except:
+
+- A feature tolerates being off over its own data: the key or a `false` can arrive later.
+- Per node: a replicated format must not register until senders write for the lowest peer's `rollbackVersion`.
+- Each minor, re-pin `integrationTests/upgrade/previous-minor` and its `integration-tests.yml` step.
 
 ## Opening a source LMDB DBI for migration must thread through `compression`
 
@@ -242,8 +250,10 @@ database directory and next to each blob root), and installed by rename (harper#
   roots, so replay and `assessBlobReferences` never touch the live ones, and every opened store is read
   to its end, since the blob assessment reads only primary stores and a block is checksummed only when
   read; a column family no table opens is opened by name and read too. The swap renames only a `proven`
-  record's parts, after rechecking each destination against current configuration; the check after it
-  opens the generation and compares the stamped generation, and is not a second proof.
+  record's parts, after rechecking each destination against current configuration. The check after it
+  is not a second proof: `assertStagedSwapInstalled` stats every recorded part, independently of the
+  swap's loop, and fails unless each destination is the recorded directory (the receipt's
+  `installed_parts`); then the engine's stamped generation is compared.
 - **The swap table is decided from the disk.** Per part, whether the staged directory, the destination
   and `previous/` exist, and whether the destination is the staged directory's recorded inode, decide
   the action (`partAction`); a retry after any crash, on any route, runs the same table, and every
@@ -261,8 +271,14 @@ database directory and next to each blob root), and installed by rename (harper#
 - **The blob id counter never falls below a restored reference.** `getNextFileId` seeds from the
   files in the roots, so a proof raises the `blob-file-id-floor` audit metadata to the highest id
   its records reference (`raiseBlobFileIdFloor`), and the seed takes the higher of the two.
-- **Staging is owned by its receipt.** Until a receipt names an area, only its creator removes it (the
-  upload handler, or the job that fails before the claim). After, only settle, cancel and the startup
+- **Staging is owned by its receipt.** Until a receipt names an area, it is owned by its extraction (the
+  lock), then by its job row: the extraction lock is released only after the row names the area
+  (`stageArchive`'s `handOff`; a pull records its id on its own row), so an online stage refuses a second
+  archive of the database while such a row is unfinished (`assertNoRestoreQueued`). An owner that dies is
+  cleaned up on main: an exited thread's held extraction (`releaseExtractionOfExitedThread`) withdraws a
+  row no worker was started for, so a late `START_JOB` is dropped (`withdrawUnstartedJob`), and a dead job
+  worker's staging is removed before its row is settled (`settleAbandonedJob`), so the row refuses a retry
+  meanwhile; a row refuses only while the area it names exists. After, only settle, cancel and the startup
   sweep do; a new restore over a non-terminal staged receipt is refused naming `resume`/`cancel`, so a
   successor never removes one. Nor does a resume: failing with nothing replaced, it keeps the receipt it
   resumed (`abandonOrRelease`), where a first attempt releases its own claim; with no marker that lasts
@@ -283,9 +299,13 @@ database directory and next to each blob root), and installed by rename (harper#
   A record or charge that cannot be read is not one that charges nothing: it stays until its own
   time says it is too old to matter, and until then an admission that meets it is refused with 503. A charge is the payload written under the quota's root (`quota_bytes`, counted even with no fresh report, which a later one can predate), with nothing taken off for the generation it replaced. A file linked into place whole, not
   an flock: a deploy's worker restarts would strand an flock taken on an HTTP worker. A stale lock is
-  taken over only under a
-  reclaim marker named for its owner. Whoever finds a lock abandoned removes all its parts or none, by
-  whether a receipt names the engine area; the main thread does so when the holding thread exits.
+  taken over by replacing it, under an OS lock held only across synchronous code, with the contender's
+  own, which lists the stale owner's areas as `abandoned` until they are removed (`takeOverStaleLock`), so a
+  contender that dies strands no marker; a worker terminated inside that synchronous section leaves the OS
+  lock held, refusing takeovers until restart. Startup removes a lock only if it still names the owner it
+  read, under the same OS lock. Whoever finds a lock abandoned removes each extraction's
+  parts all or none, by whether a receipt names its engine area; the main thread does so when the holding
+  thread exits.
 
 ### Pulled archives: Harper writes a source's credentials to no durable record (`dataLayer/restorePull.ts`)
 

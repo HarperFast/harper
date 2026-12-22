@@ -13,6 +13,11 @@
 			"type": "string",
 			"description": "Path to the folder containing local component files. Default: <ROOTPATH>/components"
 		},
+		"rollbackVersion": {
+			"type": ["string", "null"],
+			"pattern": "^(?!0+\\.)\\d{1,4}\\.\\d{1,4}(\\.\\d+([-+][0-9A-Za-z.+-]+)?)?$",
+			"description": "The major.minor version this node must stay able to roll back to, as a quoted string such as '5.4' (unquoted, 5.10 is the number 5.1). While set, version-gated features that arrive in a later version stay off unless their own setting turns them on. Read when the Harper process starts; removed by the activate_features operation. A value that is not a version holds every gated feature off. Default: unset, every feature on"
+		},
 		"status": {
 			"type": "object",
 			"description": "Runtime status monitoring. Health-check changes take effect on restart.",
@@ -1285,11 +1290,31 @@
 				},
 				"aggregatePeriod": {
 					"type": "number",
-					"description": "Seconds between aggregation of raw analytics. Default: 60"
+					"description": "Seconds in one analytics aggregation period. 0 records no aggregate analytics. Default: 60"
 				},
 				"replicate": {
 					"type": "boolean",
-					"description": "Replicate aggregated analytics across cluster. Default: false"
+					"description": "Replicate aggregated analytics across cluster. While true, analytics.history stays off. Restart Harper after changing it. Default: false"
+				},
+				"history": {
+					"type": "boolean",
+					"description": "Keep analytics history in the node's own tiered store, in place of new hdb_analytics rows, and answer get_analytics, list_metrics and describe_metric from it. Inactive while replicate is true. Restart Harper after changing it. Default: on, or off while rollbackVersion names a version before 5.5"
+				},
+				"historyTiers": {
+					"type": "array",
+					"maxItems": 3,
+					"description": "Retention of the three history tiers and the bucket length of tiers 2 and 3. Tier 1 holds one entry per aggregation period. Read when the store opens, so a change takes effect at the next restart. Default: [{ retention: 48h }, { period: 600, retention: 30d }, { period: 3600, retention: 365d }]",
+					"items": {
+						"type": "object",
+						"additionalProperties": false,
+						"properties": {
+							"period": { "type": "integer", "minimum": 1, "description": "Bucket length in seconds (tiers 2 and 3)" },
+							"retention": {
+								"type": ["string", "number"],
+								"description": "How long the tier keeps entries: a duration such as '30d', or seconds"
+							}
+						}
+					}
 				},
 				"storageInterval": {
 					"type": "number",
@@ -1298,12 +1323,12 @@
 				"rawRetentionMs": {
 					"type": "number",
 					"minimum": 0,
-					"description": "Milliseconds to retain raw (pre-aggregation) analytics. Clamped to at least aggregatePeriod to prevent data loss. Default: 3600000 (1 hour)"
+					"description": "Ignored since 5.5: per-thread reports are aggregated in memory and no longer stored. Accepted so an existing configuration still loads."
 				},
 				"aggregateRetentionMs": {
 					"type": "number",
 					"minimum": 0,
-					"description": "Milliseconds to retain aggregated analytics. 0 disables cleanup (keep forever). Default: 31536000000 (1 year)"
+					"description": "Milliseconds to retain rows in the hdb_analytics table. 0 disables cleanup (keep forever). Does not apply to analytics history, which keeps each tier for its own retention (analytics.historyTiers). Default: 31536000000 (1 year)"
 				},
 				"logging": { "$ref": "#/definitions/loggerConfig" }
 			}

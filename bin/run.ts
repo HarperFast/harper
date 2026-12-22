@@ -41,6 +41,7 @@ import { PACKAGE_ROOT } from '../utility/packageUtils.js';
 import { enableCompileCache } from '../server/threads/compileCache.ts';
 // Its imports register onStartup callbacks that runStartup() below must find already registered.
 import '../server/itc/serverHandlers.ts';
+import { logRollbackHold } from '../upgrade/featureActivation.ts';
 
 let pmUtils;
 let cmdArgs;
@@ -271,6 +272,7 @@ async function main(calledByInstall = false) {
 		const isScripted = process.env.IS_SCRIPTED_SERVICE && !cmdArgs.service;
 
 		await startHTTPThreads(configuredHttpThreadCount());
+		logRollbackHold();
 		// after main settled interrupted deploys and every pool worker reported what it loaded
 		import('../components/operations.ts').then(
 			({ retryPendingBranchRemovals }) => retryPendingBranchRemovals(),
@@ -417,7 +419,7 @@ function startupLog(portResolutions: any) {
 	let components = [];
 	const configObj = configUtils.getConfigObj();
 	for (const cfg in configObj) {
-		if (configObj[cfg].package) components.push(cfg);
+		if (configObj[cfg]?.package) components.push(cfg);
 	}
 
 	// portResolutions is a Map of port to protocol name and component name built in threadServer.js

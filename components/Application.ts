@@ -8,7 +8,12 @@ import {
 	isUnsupportedSyncError as isUnsupportedSync,
 } from '../config/configUtils.ts';
 export { getEnvBuiltInComponents };
-import { CONFIG_PARAMS, MAX_SET_TIMEOUT_MS, SSH_KEY_DIR_NAME } from '../utility/hdbTerms.ts';
+import {
+	CONFIG_PARAMS,
+	MAX_SET_TIMEOUT_MS,
+	ROLLBACK_VERSION_CONFIG_KEY,
+	SSH_KEY_DIR_NAME,
+} from '../utility/hdbTerms.ts';
 import {
 	applyRootConfigEffect,
 	assertRootConfigEffectPublishable,
@@ -5613,6 +5618,8 @@ export async function installApplications() {
 	}
 
 	for (const [name, applicationConfig] of Object.entries(config)) {
+		// The whole entry is the setting, so a map there is a malformed one and never an application.
+		if (name === ROLLBACK_VERSION_CONFIG_KEY) continue;
 		// Pre-validation check if the configuration is actually for an application
 		// Don't want to throw an error here as the config may contain non-application entries
 		if (typeof applicationConfig !== 'object' || applicationConfig === null || !('package' in applicationConfig)) {
