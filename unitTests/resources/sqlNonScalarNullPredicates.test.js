@@ -67,12 +67,6 @@ const SCALAR_CASES = [
 
 const sorted = (ids) => [...ids].sort();
 
-// On a String-typed column, coerceType keeps 'true' as a string (unlike Any's autoCast), so boolean `flag` stays in NOT IN ('true', 'x') on the new engine, whereas legacy excludes `flag`
-const STRING_MIXED_CASES = MIXED_CASES.map((entry) =>
-	entry[0] === `val NOT IN ('true', 'x')`
-		? [`val NOT IN ('true', 'x')`, without(NOT_NULL, 'text', 'oneTextArray'), ['oneTextArray'], ['flag']]
-		: entry
-);
 const SCALAR_DB = 'sqlNonScalarNullScalar';
 
 describe('SQL null and negation predicates on an indexed column that can hold arrays and objects', function () {
@@ -450,7 +444,7 @@ describe('SQL null and negation predicates on an indexed column that can hold ar
 						),
 						NOT_NULL
 					);
-					for (const [predicate, expected, legacyOnly, newOnly = []] of STRING_MIXED_CASES) {
+					for (const [predicate, expected, legacyOnly, newOnly = []] of MIXED_CASES) {
 						const legacyExpected = sorted([...without(expected, ...newOnly), ...legacyOnly]);
 						assert.deepStrictEqual(await selected(Table, `grp = 'g' AND ${predicate}`, engine), expected, predicate);
 						assert.deepStrictEqual(
@@ -558,7 +552,7 @@ describe('SQL null and negation predicates on an indexed column that can hold ar
 						),
 						NOT_NULL
 					);
-					for (const [predicate, expected, legacyOnly, newOnly = []] of STRING_MIXED_CASES) {
+					for (const [predicate, expected, legacyOnly, newOnly = []] of MIXED_CASES) {
 						const legacyExpected = sorted([...without(expected, ...newOnly), ...legacyOnly]);
 						assert.deepStrictEqual(await selected(Table, `grp = 'g' AND ${predicate}`, engine), expected, predicate);
 						assert.deepStrictEqual(
