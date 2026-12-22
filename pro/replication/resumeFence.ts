@@ -158,5 +158,5 @@ export function answerResumeBarrier(
 	}
 }
 
-// Registered at load rather than in startOnMainThread, so a barrier is never queued and replayed without its port.
+// At load: a barrier replayed from the queue arrives without its port and gets no reply.
 if (isMainThread) onMessageByType(RESUME_BARRIER_MESSAGE, answerResumeBarrier);

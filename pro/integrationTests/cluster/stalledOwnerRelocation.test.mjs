@@ -242,7 +242,6 @@ suite('Stalled-owner subscription relocation (harper#4923)', { timeout: 450_000 
 			CONNECT_TIMEOUT_MS,
 			'replication to keep flowing on the new owner after the stalled worker resumes'
 		);
-		// The resumed owner holds its shared-buffer writes until its retirement has run (resumeFence.ts).
 		await waitForCondition(async () => (await readLog(subscriber)).includes('Replication worker resumed after'), {
 			timeoutMs: CONNECT_TIMEOUT_MS,
 			pollMs: POLL_MS,

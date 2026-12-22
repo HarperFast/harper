@@ -466,12 +466,11 @@ export function readConnectionTruth(
 // otherwise stamp these slots for a link the truth is not about, masking a dead subscription (the
 // reconcile up-corrects it to connected) or spuriously downing a healthy one. Only the connection that
 // owns the subscription may write them, checked inline below through `ownsSubscriptionTruth`, which reads
-// `connection?.nodeSubscriptions !== undefined`: it's the reliable marker, set by subscribe() and never set on a retrieval connection (it only
-// connect()s) or an inbound connection (no options.connection at all). It is cleared in exactly one place —
-// releaseSharedStatusOnUnsubscribe, when the peer leaves the cluster — which is how a departing session is
-// stopped from writing to a buffer a re-added membership will resolve, and the retirement of a stalled owner.
-// It also holds the writes of a worker just resumed from a stall until that retirement can have run
-// (resumeFence.ts, harper#5328 item 1). Checked at write time, not via the open-time `isSubscriptionConnection` snapshot, so it holds
+// `connection?.nodeSubscriptions !== undefined`: it's the reliable marker, set by subscribe() and never set on
+// a retrieval connection (it only connect()s) or an inbound connection (no options.connection at all). It is
+// cleared by releaseSharedStatusOnUnsubscribe, on removal and on a stalled owner's retirement, which is how a
+// departing session is stopped from writing to a buffer a re-added membership or a replacement will resolve.
+// Checked at write time, not via the open-time `isSubscriptionConnection` snapshot, so it holds
 // regardless of subscribe()/open ordering.
 // W1 T1 (harper-pro#431): one-line truth snapshot appended to every watchdog / reconcile-net fire log,
 // so the watchdog-demotion soak can grep fires and see what the authoritative connection truth said at
