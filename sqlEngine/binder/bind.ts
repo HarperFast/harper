@@ -40,6 +40,7 @@ interface AttributeInfo {
 	 * and the primary key never indexes nulls. */
 	indexNulls: boolean;
 	elementType?: string;
+	computed?: boolean;
 }
 
 export interface BoundTable {
@@ -178,6 +179,7 @@ function bindTableRef(ref: TableRefNode, databases: Record<string, Record<string
 			elements?: { type?: string };
 			indexed?: boolean;
 			indexNulls?: boolean;
+			computed?: unknown;
 		}[];
 		indices?: Record<string, { indexNulls?: boolean } | unknown>;
 	};
@@ -194,6 +196,7 @@ function bindTableRef(ref: TableRefNode, databases: Record<string, Record<string
 			a.name !== primaryKey &&
 			(!!a.indexNulls || !!(indices[a.name] as { indexNulls?: boolean } | undefined)?.indexNulls),
 		elementType: a.elements?.type,
+		computed: !!a.computed,
 	}));
 
 	return {

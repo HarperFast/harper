@@ -126,6 +126,8 @@ describe('sqlEngine whereToConditions: a column that can hold an array or object
 		{ name: 'tags', type: 'array', indexed: true, indexNulls: true },
 		{ name: 'sparse', type: 'Any', indexed: true, indexNulls: false },
 		{ name: 'name', type: 'String', indexed: true, indexNulls: true },
+		{ name: 'upper', type: 'String', indexed: true, indexNulls: true, computed: true },
+		{ name: 'computedAny', type: 'Any', indexed: true, indexNulls: true, computed: true },
 	];
 	const driver = binop('=', 'grp', 'g');
 	const and = (...args) => ({ kind: 'logical', op: 'and', args });
@@ -203,9 +205,17 @@ describe('sqlEngine whereToConditions: a column that can hold an array or object
 		assert.strictEqual(JSON.stringify(condition), '{"attribute":"val","comparator":"ne","value":null}');
 	});
 
-	it('marks scalar columns too, leaving only the primary key unmarked', () => {
+	it('marks scalar columns too, leaving only the primary key and scalar computed columns unmarked', () => {
 		const { conditions } = whereToConditions(
-			and(driver, isNull('name'), isNull('name', true), binop('!=', 'name', 'x'), binop('!=', 'id', 'x')),
+			and(
+				driver,
+				isNull('name'),
+				isNull('name', true),
+				binop('!=', 'name', 'x'),
+				binop('!=', 'id', 'x'),
+				isNull('upper', true),
+				isNull('computedAny', true)
+			),
 			attrs
 		);
 		assert.deepStrictEqual(conditions.slice(1), [
@@ -216,7 +226,11 @@ describe('sqlEngine whereToConditions: a column that can hold an array or object
 				operator: 'and',
 			},
 			{ attribute: 'id', comparator: 'ne', value: 'x' },
+			{ attribute: 'upper', comparator: 'ne', value: null },
+			ne('computedAny', null),
 		]);
+		assert.strictEqual(conditionUsesIndex(conditions[5], attrs, true), true);
+		assert.strictEqual(conditionUsesIndex(conditions[6], attrs, true), false);
 	});
 });
 

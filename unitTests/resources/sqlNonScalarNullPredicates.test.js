@@ -3,6 +3,7 @@ const assert = require('node:assert');
 const { setupTestDBPath } = require('../testUtils');
 const { waitFor } = require('../waitFor');
 const { table } = require('#src/resources/databases');
+const { transaction } = require('#src/resources/transaction');
 const { conditionDrivesIndex, scansInAttributeOrder } = require('#src/resources/search');
 const { setMainIsWorker } = require('#src/server/threads/manageThreads');
 const { evaluateSQL } = require('#src/sqlTranslator/index');
@@ -692,7 +693,6 @@ describe('SQL null and negation predicates on an indexed column that can hold ar
 					fallbackRows.map((r) => r.id),
 					['a']
 				);
-				// On a polluted scalar table, auto fallback on maxSortRows returns legacy's NOT IN rows (including single-element arrays)
 				const Polluted = table({
 					table: 'SqlScalarMaxSortRowsPolluted',
 					database: SCALAR_DB,
@@ -725,6 +725,73 @@ describe('SQL null and negation predicates on an indexed column that can hold ar
 				assert.deepStrictEqual(sorted(fallbackNotIn.map((r) => r.id)), ['a', 'b', 'c', 'd']);
 			} finally {
 				configUtils.updateConfigObject(CONFIG_PARAMS.SQL_MAXSORTROWS, originalMaxSortRows);
+			}
+		});
+	});
+
+	describe('an indexed scalar @computed column with an invalidated stub', () => {
+		it('answers lone IS NOT NULL from the preserved index without evaluating resolvers over stubs', async () => {
+			// Null-valued stub: on a full primary-store scan, `name` is undefined (not null) so the resolver throws
+			const Strict = table({
+				table: 'SqlComputedScalarStrict',
+				database: SCALAR_DB,
+				schemaDefined: true,
+				attributes: [
+					{ name: 'id', isPrimaryKey: true, type: 'String' },
+					{ name: 'name', type: 'String' },
+					{ name: 'upper', type: 'String', indexed: true, computed: true },
+				],
+				audit: true,
+			});
+			Strict.setComputedAttribute('upper', (record) => (record.name === null ? null : record.name.toUpperCase()));
+			await Strict.put('nullStub', { id: 'nullStub', name: null });
+			await Strict.put('live', { id: 'live', name: 'active' });
+			const strictCtx = {};
+			await transaction(strictCtx, async () => {
+				const resource = await Strict.getResource('nullStub', strictCtx, { ensureLoaded: false });
+				resource._writeInvalidate('nullStub');
+			});
+
+			// Non-null stub: on a full primary-store scan, the null-tolerant resolver returns null and silently omits the row
+			const Tolerant = table({
+				table: 'SqlComputedScalarTolerant',
+				database: SCALAR_DB,
+				schemaDefined: true,
+				attributes: [
+					{ name: 'id', isPrimaryKey: true, type: 'String' },
+					{ name: 'name', type: 'String' },
+					{ name: 'upper', type: 'String', indexed: true, computed: true },
+				],
+				audit: true,
+			});
+			Tolerant.setComputedAttribute('upper', (record) => (record.name != null ? record.name.toUpperCase() : null));
+			await Tolerant.put('stubbed', { id: 'stubbed', name: 'original' });
+			await Tolerant.put('live', { id: 'live', name: 'active' });
+			const tolerantCtx = {};
+			await transaction(tolerantCtx, async () => {
+				const resource = await Tolerant.getResource('stubbed', tolerantCtx, { ensureLoaded: false });
+				resource._writeInvalidate('stubbed');
+			});
+
+			for (const engine of ['new', 'auto']) {
+				assert.deepStrictEqual(
+					sorted(
+						(await sql(`SELECT id FROM ${SCALAR_DB}.${Strict.tableName} WHERE upper IS NOT NULL`, engine)).map(
+							(r) => r.id
+						)
+					),
+					['live'],
+					`strict resolver on ${engine}`
+				);
+				assert.deepStrictEqual(
+					sorted(
+						(await sql(`SELECT id FROM ${SCALAR_DB}.${Tolerant.tableName} WHERE upper IS NOT NULL`, engine)).map(
+							(r) => r.id
+						)
+					),
+					['live', 'stubbed'],
+					`tolerant resolver on ${engine}`
+				);
 			}
 		});
 	});
