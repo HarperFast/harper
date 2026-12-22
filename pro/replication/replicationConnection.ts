@@ -10993,7 +10993,6 @@ export function replicateOverWS(
 						let sentSequenceId; // the last sequence number we have sent
 						// Every record at or below it was framed or skipped: the skip timer advertises only this (harper#4819).
 						let walkedSequenceId = 0;
-						// this node's id in the database's mapping, read once the subscription resolves
 						let ownSendNodeId: number | undefined;
 						let ownOriginSkipWarnedAt = 0;
 						let ownOriginSkipsSinceWarn = 0;
