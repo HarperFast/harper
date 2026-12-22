@@ -197,6 +197,21 @@ describe('replication subscription across an online restore', function () {
 		resetDatabases();
 	});
 
+	it('streams to a session that waited across the restore for its subscription', async () => {
+		const database = 'restoredSubscriptionWaitedSender';
+		const Rows = declare(database, 'Rows');
+		await Rows.put('before', { id: 'before' });
+		createPendingDatabaseSubscription(database, databaseSubscriptions);
+		socket = subscribePeer(database, ['Rows']);
+		await until(() => socket.sent.some((frame) => frame[0] === NODE_NAME), 'handshake');
+
+		const reloaded = await restoreInPlace(database, Rows);
+		setReplicator(database, reloaded.Rows, {});
+
+		await until(() => streamedIds(socket).includes('before') || socket.closedWith, 'the peer is streamed rows');
+		assert.strictEqual(socket.closedWith, undefined, `the peer was closed: ${JSON.stringify(socket.closedWith)}`);
+	});
+
 	it('closes a session whose first subscription resolves to a queue that has already closed', async () => {
 		const database = 'restoredSubscriptionClosedResolution';
 		declare(database, 'Rows');
@@ -301,21 +316,26 @@ describe('replication subscription wait timeout', () => {
 		);
 		await until(() => socket.sent.some((frame) => frame[0] === NODE_NAME), 'handshake');
 
-		mock.timers.enable({ apis: ['setTimeout'] });
-		socket.emit('message', encode([SEQUENCE_ID_UPDATE, 1000]));
-		socket.emit('message', encode([SEQUENCE_ID_UPDATE, 2000]));
-		await settle();
-		mock.timers.tick(60_000);
-		await settle();
-		assert.strictEqual(socket.closedWith?.code, 1011, 'the first wait timed out');
+		try {
+			mock.timers.enable({ apis: ['setTimeout'] });
+			socket.emit('message', encode([SEQUENCE_ID_UPDATE, 1000]));
+			socket.emit('message', encode([SEQUENCE_ID_UPDATE, 2000]));
+			await settle();
+			mock.timers.tick(60_000);
+			await settle();
+			assert.strictEqual(socket.closedWith?.code, 1011, 'the first wait timed out');
 
-		const delivered = [];
-		const queue = { send: (event) => delivered.push(event) };
-		const pending = subscriptions.get(database);
-		subscriptions.set(database, queue);
-		pending?.ready(queue);
-		await settle();
+			const delivered = [];
+			const queue = { send: (event) => delivered.push(event) };
+			const pending = subscriptions.get(database);
+			subscriptions.set(database, queue);
+			pending?.ready(queue);
+			await settle();
 
-		assert.deepStrictEqual(delivered, [], 'a later position would move the resume cursor past the abandoned one');
+			assert.deepStrictEqual(delivered, [], 'a later position would move the resume cursor past the abandoned one');
+		} finally {
+			// the peer's close reply arrives, which tears the session down
+			Socket.prototype.close.call(socket, 1011);
+		}
 	});
 });

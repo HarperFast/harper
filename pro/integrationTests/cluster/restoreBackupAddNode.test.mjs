@@ -295,6 +295,8 @@ for (const failedRestore of [false, true]) {
 				await waitForRecord(a, 'from-b', fromB);
 				await fixture(a, { action: 'put', id: 'from-a', value: 'written on A', blob: 'restored ' });
 				await waitForRecord(b, 'from-a', (await fixture(a, { action: 'snapshot' }))['from-a']);
+				if (!failedRestore)
+					equal((await fixture(b, { action: 'snapshot' }))['post-backup'], undefined, 'no rolled-back row behind it');
 
 				await waitForCondition(() => eventsOnA.ids().has('from-b'), {
 					timeoutMs: 30_000,

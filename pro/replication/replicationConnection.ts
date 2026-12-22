@@ -6490,9 +6490,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 	if (tableSubscriptionToReplicator?.then)
 		(tableSubscriptionToReplicator as Promise<any>)
 			.then((sub) => {
-				if (!sub || wsClosed || connectionSuperseded()) return;
-				tableSubscriptionToReplicator = sub;
-				if (closeIfQueueRetired(true)) return;
+				if (!sub || wsClosed || connectionSuperseded() || !adoptResolvedSubscription(sub)) return;
 				if (tableSubscriptionToReplicator.auditStore) auditStore = tableSubscriptionToReplicator.auditStore;
 				bindReceivingNodeIds();
 			})
@@ -8570,12 +8568,18 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 				.then((resolved) => {
 					if (!resolved?.send || tableSubscriptionToReplicator !== replacement || wsClosed || connectionSuperseded())
 						return;
-					tableSubscriptionToReplicator = resolved;
-					closeIfQueueRetired(true);
+					adoptResolvedSubscription(resolved);
 				})
 				.catch((error) => logger.warn?.(connectionId, 'replacement subscription failed for', databaseName, error));
 		if (removalNodeId !== undefined) deferCopyCursorRemoval(removalNodeId);
 		else scheduleRouteStateFlushRetry();
+	}
+	// a queue that resolved after a wait can be a newer generation than the tables this session holds
+	function adoptResolvedSubscription(resolved: DatabaseSubscription): boolean {
+		tableSubscriptionToReplicator = resolved;
+		if (closeIfQueueRetired(true)) return false;
+		tables = options.tables || getDatabases()?.[databaseName];
+		return true;
 	}
 	let closedForRetiredQueue = false;
 	function closeIfQueueRetired(checkStores = false): boolean {
@@ -9310,8 +9314,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 		}
 		// a session that closed while it waited binds nothing; a timed-out wait above still expires its placeholder
 		if (wsClosed || connectionSuperseded()) return false;
-		tableSubscriptionToReplicator = resolved;
-		if (closeIfQueueRetired(true)) return false;
+		if (!adoptResolvedSubscription(resolved)) return false;
 		auditStore ??= resolved.auditStore;
 		return true;
 	}
@@ -11473,8 +11476,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 									}
 								);
 								if (!resolvedDatabaseSubscription || closed || wsClosed || connectionSuperseded()) return;
-								tableSubscriptionToReplicator = resolvedDatabaseSubscription;
-								if (closeIfQueueRetired(true)) return;
+								if (!adoptResolvedSubscription(resolvedDatabaseSubscription)) return;
 								auditStore = tableSubscriptionToReplicator.auditStore;
 								bindReceivingNodeIds();
 								residencySender = subscriptionResidencySender = registerResidencySender(
