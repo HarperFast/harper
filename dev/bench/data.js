@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797929288445,
+  "lastUpdate": 1797933276293,
   "repoUrl": "https://github.com/HarperFast/harper",
   "entries": {
     "YCSB Throughput (single-node)": [
@@ -36039,6 +36039,58 @@ window.BENCHMARK_DATA = {
           {
             "name": "concurrent-rw write ops",
             "value": 4847,
+            "unit": "ops"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Chris Barber",
+            "username": "cb1kenobi",
+            "email": "chris@harperdb.io"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "fc0aafd560bf90f26bc62576a70f405a8138d2a9",
+          "message": "Refuse an uncompressed restore archive cut between two entries when its entries have long names (#5607)\n\n* Refuse a plain-tar restore archive cut between entries when entries carry pax or long-name headers\n\nThe end-of-archive check summed each surfaced entry's header and padded\ncontents, a lower bound: tar-stream consumes pax and GNU long-name records\nwithout surfacing them. An uncompressed archive cut exactly after an entry\nwhose contents end in 1024 zero bytes passed, and the entries after the cut\nwere silently missing from what was staged.\n\nTake the end of the last entry from tar-stream's header.byteOffset, which\ncounts every block it consumed, so the check is exact for every archive,\nincluding those made before this change. A reader that stops reporting a\nusable offset fails the restore with a server error rather than skipping the\ncheck.\n\nFixes #4439\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* Refuse a directory entry that declares contents, and an offset past the bytes read\n\nA directory's declared size is never consumed by tar-stream, so the end of\nthe last entry would not be where the reader resumes; get_backup never writes\none. An offset beyond the inflated bytes is a reader fault, not a cut archive.\nRecord the byteOffset dependency in dependencies.md.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* Require nothing but zeros after the last entry of a restore archive\n\nA record the tar reader consumes without surfacing an entry, such as a\ntrailing pax header whose contents are zeros, could supply the two zero\nblocks the end check looked for. Track where the last non-zero byte ends\ninstead of keeping a 1024-byte tail, and require it to fall inside the last\nentry.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* Scan only past the last entry's end for non-zero bytes\n\nA zero-filled entry no longer costs a byte-by-byte scan: only bytes past\nthe last entry's end decide the end-of-archive check.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* Trim comments that restated the code\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-22T07:39:08Z",
+          "url": "https://github.com/HarperFast/harper/commit/fc0aafd560bf90f26bc62576a70f405a8138d2a9"
+        },
+        "date": 1797933268820,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "indexed-write baseline",
+            "value": 11888,
+            "unit": "ops/sec"
+          },
+          {
+            "name": "indexed-write indexed3",
+            "value": 10011,
+            "unit": "ops/sec"
+          },
+          {
+            "name": "indexed-write indexed5",
+            "value": 10675,
+            "unit": "ops/sec"
+          },
+          {
+            "name": "ttl-churn total inserts",
+            "value": 14901696,
+            "unit": "records"
+          },
+          {
+            "name": "concurrent-rw read ops",
+            "value": 7603,
+            "unit": "ops"
+          },
+          {
+            "name": "concurrent-rw write ops",
+            "value": 6593,
             "unit": "ops"
           }
         ]
