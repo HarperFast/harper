@@ -9457,8 +9457,8 @@ export function replicateOverWS(
 	 * Discard the incoming transfers of a record skipped as an identity tie. False when they cannot be
 	 * enumerated, or a copy frame's cannot all be named by transfer id (an older peer): adjacent copy rows can
 	 * share a file id across distinct transfers. A log frame's blobs are never tagged and stream by file id, which
-	 * a later record of the same send can share, so a log tie needs exactly one blob, aliased to `storedBlob`.
-	 * Without `storedBlob` (a superseded log entry) nothing is aliased. On false the record must apply as usual.
+	 * a later record of the same send can share, so a log frame needs exactly one blob, aliased to `storedBlob`.
+	 * On false the record must apply as usual.
 	 */
 	function discardTiedRecordBlobs(
 		auditRecord: any,
@@ -9479,9 +9479,9 @@ export function replicateOverWS(
 			(isCopyFrame && !skippedBlobs.every((blob) => Object.hasOwn(blob, 'replicationTransferId')))
 		)
 			return false;
-		if (storedBlob && skippedBlobs.length !== 1) return false;
+		if (!isCopyFrame && skippedBlobs.length !== 1) return false;
 		for (const blob of skippedBlobs) discardIncomingBlobStream(blob);
-		if (storedBlob)
+		if (!isCopyFrame)
 			tiedLogBlobAliases.set(getBlobTransferKey(getFileId(skippedBlobs[0]), getBlobTransferId(skippedBlobs[0])), {
 				blob: storedBlob,
 				at: Date.now(),
@@ -13829,7 +13829,8 @@ export function replicateOverWS(
 						(frameMoreOrigins ??= []).push(localSourceNodeId);
 				}
 				// A later write of this transaction replaced this entry's value: the row at this version does not hold its
-				// blobs, so it is neither applied, aliased nor used to repair the row.
+				// blobs, so it is neither applied, aliased nor used to repair the row. Its transfer is left for a record that
+				// shares it, and the orphan reclaim releases it otherwise.
 				const superseded =
 					!messageIsCopyFrame &&
 					(copyStored?.tie || copyStored?.repairTargets != null) &&
@@ -13843,8 +13844,8 @@ export function replicateOverWS(
 							: copyStored.storedBlob
 						: undefined;
 				if (
-					(superseded || tiedStoredBlob) &&
-					discardTiedRecordBlobs(auditRecord, tableDecoder, id, false, tiedStoredBlob)
+					superseded ||
+					(tiedStoredBlob && discardTiedRecordBlobs(auditRecord, tableDecoder, id, false, tiedStoredBlob))
 				) {
 					if (!inCopyMode && !recordedFrameTxnLogKey && !fromThisNode) {
 						recordedFrameTxnLogKey = true;
