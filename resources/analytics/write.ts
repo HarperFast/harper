@@ -67,6 +67,8 @@ interface Action {
 	values?: Float32Array;
 	count?: number;
 	callback?: ActionCallback;
+	// the action of the other kind recorded under the same key
+	other?: Action;
 	description?: {
 		metric: string;
 		path: string;
@@ -75,7 +77,7 @@ interface Action {
 	};
 }
 
-// by actionKey, or by the action that holds the key's other kind (recordOtherKind)
+// by actionKey, or by the action it is the `other` of
 let activeActions = new Map<string | Action, Action>();
 // activeActions by recordAction's arguments as given. A tuple enters only once activeActions already holds
 // its action, so an action recorded once in a window is never indexed.
@@ -147,12 +149,9 @@ function recordExistingAction(value: Value, action: Action) {
 
 /** Numbers and counts recorded under one key are two actions, reported as two rows: neither can hold the other's. */
 function recordOtherKind(value: Value, action: Action) {
-	const other = activeActions.get(action);
-	if (other) recordExistingAction(value, other);
-	else {
-		const { metric, path, method, type } = action.description;
-		recordNewAction(action, value, metric, path, method, type);
-	}
+	if (action.other) return recordExistingAction(value, action.other);
+	const { metric, path, method, type } = action.description;
+	action.other = recordNewAction(action, value, metric, path, method, type);
 }
 
 function recordNewAction(
@@ -162,7 +161,7 @@ function recordNewAction(
 	path?: string,
 	method?: string,
 	type?: string
-) {
+): Action {
 	const action: Action = {};
 	if (typeof value === 'number') {
 		action.total = value;
@@ -186,6 +185,7 @@ function recordNewAction(
 		type,
 	};
 	activeActions.set(key, action);
+	return action;
 }
 
 // the least number that rounds to Infinity as a float32

@@ -1629,7 +1629,6 @@ describe('analytics history reads', function () {
 				...every(MINUTE, minutesFrom, top, undefined),
 			];
 			assert.deepStrictEqual(await read(top - 8 * HOUR), expected);
-			// inside what tier 1 holds, tier 1 alone
 			assert.deepStrictEqual(await read(top - 2 * HOUR), expected.slice(-120));
 		});
 
@@ -1709,7 +1708,6 @@ describe('analytics history reads', function () {
 			await fill(1, top - 3 * HOUR, top, 1);
 			await fill(2, top - HOUR, top, 5);
 			await fill(3, top - 72 * HOUR, top, 60);
-			// further back than tier 1's retention, so the read starts from tier 2
 			assert.deepStrictEqual(await read(top - 72 * HOUR), [
 				...every(HOUR, top - 72 * HOUR, top - 3 * HOUR, 60),
 				...every(MINUTE, top - 3 * HOUR, top - HOUR, undefined),
