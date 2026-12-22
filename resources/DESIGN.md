@@ -116,7 +116,7 @@ The commit encodes the shared record after the fill resolves, so **copy a resolv
 
 ## getFromSource() waiters share a fill that stored nothing
 
-Same-thread waiters reuse committed, kept, plain-data fills (`isSharableRecord`); source `noCacheStore` never shares, request's only with `noCacheStore` waiters. Native Errors share (`staleOnError` per waiter); source/preset `noCacheStore` (read-only, drop, issuance) and fills active when it threw (`unsharedFailures`) share no failure; other threads never share (`sourceFillCoalescing.test.js`). `cleanup` sets terminal `unavailableResource` on drop/unload (waiters 404, no warnings across close); unretired classes get `closedResource` (`closing: true`).
+Same-thread waiters reuse committed, kept, plain-data fills (`isSharableRecord`); source `noCacheStore` never shares, request's only with `noCacheStore` waiters. Native Errors share (`staleOnError` per waiter); source/preset `noCacheStore` (read-only, drop, issuance), `signal.aborted`, and active fills (`unsharedFailures`) share no failure; cross-thread never shares (`sourceFillCoalescing.test.js`). `cleanup` sets terminal `unavailableResource` on drop/unload (waiters 404, no warnings across close); unretired classes get `closedResource` (`closing: true`).
 
 ## getFromSource() keeps source versions separate from fill ordering
 

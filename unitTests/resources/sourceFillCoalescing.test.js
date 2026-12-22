@@ -574,6 +574,29 @@ describe('Concurrent source misses on one key', function () {
 		});
 	}
 
+	it('do not share an abort error from a disconnected leading request with waiting reads', async function () {
+		const controller = new AbortController();
+		respond = (id, attempt, sourceContext) => {
+			if (attempt === 1) {
+				const signal = sourceContext.requestContext?.signal;
+				assert.ok(signal, 'expected leader signal on requestContext');
+				controller.abort(new Error('client disconnected'));
+				throw signal.reason;
+			}
+			return { id, name: 'retried after abort' };
+		};
+		holdFirstCall('leader-aborted', 1);
+		const results = await Promise.allSettled([
+			CoalescingTable.get('leader-aborted', { signal: controller.signal }),
+			CoalescingTable.get('leader-aborted', {}),
+		]);
+		assert.equal(sourceCalls, 2);
+		assert.equal(results[0].status, 'rejected');
+		assert.match(results[0].reason.message, /client disconnected/);
+		assert.equal(results[1].status, 'fulfilled');
+		assert.equal(results[1].value.name, 'retried after abort');
+	});
+
 	it('share a fill that failed after the source answered, and never its record', async function () {
 		respond = (id, attempt) => {
 			const record = { id, name: 'attempt ' + attempt };
