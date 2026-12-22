@@ -1,7 +1,7 @@
 'use strict';
 
 import { randomUUID } from 'node:crypto';
-import { createReadStream, existsSync, readdirSync } from 'node:fs';
+import { createReadStream, existsSync, opendirSync, type Dir } from 'node:fs';
 import { open, writeFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { join, relative, resolve, sep } from 'node:path';
@@ -17,9 +17,9 @@ import {
 	resolveDatabasePath,
 	throwIfUnloadedDatabaseHeldByRestore,
 } from '../resources/databases.ts';
-import { publishRestore } from './restorePublication.ts';
+import { publishRestore, type StagedRestoreSource } from './restorePublication.ts';
 import { runRestoreChild } from './restoreChildRunner.ts';
-import { readRestoreReceipt } from './restoreReceipt.ts';
+import { interruptedArchiveRestoreReceipt, readRestoreReceipt } from './restoreReceipt.ts';
 import {
 	type BlobCaptureDisposition,
 	classifyBlobFileForCapture,
@@ -31,7 +31,8 @@ import { getHdbBasePath } from '../utility/environment/environmentManager.ts';
 import { getConfigPath } from '../config/configUtils.ts';
 import { getBackupDirPath } from '../config/configHelpers.ts';
 import { CONFIG_PARAMS, OPERATIONS_ENUM, PROCESS_NAME_ENV_PROP } from '../utility/hdbTerms.ts';
-import { ClientError } from '../utility/errors/hdbError.ts';
+import { ClientError, ServerError } from '../utility/errors/hdbError.ts';
+import { copyReservations } from '../resources/subscriptionCheckpoint.ts';
 import * as signalling from '../utility/signalling.ts';
 import { SchemaEventMsg } from '../server/threads/itc.ts';
 import {
@@ -123,7 +124,7 @@ export class BackupInProgressError extends ClientError {
  * job operations (create/verify/restore) this runs in the request-context validator, before any job
  * record is created.
  */
-function requireSuperUser(request: any, operationName: string): void {
+export function requireSuperUser(request: any, operationName: string): void {
 	if (!request?.hdb_user?.role?.permission?.super_user) {
 		throw new ClientError(`Operation '${operationName}' is restricted to super_user roles`, 403);
 	}
@@ -193,7 +194,7 @@ export function resolveSingleRootStore(databaseName: string): any {
 	return rootStores.values().next().value;
 }
 
-function requireRocksRootStore(databaseName: string, operation: string): RocksDatabase {
+export function requireRocksRootStore(databaseName: string, operation: string): RocksDatabase {
 	const rootStore = resolveSingleRootStore(databaseName);
 	if (!(rootStore instanceof RocksDatabase)) {
 		throw new ClientError(
@@ -426,6 +427,18 @@ export async function assertBackupStillPresent(
 }
 
 /**
+ * How many blob roots an engine-only backup's records can address, as configuration lists them now.
+ * A `storage.blobPaths` no blob can be stored under (`true`, say) records the unknown count.
+ */
+function engineOnlyRootCount(databaseName: string): number {
+	try {
+		return getBlobPathsForDatabaseName(databaseName).length;
+	} catch {
+		return 0;
+	}
+}
+
+/**
  * Publish a backup's completion manifest after the engine backup and (when included) blob snapshot
  * are durable. On failure, best-effort roll back the just-created engine backup, its partial blob
  * snapshot, and any manifest so an incomplete backup never lingers as usable.
@@ -438,7 +451,7 @@ async function finalizeBackup(
 	preRestoreFor?: string
 ): Promise<void> {
 	try {
-		const blobRoots = getBlobPathsForDatabaseName(databaseName);
+		const blobRoots = blobs ? getBlobPathsForDatabaseName(databaseName) : [];
 		// Before the snapshot so gigabytes are not copied for a backup already gone, and after it
 		// because that copy is the longest stretch an outside writer could remove it in.
 		await assertBackupStillPresent(backupDir, backupId, databaseName);
@@ -455,7 +468,7 @@ async function finalizeBackup(
 			buildArchiveManifest({
 				databaseName,
 				blobs,
-				blobRootCount: blobs ? blobRoots.length : 0,
+				blobRootCount: blobs ? blobRoots.length : engineOnlyRootCount(databaseName),
 				roles: await collectDatabaseRoleNames(databaseName),
 			}),
 			preRestoreFor
@@ -584,9 +597,9 @@ latest backup in place:
 A backup created with \`exclude_blobs\` carries no blobs, so restoring one is refused unless you pass
 \`allow_engine_only=true\`. The restored records address whichever blobs are on disk now: if the
 database still has blob files a record can resolve to one that no longer belongs to it, and if it has
-none the blob ids start over at 1 and the next blob written lands on a path a restored record already
-references. Restoring into a new database is **not** a way around this — its blob roots are empty for
-the same reason. Restore a backup that includes blobs, or accept the mixed result explicitly.
+none (a new database has none) every record's blob is missing, which the restore refuses unless you
+also pass \`accept_unverified_blobs=true\`. Restore a backup that includes blobs, or accept the mixed
+result explicitly.
 
 The \`system\` database cannot be restored while Harper is running; stop the server and run the same
 command offline. Neither can a database a loaded component holds open: stop the server, or have
@@ -637,7 +650,20 @@ export async function verifyBackup(request: any) {
 
 export async function validateRestoreBackup(request: any) {
 	requireSuperUser(request, OPERATIONS_ENUM.RESTORE_BACKUP);
-	const { databaseName, targetDatabase, acceptIncompatible, resume, cancel } = readRestoreRequest(request);
+	// only the archive routes set `staging_id` or `archive_source`, after refusing any a client sent; neither names a repository
+	const { databaseName, targetDatabase, acceptIncompatible, resume, cancel } = readRestoreRequest(request, {
+		archive: isArchiveRestore(request),
+	});
+	if (request.archive_source !== undefined) {
+		const { assertArchiveSourceQueued } = await import('./restorePull.ts');
+		assertArchiveSourceQueued(request.archive_source);
+		return;
+	}
+	if (request.staging_id !== undefined) {
+		const { assertStagedArchiveQueued } = await import('./restoreArchive.ts');
+		assertStagedArchiveQueued(databaseName, restoreTargetDir(databaseName, databaseName), request.staging_id);
+		return;
+	}
 	// they act on the restore record the target already has, which needs no backup to resolve
 	if (resume || cancel) {
 		const { assertRestartRestoreActionable } = await import('./restoreIntent.ts');
@@ -666,9 +692,24 @@ export async function validateRestoreBackup(request: any) {
 	}
 }
 
+function isArchiveRestore(request: any): boolean {
+	if (request.staging_id !== undefined && request.archive_source !== undefined) {
+		throw new ClientError(`A restore names either 'staging_id' or 'archive_source', not both`);
+	}
+	return request.staging_id !== undefined || request.archive_source !== undefined;
+}
+
+/** A pin that checks nothing would read as a verified restore. */
+export function assertNoArchivePin(request: any): void {
+	if (request.sha256 === undefined) return;
+	throw new ClientError(
+		`'sha256' is checked against the archive a request uploads, and this request uploads none; omit it`
+	);
+}
+
 const RESTART_RESTORE_OPTIONS = ['allow_engine_only', 'accept_incompatible_backup', 'accept_unverified_blobs'];
 
-function readRestoreRequest(request: any, { offline = false } = {}) {
+export function readRestoreRequest(request: any, { offline = false, archive = false } = {}) {
 	const databaseName = getDatabaseName(request);
 	const allowEngineOnly = requireBooleanOption(request.allow_engine_only, 'allow_engine_only');
 	const acceptIncompatible = requireBooleanOption(request.accept_incompatible_backup, 'accept_incompatible_backup');
@@ -701,9 +742,10 @@ function readRestoreRequest(request: any, { offline = false } = {}) {
 	if (request.retain_previous !== undefined && !onRestart) refuse(`'retain_previous' applies only with 'on_restart'`);
 	if (request.target_database !== undefined && (onRestart || resume || cancel))
 		refuse(`'target_database' is never held by a component, so it restores online; omit 'on_restart'`);
+	if (!archive) assertNoArchivePin(request);
 	if (!offline && (databaseName === 'system' || targetDatabase === 'system')) {
 		throw new ClientError(
-			`The 'system' database cannot be restored while Harper is running; stop the server and run: harper restore_backup database=system`
+			`The 'system' database cannot be restored while Harper is running; stop the server and run: harper restore_backup database=system${archive ? ' file=<archive>' : ''}`
 		);
 	}
 	return {
@@ -757,14 +799,68 @@ export async function restoreBackup(request: any) {
 		resume,
 		cancel,
 		retainPrevious,
-	} = readRestoreRequest(request);
+	} = readRestoreRequest(request, { archive: isArchiveRestore(request) });
 	const inPlace = targetDatabase === databaseName;
 	const requestedBackupId = request.backup_id === undefined ? undefined : requireBackupId(request.backup_id);
 	const databaseDir = restoreTargetDir(databaseName, targetDatabase);
+	const onlineOptions = {
+		databaseName,
+		targetDatabase,
+		inPlace,
+		databaseDir,
+		backupDir: backupDirForDatabase(databaseName),
+		requestedBackupId,
+		allowEngineOnly,
+		acceptIncompatible,
+		acceptUnverifiedBlobs,
+		immutableSource,
+	};
+	let stagingId = request.staging_id;
+	if (request.archive_source !== undefined) {
+		const { stagePulledArchive } = await import('./restorePull.ts');
+		stagingId = await stagePulledArchive(request);
+	}
+	if (stagingId !== undefined) {
+		const { restoreStagedArchive } = await import('./restoreArchive.ts');
+		return restoreStagedArchive({ databaseName, databaseDir, stagingId, acceptUnverifiedBlobs }, async (staged) => {
+			if (!onRestart) return restoreOnline(request, { ...onlineOptions, staged });
+			const intent = await import('./restoreIntent.ts');
+			return intent.requestRestartRestore({
+				databaseName,
+				databaseDir,
+				backupDir: backupDirForDatabase(databaseName),
+				allowEngineOnly: staged.engineOnly === true,
+				acceptIncompatible,
+				acceptUnverifiedBlobs,
+				retainPrevious,
+				jobId: currentJobId(),
+				requestedBy: request.hdb_user?.username,
+				staged,
+			});
+		});
+	}
 	if (cancel || resume || onRestart) {
 		const intent = await import('./restoreIntent.ts');
 		if (cancel) return intent.cancelRestartRestore(databaseName, databaseDir);
-		if (resume) return intent.resumeRestartRestore(databaseName, databaseDir, currentJobId());
+		if (resume) {
+			const read = readRestoreReceipt(databaseDir);
+			if (read.kind === 'valid' && interruptedArchiveRestoreReceipt(read.receipt)) {
+				const earlier = read.receipt;
+				return restoreOnline(request, {
+					...onlineOptions,
+					backupDir: earlier.backup_dir,
+					acceptIncompatible: earlier.options.accept_incompatible_backup === true,
+					acceptUnverifiedBlobs: earlier.options.accept_unverified_blobs === true,
+					staged: {
+						stagingDir: earlier.staging_dir!,
+						restoredFrom: earlier.restored_from ?? 'archive',
+						archiveSha256: earlier.archive_sha256 ?? '',
+						resume: true,
+					},
+				});
+			}
+			return intent.resumeRestartRestore(databaseName, databaseDir, currentJobId());
+		}
 		return intent.requestRestartRestore({
 			databaseName,
 			databaseDir,
@@ -778,18 +874,27 @@ export async function restoreBackup(request: any) {
 			requestedBy: request.hdb_user?.username,
 		});
 	}
-	return restoreOnline(request, {
-		databaseName,
-		targetDatabase,
-		inPlace,
-		databaseDir,
-		backupDir: backupDirForDatabase(databaseName),
-		requestedBackupId,
-		allowEngineOnly,
-		acceptIncompatible,
-		acceptUnverifiedBlobs,
-		immutableSource,
-	});
+	return restoreOnline(request, onlineOptions);
+}
+
+/** Publishes a proven staged archive as a database with no peers to diverge from: one this node does not have yet. */
+export function restoreStagedOnline(databaseName: string, databaseDir: string, staged: StagedRestoreSource) {
+	return restoreOnline(
+		{},
+		{
+			databaseName,
+			targetDatabase: databaseName,
+			inPlace: true,
+			databaseDir,
+			backupDir: backupDirForDatabase(databaseName),
+			allowEngineOnly: false,
+			acceptIncompatible: false,
+			acceptUnverifiedBlobs: false,
+			immutableSource: false,
+			staged,
+			checkPeers: false,
+		}
+	);
 }
 
 function restoreOnline(
@@ -805,6 +910,8 @@ function restoreOnline(
 		acceptIncompatible: boolean;
 		acceptUnverifiedBlobs: boolean;
 		immutableSource: boolean;
+		staged?: StagedRestoreSource;
+		checkPeers?: boolean;
 	}
 ) {
 	const { databaseName, targetDatabase, inPlace, databaseDir, backupDir, requestedBackupId } = options;
@@ -823,10 +930,11 @@ function restoreOnline(
 		acceptIncompatible,
 		acceptUnverifiedBlobs,
 		immutableSource,
-		checkPeers: true,
+		checkPeers: options.checkPeers ?? true,
 		probeEngineLock: true,
 		jobId: currentJobId(),
 		requestedBy: request.hdb_user?.username,
+		staged: options.staged,
 		online: {
 			async close() {
 				// Block new blob saves, drain in-flight saves, and close the target across all worker threads.
@@ -840,7 +948,11 @@ function restoreOnline(
 				}
 				// A live component can hold its own handle on the database that Harper does not track and
 				// cannot close, so verify actual process-wide closure before anything destructive.
-				await verifyDatabaseClosed(databaseDir, targetDatabase);
+				await verifyDatabaseClosed(
+					databaseDir,
+					targetDatabase,
+					options.staged?.resume ? 'resume' : options.staged ? 'archive' : 'backup'
+				);
 			},
 			release: (generationReplaced) =>
 				signalling.signalSchemaChange(
@@ -905,7 +1017,11 @@ const DATABASE_CLOSE_POLL_INTERVAL_MS = 250;
  * component is holding the database open (Harper can neither detect which component nor force its
  * handle closed), so an online in-place restore is not possible and the offline CLI is the path.
  */
-async function verifyDatabaseClosed(databaseDir: string, databaseName: string): Promise<void> {
+async function verifyDatabaseClosed(
+	databaseDir: string,
+	databaseName: string,
+	source: 'backup' | 'archive' | 'resume'
+): Promise<void> {
 	const targetPath = resolve(databaseDir);
 	const deadline = Date.now() + DATABASE_CLOSE_WAIT_MS;
 	for (;;) {
@@ -914,11 +1030,15 @@ async function verifyDatabaseClosed(databaseDir: string, databaseName: string): 
 		);
 		if (!stillOpen) return;
 		if (Date.now() >= deadline) {
+			const offline = `stop the server and run: harper restore_backup database=${databaseName}`;
+			const from = source === 'archive' ? 'file=<archive>' : 'backup_id=<id>';
 			throw new BackupInProgressError(
 				`Cannot restore database '${databaseName}' while Harper is running: it is held open by a loaded component (or is the system database). ` +
-					(databaseName === 'system'
-						? `Restore it offline instead — stop the server and run: harper restore_backup database=system`
-						: `Pass on_restart=true to restore it at the next startup, before components load, or stop the server and run: harper restore_backup database=${databaseName} backup_id=<id>`)
+					(source === 'resume'
+						? `Finish it offline instead — ${offline} resume=true`
+						: databaseName === 'system'
+							? `Restore it offline instead — ${offline}${source === 'archive' ? ` ${from}` : ''}`
+							: `Pass on_restart=true to restore it at the next startup, before components load, or ${offline} ${from}`)
 			);
 		}
 		await delay(DATABASE_CLOSE_POLL_INTERVAL_MS);
@@ -961,7 +1081,7 @@ export function beginRestoreForDatabase(
 	beforePublishMarker: (preexisting: boolean, lock: RestoreLock) => void
 ): RestoreLock {
 	try {
-		return claimRestore(databaseDir, beforePublishMarker, backupDir);
+		return claimRestore(databaseDir, beforePublishMarker, backupDir, databaseName);
 	} catch (error) {
 		// the admission callback's refusals are already client-facing
 		if (error.statusCode === 409 && !(error instanceof ClientError)) throw restoreClaimConflict(databaseName, error);
@@ -1004,8 +1124,33 @@ export function createBackupStream(
 	rootStore: RocksDatabase,
 	databaseName: string,
 	gzip: boolean,
-	excludeBlobs = false
+	excludeBlobs = false,
+	forJoin = false
 ): PassThrough {
+	// Read on the tick that starts the snapshot, before it: a pass that is dead now stays dead, its rows all
+	// committed, and one that reserves after this read is in the archive unlisted, which the join refuses.
+	let deadCopyReservations: [number, string | number][] | undefined;
+	if (forJoin) {
+		const reservations = copyReservations(rootStore);
+		if (reservations.some(({ live }) => live)) {
+			throw new ServerError(
+				`Database '${databaseName}' is receiving a base copy; a snapshot taken now would miss the rows still to come`,
+				503
+			);
+		}
+		deadCopyReservations = reservations.map(({ peerId, pass }) => [peerId, pass]);
+		if (reservations.length > 0) {
+			let cursors = 0;
+			for (const _row of (rootStore as any).dbisDb.getRange({
+				start: Symbol.for('copyCursor'),
+				end: [Symbol.for('copyCursor'), Buffer.from([0xff])],
+			}))
+				cursors++;
+			logger.info?.(
+				`Snapshot of '${databaseName}' for a joining node holds ${reservations.length} base copies that stopped before finishing (${cursors} with a resume cursor)`
+			);
+		}
+	}
 	const stream: any = new PassThrough();
 	// database names may legally contain `"` and `\` (schemaRegex) — sanitize so the quoted
 	// content-disposition filename stays parseable
@@ -1017,7 +1162,7 @@ export function createBackupStream(
 	stream.noCompression = true;
 	// One assembly for both variants: only a plain tar can have the manifest entry placed ahead of
 	// it, so the binding's own complete-archive (and native gzip) path is unusable here.
-	streamBackupArchive(rootStore, databaseName, gzip, excludeBlobs, stream).catch((error) => {
+	streamBackupArchive(rootStore, databaseName, gzip, excludeBlobs, stream, deadCopyReservations).catch((error) => {
 		// the consumer aborting (destroying the response) is the common case, not an error to re-raise
 		if (!stream.destroyed) stream.destroy(error);
 	});
@@ -1039,7 +1184,8 @@ async function streamBackupArchive(
 	databaseName: string,
 	gzip: boolean,
 	excludeBlobs: boolean,
-	out: PassThrough
+	out: PassThrough,
+	deadCopyReservations?: [number, string | number][]
 ): Promise<void> {
 	const blobRoots = excludeBlobs ? [] : getBlobPathsForDatabaseName(databaseName);
 	const plain = new PassThrough(); // the combined, uncompressed tar
@@ -1063,8 +1209,9 @@ async function streamBackupArchive(
 		const manifest = buildArchiveManifest({
 			databaseName,
 			blobs: !excludeBlobs,
-			blobRootCount: blobRoots.length,
+			blobRootCount: excludeBlobs ? engineOnlyRootCount(databaseName) : blobRoots.length,
 			roles: await collectDatabaseRoleNames(databaseName),
+			deadCopyReservations,
 		});
 		await writeWithBackpressure(
 			plain,
@@ -1309,8 +1456,18 @@ ${
 
 ## Restoring
 
-This is a raw snapshot archive, not a managed backup repository. To restore it, stop Harper and lay
-the files back down in two places:
+Restore it with Harper running or stopped:
+
+    harper restore_backup database=${databaseName} file=<this archive>${blobs ? '' : ' allow_engine_only=true'}
+${
+	blobs
+		? ''
+		: `
+With allow_engine_only, the database's blob files on the instance are kept, and each restored record
+reads the blob file that is there now; add accept_unverified_blobs=true if some are missing.
+`
+}
+By hand instead, stop Harper and lay the files back down in two places:
   1. The RocksDB files — everything except blobs/ and ${ARCHIVE_MANIFEST_ENTRY} — go into the
      database's directory (typically <rootPath>/database/${databaseName}).
   2. Each blobs/<rootIndex>/ tree goes into the matching blob root — the index maps to
@@ -1318,7 +1475,7 @@ the files back down in two places:
      (see blobs/README.md). Then start Harper.
 
 For a server-managed, in-place restore instead, use the managed backup workflow (create_backup /
-restore_backup): https://docs.harperdb.io/reference/v5/operations-api/operations
+restore_backup): https://docs.harper.fast/reference/v5/operations-api/operations
 `;
 }
 
@@ -1513,10 +1670,11 @@ export async function verifyBackupFiles(
  * proves ownership only by matching this repository; one written before sources were recorded falls
  * back to this repository's pin on the target. A restore record naming this repository proves it too:
  * only an admitted claim writes one. Restoring a database in place is not a claim on someone else's
- * directory.
+ * directory. The target is empty only if everything the restore would replace is: its directory, and
+ * `blobRoots` when the backup restores blobs.
  */
 export function assertTargetClaimable(
-	target: { databaseDir: string; databaseName: string; inPlace: boolean },
+	target: { databaseDir: string; databaseName: string; inPlace: boolean; blobRoots: string[] },
 	backupDir: string,
 	preexisting: boolean
 ): void {
@@ -1533,18 +1691,26 @@ export function assertTargetClaimable(
 					(recorded.kind === 'valid' && resolve(recorded.receipt.backup_dir) === resolve(backupDir));
 		if (ours) return;
 	}
-	if (isMissingOrEmptyDir(target.databaseDir)) return;
+	const occupied = [target.databaseDir, ...target.blobRoots].find((path) => !isMissingOrEmptyDir(path));
+	if (occupied === undefined) return;
 	throw new ClientError(
-		`target_database '${target.databaseName}' already exists at ${target.databaseDir}; restoring into it would destroy it — choose a new name, or restore in place by omitting target_database`
+		`target_database '${target.databaseName}' already exists at ${occupied}; restoring into it would destroy it — choose a new name, or restore in place by omitting target_database`
 	);
 }
 
 function isMissingOrEmptyDir(path: string): boolean {
+	let dir: Dir;
 	try {
-		return readdirSync(path).length === 0;
+		dir = opendirSync(path);
 	} catch (error) {
 		if (error.code === 'ENOENT') return true;
+		if (error.code === 'ENOTDIR') return false;
 		throw error;
+	}
+	try {
+		return dir.readSync() === null;
+	} finally {
+		dir.closeSync();
 	}
 }
 

@@ -6,7 +6,8 @@ import {
 } from '@harperfast/rocksdb-js';
 import { isReservedForLocalAppend } from './originClosedFloor.ts';
 import { ExtendedIterable } from '@harperfast/extended-iterable';
-import { exportIdMapping, getIdOfRemoteNode, getNodeNameForId } from './nodeIdMapping.ts';
+import { toBufferKey } from 'ordered-binary';
+import { exportIdMapping, getIdOfRemoteNode, getNodeNameForId, getThisNodeId } from './nodeIdMapping.ts';
 import {
 	readAuditEntry,
 	entryFloat64At,
@@ -86,6 +87,7 @@ const reportCorruptFrame = createCorruptFrameReporter(harperLogger);
 export class RocksTransactionLogStore extends EventEmitter {
 	log: TransactionLog;
 	nodeLogs?: TransactionLog[]; // whatever the type of the read logger
+	listeningForLogs?: boolean;
 	logByName: Map<string, TransactionLog> = new Map();
 	updates = 0; // the number of updates to the list of logs that have occurred
 	rootStore: RocksDatabase;
@@ -122,9 +124,13 @@ export class RocksTransactionLogStore extends EventEmitter {
 		const log =
 			options.nodeId === undefined
 				? this.log
-				: options.nodeId === 0
-					? (this.logById(0) ?? this.log)
-					: this.logForOrigin(options.nodeId, options.viaNodeId !== undefined && options.viaNodeId !== options.nodeId);
+				: (this.logById(options.nodeId) ??
+					(options.nodeId === getThisNodeId(this)
+						? this.log
+						: this.logForOrigin(
+								options.nodeId,
+								options.viaNodeId !== undefined && options.viaNodeId !== options.nodeId
+							)));
 		// An unreserved writer could append below an advertised floor, which nothing can repair.
 		if (log === this.log && !isReservedForLocalAppend(options.transaction))
 			throw new Error(
@@ -210,7 +216,7 @@ export class RocksTransactionLogStore extends EventEmitter {
 	}
 
 	isLocalOrigin(nodeId: number | undefined, relayed = false): boolean {
-		if (nodeId === undefined || nodeId === 0) return true;
+		if (nodeId == null || nodeId === getThisNodeId(this)) return true;
 		if (this.logById(nodeId)) return false;
 		if (getNodeNameForId(this, nodeId, true) !== undefined) return false;
 		return !relayed;
@@ -260,15 +266,22 @@ export class RocksTransactionLogStore extends EventEmitter {
 				throw new Error('recordId must be provided');
 			}
 			// this is a request for a transaction log entry by a timestamp
-			const sharedLog = typeof nodeId === 'number' && nodeId !== 0 && !this.logById(nodeId);
+			const sharedLog = typeof nodeId === 'number' && !this.logById(nodeId) && nodeId !== getThisNodeId(this);
+			// decoding builds a new array on each read, so a composite id matches by its stored bytes
+			const recordBytes = typeof recordId === 'object' && recordId !== null ? toBufferKey(recordId) : undefined;
 			for (const entry of this.getRange({
 				start: key,
 				exactStart: true,
+				onlyStartKey: true,
 				log: nodeId,
 				readUncommitted: followingCommittedRef,
 			})) {
 				if (entry.txnLogKey !== key) return; // no longer in this transaction
-				if (entry.recordId === recordId && entry.tableId === tableId && (!sharedLog || entry.nodeId === nodeId)) {
+				if (
+					entry.tableId === tableId &&
+					(recordBytes ? sameRecordBytes(entry, recordBytes) : entry.recordId === recordId) &&
+					(!sharedLog || entry.nodeId === nodeId)
+				) {
 					return entry;
 				}
 			}
@@ -287,10 +300,12 @@ export class RocksTransactionLogStore extends EventEmitter {
 		throw new Error('Not implemented');
 	}
 	addLogToMaps(logName: string, log: TransactionLog) {
-		// 'local' is always the local node's log, which maps to nodeId 0
-		const nodeId = (logName === 'local' ? 0 : getIdOfRemoteNode(logName, this)) as number;
+		// 'local' is always the local node's log, whatever id this database gives the node
+		const nodeId = (logName === 'local' ? getThisNodeId(this) : getIdOfRemoteNode(logName, this)) as number;
 		if (this.nodeLogs) {
-			this.nodeLogs![nodeId] ??= log;
+			// `local` owns this node's slot even when a log named for this host was listed first
+			if (logName === 'local') this.nodeLogs[nodeId] = log;
+			else this.nodeLogs[nodeId] ??= log;
 		}
 		this.updates++;
 		this.logByName.set(logName, log);
@@ -303,16 +318,29 @@ export class RocksTransactionLogStore extends EventEmitter {
 			return this.nodeLogs;
 		}
 		this.nodeLogs = [];
-		for (const logName of this.rootStore.listLogs()) {
-			const log = this.rootStore.useLog(logName);
-			this.addLogToMaps(logName, log);
+		try {
+			for (const logName of this.rootStore.listLogs()) {
+				const log = this.rootStore.useLog(logName);
+				this.addLogToMaps(logName, log);
+			}
+			if (!this.listeningForLogs) {
+				this.rootStore.on('new-transaction-log', (logName) => {
+					if (!this.nodeLogs || this.logByName.has(logName)) return; // already added, or the next call lists it
+					try {
+						this.addLogToMaps(logName, this.rootStore.useLog(logName));
+					} catch (error) {
+						this.nodeLogs = undefined;
+						this.updates++;
+						harperLogger.error?.(`Could not map transaction log ${logName}`, error);
+					}
+				});
+				this.listeningForLogs = true;
+			}
+		} catch (error) {
+			// a partial list, or one nothing keeps current, would be served as complete from here on
+			this.nodeLogs = undefined;
+			throw error;
 		}
-		this.rootStore.on('new-transaction-log', (logName) => {
-			if (this.logByName.has(logName)) return; // already added
-			// Add this to our logs
-			const log = this.rootStore.useLog(logName);
-			this.addLogToMaps(logName, log);
-		});
 		return this.nodeLogs;
 	}
 
@@ -329,6 +357,8 @@ export class RocksTransactionLogStore extends EventEmitter {
 	getRange(options: {
 		start?: number;
 		exactStart?: boolean;
+		/** In a merged exact-start range, keep each physical log's initial contiguous run at start. */
+		onlyStartKey?: boolean;
 		exclusiveStart?: boolean;
 		end?: number;
 		log?: string | number;
@@ -552,7 +582,24 @@ export class RocksTransactionLogStore extends EventEmitter {
 					}
 				}
 			};
-			const read = peekAhead ? safePeek : safeNext;
+			const startKey = options.onlyStartKey && options.exactStart ? options.start : undefined;
+			const closeSources =
+				startKey === undefined
+					? undefined
+					: () => {
+							for (const iterator of iterators) iterator.close();
+							return { done: true as const, value: undefined };
+						};
+			const readSource = peekAhead ? safePeek : safeNext;
+			const read =
+				startKey === undefined
+					? readSource
+					: (iterator: TrackedIterator, log: TransactionLog): LogResult => {
+							const result = readSource(iterator, log);
+							if (result.done || result.value.timestamp === startKey) return result;
+							iterator.close();
+							return { done: true, value: undefined };
+						};
 			const trackLastEntry = attributeCorruption || bounded;
 			const pull = (i: number) => {
 				const iterator = iterators[i];
@@ -627,14 +674,15 @@ export class RocksTransactionLogStore extends EventEmitter {
 							if (peekAhead) {
 								// consumed only once returned, so the log's iterator stands at the first entry not returned
 								iterators[earliestIndex].next();
-								nextEntries[earliestIndex] = safePeek(iterators[earliestIndex], logs[earliestIndex]);
-							} else nextEntries[earliestIndex] = safeNext(iterators[earliestIndex], logs[earliestIndex]);
+							}
+							nextEntries[earliestIndex] = read(iterators[earliestIndex], logs[earliestIndex]);
 							midTransaction = !earliest.endTxn;
 							return {
 								value: onlyKeys ? earliest.timestamp : earliest,
 								done: false,
 							};
 						}
+						if (closeSources) return closeSources();
 						// All current entries are done; force the retry pass to re-poll
 						nextEntries.length = 0;
 					}
@@ -677,6 +725,7 @@ export class RocksTransactionLogStore extends EventEmitter {
 					return iterators.some((iterator, i) => !safePeek(iterator, logs[i]).done);
 				},
 			};
+			if (closeSources) aggregateIterator.return = closeSources;
 			iterable.iterate = () => aggregateIterator;
 		}
 		const mappedAggregateIterable = iterable.map(({ timestamp, data, endTxn, logName }: NamedTransactionEntry) => {
@@ -792,4 +841,9 @@ export class RocksTransactionLogStore extends EventEmitter {
 
 	/** Removes nothing: a transaction log loses entries only as whole files (`purgeLogs`). */
 	async remove() {}
+}
+
+function sameRecordBytes(entry: any, recordBytes: Buffer): boolean {
+	const stored = entry.getBinaryRecordId?.();
+	return stored !== undefined && Buffer.compare(stored, recordBytes) === 0;
 }

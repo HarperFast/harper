@@ -344,7 +344,7 @@ describe('mcp/resources', () => {
 			const body = JSON.parse(opsRes.contents[0].text);
 			assert.equal(body.serverInfo.name, 'harper-mcp');
 			assert.equal(body.profile, 'operations');
-			assert.deepEqual(body.protocolVersions, ['2025-06-18', '2025-03-26']);
+			assert.deepEqual(body.protocolVersions, ['2025-11-25', '2025-06-18', '2025-03-26']);
 
 			const appRes = await readResource({ uri: 'harper://about', user: SUPER, profile: 'application' });
 			assert.equal(appRes.ok, true);

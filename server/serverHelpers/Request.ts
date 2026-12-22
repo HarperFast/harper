@@ -1,11 +1,12 @@
 import type { IncomingMessage as NodeIncomingMessage, ServerResponse as NodeServerResponse } from 'node:http';
+import { validateHeaderName, validateHeaderValue } from 'node:http';
 import type { Socket } from 'node:net';
 import { TLSSocket } from 'node:tls';
-import { setMaxListeners } from 'node:events';
+import { EventEmitter, setMaxListeners } from 'node:events';
 import { Readable } from 'node:stream';
 import { Headers as ResponseHeaders } from './Headers.ts';
 import { NodeAdapterResponse, type AdaptedResponse } from './NodeAdapterResponse.ts';
-import type { ConnectionInfo } from './proxyProtocol.ts';
+import type { ConnectionInfo, ProxiedConnection } from './proxyProtocol.ts';
 import harperLogger from '../../utility/logging/harper_logger.ts';
 import type { ResourceBody } from '../../resources/ResourceInterface.ts';
 
@@ -47,6 +48,8 @@ export class Request<Body = any> {
 	public createdResource?: boolean;
 	public newLocation?: string;
 	public isWebSocket?: boolean;
+	/** The WebSocket subprotocol the handshake answered, when a `server.ws()` handler on the port registered it. */
+	declare webSocketProtocol?: string;
 	public user?: any; // User object can be attached during authentication
 	public response: {
 		status?: number;
@@ -66,6 +69,8 @@ export class Request<Body = any> {
 	public authorize?: boolean;
 	public lastModified?: number;
 	public lastRefreshed?: number;
+	/** The `Last-Event-ID` header an event-stream client sends when it reconnects. */
+	declare public lastEventId?: string;
 
 	constructor(nodeRequest: IncomingMessage, nodeResponse?: NodeServerResponse) {
 		this.method = nodeRequest.method;
@@ -221,59 +226,70 @@ export class Request<Body = any> {
 	withNodeAdapter(
 		handler: (request: NodeIncomingMessage, response: NodeServerResponse) => void | Promise<void>
 	): Promise<AdaptedResponse> {
-		const reqHeaders: Record<string, string | string[]> = {};
-		for (const [key, value] of this.headers) {
-			const lowerKey = key.toLowerCase();
-			if (lowerKey === '__proto__')
-				Object.defineProperty(reqHeaders, lowerKey, { value, configurable: true, enumerable: true, writable: true });
-			else reqHeaders[lowerKey] = value;
-		}
-
-		// Proxy the underlying IncomingMessage so body streaming works, but expose
-		// the current Request's (possibly middleware-mutated) method/url/headers.
-		const self = this;
-		const nodeReq = new Proxy(this._nodeRequest, {
-			get(target, prop, receiver) {
-				if (prop === 'method') return self.method;
-				if (prop === 'url') return self.url;
-				if (prop === 'headers') return reqHeaders;
-				return Reflect.get(target, prop, receiver);
-			},
-		}) as NodeIncomingMessage;
-
-		let nodeRes!: NodeAdapterResponse;
-		const response = new Promise<AdaptedResponse>((resolve, reject) => {
-			nodeRes = new NodeAdapterResponse(nodeReq, this._nodeResponse, resolve, reject);
-		});
-
-		const signal = this.signal;
-		const onAbort = () => nodeRes.destroy(nodeRes.headersSent ? undefined : signal.reason);
-		if (signal.aborted) onAbort();
-		else {
-			signal.addEventListener('abort', onAbort, { once: true });
-			nodeRes.once('close', () => signal.removeEventListener('abort', onAbort));
-		}
-
-		const onHandlerFailure = (error: Error) => {
-			if (!nodeRes.writableEnded) nodeRes.destroy(error);
-			else harperLogger.warn('withNodeAdapter handler failed after ending its response', error);
-		};
-		let handlerResult: void | Promise<void>;
-		try {
-			handlerResult = handler(nodeReq, nodeRes);
-		} catch (error) {
-			onHandlerFailure(error as Error);
-			return response;
-		}
-		if (typeof (handlerResult as Promise<void>)?.then === 'function') {
-			Promise.resolve(handlerResult).catch(onHandlerFailure);
-		}
-		return response;
+		return adaptToNode(this, this._nodeRequest, this._nodeResponse, handler);
 	}
 	sendEarlyHints(link: string, headers: Record<string, any> = {}) {
 		headers.link = link;
 		this._nodeResponse.writeEarlyHints(headers);
 	}
+}
+
+/** Request.withNodeAdapter() and UwsRequest.withNodeAdapter(), for a request whose IncomingMessage is `target`. */
+function adaptToNode(
+	request: { method: string; url: string; headers: Iterable<[string, any]>; signal: AbortSignal },
+	target: object,
+	nodeResponse: NodeServerResponse | undefined,
+	handler: (request: NodeIncomingMessage, response: NodeServerResponse) => void | Promise<void>,
+	overrides?: Record<string, unknown>
+): Promise<AdaptedResponse> {
+	const reqHeaders: Record<string, string | string[]> = {};
+	for (const [key, value] of request.headers) {
+		const lowerKey = key.toLowerCase();
+		if (lowerKey === '__proto__')
+			Object.defineProperty(reqHeaders, lowerKey, { value, configurable: true, enumerable: true, writable: true });
+		else reqHeaders[lowerKey] = value;
+	}
+
+	// Proxy the underlying IncomingMessage (or the body stream standing in for it) so body streaming works,
+	// but expose the current Request's (possibly middleware-mutated) method/url/headers.
+	const nodeReq = new Proxy(target, {
+		get(target, prop, receiver) {
+			if (prop === 'method') return request.method;
+			if (prop === 'url') return request.url;
+			if (prop === 'headers') return reqHeaders;
+			if (overrides && typeof prop === 'string' && Object.hasOwn(overrides, prop)) return overrides[prop];
+			return Reflect.get(target, prop, receiver);
+		},
+	}) as NodeIncomingMessage;
+
+	let nodeRes!: NodeAdapterResponse;
+	const response = new Promise<AdaptedResponse>((resolve, reject) => {
+		nodeRes = new NodeAdapterResponse(nodeReq, nodeResponse, resolve, reject);
+	});
+
+	const signal = request.signal;
+	const onAbort = () => nodeRes.destroy(nodeRes.headersSent ? undefined : signal.reason);
+	if (signal.aborted) onAbort();
+	else {
+		signal.addEventListener('abort', onAbort, { once: true });
+		nodeRes.once('close', () => signal.removeEventListener('abort', onAbort));
+	}
+
+	const onHandlerFailure = (error: Error) => {
+		if (!nodeRes.writableEnded) nodeRes.destroy(error);
+		else harperLogger.warn('withNodeAdapter handler failed after ending its response', error);
+	};
+	let handlerResult: void | Promise<void>;
+	try {
+		handlerResult = handler(nodeReq, nodeRes);
+	} catch (error) {
+		onHandlerFailure(error as Error);
+		return response;
+	}
+	if (typeof (handlerResult as Promise<void>)?.then === 'function') {
+		Promise.resolve(handlerResult).catch(onHandlerFailure);
+	}
+	return response;
 }
 
 /**
@@ -390,16 +406,20 @@ export class BunRequest {
 }
 
 /**
- * uWebSockets.js Request adapter. Wraps the data extracted from a uWS HttpRequest/HttpResponse
- * (which is only valid synchronously inside the route handler) into Harper's request interface,
- * matching BunRequest. Intended for the plaintext-UDS-behind-symphony path: TLS/mTLS are
- * terminated upstream, so peerCertificate/authorized are not available here and the real client
- * IP arrives via the X-Forwarded-For header.
+ * uWS Request adapter. Wraps the data extracted from a uWS HttpRequest/HttpResponse (which is only valid
+ * synchronously inside the route handler) into Harper's request interface. On a per-worker mirror the client,
+ * its TLS facts and its certificate come from the connection's PROXY header (`socket`), read as Request reads
+ * the Node mirror's socket; on a TCP listener, from the peer address.
  */
 export class UwsRequest {
 	#body: UwsRequestBody | undefined;
 	#isSecure: boolean;
 	#ip: string | undefined;
+	#socket: ProxiedConnection | undefined;
+	#mtlsConfig: any;
+	#peerCertificate: any;
+	#response:
+		{ cork(callback: () => void): unknown; writeEarlyHints(headerLines: string | Uint8Array): boolean } | undefined;
 	#signal: AbortSignal | undefined;
 	#abortController: AbortController | undefined;
 	#transportAborted = false;
@@ -409,6 +429,8 @@ export class UwsRequest {
 	public url: string;
 	public headers: RequestHeaders;
 	public isWebSocket?: boolean;
+	/** The WebSocket subprotocol the handshake answered, when a `server.ws()` handler on the port registered it. */
+	declare webSocketProtocol?: string;
 	public user?: any;
 	public response: {
 		status?: number;
@@ -424,12 +446,19 @@ export class UwsRequest {
 		secure?: boolean;
 		body?: UwsRequestBody;
 		signal?: AbortSignal;
+		socket?: ProxiedConnection;
+		mtlsConfig?: any;
+		/** The uWS response, for early hints */
+		response?: { cork(callback: () => void): unknown; writeEarlyHints(headerLines: string | Uint8Array): boolean };
 	}) {
 		this.method = source.method;
 		this.url = source.url;
 		this.headers = new RequestHeaders(source.headers);
 		this.#isSecure = !!source.secure;
 		this.#ip = source.ip;
+		this.#socket = source.socket;
+		this.#mtlsConfig = source.mtlsConfig;
+		this.#response = source.response;
 		this.#body = source.body;
 		this.#signal = source.signal;
 		if (this.#signal) setMaxListeners(0, this.#signal);
@@ -449,35 +478,30 @@ export class UwsRequest {
 		else this.url = pathname;
 	}
 	get protocol() {
-		// Behind symphony the on-the-wire hop is plaintext; the original scheme is conveyed
-		// by the proxy (X-Forwarded-Proto) or assumed from the listener's secure flag.
+		if (this.#socket) return this.#socket.connectionInfo?.tls ? 'https' : 'http';
 		const xfp = this.headers.get('x-forwarded-proto');
 		if (xfp) return Array.isArray(xfp) ? xfp[0] : xfp;
 		return this.#isSecure ? 'https' : 'http';
 	}
 	get ip() {
-		// A real peer address (direct-TCP path) is authoritative and unspoofable, so it wins. Only the
-		// symphony-UDS path — where the socket has no client address (#ip is left unset) and symphony is
-		// the trusted setter/stripper of X-Forwarded-For — falls back to XFF. This prevents a direct
-		// client from spoofing `X-Forwarded-For: 127.0.0.1` to satisfy local auth (security/auth.ts).
-		if (this.#ip) return this.#ip;
-		const xff = this.headers.get('x-forwarded-for');
-		if (xff) return (Array.isArray(xff) ? xff[0] : xff).split(',')[0].trim();
-		return '';
+		// a mirror connection without a PROXY header has no client address, as the Node mirror's has none
+		if (this.#socket) return this.#socket.remoteAddress;
+		return this.#ip ?? '';
 	}
 	get authorized() {
-		// TLS terminated upstream — client authorization not available at this hop.
-		return undefined;
+		return this.#socket?.authorized;
 	}
 	get peerCertificate() {
-		return null;
+		if (!this.#socket) return null;
+		// parsed once per connection: the socket's getPeerCertificate caches it
+		if (this.#peerCertificate === undefined) this.#peerCertificate = this.#socket.getPeerCertificate(true) || null;
+		return this.#peerCertificate;
 	}
 	get mtlsConfig() {
-		return undefined;
+		return this.#mtlsConfig;
 	}
-	get connectionInfo() {
-		// TLS terminated upstream — no PROXY v2 decoding at this hop.
-		return undefined;
+	get connectionInfo(): ConnectionInfo | undefined {
+		return this.#socket?.connectionInfo;
 	}
 	get body() {
 		// Bodyless requests get an already-ended empty stream so consumers can still read it uniformly.
@@ -520,8 +544,68 @@ export class UwsRequest {
 	get nodeRequest() {
 		return null;
 	}
-	sendEarlyHints(_link: string, _headers: Record<string, any> = {}) {
-		// Early hints not wired for the uWS path
+	/**
+	 * As Request.withNodeAdapter(). uWS has no IncomingMessage, so the body stream stands in for one, with
+	 * the request line and a socket that carries the client's address.
+	 */
+	withNodeAdapter(
+		handler: (request: NodeIncomingMessage, response: NodeServerResponse) => void | Promise<void>
+	): Promise<AdaptedResponse> {
+		const body = this.body;
+		// readable and complete as on-finished reads an IncomingMessage: finished once its body has ended. It
+		// listens on the socket too, which closes when the client leaves.
+		const proxied = this.#socket;
+		const socket = Object.assign(new EventEmitter(), {
+			remoteAddress: this.ip || undefined,
+			// a mirror's socket is plain, as the Node mirror's is; the PROXY header's facts come with it
+			encrypted: proxied ? undefined : this.#isSecure,
+			remotePort: proxied?.remotePort,
+			authorized: proxied?.authorized,
+			getPeerCertificate: proxied?.getPeerCertificate,
+			connectionInfo: proxied?.connectionInfo,
+		});
+		const signal = this.signal;
+		Object.defineProperty(socket, 'readable', {
+			get: () => !body.readableEnded && !body.destroyed && !signal.aborted,
+		});
+		Object.defineProperty(socket, 'writable', { get: () => !signal.aborted });
+		if (signal.aborted) queueMicrotask(() => socket.emit('close'));
+		else signal.addEventListener('abort', () => socket.emit('close'), { once: true });
+		return adaptToNode(this, body, undefined, handler, {
+			httpVersion: '1.1',
+			httpVersionMajor: 1,
+			httpVersionMinor: 1,
+			socket,
+			connection: socket,
+			get complete() {
+				return body.readableEnded;
+			},
+		});
+	}
+	sendEarlyHints(link: string, headers: Record<string, any> = {}) {
+		const response = this.#response;
+		if (!response || this.isAborted) return;
+		headers.link = link;
+		let lines = '';
+		// Link first, as Node's writeEarlyHints writes it
+		for (const name of ['link', ...Object.keys(headers).filter((key) => key !== 'link')]) {
+			const value = headers[name];
+			if (value === undefined) continue;
+			const text = Array.isArray(value) ? value.join(', ') : String(value);
+			validateHeaderName(name);
+			validateHeaderValue(name, text);
+			lines += `${name}: ${text}\r\n`;
+		}
+		// a header getter above can abort the request or select its final response
+		if (this.#response !== response || this.isAborted) return;
+		try {
+			// latin1, as Node writes header bytes; a response that has ended throws
+			response.cork(() => response.writeEarlyHints(Buffer.from(lines, 'latin1')));
+		} catch {}
+	}
+	/** The final response has been selected, so no more early hints */
+	endEarlyHints() {
+		this.#response = undefined;
 	}
 }
 
@@ -529,10 +613,17 @@ export class UwsRequest {
 // as it arrives off the socket, so consumers (streamToBuffer, future streaming deserializers) see a
 // real stream instead of a pre-buffered blob. Extends Readable so it matches the RequestBody/
 // BunRequestBody contract — on/pipe, `for await` async iteration, destroy() for abort handling.
-// _read() is a no-op because flow is driven by push() from the uWS onData callback; uWS has no inbound
-// backpressure, so pushed-but-unread chunks queue here (bounded by the server's maxBodyBytes ceiling).
+// The server pauses the socket when push() reports a full buffer and resumes it through onRead.
 export class UwsRequestBody extends Readable {
-	_read() {}
+	onRead: (() => void) | undefined;
+	_read() {
+		this.onRead?.();
+	}
+	// a destroyed body is never read again, so a paused upload resumes and its rest is dropped
+	_destroy(error: Error | null, callback: (error?: Error | null) => void) {
+		this.onRead?.();
+		callback(error);
+	}
 }
 
 class RequestBody {

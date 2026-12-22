@@ -158,20 +158,22 @@ An open GET alone does not mean that updates are still being delivered. A table 
 
 ## Resuming a dropped stream
 
-Every frame Harper sends on the GET-SSE channel carries a monotonic SSE event id (the `id:` field). Harper keeps a bounded per-session **replay buffer** of the most recent 100 frames. When a dropped connection reconnects, the client sends the id of the last frame it saw in the standard `Last-Event-ID` header:
+Every frame Harper sends on the GET-SSE channel carries an SSE event id (the `id:` field) of the form `<stream>-<n>`: a random id for the GET stream, then the frame's number on that stream. No id repeats within a session, across reconnects or workers <VersionBadge type="changed" version="v5.5.0" />; before 5.5, ids were bare numbers that restarted at `1` on a new stream. Harper keeps a bounded **replay buffer** of the stream's most recent 100 frames. When a dropped connection reconnects, the client sends the id of the last frame it saw in the standard `Last-Event-ID` header:
 
 ```
 GET /mcp HTTP/1.1
 Mcp-Session-Id: 0c8f...
-Last-Event-ID: 137
+Last-Event-ID: 3f9c0a1b2d4e5f60-137
 ```
 
-Harper replays buffered frames with a higher id (exclusive) before live frames resume, subject to the per-worker limits below. On reconnect, Harper restores persisted subscriptions under the current GET permissions, bounded by the original subscribing POST expiry and the current GET expiry. The GET response waits for restoration before returning HTTP `200`. Expired, denied, or no-longer-subscribable entries are removed. A transient row-backed restoration failure retains the URI and returns HTTP `503` with `Retry-After: 1` (Changed in: v5.4.0); an uncategorized error or 15-second timeout from a custom `subscribe` method is logged and the URI is retained without failing the GET stream, though that URI delivers no updates until the client re-subscribes that URI or reconnects (re-send `resources/subscribe` or reconnect to retry it). Resend `GET /mcp` with the same `Mcp-Session-Id`, `Mcp-Protocol-Version` and, if used, `Last-Event-ID` headers, using valid authorization. A `503` alone does not require repeating `initialize` or the subscribe POSTs. An absent session returns HTTP `404`.
+When that id names the stream the GET replaces, the GET continues that stream: Harper replays the buffered frames sent after that id, then live frames resume with the stream's next numbers, subject to the per-worker limits below. Any other GET starts a new stream. On reconnect, Harper restores persisted subscriptions under the current GET permissions, bounded by the original subscribing POST expiry and the current GET expiry. The GET response waits for restoration before returning HTTP `200`. Expired, denied, or no-longer-subscribable entries are removed. A transient row-backed restoration failure retains the URI and returns HTTP `503` with `Retry-After: 1` (Changed in: v5.4.0); an uncategorized error or 15-second timeout from a custom `subscribe` method is logged and the URI is retained without failing the GET stream, though that URI delivers no updates until the client re-subscribes that URI or reconnects (re-send `resources/subscribe` or reconnect to retry it). Resend `GET /mcp` with the same `Mcp-Session-Id`, `Mcp-Protocol-Version` and, if used, `Last-Event-ID` headers, using valid authorization. A `503` alone does not require repeating `initialize` or the subscribe POSTs. An absent session returns HTTP `404`.
 
 Caveats, all best-effort by design:
 
-- **Buffer bound.** Only the last 100 frames are retained; a client that was disconnected long enough to miss more than 100 frames will not get the older ones. A non-numeric `Last-Event-ID` replays the entire buffer.
-- **Per-worker.** The replay buffer and event-id sequence live on the worker that served the original stream. If the reconnecting `GET` lands on a different worker (one that never held the prior stream), its buffer is empty and there is nothing to replay. Persisted subscription state can restore on the new worker, but the old notification history cannot.
+- **Buffer bound.** Only the last 100 frames are retained; a client that was disconnected long enough to miss more than 100 frames will not get the older ones.
+- **Same stream only.** A `Last-Event-ID` that names another stream, or that Harper did not issue, replays nothing, because MCP forbids replaying a different stream's messages. Before 5.5, a non-numeric `Last-Event-ID` replayed the entire buffer.
+- **Open stream only.** A stream, with its buffer, ends when Harper sees its connection close. Replay works when the client reconnects before that, as after a network drop the server has not yet noticed.
+- **Per-worker.** The replay buffer lives on the worker that served the original stream. If the reconnecting `GET` lands on a different worker, it starts a new stream with nothing to replay. Persisted subscription state can restore on the new worker, but the old notification history cannot.
 
 ## Not yet supported
 

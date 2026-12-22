@@ -4,14 +4,21 @@
  * Maps Harper's HTTP handler signature `(request, nextHandler) => { status,
  * headers, body }` to/from the transport's normalized Request/Response.
  * Auth runs upstream via `{ after: 'authentication' }` on the registration,
- * so `request.user` is already populated when this handler fires.
+ * so `request.user` is already populated when this handler fires. A refused
+ * credential is deferred to this handler, which checks the Origin first.
  *
  * SSE responses (reserved for #619) are returned as `{ body: iterable,
  * headers: { 'content-type': 'text/event-stream' } }`. Harper's serializer
  * at `server/serverHelpers/contentTypes.ts:128-162` picks the SSE writer
  * automatically and pipes the iterable to the wire.
  */
-import { handleMcpRequest, type McpProfile, type NormRequest, type NormResponse } from '../transport.ts';
+import {
+	handleMcpRequest,
+	mcpOriginRefusal,
+	type McpProfile,
+	type NormRequest,
+	type NormResponse,
+} from '../transport.ts';
 import {
 	credentialRejectionResponse,
 	getDeferredCredentialRejection,
@@ -38,7 +45,7 @@ interface BodyStream {
 	on(event: 'close', listener: () => void): unknown;
 }
 
-interface HarperHttpRequest {
+export interface HarperHttpRequest {
 	method: string;
 	headers: Iterable<[string, string | string[]]> & { get?: (name: string) => string | undefined };
 	body?: BodyStream;
@@ -68,13 +75,19 @@ export interface McpAuthentication {
 	resourceMetadata?: string;
 }
 
+export interface McpHandlerOptions {
+	stateless?: boolean;
+}
+
 const AUTHENTICATION_OPTIONAL: McpAuthentication = Object.freeze({ required: false });
 
 export function createHarperHttpHandler(
 	profile: McpProfile,
-	authentication: McpAuthentication = AUTHENTICATION_OPTIONAL
+	authentication: McpAuthentication = AUTHENTICATION_OPTIONAL,
+	options: McpHandlerOptions = {}
 ) {
 	const requirePrincipal = authentication.required === true;
+	const stateless = options.stateless === true;
 	return async function mcpHarperHttpHandler(
 		request: HarperHttpRequest,
 		nextHandler: (req: HarperHttpRequest) => unknown
@@ -82,6 +95,11 @@ export function createHarperHttpHandler(
 		// WebSocket upgrades aren't ours — let the next handler take it.
 		if (request.isWebSocket) return nextHandler(request);
 
+		const originRefused = mcpOriginRefusal(profile, originOf(request.headers));
+		if (originRefused) {
+			discardBody(request.body);
+			return toHarperResponse(originRefused);
+		}
 		const settledCredentialRejection = settleDeferredCredentialRejection(request);
 		if (settledCredentialRejection) {
 			discardBody(request.body);
@@ -125,6 +143,7 @@ export function createHarperHttpHandler(
 			profile,
 			clientIp: request.ip,
 			baseUrl: protocol && request.host ? `${protocol}://${request.host}` : undefined,
+			stateless,
 		};
 
 		const res = await handleMcpRequest(norm);
@@ -132,14 +151,63 @@ export function createHarperHttpHandler(
 	};
 }
 
+/**
+ * Harper-HTTP middleware answering a refused Origin on an MCP request with 403, for registration
+ * `before: 'authentication'`. That middleware answers some requests with 401 before any route runs: every refused
+ * operations credential, and an authentication fault on the application port, such as a malformed Basic value
+ * (MCP 2025-11-25). With `mountPath`, which the operations profile registers literally, it guards each request
+ * Fastify routes there, from the default chain; without it, the route it is mounted on.
+ */
+export function createOriginGuardMiddleware(profile: McpProfile, mountPath?: string) {
+	return function mcpOriginGuardMiddleware(
+		request: HarperHttpRequest & { pathname?: string },
+		nextHandler: (req: HarperHttpRequest) => unknown
+	): unknown {
+		if (request.isWebSocket || !GUARDED_METHODS.has(request.method)) return nextHandler(request);
+		const origin = originOf(request.headers);
+		if (origin === undefined || (mountPath !== undefined && routedPath(request.pathname) !== mountPath))
+			return nextHandler(request);
+		const refused = mcpOriginRefusal(profile, origin);
+		if (!refused) return nextHandler(request);
+		discardBody(request.body);
+		return toHarperResponse(refused);
+	};
+}
+
+// Fastify also answers HEAD for the GET route.
+const GUARDED_METHODS = new Set(['POST', 'GET', 'HEAD', 'DELETE']);
+
+function originOf(headers: HarperHttpRequest['headers']): string | undefined {
+	return (headers.get ? headers.get('origin') : normalizeHeaders(headers).origin) ?? undefined;
+}
+
+/**
+ * The path Fastify's router matches: an absolute-form target loses its origin, the path ends at `#` as well as `?`,
+ * and `decodeURI` decodes it but keeps an encoded separator, so `/%6dcp` routes to `/mcp` and `/m%2Fcp` routes nowhere.
+ */
+function routedPath(pathname: string | undefined): string | undefined {
+	if (pathname === undefined) return undefined;
+	let path = pathname.charCodeAt(0) === 47 ? pathname : pathname.replace(ABSOLUTE_FORM_ORIGIN, '/');
+	const fragment = path.indexOf('#');
+	if (fragment !== -1) path = path.slice(0, fragment);
+	if (!path.includes('%')) return path;
+	try {
+		return decodeURI(path);
+	} catch {
+		return path;
+	}
+}
+const ABSOLUTE_FORM_ORIGIN = /^https?:\/\/.*?\//;
+
 let warnedNoResourceMetadata = false;
 
 /**
- * Names the RFC 9728 protected-resource metadata in a 401's Bearer challenge. The configured URL is authoritative;
- * otherwise the active Bearer validators' declarations count only when they all name the same URL, because
- * registrations are worker-global and load in no fixed order, so a disagreement could send a client to an
- * authorization server that does not protect this mount. Read per 401: a validator's plugin can load after this
- * mount and unregister on reload.
+ * Names the RFC 9728 protected-resource metadata in a 401's Bearer challenge. The configured URL is authoritative.
+ * For a token a validator refused, that validator's declaration is used, or none when it declared none: another
+ * validator's authorization server did not issue the token. Otherwise the active Bearer validators' declarations
+ * count only when they all name the same URL, because registrations are worker-global and load in no fixed order,
+ * so a disagreement could send a client to an authorization server that does not protect this mount. Read per
+ * 401: a validator's plugin can load after this mount and unregister on reload.
  */
 function nameResourceMetadata(
 	headers: Headers,
@@ -147,8 +215,14 @@ function nameResourceMetadata(
 	authentication: McpAuthentication,
 	credentialRejected: boolean
 ): void {
-	const resourceMetadata = authentication.resourceMetadata ?? declaredResourceMetadata();
-	if (!resourceMetadata && authentication.required && !warnedNoResourceMetadata) {
+	const rejectedBy = credentialRejected
+		? getDeferredCredentialRejection(request)?.validatorResourceMetadata
+		: undefined;
+	const resourceMetadata =
+		authentication.resourceMetadata ??
+		(rejectedBy === undefined ? declaredResourceMetadata() : (rejectedBy ?? undefined));
+	// a refusing validator that declared nothing is not a misconfiguration
+	if (!resourceMetadata && authentication.required && rejectedBy === undefined && !warnedNoResourceMetadata) {
 		warnedNoResourceMetadata = true;
 		harperLogger.warn(
 			'MCP application profile requires authentication but has no single protected-resource metadata URL: set ' +

@@ -1,5 +1,5 @@
 import { ClientError } from '../utility/errors/hdbError.ts';
-import { credentialRejectionError, isCredentialRejection } from './credentialRejection.ts';
+import { credentialRejectionError, isCredentialRejection, rejectingValidatorMetadata } from './credentialRejection.ts';
 import { serializeMessage, findBestSerializer } from '../server/serverHelpers/contentTypes.ts';
 import { Headers } from '../server/serverHelpers/Headers.ts';
 
@@ -11,6 +11,7 @@ export type DeferredCredentialRejection = {
 	readonly status: number;
 	readonly message: string;
 	readonly strategy: string;
+	readonly validatorResourceMetadata?: string | null;
 };
 
 const CREDENTIAL_REJECTION_STATUS = 401;
@@ -24,10 +25,12 @@ const CREDENTIAL_REJECTION_STATUS = 401;
  */
 export function deferCredentialRejection(request: any, error: { message?: string }, strategy: string): void {
 	if (getDeferredCredentialRejection(request)) return;
+	const validatorResourceMetadata = rejectingValidatorMetadata(request, error);
 	const deferred: DeferredCredentialRejection = Object.freeze({
 		status: CREDENTIAL_REJECTION_STATUS,
 		message: error?.message ?? 'Unauthorized',
 		strategy,
+		...(validatorResourceMetadata === undefined ? {} : { validatorResourceMetadata }),
 	});
 	Object.defineProperty(request, DEFERRED_CREDENTIAL_REJECTION, {
 		value: deferred,
@@ -142,17 +145,26 @@ const REJECTED_IN_PLACE = Symbol('harper.authenticationRejectedInPlace');
  * resolved value, so a returned 401 is invisible to it; without this record such an upgrade would
  * continue with no principal on a fault that failed the equivalent HTTP request closed.
  */
-export function markAuthenticationRejectedInPlace(request: any, status: number, message: string): void {
+export type InPlaceRejectionCause = 'credentials' | 'certificate' | 'internal';
+
+export function markAuthenticationRejectedInPlace(
+	request: any,
+	status: number,
+	message: string,
+	cause: InPlaceRejectionCause = 'credentials'
+): void {
 	if (request?.[REJECTED_IN_PLACE]) return;
 	Object.defineProperty(request, REJECTED_IN_PLACE, {
-		value: Object.freeze({ status, message }),
+		value: Object.freeze({ status, message, cause }),
 		enumerable: false,
 		configurable: false,
 		writable: false,
 	});
 }
 
-export function getAuthenticationRejectedInPlace(request: any): { status: number; message: string } | undefined {
+export function getAuthenticationRejectedInPlace(
+	request: any
+): { status: number; message: string; cause: InPlaceRejectionCause } | undefined {
 	return request?.[REJECTED_IN_PLACE];
 }
 

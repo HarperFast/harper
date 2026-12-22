@@ -29,3 +29,9 @@ repo that the shared layers don't cover:
   `storage.engine: lmdb` or `HARPER_STORAGE_ENGINE=lmdb`). Tests
   should exercise the primary path; flag PRs that test only the
   fallback.
+
+## Harper Pro
+
+Pro-only features and their reference pages belong under `pro/`. A Pro change can use core internals. Run `npm run pro:build` before `npm run pro:test:unit`. Integration suites run via the root `pro:test:integration:*` scripts.
+
+Check the core import boundary with `npm run check:pro-boundary` and the built core package with `npm run check:harper-pack`.

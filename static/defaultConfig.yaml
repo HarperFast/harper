@@ -1,4 +1,4 @@
-# Harper configuration file. Refer to https://docs.harperdb.io/docs/deployments/configuration
+# Harper configuration file. Refer to https://docs.harper.fast/reference/v5/configuration/overview
 ---
 http:
   compressionThreshold: 0
@@ -10,6 +10,7 @@ http:
   securePort: 9926
   mtls: false
   http2: false
+  domainSocketServer: uws
   timeout: 120000
 threads:
   count: null

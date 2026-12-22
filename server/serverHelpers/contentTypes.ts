@@ -1,8 +1,11 @@
 import { streamAsJSON, stringify, parse } from './JSONStream.ts';
+import { CHECKS_BUDGET } from '../../utility/eventLoopBudget.ts';
 import { pack, unpack, Packr } from 'msgpackr';
 import { decode, Encoder } from 'cbor-x';
 import { createBrotliCompress, brotliCompress, constants } from 'node:zlib';
-import { ClientError, ReadSnapshotExpiredError } from '../../utility/errors/hdbError.ts';
+import { ClientError, ReadSnapshotExpiredError, SubscriptionOverflowError } from '../../utility/errors/hdbError.ts';
+import { IterableEventQueue } from '../../resources/IterableEventQueue.ts';
+import { METRIC } from '../../resources/analytics/metadata.ts';
 import stream, { Readable, Transform } from 'node:stream';
 import { server } from '../Server.ts';
 import { _assignPackageExport } from '../../globals.js';
@@ -20,6 +23,7 @@ import fp from 'fastify-plugin';
 import { parseMultipartRequest, releaseUnreadUpload } from './multipartParser.ts';
 import { deserializeMultipartForm, deserializeMultipartStream } from './multipartForm.ts';
 import { onStartup } from '../../utility/lifecycle.ts';
+import { EVENT_STREAM_CURSOR, tableEventSerializer, voidsEventId, type EventStreamCursor } from './eventStreamIds.ts';
 let JSONStringify: typeof JSON.stringify = stringify;
 let JSONParse: typeof JSON.parse = parse;
 let COMPRESSION_THRESHOLD: number | undefined;
@@ -235,11 +239,16 @@ mediaTypes.set('text/yaml', {
 const ndjsonHandler = {
 	serializeStream(data: any, _response?: Response, request?: any) {
 		if (data?.[Symbol.iterator] || data?.[Symbol.asyncIterator]) {
+			const countsOverflow = countSubscriptionOverflow(data, 'ndjson');
 			return errorFrameStream(
 				data,
 				(msg: any) => JSONStringify(msg) + '\n',
-				(error) => JSONStringify({ $harperStreamError: streamErrorRecord(error) }) + '\n',
-				request?.method === 'GET'
+				(error) => {
+					if (!countsOverflow && error instanceof SubscriptionOverflowError) recordSubscriptionOverflow('ndjson');
+					return JSONStringify({ $harperStreamError: streamErrorRecord(error) }) + '\n';
+				},
+				request?.method === 'GET',
+				carriesOverflow(data) ? isSubscriptionOverflow : undefined
 			);
 		}
 		return JSONStringify(data) + '\n';
@@ -276,15 +285,38 @@ function serializeSSEFieldValue(value: any) {
 	return SSE_LINE_BREAK.test(text) ? text.replace(SSE_LINE_BREAKS, '') : text;
 }
 
-mediaTypes.set('text/event-stream', {
+const eventStreamHandler = {
 	// Server-Sent Events (SSE)
 	serializeStream: function (iterable, _response?: Response, request?: any) {
+		const cursor: EventStreamCursor | undefined = request?.[EVENT_STREAM_CURSOR];
+		const countsOverflow = countSubscriptionOverflow(iterable, 'sse');
 		// create a readable stream that we use to stream out events from our subscription
 		return errorFrameStream(
 			iterable,
-			this.serialize,
-			(error) => this.serialize({ event: 'harper-error', data: streamErrorRecord(error) }),
-			request?.method === 'GET'
+			cursor ? tableEventSerializer(iterable, cursor, this.serialize) : this.serialize,
+			(error) => {
+				if (!countsOverflow && error instanceof SubscriptionOverflowError) recordSubscriptionOverflow('sse');
+				return this.serialize({
+					event: 'harper-error',
+					data: streamErrorRecord(error),
+					// An empty id clears the client's Last-Event-ID: reconnecting with a position that was just
+					// refused would replay to the same refusal on every retry. After a reload re-send the events
+					// discarded with an overflow can include the checkpoint that moved the client's position past it.
+					id:
+						cursor &&
+						(voidsEventId(error) ||
+							(error instanceof SubscriptionOverflowError && iterable.unresumableThrough === Infinity))
+							? ''
+							: undefined,
+				});
+			},
+			request?.method === 'GET',
+			// a subscription delivers what it closes with as its last event
+			cursor
+				? (value) => value instanceof Error || (value !== undefined && Object.is(value, iterable.closedWith))
+				: carriesOverflow(iterable)
+					? isSubscriptionOverflow
+					: undefined
 		);
 	},
 	serialize: function (message) {
@@ -319,7 +351,9 @@ mediaTypes.set('text/event-stream', {
 	},
 	compressible: false,
 	q: 0.8,
-});
+};
+mediaTypes.set('text/event-stream', eventStreamHandler);
+const framesSubscriptionOverflow = new Set<object>([ndjsonHandler, eventStreamHandler]);
 mediaTypes.set('application/x-www-form-urlencoded', {
 	deserialize(data) {
 		const stringData = Buffer.isBuffer(data) ? data.toString('utf8') : data;
@@ -474,8 +508,10 @@ const registerFastifySerializers = fp(
 					if (data.mapError && recoversRowErrors(type)) {
 						// indicate that we want iterator errors to be returned so we can serialize them in a meaningful way, if possible
 						const getColumns = data.getColumns;
+						const checked = data[CHECKS_BUDGET];
 						data = data.mapError(recoverRowError);
 						data.getColumns = getColumns;
+						if (checked) data[CHECKS_BUDGET] = true;
 					}
 					serialize = serializer.serializeStream;
 				} else serialize = serializer.serialize;
@@ -632,16 +668,21 @@ export function serialize(responseData, request, responseObject, target?, resour
 				// indicate that we want iterator errors to be returned so we can serialize them in a meaningful way, if possible
 				const getColumns = responseData.getColumns;
 				const appliedSelect = contentType === 'text/csv' && appliedSelects.get(responseData);
+				const checked = responseData[CHECKS_BUDGET];
 				responseData = responseData.mapError((error) => {
 					const row = recoverRowError(error);
 					logger.warn?.(`Error serializing error ${request?.url || request}: ${error}`);
 					return row;
 				});
 				responseData.getColumns = getColumns;
+				if (checked) responseData[CHECKS_BUDGET] = true;
 				if (appliedSelect) appliedSelects.set(responseData, appliedSelect);
 			}
 			const serialized = serializer.serializer.serializeStream(responseData, responseObject, request, target, resource);
-			if (!canCompress) return serialized;
+			const failsOnOverflow =
+				responseData instanceof IterableEventQueue && !framesSubscriptionOverflow.has(serializer.serializer);
+			if (failsOnOverflow) countSubscriptionOverflow(responseData, 'http');
+			if (!canCompress) return failsOnOverflow ? failOnOverflow(responseData, serialized) : serialized;
 			// a handler may return a complete body (msgpack does for arrays)
 			if (typeof serialized === 'string' || serialized instanceof Uint8Array) responseBody = serialized;
 			else {
@@ -649,7 +690,7 @@ export function serialize(responseData, request, responseObject, target?, resour
 				const source = typeof serialized.pipe === 'function' ? serialized : Readable.from(serialized);
 				const compressed = pipelineOnRead(source, createBrotliCompress(brotliOptions(contentType)));
 				if (source[streamStartup]) compressed[streamStartup] = source[streamStartup];
-				return compressed;
+				return failsOnOverflow ? failOnOverflow(responseData, compressed) : compressed;
 			}
 		} else responseBody = serializer.serializer.serialize(responseData, responseObject, request, target, resource);
 	}
@@ -1013,8 +1054,63 @@ function pipelineOnRead(source: Readable, transform: Transform): Transform {
 	return transform;
 }
 
-function errorFrameStream(iterable, transform, serializeError, eager: boolean) {
-	const transformed = transformIterable(iterable, transform, serializeError, eager);
+const isSubscriptionOverflow = (value: any) => value instanceof SubscriptionOverflowError;
+// A subscription arrives as its queue, or through a resource's async generator that forwards it with `yield*`.
+// Other sources skip the per-row check: it measured ~3% on an NDJSON export.
+const carriesOverflow = (source: any) =>
+	source instanceof IterableEventQueue || source?.[Symbol.toStringTag] === 'AsyncGenerator';
+
+/**
+ * A subscription that overflows delivers its error as its last value, which an encoder without an error frame would
+ * write as a row before ending the response cleanly. Its stream is failed when the subscription closes instead, which
+ * also reaches a reader that stopped reading.
+ */
+function failOnOverflow(queue: IterableEventQueue, output: any) {
+	// a complete body has nothing left to fail
+	if (typeof output === 'string' || output instanceof Uint8Array) return output;
+	if (typeof output?.destroy !== 'function' && !output?.[Symbol.asyncIterator] && !output?.[Symbol.iterator])
+		return output;
+	const stream = typeof output.destroy === 'function' ? output : Readable.from(output);
+	const onClose = () => {
+		if (!(queue.closedWith instanceof SubscriptionOverflowError)) return;
+		// runs from the subscription's 'close', which must reach its other listeners
+		try {
+			// nothing may be listening yet: the HTTP layer fails a body that reaches it destroyed, from its `errored`
+			if (typeof stream.listenerCount === 'function' && stream.listenerCount('error') === 0)
+				stream.once('error', () => {});
+			stream.destroy(queue.closedWith);
+		} catch (error) {
+			logger.warn?.('Could not fail a subscription response', error);
+		}
+	};
+	if (queue.closed) onClose();
+	// ahead of the resource's own listeners, so one that throws cannot skip it
+	else queue.prependOnceListener('close', onClose);
+	return stream;
+}
+
+function recordSubscriptionOverflow(transport: string) {
+	// through the server: the analytics module's own imports lead back to this one
+	try {
+		server.recordAnalytics?.(true, METRIC.SUBSCRIPTION_OVERFLOW, transport);
+	} catch (error) {
+		logger.warn?.('Could not record a subscription overflow', error);
+	}
+}
+
+/** Counts an overflow when the subscription closes: a stream that stopped reading may never read its error. */
+function countSubscriptionOverflow(iterable: any, transport: string): boolean {
+	if (!(iterable instanceof IterableEventQueue)) return false;
+	const onClose = () => {
+		if (iterable.closedWith instanceof SubscriptionOverflowError) recordSubscriptionOverflow(transport);
+	};
+	if (iterable.closed) onClose();
+	else iterable.prependOnceListener('close', onClose);
+	return true;
+}
+
+function errorFrameStream(iterable, transform, serializeError, eager: boolean, isFailure?: (value: any) => boolean) {
+	const transformed = transformIterable(iterable, transform, serializeError, eager, isFailure);
 	const readable = Readable.from(transformed);
 	const startup: StreamStartup = transformed[streamStartup];
 	startup.cancel = () => readable.destroy();
@@ -1029,7 +1125,9 @@ export function closesSourceOnDiscard(stream): boolean {
 
 export function discardSerializedStream(stream) {
 	if (typeof stream?.then === 'function') {
-		Promise.resolve(stream).then(discardSerializedStream, () => {});
+		Promise.resolve(stream)
+			.then(discardSerializedStream)
+			.catch(() => {});
 		return;
 	}
 	stream?.[streamStartup]?.cancel?.();
@@ -1052,9 +1150,12 @@ export function waitForStreamStartup(stream) {
 	});
 }
 
-function transformIterable(iterable, transform, serializeError, eager) {
+// `isFailure` names the values that are the source's failure rather than an item: they end the stream as a thrown
+// error does, so one that is the first step is still an HTTP status.
+function transformIterable(iterable, transform, serializeError, eager, isFailure?: (value: any) => boolean) {
 	let iterator;
 	let terminal = false;
+	let cancelled = false;
 	let first = true;
 	let started = false;
 	let firstStep;
@@ -1096,6 +1197,16 @@ function transformIterable(iterable, transform, serializeError, eager) {
 			return handleError(error);
 		}
 	};
+	// without `isFailure` both are the plain steps, with no added promise
+	const failOnFailure = isFailure
+		? (step) => (!terminal && !step.done && isFailure(step.value) ? handleError(step.value) : step)
+		: undefined;
+	const transformRaw = failOnFailure
+		? (step) => {
+				const checked = failOnFailure(step);
+				return checked.then ? checked.then(transformStep) : transformStep(checked);
+			}
+		: transformStep;
 	const getRawNext = () => {
 		if (terminal) return { done: true };
 		let step;
@@ -1104,8 +1215,8 @@ function transformIterable(iterable, transform, serializeError, eager) {
 		} catch (error) {
 			return handleError(error);
 		}
-		if (step.then) return step.then(undefined, handleError);
-		return step;
+		if (step.then) return step.then(failOnFailure, handleError);
+		return failOnFailure ? failOnFailure(step) : step;
 	};
 	const getNext = () => {
 		if (terminal) return { done: true };
@@ -1115,8 +1226,8 @@ function transformIterable(iterable, transform, serializeError, eager) {
 		} catch (error) {
 			return handleError(error);
 		}
-		if (step.then) return step.then(transformStep, handleError);
-		return transformStep(step);
+		if (step.then) return step.then(transformRaw, handleError);
+		return transformRaw(step);
 	};
 	const start = () => {
 		if (started) return;
@@ -1143,7 +1254,8 @@ function transformIterable(iterable, transform, serializeError, eager) {
 		[Symbol.asyncIterator]() {
 			return {
 				next() {
-					if (terminal) return { done: true };
+					if (cancelled) return { done: true };
+					// an eager first step can fail before it is read, and its error frame is still owed
 					if (first) {
 						first = false;
 						start();
@@ -1152,9 +1264,11 @@ function transformIterable(iterable, transform, serializeError, eager) {
 						if (step.then) return step.then(transformStep);
 						return transformStep(step);
 					}
+					if (terminal) return { done: true };
 					return getNext();
 				},
 				return(value) {
+					cancelled = true;
 					terminal = true;
 					started = true;
 					if (!iterator)

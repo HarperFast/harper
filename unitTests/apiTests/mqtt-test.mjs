@@ -1326,15 +1326,20 @@ describe('test MQTT connections and commands', function () {
 		}
 	});
 
-	it('installs the ws handler on a uWS-served UDS mirror config (HARPER_UWS_UDS)', async function () {
-		// The HARPER_UWS_UDS mirror is served by uWS from uwsServeConfigs, not a Node http.Server;
+	it('installs the ws handler on a uWS-served UDS mirror config', async function () {
+		// The uWS mirror (http.domainSocketServer's default) is served from uwsServeConfigs, not a Node http.Server;
 		// server.ws() must install its wsHandler (and maxPayload) on that mirror config too.
+		const { uwsUsable } = await import('#src/server/serverHelpers/uwsServer');
+		const { isBun } = await import('#src/server/serverHelpers/Request');
+		// without Harper's native addon, on Windows and under Bun the mirror is not uWS
+		if (!uwsUsable() || isBun || process.platform === 'win32') this.skip();
 		const { uwsServeConfigs } = await import('#src/server/http');
 		const preexistingServers = { ...SERVERS };
 		const preexistingPortServer = new Map([...portServer.entries()].map(([key, servers]) => [key, [...servers]]));
 		const preexistingUds = env_get('tls_unixDomainSockets');
 		setProperty('tls_unixDomainSockets', true);
-		process.env.HARPER_UWS_UDS = '1';
+		const preexistingDomainSocketServer = env_get('http_domainSocketServer');
+		setProperty('http_domainSocketServer', 'uws');
 		const preexistingCfgs = new Set(Object.keys(uwsServeConfigs));
 		try {
 			global.server.ws(() => {}, { securePort: 28887, maxPayload: 12345 });
@@ -1349,7 +1354,7 @@ describe('test MQTT connections and commands', function () {
 			);
 			assert.strictEqual(uwsServeConfigs[mirrorCfgKey].wsMaxPayload, 12345, 'mirror config must carry maxPayload');
 		} finally {
-			delete process.env.HARPER_UWS_UDS;
+			setProperty('http_domainSocketServer', preexistingDomainSocketServer);
 			setProperty('tls_unixDomainSockets', preexistingUds);
 			for (const key of Object.keys(uwsServeConfigs)) if (!preexistingCfgs.has(key)) delete uwsServeConfigs[key];
 			for (const key of Object.keys(SERVERS)) delete SERVERS[key];
@@ -1373,6 +1378,9 @@ describe('test MQTT connections and commands', function () {
 		const preexistingPortServer = new Map([...portServer.entries()].map(([key, servers]) => [key, [...servers]]));
 		const preexistingUds = env_get('tls_unixDomainSockets');
 		setProperty('tls_unixDomainSockets', true);
+		// this test inspects the Node mirror, which the default (uws) does not create
+		const preexistingDomainSocketServer = env_get('http_domainSocketServer');
+		setProperty('http_domainSocketServer', 'node');
 		// Short path — sun_path is limited to ~104 bytes on macOS
 		const sockPath = join(tmpdir(), `hdb-ws-mirror-${process.pid}.sock`);
 		let mirror;
@@ -1433,6 +1441,7 @@ describe('test MQTT connections and commands', function () {
 			assert.strictEqual(await echoed, 'echo:hi');
 		} finally {
 			client?.destroy();
+			setProperty('http_domainSocketServer', preexistingDomainSocketServer);
 			setProperty('tls_unixDomainSockets', preexistingUds);
 			if (mirror?.listening) await new Promise((resolve) => mirror.close(resolve));
 			try {
@@ -1496,13 +1505,14 @@ describe('test MQTT connections and commands', function () {
 		// never go through onSocket with both ports) missed it four review rounds in a row — this
 		// test goes through the real wiring and asserts the artifact a proxy actually consumes.
 		this.timeout(10000);
-		const { existsSync, readFileSync: readFile, readdirSync, unlinkSync } = await import('node:fs');
+		const { existsSync, readFileSync: readFile, readdirSync, unlinkSync, writeFileSync } = await import('node:fs');
 		const { join } = await import('node:path');
+		const { recordUdsBindSuccess } = await import('#src/server/http');
 		const preexistingServers = { ...SERVERS };
 		const preexistingPortServer = new Map([...portServer.entries()].map(([key, servers]) => [key, [...servers]]));
 		const preexistingUds = env_get('tls_unixDomainSockets');
 		setProperty('tls_unixDomainSockets', true);
-		const securePort = 28887;
+		const securePort = 28888; // unique: an earlier test leaves a 28887 mirror registered
 		const socketsDir = join(environmentManager.getHdbBasePath(), 'sockets');
 		try {
 			// Clear any yaml a crashed prior run left behind — a stale populated file would false-pass
@@ -1516,8 +1526,16 @@ describe('test MQTT connections and commands', function () {
 			}
 			// Note: like the sibling socket tests above, this leaves the selector's liveReload
 			// registration in keys.ts's module-global rebuild set — onSocket exposes no teardown.
-			global.server.socket(() => {}, { port: 21887, securePort });
-			// The yaml is written when the TLS selector's `.ready` resolves (or on a later rebuild);
+			global.server.socket(() => {}, { port: 21888, securePort });
+			// A mirror publishes its yaml only once its own bind is recorded (harper#4436). This registration
+			// comes after startup's listen, so a plain file stands in for the bind: ownership is its inode.
+			const mirrorKey = Object.keys(SERVERS).find(
+				(key) => key.endsWith(`-${securePort}.sock`) && !preexistingServers[key]
+			);
+			assert.ok(mirrorKey, `securePort ${securePort} should create a UDS mirror when tls_unixDomainSockets is on`);
+			writeFileSync(mirrorKey, '');
+			recordUdsBindSuccess(mirrorKey);
+			// The yaml is written once the TLS selector's `.ready` resolves (or on a later rebuild);
 			// poll for a yaml for our securePort that actually carries certificates.
 			const deadline = Date.now() + 8000;
 			let yamlPath;
@@ -1542,7 +1560,7 @@ describe('test MQTT connections and commands', function () {
 			);
 		} finally {
 			setProperty('tls_unixDomainSockets', preexistingUds);
-			// Close the servers this call created (TLS 28887, TCP 21887, and the UDS mirror) before
+			// Close the servers this call created (TLS 28888, TCP 21888, and the UDS mirror) before
 			// dropping them from the registry, so they can't exert timing pressure on later tests in
 			// this mocha process even if something bound them.
 			for (const key of Object.keys(SERVERS)) {

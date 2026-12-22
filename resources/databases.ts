@@ -32,6 +32,7 @@ import {
 	readFileSync,
 	readdirSync,
 	realpathSync,
+	statSync,
 	unlinkSync,
 } from 'node:fs';
 import { rm } from 'node:fs/promises';
@@ -83,6 +84,7 @@ import {
 	HAS_BLOBS,
 	type AuditRecord,
 } from './auditStore.ts';
+import { assertStoredOwnNodeId } from './nodeIdMapping.ts';
 import { handleLocalTimeForGets } from './RecordEncoder.ts';
 import {
 	databasePaths,
@@ -102,6 +104,7 @@ import {
 	getRegistryStatus,
 	RocksDatabase,
 	supportedCompression,
+	Transaction as RocksTransaction,
 	type RocksDatabaseOptions,
 } from '@harperfast/rocksdb-js';
 import { PrimaryRocksDatabase } from './PrimaryRocksDatabase.ts';
@@ -125,9 +128,9 @@ import {
 	fullTextClearInProgress,
 	fullTextRetirementInProgress,
 } from './derivedIndexRegistry.ts';
-import { totalmem } from 'node:os';
 import { RocksIndexStore } from './RocksIndexStore.ts';
 import {
+	availableMemory,
 	resolveRecordCacheSize,
 	resolveRocksArenaBlockSize,
 	resolveRocksMemoryConfig,
@@ -143,7 +146,7 @@ import {
 	type FullTextDefinition,
 	type FullTextIndexGenerations,
 } from './fullTextSchema.ts';
-import { projectAttributesToProperties } from './jsonSchemaTypes.ts';
+import { type AttributeDeprecation, projectAttributesToProperties } from './jsonSchemaTypes.ts';
 import {
 	definitionsEqual,
 	mergePeerFullTextDefinitions,
@@ -230,6 +233,7 @@ type PersistedRelationship = {
 	elements?: { type: string };
 	relationship: { from?: string; to?: string; filterMissing?: boolean };
 	target: RelationshipTarget;
+	deprecated?: AttributeDeprecation;
 };
 
 type RelationshipHydration = {
@@ -264,6 +268,7 @@ function normalizeRelationships(attributes: any[]): PersistedRelationship[] {
 			target: { database: target.database, table: target.table },
 		};
 		if (attribute.type === 'array') definition.elements = { type: attribute.elements?.type };
+		if (attribute.deprecated) definition.deprecated = attribute.deprecated;
 		relationships.push(definition);
 	}
 	return relationships;
@@ -278,7 +283,8 @@ function relationshipEquals(left: any, right: any): boolean {
 		left?.relationship?.to === right?.relationship?.to &&
 		left?.relationship?.filterMissing === right?.relationship?.filterMissing &&
 		left?.target?.database === right?.target?.database &&
-		left?.target?.table === right?.target?.table
+		left?.target?.table === right?.target?.table &&
+		JSON.stringify(left?.deprecated) === JSON.stringify(right?.deprecated)
 	);
 }
 
@@ -488,7 +494,7 @@ function sizeVerificationTable(): void {
 	const verificationTableEntries = resolveVerificationTableEntries({
 		recordCacheSize: resolveRecordCacheSize(envGet(CONFIG_PARAMS.STORAGE_RECORDCACHESIZE)),
 		threadCount: plannedTableThreadCount(),
-		availableMemory: Math.min(process.constrainedMemory?.() || Infinity, totalmem()),
+		availableMemory: availableMemory(),
 	});
 	try {
 		RocksDatabase.config({ verificationTableEntries });
@@ -537,7 +543,7 @@ export function openRocksDatabase(path: string, options: RocksDatabaseOptions & 
 			configuredCostToCache: envGet(CONFIG_PARAMS.STORAGE_ROCKS_WRITEBUFFERMANAGERCOSTTOCACHE),
 			configuredAllowStall: envGet(CONFIG_PARAMS.STORAGE_ROCKS_WRITEBUFFERMANAGERALLOWSTALL),
 			configuredFlushPolicy: envGet(CONFIG_PARAMS.STORAGE_ROCKS_WRITEBUFFERMANAGERFLUSHPOLICY),
-			availableMemory: Math.min(process.constrainedMemory?.() ?? Infinity, totalmem()),
+			availableMemory: availableMemory(),
 		}),
 		transactionLogAbortMarkers: latchAbortMarkers(envGet(CONFIG_PARAMS.STORAGE_ROCKS_TRANSACTIONLOGABORTMARKERS)),
 		transactionLogWriteIntents: latchWriteIntents(envGet(CONFIG_PARAMS.STORAGE_ROCKS_TRANSACTIONLOGWRITEINTENTS)),
@@ -636,26 +642,57 @@ function retainUnclosedStore(path: string, store: any): void {
 	owned.push({ deref: () => store });
 }
 
+// a draining wrapper is in neither `ownedRocksStores` nor closed, so a check of that map alone would miss it
+const drainingOwnedStores = new Map<string, number>();
+
 async function closeOwnedStores(path: string, close: (store: any) => Promise<boolean>): Promise<void> {
 	const failed: any[] = [];
 	let owned: OwnedStores | undefined;
-	// a declaration during an await below starts a fresh list, which the next pass drains
-	while ((owned = ownedRocksStores.get(path))) {
-		ownedRocksStores.delete(path);
-		for (const ref of owned) {
-			const store = ref.deref();
-			if (store && !(await close(store))) failed.push(store);
+	countClosing(drainingOwnedStores, [path]);
+	try {
+		// a declaration during an await below starts a fresh list, which the next pass drains
+		while ((owned = ownedRocksStores.get(path))) {
+			ownedRocksStores.delete(path);
+			for (const ref of owned) {
+				const store = ref.deref();
+				if (store && !(await close(store))) failed.push(store);
+			}
 		}
+	} finally {
+		for (const store of failed) retainUnclosedStore(path, store);
+		uncountClosing(drainingOwnedStores, [path]);
 	}
-	for (const store of failed) retainUnclosedStore(path, store);
 }
 type IncompleteDatabaseClose = {
 	databaseNames: Set<string>;
 	rootPaths: string[];
+	rootStores: Set<any>;
 	retry: () => Promise<void>;
 	task?: Promise<void>;
 };
 const incompleteDatabaseCloses = new Map<string, IncompleteDatabaseClose>();
+// counted per `closeDatabaseGraph` call, so the first of two overlapping closes to finish does not lift the other's
+const closingDatabaseRoots = new Map<string, number>();
+const closingDatabaseNames = new Map<string, number>();
+
+function databaseRootClosing(rootPath: string): boolean {
+	return closingDatabaseRoots.size > 0 && closingDatabaseRoots.has(resolve(rootPath));
+}
+// an alias's computed path is not its root's, so a name awaiting incomplete-close recovery is refused by name
+function incompleteCloseNamed(databaseName: string): boolean {
+	return incompleteDatabaseCloses.size > 0 && incompleteDatabaseClosePaths(databaseName).length > 0;
+}
+
+function countClosing(counts: Map<string, number>, keys: Iterable<string>): void {
+	for (const key of keys) counts.set(key, (counts.get(key) ?? 0) + 1);
+}
+function uncountClosing(counts: Map<string, number>, keys: Iterable<string>): void {
+	for (const key of keys) {
+		const remaining = counts.get(key) - 1;
+		if (remaining > 0) counts.set(key, remaining);
+		else counts.delete(key);
+	}
+}
 
 const residencyBlockedRoots = new Map<string, string>();
 const residencyBlockedDatabases = new Map<string, string>();
@@ -739,7 +776,8 @@ function databaseRootUnavailable(rootPath: string): boolean {
 	return (
 		databaseDropPrepared(rootPath) ||
 		(residencyBlockedRoots.size > 0 && residencyBlockedRoots.has(resolve(rootPath))) ||
-		(incompleteDatabaseCloses.size > 0 && incompleteDatabaseCloses.has(resolve(rootPath)))
+		(incompleteDatabaseCloses.size > 0 && incompleteDatabaseCloses.has(resolve(rootPath))) ||
+		databaseRootClosing(rootPath)
 	);
 }
 
@@ -770,6 +808,45 @@ const PEER_REDEFINABLE_FIELDS = [
 // `indexNulls` is derived from the durable descriptor, never sent by a peer, so naming it in the
 // discard warn would blame the peer for a field it did not write.
 const PEER_DECLARABLE_FIELDS = PEER_REDEFINABLE_FIELDS.filter((field) => field !== 'indexNulls');
+// Declared fields that change no index structure, so a difference rewrites the row without a rebuild.
+const DECLARED_METADATA_FIELDS = [
+	'assignCreatedTime',
+	'assignUpdatedTime',
+	'expiresAt',
+	'hidden',
+	'description',
+	'enum',
+	'authorizedRoles',
+	'deprecated',
+];
+// A declared primary key keeps its own fields on the table's settings row.
+const PRIMARY_KEY_DECLARED_FIELDS = ['nullable', ...DECLARED_METADATA_FIELDS];
+// What an index build owns on a catalog row; the rest of the row is the declaration's.
+const INDEX_BUILD_FIELDS = [
+	'indexingPID',
+	'restartNumber',
+	'indexingIncarnation',
+	'indexingBuildId',
+	'indexingFailed',
+	'lastIndexedKey',
+	'checkpointCertified',
+	'checkpointAlgorithm',
+];
+
+function fieldsDiffer(descriptor: any, attribute: any, fields: readonly string[]): boolean {
+	return fields.some(
+		(field) =>
+			descriptor?.[field] !== attribute[field] &&
+			JSON.stringify(descriptor?.[field]) !== JSON.stringify(attribute[field])
+	);
+}
+
+function copyFields(target: any, source: any, fields: readonly string[]) {
+	for (const field of fields) {
+		if (source[field] === undefined) delete target[field];
+		else target[field] = source[field];
+	}
+}
 
 // A cluster-origin caller's list can predate a declaration another thread has already committed, so on
 // that path the descriptor — not the caller — decides what the attribute is, in both directions.
@@ -778,6 +855,7 @@ function applyDurableDeclaration(attribute: any, descriptor: any) {
 		if (field in descriptor) attribute[field] = descriptor[field];
 		else delete attribute[field];
 	}
+	copyFields(attribute, descriptor, DECLARED_METADATA_FIELDS);
 }
 
 function persistedFullTextIndexGenerations(
@@ -984,6 +1062,28 @@ export function isDroppedPeerGeneration(databaseName: string, tableName: string,
 }
 export function isNodeLocalTable(table: { replicate?: boolean; dbisDB: any; tableName: string; primaryKey?: string }) {
 	return replicateIsFalse(primaryCatalogRowFor(table)?.value, table);
+}
+/**
+ * Whether every node of the cluster holds this table's whole history, conservatively: a table not declared
+ * node-local whose records reside on every node, in a database `replication.databases` names without a shard
+ * restriction (every database when it is unset or `*`). An explicit `replicate: true` in a database left out does not
+ * count, since a node receives only the databases it replicates.
+ */
+export function isClusterReplicatedTable(table: {
+	replicate?: boolean;
+	dbisDB: any;
+	databaseName: string;
+	tableName: string;
+	primaryKey?: string;
+	residesOnSubset?: () => boolean;
+}): boolean {
+	if (isNodeLocalTable(table) || table.residesOnSubset?.() !== false) return false;
+	const configured: any = envGet(CONFIG_PARAMS.REPLICATION_DATABASES);
+	if (configured == null || configured === '*') return true;
+	return (
+		Array.isArray(configured) &&
+		configured.some((entry) => entry === table.databaseName || (entry?.name === table.databaseName && !entry.sharded))
+	);
 }
 /**
  * A declared `replicate` is persisted on the primary catalog row, which another thread may have redeclared since this
@@ -1229,6 +1329,30 @@ export function pendingOrRecordedDropTime(databaseName: string, tableName: strin
 	const candidates = [marker?.droppedTime, pending].filter((time) => Number.isFinite(time)) as number[];
 	return candidates.length ? Math.max(...candidates) : undefined;
 }
+/**
+ * Which incarnation of its name a live replicated table is: the newest drop of the name this node knows. A replicated
+ * drop carries the dropping node's time to every peer, and a recreate is stamped after the newest drop it knows, so
+ * nodes that have applied the same drops agree and a node lagging one does not. Undefined when this table is not
+ * shown to postdate that drop (no stamp, a drop still applying, or a class the catalog has since replaced).
+ */
+export function tableIncarnation(table: {
+	tableName: string;
+	dbisDB: any;
+	primaryKey?: string;
+	createdTime?: number;
+}): string | undefined {
+	try {
+		const row = primaryCatalogRowFor(table)?.value;
+		// a class loaded before another thread stamped the row has no stamp of its own
+		if (!row || row.dropping || (Number.isFinite(table.createdTime) && table.createdTime !== row.createdTime)) return;
+		const droppedTime = table.dbisDB.getSync(droppedRowKey(table.tableName))?.droppedTime;
+		if (!Number.isFinite(droppedTime)) return '0';
+		if (!(row.createdTime >= droppedTime)) return;
+		return String(droppedTime);
+	} catch (error) {
+		logger.warn(`Could not read which incarnation of ${table.tableName} this node holds`, error);
+	}
+}
 /** Right before a completion path removes the live tombstone at `tombstoneKey`; RocksDB callers hold the catalog lock. */
 export function promoteTombstoneToDropMarker(
 	rootStore: RootDatabaseKind,
@@ -1369,7 +1493,13 @@ export function getDatabases(): Databases {
 }
 
 function loadDatabaseCatalogs(): Databases {
+	const previousDefinedDatabases = definedDatabases;
 	definedDatabases = new Map();
+	// set first, so a scan that throws partway still keeps them; the scan skips closing roots and names
+	for (const dbName of closingDatabaseNames.keys()) {
+		const defined = previousDefinedDatabases?.get(dbName);
+		if (defined) definedDatabases.set(dbName, defined);
+	}
 	relationshipsToHydrate = [];
 	const hdbBasePath = getHdbBasePath();
 	let databasePath = hdbBasePath && join(hdbBasePath, DATABASES_DIR_NAME);
@@ -1531,7 +1661,7 @@ function loadDatabaseCatalogs(): Databases {
 	deferredResidencyReplays = blockedReplays.length ? blockedReplays : undefined;
 	// now remove any databases or tables that have been removed
 	for (const dbName in databases) {
-		if (databaseUsesPreparedRoot(dbName)) continue;
+		if (closingDatabaseNames.has(dbName) || databaseUsesPreparedRoot(dbName)) continue;
 		const definedTables = definedDatabases.get(dbName);
 		if (definedTables) {
 			const tables = databases[dbName];
@@ -1718,6 +1848,7 @@ function createCatalogRelationship(definition: PersistedRelationship, targetTabl
 		relationship: { ...definition.relationship },
 		target: { ...definition.target },
 	};
+	if (definition.deprecated) attribute.deprecated = { ...definition.deprecated };
 	const targetDefinition = {
 		tableClass: targetTable,
 		type: targetTable.tableName,
@@ -1840,6 +1971,17 @@ export function readMetaDb(
 	}
 }
 
+function openRocksRoot(path: string) {
+	const rootStore = openRocksDatabase(path, { disableWAL: false, enableStats: true });
+	try {
+		assertStoredOwnNodeId(rootStore);
+	} catch (error) {
+		rootStore.close();
+		throw error;
+	}
+	return rootStore;
+}
+
 function readRocksMetaDb(
 	path: string,
 	defaultTable?: string,
@@ -1860,7 +2002,7 @@ function readRocksMetaDb(
 		if (rootStore) {
 			initStores(path, rootStore, databaseName, { defaultTable, destination, storeName, openedStores });
 		} else {
-			rootStore = openRocksDatabase(path, { disableWAL: false, enableStats: true }) as any;
+			rootStore = openRocksRoot(path) as any;
 			rocksdbDatabaseEnvs.set(path, rootStore);
 			if (!destination) residencyRootsToValidate.add(databaseName);
 			initStores(path, rootStore, databaseName, { defaultTable, destination, storeName, openedStores });
@@ -1932,6 +2074,15 @@ function catalogPrimary({ primary, attributes }: CatalogTable): any {
 	return primary ?? attributes.find((attribute) => attribute.isPrimaryKey);
 }
 
+export function nonReplicatingCatalogTables(attributesDbi: any): string[] {
+	const names: string[] = [];
+	for (const [tableName, tableDef] of collectCatalogTables(attributesDbi)) {
+		if ((tableDef.tombstone ?? tableDef.primary)?.dropping) continue;
+		if (catalogPrimary(tableDef)?.replicate === false) names.push(tableName);
+	}
+	return names;
+}
+
 /**
  * Every column family `initStores` opens for this catalogue, by the same rules it opens them with:
  * a table mid-drop or without a primary-key row is never loaded, and only indexed attributes have a
@@ -1971,7 +2122,7 @@ interface InitStoresOptions {
 	openedStores?: StoreOwner;
 }
 
-function openCatalogStore(rootStore: RootDatabaseKind, openedStores?: StoreOwner) {
+export function openCatalogStore(rootStore: RootDatabaseKind, openedStores?: StoreOwner) {
 	let attributesDbi = rootStore.dbisDb;
 	if (!attributesDbi) {
 		const internalDbiInit = createOpenDBIObject(false);
@@ -2342,6 +2493,19 @@ function initStores(
 						existingAttributes.push(attribute);
 						attributesUpdated = true;
 					}
+				} else {
+					// the class keeps its primary key object across reloads
+					const primaryKey = existingAttributes.find(
+						(existing) => existing.isPrimaryKey && existing.name === attribute.name
+					);
+					if (primaryKey && fieldsDiffer(primaryKey, attribute, PRIMARY_KEY_DECLARED_FIELDS)) {
+						copyFields(primaryKey, attribute, PRIMARY_KEY_DECLARED_FIELDS);
+						attributesUpdated = true;
+					}
+					if (primaryKey && attribute.type !== undefined && primaryKey.type !== attribute.type) {
+						primaryKey.type = attribute.type;
+						attributesUpdated = true;
+					}
 				}
 			} catch (error) {
 				logger
@@ -2389,6 +2553,12 @@ function initStores(
 		}
 		for (const existingAttribute of toRemove) {
 			existingAttributes.splice(existingAttributes.indexOf(existingAttribute), 1);
+			attributesUpdated = true;
+		}
+		// writes maintain every registered index, so one that no catalog row opens is unregistered; its store stays
+		for (const name in indices) {
+			if (attributes.some((attribute) => attribute.name === name && opensIndexStore(attribute))) continue;
+			delete indices[name];
 			attributesUpdated = true;
 		}
 		if (table && !recreateTable) {
@@ -3118,6 +3288,12 @@ export function resolveDatabasePath(databaseName: string): string {
 	return join(resolveDatabaseStorageRoot(databaseName), databaseName);
 }
 
+/** Whether a database has storage on disk, loaded on this thread or not (RocksDB directory or LMDB file). */
+export function databaseStorageExists(databaseName: string): boolean {
+	const databasePath = resolveDatabasePath(databaseName);
+	return existsSync(databasePath) || existsSync(databasePath + '.mdb');
+}
+
 /**
  * Get root store for a database
  * @param options
@@ -3136,6 +3312,9 @@ function openDatabaseRoot(
 	{ allowPreparedDrop = false }: { allowPreparedDrop?: boolean } = {}
 ) {
 	if (!databaseName) databaseName = DEFAULT_DATABASE_NAME;
+	// by name too, so the drop bypass below cannot reach a closing graph either
+	if (closingDatabaseNames.has(databaseName) || (!allowPreparedDrop && incompleteCloseNamed(databaseName)))
+		throw new DatabaseClosingError(databaseName);
 	getDatabases();
 	if (!allowPreparedDrop) assertDatabaseResidencyAvailable(databaseName);
 	let definedDatabase = definedDatabases.get(databaseName);
@@ -3203,10 +3382,7 @@ function openDatabaseRoot(
 				() => {
 					// re-read under the lock: the pre-check above may no longer hold
 					if (databaseDropMarkerPresent(path)) throwBlockedByDrop(databaseName);
-					return openRocksDatabase(path, {
-						disableWAL: false,
-						enableStats: true,
-					}) as any;
+					return openRocksRoot(path) as any;
 				},
 				(state) => {
 					throwBlockedByRestore(databaseName, state);
@@ -3251,6 +3427,8 @@ function openDatabaseRoot(
  * there and is closed the same way.
  */
 function openUnlessBlocked(rootPath: string, dbName: string, load: () => void): void {
+	// a sibling root the closing graph never loaded is skipped by name
+	if (databaseRootClosing(rootPath) || closingDatabaseNames.has(dbName) || incompleteCloseNamed(dbName)) return;
 	// A root already in the engine map needs no exclusion: `load` then only re-runs `initStores` and
 	// never opens the directory, and a restore has to close the live handle first anyway (its close
 	// broadcast and `verifyDatabaseClosed` own that). Taking the lock here would make every rescan on
@@ -3383,12 +3561,17 @@ const incompleteDatabaseDropStores = new Map<string, RootDatabaseKind>();
 
 function rememberIncompleteDatabaseClose(
 	databaseNames: Iterable<string>,
-	rootPaths: Iterable<string>,
+	rootStores: Set<any>,
 	retry: () => Promise<void>
 ): void {
 	const names = new Set(databaseNames);
-	const normalizedPaths = [...new Set([...rootPaths].map((rootPath) => resolve(rootPath)))];
-	const incompleteClose: IncompleteDatabaseClose = { databaseNames: names, rootPaths: normalizedPaths, retry };
+	const normalizedPaths = [...new Set([...rootStores].map((rootStore) => resolve(rootStore.path)))];
+	const incompleteClose: IncompleteDatabaseClose = {
+		databaseNames: names,
+		rootPaths: normalizedPaths,
+		rootStores,
+		retry,
+	};
 	for (const rootPath of normalizedPaths) incompleteDatabaseCloses.set(rootPath, incompleteClose);
 	logger.warn(
 		`Database '${[...names].join("', '")}' handles remain partially closed on this worker; the affected roots stay unavailable until drop_database is retried or the worker restarts`,
@@ -3405,11 +3588,20 @@ function incompleteDatabaseClosePaths(databaseName: string): string[] {
 	return [...rootPaths];
 }
 
+function recordedWrappersSettled(incompleteClose: IncompleteDatabaseClose): boolean {
+	for (const rootStore of incompleteClose.rootStores) {
+		if (ownedRocksStores.has(rootStore.path) || drainingOwnedStores.has(rootStore.path)) return false;
+	}
+	return true;
+}
+
 async function retryIncompleteDatabaseClose(rootPath: string): Promise<void> {
 	const incompleteClose = incompleteDatabaseCloses.get(resolve(rootPath));
 	if (!incompleteClose) return;
 	if (!incompleteClose.task) {
 		const operation = incompleteClose.retry().then(() => {
+			if (!recordedWrappersSettled(incompleteClose))
+				throw new DatabaseClosingError([...incompleteClose.databaseNames][0] ?? incompleteClose.rootPaths[0]);
 			for (const path of incompleteClose.rootPaths) {
 				if (incompleteDatabaseCloses.get(path) === incompleteClose) incompleteDatabaseCloses.delete(path);
 			}
@@ -3835,7 +4027,7 @@ async function closeDatabaseStores(
 			await closeOwned();
 			await closeStore(rootStore.dbisDb, 'attributes store');
 			rootClosed = await closeStore(rootStore, 'root store');
-			// a declaration during the closes above still resolved this root, which stays registered until below
+			// a backstop for any wrapper registered on this root after the first pass
 			await closeOwned();
 		} else if (!rootClosed) rootClosed = await closeStore(rootStore, 'root store');
 		if (rootClosed || !requireClosed) rootStorePaths.push(rootStore.path);
@@ -3849,7 +4041,10 @@ async function closeDatabaseStores(
 
 /**
  * Close a database's store handles on this thread and unregister every alias sharing those roots,
- * without touching files. Restore uses this before rewriting the closed directory. With
+ * without touching files. Other threads keep their handles, and a later catalog rescan on any thread can
+ * reopen the directory. A caller that copies or rewrites it, as restore does, holds its restore lock
+ * (`acquireRestoreLock`) from before this call until done, and on RocksDB first sees the process-wide
+ * registry hold no handle on it (`verifyDatabaseClosed`). With
  * `requireClosed`, any handle failure rejects and leaves the affected wrappers permanently fenced
  * for an explicit retry. Closing an LMDB environment closes every DBI and alias that shares it.
  */
@@ -3859,6 +4054,22 @@ export async function closeDatabase(
 ): Promise<boolean> {
 	if (!databases[databaseName]) return false;
 	return closeDatabaseGraph(databaseName, collectDatabaseGraph(databaseName), requireClosed);
+}
+
+export function prepareLmdbCompaction(
+	databaseName: string,
+	rootStore: LMDBRootDatabase
+): (() => Promise<boolean>) | undefined {
+	const graph = collectDatabaseGraph(databaseName);
+	if (graph.rootStores.size !== 1 || !graph.rootStores.has(rootStore) || databaseUsesRootStore('system', rootStore))
+		return;
+	const { dev, ino } = statSync(rootStore.path, { bigint: true });
+	for (const otherRoot of lmdbDatabaseEnvs.values()) {
+		if (otherRoot === rootStore) continue;
+		const other = statSync(otherRoot.path, { bigint: true, throwIfNoEntry: false });
+		if (other?.dev === dev && other.ino === ino) return;
+	}
+	return () => closeDatabaseGraph(databaseName, graph, true);
 }
 
 /**
@@ -3891,9 +4102,37 @@ async function closeDatabaseGraph(
 	{ databaseNames, dbTables, rootStores }: ReturnType<typeof collectDatabaseGraph>,
 	requireClosed: boolean
 ): Promise<boolean> {
-	const releaseDerivedIndexActivation = await settleDatabaseDerivedIndexes(dbTables, false, rootStores);
+	// the close cleans up only the graph it captured, so nothing may resolve these roots or names until it ends
+	const closingRootPaths = [...rootStores].map((rootStore) => resolve(rootStore.path));
+	countClosing(closingDatabaseRoots, closingRootPaths);
+	countClosing(closingDatabaseNames, databaseNames);
+	const releaseClosing = () => {
+		uncountClosing(closingDatabaseRoots, closingRootPaths);
+		uncountClosing(closingDatabaseNames, databaseNames);
+	};
+	let releaseDerivedIndexActivation: () => void;
+	try {
+		releaseDerivedIndexActivation = await settleDatabaseDerivedIndexes(dbTables, false, rootStores);
+	} catch (error) {
+		releaseClosing();
+		throw error;
+	}
 	let databaseClosed = false;
 	let handleCloseStarted = false;
+	let closeHandedOff = false;
+	const handOffIncompleteClose = () => {
+		for (const rootStore of rootStores) {
+			lmdbDatabaseEnvs.delete(rootStore.path);
+			rocksdbDatabaseEnvs.delete(rootStore.path);
+		}
+		for (const name of databaseNames) unregisterDatabase(name);
+		rememberIncompleteDatabaseClose(databaseNames, rootStores, async () => {
+			const retryFailures = await closeDatabaseStores(databaseName, dbTables, rootStores, true);
+			if (retryFailures.length > 0)
+				throw new AggregateError(retryFailures, `Could not finish closing database graph '${databaseName}'`);
+		});
+		closeHandedOff = true;
+	};
 	try {
 		await Promise.all([...rootStores].map((rootStore) => rootStore.auditStore?.stopAuditCleanup?.()));
 		handleCloseStarted = true;
@@ -3901,37 +4140,44 @@ async function closeDatabaseGraph(
 		for (const table of Object.values(dbTables)) table?.cleanup?.({ closing: true });
 		const closeFailures = await closeDatabaseStores(databaseName, dbTables, rootStores, requireClosed);
 		if (requireClosed && closeFailures.length > 0) {
-			for (const rootStore of rootStores) {
-				lmdbDatabaseEnvs.delete(rootStore.path);
-				rocksdbDatabaseEnvs.delete(rootStore.path);
-			}
-			for (const name of databaseNames) unregisterDatabase(name);
-			rememberIncompleteDatabaseClose(
-				databaseNames,
-				[...rootStores].map((rootStore) => rootStore.path),
-				async () => {
-					const retryFailures = await closeDatabaseStores(databaseName, dbTables, rootStores, true);
-					if (retryFailures.length > 0)
-						throw new AggregateError(retryFailures, `Could not finish closing database graph '${databaseName}'`);
-				}
-			);
+			handOffIncompleteClose();
 			throw new AggregateError(
 				closeFailures,
 				`Could not close database graph '${[...databaseNames].join("', '")}' for destructive DDL`
 			);
 		}
+		// an overlapping close of these same handles may have thrown and recorded them; they are closed now
+		if (closeFailures.length === 0) {
+			for (const rootPath of closingRootPaths) {
+				const record = incompleteDatabaseCloses.get(rootPath);
+				if (
+					record &&
+					[...record.rootStores].every((rootStore) => rootStores.has(rootStore)) &&
+					recordedWrappersSettled(record)
+				)
+					incompleteDatabaseCloses.delete(rootPath);
+			}
+		}
 		for (const name of databaseNames) unregisterDatabase(name);
 		databaseClosed = true;
 		return true;
 	} finally {
-		if (handleCloseStarted && !databaseClosed) {
-			permanentlySuspendDatabaseCommits(rootStores);
-			for (const rootStore of rootStores) permanentlySuspendDerivedIndexActivation(rootStore);
-		} else if (!databaseClosed && !handleCloseStarted) {
-			resumeTableMaintenance(dbTables);
-			for (const table of Object.values(dbTables)) refreshDerivedIndexes(table);
+		try {
+			if (handleCloseStarted && !databaseClosed && !closeHandedOff) handOffIncompleteClose();
+		} finally {
+			releaseClosing();
+			try {
+				if (handleCloseStarted && !databaseClosed) {
+					permanentlySuspendDatabaseCommits(rootStores);
+					for (const rootStore of rootStores) permanentlySuspendDerivedIndexActivation(rootStore);
+				} else if (!databaseClosed && !handleCloseStarted) {
+					resumeTableMaintenance(dbTables);
+					for (const table of Object.values(dbTables)) refreshDerivedIndexes(table);
+				}
+			} finally {
+				releaseDerivedIndexActivation();
+			}
 		}
-		releaseDerivedIndexActivation();
 	}
 }
 
@@ -4506,6 +4752,13 @@ function declareTable<TableResourceType>(target: TableTarget, tableDefinition: T
 	let releaseExclusiveLock: (() => void) | undefined;
 
 	const hasHnswAtEntry = attributes.some((attribute) => attribute.indexed?.type === 'HNSW');
+	const declaresExpiresAt = attributes.some((attribute) => attribute.expiresAt);
+	const storedExpiresAt = () => {
+		if (Table?.attributes.some((attribute: any) => attribute.expiresAt)) return true;
+		for (const { value } of attributesDbi?.getRange({ start: tableName + '/', end: tableName + '0' }) ?? [])
+			if (value?.expiresAt === true) return true;
+		return false;
+	};
 	const persistedPrimaryDescriptor = (catalog: any) => {
 		const declaredPrimaryKey = attributes.find((attribute) => attribute.isPrimaryKey)?.name ?? Table?.primaryKey;
 		if (declaredPrimaryKey) {
@@ -4582,7 +4835,6 @@ function declareTable<TableResourceType>(target: TableTarget, tableDefinition: T
 				attribute.name = attribute.attribute;
 				attribute.indexed = true;
 			} else attribute.attribute = attribute.name;
-			if (attribute.expiresAt) attribute.indexed = true;
 			if (attribute.indexed?.type === 'HNSW' && origin !== 'cluster') {
 				const existingAttribute = Table?.attributes.find((existing: any) => existing.name === attribute.name);
 				const persistedIndexed =
@@ -4673,7 +4925,7 @@ function declareTable<TableResourceType>(target: TableTarget, tableDefinition: T
 	let restoreFullTextLiveState: (() => void) | undefined;
 	let armFullTextLiveStateRestore: (() => void) | undefined;
 	const attributesToIndex = [];
-	const indicesToRemove = [];
+	const indicesToUnregister: string[] = [];
 	let releaseResidencyFence: (() => void) | undefined;
 	try {
 		if (
@@ -5342,6 +5594,7 @@ function declareTable<TableResourceType>(target: TableTarget, tableDefinition: T
 			primaryKeyAttribute.tableId = primaryStore.tableId;
 			if (generation) primaryKeyAttribute.generation = generation;
 			else delete primaryKeyAttribute.generation;
+			if (declaresExpiresAt) primaryKeyAttribute.expiryScan = true;
 			Table = makeTable({
 				isBranch: Boolean(target.branch),
 				primaryStore,
@@ -5412,18 +5665,18 @@ function declareTable<TableResourceType>(target: TableTarget, tableDefinition: T
 				// table attribute for a table with no primary key, we don't want to remove this, so continue on
 				continue;
 			}
-			const attribute = attributes.find((attribute) => attribute.name === attribute_name);
-			const removeIndex = !attribute?.indexed && value.indexed && !value.isPrimaryKey;
+			// a relationship is never stored, so a row under its name is stale
+			const storedAttribute = attributes.find(
+				(attribute) => attribute.name === attribute_name && !attribute.relationship
+			);
+			const removeIndex = !storedAttribute?.indexed && value.indexed && !value.isPrimaryKey;
 			// rows already present under a create are aborted state
-			const staleRow = (!attribute && !value.isPrimaryKey) || Boolean(deferredPrimaryRow);
+			const staleRow = (!storedAttribute && !value.isPrimaryKey) || Boolean(deferredPrimaryRow);
 			if (staleRow || removeIndex) {
 				exclusiveLock();
 				hasChanges = true;
 				if (staleRow) attributesDbi.remove(key);
-				if (removeIndex) {
-					const indexDbi = Table.indices[attributeTableName];
-					if (indexDbi) indicesToRemove.push(indexDbi);
-				}
+				if (removeIndex) indicesToUnregister.push(attribute_name);
 			}
 		}
 		const hasHnswDeclaration = attributes.some((attribute) => attribute.indexed?.type === 'HNSW');
@@ -5592,7 +5845,8 @@ function declareTable<TableResourceType>(target: TableTarget, tableDefinition: T
 			const changed =
 				commonChanged ||
 				JSON.stringify(attributeDescriptor?.indexed) !== JSON.stringify(attribute.indexed) ||
-				JSON.stringify(attributeDescriptor?.decide) !== JSON.stringify(attribute.decide);
+				JSON.stringify(attributeDescriptor?.decide) !== JSON.stringify(attribute.decide) ||
+				fieldsDiffer(attributeDescriptor, attribute, DECLARED_METADATA_FIELDS);
 			// structure-affecting difference (drives reindex) — ignores search-only option changes and
 			// representation-only differences (key order, string-vs-number) via canonicalIndexKey
 			const indexOptionsStructurallyChanged =
@@ -5639,6 +5893,9 @@ function declareTable<TableResourceType>(target: TableTarget, tableDefinition: T
 							hasExistingData = true;
 							break;
 						}
+						// an index left unregistered while records changed still holds their old entries, and only a
+						// build clears them
+						if (!hasExistingData) for (const _key of dbi.getKeys({ limit: 1 })) hasExistingData = true;
 						if (hasExistingData) {
 							// When the index definition itself has structurally changed (different distance
 							// metric, M, quantization, etc.), any
@@ -5718,23 +5975,15 @@ function declareTable<TableResourceType>(target: TableTarget, tableDefinition: T
 						// backfill is in progress: we did NOT re-trigger indexing, so carry over the in-progress
 						// indexing state instead of persisting a descriptor that looks complete — otherwise other
 						// workers / a reload would treat the still-partial index as ready and return incomplete results.
-						attribute.indexingPID = attributeDescriptor.indexingPID;
-						attribute.lastIndexedKey = attributeDescriptor.lastIndexedKey;
-						if (attributeDescriptor.checkpointCertified !== undefined) {
-							attribute.checkpointCertified = attributeDescriptor.checkpointCertified;
-							attribute.checkpointAlgorithm = attributeDescriptor.checkpointAlgorithm;
-						}
-						// Carry the in-progress restart generation too, so persisting this metadata-only
-						// change doesn't drop it and break the crash-recovery trigger for the running backfill.
-						attribute.restartNumber = attributeDescriptor.restartNumber;
-						attribute.indexingIncarnation = attributeDescriptor.indexingIncarnation;
-						attribute.indexingBuildId = attributeDescriptor.indexingBuildId;
-						if (attributeDescriptor.indexingFailed) attribute.indexingFailed = attributeDescriptor.indexingFailed;
+						copyFields(attribute, attributeDescriptor, INDEX_BUILD_FIELDS);
 					}
-					// The declared attribute never carries the stamp, so any rewrite of a descriptor that has
-					// one would drop it and make a completed index look like a pre-stamp build.
+					// The declared attribute never carries the stamp or the null handling its build chose, so a
+					// rewrite that drops them makes a completed index look like a pre-stamp build, and reopens it
+					// without the null entries it holds.
 					if (attribute.checkpointAlgorithm === undefined && attributeDescriptor?.checkpointAlgorithm !== undefined)
 						attribute.checkpointAlgorithm = attributeDescriptor.checkpointAlgorithm;
+					if (attribute.indexNulls === undefined && attributeDescriptor?.indexNulls !== undefined)
+						attribute.indexNulls = attributeDescriptor.indexNulls;
 					attributesDbi.put(dbiKey, attribute);
 				}
 				if (attribute.checkpointAlgorithm === undefined && attributeDescriptor?.checkpointAlgorithm !== undefined)
@@ -5878,13 +6127,19 @@ function declareTable<TableResourceType>(target: TableTarget, tableDefinition: T
 		Table.fullTextIndexGenerations = fullTextIndexGenerationMap;
 		Table.fullTextIndexRetirements = fullTextIndexRetirementNames ?? [];
 	}
+	// Only once the declaration has succeeded, since a declaration that fails leaves the row indexed. Unregistered,
+	// never dropped: other threads write to the store until their reload unregisters it.
+	for (const name of indicesToUnregister) {
+		if (!attributes.some((attribute) => attribute.name === name && attribute.indexed && !attribute.relationship))
+			delete Table.indices[name];
+	}
 	if (hasChanges || refreshRelationshipAttributes) Table.schemaVersion++;
 	const operationBeforeRefresh = Table.indexingOperation;
 	if (hasChanges || refreshRelationshipAttributes || refreshedLiveAttributes) Table.updatedAttributes();
 	logger.trace(`${tableName} table loading, running index`);
 	const branchPath = target.branch?.path;
-	if (attributesToIndex.length > 0 || indicesToRemove.length > 0) {
-		const build = launchIndexing(Table, attributesToIndex, indicesToRemove, branchPath);
+	if (attributesToIndex.length > 0) {
+		const build = launchIndexing(Table, attributesToIndex, branchPath);
 		// a function `from` registered by updatedAttributes can have started a repair
 		const repair = Table.indexingOperation !== operationBeforeRefresh ? Table.indexingOperation : undefined;
 		Table.indexingOperation = repair ? Promise.all([repair, build]).then(() => undefined) : build;
@@ -5916,7 +6171,7 @@ function declareTable<TableResourceType>(target: TableTarget, tableDefinition: T
 		((expiration === 0 || eviction === 0) && (Table.expirationMS || Table.evictionMS)) ||
 		replicaExpiration !== undefined ||
 		replicaRefreshFraction !== undefined ||
-		attributes.some((attribute) => attribute.expiresAt)
+		declaresExpiresAt
 	)
 		Table.setTTLExpiration({
 			expiration,
@@ -5951,10 +6206,13 @@ function declareTable<TableResourceType>(target: TableTarget, tableDefinition: T
 		// gated off for cluster-origin callers: their values come from this worker's (possibly
 		// stale) snapshot, so a rewrite could revert a newer local declaration already on disk.
 		const schemaDefinedMismatch = schemaDefinedExplicit && attributeDescriptor.schemaDefined !== schemaDefined;
+		const primaryKeyChanged =
+			attribute.isPrimaryKey && fieldsDiffer(attributeDescriptor, attribute, PRIMARY_KEY_DECLARED_FIELDS);
 		// primary key can't change indexing, but settings can change
 		if (
 			origin !== 'cluster' &&
 			(schemaDefinedMismatch ||
+				primaryKeyChanged ||
 				(typeof audit === 'boolean' && audit !== attributeDescriptor.audit) ||
 				(sealed !== undefined && sealed !== attributeDescriptor.sealed) ||
 				(replicate !== undefined && replicate !== attributeDescriptor.replicate) ||
@@ -5962,6 +6220,7 @@ function declareTable<TableResourceType>(target: TableTarget, tableDefinition: T
 				ttlChanged(eviction, attributeDescriptor.eviction) ||
 				(replicaExpiration != null && replicaExpiration !== attributeDescriptor.replicaExpiration) ||
 				(replicaRefreshFraction != null && replicaRefreshFraction !== attributeDescriptor.replicaRefreshFraction) ||
+				(!attributeDescriptor.expiryScan && (declaresExpiresAt || storedExpiresAt())) ||
 				attribute.type !== attributeDescriptor.type)
 		) {
 			exclusiveLock();
@@ -5973,11 +6232,14 @@ function declareTable<TableResourceType>(target: TableTarget, tableDefinition: T
 				if (audit) Table.enableAuditing();
 				updatedPrimaryAttribute.audit = audit;
 			}
-			// Rows already stamped under a TTL being cleared keep their expiry, and only a cleanup scan removes
-			// them: a load of a table marked this way keeps the daily scan a table without a TTL would not arm.
+			// Rows already stamped under a TTL being cleared, or by an @expiresAt field, keep their expiry, and only a
+			// cleanup scan removes them: a load of a table marked this way keeps the daily scan a table without a TTL
+			// would not arm, also after the directive is removed.
 			if (
 				(expiration === 0 && savedTtlSeconds(currentPrimaryAttribute.expiration)) ||
-				(eviction === 0 && savedTtlSeconds(currentPrimaryAttribute.eviction))
+				(eviction === 0 && savedTtlSeconds(currentPrimaryAttribute.eviction)) ||
+				declaresExpiresAt ||
+				storedExpiresAt()
 			)
 				updatedPrimaryAttribute.expiryScan = true;
 			if (expiration) updatedPrimaryAttribute.expiration = expiration;
@@ -5995,6 +6257,7 @@ function declareTable<TableResourceType>(target: TableTarget, tableDefinition: T
 			if (sealed !== undefined) updatedPrimaryAttribute.sealed = sealed;
 			if (replicate !== undefined) updatedPrimaryAttribute.replicate = replicate;
 			if (attribute.type) updatedPrimaryAttribute.type = attribute.type;
+			if (attribute.isPrimaryKey) copyFields(updatedPrimaryAttribute, attribute, PRIMARY_KEY_DECLARED_FIELDS);
 			if (schemaDefinedMismatch) updatedPrimaryAttribute.schemaDefined = schemaDefined;
 			hasChanges = true; // send out notification of the change
 			attributesDbi.put(dbiKey, updatedPrimaryAttribute);
@@ -6109,12 +6372,19 @@ export function canonicalizeIndexOptions(value: any, coerceZero = false): any {
 // Bumped when a change alters which keys a checkpoint may certify. A descriptor stamped by any other
 // version resumes as uncertified (full rebuild) rather than being trusted, and a completed index keeps
 // the stamp of the build that wrote it.
-export const CHECKPOINT_ALGORITHM = 2;
+export const CHECKPOINT_ALGORITHM = 4;
 // CHECKPOINT_ALGORITHM's certification, plus: every row it covers of an application-computed attribute was
-// computed by a registered resolver. Any other stamp on such an attribute is rebuilt once a resolver registers.
-export const RESOLVED_CHECKPOINT_ALGORITHM = 3;
+// computed by a registered resolver. An unresolved stamp on such an attribute is rebuilt once a resolver registers.
+export const RESOLVED_CHECKPOINT_ALGORITHM = 5;
+// The resolved stamp of builds that could write an entry from a row a writer had since replaced (harper#2099).
+// Their rows were still computed by a resolver, so a completed index is not rebuilt for one; their checkpoints
+// are not resumed.
+export const UNGUARDED_RESOLVED_CHECKPOINT_ALGORITHM = 3;
 function isCertifiedCheckpointAlgorithm(algorithm: unknown): boolean {
 	return algorithm === CHECKPOINT_ALGORITHM || algorithm === RESOLVED_CHECKPOINT_ALGORITHM;
+}
+function isResolvedCheckpointAlgorithm(algorithm: unknown): boolean {
+	return algorithm === RESOLVED_CHECKPOINT_ALGORITHM || algorithm === UNGUARDED_RESOLVED_CHECKPOINT_ALGORITHM;
 }
 // Computed by code the catalog does not hold (a function `from` or a setComputedAttribute resolver), so a
 // thread without that code builds its index with undefined values.
@@ -6169,11 +6439,37 @@ function generationSuperseded(Table: any): boolean {
 		Table.primaryStore.rootStore.status === 'closed'
 	);
 }
-function launchIndexing(Table: any, attributes: any[], indicesToRemove: any[], branchPath?: string) {
+// A build owns its row only while the row carries its id: a declaration that starts no rebuild keeps the id, and
+// one that rebuilds, de-indexes or removes the attribute does not. An owner writes only its own fields, under the
+// lock declarations take, so the declaration the row holds stays.
+function putIndexBuildRow(Table: any, attribute: any, buildId: string | undefined, state = attribute): boolean {
+	let written = false;
+	const writeIfOwned = () => {
+		const current = Table.dbisDB.getSync(attribute.key);
+		if (buildId === undefined || current?.indexingBuildId !== buildId) return;
+		const row = { ...current };
+		copyFields(row, state, INDEX_BUILD_FIELDS);
+		Table.dbisDB.putSync(attribute.key, row);
+		written = true;
+	};
+	const rootStore = Table.primaryStore.rootStore;
+	if (rootStore instanceof RocksDatabase) {
+		acquireUpdateAttributesLock(rootStore, `index build '${Table.tableName}.${attribute.name}'`);
+		try {
+			writeIfOwned();
+		} finally {
+			releaseUpdateAttributesLock(rootStore);
+		}
+	} else {
+		rootStore.transactionSync(writeIfOwned);
+	}
+	return written;
+}
+function launchIndexing(Table: any, attributes: any[], branchPath?: string) {
 	// captured before the backfill can rewrite the attributes
 	const buildIds = new Map(attributes.map((attribute) => [attribute, attribute.indexingBuildId]));
 	const markSettled = () => markAbandonedIndexBuild(Table, Table.primaryStore.rootStore, buildIds);
-	return runIndexing(Table, attributes, indicesToRemove, branchPath).then(markSettled, markSettled);
+	return runIndexing(Table, attributes, buildIds, branchPath).then(markSettled, markSettled);
 }
 const DECLARATION_FIELDS = new Set([
 	'type',
@@ -6198,7 +6494,7 @@ function needsResolvedRebuild(Table: any, attribute: any): boolean {
 		isApplicationComputed(attribute) &&
 		Boolean(attribute.indexed) &&
 		!attribute.indexed.type &&
-		attribute.checkpointAlgorithm !== RESOLVED_CHECKPOINT_ALGORITHM &&
+		!isResolvedCheckpointAlgorithm(attribute.checkpointAlgorithm) &&
 		Boolean(Table.indices[attribute.name]) &&
 		!Table.indices[attribute.name].isIndexing &&
 		isRealResolver(Table.userResolvers?.[attribute.name])
@@ -6230,7 +6526,7 @@ export function requestComputedIndexRepair(Table: any): void {
 			if (
 				!descriptor ||
 				descriptor.indexingPID ||
-				descriptor.checkpointAlgorithm === RESOLVED_CHECKPOINT_ALGORITHM ||
+				isResolvedCheckpointAlgorithm(descriptor.checkpointAlgorithm) ||
 				!isApplicationComputed(descriptor) ||
 				!descriptor.indexed ||
 				descriptor.indexed.type ||
@@ -6266,7 +6562,7 @@ export function requestComputedIndexRepair(Table: any): void {
 			logger.info(`reindex ${Table.databaseName}.${Table.tableName}.${attribute.name}: reason=resolver-registered`);
 			building.push(attribute);
 		}
-		return building.length > 0 ? launchIndexing(Table, building, []) : undefined;
+		return building.length > 0 ? launchIndexing(Table, building) : undefined;
 	};
 	const publish = (operation: Promise<unknown> | undefined) => {
 		if (!operation) return;
@@ -6309,6 +6605,9 @@ export function requestComputedIndexRepair(Table: any): void {
 const MAX_OUTSTANDING_INDEXING = 1000;
 const MIN_OUTSTANDING_INDEXING = 10;
 const INDEXING_YIELD_INTERVAL = 100;
+// how long one chunk may hold LMDB's write lock, which every writer of the environment waits for
+const LMDB_INDEXING_CHUNK_MS = 20;
+const INDEXING_REFUSALS_WARNING = 100;
 // A resumable checkpoint is written only after a flush (see flushIndexStores), at most once per period
 // and never before this many more records: the flush seals every column family in the database, so a
 // slow backfill must not impose the period's flush rate on unrelated tables.
@@ -6395,7 +6694,9 @@ async function markAbandonedIndexBuild(Table, rootStore, buildIds: Map<any, stri
 		}
 	}
 }
-async function runIndexing(Table, attributes, indicesToRemove, branchPath?: string) {
+async function runIndexing(Table, attributes, buildIds: Map<any, string>, branchPath?: string) {
+	const writeBuildRow = (attribute, state = attribute) =>
+		putIndexBuildRow(Table, attribute, buildIds.get(attribute), state);
 	let checkpointing;
 	let hadIndexingErrors = false;
 	const attributeErrorReported = {};
@@ -6411,7 +6712,6 @@ async function runIndexing(Table, attributes, indicesToRemove, branchPath?: stri
 		await signalling.signalSchemaChange(
 			new SchemaEventMsg(process.pid, 'schema-change', Table.databaseName, Table.tableName, undefined, branchPath)
 		);
-		let lastResolution;
 		// The checkpoint and completion barriers have to cover every mutation still in flight: any of them
 		// may reject after those barriers read hadIndexingErrors.
 		const pendingMutations = new Set();
@@ -6447,10 +6747,6 @@ async function runIndexing(Table, attributes, indicesToRemove, branchPath?: stri
 					resolve(undefined);
 				};
 			});
-		for (const index of indicesToRemove) {
-			index.customIndex?.resetDerivedStorage?.();
-			track(index.drop(), (error) => onIndexPutRejected(index.name, error));
-		}
 		let interrupted;
 		let indexed = 0;
 		const attributesLength = attributes.length;
@@ -6479,6 +6775,13 @@ async function runIndexing(Table, attributes, indicesToRemove, branchPath?: stri
 			// A resumed scan starts at the checkpoint, so it must only name a key whose every predecessor is
 			// durably indexed: persisted once the writes it covers have settled and flushed, frozen after any
 			// record fails so the retry re-covers it, and stamped with its own key (see the trigger in table()).
+			// Rows later declarations took. The build stops once it owns none: an attribute it still owns must
+			// still complete, since the settle handler marks one left unfinished as failed.
+			const lostRows = new Set();
+			const ownsNoRow = () =>
+				attributes.every(
+					(attribute) => Table.dbisDB.getSync(attribute.key)?.indexingBuildId !== buildIds.get(attribute)
+				);
 			const persistCheckpoint = async (key) => {
 				if (hadIndexingErrors) return;
 				try {
@@ -6487,130 +6790,275 @@ async function runIndexing(Table, attributes, indicesToRemove, branchPath?: stri
 					const failed = await drainMutations();
 					if (failed) return;
 					await flushIndexStores(Table.primaryStore.rootStore);
-					const puts = [];
 					for (let i = 0; i < attributesLength; i++) {
 						const attribute = attributes[i];
 						attribute.lastIndexedKey = key;
 						attribute.checkpointCertified = key;
 						attribute.checkpointAlgorithm = checkpointAlgorithmOf(i);
-						puts.push(Table.dbisDB.put(attribute.key, attribute));
+						if (!writeBuildRow(attribute)) lostRows.add(attribute);
 					}
-					await Promise.all(puts);
 				} catch (error) {
 					logger.warn(`Could not persist the indexing checkpoint for ${Table.tableName}`, error);
 				}
 			};
 			let attributesToClear = start === undefined ? attributes : [];
 			let restarted = false;
+			const primaryStore = Table.primaryStore;
+			const isRocks = primaryStore.rootStore instanceof RocksDatabase;
+			// a custom index (e.g. HNSW) maintains its own storage, outside the transactions below
+			const plainIndexes: number[] = [];
+			const customIndexes: number[] = [];
+			for (let i = 0; i < attributesLength; i++) (attributes[i].dbi.customIndex ? customIndexes : plainIndexes).push(i);
+			const transactional = plainIndexes.length > 0;
+			const onIndexingThrew = (property, error) => {
+				hadIndexingErrors = true;
+				if (attributeErrorReported[property]) return;
+				// A store closed by worker shutdown surfaces here as "Database not open"; that is
+				// a benign interruption (the next generation re-runs the backfill), so don't log
+				// it as an error — the outer catch returns quietly once the iterator also throws.
+				attributeErrorReported[property] = true;
+				if (primaryStore?.rootStore?.status === 'closed')
+					logger.debug(`Indexing attribute ${property} interrupted by store shutdown`, error);
+				else logger.error(`Error indexing attribute ${property}`, error);
+			};
+			const indexedValueOf = (i: number, record) => {
+				const resolver = attributes[i].resolve;
+				return resolver ? resolver(record) : record[attributes[i].name];
+			};
+			const feedCustomIndexes = (key, record) => {
+				for (const i of customIndexes) {
+					try {
+						attributes[i].dbi.customIndex.index(key, indexedValueOf(i, record));
+					} catch (error) {
+						onIndexingThrew(attributes[i].name, error);
+					}
+				}
+			};
+			const isRefusal = (error) => error?.code === 'ERR_BUSY' || error?.code === 'ERR_TRY_AGAIN';
+			// A decoded key does not always encode back to the bytes it was read from: a one-element array decodes
+			// to its element. Such a key neither finds its row nor marks its place for the next chunk's seek. The
+			// id a record carries is its key as written, and a lookup shows whether either form finds the row.
+			const primaryKeyName = Table.primaryKey;
+			const writtenKeyOf = (key, record) => record?.[primaryKeyName] ?? key;
+			const findsRow = (key, record, version, transaction) => {
+				const entry = isRocks
+					? primaryStore.getEntry(key, { transaction, uncachedRead: true })
+					: primaryStore.getEntry(key);
+				// a deleted row's decoded key can be the key of a live row written at the same version
+				return entry !== undefined && entry.version === version && (entry.value == null) === (record == null);
+			};
+			const seekKeyOf = (key, record, version, transaction) => {
+				const written = writtenKeyOf(key, record);
+				if (findsRow(written, record, version, transaction)) return written;
+				if (written !== key && findsRow(key, record, version, transaction)) return key;
+			};
+			const RESOLVER_ARRIVED = { resolverArrived: true };
+			const indexRows = (from, exclusiveStart: boolean, limit: number, transaction?: RocksTransaction) => {
+				// a resolver registers only between event turns, and the rows below are computed within one
+				if (tracksResolvers) {
+					if (resolverArrived()) return RESOLVER_ARRIVED as any;
+					for (let i = 0; i < attributesLength; i++)
+						if (applicationComputed[i] && !isRealResolver(Table.userResolvers?.[attributes[i].name]))
+							resolvedThroughout[i] = false;
+				}
+				const putOptions = transaction && { transaction };
+				const lockDeadline = transactional && !isRocks ? performance.now() + LMDB_INDEXING_CHUNK_MS : Infinity;
+				const chunk = {
+					resolverArrived: false,
+					rows: 0,
+					entries: 0,
+					// where the next chunk seeks from; undefined when the last row read has no key that finds it
+					seekKey: undefined as any,
+					// set when that is also the key the row decodes to, the only form a checkpoint holds
+					checkpointKey: undefined as any,
+					exhausted: true,
+					// reported only if the chunk commits
+					errors: [] as any[],
+					// each row's decoded key, then the key that finds it
+					customKeys: [] as any[],
+					fedCustomIndexes: false,
+				};
+				let lastKey;
+				let lastRecord;
+				let lastVersion;
+				for (const { key, value: record, version } of primaryStore.getRange({
+					start: from,
+					exclusiveStart,
+					lazy: attributesLength < 4,
+					versions: true,
+					// outside a transaction, don't hold a read transaction this whole time
+					snapshot: transactional ? undefined : false,
+					transaction,
+				})) {
+					chunk.rows++;
+					lastKey = key;
+					lastRecord = record;
+					lastVersion = version;
+					if (record) {
+						for (const i of plainIndexes) {
+							const index = attributes[i].dbi;
+							let values;
+							try {
+								values = getIndexedValues(indexedValueOf(i, record), index.indexNulls);
+							} catch (error) {
+								chunk.errors.push(attributes[i].name, error);
+								continue;
+							}
+							if (!values) continue;
+							try {
+								for (let j = 0, l = values.length; j < l; j++)
+									track(index.put(values[j], key, putOptions), putRejectionHandlers[i]);
+								chunk.entries += values.length;
+							} catch (error) {
+								if (isRefusal(error)) throw error;
+								chunk.errors.push(attributes[i].name, error);
+							}
+						}
+						if (customIndexes.length > 0) {
+							if (transactional) chunk.customKeys.push(key, writtenKeyOf(key, record));
+							else {
+								feedCustomIndexes(key, record);
+								chunk.fedCustomIndexes = true;
+							}
+						}
+					}
+					// A custom index indexes synchronously, so the event loop is yielded after each row fed to
+					// one. A row's own fan-out can overshoot the entry bound.
+					if (
+						chunk.rows >= limit ||
+						chunk.entries >= MAX_OUTSTANDING_INDEXING ||
+						pendingMutations.size >= MAX_OUTSTANDING_INDEXING ||
+						chunk.fedCustomIndexes ||
+						(lockDeadline !== Infinity && performance.now() > lockDeadline)
+					) {
+						chunk.seekKey = seekKeyOf(key, record, version, transaction);
+						if (chunk.seekKey !== undefined) {
+							if (chunk.seekKey === key || compareKeys(chunk.seekKey, key) === 0) chunk.checkpointKey = key;
+							chunk.exhausted = false;
+							break;
+						}
+					}
+				}
+				if (chunk.exhausted && chunk.rows > 0 && findsRow(lastKey, lastRecord, lastVersion, transaction))
+					chunk.seekKey = chunk.checkpointKey = lastKey;
+				return chunk;
+			};
+			// A chunk's rows are read and their plain-index entries written in one transaction, so that no entry
+			// is written from a row a writer has since replaced. LMDB's is exclusive. RocksDB's is optimistic: its
+			// commit is refused when another commit wrote one of its keys after it read, and a writer removes the
+			// entry of every value it replaces. A refused chunk resolves to undefined and is read again.
+			const indexChunk = (from, exclusiveStart: boolean, limit: number) => {
+				if (!transactional) return indexRows(from, exclusiveStart, limit);
+				if (!isRocks) return primaryStore.transaction(() => indexRows(from, exclusiveStart, limit));
+				const transaction = new RocksTransaction(primaryStore.store);
+				try {
+					const chunk = indexRows(from, exclusiveStart, limit, transaction);
+					if (chunk.entries > 0) transaction.commitSync();
+					else transaction.abort();
+					return chunk;
+				} catch (error) {
+					try {
+						transaction.abort();
+					} catch {}
+					if (isRefusal(error)) return;
+					throw error;
+				}
+			};
+			const restartSignalled = () => workerData && workerData.restartNumber !== manageThreads.restartNumber;
 			// A resolver that registers mid-scan restarts the scan from the first record, so the rows scanned
 			// before it are recomputed rather than sealed into the index.
 			for (;;) {
 				for (const attribute of attributesToClear) {
-					if (restarted && buildSuperseded(Table, attributes)) return;
+					if (restarted ? buildSuperseded(Table, attributes) : ownsNoRow()) return;
 					// if we are starting from the beginning, clear out any previous index entries since we are rewriting
 					attribute.dbi.customIndex?.resetDerivedStorage?.();
-					if (attribute.dbi.clearAsync) {
-						// LMDB enqueues this ahead of the index writes, so the scan need not wait for it — but the
-						// barriers must, or a rejected clear certifies a checkpoint over stale entries.
-						track(attribute.dbi.clearAsync(), (error) => onIndexPutRejected(attribute.name, error));
-					} else {
-						await attribute.dbi.clear();
-					}
+					// awaited so that the clear cannot remove an entry a writer adds once rows are being read
+					await (attribute.dbi.clearAsync ? attribute.dbi.clearAsync() : attribute.dbi.clear());
 				}
-				if (restarted && buildSuperseded(Table, attributes)) return;
+				if (restarted ? buildSuperseded(Table, attributes) : attributesToClear.length > 0 && ownsNoRow()) return;
 				let nextCheckpointAt = performance.now() + indexingCheckpointPeriodMs;
 				let nextCheckpointRecord = indexed + indexingCheckpointMinRecords;
 				let restart = false;
-				// a resolver registers only between event turns, so its state is re-read after each await
-				let resolverStateCurrent = false;
-				// this means that a new attribute has been introduced that needs to be indexed
-				for (const { key, value: record } of Table.primaryStore.getRange({
-					start,
-					lazy: attributesLength < 4,
-					versions: true,
-					snapshot: false, // don't hold a read transaction this whole time
-				})) {
-					if (tracksResolvers && !resolverStateCurrent) {
-						resolverStateCurrent = true;
-						if (resolverArrived()) {
-							restart = true;
+				let from = start;
+				let exclusiveStart = false;
+				let chunkLimit = INDEXING_YIELD_INTERVAL;
+				let refusalsOfOneRow = 0;
+				// the last key a checkpoint may name: every row up to it is indexed
+				let covered;
+				const stopInterrupted = async () => {
+					await drainMutations();
+					await checkpointing;
+					if (covered !== undefined) await persistCheckpoint(covered);
+				};
+				for (;;) {
+					const chunk = await indexChunk(
+						from,
+						exclusiveStart,
+						Math.min(chunkLimit, INDEXING_YIELD_INTERVAL - (indexed % INDEXING_YIELD_INTERVAL))
+					);
+					if (!chunk) {
+						// skipping it would leave its rows unindexed
+						if (chunkLimit === 1 && ++refusalsOfOneRow === INDEXING_REFUSALS_WARNING)
+							logger.warn(
+								`Indexing ${Table.tableName} is waiting on one record that concurrent writes keep changing; its index stays incomplete until a read of the record commits`
+							);
+						chunkLimit = Math.max(chunkLimit >> 1, 1);
+						await yieldEventTurn();
+						if (ownsNoRow()) return;
+						if (restartSignalled()) return stopInterrupted();
+						continue;
+					}
+					if (chunk.resolverArrived) {
+						restart = true;
+						break;
+					}
+					if (chunk.rows === 0) break;
+					refusalsOfOneRow = 0;
+					chunkLimit = Math.min(chunkLimit << 1, INDEXING_YIELD_INTERVAL);
+					for (let i = 0; i < chunk.errors.length; i += 2) onIndexingThrew(chunk.errors[i], chunk.errors[i + 1]);
+					// A custom index is fed each row once, so not inside a transaction that may be read again, and
+					// from the row as it is now: once the chunk commits, the writers it excluded can replace the row.
+					let fedEveryKey = true;
+					for (let i = 0; i < chunk.customKeys.length; i += 2) {
+						const record = primaryStore.getEntry(chunk.customKeys[i + 1])?.value;
+						if (record) feedCustomIndexes(chunk.customKeys[i], record);
+						await yieldEventTurn();
+						if (restartSignalled()) {
+							fedEveryKey = false;
 							break;
 						}
-						for (let i = 0; i < attributesLength; i++)
-							if (applicationComputed[i] && !isRealResolver(Table.userResolvers?.[attributes[i].name]))
-								resolvedThroughout[i] = false;
 					}
-					const atInterval = ++indexed % INDEXING_YIELD_INTERVAL === 0;
-					// TODO: Do we ever need to interrupt due to a schema change that was not a restart?
-					//if (Table.schemaVersion !== schemaVersion) return; // break out if there are any schema changes and let someone else pick it up
-					// Custom indexes (e.g. HNSW) index synchronously and leave pendingMutations empty, so the
-					// backpressure yield below never fires for them. Track that this row did synchronous
-					// indexing work so we can still yield the event loop after it.
-					let didSynchronousIndexing = false;
-					// every index operation needs to be guarded by the version still be the same. If it has already changed before
-					// we index, that's fine because indexing is idempotent, we can just put the same values again. If it changes
-					// during the indexing, the indexing here will fail. This is also fine because it means the other thread will have
-					// performed indexing and we don't need to do anything further
-					if (record) {
-						for (let i = 0; i < attributesLength; i++) {
-							const attribute = attributes[i];
-							const property = attribute.name;
-							const index = attribute.dbi;
-							const onPutRejected = putRejectionHandlers[i];
-							try {
-								const resolver = attribute.resolve;
-								const value = record && (resolver ? resolver(record) : record[property]);
-								if (index.customIndex) {
-									index.customIndex.index(key, value);
-									didSynchronousIndexing = true;
-									continue;
-								}
-								const values = getIndexedValues(value, index.indexNulls);
-								if (values) {
-									for (let i = 0, l = values.length; i < l; i++) {
-										track(index.put(values[i], key), onPutRejected);
-									}
-								}
-							} catch (error) {
-								hadIndexingErrors = true;
-								if (!attributeErrorReported[property]) {
-									// just report an indexing error once per attribute so we don't spam the logs.
-									// A store closed by worker shutdown surfaces here as "Database not open"; that is
-									// a benign interruption (the next generation re-runs the backfill), so don't log
-									// it as an error — the outer catch returns quietly once the iterator also throws.
-									attributeErrorReported[property] = true;
-									if (Table.primaryStore?.rootStore?.status === 'closed')
-										logger.debug(`Indexing attribute ${property} interrupted by store shutdown`, error);
-									else logger.error(`Error indexing attribute ${property}`, error);
-								}
-							}
-						}
+					// a chunk whose custom indexes were not all fed is covered again by the build that resumes
+					if (fedEveryKey && chunk.checkpointKey !== undefined) covered = chunk.checkpointKey;
+					// a chunk that could not end on its last key runs past the interval
+					const atInterval =
+						Math.floor((indexed + chunk.rows) / INDEXING_YIELD_INTERVAL) >
+						Math.floor(indexed / INDEXING_YIELD_INTERVAL);
+					indexed += chunk.rows;
+					if (chunk.seekKey !== undefined) {
+						from = chunk.seekKey;
+						exclusiveStart = true;
 					}
-					if (workerData && workerData.restartNumber !== manageThreads.restartNumber) {
+					if (restartSignalled()) {
 						interrupted = true;
 					}
-					if (interrupted) {
-						await drainMutations();
-						await checkpointing;
-						await persistCheckpoint(key);
-						return;
-					}
+					if (interrupted) return stopInterrupted();
+					if (chunk.exhausted) break;
 					if (atInterval && indexed >= nextCheckpointRecord && performance.now() >= nextCheckpointAt) {
 						nextCheckpointAt = performance.now() + indexingCheckpointPeriodMs;
 						nextCheckpointRecord = indexed + indexingCheckpointMinRecords;
 						await checkpointing;
-						resolverStateCurrent = false;
-						checkpointing = persistCheckpoint(key);
+						if (lostRows.size === attributesLength) return;
+						if (covered !== undefined) checkpointing = persistCheckpoint(covered);
 					}
-					// Checked once per record, so a record's own fan-out can overshoot before the bound applies.
-					while (pendingMutations.size > MAX_OUTSTANDING_INDEXING) {
-						await nextSettlement();
-						resolverStateCurrent = false;
-					}
-					if (atInterval || didSynchronousIndexing || pendingMutations.size > MIN_OUTSTANDING_INDEXING) {
+					while (pendingMutations.size >= MAX_OUTSTANDING_INDEXING) await nextSettlement();
+					if (
+						atInterval ||
+						chunk.fedCustomIndexes ||
+						chunk.entries >= MAX_OUTSTANDING_INDEXING ||
+						pendingMutations.size > MIN_OUTSTANDING_INDEXING
+					)
 						await yieldEventTurn();
-						resolverStateCurrent = false;
-					}
 				}
 				await checkpointing;
 				// A mutation that rejects after completion is declared has no build left to park.
@@ -6629,32 +7077,18 @@ async function runIndexing(Table, attributes, indicesToRemove, branchPath?: stri
 				if (!restart && !resolverArrived()) break;
 				if (buildSuperseded(Table, attributes)) return;
 				// The checkpoint goes before the clear, so a crash in between cannot resume past cleared entries.
-				const puts = [];
 				for (let i = 0; i < attributesLength; i++) {
 					const attribute = attributes[i];
 					delete attribute.lastIndexedKey;
 					delete attribute.checkpointCertified;
 					resolvedThroughout[i] = !applicationComputed[i] || isRealResolver(Table.userResolvers?.[attribute.name]);
-					puts.push(Table.dbisDB.put(attribute.key, attribute));
+					writeBuildRow(attribute);
 				}
-				await Promise.all(puts);
 				if (buildSuperseded(Table, attributes)) return;
 				// every index restarts, since a custom index is not known to accept a key indexed twice
 				attributesToClear = attributes;
 				start = undefined;
 				restarted = true;
-			}
-		}
-		if (attributesLength === 0) {
-			await checkpointing;
-			await drainMutations();
-		}
-		if (attributesLength === 0 && !hadIndexingErrors) {
-			try {
-				await flushIndexStores(Table.primaryStore.rootStore);
-			} catch (error) {
-				hadIndexingErrors = true;
-				logger.error(`Could not flush the indexes of ${Table.tableName} before marking them complete`, error);
 			}
 		}
 		if (hadIndexingErrors) {
@@ -6666,16 +7100,15 @@ async function runIndexing(Table, attributes, indicesToRemove, branchPath?: stri
 			// serent-canopy issue #135 fingerprint: a completed migration with transient errors
 			// (e.g. ERR_BUSY from RocksDB under load) leaving gaps while appearing successful.
 			for (const attribute of attributes) {
-				attribute.indexingFailed = true;
 				// Preserve lastIndexedKey so the retry resumes from the last checkpoint.
-				lastResolution = Table.dbisDB.put(attribute.key, attribute);
+				if (!writeBuildRow(attribute, { ...attribute, indexingFailed: true })) continue;
+				attribute.indexingFailed = true;
 				// Keep isIndexing = true on both the attribute.dbi and the currently-active dbi
 				// in Table.indices (which may differ if resetDatabases() ran during this pass).
 				attribute.dbi.isIndexing = true;
 				const activeDbi = Table.indices[attribute.name];
 				if (activeDbi) activeDbi.isIndexing = true;
 			}
-			await lastResolution;
 			logger.warn(
 				`Indexing of ${Table.tableName} encountered errors on some records - index will remain incomplete. ` +
 					`On next restart the migration will be retried from the last checkpoint (indexingFailed=true). ` +
@@ -6683,27 +7116,24 @@ async function runIndexing(Table, attributes, indicesToRemove, branchPath?: stri
 			);
 		} else {
 			// update the attributes to indicate that we are finished
+			let completedAny = false;
 			for (let i = 0; i < attributesLength; i++) {
 				const attribute = attributes[i];
-				delete attribute.lastIndexedKey;
-				delete attribute.checkpointCertified;
-				// Survives completion, unlike the checkpoint fields: without it an index built here is
+				// `checkpointAlgorithm` survives completion, unlike the other build fields: without it an index built here is
 				// indistinguishable from one a release that could skip a failed record declared complete.
-				attribute.checkpointAlgorithm = checkpointAlgorithmOf(i);
-				delete attribute.indexingPID;
-				delete attribute.indexingFailed;
-				delete attribute.restartNumber;
-				delete attribute.indexingIncarnation;
-				delete attribute.indexingBuildId;
+				// The attribute keeps its claim until the row is written, so a failed write still marks it failed.
+				const completed = { checkpointAlgorithm: checkpointAlgorithmOf(i) };
+				if (!writeBuildRow(attribute, completed)) continue;
+				completedAny = true;
+				copyFields(attribute, completed, INDEX_BUILD_FIELDS);
 				attribute.dbi.isIndexing = false;
 				// Also clear isIndexing on the currently-active dbi in Table.indices, which may
 				// differ from attribute.dbi if a resetDatabases() call during this migration
 				// opened a new dbi and registered it there.
 				const activeDbi = Table.indices[attribute.name];
 				if (activeDbi) activeDbi.isIndexing = false;
-				lastResolution = Table.dbisDB.put(attribute.key, attribute);
 			}
-			await lastResolution;
+			if (!completedAny) return;
 			// now notify all the threads that we are done and the index is ready to use
 			await signalling.signalSchemaChange(
 				new SchemaEventMsg(process.pid, 'indexing-finished', Table.databaseName, Table.tableName, undefined, branchPath)
@@ -6734,15 +7164,13 @@ async function runIndexing(Table, attributes, indicesToRemove, branchPath?: stri
 		// but indexingFailed is never set, leaving isIndexing stuck with no recovery
 		// signal. Mirrors the hadIndexingErrors path. harper#843
 		try {
-			const puts: Promise<unknown>[] = [];
 			for (const attribute of attributes) {
+				if (!writeBuildRow(attribute, { ...attribute, indexingFailed: true })) continue;
 				attribute.indexingFailed = true;
-				puts.push(Table.dbisDB.put(attribute.key, attribute));
 				attribute.dbi.isIndexing = true;
 				const activeDbi = Table.indices[attribute.name];
 				if (activeDbi) activeDbi.isIndexing = true;
 			}
-			await Promise.all(puts);
 		} catch (persistError) {
 			logger.warn('Failed to persist indexing failure state', persistError);
 		}

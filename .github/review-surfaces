@@ -68,3 +68,20 @@ hot       server/mqtt.ts
 hot       server/DurableSubscriptionsSession.ts
 hot       resources/Resource.ts
 hot       resources/IterableEventQueue.ts
+
+# Harper Pro
+sensitive  bin/harper.ts
+sensitive  bin/cliOptions.ts
+critical  pro/replication/**
+critical  pro/cloneNode/**
+critical  pro/bin/repairDeleteEchoRuns.ts
+sensitive  pro/security/**
+sensitive  pro/cloneNode/jwtKeyClone.ts
+sensitive  pro/cloneNode/sshKeyClone.ts
+sensitive  pro/licensing/**
+sensitive  pro/waf/**
+sensitive  pro/replication/logRedaction.ts
+sensitive  pro/bin/harper.js
+ordinary  pro/replication/blobSendWarnThrottle.ts
+ordinary  pro/replication/subscribeDeferralForTest.ts
+ordinary  pro/replication/record-lock-*-runs/**

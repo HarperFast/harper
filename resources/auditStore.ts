@@ -1,5 +1,7 @@
+import { setTimeout as delay } from 'node:timers/promises';
 import { randomBytes } from 'node:crypto';
-import { statfsSync } from 'node:fs';
+import { existsSync, readdirSync, renameSync, statfsSync } from 'node:fs';
+import { join } from 'node:path';
 import { readKey, writeKey } from 'ordered-binary';
 import { pack, unpack } from 'msgpackr';
 import { get as envGet } from '../utility/environment/environmentManager.ts';
@@ -33,9 +35,12 @@ import {
 	restoreLocalWriteFence,
 	opensFenced,
 	seedLocalIssuance,
+	seedUnresumableThrough,
 	timestampAbove,
 } from './originClosedFloor.ts';
-import { isReadOnlyMode, openRocksDatabase } from './databases.ts';
+import { isReadOnlyMode, nonReplicatingCatalogTables, openCatalogStore, openRocksDatabase } from './databases.ts';
+import { mappedIds, mappedNames, mappingForJoiningNode, mintedIdOf } from './nodeIdMapping.ts';
+import { positionBefore } from './subscriptionCheckpoint.ts';
 
 /**
  * This module is responsible for the binary representation of audit records in an efficient form.
@@ -168,10 +173,8 @@ const AUDIT_FLOOR_KEY = Symbol.for('audit-floor');
 // tracking began. The value records how far the guess reached. See `establishAuditFloor`.
 const AUDIT_FLOOR_BOOTSTRAP_KEY = Symbol.for('audit-floor-bootstrap');
 /**
- * The floor's own eight bytes, deliberately NOT the FLOAT_TARGET/FLOAT_BUFFER pair the `last-removed`
- * marker uses: decoding a floor writes into its buffer on every read, including the pre-check on each
- * prune, while `updateLastRemoved` hands the shared buffer to an async `put` it has not yet consumed.
- * Sharing them would let a floor read rewrite a marker still in flight.
+ * The floor's own eight bytes, apart from the FLOAT_TARGET/FLOAT_BUFFER pair the `last-removed` marker
+ * uses: decoding a floor writes into its buffer on every read, including the pre-check on each prune.
  */
 const FLOOR_TARGET = new Float64Array(1);
 const FLOOR_BUFFER = new Uint8Array(FLOOR_TARGET.buffer);
@@ -239,6 +242,11 @@ export function openAuditStore(rootStore) {
 			(key) => coverLocalIssuance(auditStore, key),
 			readOriginClosedFloor(auditStore)
 		);
+		let holdsEntries = true;
+		try {
+			holdsEntries = !isEmptyLog(auditStore.log);
+		} catch {}
+		seedUnresumableThrough(rootStore, holdsEntries);
 		restoreLocalWriteFence(rootStore, () => readLocalWriteFence(auditStore) !== undefined || opensFenced(rootStore));
 	} else {
 		auditStore = rootStore.openDB(AUDIT_STORE_NAME, {
@@ -615,7 +623,7 @@ function warnTombstoneRemovalFailure(error: unknown) {
 
 function updateLastRemoved(auditStore, lastKey) {
 	FLOAT_TARGET[0] = lastKey;
-	return auditStore.put(Symbol.for('last-removed'), FLOAT_BUFFER);
+	return auditStore.put(Symbol.for('last-removed'), FLOAT_BUFFER.slice());
 }
 
 export function getLastRemoved(auditStore) {
@@ -1880,6 +1888,13 @@ function isEmptyLog(log: any): boolean {
 	return log.getStats().fileCount === 0;
 }
 
+/** Whether this database's log of origin `name` holds an entry, or held one since purged; an unreadable watermark counts. */
+export function logHoldsHistoryOf(auditStore: any, name: string): boolean {
+	const log = (auditStore.loadLogs?.() ?? []).find((listed: any) => listed?.name === name);
+	if (!log) return false;
+	return !isEmptyLog(log) || purgeWatermark(auditStore.rootStore, name) !== 0;
+}
+
 /**
  * Record at open, per transaction log, the file this process started writing in. Every batch in a later
  * file was written with abort markers on, so a committed reader returns it only if it committed; an
@@ -1910,7 +1925,7 @@ export function establishAbortMarkedHistory(auditStore: any): void {
 export function auditHistoryAbortMarked(auditStore: any, nodeId: number | undefined): boolean {
 	const history = auditStore?.abortMarkedHistory;
 	if (!history) return false;
-	const name: string = ((nodeId && auditStore.logById(nodeId)) || auditStore.log).name;
+	const name: string = ((nodeId !== undefined && auditStore.logById(nodeId)) || auditStore.log).name;
 	const sequence = history.baseline.get(name);
 	if (sequence === undefined) return true;
 	const now = performance.now();
@@ -1984,6 +1999,318 @@ export async function stampDatabaseDirectory(
 		database.close();
 	}
 }
+
+const SNAPSHOT_JOIN_KEY = Symbol.for('snapshot-join');
+const SEQ_KEY = Symbol.for('seq');
+const REMOTE_NODE_IDS_KEY = Symbol.for('remote-ids');
+const COPY_BOUND_KEY = Symbol.for('copyBound');
+const COPY_FENCE_KEY = Symbol.for('copyFence');
+
+export interface SnapshotJoinIdentity {
+	/** The node the copy was taken from, as that node reported its own name. */
+	sourceName: string;
+	nodeName: string;
+	/** Catalogue symbols holding state of the source node itself: each key and its `[key, …]` rows are removed. */
+	nodeLocalKeys?: string[];
+	/** Catalogue symbols whose presence means work in flight on the source, which a copy cannot take over. */
+	refusedKeys?: string[];
+	/** Refused when the copy maps a node name starting with one of these. */
+	refusedNamePrefixes?: string[];
+	/**
+	 * The base copy pass reservations, as `[peerId, pass]`, the source found dead as it took the snapshot. Absent
+	 * means the source did not say, and every reservation is refused.
+	 */
+	deadCopyReservations?: [number, string | number][];
+}
+
+export interface SnapshotJoin {
+	source: string;
+	node: string;
+	sourceId: number;
+	ownNodeId: number;
+	floor: number;
+	/** The source's database generation in the copy: the one that wrote its log. */
+	sourceGeneration?: string;
+	/** The copy held no log of the source's own: a backup leaves out a log never written to. */
+	emptySourceLog?: true;
+}
+
+/**
+ * The copy is intact and unchanged, and cannot become a joining node's database. `retryable`: a snapshot taken later
+ * can, once work the source had in flight has finished.
+ */
+export class SnapshotJoinRefused extends Error {
+	retryable: boolean;
+	constructor(message: string, retryable = false) {
+		super(message);
+		this.retryable = retryable;
+	}
+}
+
+export function readSnapshotJoin(store: any): SnapshotJoin | undefined {
+	const stored = store.getBinarySync ? store.getBinarySync(SNAPSHOT_JOIN_KEY) : store.getBinary(SNAPSHOT_JOIN_KEY);
+	return stored ? unpack(stored) : undefined;
+}
+
+function assertLogName(name: string): void {
+	if (
+		typeof name !== 'string' ||
+		!name ||
+		name.startsWith('.') ||
+		/[\\/:\0]/.test(name) ||
+		/^(local|__proto__)$/i.test(name)
+	)
+		throw new SnapshotJoinRefused(`${JSON.stringify(name)} cannot name a node's transaction log`);
+}
+
+function catalogueRange(key: symbol) {
+	return { start: key, end: [key, Buffer.from([0xff])] };
+}
+
+// A log that was only opened holds its purge watermark file, recording nothing purged, and nothing else; one
+// written to keeps its state file, and a watermark, after every segment is purged.
+function logWasWritten(rootStore: any, logDirectory: string, name: string): boolean {
+	if (!existsSync(logDirectory)) return false;
+	return readdirSync(logDirectory).some((file) => file !== 'txn.purged') || purgeWatermark(rootStore, name) !== 0;
+}
+
+/**
+ * Makes the copy of `sourceName`'s database at `path`, which nothing has opened, the database of `nodeName`
+ * joining the source's cluster: the source's ids and rows stay as they are, its `local` log, if any, becomes the log of
+ * its name, and this node takes an id of its own. The source's sequence row is a plain position below its
+ * origin-closed floor, under which its log is complete in the copy; a route's certification is earned by
+ * receiving, never written here. A refusal leaves the copy unchanged.
+ */
+export async function stampSnapshotJoin(path: string, identity: SnapshotJoinIdentity): Promise<SnapshotJoin> {
+	const { sourceName, nodeName } = identity;
+	assertLogName(sourceName);
+	assertLogName(nodeName);
+	if (sourceName === nodeName) throw new SnapshotJoinRefused(`${nodeName} cannot join from a copy of itself`);
+	const logs = join(path, 'transaction_logs');
+	const local = join(logs, 'local');
+	const handedOver = join(logs, sourceName);
+	const named = join(logs, nodeName);
+	const root = openRocksDatabase(path, { disableWAL: false });
+	try {
+		const catalogue = openCatalogStore(root as any);
+		try {
+			// a marker for another join is the source's own history: it joined its cluster this way too
+			let joined = readSnapshotJoin(root);
+			if (joined?.source !== sourceName || joined.node !== nodeName) joined = undefined;
+			if (!joined) {
+				if (existsSync(handedOver))
+					throw new SnapshotJoinRefused(`The copy already holds a log named for ${sourceName}`);
+				const emptySourceLog = !existsSync(local);
+				if (logWasWritten(root, named, nodeName))
+					throw new SnapshotJoinRefused(`The copy holds a log ${nodeName} wrote to`);
+				const storedMapping = root.getBinarySync(REMOTE_NODE_IDS_KEY);
+				const unproven = mappedNames(storedMapping).find((name) =>
+					identity.refusedNamePrefixes?.some((prefix) => name.startsWith(prefix))
+				);
+				if (unproven)
+					throw new SnapshotJoinRefused(`The copy holds rows of an origin it has no name for (${unproven})`);
+				const mintedId = mintedIdOf(storedMapping, nodeName);
+				// an id with no name could be handed to this node as its own, with that origin's rows
+				const namedIds = mappedIds(storedMapping);
+				const unnamed = (id: unknown) => {
+					if (typeof id === 'number' && !namedIds.has(id))
+						throw new SnapshotJoinRefused(`The copy holds rows of origin id ${id}, which it has no name for`);
+				};
+				for (const { key, value } of catalogue.getRange(catalogueRange(SEQ_KEY))) {
+					unnamed(key[1]);
+					for (const node of Array.isArray(value?.nodes) ? value.nodes : []) unnamed(node?.id);
+					if (mintedId !== undefined)
+						if (key[1] === mintedId || value?.nodes?.some?.((node: any) => node?.id === mintedId))
+							throw new SnapshotJoinRefused(`The copy holds what the source received from ${nodeName}`);
+				}
+				const nodeLocalTables = nonReplicatingCatalogTables(catalogue);
+				if (nodeLocalTables.length > 0)
+					throw new SnapshotJoinRefused(`The copy holds tables that do not replicate: ${nodeLocalTables.join(', ')}`);
+				for (const name of identity.refusedKeys ?? []) {
+					for (const _row of catalogue.getRange(catalogueRange(Symbol.for(name))))
+						throw new SnapshotJoinRefused(`The source had ${name} work in flight`);
+				}
+				const dead = identity.deadCopyReservations;
+				// A pass commits its reservation before its rows and its cursor after them, so with the source's list of
+				// dead passes a cursor is one this node resumes exactly as the source would. Without it the copy may be live.
+				if (!dead)
+					for (const _row of catalogue.getRange(catalogueRange(Symbol.for('copyCursor'))))
+						throw new SnapshotJoinRefused('The source had copyCursor work in flight');
+				for (const { key, value } of catalogue.getRange(catalogueRange(COPY_BOUND_KEY))) {
+					if (Array.isArray(key) && key[2] === 'reserved') {
+						if (!dead) throw new SnapshotJoinRefused('The source holds a base copy that was never settled');
+						if (!dead.some(([peerId, pass]) => peerId === key[1] && pass === key[3]))
+							throw new SnapshotJoinRefused('The source began a base copy as the snapshot was taken', true);
+					}
+					if (Array.isArray(key)) unnamed(key[1]);
+					for (const originId of Object.keys(value ?? {})) unnamed(Number(originId));
+					// rows of that name that arrived by copy leave no log and no seq row
+					if (mintedId !== undefined && value && Object.hasOwn(value, mintedId))
+						throw new SnapshotJoinRefused(`The copy holds what the source received from ${nodeName}`);
+				}
+				for (const { key } of catalogue.getRange(catalogueRange(COPY_FENCE_KEY))) {
+					// a fence is read for its peer, so one naming no numeric peer cannot be adopted
+					if (!Array.isArray(key) || typeof key[1] !== 'number')
+						throw new SnapshotJoinRefused(
+							`The copy holds a copy fence for peer ${String(Array.isArray(key) ? key[1] : undefined)}, which is not a node id`
+						);
+					unnamed(key[1]);
+					if (mintedId !== undefined && key[1] === mintedId)
+						throw new SnapshotJoinRefused(`The copy holds what the source received from ${nodeName}`);
+				}
+				commitAuditMetadata(
+					root,
+					(read) => {
+						const floor = decodeAuditFloor(read(ORIGIN_CLOSED_FLOOR_KEY));
+						// a database certifies its first floor seconds after it opens
+						if (!isValidFloor(floor)) throw new SnapshotJoinRefused('The copy records no origin-closed floor', true);
+						let assigned: ReturnType<typeof mappingForJoiningNode>;
+						try {
+							assigned = mappingForJoiningNode(read(REMOTE_NODE_IDS_KEY), sourceName, nodeName);
+						} catch (error) {
+							throw new SnapshotJoinRefused((error as Error).message);
+						}
+						joined = {
+							source: sourceName,
+							node: nodeName,
+							sourceId: assigned.sourceId,
+							ownNodeId: assigned.ownNodeId,
+							floor,
+							sourceGeneration: decodeGeneration(read(DATABASE_GENERATION_KEY))?.id,
+						};
+						if (emptySourceLog) joined.emptySourceLog = true;
+						const writes: Array<[symbol, Uint8Array]> = [
+							[REMOTE_NODE_IDS_KEY, assigned.mapping],
+							// the floor was the source's promise about its own log, which is no longer this node's
+							[ORIGIN_CLOSED_FLOOR_KEY, encodeAuditFloor(0)],
+							[SNAPSHOT_JOIN_KEY, pack(joined)],
+						];
+						// this node mints nothing at or below the floor, so its log from there is its whole history
+						const ceiling = decodeAuditFloor(read(LOCAL_ISSUANCE_CEILING_KEY));
+						if (!(Number.isFinite(ceiling) && ceiling >= floor))
+							writes.push([LOCAL_ISSUANCE_CEILING_KEY, encodeAuditFloor(floor)]);
+						const bounds = read(LOG_PURGE_BOUNDS_KEY);
+						const recorded = bounds === undefined ? undefined : unpack(bounds);
+						if (recorded?.logs || recorded?.positions) {
+							for (const byName of [recorded.logs, recorded.positions]) {
+								if (!byName) continue;
+								if (Object.hasOwn(byName, 'local')) byName[sourceName] = byName.local;
+								delete byName.local;
+								// what the source recorded of this node's log is now a record of its own
+								if (Object.hasOwn(byName, nodeName)) byName.local = byName[nodeName];
+								delete byName[nodeName];
+							}
+							writes.push([LOG_PURGE_BOUNDS_KEY, pack(recorded)]);
+						}
+						return writes;
+					},
+					'snapshot join'
+				);
+			}
+			// retired-segment markers sit beside the logs, by log name
+			const boundaries = join(logs, '.append-boundaries');
+			// after a rerun, `local` can be the log adopted below; only the marker says the source had none
+			if (!joined!.emptySourceLog && existsSync(local) && !existsSync(handedOver)) {
+				if (existsSync(join(boundaries, 'local'))) renameSync(join(boundaries, 'local'), join(boundaries, sourceName));
+				renameSync(local, handedOver);
+			}
+			// the log the source opened for this node when the cluster named it is this node's own, with its watermark
+			if (existsSync(named) && !existsSync(local)) {
+				if (existsSync(join(boundaries, nodeName))) renameSync(join(boundaries, nodeName), join(boundaries, 'local'));
+				renameSync(named, local);
+			}
+			const { sourceId, floor, sourceGeneration } = joined!;
+			catalogue.transactionSync(() => {
+				for (const { key, value } of catalogue.getRange(catalogueRange(SEQ_KEY))) {
+					// what a peer relayed back of a node's own writes is never read while they are its own
+					const kept = value?.nodes?.filter?.((node: any) => node?.id !== sourceId);
+					if (kept && kept.length !== value.nodes.length) catalogue.putSync(key, { seqId: value.seqId, nodes: kept });
+				}
+				// the snapshot is the source's database, so it holds every row the source has of its own generation
+				const seqId = positionBefore(floor);
+				catalogue.putSync([SEQ_KEY, sourceId], {
+					seqId,
+					nodes: typeof sourceGeneration === 'string' ? [{ id: sourceId, wholeByCopy: [sourceGeneration, seqId] }] : [],
+				});
+				for (const name of identity.nodeLocalKeys ?? [])
+					for (const { key } of catalogue.getRange(catalogueRange(Symbol.for(name)))) catalogue.removeSync(key);
+			});
+			await root.flush({ allowWriteStall: true });
+			return joined!;
+		} finally {
+			catalogue.close();
+		}
+	} finally {
+		root.close();
+	}
+}
+
+const OWN_LOG_PROVEN = 1;
+const OWN_LOG_REVOKED = 2;
+const ownLogProofs = new WeakMap<object, Int32Array>();
+function ownLogProof(rootStore: any): Int32Array | undefined {
+	if (typeof rootStore?.getUserSharedBuffer !== 'function') return undefined;
+	let proof = ownLogProofs.get(rootStore);
+	if (!proof) {
+		proof = new Int32Array(rootStore.getUserSharedBuffer('snapshot-join-own-log', new ArrayBuffer(4)));
+		ownLogProofs.set(rootStore, proof);
+	}
+	return proof;
+}
+/**
+ * Records, for this process only, whether the `local` log of a database just joined from a snapshot holds every
+ * write this node makes to it: `whole` is false when a table runs unaudited. Nothing persists it, since a build
+ * that does not know to revoke it could write between two runs of one that does.
+ */
+export function proveOwnLogWhole(rootStore: any, whole: boolean): boolean {
+	const proof = ownLogProof(rootStore);
+	if (!proof) return false;
+	if (!whole) Atomics.store(proof, 0, OWN_LOG_REVOKED);
+	else Atomics.compareExchange(proof, 0, 0, OWN_LOG_PROVEN);
+	return Atomics.load(proof, 0) === OWN_LOG_PROVEN;
+}
+/** A table of this database is about to take writes that reach no log. Never undone. */
+export function revokeOwnLogWhole(rootStore: any): void {
+	const proof = ownLogProof(rootStore);
+	if (!proof) return;
+	Atomics.store(proof, 0, OWN_LOG_REVOKED);
+}
+export function ownLogProvenWhole(rootStore: any): boolean {
+	const proof = ownLogProof(rootStore);
+	return proof !== undefined && Atomics.load(proof, 0) === OWN_LOG_PROVEN;
+}
+export function ownLogRevoked(rootStore: any): boolean {
+	const proof = ownLogProof(rootStore);
+	return proof !== undefined && Atomics.load(proof, 0) === OWN_LOG_REVOKED;
+}
+/** Waits, up to `timeoutMs` or until `stop()`, for a clone still restoring in this process to prove or revoke the own log. */
+export async function awaitOwnLogProof(rootStore: any, timeoutMs: number, stop?: () => boolean): Promise<boolean> {
+	const proof = ownLogProof(rootStore);
+	if (!proof) return false;
+	// the engine's shared buffer is not a SharedArrayBuffer, so it cannot be waited on
+	const deadline = performance.now() + timeoutMs;
+	while (Atomics.load(proof, 0) === 0 && performance.now() < deadline && !stop?.()) await delay(50);
+	return Atomics.load(proof, 0) === OWN_LOG_PROVEN;
+}
+
+/**
+ * A check for the origin ids a joined copy's rows and retained history may carry: every id the copy names but
+ * the joining node's own. A row under the joining node's id, or under an id with no name (which is the next
+ * one a mapping hands out), would count as this node's write with nothing in its log. Returns why an id is refused.
+ */
+export function joinedOriginIdCheck(
+	rootStore: any,
+	joined: SnapshotJoin
+): (id: number | undefined) => string | undefined {
+	const named = mappedIds(rootStore.getBinarySync(REMOTE_NODE_IDS_KEY));
+	return (id) => {
+		const originId = id ?? 0;
+		if (originId === joined.ownNodeId)
+			return `The copy holds rows of origin id ${originId}, which ${joined.node} takes`;
+		if (!named.has(originId)) return `The copy holds rows of origin id ${originId}, which it has no name for`;
+	};
+}
+
 export function setAuditRetention(retentionTime, defaultDelay = DEFAULT_AUDIT_CLEANUP_DELAY) {
 	auditRetention = retentionTime;
 	DEFAULT_AUDIT_CLEANUP_DELAY = defaultDelay;
@@ -2171,6 +2498,8 @@ export const LOCAL_ONLY = 0x8000;
  * bits the copy walk mirrors into this word; an older reader ignores it.
  */
 export const COPIED_RECORD = 0x100000;
+// 0x80000 stays unassigned in this word: it is the record word's NULL_RECORD, which a build without that flag's
+// decode mask mirrors into copy frames (`nullRecordFlag.test.js`).
 const EVENT_TYPES = {
 	put: PUT | HAS_RECORD,
 	[PUT]: 'put',
@@ -2410,7 +2739,10 @@ export function createAuditEntry(auditRecord: AuditRecord, start = 0) {
 	const header = ENTRY_HEADER.subarray(0, position);
 	if (encodedRecord) {
 		return Buffer.concat([header, encodedRecord]);
-	} else return header;
+	}
+	// lmdb-js writes from the buffer's address after this returns, so it cannot alias ENTRY_HEADER; the
+	// RocksDB log (the only start > 0 caller) copies the entry inside addEntry
+	return start > 0 ? header : Buffer.from(header);
 	function writeValue(value) {
 		const valueLengthPosition = position;
 		position += 1;

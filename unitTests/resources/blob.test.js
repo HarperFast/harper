@@ -5,7 +5,7 @@ const { table, getDatabases } = require('#src/resources/databases');
 const { removeEntry } = require('#src/resources/RecordEncoder');
 const { Readable, PassThrough } = require('node:stream');
 const { EventEmitter } = require('node:events');
-const { setAuditRetention } = require('#src/resources/auditStore');
+const { auditRetention: configuredAuditRetention, setAuditRetention } = require('#src/resources/auditStore');
 const { setMainIsWorker } = require('#src/server/threads/manageThreads');
 const { transaction } = require('#src/resources/transaction');
 const {
@@ -1894,6 +1894,7 @@ describe('Blob test', () => {
 	});
 	after(function () {
 		setDeletionDelay(500); // restore original
+		setAuditRetention(configuredAuditRetention);
 	});
 
 	// The restore-fence tests run last on purpose. Lifting a fence discards every queued reclamation for

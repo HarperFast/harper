@@ -13,6 +13,7 @@ import type { Row, SqlType } from '../types.ts';
 import { EngineUnsupportedError } from '../errors.ts';
 import { functionRegistry } from '../functions/registry.ts';
 import { compileLike, type LikeMatcher } from './like.ts';
+import { compareValues, looseEquals, stringToNumber, textReader, type TextReader } from './values.ts';
 
 export interface CompiledExpr {
 	eval(row: Row): unknown;
@@ -41,12 +42,14 @@ export function compileExpr(expr: ExprNode, qualified = false): CompiledExpr {
 		case 'binop': {
 			const l = compileExpr(expr.left, qualified);
 			const r = compileExpr(expr.right, qualified);
+			const readLeft = textReader();
+			const readRight = textReader();
 			const op = expr.op;
 			return {
 				eval: (row) => {
 					const a = l.eval(row);
 					const b = r.eval(row);
-					return applyBinaryOp(op, a, b);
+					return applyBinaryOp(op, a, b, readLeft, readRight);
 				},
 				type: arithmeticType(op),
 			};
@@ -97,16 +100,18 @@ export function compileExpr(expr: ExprNode, qualified = false): CompiledExpr {
 			}
 			const target = compileExpr(expr.expr, qualified);
 			const list = expr.list.map((e) => compileExpr(e, qualified));
+			const readTarget = textReader();
+			const readItem = expr.list.map(textReader);
 			const negated = expr.negated;
 			return {
 				eval: (row) => {
 					const v = target.eval(row);
 					if (v == null) return null;
 					let sawNull = false;
-					for (const l of list) {
-						const lv = l.eval(row);
+					for (let i = 0; i < list.length; i++) {
+						const lv = list[i].eval(row);
 						if (lv == null) sawNull = true;
-						else if (looseEquals(v, lv)) return !negated;
+						else if (looseEquals(v, lv, readTarget, readItem[i])) return !negated;
 					}
 					if (sawNull) return null;
 					return negated;
@@ -118,16 +123,19 @@ export function compileExpr(expr: ExprNode, qualified = false): CompiledExpr {
 			const e = compileExpr(expr.expr, qualified);
 			const lo = compileExpr(expr.low, qualified);
 			const hi = compileExpr(expr.high, qualified);
+			const readValue = textReader();
+			const readLow = textReader();
+			const readHigh = textReader();
 			const negated = expr.negated;
 			return {
 				eval: (row) => {
 					const v = e.eval(row);
 					if (neverEqual(v)) return null;
 					const low = lo.eval(row);
-					const fromLow = low == null ? Number.NaN : compare(v, low);
+					const fromLow = low == null ? Number.NaN : compareValues(v, low, readValue, readLow);
 					if (fromLow < 0) return negated;
 					const high = hi.eval(row);
-					const toHigh = high == null ? Number.NaN : compare(v, high);
+					const toHigh = high == null ? Number.NaN : compareValues(v, high, readValue, readHigh);
 					if (toHigh > 0) return negated;
 					if (Number.isNaN(fromLow) || Number.isNaN(toHigh)) return null;
 					return !negated;
@@ -233,28 +241,28 @@ export function neverEqual(v: unknown): boolean {
 	return v == null || Number.isNaN(v);
 }
 
-function applyBinaryOp(op: string, a: unknown, b: unknown): unknown {
+function applyBinaryOp(op: string, a: unknown, b: unknown, readA: TextReader, readB: TextReader): unknown {
 	if (a == null || b == null) return null;
 	switch (op) {
 		case '=':
-			return looseEquals(a, b);
+			return looseEquals(a, b, readA, readB);
 		case '!=':
 		case '<>':
-			return !looseEquals(a, b);
+			return !looseEquals(a, b, readA, readB);
 		case '<': {
-			const order = compare(a, b);
+			const order = compareValues(a, b, readA, readB);
 			return Number.isNaN(order) ? null : order < 0;
 		}
 		case '<=': {
-			const order = compare(a, b);
+			const order = compareValues(a, b, readA, readB);
 			return Number.isNaN(order) ? null : order <= 0;
 		}
 		case '>': {
-			const order = compare(a, b);
+			const order = compareValues(a, b, readA, readB);
 			return Number.isNaN(order) ? null : order > 0;
 		}
 		case '>=': {
-			const order = compare(a, b);
+			const order = compareValues(a, b, readA, readB);
 			return Number.isNaN(order) ? null : order >= 0;
 		}
 		case '+':
@@ -291,44 +299,6 @@ function arithmeticType(op: string): SqlType {
 // legacy AlaSQL's rule for a predicate
 function truthy(v: unknown): boolean {
 	return Boolean(v);
-}
-
-function looseEquals(a: unknown, b: unknown): boolean {
-	if (a === b) return true;
-	if (typeof a === 'number' && typeof b === 'string') return a === stringToNumber(b);
-	if (typeof a === 'string' && typeof b === 'number') return stringToNumber(a) === b;
-	return false;
-}
-
-function compare(a: unknown, b: unknown): number {
-	if (typeof a === 'number' && typeof b === 'number') {
-		const difference = a - b;
-		return difference === difference ? difference : compareNumbers(a, b);
-	}
-	if (typeof a === 'string' && typeof b === 'string') return a < b ? -1 : a > b ? 1 : 0;
-	const ax = numeric(a);
-	const bx = numeric(b);
-	if (!Number.isNaN(ax) && !Number.isNaN(bx)) return compareNumbers(ax, bx);
-	if (Number.isNaN(a) || Number.isNaN(b)) return Number.NaN;
-	// a string with no numeric reading sorts after a number or boolean, as Harper's indexes order them
-	if (typeof a === 'string' && (typeof b === 'number' || typeof b === 'boolean')) return 1;
-	if (typeof b === 'string' && (typeof a === 'number' || typeof a === 'boolean')) return -1;
-	const as = String(a);
-	const bs = String(b);
-	return as < bs ? -1 : as > bs ? 1 : 0;
-}
-
-function compareNumbers(x: number, y: number): number {
-	const difference = x - y;
-	if (difference === difference) return difference;
-	// Infinity - Infinity is NaN, but equal infinities are ordered
-	return x === y ? 0 : Number.NaN;
-}
-
-// Number('') and Number(' \n') are 0, but a blank string is no number
-function stringToNumber(s: string): number {
-	const n = Number(s);
-	return n === 0 && s.trim() === '' ? Number.NaN : n;
 }
 
 function numeric(v: unknown): number {

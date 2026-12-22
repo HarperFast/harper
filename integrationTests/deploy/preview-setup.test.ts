@@ -119,6 +119,9 @@ suite('harper preview setup and teardown (harper#3042)', { skip: UNSUPPORTED_HER
 			"export class Probe extends Resource { get() { return { application: 'preview' }; } }\n"
 		);
 		payload = await targz(source);
+		// After the payload: only the CLI's directory deploy is asked to leave the local one out.
+		await writeFile(join(source, '.env'), 'SHOP_SHIPPED=1\n');
+		await writeFile(join(source, '.env.local'), 'SHOP_LOCAL_ONLY=1\n');
 		await startHarper(ctx, {
 			config: {
 				authentication: { authorizeLocal: false },
@@ -186,15 +189,21 @@ suite('harper preview setup and teardown (harper#3042)', { skip: UNSUPPORTED_HER
 			{ cwd: checkout, env: { ...adminAuth(), GITHUB_REPOSITORY: REPO } }
 		);
 		strictEqual(code, 1, `expected exit 1 (no gh). stdout=${stdout} stderr=${stderr}`);
-		match(stdout, /can deploy previews of shop/);
+		match(stdout, /The cluster is set up for previews of shop from preview_setup_fixture\/shop\./);
+		doesNotMatch(stdout, /can deploy previews/);
 		match(stdout, /created role shop-ci-preview, user shop-ci-preview, trust policy github-actions-shop-preview/);
 		match(stdout, /Wrote \.github\/workflows\/preview\.yaml/);
+		match(
+			stdout,
+			/If preview_setup_fixture\/shop is public: .*pull_request_target[\s\S]*targets only \.github\/workflows\/preview\.yaml and/
+		);
+		doesNotMatch(stdout, /actions\/policies/);
 		match(stderr, /the HARPER_PREVIEW_TARGET repository variable was not set/);
 
 		const workflow = await readFile(join(checkout, '.github', 'workflows', 'preview.yaml'), 'utf8');
 		match(
 			workflow,
-			/harper preview deploy app=shop pr="\$PR" branch="\$BRANCH" by_ref=true ref="\$SHA" domain=app\.qa\.invalid/
+			/uses: HarperFast\/deploy-action@d4abfe2dc005ddc3a2466695daac2836dbb8836b # v1\.1\.0\n\s+with:\n\s+target: \$\{\{ vars\.HARPER_PREVIEW_TARGET \}\}\n\s+app: "shop"\n\s+preview: true\n\s+domain: "app\.qa\.invalid"\n/
 		);
 
 		const policy = await policyOf('shop');
@@ -225,6 +234,34 @@ suite('harper preview setup and teardown (harper#3042)', { skip: UNSUPPORTED_HER
 		doesNotMatch(rerun.stdout, /Not verified from/);
 	});
 
+	test('with build=true, writes the build workflow beside a preview workflow that deploys its artifact', async () => {
+		const checkout = join(home, 'next-checkout');
+		await mkdir(checkout, { recursive: true });
+		await writeFile(
+			join(checkout, 'config.yaml'),
+			"'@harperfast/nextjs':\n  package: '@harperfast/nextjs'\n  prebuilt: true\n"
+		);
+		const options = { cwd: checkout, env: { ...adminAuth(), GITHUB_REPOSITORY: REPO } };
+		// Its own workflow file: shop's trust policies already match the default one's runs, so enable_previews would refuse.
+		const args = ['workflow=.github/workflows/next.yaml', 'write_workflow=true', 'allow_unverified=true'];
+		const refused = await setup('nextshop', args, options);
+		strictEqual(refused.code, 1);
+		match(refused.stderr, /application config serves a prebuilt Next\.js app .*Pass build=true/s);
+		strictEqual((await policyOf('nextshop')).enabled, false);
+
+		const { code, stdout, stderr } = await setup('nextshop', [...args, 'build=true'], options);
+		strictEqual(code, 1, `expected exit 1 (no gh). stdout=${stdout} stderr=${stderr}`);
+		match(stdout, /Wrote \.github\/workflows\/preview-build\.yaml\.\n[\s\S]*Wrote \.github\/workflows\/next\.yaml\./);
+		match(
+			stderr,
+			/Setup wrote \.github\/workflows\/next\.yaml and \.github\/workflows\/preview-build\.yaml: commit them once/
+		);
+		const workflows = join(checkout, '.github', 'workflows');
+		match(await readFile(join(workflows, 'next.yaml'), 'utf8'), /\n\s+build_workflow: preview-build\.yaml\n/);
+		match(await readFile(join(workflows, 'preview-build.yaml'), 'utf8'), /\n\s+name: preview-app\n/);
+		strictEqual((await policyOf('nextshop')).enabled, true);
+	});
+
 	test('harper preview deploy, as the created user, deploys a preview within the grant', async () => {
 		await sendOperation({
 			operation: 'alter_user',
@@ -241,6 +278,11 @@ suite('harper preview setup and teardown (harper#3042)', { skip: UNSUPPORTED_HER
 		strictEqual(code, 0, `stdout=${stdout} stderr=${stderr}`);
 		match(stdout, new RegExp(`Preview: https://fix-cart\\.${DOMAIN.replaceAll('.', '\\.')}/`));
 		match(stderr, /warning: the preview deployed, but/);
+		match(stderr, /Leaving out 1 local env file\(s\)[^\n]*\n {2}\.env\.local\n/);
+		const files = await sendOperation({ operation: 'get_component_file', project: 'shop-pr-12', file: '.env' });
+		match(files.message, /SHOP_SHIPPED/);
+		const local = await operation({ operation: 'get_component_file', project: 'shop-pr-12', file: '.env.local' });
+		ok(local.status >= 400, `.env.local was deployed: ${JSON.stringify(local.body)}`);
 
 		const entry = (await sendOperation({ operation: 'get_components' })).entries.find(
 			(component: any) => component.name === 'shop-pr-12'
@@ -292,6 +334,7 @@ suite('harper preview setup and teardown (harper#3042)', { skip: UNSUPPORTED_HER
 			stdout,
 			/Removed trust policy github-actions-shop-preview, trust policy github-actions-shop-preview-cleanup, user shop-ci-preview, role shop-ci-preview/
 		);
+		match(stdout, /including an Actions event policy setup created in a public repository, "Allow Harper previews/);
 
 		const entries = (await sendOperation({ operation: 'get_components' })).entries;
 		ok(!entries.some((component: any) => component.name === 'shop-pr-12'));

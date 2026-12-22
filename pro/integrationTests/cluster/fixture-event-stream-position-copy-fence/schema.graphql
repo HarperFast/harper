@@ -1,0 +1,8 @@
+type Feed @table @export {
+	id: ID @primaryKey
+	value: String
+}
+type QuietFeed @table @export {
+	id: ID @primaryKey
+	value: String
+}

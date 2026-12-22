@@ -23,6 +23,7 @@ export {
 	findAndValidateUser,
 	getUserImpl,
 	getUserWithRole,
+	providerPrincipal,
 	isCurrentUser,
 	hasReadRecordChanged,
 	canRetryChangedUser,
@@ -602,6 +603,8 @@ export interface UserProvenance {
 	roleStamp: RecordStamp;
 	/** No hdb_user record had the user's name before or after a component's server.getUser resolved it. */
 	recordless?: boolean;
+	/** An identity-provider principal: its `provider:id` name is not an hdb_user's, so only its role is checked. */
+	identityProvider?: true;
 }
 
 // An own property of a user this module built, so a spread copy carries it without a WeakMap write
@@ -611,6 +614,8 @@ const PROVENANCE = Symbol('record provenance');
 const trackedProvenance = new WeakMap<User, Map<unknown, UserProvenance>>();
 // bounds the login names one memoized user keeps a first lookup for; its own name's is never dropped
 const MAX_TRACKED_NAMES = 64;
+const MAX_WARNED_ROLE_MISMATCHES = 1024;
+let warnedRoleMismatches = new Set<string>();
 
 function provenanceOf(username: string, entries: UserEntries): UserProvenance {
 	return {
@@ -669,6 +674,41 @@ function deepFreeze<T>(value: T): T {
 	return value;
 }
 
+/** Why `providerPrincipal` could not build a principal, for the caller's log; never shown to the client. */
+type ProviderPrincipalFailure = 'missing-role' | 'privileged-role';
+
+/**
+ * A principal for an identity-provider token: no hdb_user record behind it, and the stored role `roleId`.
+ * Its provenance records no user record and the role's version, so a change to the role re-resolves a cached
+ * principal. An hdb_user that happens to share its `provider:id` name is never read for it. A provider can never
+ * grant `super_user` or `cluster_user`: those roles are refused rather than mapped.
+ */
+function providerPrincipal(
+	username: string,
+	roleId: string,
+	fields: Record<string, unknown>
+): User | ProviderPrincipalFailure {
+	const roleEntry = readEntry(systemStore(ROLE_TABLE_NAME), roleId);
+	const role = derivedRole(roleId, roleEntry);
+	if (!role) return 'missing-role';
+	if (role.permission?.super_user || (role.permission as any)?.cluster_user) return 'privileged-role';
+	const user: User = {
+		...fields,
+		username,
+		active: true,
+		role: { ...role, permission: { ...role.permission } },
+	};
+	(user as any)[PROVENANCE] = {
+		username,
+		userStamp: null,
+		roleId,
+		roleStamp: stampOf(roleEntry),
+		recordless: true,
+		identityProvider: true,
+	} satisfies UserProvenance;
+	return user;
+}
+
 function getUserWithRole(username: string): User | undefined {
 	const entries = readUserEntries(username);
 	return entries.user && userView(username, entries);
@@ -693,7 +733,14 @@ function userRecordVersions(username: string): UserProvenance {
  * it the first lookup.
  */
 function trackUserRecords(user: User, versions: UserProvenance): UserProvenance | undefined {
-	if (!user || typeof user !== 'object' || (user as any)[PROVENANCE]) return undefined;
+	if (!user || typeof user !== 'object') return undefined;
+	const built: UserProvenance | undefined = (user as any)[PROVENANCE];
+	if (built) {
+		// an override may hand back the built-in lookup's view with its role swapped
+		if (!warnedRoleMismatches.has(user.username))
+			warnOnStoredRoleMismatch(user, built.username === user.username ? built : undefined);
+		return undefined;
+	}
 	const table = systemTable(USER_TABLE_NAME);
 	const store = table.primaryStore;
 	const sameName = user.username === versions.username;
@@ -718,6 +765,7 @@ function trackUserRecords(user: User, versions: UserProvenance): UserProvenance 
 			else provenance.recordless = true;
 		}
 	}
+	const read = provenance;
 	if (!firsts) trackedProvenance.set(user, (firsts = new Map()));
 	const first = firsts.get(provenance.username);
 	if (!first) {
@@ -738,7 +786,28 @@ function trackUserRecords(user: User, versions: UserProvenance): UserProvenance 
 	} else if (first.userStamp !== null && (provenance.userStamp === null || provenance.userStamp === UNREAD_RECORD))
 		provenance = first;
 	else provenance.recordless = false;
+	if (!provenance.recordless && !warnedRoleMismatches.has(user.username))
+		warnOnStoredRoleMismatch(user, read.username === user.username ? read : undefined);
 	return provenance;
+}
+
+function warnOnStoredRoleMismatch(user: User, seen?: UserProvenance): void {
+	const admittedRoleId = user.role?.id;
+	if (seen && admittedRoleId === seen.roleId) return;
+	// `seen` may have been read before server.getUser resolved, so a mismatch is confirmed against a fresh read
+	const own = userRecordVersions(user.username);
+	// no live user or role record to re-read: re-authorization revokes it instead
+	if (own.userStamp === null || own.userStamp === UNREAD_RECORD || own.roleStamp === null) return;
+	if (admittedRoleId === own.roleId) return;
+	harperLogger.warn(
+		`server.getUser returned user '${printable(user.username)}' with role '${printable(admittedRoleId)}', but its hdb_user record has role '${printable(own.roleId)}': live subscriptions and MCP sessions re-authorize it by name and use role '${printable(own.roleId)}'`
+	);
+	if (warnedRoleMismatches.size >= MAX_WARNED_ROLE_MISMATCHES) warnedRoleMismatches = new Set();
+	warnedRoleMismatches.add(user.username);
+}
+
+function printable(value: unknown): unknown {
+	return typeof value === 'string' || typeof value === 'number' ? value : typeof value;
 }
 
 /**
@@ -933,7 +1002,11 @@ function isRoleRequirementLatched(key: unknown): boolean {
 function isCurrentUser(user: User, admitted?: UserProvenance): boolean {
 	const provenance = recordedProvenance(user, admitted);
 	if (!provenance) return true;
-	if (!isUnchanged(systemStore(USER_TABLE_NAME), provenance.username, provenance.userStamp)) return false;
+	if (
+		!provenance.identityProvider &&
+		!isUnchanged(systemStore(USER_TABLE_NAME), provenance.username, provenance.userStamp)
+	)
+		return false;
 	return (
 		provenance.roleId == null || isUnchanged(systemStore(ROLE_TABLE_NAME), provenance.roleId, provenance.roleStamp)
 	);
