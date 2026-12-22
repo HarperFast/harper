@@ -616,11 +616,24 @@ export function routeByIdPattern(subscription: unknown, pattern: string): boolea
  */
 export function subscriptionScopeLevel(subscriptionKey: unknown, recordId: Id): number {
 	let key = keyArrayToString(recordId);
+	if (key === subscriptionKey) return 0;
+	// any other key steps straight to the root
+	if (typeof key !== 'string') return subscriptionKey === null ? 1 : -1;
+	if (typeof subscriptionKey === 'string') {
+		// the walk passes each '/'-terminated prefix of the key, one level per '/' before its last character
+		if (!subscriptionKey.endsWith('/') || !key.startsWith(subscriptionKey)) return -1;
+		let level = 1;
+		for (let slash = key.indexOf('/', subscriptionKey.length); slash > -1 && slash < key.length - 1;) {
+			level++;
+			slash = key.indexOf('/', slash + 1);
+		}
+		return level;
+	}
+	if (subscriptionKey !== null) return -1;
 	let level = 0;
 	for (;;) {
-		if (key === subscriptionKey) return level;
-		if (key == null) return -1;
-		const lastSlash = key.lastIndexOf?.('/', key.length - 2);
+		if (key === null) return level;
+		const lastSlash = key.lastIndexOf('/', key.length - 2);
 		if (lastSlash !== key.length - 1) level++;
 		const parentKey = lastSlash > -1 ? key.slice(0, lastSlash + 1) : null;
 		key = parentKey === key ? null : parentKey;

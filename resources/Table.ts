@@ -2436,8 +2436,8 @@ type SubscriberState = {
 	subscription: any;
 	thisId: Id;
 	isCollection: boolean;
-	/** Whether a record is in a collection's scope, as its live delivery reaches it */
-	inScope: (id: Id) => boolean;
+	/** Whether a record is in a collection's scope, as its live delivery reaches it; undefined for every record */
+	inScope: ((id: Id) => boolean) | undefined;
 	rawEvents: boolean;
 	getFullRecord: boolean;
 	includeSuperseded: boolean;
@@ -11662,7 +11662,8 @@ export function makeTable(options): TableResourceClass {
 					state.pendingRealTimeQueue = null;
 					state.dropDuringReplay = true;
 					const targetKey = isCollection ? undefined : keyArrayToString(thisId);
-					const inScope = (id: Id): boolean => (isCollection ? state.inScope(id) : keyArrayToString(id) === targetKey);
+					const inScope = (id: Id): boolean =>
+						isCollection ? !state.inScope || state.inScope(id) : keyArrayToString(id) === targetKey;
 					const refuse = (refusal: Error): false => {
 						logger.debug?.(`Refused resuming a subscription to ${tableName} from a checkpoint: ${refusal.message}`);
 						try {
@@ -11860,7 +11861,7 @@ export function makeTable(options): TableResourceClass {
 									state.reloadPending = true;
 									fenceReload(state, auditRecord.txnLogKey);
 									if (!isActive()) return;
-								} else if (isReload || state.inScope(id)) {
+								} else if (isReload || !state.inScope || state.inScope(id)) {
 									// as live delivery converts it: a live entry dropped during the replay is delivered only here
 									const event = eventFromAudit(
 										state,
@@ -11933,7 +11934,7 @@ export function makeTable(options): TableResourceClass {
 								if (auditRecord.tableId !== tableId || auditRecord.type === 'evict') continue;
 								if (isLockControlType(auditRecord.type)) continue;
 								const id = auditRecord.recordId;
-								if (auditRecord.type === 'reload' || state.inScope(id)) {
+								if (auditRecord.type === 'reload' || !state.inScope || state.inScope(id)) {
 									// Bound entries INSPECTED for THIS scope, independent of `count` (entries
 									// ACCEPTED) — an all-deny rowFilter must not force a full walk of the retained
 									// audit log, even though it returns fewer than `count` accepted events. Counted
@@ -12011,7 +12012,7 @@ export function makeTable(options): TableResourceClass {
 								if (!isActive()) return;
 								now = Date.now();
 							}
-							if (!state.inScope(id)) continue;
+							if (state.inScope && !state.inScope(id)) continue;
 							// Update cursorMaxTime BEFORE the !value / expiresAt checks so deletion tombstones
 							// (which have null value but a real localTime/version) and expired rows still raise the gate.
 							const t = localTime ?? version;
@@ -14525,14 +14526,18 @@ export function makeTable(options): TableResourceClass {
 	// Yields the latest committed value (snapshot:false) and skips tombstones, mirroring the
 	// omitCurrent initial-snapshot scan.
 	/** The latest entries of the primary-key ranges a collection's records are in, which also hold others */
-	function* currentScopeEntries(thisId: Id) {
-		for (const range of collectionScanRanges(thisId)) {
-			yield* primaryStore.getRange({
+	function currentScopeEntries(thisId: Id): Iterable<any> {
+		const ranges = collectionScanRanges(thisId);
+		const read = (range: { start: any; end: any }) =>
+			primaryStore.getRange({
 				...range,
 				versions: true,
 				snapshot: false, // no need for a snapshot, just want the latest data
 			});
-		}
+		if (ranges.length === 1) return read(ranges[0]);
+		return (function* () {
+			for (const range of ranges) yield* read(range);
+		})();
 	}
 	async function* currentScopeRecords(state: SubscriberState) {
 		const { thisId, subscription } = state;
@@ -14547,7 +14552,7 @@ export function makeTable(options): TableResourceClass {
 					if (!isSubscriptionActive(subscription)) return;
 					now = Date.now();
 				}
-				if (!state.inScope(id)) continue;
+				if (state.inScope && !state.inScope(id)) continue;
 				if (!value) continue; // skip tombstones
 				if (isHiddenExpiry(expiresAt, now)) continue;
 				yield { id, localTime, value, version, type: 'put', size, fromScan: true };
@@ -18862,11 +18867,11 @@ function refuseReplay(subscription: any, tableName: string, refusal: Error): fal
  * key walk reaches it with, a slash-terminated string id taking string and array descendants alike (harper#3481). An
  * id with no trailing '/', which that walk reaches with no descendant, keeps the array descendants these reads take.
  */
-function collectionScope(thisId: Id, onlyChildren: boolean): (id: Id) => boolean {
-	if (thisId == null && !onlyChildren) return () => true;
+function collectionScope(thisId: Id, onlyChildren: boolean): ((id: Id) => boolean) | undefined {
+	if (thisId == null && !onlyChildren) return;
 	const scopeKey = keyArrayToString(thisId);
 	if (thisId == null || (typeof scopeKey === 'string' && scopeKey.endsWith('/'))) {
-		// at its own key, or reached as a descendant: a direct child (level 1) for onlyChildren, as live routing decides
+		// onlyChildren takes a direct child (level 1), as live routing decides
 		return (id) => {
 			const level = subscriptionScopeLevel(scopeKey, id);
 			return level === 0 || (level > 0 && (!onlyChildren || level === 1));
@@ -18891,16 +18896,51 @@ function collectionScanRanges(thisId: Id): Array<{ start: any; end: any }> {
 	if (thisId == null) return [{ start: false, end: undefined }];
 	const scopeKey = keyArrayToString(thisId);
 	if (typeof scopeKey !== 'string' || !scopeKey.endsWith('/')) return [{ start: thisId, end: [thisId, MAXIMUM_KEY] }];
-	// every string under the prefix, and every array whose first element is one ('0' follows '/')
+	const levels = scopeKey.slice(0, -1).split('/');
+	if (levels.length > MAX_SCAN_SPLIT_LEVELS) return firstElementRanges(scopeKey);
+	const ranges: Array<{ start: any; end: any }> = [];
+	// an array key joins under the prefix by splitting its levels across its elements ('team/a/' is ['team', 'a', …] or
+	// ['team/a', …]); its last split element is followed by more, or is a string the rest continues ('0' follows '/')
+	const split = (elements: unknown[], from: number) => {
+		for (let to = from + 1; to <= levels.length; to++) {
+			const group = levels.slice(from, to).join('/');
+			for (const element of joinedAs(group)) {
+				if (to < levels.length) split([...elements, element], to);
+				else ranges.push({ start: [...elements, element], end: [...elements, element, MAXIMUM_KEY] });
+			}
+		}
+		const rest = levels.slice(from).join('/');
+		ranges.push(
+			elements.length === 0
+				? { start: rest + '/', end: rest + '0' }
+				: { start: [...elements, rest + '/'], end: [...elements, rest + '0'] }
+		);
+	};
+	split([], 0);
+	return ranges;
+}
+// 2^(levels - 1) splits, so a deeper prefix reads every array under each of its levels instead
+const MAX_SCAN_SPLIT_LEVELS = 6;
+function firstElementRanges(scopeKey: string): Array<{ start: any; end: any }> {
 	const ranges: Array<{ start: any; end: any }> = [{ start: scopeKey, end: scopeKey.slice(0, -1) + '0' }];
-	// every array keyArrayToString joins under it, by its first element: a level of the prefix, or a number written as one
 	for (let slash = scopeKey.indexOf('/'); slash > -1; slash = scopeKey.indexOf('/', slash + 1)) {
-		const first = scopeKey.slice(0, slash);
-		ranges.push({ start: [first], end: [first, MAXIMUM_KEY] });
-		const number = Number(first);
-		if (first !== '' && String(number) === first) ranges.push({ start: [number], end: [number, MAXIMUM_KEY] });
+		for (const element of joinedAs(scopeKey.slice(0, slash))) {
+			ranges.push({ start: [element], end: [element, MAXIMUM_KEY] });
+		}
 	}
 	return ranges;
+}
+/** The key elements keyArrayToString writes as `level` */
+function joinedAs(level: string): unknown[] {
+	const elements: unknown[] = [level];
+	if (level === '') elements.push(null);
+	else if (level === 'true') elements.push(true);
+	else if (level === 'false') elements.push(false);
+	else {
+		const number = Number(level);
+		if (Number.isFinite(number) && String(number) === level) elements.push(number);
+	}
+	return elements;
 }
 
 function isDescendantId(ancestorId, descendantId): boolean {

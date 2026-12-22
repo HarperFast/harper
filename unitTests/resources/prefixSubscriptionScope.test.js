@@ -21,6 +21,9 @@ describe('a string-path prefix subscription reads one scope on every path', () =
 		'team/a/b',
 		['team', 'x'],
 		['team', 'x', 'y'],
+		// a nested prefix's levels split across elements
+		['team', 'a', 'z'],
+		['team/a', 'w'],
 		'team',
 		'teamx',
 		'team0',
@@ -30,16 +33,16 @@ describe('a string-path prefix subscription reads one scope on every path', () =
 		[7, 'a'],
 		'7/b',
 		7,
+		[true, 'a'],
 	];
+	const underTeam = ['team/', 'team/a', 'team/a/', 'team/a/b', 'team/x', 'team/x/y', 'team/a/z', 'team/a/w'];
 	const scopes = [
-		['T/team/#', { id: 'team/', isCollection: true }, ['team/', 'team/a', 'team/a/', 'team/a/b', 'team/x', 'team/x/y']],
+		['T/team/#', { id: 'team/', isCollection: true }, underTeam],
 		['T/team/+', { id: 'team/', isCollection: true, onlyChildren: true }, ['team/', 'team/a', 'team/a/', 'team/x']],
-		[
-			'an array prefix',
-			{ id: ['team', null], isCollection: true },
-			['team/', 'team/a', 'team/a/', 'team/a/b', 'team/x', 'team/x/y'],
-		],
+		['an array prefix', { id: ['team', null], isCollection: true }, underTeam],
+		['T/team/a/#', { id: 'team/a/', isCollection: true }, ['team/a/', 'team/a/b', 'team/a/z', 'team/a/w']],
 		['T/7/#', { id: '7/', isCollection: true }, ['7/a', '7/b']],
+		['T/true/#', { id: 'true/', isCollection: true }, ['true/a']],
 		['T/+', { isCollection: true, onlyChildren: true }, ['team/', 'team', 'teamx', 'team0', 7]],
 	];
 
@@ -50,7 +53,8 @@ describe('a string-path prefix subscription reads one scope on every path', () =
 			.filter((event) => event.type === 'put')
 			.map((event) => path(event.id))
 			.filter((id) => id !== 'seed'); // the replay's starting position, written before the live subscriptions
-	const settle = () => new Promise((resolve) => setTimeout(resolve, 100));
+	// a row past the expected ones would arrive with them
+	const settle = () => new Promise((resolve) => setTimeout(resolve, 50));
 	const sorted = (ids) => [...ids].sort();
 
 	async function populated() {
@@ -71,6 +75,9 @@ describe('a string-path prefix subscription reads one scope on every path', () =
 		});
 		await Promise.all(live.map(({ subscription }) => subscription));
 		for (const id of rows) await T.put(id, { value: path(id) });
+		for (const [index, { events }] of live.entries()) {
+			await waitFor(() => received(events).length >= scopes[index][2].length);
+		}
 		await settle();
 		const liveIds = [];
 		for (const { events, subscription } of live) {
@@ -80,10 +87,13 @@ describe('a string-path prefix subscription reads one scope on every path', () =
 		return { T, startTime: positions[0], liveIds };
 	}
 
-	async function collect(T, request, act) {
+	async function collect(T, request, expected, act) {
 		const events = [];
 		const subscription = await T.subscribe({ ...request, listener: (event) => events.push(event) });
 		await act?.();
+		await waitFor(() => received(events).length >= expected.length, {
+			message: () => `received ${JSON.stringify(received(events))}`,
+		});
 		await settle();
 		subscription.end();
 		return received(events);
@@ -101,16 +111,18 @@ describe('a string-path prefix subscription reads one scope on every path', () =
 			});
 
 			it('the initial snapshot hands over the same rows', async () => {
-				assert.deepStrictEqual(sorted(await collect(context.T, scope)), sorted(expected));
+				assert.deepStrictEqual(sorted(await collect(context.T, scope, expected)), sorted(expected));
 			});
 
 			it('a startTime replay hands over the same rows', async () => {
-				const replayed = await collect(context.T, { ...scope, startTime: context.startTime });
+				const replayed = await collect(context.T, { ...scope, startTime: context.startTime }, expected);
 				assert.deepStrictEqual(sorted(replayed), sorted(expected));
 			});
 
 			it('the reload re-snapshot hands over the same rows', async () => {
-				const resent = await collect(context.T, { ...scope, omitCurrent: true }, () => context.T.writeReloadMarker());
+				const resent = await collect(context.T, { ...scope, omitCurrent: true }, expected, () =>
+					context.T.writeReloadMarker()
+				);
 				assert.deepStrictEqual(sorted(resent), sorted(expected));
 			});
 		});
