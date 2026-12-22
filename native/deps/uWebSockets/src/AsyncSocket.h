@@ -24,6 +24,8 @@
  * to unsigned length for everything to/from uSockets - this would however remove the opportunity
  * to signal error with -1 (which is how the entire UNIX syscalling is built). */
 
+#include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <iostream>
 
@@ -84,6 +86,13 @@ protected:
     /* An HTTP deadline falls this many 4-second ticks ahead, as us_socket_timeout(10) does */
     static const unsigned int DEADLINE_TICKS = 3;
 
+    /* A timed receive deadline wakes its socket at most this many ticks ahead, and is re-armed from there */
+    static const unsigned int RECEIVE_WAKE_TICKS = 15;
+
+    static uint64_t steadyMilliseconds() {
+        return (uint64_t) std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
+
     unsigned char deadlineFromNow() {
         unsigned int now = us_socket_context_timestamp(SSL, us_socket_context(SSL, (us_socket_t *) this));
         return (unsigned char) ((now + DEADLINE_TICKS) % 240);
@@ -93,14 +102,16 @@ protected:
         AsyncSocketData<SSL> *asyncSocketData = getAsyncSocketData();
         unsigned int now = us_socket_context_timestamp(SSL, us_socket_context(SSL, (us_socket_t *) this));
         unsigned int nearest = 0;
-        for (unsigned int due : {(unsigned int) asyncSocketData->receiveDeadline, (unsigned int) asyncSocketData->sendDeadline}) {
+        unsigned int receiveHorizon = asyncSocketData->receiveDue ? RECEIVE_WAKE_TICKS : DEADLINE_TICKS;
+        for (auto [due, horizon] : {std::pair<unsigned int, unsigned int>{asyncSocketData->receiveDeadline, receiveHorizon},
+                                    std::pair<unsigned int, unsigned int>{asyncSocketData->sendDeadline, DEADLINE_TICKS}}) {
             if (due == AsyncSocketData<SSL>::NO_DEADLINE) {
                 continue;
             }
             unsigned int ticks = (due + 240 - now) % 240;
             /* A deadline is never armed for the current tick, so one due now or past is one whose sweep
              * has not reached this socket yet: moving it a tick on could defer it again and again */
-            if (!ticks || ticks > DEADLINE_TICKS) {
+            if (!ticks || ticks > horizon) {
                 us_socket_timeout_due(SSL, (us_socket_t *) this);
                 return;
             }
@@ -117,6 +128,19 @@ protected:
             return;
         }
         asyncSocketData->receiveDeadline = armed ? deadlineFromNow() : AsyncSocketData<SSL>::NO_DEADLINE;
+        asyncSocketData->receiveDue = 0;
+        syncDeadlines();
+    }
+
+    /* Arms the receive deadline to fall at steady-clock millisecond `due`, waking at most
+     * RECEIVE_WAKE_TICKS ahead; a wake before `due` re-arms it (HttpContext's timeout handler) */
+    void setReceiveDue(uint64_t due, uint64_t now = steadyMilliseconds()) {
+        AsyncSocketData<SSL> *asyncSocketData = getAsyncSocketData();
+        uint64_t remaining = due > now ? due - now : 0;
+        unsigned int ticks = (unsigned int) std::min<uint64_t>(std::max<uint64_t>((remaining + 3999) / 4000, 1), RECEIVE_WAKE_TICKS);
+        unsigned int timestamp = us_socket_context_timestamp(SSL, us_socket_context(SSL, (us_socket_t *) this));
+        asyncSocketData->receiveDeadline = (unsigned char) ((timestamp + ticks) % 240);
+        asyncSocketData->receiveDue = due;
         syncDeadlines();
     }
 
@@ -132,6 +156,7 @@ protected:
 
     void refreshReceiveDeadline() {
         getAsyncSocketData()->receiveDeadline = deadlineFromNow();
+        getAsyncSocketData()->receiveDue = 0;
         syncDeadlines();
     }
 

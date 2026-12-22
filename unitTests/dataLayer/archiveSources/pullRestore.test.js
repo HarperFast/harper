@@ -174,15 +174,28 @@ describeUnlessLmdb('restore_backup_archive pulling from a source', function () {
 		assertNoSecret(row, 'the job row');
 		assertNoSecret(response, 'the response');
 		assert.strictEqual(row.request.source, undefined);
-		const stagingId = await stagePulledArchive(queued, structuredClone(transient));
-		const stagingDir = stagingDirFor(resolveDatabasePath(name), stagingId);
-		const record = readStagedRecord(stagingDir, name);
-		assertNoSecret(record, 'the staged record');
-		const staged = { ...queued, staging_id: stagingId };
-		delete staged.archive_source;
-		const result = await restoreBackup(staged);
-		assertNoSecret(result, 'the job result');
-		return { queued, transient, row, response, record, result };
+		// as the job's worker runs it, so the row it names its area on is its own, and settles when it ends
+		const savedProcessName = process.env.PROCESS_NAME;
+		process.env.PROCESS_NAME = `JOB-${row.id}`;
+		let status = 'ERROR';
+		try {
+			const stagingId = await stagePulledArchive(queued, structuredClone(transient));
+			const [stagedRow] = await jobs.getJobById(row.id);
+			assert.strictEqual(stagedRow.staging_id, stagingId, 'the job row names the area its job staged');
+			const stagingDir = stagingDirFor(resolveDatabasePath(name), stagingId);
+			const record = readStagedRecord(stagingDir, name);
+			assertNoSecret(record, 'the staged record');
+			const staged = { ...queued, staging_id: stagingId };
+			delete staged.archive_source;
+			const result = await restoreBackup(staged);
+			assertNoSecret(result, 'the job result');
+			status = 'COMPLETE';
+			return { queued, transient, row, response, record, result };
+		} finally {
+			if (savedProcessName === undefined) delete process.env.PROCESS_NAME;
+			else process.env.PROCESS_NAME = savedProcessName;
+			await jobs.updateJob({ id: row.id, status });
+		}
 	}
 
 	async function refusedPull(name, source, check) {

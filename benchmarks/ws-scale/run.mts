@@ -334,7 +334,7 @@ async function main() {
 	if (args.uds) {
 		(harperConfig as any).http = { securePort: 9927 };
 		(harperConfig as any).tls = { unixDomainSockets: true };
-		if (args.uws) env.HARPER_UWS_UDS = '1';
+		env.HTTP_DOMAINSOCKETSERVER = args.uws ? 'uws' : 'node';
 	}
 	const usesPreload = args.profile || args.scenario === 'churn';
 	for (const pair of args['harper-env']!) {

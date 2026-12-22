@@ -151,6 +151,11 @@
 				"port": { "type": "integer", "description": "HTTP port. Default: 9926" },
 				"securePort": { "type": ["integer", "null"], "description": "HTTPS port. Requires valid certificate + key." },
 				"http2": { "type": "boolean", "description": "Enable HTTP/2. Default: false" },
+				"domainSocketServer": {
+					"type": "string",
+					"enum": ["uws", "node"],
+					"description": "Server for the per-worker Unix domain socket that `tls.unixDomainSockets` adds to each secure HTTP port: `uws` (uWebSockets) or `node` (the Node.js HTTP server). The operations API's socket, replication's sockets and the HTTP/2 socket always use Node.js, and so does a port with `server.upgrade()` middleware or a server registered with `server.http(server)`. Falls back to `node`, with a warning, when the uWebSockets addon cannot load or bind. Does not apply on Windows, where no worker serves these sockets, or under Bun, whose own server serves them. Takes effect on restart. Default: uws"
+				},
 				"timeout": { "type": "integer", "description": "Request timeout (ms). Default: 120000" },
 				"mtls": {
 					"description": "Enable and configure mTLS authentication for HTTP.",
@@ -1101,6 +1106,19 @@
 					"description": "Require authentication for MQTT connections. Default: true"
 				},
 				"logging": { "$ref": "#/definitions/loggerConfig" }
+			}
+		},
+
+		"subscriptions": {
+			"type": ["object", "boolean", "null"],
+			"description": "Real-time subscriptions to tables, over Server-Sent Events, WebSockets, MQTT or in-process. Other keys and a false or null value are an application deployed under this name before the section existed.",
+			"properties": {
+				"maxQueuedEvents": {
+					"type": "integer",
+					"minimum": 1000,
+					"maximum": 9007199254740991,
+					"description": "Most events a subscriber may fall behind its subscription; a subscriber that falls further behind is disconnected with a SubscriptionOverflowError (MQTT 5: DISCONNECT 0x97). Applies to subscriptions opened after it changes. Default: 10000"
+				}
 			}
 		},
 

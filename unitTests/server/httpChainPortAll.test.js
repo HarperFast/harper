@@ -30,6 +30,23 @@ function orderFor(kind, port) {
 }
 
 describe('http middleware chains and the "all" pseudo-port', () => {
+	it('registers a handler given both a port and a securePort once on each', () => {
+		httpServer(passThrough, { port: PORT + 2, securePort: PORT + 3, name: 'chainSyncDualHttp' });
+		server.upgrade(upgradePassThrough, { port: PORT + 2, securePort: PORT + 3, name: 'chainSyncDualUpgrade' });
+		server.ws((ws, request, completion, next) => next(ws, request, completion), {
+			port: PORT + 2,
+			securePort: PORT + 3,
+			name: 'chainSyncDualWebSocket',
+		});
+		for (const [kind, name] of [
+			['http', 'chainSyncDualHttp'],
+			['upgrade', 'chainSyncDualUpgrade'],
+			['websocket', 'chainSyncDualWebSocket'],
+		]) {
+			for (const port of [PORT + 2, PORT + 3]) assert.deepStrictEqual(orderFor(kind, port), [name], `${kind} ${port}`);
+		}
+	});
+
 	it('folds a late port:"all" registration into concrete port chains that were already built', () => {
 		httpServer(passThrough, { port: PORT, name: 'chainSyncAuthentication' });
 		httpServer(passThrough, { port: PORT, name: 'chainSyncRest', after: 'chainSyncAuthentication' });

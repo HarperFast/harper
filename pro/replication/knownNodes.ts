@@ -181,9 +181,13 @@ export function stopNodeUpdateWatcher(key: string = DEFAULT_WATCHER_KEY) {
 	// makes the loop exit instead of restarting even if the close races the next iteration.
 	// `iterator.return()` can return a rejecting Promise (the underlying subscription may reject on
 	// close); swallow it so superseding a watcher can't surface an unhandled rejection.
-	Promise.resolve(iterator?.return?.(undefined)).catch((error) => {
-		logger.error?.('Error closing node update watcher iterator', error);
-	});
+	const logCloseError = (error) => logger.error?.('Error closing node update watcher iterator', error);
+	try {
+		Promise.resolve(iterator?.return?.(undefined)).catch(logCloseError);
+	} catch (error) {
+		// return() may also throw synchronously
+		logCloseError(error);
+	}
 }
 
 export async function runNodeUpdateWatcher(

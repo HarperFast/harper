@@ -152,6 +152,25 @@ public:
         return std::move(static_cast<TemplatedApp &&>(*this));
     }
 
+    /* Times each connection's receive deadline by the steady clock instead of the throughput rule, as Node's
+     * http.Server applies keepAliveTimeout, headersTimeout and requestTimeout (milliseconds, 0 for none) */
+    TemplatedApp &&receiveDeadlines(uint64_t keepAliveTimeout, uint64_t headersTimeout, uint64_t requestTimeout) {
+        HttpContextData<SSL> *httpContextData = httpContext->getSocketContextData();
+        httpContextData->timedReceive = true;
+        httpContextData->keepAliveTimeout = keepAliveTimeout;
+        httpContextData->headersTimeout = headersTimeout;
+        httpContextData->requestTimeout = requestTimeout;
+
+        return std::move(static_cast<TemplatedApp &&>(*this));
+    }
+
+    /* Sets what releases a value HttpResponse::setConnectionData stored */
+    TemplatedApp &&onConnectionDataRelease(void (*release)(void *)) {
+        httpContext->getSocketContextData()->releaseConnectionData = release;
+
+        return std::move(static_cast<TemplatedApp &&>(*this));
+    }
+
     TemplatedApp &&filter(MoveOnlyFunction<void(HttpResponse<SSL> *, int)> &&filterHandler) {
         httpContext->filter(std::move(filterHandler));
 

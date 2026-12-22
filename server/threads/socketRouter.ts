@@ -83,9 +83,10 @@ export async function startHTTPThreads(threadCount = 2, dynamicThreads?: boolean
 	// determine database storage path" before main() ever runs.
 	if (isMainThread && !sweptSocketsDirectory) {
 		sweptSocketsDirectory = true;
-		const { cleanupSocketsDirectory } = await import('../http.ts');
+		const { cleanupSocketsDirectory, prepareUwsDomainSockets } = await import('../http.ts');
 		if (isProcessShuttingDown()) return [];
 		cleanupSocketsDirectory();
+		prepareUwsDomainSockets();
 	}
 	recordHostname().catch((err) => harperLogger.error?.('Error recording hostname for analytics:', err));
 	// Drive transaction-log cooling from the main thread (the registry is a
@@ -451,6 +452,7 @@ function startWorkerSlot(
 		rejectReady(error);
 	};
 	const slotLabel = type === hdbTerms.THREAD_TYPES.HTTP ? 'HTTP' : type;
+	let shutdownPromise: Promise<void> | undefined;
 	const workerOptions = {
 		name: type,
 		workerIndex: index,
@@ -458,8 +460,9 @@ function startWorkerSlot(
 		threadCount,
 		application,
 		heapShareCount,
+		// A slot being shut down is not refilled either, so a pending replacement retry cannot start a worker for it.
 		shouldAutoRestart: application
-			? () => isolatedSlot !== undefined && isolatedSlots.get(application) === isolatedSlot
+			? () => isolatedSlot !== undefined && isolatedSlots.get(application) === isolatedSlot && !shutdownPromise
 			: undefined,
 		onStarted(worker) {
 			const attempt = ++startupAttempts;
@@ -536,7 +539,6 @@ function startWorkerSlot(
 	startWorker(join(RUNTIME_SRC_ROOT, `server/threads/threadServer${RUNTIME_FILE_EXT}`), workerOptions);
 	// Stop of a dedicated worker whose application is gone: every worker carrying the application,
 	// a crashed one's replacement still booting included, so none is left running the removed app.
-	let shutdownPromise: Promise<void> | undefined;
 	const shutdown = (): Promise<void> => {
 		if (!application) return Promise.resolve();
 		if (shutdownPromise) return shutdownPromise;

@@ -65,7 +65,7 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: .node-version
           check-latest: true
@@ -106,7 +106,7 @@ jobs:
             '{channel: "#development-ci", text: "\($text): \($status)", blocks: [{type: "header", text: {type: "plain_text", text: $text}},
               {type: "context", elements: [{type: "mrkdwn", text: "*Status*"}, {type: "mrkdwn", text: $status}, {type: "mrkdwn", text: $link}]}]}')
           echo "payload=$payload" >> "$GITHUB_OUTPUT"
-      - uses: slackapi/slack-github-action@dcb1066f776dd043e64d0e8ba94ca15cc7e1875d # v4.0.0
+      - uses: slackapi/slack-github-action@0bc3581177d9a0f8d555e07689384b376528e8fa # v4.1.0
         with:
           method: chat.postMessage
           token: ${{ secrets.SLACK_BOT_TOKEN }}
@@ -143,7 +143,7 @@ jobs:
           ref: ${{ needs.plan.outputs.commit }}
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: .node-version
           check-latest: true
@@ -253,7 +253,7 @@ jobs:
         with:
           ref: ${{ needs.plan.outputs.commit }}
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: .node-version
           check-latest: true
@@ -276,6 +276,9 @@ jobs:
           .github/scripts/release-packages.sh check-manifest release/release-packages "$VERSION" "$COMMIT" "$HAS_PRO"
           .github/scripts/release-packages.sh verify release/release-packages "$VERSION" "$HAS_PRO"
           echo "manifest=$(sha256sum release/release-packages/release-manifest.json | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      # npm-tags needs it, after every name is published: stop the release before that instead.
+      - name: Check that npm moves dist-tags through trusted publishing
+        run: .github/scripts/release-npm.sh check-npm
       - name: Check the registry
         run: |
           targets=$(.github/scripts/release-packages.sh targets)
@@ -298,6 +301,7 @@ jobs:
     environment: release-npm
     permissions:
       contents: read
+      id-token: write
     env:
       TAG: ${{ needs.plan.outputs.tag }}
       VERSION: ${{ needs.plan.outputs.version }}
@@ -309,7 +313,7 @@ jobs:
         with:
           ref: ${{ needs.plan.outputs.commit }}
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: .node-version
           check-latest: true
@@ -345,17 +349,11 @@ jobs:
             echo "the registry serves @harperfast/harper-$target@$VERSION"
           done
       - name: Publish harper
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: .github/scripts/release-npm.sh publish harper "$VERSION" "release/release-packages/harper-$VERSION.tgz"
       - name: Publish @harperfast/harper
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: .github/scripts/release-npm.sh publish @harperfast/harper "$VERSION" "release/release-packages/harperfast-harper-$VERSION.tgz"
       - name: Publish @harperfast/harper-pro
         if: env.HAS_PRO == 'true'
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: .github/scripts/release-npm.sh publish @harperfast/harper-pro "$VERSION" "release/release-packages/harperfast-harper-pro-$VERSION.tgz"
 
   # Floating tags move one release at a time: each writer job below is serialized across releases and decides
@@ -365,10 +363,12 @@ jobs:
     needs: [plan, npm]
     if: ${{ !cancelled() && needs.npm.result == 'success' && needs.plan.outputs.dry-run == 'false' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    # The registry wait below, then a read-back for each of the ten packages after it.
+    timeout-minutes: 90
     environment: release-npm
     permissions:
       contents: read
+      id-token: write
     concurrency:
       group: release-npm-tags
       cancel-in-progress: false
@@ -392,12 +392,17 @@ jobs:
             native/scripts
             utility
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: .node-version
           check-latest: true
           package-manager-cache: false
           registry-url: 'https://registry.npmjs.org'
+      - name: Check that npm moves dist-tags through trusted publishing
+        run: .github/scripts/release-npm.sh check-npm
+      # Every archive was published before this job started, so the registry catches up on them together.
+      - name: Give the registry 30 minutes to serve this release
+        run: echo "RELEASE_NPM_SERVE_DEADLINE=$(($(date +%s) + 1800))" >> "$GITHUB_ENV"
       - name: Platform packages
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
@@ -407,17 +412,11 @@ jobs:
             .github/scripts/release-npm.sh promote "@harperfast/harper-$target" "$VERSION"
           done
       - id: harper
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: .github/scripts/release-npm.sh promote harper "$VERSION"
       - id: alias
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: .github/scripts/release-npm.sh promote @harperfast/harper "$VERSION"
       - id: pro
         if: env.HAS_PRO == 'true'
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: .github/scripts/release-npm.sh promote @harperfast/harper-pro "$VERSION"
 
   core-image:
@@ -455,7 +454,7 @@ jobs:
           ref: ${{ needs.plan.outputs.commit }}
           sparse-checkout: .github/scripts
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: .node-version
           check-latest: true
@@ -684,7 +683,7 @@ jobs:
             pro/Dockerfile-gpu
           sparse-checkout-cone-mode: false
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: .node-version
           check-latest: true
@@ -972,7 +971,7 @@ jobs:
             blocks: [{type: "header", text: {type: "plain_text", text: $text}}, {type: "context", elements: [$ARGS.positional[] | {type: "mrkdwn", text: .}]}]}' "${lines[@]}")
           echo "payload=$payload" >> "$GITHUB_OUTPUT"
       - if: steps.message.outputs.payload != ''
-        uses: slackapi/slack-github-action@dcb1066f776dd043e64d0e8ba94ca15cc7e1875d # v4.0.0
+        uses: slackapi/slack-github-action@0bc3581177d9a0f8d555e07689384b376528e8fa # v4.1.0
         with:
           method: chat.postMessage
           token: ${{ secrets.SLACK_BOT_TOKEN }}
