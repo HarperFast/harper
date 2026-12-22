@@ -13,7 +13,7 @@
  * about 12 s away when B comes back, while the nudge's own draw stays at about 1 s.
  */
 import { suite, test, before, after } from 'node:test';
-import { ok } from 'node:assert/strict';
+import assert from 'node:assert';
 import { setTimeout as delay } from 'node:timers/promises';
 import { startHarper, killHarper, getNextAvailableLoopbackAddress } from '@harperfast/integration-testing';
 import { join } from 'node:path';
@@ -33,7 +33,7 @@ process.env.HARPER_INTEGRATION_TEST_INSTALL_SCRIPT = join(
 // With A's draw pinned at 0.95, its retries to B fire about 0.5, 1.5, 3.4, 7.2, 14.9 and 30.1 s after B goes down.
 // B is back about 3 s after a 15 s outage, so without the nudge A's next retry is ~12 s off.
 const OUTAGE_MS = 15_000;
-// A's first retry after the outage, less some slack for the time its failed dials take.
+// Below the 30.1 s retry: A's backoff starts when B's socket closes, which can be before killHarper resolves.
 const UNNUDGED_RETRY_MS = 29_000;
 // The nudged retry fires 0.5-1 s after the restarted node dials in; the rest is the handshake and the poll.
 const ARRIVAL_BOUND_MS = 5_000;
@@ -118,8 +118,7 @@ suite('a restarted node does not wait out its peers’ redial backoff', { timeou
 
 		await upsert(ctx.nodeB, 'after-restart');
 		const acknowledgedAt = Date.now();
-		// otherwise A's own retry could deliver the write inside the bound, and the test would pass without the nudge
-		ok(
+		assert.ok(
 			acknowledgedAt - killedAt + ARRIVAL_BOUND_MS < UNNUDGED_RETRY_MS,
 			`B took ${acknowledgedAt - killedAt - OUTAGE_MS} ms to restart and take a write, too long for this test to tell the nudge from A's own retry`
 		);
@@ -130,7 +129,7 @@ suite('a restarted node does not wait out its peers’ redial backoff', { timeou
 		});
 		const lag = Date.now() - acknowledgedAt;
 		t.diagnostic(`acknowledged on B, visible on A after ${lag} ms`);
-		ok(
+		assert.ok(
 			lag < ARRIVAL_BOUND_MS,
 			`a write acknowledged on the restarted node took ${lag} ms to reach its peer (bound ${ARRIVAL_BOUND_MS} ms): the peer waited out its redial backoff`
 		);

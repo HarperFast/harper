@@ -5596,7 +5596,7 @@ export async function createWebSocket(
 
 const INITIAL_RETRY_TIME = 500;
 const MAX_RETRY_TIME = 30_000;
-// Test-only: a fixed reconnect jitter draw in [0, 1). An empty value must not pin the draw at 0.
+// Test-only: a fixed reconnect jitter draw in [0, 1).
 const TEST_RECONNECT_RANDOM = process.env.HARPER_TEST_RECONNECT_RANDOM?.trim()
 	? Number(process.env.HARPER_TEST_RECONNECT_RANDOM)
 	: NaN;
@@ -5673,7 +5673,8 @@ export class NodeReplicationConnection extends EventEmitter implements PrivatePa
 	authBackoff?: Backoff;
 	authRejection?: AuthRejection;
 	// `held`: a copy-stall hold or an auth-rejection floor, which nudgeReconnect leaves alone
-	pendingReconnect?: { cancel: () => void; dueAt: number; held: boolean; nudged?: boolean };
+	pendingReconnect?: { cancel: () => void; dueAt: number; held: boolean };
+	lastNudgeAt = -Infinity;
 	acceptanceTimer?: ReturnType<typeof setTimeout>;
 	// past the peer's own authorization re-probe budget, which starts after the subscription request
 	acceptanceDelayMs = AUTH_REJECTION_PERSISTENCE_MS + SEND_AUTH_REPROBE_BUDGET_MS;
@@ -6046,15 +6047,17 @@ export class NodeReplicationConnection extends EventEmitter implements PrivatePa
 			held: holdMs > 0 || floorMs > 0,
 		};
 	}
-	// The peer just connected in, so it is up (harper#5382). Once per armed retry, so a flapping peer at most doubles
-	// the attempt rate its own arrivals are paced by; the backoff still resets only on progress. See DESIGN.md.
+	// The peer just connected in, so it is up (harper#5382). At most once per backoff ceiling: two peers whose legs
+	// both fail after identifying would otherwise nudge each other on every attempt. See DESIGN.md.
 	nudgeReconnect(): boolean {
 		const pending = this.pendingReconnect;
-		if (!pending || pending.held || pending.nudged || this.intentionallyUnsubscribed || this.isFinished) return false;
+		if (!pending || pending.held || this.intentionallyUnsubscribed || this.isFinished) return false;
+		const now = this.now();
+		if (now - this.lastNudgeAt < MAX_RETRY_TIME) return false;
 		const delay = INITIAL_RETRY_TIME + Math.floor(this.random() * INITIAL_RETRY_TIME);
-		if (pending.dueAt - this.now() <= delay) return false;
+		if (pending.dueAt - now <= delay) return false;
+		this.lastNudgeAt = now;
 		this.armReconnect(delay);
-		this.pendingReconnect.nudged = true;
 		return true;
 	}
 	// A rejection returning within the slow cap of an acceptance continues that episode: the peer's authorization
@@ -9525,7 +9528,6 @@ export function replicateOverWS(
 							// connected-to-node message does.
 							if (databaseName) refreshShardingAdmission();
 							postConnectionMetadata();
-							// our writes reach this peer only over our own leg to it (harper#5382)
 							if (!options.connection && (options.port || options.securePort))
 								peerArrived?.({ name: remoteNodeName, database: announcedDatabase });
 							// Mark the link connected as soon as the handshake identifies the peer, so the main thread's

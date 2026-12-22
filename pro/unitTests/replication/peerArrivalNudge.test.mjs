@@ -58,7 +58,7 @@ describe('NodeReplicationConnection.nudgeReconnect', () => {
 		assert.equal(timers.armed.at(-1).ms, 500);
 	});
 
-	it('pulls one armed retry forward once, so peer arrivals cannot drive a redial loop', () => {
+	it('nudges a leg at most once per backoff ceiling', () => {
 		const { connection, timers } = connectionWithClock({ random: () => 0.999 });
 		failedAttempts(connection, 6);
 		assert.equal(connection.nudgeReconnect(), true);
@@ -66,9 +66,24 @@ describe('NodeReplicationConnection.nudgeReconnect', () => {
 		assert.equal(connection.nudgeReconnect(), false);
 		assert.equal(timers.armed.length, armed);
 
-		// the nudged dial fails: the next retry is a fresh one and may be pulled forward again
+		timers.now += 29_000;
+		failedAttempts(connection, 1);
+		assert.equal(connection.nudgeReconnect(), false);
+		timers.now += 1_000;
 		failedAttempts(connection, 1);
 		assert.equal(connection.nudgeReconnect(), true);
+	});
+
+	it('two peers whose legs fail after identifying cannot nudge each other into a redial loop', () => {
+		const { connection, timers } = connectionWithClock({ random: () => 0.999 });
+		let nudges = 0;
+		// every nudged dial fails, and the peer's own nudged dial arrives again a second later
+		for (let second = 0; second < 90; second++) {
+			failedAttempts(connection, 1);
+			if (connection.nudgeReconnect()) nudges++;
+			timers.now += 1_000;
+		}
+		assert.equal(nudges, 3);
 	});
 
 	it('does not reset the backoff, so a nudged dial that fails keeps escalating', () => {
