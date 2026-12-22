@@ -354,11 +354,6 @@ async function resolveRestoreSource(
 		throw restoreSourceHint(error, request.sourceDatabase, request.requestedBackupId);
 	}
 	await assertBlobSnapshotRestorable(request.backupDir, selected.backupId, request.blobRoots, selected.manifest);
-	await assertRestoreDestinationsUsable(
-		request.targetDatabase,
-		request.databaseDir,
-		selected.manifest.blobs ? request.blobRoots : []
-	);
 	return selected;
 }
 
@@ -479,6 +474,11 @@ async function claimManagedSource(request: PublishRestoreRequest): Promise<Claim
 				backupHasBlobs: selected.manifest.blobs,
 				allowEngineOnly: request.allowEngineOnly,
 			});
+			await assertRestoreDestinationsUsable(
+				targetDatabase,
+				databaseDir,
+				selected.manifest.blobs ? request.blobRoots : []
+			);
 			const claimed = beginRestoreForDatabase(databaseDir, targetDatabase, backupDir, (preexisting, claimLock) => {
 				const earlier = admitOverEarlierReceipt(databaseDir, targetDatabase, request.route);
 				assertTargetClaimable(

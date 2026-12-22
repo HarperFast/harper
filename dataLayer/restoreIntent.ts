@@ -370,11 +370,11 @@ export async function requestRestartRestore(request: RestartRestoreRequest): Pro
 				}
 				const blobRoots = getBlobPathsForDatabaseName(databaseName);
 				await assertBlobSnapshotRestorable(backupDir, resolved.backupId, blobRoots, resolved.manifest);
-				await assertRestoreDestinationsUsable(databaseName, databaseDir, resolved.manifest.blobs ? blobRoots : []);
 				assertEngineOnlyRestoreAllowed(databaseName, {
 					backupHasBlobs: resolved.manifest.blobs,
 					allowEngineOnly: request.allowEngineOnly,
 				});
+				await assertRestoreDestinationsUsable(databaseName, databaseDir, resolved.manifest.blobs ? blobRoots : []);
 				selected = resolved;
 			}
 			const lock = claimTarget(databaseName, databaseDir);

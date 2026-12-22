@@ -241,7 +241,7 @@ describeUnlessLmdb('restore_backup on_restart', function () {
 		}
 	}
 
-	/** Moves a database's blob root beside itself and leaves a link (a junction on Windows) in its place; returns the undo. */
+	/** A junction on Windows, which needs no privilege. */
 	function linkBlobRoot(name) {
 		const root = getBlobPathsForDatabaseName(name)[0];
 		const target = `${root}-elsewhere`;

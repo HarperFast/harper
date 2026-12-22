@@ -376,7 +376,7 @@ describe('blobBackup', function () {
 
 			await assert.rejects(restoreBlobSnapshot(backupDir, 1, 'testdb', [rootA]), (error) => {
 				assert.strictEqual(error.statusCode, 409);
-				assert.match(error.message, /blob path .* is a symbolic link to ".*elsewhere"/);
+				assert.match(error.message, /blob path .* is a symbolic link to ".*elsewhere(\\\\)*"/);
 				return true;
 			});
 			assert.ok(lstatSync(rootA).isSymbolicLink(), 'the link is still there');
@@ -506,14 +506,13 @@ describe('blobBackup', function () {
 			symlinkSync(join(tempDir, 'blob-target'), rootA, 'junction');
 			await assert.rejects(
 				assertRestoreDestinationsUsable('testdb', databaseDir, [rootA]),
-				refusal(/blob path .*blobs-a is a symbolic link to ".*blob-target":/)
+				refusal(/blob path .*blobs-a is a symbolic link to ".*blob-target(\\\\)*":/)
 			);
 			danglingLink(rootB);
 			await assert.rejects(
 				assertRestoreDestinationsUsable('testdb', databaseDir, [rootB]),
-				refusal(/blob path .*blobs-b is a symbolic link to ".*gone-.*", which does not exist/)
+				refusal(/blob path .*blobs-b is a symbolic link to ".*gone-[^"]*", which does not exist/)
 			);
-			// an engine-only restore passes no blob roots
 			await assertRestoreDestinationsUsable('testdb', databaseDir, []);
 		});
 
@@ -525,10 +524,44 @@ describe('blobBackup', function () {
 			);
 			rmSync(databaseDir);
 			writeFileSync(join(tempDir, 'a-file'), '');
+			// a file symlink needs privilege on Windows, where a junction cannot name a file
+			if (process.platform === 'win32') return;
 			symlinkSync(join(tempDir, 'a-file'), databaseDir, 'file');
 			await assert.rejects(
 				assertRestoreDestinationsUsable('testdb', databaseDir, []),
 				refusal(/database directory .* is a symbolic link to ".*a-file":/)
+			);
+		});
+
+		it('refuses a file at the database directory or a blob root, where the restore would fail after marking', async function () {
+			writeFileSync(databaseDir, '');
+			await assert.rejects(
+				assertRestoreDestinationsUsable('testdb', databaseDir, []),
+				refusal(/database directory .* is not a directory/)
+			);
+			rmSync(databaseDir);
+			writeFileSync(rootA, '');
+			await assert.rejects(
+				assertRestoreDestinationsUsable('testdb', databaseDir, [rootA]),
+				refusal(/blob path .*blobs-a is not a directory/)
+			);
+		});
+
+		it('reads a path with a trailing separator as the link it names, not its target', async function () {
+			mkdirSync(join(tempDir, 'blob-target'));
+			symlinkSync(join(tempDir, 'blob-target'), rootA, 'junction');
+			await assert.rejects(
+				assertRestoreDestinationsUsable('testdb', `${tempDir}/db/`, [`${rootA}/`]),
+				refusal(/blob path .*blobs-a is a symbolic link/)
+			);
+		});
+
+		it('refuses a destination below a link loop', async function () {
+			const loop = join(tempDir, 'loop');
+			symlinkSync(loop, loop, 'junction');
+			await assert.rejects(
+				assertRestoreDestinationsUsable('testdb', databaseDir, [join(loop, 'testdb')]),
+				refusal(/loop, where its blob path .* would be created, is a symbolic link/)
 			);
 		});
 

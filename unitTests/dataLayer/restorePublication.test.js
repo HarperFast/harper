@@ -840,15 +840,16 @@ describeUnlessLmdb('restore publication', function () {
 			};
 		}
 
-		/** Moves a directory beside itself and leaves a link (a junction on Windows) where it was. */
-		function linkInPlace(path) {
-			const target = `${path}-elsewhere`;
+		/**
+		 * Leaves a junction on Windows, which needs no privilege. A database directory's target goes outside
+		 * the storage path, which a rescan would otherwise load as a second database.
+		 */
+		function linkInPlace(path, target = `${path}-elsewhere`) {
 			renameSync(path, target);
 			symlinkSync(target, path, 'junction');
 			return target;
 		}
 
-		/** Every file under a directory, with its bytes, so "left as it was" is checked byte for byte. */
 		function filesUnder(root, at = root, files = {}) {
 			for (const entry of readdirSync(at, { withFileTypes: true })) {
 				const path = join(at, entry.name);
@@ -857,6 +858,8 @@ describeUnlessLmdb('restore publication', function () {
 			}
 			return files;
 		}
+
+		const outsideStoragePath = (fixture) => join(fixture.dir, '..', '..', `linked-${fixture.name}`);
 
 		function restoreAs(route, fixture, options = {}) {
 			if (route === 'online') return requestRestore(fixture.name, { backup_id: fixture.backupId, ...options });
@@ -885,7 +888,7 @@ describeUnlessLmdb('restore publication', function () {
 
 				await assert.rejects(restoreAs(route, fixture), (error) => {
 					assert.strictEqual(error.phase, undefined, 'refused at admission, before the database was closed');
-					return linkRefusal(/blob path .* is a symbolic link to ".*-elsewhere": the restore replaces/)(error);
+					return linkRefusal(/blob path .* is a symbolic link to ".*-elsewhere(\\\\)*": the restore replaces/)(error);
 				});
 				assertNothingClaimed(fixture);
 				assert.ok(lstatSync(fixture.blobRoot).isSymbolicLink(), 'the link is still there');
@@ -923,7 +926,7 @@ describeUnlessLmdb('restore publication', function () {
 
 			await assert.rejects(
 				restoreAs('offline', fixture),
-				linkRefusal(/blob path .* is a symbolic link to ".*-elsewhere", which does not exist/)
+				linkRefusal(/blob path .* is a symbolic link to ".*-elsewhere(\\\\)*", which does not exist/)
 			);
 			assertNothingClaimed(fixture);
 			assert.ok(lstatSync(fixture.blobRoot).isSymbolicLink());
@@ -969,24 +972,28 @@ describeUnlessLmdb('restore publication', function () {
 		it('restores into the target of a live link at the database directory, keeping the link', async function () {
 			const fixture = await unflushedDatabase();
 			await closeDatabase(fixture.name);
-			const target = linkInPlace(fixture.dir);
+			const target = linkInPlace(fixture.dir, outsideStoragePath(fixture));
 
 			await restoreAs('offline', fixture);
 			assert.ok(lstatSync(fixture.dir).isSymbolicLink());
 			assert.ok(existsSync(join(target, 'CURRENT')));
 			assert.deepStrictEqual(await snapshot(loadedItems(fixture.name)), fixture.backedUp);
+			// the per-file teardown drops what is under the storage path, which a link would leave dangling
+			await closeDatabase(fixture.name);
+			unlinkSync(fixture.dir);
+			renameSync(target, fixture.dir);
 		});
 
 		it('refuses a dangling link at the database directory before marking it, where the restore failed blocked', async function () {
 			const fixture = await unflushedDatabase();
 			await closeDatabase(fixture.name);
-			const target = linkInPlace(fixture.dir);
+			const target = linkInPlace(fixture.dir, outsideStoragePath(fixture));
 			const kept = `${target}-kept`;
 			renameSync(target, kept);
 
 			await assert.rejects(
 				restoreAs('offline', fixture),
-				linkRefusal(/database directory .* is a symbolic link to ".*-elsewhere", which does not exist/)
+				linkRefusal(/database directory .* is a symbolic link to ".*linked-[^"]*", which does not exist/)
 			);
 			assertNothingClaimed(fixture);
 			unlinkSync(fixture.dir);
