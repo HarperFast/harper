@@ -232,16 +232,6 @@ function pickDefaultDatabase(databases: Record<string, Record<string, unknown>>,
 const AMBIGUOUS_ALIAS = Symbol('ambiguousAlias');
 type AliasTarget = ExprNode | typeof AMBIGUOUS_ALIAS;
 
-function isIdentityAlias(p: SelectNode['projections'][number], scope: BoundTable[]): boolean {
-	if (!p.alias || p.expr.kind !== 'column' || p.expr.name !== p.alias) return false;
-	if (scope.length === 1) {
-		return p.expr.table == null || p.expr.table === scope[0].table || p.expr.table === scope[0].effectiveAlias;
-	}
-	const owners = declaringTables(p.alias, scope);
-	if (owners.length !== 1) return false;
-	return p.expr.table == null || resolveQualifier(p.expr.table, scope) === owners[0];
-}
-
 function isDeclaredColumn(name: string, scope: BoundTable[]): boolean {
 	return declaringTables(name, scope).length > 0;
 }
@@ -295,7 +285,7 @@ function resolveSelectAliases(stmt: SelectNode, scope: BoundTable[]): void {
 	const nonIdentityAliases = new Set<string>();
 	for (const p of stmt.projections) {
 		if (!p.alias) continue;
-		if (!isIdentityAlias(p, scope) && !referencesColumnName(p.expr, p.alias)) nonIdentityAliases.add(p.alias);
+		if (!referencesColumnName(p.expr, p.alias)) nonIdentityAliases.add(p.alias);
 		if (aliasMap.has(p.alias)) aliasMap.set(p.alias, AMBIGUOUS_ALIAS);
 		else aliasMap.set(p.alias, p.expr);
 	}
@@ -313,7 +303,13 @@ function resolveSelectAliases(stmt: SelectNode, scope: BoundTable[]): void {
 	const groupKeys = isGrouped ? new Set<string>() : undefined;
 	if (groupKeys && hasGroupBy) {
 		for (const g of stmt.groupBy!) {
-			if (g.kind === 'column' && (scope.length === 1 || isDeclaredColumn(g.name, scope))) {
+			if (g.kind !== 'column') continue;
+			if (scope.length === 1) {
+				groupKeys.add(g.name);
+				continue;
+			}
+			const owners = declaringTables(g.name, scope);
+			if (owners.length === 1 && (!g.table || resolveQualifier(g.table, scope) === owners[0])) {
 				groupKeys.add(g.name);
 			}
 		}

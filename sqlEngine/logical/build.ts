@@ -125,6 +125,9 @@ function buildSelect(stmt: SelectNode & Partial<BoundSelect>): LogicalPlan {
 	if (hasGroupBy || hasAgg) {
 		return buildAggregateSelect(stmt, plan);
 	}
+	if (stmt.having) {
+		throw new EngineUnsupportedError('HAVING without GROUP BY or projection aggregates is not supported');
+	}
 
 	// Non-aggregate path
 	if (stmt.orderBy && stmt.orderBy.length > 0) {

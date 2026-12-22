@@ -9,6 +9,7 @@ const { setMainIsWorker } = require('#src/server/threads/manageThreads');
 const { evaluateSQL } = require('#src/sqlTranslator/index');
 const { runWithOperationAuthorizationBypass } = require('#src/server/serverHelpers/operationAuthorizationState');
 const { normalizeStatement } = require('#src/sqlEngine/parser/normalizer');
+const { buildLogicalPlan } = require('#src/sqlEngine/logical/build');
 const { registerStandardFunctions } = require('#src/sqlEngine/functions/standard');
 const { registerAggregateFunctions } = require('#src/sqlEngine/functions/aggregates');
 const { EngineUnsupportedError } = require('#src/sqlEngine/errors');
@@ -385,9 +386,9 @@ describe('sqlEngine signed numeric literals end-to-end', function () {
 			await JoinTarget.put({ id: 1, refId: 2, note: 'b' });
 			await JoinTarget.put({ id: 2, refId: 4, note: 'a' });
 			for await (const { id } of OpenTable.search({ select: ['id'], allowFullScan: true })) await OpenTable.delete(id);
-			await OpenTable.put({ id: 1, grp: 'g1', extra: 'alpha', note: 'z' });
-			await OpenTable.put({ id: 2, grp: 'g2', extra: 'omega', note: 'm' });
-			await OpenTable.put({ id: 3, grp: 'g1', extra: 'zeta', note: 'a' });
+			await OpenTable.put({ id: 1, grp: 'g1', extra: 'alpha', note: 'z', label: 'alpha' });
+			await OpenTable.put({ id: 2, grp: 'g2', extra: 'omega', note: 'm', label: 'omega' });
+			await OpenTable.put({ id: 3, grp: 'g1', extra: 'zeta', note: 'a', label: 'zeta' });
 		});
 
 		for (const [query, expected] of [
@@ -433,8 +434,8 @@ describe('sqlEngine signed numeric literals end-to-end', function () {
 				[{ cat: 'big', i: 2 }],
 			],
 			[
-				`SELECT cat, MAX(i) AS i FROM ${TABLE} WHERE cat IN ('a', 'big') GROUP BY cat ORDER BY i * -1 LIMIT 1`,
-				[{ cat: 'a', i: 10 }],
+				`SELECT cat, MAX(i) AS i FROM ${TABLE} WHERE cat IN ('a', 'big') GROUP BY cat ORDER BY i * -1 DESC LIMIT 1`,
+				[{ cat: 'big', i: 2 }],
 			],
 			[
 				`SELECT grp, MAX(t.extra) AS extra FROM test.SqlSignedLiteralOpen AS t WHERE grp IN ('g1', 'g2') GROUP BY grp HAVING MAX(t.extra) > 'z'`,
@@ -468,6 +469,13 @@ describe('sqlEngine signed numeric literals end-to-end', function () {
 					{ extra: 'zeta', n: 1 },
 				],
 			],
+			[
+				`SELECT o.label AS label, COUNT(*) AS n FROM ${TABLE} AS a INNER JOIN test.SqlSignedLiteralOpen AS o ON a.id = o.id WHERE a.cat = 'a' GROUP BY o.label HAVING label > 'm' ORDER BY label ASC`,
+				[
+					{ label: 'omega', n: 1 },
+					{ label: 'zeta', n: 1 },
+				],
+			],
 		]) {
 			it(`resolves on v2 under both new and auto: ${query}`, async () => {
 				assert.deepStrictEqual(await sql(query, 'new'), expected);
@@ -479,6 +487,26 @@ describe('sqlEngine signed numeric literals end-to-end', function () {
 			const query = `SELECT i * -1 AS neg, COUNT(*) AS c FROM ${TABLE} WHERE cat = 'a' GROUP BY neg`;
 			await assert.rejects(() => sql(query, 'new'), /unsupported query/);
 			await assert.rejects(() => sql(query, 'auto'), /unknown column/i);
+		});
+
+		it('refuses HAVING without GROUP BY or projection aggregates in buildLogicalPlan', () => {
+			assert.throws(
+				() =>
+					buildLogicalPlan({
+						kind: 'select',
+						distinct: false,
+						projections: [{ expr: { kind: 'column', name: 'id' } }],
+						from: { database: 'test', table: 'SqlSignedLiteral' },
+						joins: [],
+						having: {
+							kind: 'binop',
+							op: '>',
+							left: { kind: 'aggCall', name: 'min', arg: { kind: 'column', name: 'i' } },
+							right: { kind: 'literal', value: -5, sqlType: 'number' },
+						},
+					}),
+				EngineUnsupportedError
+			);
 		});
 
 		it('keeps identity aliases, aggregate arguments, qualified real columns, and joined identity aliases on v2', async () => {
