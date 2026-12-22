@@ -97,7 +97,7 @@ An overflow gauge shows the highest reading among grouped identities in the late
 
 Full-text indexes can report at different times. For full-text overflow, Harper uses the latest peak each worker reported for live indexes. A smaller sample can hide a higher reading from another index. Closing one index cannot tell Harper whether all the others closed, so the last peak can remain after they all close. A new live sample replaces it. Disabling full-text telemetry or stopping the worker clears it.
 
-Each report is added to the totals as it arrives, so a scrape includes every report received before it.
+Each report is added to the totals as it arrives, so a scrape reflects every report received before it, within the limits above.
 An addition that would make a running sum infinite increments `harper_metrics_dropped_total` and leaves the previous value in place. Stored analytics are unaffected.
 
 ### Units

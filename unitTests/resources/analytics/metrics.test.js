@@ -46,12 +46,14 @@ describe('native metrics', () => {
 					'assert.ok(writer.metricsArmedForTests());',
 					"writer.scrapeMetrics('prometheus', () => true);",
 					'assert.ok(writer.metricsArmedForTests());',
-					// The listener folds a report before addAnalyticsReport returns.
-					"writer.addAnalyticsReport({ threadId: 3, metrics: [{ metric: 'served', count: 2, total: 2 }] });",
+					// exits 1 unless the scrape below finishes and matches
+					'process.exitCode = 1;',
+					"const metrics = Array.from({ length: 200000 }, () => ({ metric: 'served', count: 1 }));",
+					'writer.addAnalyticsReport({ threadId: 3, metrics });',
 					'(async () => {',
 					"\tlet text = '';",
 					"\tfor await (const chunk of writer.scrapeMetrics('prometheus', () => true)) text += chunk;",
-					'\tassert.match(text, /^harper_served_total 2$/m);',
+					'\tassert.match(text, /^harper_served_total 200000$/m);',
 					'\tprocess.exit(0);',
 					'})();',
 				].join('\n'),
