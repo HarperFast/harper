@@ -1300,10 +1300,19 @@
 					"type": "boolean",
 					"description": "Keep analytics history in the node's own tiered store, in place of new hdb_analytics rows, and answer get_analytics, list_metrics and describe_metric from it. Inactive while replicate is true. Restart Harper after changing it. Default: on, or off while rollbackVersion names a version before 5.5"
 				},
+				"historyFinestPeriod": {
+					"type": "integer",
+					"minimum": 1,
+					"description": "Seconds in one window of the history store's finest tier, which tier 1 and the coarser tiers are rolled up from; must divide aggregatePeriod. Equal to aggregatePeriod, there is no finest tier. Read when the store opens, so a change takes effect at the next restart; a change starts the finest tier empty. Default: 5, or aggregatePeriod when 5 does not divide it"
+				},
+				"historyFinestRetention": {
+					"type": ["string", "number"],
+					"description": "How long the finest history tier keeps its windows: a duration such as '1h', or seconds; at least twice aggregatePeriod. Default: 1h, or twice aggregatePeriod if that is longer"
+				},
 				"historyTiers": {
 					"type": "array",
 					"maxItems": 3,
-					"description": "Retention of the three history tiers and the bucket length of tiers 2 and 3. Tier 1 holds one entry per aggregation period. Read when the store opens, so a change takes effect at the next restart. Default: [{ retention: 48h }, { period: 600, retention: 30d }, { period: 3600, retention: 365d }]",
+					"description": "Retention of the three history tiers and the bucket length of tiers 2 and 3. Tier 1 holds one entry per aggregation period, rolled up from the finest tier (historyFinestPeriod). Read when the store opens, so a change takes effect at the next restart. Default: [{ retention: 48h }, { period: 600, retention: 30d }, { period: 3600, retention: 365d }]",
 					"items": {
 						"type": "object",
 						"additionalProperties": false,

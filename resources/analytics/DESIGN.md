@@ -10,49 +10,58 @@ Index of every design note: [DESIGN.md](../../DESIGN.md).
 
 ## Analytics aggregation is not from a raw cursor (`resources/analytics/write.ts`)
 
-The main thread stores no report. `addAnalyticsReport` folds each one into the open period's `PeriodAggregate`
-(`WaitingPeriods.add`), and `aggregation()` takes one period per cycle (`take`) and writes its rows. Releases before
-5.5 stored every report in `hdb_raw_analytics` and read it back from a cursor; the rules that make the in-memory path
-produce the same rows, and keep it bounded:
+The main thread stores no report. `addAnalyticsReport` folds each one into the open window's `PeriodAggregate`
+(`WaitingWindows.add`); `aggregation()` takes every window that is over (`takeDue`) and works each clock period that
+ended (`workPeriod`). Releases before 5.5 stored every report in `hdb_raw_analytics` and read it back from a cursor;
+the rules that make the in-memory path produce the same rows, and keep it bounded:
 
-- **A period closes on a report's arrival time, not on a clock.** The first report later than the period's first
-  report plus its length seals the period and opens the next, which is where the stored cursor stopped reading. A
-  period keeps the length it opened with. `aggregationCycle.test.js` compares the rows with that path's.
-- **A period is taken once.** A cycle that fails before every row is issued counts the period as dropped. Keeping
-  it would store rows twice, since `storeMetric` does not await its writes and some may have landed.
+- **Windows and periods are on the clock.** A period is `[kP, (k+1)P)` of the arrival clock and a window
+  `[kW, (k+1)W)`, with W dividing P (`historyWindowMs`; W = P with history off), fixed at the period's first window
+  (`windowLength`). A window also closes W of `performance.now()` after it opened, for a clock that holds still, and
+  at the next cycle if it opened under another period length; a period, for its listeners and measurements, a
+  period's length after a cycle met it (`GatheredPeriod.opened`), but its bucket is rolled up only once the arrival
+  clock passes its end (`through`), since a held clock still keys windows into it. Period work runs once per period: `workedThrough` only
+  moves forward, and a stall works the newest boundary it passed with no window once, not every one missed. So
+  `hdb_analytics` writes and `onAnalyticsAggregate` keep one per period without a cadence marker, an idle node still
+  works each period (#1538), and `aggregationCycle.test.js` (`clockPeriodRows`) compares each period's rows with a
+  direct fold of its reports.
+- **A window is taken once.** A cycle that fails before every row is issued counts its reports as dropped. Keeping
+  them would store rows twice, since `storeMetric` does not await its writes and some may have landed.
 - **The fold is synchronous, in the message handler.** A report costs the main thread its rows once, on arrival
   (`PeriodAggregate.add`), instead of a write then and a read and a fold at the cycle. A report that throws partway
   leaves the rows it had folded, which the period's `last` and `reports` already cover.
-- **What waits is bounded, and what is dropped is counted.** A period holds a row per series, not per report. At
-  most `MAX_WAITING_PERIODS` sealed periods and `MAX_WAITING_ROWS` rows across them wait; past either, the oldest
-  sealed period is dropped with one warning and its reports are added to `droppedReports`. The open period and the
-  newest sealed one are kept whatever their size.
+- **What waits is bounded, and what is dropped is counted.** A window holds a row per series, not per report. At
+  most `MAX_WAITING_PERIODS` periods' worth of sealed windows and `MAX_WAITING_ROWS` rows across them wait; past
+  either, the oldest sealed window is dropped with one warning and its reports are added to `droppedReports`. The
+  open window and the newest sealed one are kept whatever their size.
 - **Arrival listeners run after the fold.** `onAnalyticsReport` hands each report on in its own `try`, so a listener
   neither changes what is aggregated nor waits for the period. A listener must not change the rows it is handed; the
   scrape fold reads them only during its call.
-- **A restart loses what waits:** the open period and any sealed ones. The exit flush's reports reach the arrival
-  listeners; a first report at exit starts no scheduler, and a tick after exit began runs no cycle. The cadence marker is seeded from `hdb_analytics`
-  (`findLastAggregationTime`) or, with history on, the store's newest tier-1 key, never from reports. With `aggregatePeriod: 0` no cycle runs, so nothing is folded.
+- **A clean stop stores what waits for the store; a kill loses it.** `flushAnalyticsForExit` on main
+  (`drainAnalyticsForExit`) stops the scheduler, awaits the cycle in flight, then appends every waiting window, and a
+  deferred last entry, whose period's sink is the store, and flushes and closes it (`drainHistoryForExit`). No cycle,
+  listener, rollup or purge runs once exit began; the next process rolls the cut period up with its own windows of
+  it, since `rollup` folds a bucket only once period work passes its end. A table-sink period cut by a stop is lost.
+  A kill loses the open window and those no cycle appended yet, about W and a report interval while cycles keep up: an append is a log
+  write that survives the process. The exit flush's reports reach the arrival listeners; a first report at exit
+  starts no scheduler. With `aggregatePeriod: 0` no cycle runs, so nothing is folded.
 - **The table stays declared.** `hdb_raw_analytics` remains in `json/systemSchema.json` and
   `NON_REPLICATING_SYSTEM_TABLES`: the flag is applied at catalog load to tables that exist, and a 5.4 node (a peer,
   or this node after a downgrade) writes the table, so an undeclared one could come up replicating.
   `clearStoredReports` empties it once per process, on the first report received before exit begins, when it holds a row; a failure is logged
   and left to the next start.
 
-`lastAggregationTime` is a pure cadence marker, stamped `now` at the end of every completed cycle, so an idle node
-still aggregates once per period (#1538). A cycle that took a sealed period sets `aggregationBehind`, which lets the
-next tick skip that guard: a backlog drains one period per half-period tick.
-
-Cycles must not overlap. `setInterval` does not await its async callback, so `runAggregationCycle` holds a
-single-flight flag; a cycle that started inside another would take the next period before the cadence marker moved.
+The scheduler is a `setTimeout` chain, rearmed in `finally`, that fires just after each window's end
+(`scheduleAggregation`). Cycles must not overlap: tests drive cycles too, so `runAggregationCycle` holds a
+single-flight flag, since a cycle that started inside another would take windows out of order.
 
 `storeMetric` handles synchronous and asynchronous write failures: overload (503) is debug-logged,
 other errors are warned, and the sample is dropped without retry. The wedged-commit regression in
 `noAbortAfterTxnLog.test.js` keeps rejected metrics from escaping the collector or leaking rejections.
 
 Still open for `hdb_analytics`: aggregate writes are not joined before the cycle ends, so failed rows are lost.
-The history store's rollups do not share this (their cursor is the data, below); with history on, the cycle's one
-tier-1 entry is its only write, and it is awaited.
+The history store's rollups do not share this (their cursor is the data, below); with history on, its appends are a
+cycle's only writes, and they are awaited.
 
 **Retention cleanup keeps a cursor of its own.** `cleanupExpiredAnalytics` (`cleanup.ts`, used by
 `hdb_analytics` and the model-call writer) deletes keys below `now - retention`
@@ -94,27 +103,26 @@ a report carried ten points and every later stage interpolated, which read high 
   object a thread sent, not as a row.
 - **A report's histogram is taken whole or not at all.** `HistogramSum.add` validates every run before adding a
   count (`countRuns`), so a damaged report cannot leave half its counts in a sum.
-- **Exact extremes hold on the period row only.** `quantiles` clamps to the merged `min`/`max` there; the history
-  record keeps counts, so a rolled-up row reads the bucket's value (a constant 5 reads 5.07).
+- **Exact extremes hold on a row from one window only.** `quantiles` clamps to the merged `min`/`max` there; the
+  history record keeps counts, so a row of several windows or periods reads the bucket's value (a constant 5 reads 5.07).
 - **What is not binned.** Magnitudes beyond 2^-64..2^64 share the edge buckets, and a non-finite value (a number
   past float32 range is stored as `Infinity`) is in `count` and `total` but in no bucket; ranks cover the binned values.
 
 ### Analytics history reads the store alone from its first entry on (`resources/analytics/history*.ts`)
 
 With history on (`historyConfigured`; the default comes from the `analyticsHistory` gate, no restart, since each cycle
-picks its sink as it starts), a cycle is one tier-1 entry of the store (`HistoryStore.writeCycle`) and nothing in
-`hdb_analytics`: `storeMetric` returns once the cycle's collector (`historyCycle`) has the row. Reads splice the two
-sources at one point:
+picks its sink as it meets a period), each window is one entry of the finest tier (`appendHistoryWindow`), tier 1 is
+rolled up from them, and nothing goes in `hdb_analytics`: the main thread's own rows join the period's last window
+through `historyCycle`. Reads splice the two sources at one point:
 
-- **One sink per cycle, chosen before its first row.** `historyCycle` is set from `historyTakesCycle()`. A cycle
-  whose entry the store then refuses (a failed open or write) is a gap and is never put in the table: a row there is
+- **One sink per period, chosen when a cycle first meets it** (`GatheredPeriod.store`, from `historyTakesCycle()`).
+  A window the store then refuses (a failed open or write) is a gap and is never put in the table: a row there is
   unreadable from the cutover on, and before the first entry it would sit below a later cutover as a second, partial
-  source. The entry's key is one `getNextMonotonicTime()`, minted for the cycle's first row. What else needed a
-  written row: the restart cadence marker, now also seeded from `newestHistoryCycleTime` (the newest tier-1 key,
-  capped at the clock; a few milliseconds before the stamp a row carried, since the fold and aggregate listeners run
-  between them); `http.logging.id`'s counter, which is a shared buffer on the table's store and needs the table
-  open, not rows. With the setting off again reads are the table's, so the time the store covers reads empty until
-  it is back on.
+  source. An entry's key is its window's start (`storeKey`), or just past the newest `hdb_analytics` row this node
+  minted (`lastTableRowTime`, seeded at start by `newestLocalRowTime`), even past its own period: a period worked
+  late mints table rows past the next period's end, and the cutover must stay above every one. `http.logging.id`'s
+  counter is a shared buffer on the table's store and needs the table open, not rows. With the setting off again
+  reads are the table's, so the time the store covers reads empty until it is back on.
 
 - **A store that never held a cutover and cannot be opened is the table's for the process** (`tableOnly`, one
   warning); one that may hold it is a 503. `hasCutoverEvidence` decides, before the first open: any tier's log
@@ -122,20 +130,23 @@ sources at one point:
   segment but leaves `txn.state`; opening a store writes neither. Only a missing directory, or a file in its place,
   is no evidence: any other error counts as evidence. The latch lasts for the process, since a later open would put
   a cutover above periods the table took.
-- **One cutover.** `firstKey`, the first tier-1 entry's key, read from tier 1 until it is sealed (`#sealCutover`,
-  only in `maintain`): a flush makes the entry durable, then the marker is written and `syncWal()`ed, so a power
+- **One cutover.** `firstKey`, the first entry's key in tier 0 (the finest), read from tier 0 until it is sealed (`#sealCutover`,
+  before the first rollup, in `maintain` and at exit): a flush makes the entry durable, then the marker is written and `syncWal()`ed, so a power
   loss cannot keep the marker and lose the entry. Whether it is sealed is read from the store at open only: a marker
   this process wrote is readable before it is synced. No rollup runs before that, or a coarser tier could hold
-  cycles below a cutover read back from tier 1. A read takes table rows below it and store entries from it on
+  cycles below a cutover read back from tier 0. A read takes table rows below it and store entries from it on
   (`plan` in `historyRead.ts`); the first cycle's rows are all at or past it. A cycle the store missed (a failed
   write, the setting off for a while) is a gap, logged when the write fails and never patched from the table.
 - **Timestamps place entries.** An entry is in a window, and in a bucket, by its key, as a table row is by its id; a
   coarse bucket is used only whole inside the window, and `storeEntries` asks the next finer tier for the window's
   edges and the buckets a tier lacks (a bucket past `end_time` stands in when no finer tier holds its part of the window). With a condition on a measure,
-  `finestEntries` splits the window by what each tier holds instead, so a timestamp's rows do not depend on `start_time`,
+  or a `bucket_ms` shorter than the period, `finestEntries` splits the window by what each tier holds instead, so a timestamp's rows do not depend on `start_time`,
   except in the coarser bucket where a finer tier's oldest entry falls, which the coarser tier answers whole. A
   coarse bucket that began before the cutover holds only cycles from it on, so `plan` splits the table interval at
   that entry; rows stay in time order and each bucket is emitted once.
+- **The finest tier answers only a `bucket_ms` shorter than the period** (`usableTiers`). Any other read has a row per
+  aggregation period for recent time, as `hdb_analytics` does, so a caller's row count and what `count` means do not
+  change with history on.
 - **Overflow is a series.** Series past the per-entry or lifetime caps merge into `path: '(other)'` (`mergeSeries`:
   per-row measures sum, a cumulative series' counters without dividing by the periods covered, the rest fold as
   usual), which the store serves like any series. Conditions on measures are checked on the store's rows, so no read
@@ -144,26 +155,41 @@ sources at one point:
   entry, and only once tier n holds an entry at or past the bucket's end, so a restart neither skips nor repeats a
   bucket, and what a rollup leaves out is lost for good. So an entry or block that does not decode is folded from
   the next finer tier's entries for its span (`#foldEntries`), what has no finer copy is left out with one warning
-  per bucket. A read skips an entry whose block for its metric does not decode, so the finer tier answers that span.
+  per bucket. Period work rolls the finest tier up with `through` at the period's end, after appending its last
+  window, so the period's bucket is folded whole even before a later window exists.
+- **A tier is named by its place and period** (`tiersFrom`: `tier-<n>-<ms>`, and `finest-<ms>` outside that
+  numbering, so adding it shifts no number). Its entries are read and rolled up by the length it has now and kept by
+  its own retention: a log of another length would be skipped or folded twice, and one another tier opened would be
+  purged by that tier's retention. A new length or place starts an empty log instead. A node that aggregates nothing
+  reads the newest `tier-1-*` and `finest-*` logs (`newestTierPeriod`).
+- **Only the first rollup adds.** A window's rows carry flags (`REPORT_ROW`, `SUMMED`, `UNBINNED`, a trailing block
+  section written only when set) and each measure's sample count (`weights`, from `#measureCounts`). Into tier 1,
+  `addWindow` adds counts and totals, merges histograms, weighs each mean by its own samples (a report row without
+  `count` is one sample), keeps a cumulative series' newest sample and a gauge's mean over windows (`foldState`, the
+  store's gauge rule), and `periodRowState` turns the sum into the row a direct fold of the period's reports gives,
+  so tier 1 holds what it held without the finest tier (`historyWindows.test.js`). Only a summed gauge such as
+  `memory` differs: a window sums the threads that reported in it, so a worker silent for some windows weighs less. Rolled-up rows carry no flags, so the
+  coarser rollups present means (`foldState`), as below. A read skips an entry whose block for its metric does not decode, so the finer tier answers that span.
   An entry is a plain msgpack map of metric name to block, so it decodes with no dictionary beyond the series and
   the catalog. Keys strictly increase within a tier (`#append` clamps them), so readers stop at the first
   key past the window: `log.query({ end })` filters rather than stops.
 - **Tiers expire by age alone.** Each tier's log deletes its files by its own recorded retention
   (`transactionLogOptions`, applied at open and by the hourly `purgeLogs()`), whatever the rollup did, so a tier's disk
-  is bounded by its retention even with a stalled rollup: `writeHistoryCycle` calls `maintain` outside the rollup's
+  is bounded by its retention even with a stalled rollup: `writeHistoryPeriod` calls `maintain` outside the rollup's
   `try`. Known limits, accepted: after downtime longer than a tier's retention, the tail of one coarser bucket that was
-  not rolled up yet is lost (at most one tier-2 bucket of tier-1 cycles, 10 minutes by default); and a rollup that keeps
+  not rolled up yet is lost (at most one period of finest windows, or one tier-2 bucket of tier-1 cycles, 10 minutes by default); and a rollup that keeps
   failing for longer than a tier's retention loses the cycles it did not roll up. The validator keeps each retention at
   least twice the next tier's period, so a running node whose rollup works rolls a bucket up before its cycles expire.
 - **Definitions before references.** New series ids and catalog rows are `putSync` and `syncWal()`ed before the
   entry that uses them is appended (`#append`). A failed write leaves the in-memory dictionary as it was: an id it
   staged and did not apply is staged and put again by the next write that needs one, and the next write syncs
   whatever the failed one put; a failed commit only makes the newest key be read back. The entry's
-  transaction writes nothing else, so `maintain` flushes after each cycle (a log-only log's flushed position moves
+  transaction writes nothing else, so `maintain` flushes after each period (a log-only log's flushed position moves
   only on a flush) and purges hourly.
 
-Per-measure presentation follows `bucketResults`, so a rolled-up or bucketed row means what a bucketed table row
-means (`foldState`): the store cannot tell a per-period delta from a gauge, so no sum over periods is ever presented. Stored
+Above tier 1, per-measure presentation follows `bucketResults`, so a rolled-up or bucketed row means what a bucketed
+table row means (`foldState`): a period row does not say whether it is a delta or a gauge, so no sum over periods is
+ever presented. Stored
 percentiles ride with every block (`addPercentileColumns`) so a read that does not fold never decodes a histogram.
 The store is opened and read only on the main thread (`getHistoryStore`); `chooseOperation` forwards the three read
 operations from a worker, and the bridge streams `get_analytics` rows back over a transferred port
@@ -291,4 +317,4 @@ A bucket is emitted when the stream passes it only when a two-sided window pins 
 
 `watchFullTextTelemetryConfiguration` initializes and reloads through the shared watcher's nested root, environment overlay and transactional `refreshConfigSubtree`; it never reads the missing camel-case flat aggregate. Invalid edits retain valid policy. Missing files retain valid policy and overrides, matching the root watcher; valid edits retire only changed overrides. `fullTextTelemetryConfiguration.test.js` pins initialization, override retirement and deletion/recreation. Native runtime/query policy remains frozen separately. Binding telemetry types are structural: `buildDist.test.mjs` checks compilation and emitted declarations without the optional package.
 
-The final main-thread analytics flush takes the last window into the waiting period and stores nothing: a period no cycle took before exit is lost with the process. `describe_metric` omits null-valued attributes from inferred metadata rather than describing unavailable scalar observations as objects; stored rows and `get_analytics` retain their null values.
+The final main-thread analytics flush takes the last report into its window, which the exit drain stores when the store is its period's sink; with the table as sink, a period no cycle took before exit is lost with the process. `describe_metric` omits null-valued attributes from inferred metadata rather than describing unavailable scalar observations as objects; stored rows and `get_analytics` retain their null values.

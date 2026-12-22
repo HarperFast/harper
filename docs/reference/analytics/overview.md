@@ -154,13 +154,13 @@ The table requires `superuser` permission to query. With [`analytics.history`](#
 
 <VersionBadge type="changed" version="v5.5.0" />
 
-Each thread reports its activity to the main thread about once per second, when there is any. The main thread adds each report to the current aggregation period in memory, and when the period ends it writes the period's rows to `hdb_analytics` (or, with [`analytics.history`](#analyticshistory) on, to the history store only). The reports themselves are not stored, so the finest stored resolution is one row per series per [`analytics.aggregatePeriod`](#analyticsaggregateperiod).
+Each thread reports its activity to the main thread about once per second, when there is any. The main thread adds each report, in memory, to the period it arrives in; periods are aligned to the clock (see [`analytics.aggregatePeriod`](#analyticsaggregateperiod)). With [`analytics.history`](#analyticshistory) on, it also adds the report to the [finest window](#analyticshistoryfinestperiod) it arrives in, 5 seconds by default, and stores each window in the history store when it ends, so for the last hour it holds one row per series per window, which `get_analytics` returns for a `bucket_ms` shorter than the period, such as `5000`. With history off, it writes the period's rows to `hdb_analytics` when the period ends, one row per series per aggregation period. The reports themselves are not stored.
 
 Before v5.5.0, every report was written to the `hdb_raw_analytics` table, kept for an hour, and read back by the aggregation. From v5.5.0:
 
 - **`hdb_raw_analytics` is no longer written.** The table is still present in the `system` database. Harper removes the entries an earlier version left in it when the main thread receives its first analytics report after a start, if that is before it begins to shut down, so a node with analytics disabled, or in read-only mode, keeps them, as does a node that stops before any thread has reported; if the removal fails it is logged and tried again at the next start. Once the entries are removed a query against the table returns no rows, and anything that polls it for new entries sees none. Read analytics with [`get_analytics`](./operations.md#get_analytics); for values at a finer resolution than a minute, lower `analytics.aggregatePeriod`.
-- **Periods not yet written are held in memory only.** Stopping or restarting Harper loses the reports not yet written: the period in progress, and a finished period still waiting for its aggregation. Together that is up to about one and a half aggregation periods, a minute and a half by default. If aggregation had fallen behind, it also loses the other finished periods that were waiting, up to ten.
-- **Memory follows the number of series, not the request rate.** A period holds one row for each series, however many reports arrive. If aggregation falls behind, finished periods wait in memory to be written. Once more than ten wait, or they hold more than 50,000 rows between them, the main thread drops the oldest and logs a warning with the number of reports dropped. It never drops the period in progress or the newest finished period, whatever their size.
+- **Reports not yet stored are held in memory only.** With [`analytics.history`](#analyticshistory) on, a clean stop stores them (see Stopping, under `analytics.history`), and a killed process loses up to about one finest window (5 seconds by default) and one report interval while the main thread keeps up. With history off, stopping or restarting Harper loses the period in progress, up to one aggregation period, and any finished period still waiting for its aggregation.
+- **Memory follows the number of series, not the request rate.** A window holds one row for each series, however many reports arrive. If aggregation falls behind, finished windows wait in memory to be written. Once more than ten periods' worth wait, or they hold more than 50,000 rows between them, the main thread drops the oldest and logs a warning with the number of reports dropped. It never drops the window in progress or the newest finished one, whatever their size.
 - **`analytics.aggregatePeriod: 0` stores nothing.** Threads still report, but no period is aggregated and no row is written. Before v5.5.0 that setting still wrote every report to `hdb_raw_analytics`.
 - **`analytics.rawRetentionMs` is ignored.** The setting is still accepted, so an existing configuration loads.
 
@@ -490,7 +490,8 @@ thread with no recordable activity in a given second emits no row at all rather 
 An aggregate row sums, across threads, each thread's highest `maxDepth` in the period and each
 thread's mean `depth`. The per-thread peaks need not have happened at the same moment, so the summed
 `maxDepth` is an upper bound on the node's concurrent depth, and one thread's brief spike shows as that
-thread's share of it. For a finer view, lower [`analytics.aggregatePeriod`](#analyticsaggregateperiod).
+thread's share of it. With [`analytics.history`](#analyticshistory) on, the threads are summed in each
+finest-tier window (5 seconds by default), and the period's `maxDepth` is the largest of those sums. For a finer view, lower [`analytics.aggregatePeriod`](#analyticsaggregateperiod).
 Before v5.5.0 the per-second, per-thread values could be read from `hdb_raw_analytics`, which is no
 longer written (see [Per-thread reports](#per-thread-reports)). Tune the concrete alert threshold
 against a baseline for your workload, since absolute depth scales with worker-thread count and
@@ -605,7 +606,9 @@ Type: `number` (seconds)
 
 Default: `60`
 
-The length of one aggregation period: how often Harper writes what the threads reported, to the `hdb_analytics` summary table or, with [`analytics.history`](#analyticshistory) on, to the history store. Lowering this gives higher-resolution aggregate data at the cost of more frequent aggregation work and more rows in `hdb_analytics` (or more records in the store). With `0`, analytics are collected and never aggregated or stored; `-1` disables analytics.
+The length of one aggregation period: how often Harper writes what the threads reported, to the `hdb_analytics` summary table or, with [`analytics.history`](#analyticshistory) on, to the history store's tier 1. Lowering this gives higher-resolution aggregate data at the cost of more frequent aggregation work and more rows in `hdb_analytics` (or more records in the store). With `0`, analytics are collected and never aggregated or stored; `-1` disables analytics.
+
+From v5.5.0 periods are aligned to the clock: each starts at a whole multiple of its length since the epoch, so a 60-second period runs from one minute to the next, and a restart continues the period that was running instead of starting a new one. Before v5.5.0 a period started when its first report arrived. With [`analytics.history`](#analyticshistory) on, a new period length starts tier 1 empty, as a new [`historyTiers`](#analyticshistorytiers) `period` does for its tier: the entries of the old length are not read while the setting differs, and expire by their retention. Tiers 2 and 3 still hold that time: a read whose `bucket_ms` is a multiple of tier 2's bucket length, or that starts further back than tier 1's retention, gets their buckets. The finest tier still answers a `bucket_ms` shorter than the period for the last hour, if its window divides the new period too. Until tier 1 fills, any other read finds nothing for the time before the change.
 
 ### `analytics.storageInterval`
 
@@ -633,7 +636,7 @@ Type: `boolean`
 
 Default: on, for a new install and for a node upgraded in place; off while [`rollbackVersion`](../configuration/upgrades.md#feature-activation) names a version before 5.5, until `activate_features` removes that key
 
-Keep analytics history in the node's own store, and answer `get_analytics`, `list_metrics` and `describe_metric` from it (see [Analytics history](./operations.md#analytics-history)). The store sits in the storage directory as `` `analytics`/history ``, holds only this node's history, is not replicated and is not part of database backups. It keeps one wide record per aggregation period in three tiers and rolls each tier up into the next, keeping histograms rather than percentiles so rolled-up percentiles stay accurate.
+Keep analytics history in the node's own store, and answer `get_analytics`, `list_metrics` and `describe_metric` from it (see [Analytics history](./operations.md#analytics-history)). The store sits in the storage directory as `` `analytics`/history ``, holds only this node's history, is not replicated and is not part of database backups. It keeps one wide record per [finest window](#analyticshistoryfinestperiod) (5 seconds, for an hour, by default), rolls those up into one record per aggregation period (tier 1), and rolls each tier up into the next coarser one ([`analytics.historyTiers`](#analyticshistorytiers)), keeping histograms rather than percentiles so rolled-up percentiles stay accurate.
 
 Whether history is on:
 
@@ -650,7 +653,8 @@ While history is on, the store is the only place an aggregation period is kept:
 - **Turning history off** (`analytics.history: false`, or `rollbackVersion: '5.4'` set on a node that already has history) sends the read operations back to `hdb_analytics`, which has no rows for the time history was on, so that time reads as empty. The store is kept on disk: with history back on, that time is read again, as far as each tier's retention reaches, and the time history was off after the store's first record is a gap.
 - **Going back to 5.4** has the same effect, with or without `rollbackVersion` set after history was on: 5.4 writes and reads `hdb_analytics`, shows no analytics for the time history was on, and leaves the store's directory alone.
 - **Backups.** The store is not in a database backup, so a node restored from one, or a replacement node, has no analytics for the time history was on.
-- **After a restart**, the first aggregation waits out the period that was running, counted from the store's newest record. On the default tiers the store takes about 90 MB a year at 76 series per aggregation period, and about 830 MB at 764, in a measurement where an eighth of the series are latency series whose values spread over three decades.
+- **Stopping.** A clean stop (`harper stop`, or `SIGTERM` to the main process) stores every report the main thread received before the store closes, the window that was still open included, and each worker's last report. A `harper restart` stores what the main thread had received, without the workers' last reports, and waits at most 5 seconds for it. A process that is killed (`SIGKILL`, a crash) loses the reports of the open window and of one a cycle had not stored yet: up to about one finest window and one report interval while the main thread keeps up (measured: 0.8 and 3.5 seconds of requests, at 5-second windows); a cycle held up, by a slow storage probe for one, holds the windows that end meanwhile in memory until it finishes. A power loss can also lose what was stored since the last sync to disk, which runs once per aggregation period. After a restart within the finest tier's retention, tier 1's record of the period that was running holds both processes' windows; after a longer downtime, the windows the stopped process stored for that period have expired before they were rolled up, so tier 1 lacks that part of one period.
+- **Disk.** On the default tiers the coarser tiers take about 90 MB a year at 76 series per aggregation period, and about 830 MB at 764, in a measurement where an eighth of the series are latency series whose values spread over three decades. The finest tier writes about 2.4 MB an hour at 76 series and 34 MB at 764; a log file is deleted at the hourly purge once its newest record is past the retention, so up to about two hours of it are on disk at the default one-hour retention.
 
 #### Reading `hdb_analytics` directly
 
@@ -660,6 +664,26 @@ A query against the table (`search_by_conditions`, SQL, a REST or resource read)
 - Set `analytics.history: false`, which keeps the table written. 5.4 ignores the setting, so you can add it before the upgrade.
 - Scrape Harper's own metrics endpoint, `/metrics`, in place of the exporter. 5.4 does not have it: keep the table written across the upgrade, with `analytics.history: false` or `rollbackVersion: '5.4'`, until the scrape has moved.
 
+### `analytics.historyFinestPeriod`
+
+<VersionBadge version="v5.5.0" />
+
+Type: `integer` (seconds)
+
+Default: `5`
+
+The window length of the finest history tier, which holds one record per window: what every thread reported in it, one row per series. `get_analytics` reads it only for a `bucket_ms` shorter than the aggregation period (`5000` returns the windows themselves); every other read returns whole aggregation periods. Tier 1 is rolled up from it, so a tier-1 row holds what it would hold without it: counts and totals are added up, histograms merged, a mean is weighted by the samples behind it, and a gauge (a per-thread snapshot such as `memory`) is the mean of its windows and a peak their largest. A summed gauge counts, in each window, the threads that reported in it, so a worker that is silent for part of a period weighs less in that period's row than in a row folded from its reports directly. The window must divide [`analytics.aggregatePeriod`](#analyticsaggregateperiod) into whole windows, and be at least `1`; Harper refuses to start with another value and says which. A window as long as the period, or the default where 5 seconds does not divide the period (a 7-second period), leaves no finest tier: tier 1 then takes one record per aggregation period directly. Shorter windows cost more main-thread time and disk: measured with 4 workers at 10,000 requests a second, 5-second windows add about 0.6 ms of main-thread time a second at 76 series and 3.5 ms at 764. The setting is read when the store opens, so a change takes effect at the next restart, and starts the finest tier empty: its windows of the old length are not read while the setting differs, so until it fills, a `bucket_ms` shorter than the period finds nothing in the last hour from before the change. Tier 1 still holds that time for every other read, except the windows the period running at the change had before the restart.
+
+### `analytics.historyFinestRetention`
+
+<VersionBadge version="v5.5.0" />
+
+Type: duration (`'1h'`, `'90m'`) or `number` (seconds)
+
+Default: `'1h'`, or twice `analytics.aggregatePeriod` if that is longer
+
+How long the finest tier keeps its records. It must be at least twice `analytics.aggregatePeriod`, so a period's windows are still there when the period is rolled up into tier 1; Harper refuses to start with less. Records expire by age alone.
+
 ### `analytics.historyTiers`
 
 <VersionBadge version="v5.5.0" />
@@ -668,7 +692,7 @@ Type: `array`
 
 Default: `[{ retention: '48h' }, { period: 600, retention: '30d' }, { period: 3600, retention: '365d' }]`
 
-Retention of the three history tiers, and the bucket length of tiers 2 and 3 in seconds. Tier 1 holds one record per aggregation period and takes no `period`; tier 3's `period` must be a larger whole multiple of tier 2's, and tiers 1 and 2 must each keep at least twice the next tier's `period`. A tier's records expire by age alone, whether or not they were rolled up, so its disk use stays within its retention. A node that was down longer than a tier's retention loses the part of one coarser bucket that tier had not rolled up yet (at most 10 minutes of tier-1 records, on the default tiers), and a tier whose rollup keeps failing for longer than its retention loses the records that were not rolled up; each failure is logged as a warning. `retention` is a duration (`'30d'`, `'12h'`) or a number of seconds. Changing a tier's `period` starts that tier empty; until it fills, a read that would use it reads the finer tiers, which reach back only as far as their own retention. The records it held at the old `period` are not read, but they stay on disk until they pass the retention that tier had. If you set the old `period` back on the same tier before then, those within the `retention` you set with it are read again. The setting is read when the store opens, so a change takes effect at the next restart. While history is in use, these retentions bound what is kept, and `analytics.aggregateRetentionMs` applies only to the rows `hdb_analytics` still holds.
+Retention of the three history tiers above the [finest one](#analyticshistoryfinestperiod), and the bucket length of tiers 2 and 3 in seconds. Tier 1 holds one record per aggregation period, rolled up from the finest tier when there is one, and takes no `period`; tier 3's `period` must be a larger whole multiple of tier 2's, and tiers 1 and 2 must each keep at least twice the next tier's `period`. A tier's records expire by age alone, whether or not they were rolled up, so its disk use stays within its retention. A node that was down longer than a tier's retention loses the part of one coarser bucket that tier had not rolled up yet (at most 10 minutes of tier-1 records, on the default tiers), and a tier whose rollup keeps failing for longer than its retention loses the records that were not rolled up; each failure is logged as a warning. `retention` is a duration (`'30d'`, `'12h'`) or a number of seconds. Changing a tier's `period` starts that tier empty; until it fills, a read that would use it reads the finer tiers, which reach back only as far as their own retention. The records it held at the old `period` are not read, but they stay on disk until they pass the retention that tier had. If you set the old `period` back on the same tier before then, those within the `retention` you set with it are read again. The setting is read when the store opens, so a change takes effect at the next restart. While history is in use, these retentions bound what is kept, and `analytics.aggregateRetentionMs` applies only to the rows `hdb_analytics` still holds.
 
 ```yaml
 analytics:

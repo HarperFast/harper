@@ -1,5 +1,5 @@
 import { isMainThread } from 'node:worker_threads';
-import { readdirSync } from 'node:fs';
+import { readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import harperLogger from '../../utility/logging/harper_logger.ts';
 import { get as envGet } from '../../utility/environment/environmentManager.ts';
@@ -18,6 +18,7 @@ export const HISTORY_DIR = '`analytics`';
 
 // an open that failed is retried after this long; one that might be transient does not disable history for good
 const REOPEN_DELAY = 60000;
+const DEFAULT_FINEST_MS = 5000;
 
 let store: HistoryStore | undefined;
 let unavailable = false;
@@ -27,6 +28,57 @@ let mayHoldCutover: boolean | undefined;
 // the first open failed on a node that never stored a cycle: analytics is the table's until the process ends
 let tableOnly = false;
 let tiersOverride: Tier[] | undefined;
+
+/**
+ * The store's tiers for an aggregation period of `periodMs`: the finest window is `analytics.historyFinestPeriod`, else
+ * 5 seconds when that divides the period, else the period itself (no finest tier).
+ */
+function historyTiers(periodMs: number = envGet(CONFIG_PARAMS.ANALYTICS_AGGREGATEPERIOD) * 1000): Tier[] {
+	if (tiersOverride) return tiersOverride;
+	const seconds = envGet(CONFIG_PARAMS.ANALYTICS_HISTORYFINESTPERIOD);
+	let finestMs = typeof seconds === 'number' && seconds > 0 ? seconds * 1000 : DEFAULT_FINEST_MS;
+	// a node that aggregates nothing reads the tiers the store was last written with
+	if (!(periodMs > 0)) {
+		const period = newestTierPeriod((name) => periodOf(name, 'tier-1-'));
+		const finest = newestTierPeriod((name) => periodOf(name, 'finest-'));
+		periodMs = period?.period ?? 0;
+		// a finest log the period tier was written after belongs to an earlier layout
+		finestMs = finest && period && finest.written >= period.written - periodMs ? finest.period : periodMs;
+	}
+	return tiersFrom(envGet(CONFIG_PARAMS.ANALYTICS_HISTORYTIERS), {
+		periodMs,
+		finestMs: periodMs % finestMs === 0 ? finestMs : periodMs,
+		finestRetention: envGet(CONFIG_PARAMS.ANALYTICS_HISTORYFINESTRETENTION),
+	});
+}
+
+const periodOf = (name: string, prefix: string) =>
+	name.startsWith(prefix) ? Number(name.slice(prefix.length)) : undefined;
+
+/** The period, and the time written, of the tier log written last whose name `periodOf` reads one from. */
+function newestTierPeriod(
+	periodOf: (name: string) => number | undefined
+): { period: number; written: number } | undefined {
+	const logs = join(historyStorePath(), 'transaction_logs');
+	let newest: { period: number; written: number } | undefined;
+	try {
+		for (const name of readdirSync(logs)) {
+			const period = periodOf(name);
+			if (!(period > 0)) continue;
+			let written = 0;
+			for (const file of readdirSync(join(logs, name)))
+				if (file.endsWith('.txnlog')) written = Math.max(written, statSync(join(logs, name, file)).mtimeMs);
+			if (!newest || written > newest.written) newest = { period, written };
+		}
+	} catch {}
+	return newest;
+}
+
+/** The window a period of `periodMs` folds its reports into while the store keeps them: the finest tier's, else the period. */
+export function historyWindowMs(periodMs: number): number {
+	const [finest] = store?.tiers ?? historyTiers(periodMs);
+	return finest.finest && periodMs % finest.period === 0 ? finest.period : periodMs;
+}
 
 export function historyStorePath(): string {
 	return join(resolveDatabaseStorageRoot(HISTORY_DIR), HISTORY_DIR, 'history');
@@ -67,7 +119,7 @@ export function getHistoryStore(retryNow = false, forRead = false): HistoryStore
 	try {
 		path = historyStorePath();
 		mayHoldCutover ??= hasCutoverEvidence(path);
-		store = new HistoryStore(path, tiersOverride ?? tiersFrom(envGet(CONFIG_PARAMS.ANALYTICS_HISTORYTIERS)));
+		store = new HistoryStore(path, historyTiers());
 	} catch (error) {
 		if (mayHoldCutover === false) {
 			tableOnly = true;
@@ -95,8 +147,16 @@ function historyActive(forRead = false): boolean {
 }
 
 /**
- * Whether the cycle about to start is the store's. A node that may never have stored one opens the store first, so a
- * store it cannot open costs no period: that cycle is still the table's.
+ * Whether this process keeps history, as far as is known without opening the store: a period that opens now folds into
+ * the finest windows. Its sink is decided by `historyTakesCycle()` when a cycle first meets it.
+ */
+export function historyKept(): boolean {
+	return historyActive();
+}
+
+/**
+ * Whether the period a cycle meets is the store's. A node that may never have stored one opens the store first, so a
+ * store it cannot open costs no period: that period is still the table's.
  */
 export function historyTakesCycle(): boolean {
 	if (mayHoldCutover !== true) getHistoryStore(true);
@@ -119,57 +179,113 @@ export function historyStoreForRead(): HistoryStore | undefined {
 	return opened;
 }
 
-/**
- * When this node last ran an aggregation cycle, as far as the store knows: its newest tier-1 key, the cycle's first
- * minted time. Never later than the clock, which a key can be after the clock stepped back.
- */
-export function newestHistoryCycleTime(): number | undefined {
-	try {
-		const newest = getHistoryStore()?.newestKey(0);
-		return newest === undefined ? undefined : Math.min(newest, Date.now());
-	} catch (error) {
-		log.warn('Unable to read the newest analytics history entry', error);
-	}
+function writableStore(): HistoryStore | undefined {
+	const history = store && !store.closing ? store : getHistoryStore(true);
+	return history && !history.closing ? history : undefined;
 }
 
-export async function writeHistoryCycle(cycle: Cycle): Promise<void> {
-	const history = store && !store.closing ? store : getHistoryStore(true);
-	if (!history || history.closing) return;
-	let full = false;
+/** Why the store cannot be written now, logged: an append or a flush would then break the open store for good. */
+async function writeBlocked(history: HistoryStore): Promise<{ code?: string } | undefined> {
 	try {
 		await history.assertWritable();
 	} catch (error) {
-		log.warn('Analytics history cannot be written now; this aggregation period is missing from it', error);
-		full = error.code === 'ENOSPC';
-		if (!full) return;
+		log.warn('Analytics history cannot be written now; this window is missing from it', error);
+		return error;
 	}
-	if (history.closing) return;
-	if (!full) {
+}
+
+async function append(history: HistoryStore, cycle: Cycle): Promise<boolean> {
+	try {
+		await history.writeCycle(cycle);
+		return true;
+	} catch (error) {
+		log.warn('Writing analytics history failed; this window is missing from it', error);
+		return false;
+	}
+}
+
+/** Appends one window's entry; false when it is not stored: a gap, and its period's other work goes on. */
+export async function appendHistoryWindow(cycle: Cycle): Promise<boolean> {
+	const history = writableStore();
+	if (!history || (await writeBlocked(history)) || history.closing) return false;
+	return append(history, cycle);
+}
+
+/**
+ * A period's end: its last window's entry, then the rollups, the first through `through` (every window before it is
+ * appended), then the flush and the hourly purge, which a full disk needs all the more. Resolves whether the entry is
+ * stored.
+ */
+export async function writeHistoryPeriod(cycle: Cycle, through?: number): Promise<boolean> {
+	const history = writableStore();
+	if (!history) return false;
+	if (rollupsStopped) history.stopping = true;
+	const blocked = await writeBlocked(history);
+	const full = blocked?.code === 'ENOSPC';
+	if ((blocked && !full) || history.closing) return false;
+	const stored = !full && (await append(history, cycle));
+	if (!history.stopping && !full) {
 		try {
-			await history.writeCycle(cycle);
+			await history.seal();
 		} catch (error) {
-			log.warn('Writing analytics history failed; this aggregation period is missing from it', error);
+			if (!history.closing) log.warn('Syncing the first entries of analytics history failed', error);
 		}
 	}
 	for (let tier = 0; tier < history.tiers.length - 1 && !history.stopping && !full; tier++) {
 		try {
-			await history.rollup(tier);
+			await history.rollup(tier, tier === 0 ? through : undefined);
 		} catch (error) {
 			if (!history.closing) log.warn('Rolling up analytics history failed', error);
 		}
 	}
 	// a tier expires by age whether or not its rollup works
-	if (history.stopping || history.closing) return;
+	if (history.stopping || history.closing) return stored;
 	try {
 		await history.maintain();
 	} catch (error) {
 		if (!history.closing) log.warn('Flushing or purging analytics history failed', error);
 	}
+	return stored;
+}
+
+let rollupsStopped = false;
+
+/** Shutdown has begun: the running cycle's rollup stops at its next slice; what it appends still lands. */
+export function stopHistoryRollups(): void {
+	rollupsStopped = true;
+	if (store) store.stopping = true;
 }
 
 /**
- * Shutdown: no new cycle starts; the running one (whose rollup stops at a slice boundary) finishes first. With no
- * store open there is nothing to wait for, and a running cycle's period is a gap: nothing opens the store after this.
+ * A clean stop: `windows` (what main received and no cycle appended, oldest first) are appended and synced, a first
+ * entry's cutover is sealed, and the store closes. Call it once the running cycle has settled. Nothing opens the store
+ * after this. Resolves the windows no store took.
+ */
+export async function drainHistoryForExit(windows: Cycle[]): Promise<Set<Cycle>> {
+	const history = windows.length ? writableStore() : store;
+	unavailable = true;
+	if (!history) return new Set(windows);
+	history.stopping = true;
+	const unstored = new Set<Cycle>();
+	// a node that only reads its history has nothing to sync
+	const writes = windows.length > 0 || historyConfigured();
+	if (writes && (await writeBlocked(history))) for (const cycle of windows) unstored.add(cycle);
+	else if (writes) {
+		for (const cycle of windows) if (!(await append(history, cycle))) unstored.add(cycle);
+		try {
+			await history.flushForExit();
+		} catch (error) {
+			log.warn('Syncing analytics history at shutdown failed', error);
+		}
+	}
+	store = undefined;
+	history.close();
+	return unstored;
+}
+
+/**
+ * Shutdown without a drain: no new cycle starts; the running one (whose rollup stops at a slice boundary) finishes
+ * first. With no store open there is nothing to wait for.
  */
 export async function closeHistoryStore(running?: Promise<unknown>): Promise<void> {
 	unavailable = true;
@@ -187,5 +303,6 @@ export function resetHistoryForTests(tiers?: Tier[]): void {
 	retryOpenAt = 0;
 	mayHoldCutover = undefined;
 	tableOnly = false;
+	rollupsStopped = false;
 	store = undefined;
 }
