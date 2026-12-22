@@ -52,13 +52,15 @@ export function originSkipReason(
 	timeRange: unknown,
 	nodeId: number,
 	ownId: number | undefined,
-	context: { ownLogRangeFailed: boolean; restrictedSendingOrigins: boolean; subscribesOwnData: boolean }
+	ownLogRangeFailed: boolean,
+	restrictedSendingOrigins: boolean,
+	subscribesOwnData: boolean
 ): 'uncovered-own-write' | 'origin' {
 	return typeof timeRange !== 'object' &&
 		nodeId === ownId &&
-		!context.ownLogRangeFailed &&
-		!context.restrictedSendingOrigins &&
-		context.subscribesOwnData
+		!ownLogRangeFailed &&
+		!restrictedSendingOrigins &&
+		subscribesOwnData
 		? 'uncovered-own-write'
 		: 'origin';
 }

@@ -11153,11 +11153,14 @@ export function replicateOverWS(
 								// audit log. A write made on this node that the subscription does not cover at all has no other path
 								// to the peer, so it is reported rather than skipped quietly (harper#4819).
 								return skipAuditRecord(
-									originSkipReason(timeRange, subscriptionNodeId, ownSendNodeId, {
+									originSkipReason(
+										timeRange,
+										subscriptionNodeId,
+										ownSendNodeId,
 										ownLogRangeFailed,
 										restrictedSendingOrigins,
-										subscribesOwnData,
-									})
+										subscribesOwnData
+									)
 								);
 							}
 							if (DEBUG_MODE)
