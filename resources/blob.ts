@@ -69,6 +69,7 @@ type StorageInfo = {
 	store?: any;
 	filePath?: string;
 	recordId?: number;
+	recordStore?: unknown;
 	contentBuffer?: Buffer;
 	source?: Readable;
 	compress?: boolean;
@@ -157,7 +158,7 @@ export function isBlobReceiveInFlight(fileId: string | null | undefined, store: 
 	}
 	return true;
 }
-/** A composite or binary primary key decodes to a fresh object per read, so equal keys compare by their stored bytes. */
+/** A composite or binary primary key decodes to a fresh object per read, so equal keys of a table compare by their stored bytes. */
 function isSameRecordId(a: unknown, b: unknown): boolean {
 	if (a === b) return true;
 	if (typeof a !== 'object' || typeof b !== 'object' || a === null || b === null) return false;
@@ -169,6 +170,7 @@ const blobNameHasSetter = Boolean(Object.getOwnPropertyDescriptor(Blob.prototype
 let encodeForStorageForRecordId: number = undefined; // only enable encoding of the file path if we are saving to the DB, not for serialization to external clients, and only for one record
 let promisedWrites: Array<Promise<void>>;
 let currentStore: any; // the root store of the database we are currently encoding for
+let currentRecordStore: any; // the table store of the record being encoded
 export let blobsWereEncoded = false; // keep track of whether blobs were encoded with file paths
 let restagedBlobSizes: Map<string, number> | undefined;
 // the header is 8 bytes
@@ -3128,15 +3130,22 @@ async function createFrequencyTableForStoragePaths(blobStoragePaths: string[]) {
  * @param encodingId
  * @param objectToClear
  */
-export function encodeBlobsWithFilePath<T>(callback: () => T, encodingId: number, store: RootDatabase): T {
+export function encodeBlobsWithFilePath<T>(
+	callback: () => T,
+	encodingId: number,
+	store: RootDatabase,
+	recordStore?: unknown
+): T {
 	encodeForStorageForRecordId = encodingId;
 	currentStore = store;
+	currentRecordStore = recordStore;
 	blobsWereEncoded = false;
 	try {
 		return callback();
 	} finally {
 		encodeForStorageForRecordId = undefined;
 		currentStore = undefined;
+		currentRecordStore = undefined;
 	}
 }
 
@@ -3538,7 +3547,12 @@ addExtension({
 		let storageInfo = storageInfoForBlob.get(blob);
 		if (encodeForStorageForRecordId !== undefined) {
 			blobsWereEncoded = true;
-			if (storageInfo?.recordId !== undefined && !isSameRecordId(storageInfo.recordId, encodeForStorageForRecordId)) {
+			const boundId = storageInfo?.recordId;
+			if (
+				boundId !== undefined &&
+				boundId !== encodeForStorageForRecordId &&
+				!(storageInfo.recordStore === currentRecordStore && isSameRecordId(boundId, encodeForStorageForRecordId))
+			) {
 				throw new Error('Cannot use the same blob in two different records');
 			}
 		}
@@ -3571,6 +3585,7 @@ addExtension({
 				throw new Error('Unable to save blob without file id');
 			}
 			storageInfo.recordId = encodeForStorageForRecordId;
+			storageInfo.recordStore = currentRecordStore;
 			// Per-node hint only — a replication sender uses it to skip the header sniff for the
 			// uncompressed majority, but always confirms against the local file header before sending
 			// raw: a relayed record (or an in-place repair) can outlive the storage form recorded here.

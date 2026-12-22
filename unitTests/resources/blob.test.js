@@ -3049,4 +3049,22 @@ describe('Blob record ownership by key value (#5261)', () => {
 			/same blob in two different records/
 		);
 	});
+	for (const [where, database] of [
+		['another table', 'test'],
+		['another database', 'blobOwnership'],
+	]) {
+		it(`refuses one blob under an equal composite key in ${where}`, async () => {
+			const Other = table({
+				table: `CompositeBlobTestOther_${database}`,
+				database,
+				attributes: [
+					{ name: 'id', isPrimaryKey: true },
+					{ name: 'blob', type: 'Blob' },
+				],
+			});
+			const blob = await createBlob(randomBytes(20000));
+			await CompositeBlobTest.put({ id: ['c', 1], blob });
+			await assert.rejects(async () => Other.put({ id: ['c', 1], blob }), /same blob in two different records/);
+		});
+	}
 });
