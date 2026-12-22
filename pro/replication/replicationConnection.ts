@@ -5596,7 +5596,7 @@ export async function createWebSocket(
 
 const INITIAL_RETRY_TIME = 500;
 const MAX_RETRY_TIME = 30_000;
-// Test-only
+// Test-only: a value outside [0, 1) leaves the draw random.
 const TEST_RECONNECT_RANDOM = process.env.HARPER_TEST_RECONNECT_RANDOM?.trim()
 	? Number(process.env.HARPER_TEST_RECONNECT_RANDOM)
 	: NaN;
