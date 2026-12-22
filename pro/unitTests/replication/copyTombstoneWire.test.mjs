@@ -89,7 +89,7 @@ describe('delete tombstones in a base copy', function () {
 		boundaryVersion = Date.now() - 2000;
 		await takeCopiedDelete('published-over-delete', boundaryVersion);
 		await Records.publish('published-over-delete', { message: 'no record' });
-		// a copied delete older than a newer delete this node made stamps its boundary under that head
+		// a copied delete older than a newer delete from another origin stamps its boundary under that head
 		newerDeleteVersion = Date.now() - 4000;
 		const newerDelete = { source: {}, sourceApply: true, timestamp: newerDeleteVersion };
 		await transaction(newerDelete, async () => {

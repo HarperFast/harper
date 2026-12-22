@@ -364,7 +364,7 @@ suite('base-copy deletions at the edges', { timeout: 600_000, skip: isLMDB && 'c
 		assert.equal(deleted.version, (await dataRow(A.harper, 'r-deleted')).version);
 	});
 
-	test('a delete that lands during the copy is kept', async () => {
+	test('a delete made while the joiner holds COPY_START is kept', async () => {
 		holdDirectory = await mkdtemp(join(process.env.HARPER_INTEGRATION_TEST_INSTALL_PARENT_DIR || tmpdir(), 'hold-'));
 		const joiner = await nodes.startFresh({
 			HARPER_TEST_HOLD_COPY_START_DB: 'data',

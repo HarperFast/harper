@@ -1316,13 +1316,9 @@ export function boundaryOutranksHead(
 	const boundaryId = boundary.nodeId ?? 0;
 	const headId = head.nodeId ?? 0;
 	if (boundaryId === headId) return false;
-	const nodeNameToId = exportIdMapping(auditStore);
-	let boundaryName: string | undefined;
-	let headName: string | undefined;
-	for (const name in nodeNameToId) {
-		if (nodeNameToId[name] === boundaryId) boundaryName = name;
-		if (nodeNameToId[name] === headId) headName = name;
-	}
+	// cached: the copy walk reaches this on every row where the two tie on version
+	const boundaryName = getNodeNameForId(auditStore, boundaryId, true);
+	const headName = getNodeNameForId(auditStore, headId, true);
 	if (boundaryName !== undefined && headName !== undefined) return boundaryName > headName;
 	if (boundaryName !== undefined) return true;
 	if (headName !== undefined) return false;
