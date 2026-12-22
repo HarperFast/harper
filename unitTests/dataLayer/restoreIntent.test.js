@@ -248,9 +248,9 @@ describeUnlessLmdb('restore_backup on_restart', function () {
 		renameSync(root, target);
 		symlinkSync(target, root, 'junction');
 		return () => {
-			if (!lstatSync(root).isSymbolicLink()) return;
-			unlinkSync(root);
-			renameSync(target, root);
+			if (lstatSync(root, { throwIfNoEntry: false })?.isSymbolicLink()) unlinkSync(root);
+			if (existsSync(target) && !existsSync(root)) renameSync(target, root);
+			else rmSync(target, { recursive: true, force: true });
 		};
 	}
 

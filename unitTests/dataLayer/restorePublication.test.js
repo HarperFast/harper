@@ -908,7 +908,6 @@ describeUnlessLmdb('restore publication', function () {
 			it(`${route}: refuses a blob root linked once the restore was admitted, in its process before the purge`, async function () {
 				const fixture = await unflushedDatabase();
 				let target;
-				// the parent's admission has passed by the time it starts the child
 				const linkFirst = replaceExport(restoreChildRunnerModule, 'runRestoreChild', (...args) => {
 					target = linkInPlace(fixture.blobRoot);
 					return runRestoreChild(...args);

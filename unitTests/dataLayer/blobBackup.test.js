@@ -556,6 +556,17 @@ describe('blobBackup', function () {
 			);
 		});
 
+		it('checks the path the restore writes when a `..` follows a link, rather than folding it', async function () {
+			// Windows folds `..` before following a link, as path.resolve does
+			if (process.platform === 'win32') this.skip();
+			const elsewhere = join(tempDir, 'elsewhere');
+			mkdirSync(join(elsewhere, 'nested'), { recursive: true });
+			mkdirSync(join(elsewhere, 'db'));
+			symlinkSync(join(elsewhere, 'nested'), join(tempDir, 'jump'));
+			danglingLink(join(tempDir, 'db'));
+			await assertRestoreDestinationsUsable('testdb', join(tempDir, 'jump') + '/../db', []);
+		});
+
 		it('refuses a destination below a link loop', async function () {
 			const loop = join(tempDir, 'loop');
 			symlinkSync(loop, loop, 'junction');

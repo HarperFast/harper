@@ -15,7 +15,7 @@ import {
 	unlink,
 	writeFile,
 } from 'node:fs/promises';
-import { dirname, join, relative, resolve } from 'node:path';
+import { dirname, join, parse, relative, sep } from 'node:path';
 import { ClientError } from '../utility/errors/hdbError.ts';
 import type { BackupManifest } from './backupManifest.ts';
 import logger from '../utility/logging/harper_logger.ts';
@@ -458,8 +458,7 @@ export async function assertRestoreDestinationsUsable(
 	databaseDir: string,
 	blobRoots: string[]
 ): Promise<void> {
-	// a trailing separator would make lstat follow a final link
-	const path = resolve(databaseDir);
+	const path = withoutTrailingSeparator(databaseDir);
 	const entry = await lstatIfPresent(path);
 	if (entry?.isSymbolicLink() ? !(await resolvesToDirectory(path)) : entry && !entry.isDirectory()) {
 		throw new ClientError(
@@ -476,7 +475,7 @@ export async function assertRestoreDestinationsUsable(
  * live or dangling, would leave its target's blobs behind and put the restored ones beside it.
  */
 async function assertBlobRootsReplaceable(databaseName: string, blobRoots: string[]): Promise<void> {
-	for (const root of blobRoots.map((blobRoot) => resolve(blobRoot))) {
+	for (const root of blobRoots.map(withoutTrailingSeparator)) {
 		const entry = await lstatIfPresent(root);
 		if (entry?.isSymbolicLink()) {
 			throw new ClientError(
@@ -492,6 +491,17 @@ async function assertBlobRootsReplaceable(databaseName: string, blobRoots: strin
 		}
 		if (!entry) await assertCreatableBelow(databaseName, root, 'blob path');
 	}
+}
+
+/**
+ * A trailing separator makes lstat follow a final link. `resolve` would also fold a `..` that follows
+ * a link, which the filesystem does not, and check another path than the one the restore writes.
+ */
+function withoutTrailingSeparator(path: string): string {
+	const { root } = parse(path);
+	let end = path.length;
+	while (end > root.length && (path[end - 1] === '/' || path[end - 1] === sep)) end--;
+	return path.slice(0, end);
 }
 
 /** An absent destination is created below its nearest existing entry, which must resolve to a directory. */
