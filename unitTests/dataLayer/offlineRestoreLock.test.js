@@ -15,6 +15,7 @@ const modules = {
 	offlineRestoreLock: require.resolve('#src/dataLayer/offlineRestoreLock'),
 	archiveExtractionLock: require.resolve('#src/dataLayer/archiveExtractionLock'),
 	archiveStaging: require.resolve('#src/dataLayer/archiveStaging'),
+	restorePublication: require.resolve('#src/dataLayer/restorePublication'),
 	harper: require.resolve('#src/bin/harper'),
 };
 
@@ -88,10 +89,90 @@ describeUnlessLmdb('offline archive restore and Harper startup', function () {
 		`);
 	}
 
+	/** An offline archive restore that claimed the database and died before replacing anything: no marker. */
+	function claimThenDie() {
+		return install.runToReport(`
+			const { createReadStream } = require('node:fs');
+			const { basename } = require('node:path');
+			const restoreArchive = require(${JSON.stringify(modules.restoreArchive)});
+			const { acquireRestoreLock, releaseRestoreLock } = require(paths.restoreMarker);
+			const { newRestoreReceipt, writeRestoreReceipt } = require(paths.restoreReceipt);
+			const { backupDirForDatabase } = require(paths.rocksdbBackup);
+			const name = ${JSON.stringify(NAME)};
+			const { databaseDir, blobRoots } = restoreArchive.archiveTarget(name, { offline: true });
+			const { stagingDir } = await restoreArchive.stageArchive(() => createReadStream(${JSON.stringify(archive)}), {
+				databaseName: name,
+				databaseDir,
+				blobRoots,
+				acceptIncompatible: false,
+				restoredFrom: ${JSON.stringify(archive)},
+			});
+			await restoreArchive.restoreStagedArchive(
+				{ databaseName: name, databaseDir, stagingId: basename(stagingDir), acceptUnverifiedBlobs: false },
+				async (staged) => {
+					const lock = acquireRestoreLock(databaseDir);
+					try {
+						writeRestoreReceipt(lock, {
+							...newRestoreReceipt({
+								route: 'offline',
+								state: 'applying',
+								database: name,
+								database_path: databaseDir,
+								source_database: name,
+								backup_dir: backupDirForDatabase(name),
+								source_kind: 'staged_tree',
+								staging_dir: staged.stagingDir,
+								restored_from: staged.restoredFrom,
+								archive_sha256: staged.archiveSha256,
+								options: { accept_unverified_blobs: false, accept_incompatible_backup: false },
+							}),
+							attempts: 1,
+						});
+					} finally {
+						releaseRestoreLock(lock);
+					}
+				}
+			);
+			report({ stagingDir });
+		`);
+	}
+
+	/** `harper restore_backup resume=true` with Harper stopped, paused once it has read the receipt until the gate file exists. */
+	function startOfflineResume(paused) {
+		return install.run(`
+			const fs = require('node:fs');
+			const receipt = require(paths.restoreReceipt).restoreReceiptPath(
+				require(paths.databases).resolveDatabasePath(${JSON.stringify(NAME)})
+			);
+			const readFileSync = fs.readFileSync;
+			let read = false;
+			fs.readFileSync = function (path, ...rest) {
+				const content = readFileSync.call(this, path, ...rest);
+				if (!read && path === receipt) {
+					read = true;
+					fs.writeFileSync(${JSON.stringify(paused)}, '');
+					const sleeper = new Int32Array(new SharedArrayBuffer(4));
+					while (!fs.existsSync(${JSON.stringify(gate)})) Atomics.wait(sleeper, 0, 0, 20);
+				}
+				return content;
+			};
+			require('node:module').syncBuiltinESMExports();
+			try {
+				const result = await require(${JSON.stringify(modules.restoreArchive)}).resumeArchiveRestoreOffline(
+					${JSON.stringify(NAME)}
+				);
+				report({ result });
+			} catch (error) {
+				report({ error: error.message, statusCode: error.statusCode });
+			}
+		`);
+	}
+
 	function startHarper() {
 		return install.runToReport(`
 			const refusal = require(${JSON.stringify(modules.offlineRestoreLock)}).holdServerAdmission();
 			if (refusal === undefined) {
+				await require(${JSON.stringify(modules.restorePublication)}).finishCommittedRestoresBeforeStartup();
 				await require(${JSON.stringify(modules.archiveExtractionLock)}).releaseStaleExtractionLock();
 				require(${JSON.stringify(modules.archiveStaging)}).sweepStagingAtStartup();
 			}
@@ -193,6 +274,29 @@ describeUnlessLmdb('offline archive restore and Harper startup', function () {
 		assert.strictEqual(extractionOwner(), undefined);
 		for (const area of owner.areas) assert.strictEqual(existsSync(area), false, area);
 		assert.deepStrictEqual(offlineRestoreRecords(), []);
+	});
+
+	// #5615: startup withdraws a claim no marker backs, and sweeps its staging, unless the resume holds it off
+	it('refuses to start while a resume=true runs, leaving the resume its claim and staging', async function () {
+		const { stagingDir } = await claimThenDie();
+		const paused = join(install.root, 'resume-paused');
+		restoring = startOfflineResume(paused);
+		await waitFor(() => existsSync(paused), { timeout: 30000 });
+
+		const { refusal } = await startHarper();
+
+		assert.match(refusal, new RegExp(`offline restore_backup of database '${NAME}'`));
+		assert.ok(existsSync(stagingDir), 'the staging survives the refused start');
+		writeFileSync(gate, '');
+		const { report } = await restoring;
+		restoring = undefined;
+		if (PUBLISHES) {
+			assert.strictEqual(report.error, undefined, report.error);
+			assert.strictEqual(report.result.restored_from, archive);
+			assert.deepStrictEqual(await readAlpha(), { alpha: { n: 1 }, afterArchive: null });
+		}
+		assert.deepStrictEqual(offlineRestoreRecords(), []);
+		assert.strictEqual((await startHarper()).refusal, null);
 	});
 
 	it('refuses an offline restore while a Harper process holds the instance', async function () {

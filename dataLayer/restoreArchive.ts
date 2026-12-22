@@ -475,32 +475,38 @@ async function restoreArchiveFileOffline(
 export async function resumeArchiveRestoreOffline(databaseName: string) {
 	validateDatabaseName(databaseName);
 	const databaseDir = resolveDatabasePath(databaseName);
-	const read = readRestoreReceipt(databaseDir);
-	const receipt = read.kind === 'valid' ? read.receipt : undefined;
-	if (!receipt || !interruptedArchiveRestoreReceipt(receipt)) {
-		throw new ClientError(`Database '${databaseName}' has no interrupted archive restore to resume`, 404);
+	// a Harper starting before the claim is retaken would withdraw it, staging and all, when no marker backs it
+	const release = holdOfflineArchiveRestore(databaseName);
+	try {
+		const read = readRestoreReceipt(databaseDir);
+		const receipt = read.kind === 'valid' ? read.receipt : undefined;
+		if (!receipt || !interruptedArchiveRestoreReceipt(receipt)) {
+			throw new ClientError(`Database '${databaseName}' has no interrupted archive restore to resume`, 404);
+		}
+		return await publishRestore({
+			route: 'offline',
+			sourceDatabase: receipt.source_database,
+			targetDatabase: databaseName,
+			inPlace: true,
+			backupDir: receipt.backup_dir,
+			databaseDir,
+			blobRoots: getBlobPathsForDatabaseName(databaseName),
+			allowEngineOnly: false,
+			acceptIncompatible: receipt.options.accept_incompatible_backup === true,
+			acceptUnverifiedBlobs: receipt.options.accept_unverified_blobs === true,
+			immutableSource: false,
+			checkPeers: databaseName === 'system' ? 'routes' : true,
+			probeEngineLock: true,
+			staged: {
+				stagingDir: receipt.staging_dir!,
+				restoredFrom: receipt.restored_from ?? 'archive',
+				archiveSha256: receipt.archive_sha256 ?? '',
+				resume: true,
+			},
+		});
+	} finally {
+		release();
 	}
-	return publishRestore({
-		route: 'offline',
-		sourceDatabase: receipt.source_database,
-		targetDatabase: databaseName,
-		inPlace: true,
-		backupDir: receipt.backup_dir,
-		databaseDir,
-		blobRoots: getBlobPathsForDatabaseName(databaseName),
-		allowEngineOnly: false,
-		acceptIncompatible: receipt.options.accept_incompatible_backup === true,
-		acceptUnverifiedBlobs: receipt.options.accept_unverified_blobs === true,
-		immutableSource: false,
-		checkPeers: databaseName === 'system' ? 'routes' : true,
-		probeEngineLock: true,
-		staged: {
-			stagingDir: receipt.staging_dir!,
-			restoredFrom: receipt.restored_from ?? 'archive',
-			archiveSha256: receipt.archive_sha256 ?? '',
-			resume: true,
-		},
-	});
 }
 
 /** The destination is reserved by a restore that did not finish, so nothing else can create the database. */
