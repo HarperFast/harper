@@ -70,6 +70,7 @@ type StorageInfo = {
 	filePath?: string;
 	recordId?: number;
 	recordStore?: unknown;
+	recordKey?: string;
 	contentBuffer?: Buffer;
 	source?: Readable;
 	compress?: boolean;
@@ -158,11 +159,12 @@ export function isBlobReceiveInFlight(fileId: string | null | undefined, store: 
 	}
 	return true;
 }
-/** A composite or binary primary key decodes to a fresh object per read, so equal keys of a table compare by their stored bytes. */
-function isSameRecordId(a: unknown, b: unknown): boolean {
-	if (a === b) return true;
-	if (typeof a !== 'object' || typeof b !== 'object' || a === null || b === null) return false;
-	return toBufferKey(a as any).equals(toBufferKey(b as any));
+/**
+ * A composite or binary primary key decodes to a fresh object per read, so equal keys of a table compare by their
+ * stored bytes, taken when the blob is bound since a caller can mutate its key afterwards.
+ */
+function objectKeyBytes(id: unknown): string | undefined {
+	return typeof id === 'object' && id !== null ? toBufferKey(id as any).toString('latin1') : undefined;
 }
 let currentBlobCallback: (blob: Blob) => Blob | void;
 export const Blob = global.Blob || polyfillBlob(); // use the global Blob class if it exists (it doesn't on Node v16)
@@ -3547,11 +3549,14 @@ addExtension({
 		let storageInfo = storageInfoForBlob.get(blob);
 		if (encodeForStorageForRecordId !== undefined) {
 			blobsWereEncoded = true;
-			const boundId = storageInfo?.recordId;
 			if (
-				boundId !== undefined &&
-				boundId !== encodeForStorageForRecordId &&
-				!(storageInfo.recordStore === currentRecordStore && isSameRecordId(boundId, encodeForStorageForRecordId))
+				storageInfo?.recordId !== undefined &&
+				storageInfo.recordId !== encodeForStorageForRecordId &&
+				!(
+					storageInfo.recordStore === currentRecordStore &&
+					storageInfo.recordKey !== undefined &&
+					storageInfo.recordKey === objectKeyBytes(encodeForStorageForRecordId)
+				)
 			) {
 				throw new Error('Cannot use the same blob in two different records');
 			}
@@ -3586,6 +3591,7 @@ addExtension({
 			}
 			storageInfo.recordId = encodeForStorageForRecordId;
 			storageInfo.recordStore = currentRecordStore;
+			storageInfo.recordKey = objectKeyBytes(encodeForStorageForRecordId);
 			// Per-node hint only — a replication sender uses it to skip the header sniff for the
 			// uncompressed majority, but always confirms against the local file header before sending
 			// raw: a relayed record (or an in-place repair) can outlive the storage form recorded here.

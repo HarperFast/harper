@@ -10577,9 +10577,8 @@ export function replicateOverWS(
 						);
 
 						if (skippedBlobIds.has(streamKey)) {
-							// Every record referencing these bytes was skipped as an identity tie, so nothing will
-							// attach a consumer. Drop the chunk rather than let it open (or feed) a reader-less
-							// stream holding the whole blob until the timeout sweep.
+							// The record that announced these bytes was skipped as an identity tie. Drop the chunk rather
+							// than let it open (or feed) a reader-less stream holding the whole blob until the sweep.
 							dropDiscardedChunk(
 								streamKey,
 								fileId,

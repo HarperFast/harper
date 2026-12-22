@@ -3049,6 +3049,16 @@ describe('Blob record ownership by key value (#5261)', () => {
 			/same blob in two different records/
 		);
 	});
+	it('refuses one blob under the key its caller mutated the saved key into', async () => {
+		const blob = await createBlob(randomBytes(20000));
+		const id = ['d', 1];
+		await CompositeBlobTest.put({ id, blob });
+		id[1] = 2;
+		await assert.rejects(
+			async () => CompositeBlobTest.put({ id: ['d', 2], blob }),
+			/same blob in two different records/
+		);
+	});
 	for (const [where, database] of [
 		['another table', 'test'],
 		['another database', 'blobOwnership'],
