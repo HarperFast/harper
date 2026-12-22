@@ -1,16 +1,7 @@
 /**
- * Integration test: a node that restarts after an outage gets its new writes to its peers within about a second,
- * not when each peer's own redial backoff happens to fire (harper#5382).
- *
- * A node's writes reach a peer only over the socket the peer dials. While the node is down, every failed dial
- * escalates the peer's `scheduleReconnect` backoff (500 ms floor, ceiling doubling to 30 s, full jitter), so after an
- * outage of tens of seconds the peer's armed retry can be up to 30 s away when the node comes back, and every write
- * the node acknowledges in that window exists on it alone. The restarted node dials its peers at startup, so each
- * peer now treats that inbound arrival as proof the node is up and pulls its own armed retry forward.
- *
- * Without the nudge the delay is the remainder of a uniform draw under an escalated ceiling, so a run could pass by
- * luck. A pins its jitter draw near the top (HARPER_TEST_RECONNECT_RANDOM), so without the nudge its retry to B is
- * about 12 s away when B comes back, while the nudge's own draw stays at about 1 s.
+ * A node back from an outage gets its new writes to its peer within seconds, not when the peer's escalated redial
+ * backoff fires (harper#5382; DESIGN.md "A restarted node's own sockets"). A's jitter draw is pinned near the top so
+ * that, without the nudge, its retry to B is reliably far off.
  */
 import { suite, test, before, after } from 'node:test';
 import assert from 'node:assert';
@@ -33,8 +24,7 @@ process.env.HARPER_INTEGRATION_TEST_INSTALL_SCRIPT = join(
 // With A's draw pinned at 0.95, its retries to B fire about 0.5, 1.5, 3.4, 7.2, 14.9 and 30.1 s after B goes down.
 // B is back about 3 s after a 15 s outage, so without the nudge A's next retry is ~12 s off.
 const OUTAGE_MS = 15_000;
-// Below the 30.1 s retry: A's backoff starts when B's socket closes, which can be before killHarper resolves.
-const UNNUDGED_RETRY_MS = 29_000;
+const UNNUDGED_RETRY_MS = 30_000;
 // The nudged retry fires 0.5-1 s after the restarted node dials in; the rest is the handshake and the poll.
 const ARRIVAL_BOUND_MS = 5_000;
 const TABLE = 'peer_arrival_redial';
@@ -108,8 +98,8 @@ suite('a restarted node does not wait out its peers’ redial backoff', { timeou
 
 	test('writes on the restarted node reach its peer within seconds of its start', async (t) => {
 		const { nodeB } = ctx;
-		await killHarper({ harper: nodeB });
 		const killedAt = Date.now();
+		await killHarper({ harper: nodeB });
 		await delay(OUTAGE_MS);
 
 		const relaunchB = { name: ctx.name, harper: { dataRootDir: nodeB.dataRootDir, hostname: nodeB.hostname } };

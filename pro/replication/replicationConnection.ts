@@ -6047,8 +6047,8 @@ export class NodeReplicationConnection extends EventEmitter implements PrivatePa
 			held: holdMs > 0 || floorMs > 0,
 		};
 	}
-	// The peer just connected in, so it is up (harper#5382). At most once per backoff ceiling: two peers whose legs
-	// both fail after identifying would otherwise nudge each other on every attempt. See DESIGN.md.
+	// The peer just connected in, so it is up (harper#5382). Without progress, at most once per backoff ceiling: two
+	// peers whose legs both fail after identifying would otherwise nudge each other on every attempt. See DESIGN.md.
 	nudgeReconnect(): boolean {
 		const pending = this.pendingReconnect;
 		if (!pending || pending.held || this.intentionallyUnsubscribed || this.isFinished) return false;
@@ -6151,6 +6151,7 @@ export class NodeReplicationConnection extends EventEmitter implements PrivatePa
 		this.quietSessionTimer.unref?.();
 	}
 	resetRetryBackoff() {
+		this.lastNudgeAt = -Infinity;
 		if (this.retries !== 0 || this.retryBackoff?.attempts) {
 			this.retries = 0;
 			this.retryBackoff?.reset();
