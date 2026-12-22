@@ -4,7 +4,7 @@ type ShortTtlMedia @table(expiration: 2, eviction: 1) @export {
 	payload: Blob
 }
 
-type LongTtlMedia @table(expiration: 600, eviction: 60) @export {
+type LongTtlMedia @table(expiration: 600, eviction: 600) @export {
 	id: String @primaryKey
 	label: String @indexed
 	payload: Blob

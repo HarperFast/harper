@@ -357,6 +357,8 @@ for (const engine of ['rocksdb', 'lmdb']) {
 
 			const dataRootDirPrefix = join(parentTmp, 'harper-integration-test-');
 			const [dataRootDirA, dataRootDirB] = await Promise.all([mkdtemp(dataRootDirPrefix), mkdtemp(dataRootDirPrefix)]);
+			nodeCtxA = { name: ctx.name, harper: { hostname: hostnameA, dataRootDir: dataRootDirA } };
+			nodeCtxB = { name: ctx.name, harper: { hostname: hostnameB, dataRootDir: dataRootDirB } };
 			await Promise.all([
 				cp(FIXTURE_DIR, join(dataRootDirA, 'components', 'expiration-replication'), {
 					recursive: true,
@@ -367,9 +369,6 @@ for (const engine of ['rocksdb', 'lmdb']) {
 					dereference: true,
 				}),
 			]);
-
-			nodeCtxA = { name: ctx.name, harper: { hostname: hostnameA, dataRootDir: dataRootDirA } };
-			nodeCtxB = { name: ctx.name, harper: { hostname: hostnameB, dataRootDir: dataRootDirB } };
 
 			await Promise.all([
 				startHarper(nodeCtxA, { config: configA, env: envA }),
@@ -581,11 +580,6 @@ for (const engine of ['rocksdb', 'lmdb']) {
 				'the subscribers on Node B to connect before the join'
 			);
 			for (const connection of preJoinSse ?? []) strictEqual(connection.statusCode, 200, 'SSE must connect 200');
-			deepStrictEqual(
-				[...sseLong.errors, ...ssePlain.errors],
-				[],
-				'the SSE subscriptions must be accepted before the join'
-			);
 			await delay(250);
 
 			const tokenResp = await sendOperation(nodeA, {
@@ -594,6 +588,11 @@ for (const engine of ['rocksdb', 'lmdb']) {
 				password: nodeA.admin.password,
 			});
 			ok(tokenResp?.operation_token, 'Node A must issue an operation_token');
+			deepStrictEqual(
+				[...sseLong.errors, ...ssePlain.errors],
+				[],
+				'the SSE subscriptions must be accepted before the join'
+			);
 
 			await sendOperation(nodeB, {
 				operation: 'add_node',
@@ -790,8 +789,10 @@ for (const engine of ['rocksdb', 'lmdb']) {
 			const freshSsePlain = openSseSubscriber(nodeB, '/PlainExpiryAsset/');
 			const freshWsPlain = openWsSubscriber(nodeB, '/PlainExpiryAsset/');
 			try {
-				await freshWsPlain.connected;
-				const freshSseConn = await freshSsePlain.connected;
+				const [freshSseConn] = await withDeadline(
+					Promise.all([freshSsePlain.connected, freshWsPlain.connected]),
+					'the fresh subscribers on Node B to connect'
+				);
 				strictEqual(freshSseConn.statusCode, 200);
 				await waitForCondition(
 					() => freshSsePlain.model.has('plain-future') && freshWsPlain.model.has('plain-future'),
@@ -813,16 +814,11 @@ for (const engine of ['rocksdb', 'lmdb']) {
 			}
 			// On RocksDB, pre-copy subscribers receive copy rows via emitCopyReloadMarkers -> reload scan
 			if (engine === 'rocksdb') {
-				strictEqual(
-					ssePlain.model.has('plain-future'),
-					true,
-					'Control: live pre-copy SSE ClientModel on RocksDB Node B must receive non-expired plain-future'
-				);
-				strictEqual(
-					wsPlain.model.has('plain-future'),
-					true,
-					'Control: live pre-copy WebSocket ClientModel on RocksDB Node B must receive non-expired plain-future'
-				);
+				await waitForCondition(() => ssePlain.model.has('plain-future') && wsPlain.model.has('plain-future'), {
+					timeoutMs: 10_000,
+					pollMs: 100,
+					description: 'the PlainExpiryAsset reload on the pre-copy subscribers',
+				});
 				strictEqual(
 					ssePlain.model.has('plain-expired'),
 					false,
@@ -853,8 +849,10 @@ for (const engine of ['rocksdb', 'lmdb']) {
 			const freshSseLong = openSseSubscriber(nodeB, '/LongTtlMedia/');
 			const freshWsLong = openWsSubscriber(nodeB, '/LongTtlMedia/');
 			try {
-				await freshWsLong.connected;
-				const freshSseConn = await freshSseLong.connected;
+				const [freshSseConn] = await withDeadline(
+					Promise.all([freshSseLong.connected, freshWsLong.connected]),
+					'the fresh subscribers on Node B to connect'
+				);
 				strictEqual(freshSseConn.statusCode, 200);
 				await waitForCondition(
 					() => freshSseLong.model.has('long-midcopy-new') && freshWsLong.model.has('long-midcopy-new'),
@@ -876,15 +874,10 @@ for (const engine of ['rocksdb', 'lmdb']) {
 			}
 			// On RocksDB, pre-copy subscribers receive copy rows via emitCopyReloadMarkers -> reload scan
 			if (engine === 'rocksdb') {
-				strictEqual(
-					sseLong.model.has('long-midcopy-new'),
-					true,
-					'Control: live pre-copy SSE ClientModel on RocksDB Node B must receive non-expired long-midcopy-new'
-				);
-				strictEqual(
-					wsLong.model.has('long-midcopy-new'),
-					true,
-					'Control: live pre-copy WebSocket ClientModel on RocksDB Node B must receive non-expired long-midcopy-new'
+				// Written before the join and sorted after long-expired, so only a reload that passed that key delivers it
+				await waitForCondition(
+					() => sseLong.model.has('long-immortal-copy') && wsLong.model.has('long-immortal-copy'),
+					{ timeoutMs: 10_000, pollMs: 100, description: 'the LongTtlMedia reload on the pre-copy subscribers' }
 				);
 				strictEqual(
 					sseLong.model.has('long-expired'),
@@ -963,6 +956,9 @@ for (const engine of ['rocksdb', 'lmdb']) {
 		});
 
 		test('T5: expiresAt -1 on @table(expiration) has no expiry on the peer after live replication', async () => {
+			// short-live-default lives about 3 s, so a poll of the store could miss it
+			const wsShort = openWsSubscriber(nodeB, '/ShortTtlMedia/');
+			await withDeadline(wsShort.connected, 'the ShortTtlMedia subscriber on Node B to connect');
 			await writeRec(nodeA.httpURL, {
 				table: 'ShortTtlMedia',
 				id: 'short-immortal-live',
@@ -997,11 +993,11 @@ for (const engine of ['rocksdb', 'lmdb']) {
 				async (signal) => {
 					const a = await inspectRec(nodeB.httpURL, 'ShortTtlMedia', 'short-immortal-live', 1, signal);
 					const b = await inspectRec(nodeB.httpURL, 'LongTtlMedia', 'long-immortal-live', 1, signal);
-					const c = await inspectRec(nodeB.httpURL, 'ShortTtlMedia', 'short-live-default', 0, signal);
-					return a.present && b.present && c.present;
+					const c = wsShort.events.some((e) => (e.id ?? e.value?.id) === 'short-live-default');
+					return a.present && b.present && c;
 				},
 				{ timeoutMs: 15_000, pollMs: 200, description: `Live replication of immortal & control records (${engine})` }
-			);
+			).finally(() => wsShort.close());
 
 			await waitForCondition(
 				async (signal) => {
