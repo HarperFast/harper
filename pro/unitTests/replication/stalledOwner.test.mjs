@@ -345,20 +345,24 @@ describe('silence tracking across a tick-clock jump and a main-thread stall', ()
 
 	it('relocates on schedule when the wall clock steps back an hour after the owner last reported', () => {
 		const realDateNow = Date.now;
+		const realPerformanceNow = performance.now;
 		const tracking = createSilenceTracker();
-		const at = NOW; // a monotonic reading; nothing on this path reads Date.now
+		// Monotonic readings near the wall clock, so an age read off the stepped-back Date.now is an hour negative.
+		const at = realDateNow();
 		const stalled = worker(1, at - WORKER_SILENCE_THRESHOLD_MS);
 		const healthy = worker(2, at - 500);
 		try {
+			performance.now = () => at;
 			Date.now = () => realDateNow() - 3_600_000;
-			assert.ok(isWorkerSilent(stalled, at), 'a backward wall-clock step leaves the report age intact');
-			assert.ok(!isWorkerSilent(healthy, at));
+			assert.ok(isWorkerSilent(stalled), 'a backward wall-clock step leaves the report age intact');
+			assert.ok(!isWorkerSilent(healthy));
 			tracking.update([stalled, healthy], at, true);
 			healthy.resources.receivedAtMonotonic = at + INTERVAL - 500;
 			tracking.update([stalled, healthy], at + INTERVAL, true);
 			assert.deepStrictEqual(tracking.confirmed(), [stalled], 'confirmed on the second tick, not an hour later');
 		} finally {
 			Date.now = realDateNow;
+			performance.now = realPerformanceNow;
 		}
 	});
 });

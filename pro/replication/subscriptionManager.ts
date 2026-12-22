@@ -396,7 +396,7 @@ export function pickWorkerToRecycle(args: {
  * reconcile's confirmed non-yielding set (harper#4923). The session-holder reader runs this for every
  * forwarded record-lock RPC, so the result is kept until one of its inputs changes: worker membership (so an
  * exited worker is never a target), the active pools, or the confirmed set, which the tracker replaces rather
- * than mutates. A hit scans and allocates nothing. Callers must not mutate the returned array.
+ * than mutates. Callers must not mutate the returned array.
  */
 export function createPlacementPool(
 	inputs: {

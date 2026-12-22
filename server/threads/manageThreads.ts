@@ -2999,7 +2999,6 @@ function sinceLastWorkerReport(worker?: any, now = performance.now()): number | 
 	return since > 0 ? now - since : undefined;
 }
 
-/** Changes whenever `workers` gains or loses a member (see workerMembershipChanges). */
 function workerMembershipGeneration(): number {
 	return workerMembershipChanges;
 }
