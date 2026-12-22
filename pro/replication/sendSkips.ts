@@ -70,11 +70,21 @@ export function subscribesThisNode(
 ): boolean {
 	if (!ownName || names.includes(ownName)) return true;
 	if (names.length === 0) return false;
-	const ownUrls = [urlOf(ownName), ownConfiguredUrl].filter(Boolean);
+	const ownHosts = [urlOf(ownName), ownConfiguredUrl].map(hostOf).filter(Boolean);
 	return names.every((name) => {
 		const url = urlOf(name);
-		return !url || ownUrls.includes(url);
+		return !url || ownHosts.includes(hostOf(url));
 	});
+}
+
+// compared by host and port, so a scheme or path spelled differently does not make a stale name read as a relay
+function hostOf(url: string | undefined): string | undefined {
+	if (!url) return;
+	try {
+		return new URL(url).host;
+	} catch {
+		return url;
+	}
 }
 
 /** An outbound session dialed under one node's name to subscribe to another's data: a failover proxy. */

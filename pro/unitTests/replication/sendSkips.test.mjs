@@ -93,6 +93,8 @@ describe('send-side skips (harper#4819)', function () {
 			const onlyStale = (name) => (name === 'stale' ? 'wss://self:9933' : undefined);
 			assert.equal(subscribesThisNode(['stale'], 'self', onlyStale, 'wss://self:9933'), true);
 			assert.equal(subscribesThisNode(['stale'], 'self', onlyStale, 'wss://elsewhere:9933'), false);
+			// the same host spelled with another scheme or a trailing path is still this node
+			assert.equal(subscribesThisNode(['stale'], 'self', onlyStale, 'https://self:9933/'), true);
 		});
 
 		it('tells a failover proxy session from a direct one', () => {
@@ -185,7 +187,6 @@ describe('send-side skips (harper#4819)', function () {
 			return ids;
 		}
 
-		// `excluded` undefined sends a request without an exclusion list, as a peer that only lists origins does
 		// The resume cursor a subscriber persists from this socket: the highest key of a sequence update, whether sent
 		// on its own (SEQUENCE_ID_UPDATE) or at the end of a record frame (REMOTE_SEQUENCE_UPDATE).
 		function resumeCursor(socket) {
@@ -207,6 +208,7 @@ describe('send-side skips (harper#4819)', function () {
 			return cursor;
 		}
 
+		// `excluded` undefined sends a request without an exclusion list, as a peer that only lists origins does
 		async function subscribe(excluded, startTime = floorStart, subscribedName = staleName) {
 			const socket = new Socket();
 			sockets.push(socket);

@@ -10996,14 +10996,16 @@ export function replicateOverWS(
 						let walkedSequenceId = 0;
 						let ownSendNodeId: number | undefined;
 						let ownOriginSkipsSinceWarn = 0;
-						let ownOriginWarnHeld = false;
+						let ownOriginWarnHeld: ReturnType<typeof setTimeout> | undefined;
 						// Every skip still advances the peer's cursor, so a write made here that this subscription does not cover
 						// is gone for that peer unless someone sees this: warn at the first skip, then at most once a minute.
 						const warnOwnOriginSkip = () => {
 							ownOriginSkipsSinceWarn++;
 							if (ownOriginWarnHeld) return;
-							ownOriginWarnHeld = true;
-							setTimeout(() => (ownOriginWarnHeld = false), OWN_ORIGIN_SKIP_WARN_INTERVAL).unref();
+							ownOriginWarnHeld = setTimeout(
+								() => (ownOriginWarnHeld = undefined),
+								OWN_ORIGIN_SKIP_WARN_INTERVAL
+							).unref();
 							logger.warn?.(
 								connectionId,
 								`Skipped ${ownOriginSkipsSinceWarn} write(s) made on this node (${getThisNodeName()}) for ${remoteNodeName} on ${databaseName}: its subscription does not cover this node's origin, and its resume cursor still advances past them. A node renamed since the peer last saw it causes this; the peer subscribed to`,
@@ -11476,6 +11478,7 @@ export function replicateOverWS(
 						auditSubscription.once('close', () => {
 							closed = true;
 							clearTimeout(skippedMessageSequenceUpdateTimer);
+							clearTimeout(ownOriginWarnHeld);
 							subscriptionResidencySender?.close();
 							subscriptionToHdbNodes?.end();
 							wakeSender?.(); // an idle sender settles now rather than at the next transaction
@@ -12914,6 +12917,8 @@ export function replicateOverWS(
 											if (currentTransaction.txnLogKey) dropTransactionCutByCorruptFrame();
 											boundaryLogName = undefined;
 											auditLogIterable = undefined;
+											// the dropped range held the evidence that silenced the skip timer; walk again before reporting
+											walkedSequenceId = 0;
 											stopMarkers();
 											withdrawRouteWhole();
 											if (originFloors?.size) {
