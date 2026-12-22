@@ -2187,6 +2187,7 @@ export async function startOnMainThread(options) {
 				// Its hosted proxies would keep relaying through a peer this node dropped. Only a peer that stopped
 				// relaying hands them on; this node no longer replicating the database moves nothing.
 				const keepsRelaying = Boolean(selfNodeRow?.replicates) && Boolean(databases[databaseName]);
+				retireProxiesOf(node.name, databaseName);
 				if (existingEntry) {
 					existingEntry.unsubscribed = true;
 					moveHostedProxies(existingEntry, databaseName, node.name, keepsRelaying);
@@ -2483,11 +2484,13 @@ export async function startOnMainThread(options) {
 			}
 		}
 	}
-	// A removed peer is no failover origin any more: retire every proxy that relays it.
-	function retireProxiesOf(name: string) {
+	// A removed peer, or one this node unsubscribed from for `onlyDatabase`, is no failover origin any more there:
+	// retire every proxy that relays it.
+	function retireProxiesOf(name: string, onlyDatabase?: string) {
 		const liveWorkers = replicationWorkers();
 		for (const dbReplicationWorkers of connectionReplicationMap.values()) {
 			for (const [database, entry] of dbReplicationWorkers) {
+				if (onlyDatabase !== undefined && database !== onlyDatabase) continue;
 				const nodes = entry.nodes;
 				if (!nodes || nodes.length < 2 || !nodes.slice(1).some((node) => node?.name === name)) continue;
 				for (const node of nodes.slice(1)) if (node?.name === name) retireProxy(database, entry.url, node, liveWorkers);
