@@ -56,9 +56,14 @@ const {
 	restoreStagedArchive,
 	stageArchive,
 } = require('#src/dataLayer/restoreArchive');
-const { acquireExtractionLock, extractionLockPath } = require('#src/dataLayer/archiveExtractionLock');
+const {
+	acquireExtractionLock,
+	extractionLockPath,
+	releaseExtractionOfExitedThread,
+} = require('#src/dataLayer/archiveExtractionLock');
 const {
 	mintStagingId,
+	stagingDirFor,
 	QUOTA_REPORT_LAG_MS,
 	readStagedRecord,
 	removeStagingArea,
@@ -73,7 +78,6 @@ const { CONFIG_PARAMS } = require('#src/utility/hdbTerms');
 const {
 	RESTORE_META_DIR,
 	acquireRestoreLock,
-	markRestoreDestructive,
 	releaseRestoreLock,
 	restoreMarkerPresent,
 	restoringMarkerPath,
@@ -86,8 +90,19 @@ const {
 	writeRestoreReceipt,
 } = require('#src/dataLayer/restoreReceipt');
 const { recoverRestoresAtStartup, resetStartupRecoveryForTesting } = require('#src/dataLayer/restorePublication');
+const { getDatabaseGeneration } = require('#src/resources/auditStore');
 const { DeferredJobCompletion } = require('#src/server/jobs/deferredJobCompletion');
-const { reconcileInterruptedJobs, settleAbandonedJob } = require('#src/server/jobs/jobOwnership');
+const {
+	JOB_OWNER_INSTANCE_ID,
+	forgetJobWorker,
+	markJobWorkerStarted,
+	reconcileInterruptedJobs,
+	recordJobStaging,
+	settleAbandonedJob,
+	takeJobWithdrawal,
+	withdrawUnstartedJob,
+} = require('#src/server/jobs/jobOwnership');
+const { startRequestedJob } = require('#src/server/jobs/jobRunner');
 const restoreChildRunnerModule = require('#js/dataLayer/restoreChildRunner');
 const archiveStagingModule = require('#js/dataLayer/archiveStaging');
 const { waitFor } = require('../waitFor.js');
@@ -216,16 +231,19 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 
 	/**
 	 * A database with an index and a file-backed blob, archived with get_backup, then changed so the live
-	 * state differs from the archive in every record.
+	 * state differs from the archive in every record. `flushed: false` archives it as a serving database
+	 * has it, with the records in its transaction logs alone.
 	 */
-	async function seededDatabase({ gzip = true } = {}) {
+	async function seededDatabase({ gzip = true, flushed = true } = {}) {
 		const name = `restore_archive_${process.pid}_${++sequence}`;
 		databases.push(name);
 		const Items = table(definition(name));
 		await putWithBlob(Items, 'a', 'archived', randomBytes(BLOB_BYTES));
 		await Items.put({ id: 'only-in-archive', label: 'archived' });
-		await Items.primaryStore.rootStore.flush();
-		await Items.indices.label.flush?.();
+		if (flushed) {
+			await Items.primaryStore.rootStore.flush();
+			await Items.indices.label.flush?.();
+		}
 		const archived = await snapshot(Items);
 		const archive = await archiveOf(Items, name, { gzip });
 		await putWithBlob(Items, 'a', 'live', randomBytes(BLOB_BYTES));
@@ -322,6 +340,37 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 		out.finalize();
 		await packed;
 		return gzipSync(Buffer.concat(chunks));
+	}
+
+	/** The archive with a pax-named blob file added before README.md, and where that file's zeros end: a cut there reads as a trailer. */
+	async function withLongNamedEntry(archive) {
+		const marker = 'long-named entry';
+		const out = tarStream.pack();
+		const chunks = [];
+		out.on('data', (chunk) => chunks.push(chunk));
+		const packed = new Promise((resolve, reject) => {
+			out.on('end', resolve);
+			out.on('error', reject);
+		});
+		const body = Buffer.concat([Buffer.from(marker), Buffer.alloc(4096)]);
+		const entries = tarStream.extract();
+		entries.on('entry', (header, stream, next) => {
+			if (header.name === 'README.md') {
+				out.entry({ name: `blobs/0/${'n'.repeat(150)}`, size: body.length }, body, (error) => {
+					if (error) return next(error);
+					stream.pipe(out.entry(header, next));
+				});
+			} else stream.pipe(out.entry(header, next));
+		});
+		await new Promise((resolve, reject) => {
+			entries.on('finish', resolve);
+			entries.on('error', reject);
+			entries.end(archive);
+		});
+		out.finalize();
+		await packed;
+		const rewritten = Buffer.concat(chunks);
+		return { archive: rewritten, cut: rewritten.indexOf(marker) + Math.ceil(body.length / 512) * 512 };
 	}
 
 	/** Moves an archive's time back past the quota report's lag, so a report stamped now measured it. */
@@ -434,6 +483,130 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 			);
 		});
 
+		/** The committed receipt's evidence, read when the restore publishes, before settling removes the receipt. */
+		async function committedEvidence(fixture, run) {
+			const signalling = require('#js/utility/signalling');
+			const signalSchemaChange = signalling.signalSchemaChange;
+			let evidence;
+			const restoreSignalling = replaceExport(signalling, 'signalSchemaChange', (message) => {
+				if (message?.restorePhase === 'reload' && readRestoreReceipt(fixture.dir).receipt?.state === 'committed') {
+					evidence = receiptOf(fixture.dir).evidence;
+				}
+				return signalSchemaChange(message);
+			});
+			try {
+				return { outcome: await run(), evidence };
+			} finally {
+				restoreSignalling();
+			}
+		}
+
+		function assertInstalledParts(evidence, record) {
+			assert.deepStrictEqual(
+				evidence.installed_parts,
+				record.parts.map((part) => ({
+					kind: part.kind,
+					...(part.index === undefined ? {} : { index: part.index }),
+					ino: String(statSync(part.destination, { bigint: true }).ino),
+				}))
+			);
+			for (const [i, part] of record.parts.entries()) assert.strictEqual(evidence.installed_parts[i].ino, part.ino);
+		}
+
+		it('commits a receipt naming every part it found installed after the swap, as the staged proof recorded it', async function () {
+			const fixture = await seededDatabase({ flushed: false });
+			let record;
+			const restoreRunner = replaceExport(
+				restoreChildRunnerModule,
+				'runRestoreChild',
+				async (command, args, options) => {
+					if (command === 'apply-and-prove') record = partsOf(args.stagingDir).record;
+					return runRestoreChild(command, args, options);
+				}
+			);
+			let committed;
+			try {
+				committed = await committedEvidence(fixture, () => uploadAndRun(fixture.name, fixture.archive));
+			} finally {
+				restoreRunner();
+			}
+
+			assert.ok(
+				record.parts.some((part) => part.kind === 'blobs'),
+				'precondition: the archive carries a blob root'
+			);
+			assertInstalledParts(committed.evidence, record);
+			assert.deepStrictEqual(await snapshot(loadedItems(fixture.name)), fixture.archived);
+			assert.strictEqual(readRestoreReceipt(fixture.dir).kind, 'absent');
+		});
+
+		it('does not commit a swap that left a blob root on the previous generation, and resume finishes it', async function () {
+			const fixture = await seededDatabase({ flushed: false });
+			const injected = join(scratch, `${fixture.name}.skipped`);
+			const savedExecArgv = process.execArgv;
+			process.env.HARPER_SKIP_BLOB_ROOT_FILE = injected;
+			process.execArgv = [...savedExecArgv, '--require', require.resolve('./fixtures/skipBlobRootRestoreChild.cjs')];
+			try {
+				await assert.rejects(
+					uploadAndRun(fixture.name, fixture.archive),
+					(error) =>
+						error.phase === 'prove' && /did not install blob root 0/.test(error.cause?.message ?? error.message)
+				);
+			} finally {
+				process.execArgv = savedExecArgv;
+				delete process.env.HARPER_SKIP_BLOB_ROOT_FILE;
+			}
+			assert.ok(existsSync(injected), 'the child ran the swap that skips blob root 0');
+			const receipt = receiptOf(fixture.dir);
+			assert.notStrictEqual(receipt.state, 'committed');
+			assert.strictEqual(restoreMarkerPresent(fixture.dir), true);
+			assert.strictEqual(loadedItems(fixture.name), undefined, 'the half-swapped database stays blocked');
+			const { record, engine, blobs } = partsOf(receipt.staging_dir);
+			assert.strictEqual(String(statSync(engine.destination, { bigint: true }).ino), engine.ino);
+			assert.ok(existsSync(blobs[0].staged), 'blob root 0 is still staged');
+			assert.ok(!existsSync(blobs[0].previous), 'and its previous generation was never moved aside');
+
+			const { outcome, evidence } = await committedEvidence(fixture, () =>
+				requestRestore(fixture.name, { resume: true })
+			);
+
+			assert.strictEqual(outcome.result.blob_integrity, 'verified');
+			assertInstalledParts(evidence, record);
+			assert.deepStrictEqual(await snapshot(loadedItems(fixture.name)), fixture.archived);
+			assert.strictEqual(readRestoreReceipt(fixture.dir).kind, 'absent');
+			assert.deepStrictEqual(stagingLeft(fixture.name), []);
+		});
+
+		it('begins the restored generation after every write the replaced one took, which a resume position could name', async function () {
+			const fixture = await seededDatabase();
+			let staged;
+			let lateWrite;
+			const restoreRunner = replaceExport(
+				restoreChildRunnerModule,
+				'runRestoreChild',
+				async (command, args, options) => {
+					const result = await runRestoreChild(command, args, options);
+					if (command === 'prove-staged') {
+						staged = result.generation;
+						const Items = table(definition(fixture.name));
+						await Items.put({ id: 'after-stamp', label: 'live' });
+						// the audit log key, which a portable SSE position carries
+						lateWrite = (await Items.getHistoryOfRecord('after-stamp')).at(-1).localTime;
+					}
+					return result;
+				}
+			);
+			try {
+				await uploadAndRun(fixture.name, fixture.archive);
+			} finally {
+				restoreRunner();
+			}
+			assert.ok(lateWrite > staged.epoch, `precondition: the write's log key ${lateWrite} follows the staged stamp`);
+			const restored = getDatabaseGeneration(loadedItems(fixture.name).auditStore);
+			assert.strictEqual(restored.id, staged.id, 'the generation the staged proof stamped');
+			assert.ok(restored.epoch > lateWrite, `epoch ${restored.epoch} must follow the write at ${lateWrite}`);
+		});
+
 		it('restores into a database that does not exist yet', async function () {
 			const fixture = await seededDatabase();
 			const name = `${fixture.name}_new`;
@@ -457,6 +630,30 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 			const fixture = await seededDatabase({ gzip: false });
 			assert.notDeepStrictEqual(fixture.archive.subarray(0, 2), Buffer.from([0x1f, 0x8b]), 'precondition: not gzipped');
 			const outcome = await uploadAndRun(fixture.name, fixture.archive);
+			assert.strictEqual(outcome.result.blob_integrity, 'verified');
+			assert.deepStrictEqual(await snapshot(loadedItems(fixture.name)), fixture.archived);
+			assert.deepStrictEqual(stagingLeft(fixture.name), []);
+		});
+
+		it('restores a plain tar with long-named entries whole, and refuses it cut between two entries after zeros', async function () {
+			// unflushed: the archived records are in its transaction logs alone
+			const fixture = await seededDatabase({ gzip: false, flushed: false });
+			const Items = getDatabases()[fixture.name].Items;
+			const { archive, cut } = await withLongNamedEntry(fixture.archive);
+			const truncated = archive.subarray(0, cut);
+			assert.ok(
+				truncated.subarray(-1024).every((byte) => byte === 0),
+				'precondition: the cut archive ends in zeros'
+			);
+			await assert.rejects(uploadAndRun(fixture.name, truncated), (error) => {
+				assert.strictEqual(error.statusCode, 400);
+				assert.match(error.message, /end-of-archive marker/);
+				return true;
+			});
+			await refusedUploadRemoved(fixture.name);
+			assert.deepStrictEqual(await snapshot(Items), fixture.live);
+			assert.strictEqual(readRestoreReceipt(fixture.dir).kind, 'absent');
+			const outcome = await uploadAndRun(fixture.name, archive);
 			assert.strictEqual(outcome.result.blob_integrity, 'verified');
 			assert.deepStrictEqual(await snapshot(loadedItems(fixture.name)), fixture.archived);
 			assert.deepStrictEqual(stagingLeft(fixture.name), []);
@@ -997,6 +1194,290 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 		});
 	});
 
+	describe('who owns what an upload extracted (harper#4438)', function () {
+		/** A job row this process owns, as `addJob` writes one; removed again by the returned function. */
+		async function ownedJob(fields) {
+			const id = randomUUID();
+			await jobTable().put({
+				id,
+				type: 'restore_backup',
+				status: JOB_STATUS_ENUM.IN_PROGRESS,
+				owner_instance: JOB_OWNER_INSTANCE_ID,
+				owner_pid: process.pid,
+				created_datetime: Date.now(),
+				...fields,
+			});
+			return { id, remove: () => jobTable().delete(id) };
+		}
+
+		function stage(fixture, options = {}) {
+			return stageArchive(Readable.from([fixture.archive]), {
+				databaseName: fixture.name,
+				databaseDir: fixture.dir,
+				blobRoots: getBlobPathsForDatabaseName(fixture.name),
+				acceptIncompatible: false,
+				allowEngineOnly: true,
+				restoredFrom: 'upload',
+				...options,
+			});
+		}
+
+		it('queues the job before releasing the extraction lock, so no instant leaves the area without an owner', async function () {
+			// unflushed: the archive's records are in its transaction logs alone, so the restore must replay them
+			const fixture = await engineOnlyDatabase();
+			const jobId = await seedJob();
+			let queued;
+			await restoreBackupFromUpload(
+				{
+					...SU,
+					operation: 'restore_backup',
+					database: fixture.name,
+					allow_engine_only: true,
+					payload: Readable.from([fixture.archive]),
+				},
+				async (json) => {
+					const lock = JSON.parse(readFileSync(extractionLockPath(), 'utf8'));
+					assert.strictEqual(lock.staging_id, json.staging_id, 'the extraction lock is still held');
+					await validateRestoreBackup(json);
+					queued = json;
+					return { message: `Starting job with id ${jobId}`, job_id: jobId };
+				}
+			);
+			assert.strictEqual(existsSync(extractionLockPath()), false, 'released once the job is queued');
+			const result = await asJob(jobId, () => restoreBackup(queued));
+			assert.strictEqual(result.restored_from, 'upload');
+			assert.deepStrictEqual(await snapshot(loadedItems(fixture.name)), fixture.archived);
+			assert.deepStrictEqual(stagingLeft(fixture.name), []);
+		});
+
+		it('refuses an archive while a restore of the database is queued or running, before reading it', async function () {
+			const fixture = await engineOnlyDatabase();
+			const { record } = await stage(fixture);
+			// named by another name of the same directory: its area is what identifies the database
+			const running = await ownedJob({
+				request: { operation: 'restore_backup', schema: `${fixture.name}_alias`, staging_id: record.staging_id },
+			});
+			try {
+				const payload = Readable.from([fixture.archive]);
+				await assert.rejects(
+					restoreBackupFromUpload({ ...SU, database: fixture.name, payload }, () => assert.fail('nothing is queued')),
+					(error) =>
+						error.statusCode === 409 && error.message.includes(`already queued or running as job ${running.id}`)
+				);
+				assert.strictEqual(payload.readableDidRead, false, 'not a byte of it was read');
+				await waitFor(
+					() =>
+						!existsSync(extractionLockPath()) &&
+						stagingLeft(fixture.name).every((area) => basename(area) === record.staging_id),
+					{ timeout: 30000, message: () => `left: ${JSON.stringify(stagingLeft(fixture.name))}` }
+				);
+			} finally {
+				await running.remove();
+				await removeStagingArea(stagedAreas(record));
+			}
+		});
+
+		it('refuses an archive under the extraction lock when a receipt appeared after the request was admitted', async function () {
+			const fixture = await engineOnlyDatabase();
+			const lock = acquireRestoreLock(fixture.dir);
+			try {
+				writeRestoreReceipt(
+					lock,
+					newRestoreReceipt({
+						route: 'online',
+						state: 'applying',
+						database: fixture.name,
+						database_path: fixture.dir,
+						source_database: fixture.name,
+						backup_dir: backupDirForDatabase(fixture.name),
+						source_kind: 'staged_tree',
+						staging_dir: stagingDirFor(fixture.dir, mintStagingId()),
+						job_id: randomUUID(),
+						options: { accept_unverified_blobs: false, accept_incompatible_backup: false },
+					})
+				);
+			} finally {
+				releaseRestoreLock(lock);
+			}
+			try {
+				const payload = Readable.from([fixture.archive]);
+				await assert.rejects(
+					stageArchive(payload, {
+						databaseName: fixture.name,
+						databaseDir: fixture.dir,
+						blobRoots: getBlobPathsForDatabaseName(fixture.name),
+						acceptIncompatible: false,
+						allowEngineOnly: true,
+						restoredFrom: 'upload',
+						online: { onRestart: false },
+					}),
+					(error) => error.statusCode === 409 && /interrupted restore from an archive/.test(error.message)
+				);
+				assert.strictEqual(payload.readableDidRead, false, 'not a byte of it was read');
+			} finally {
+				rmSync(restoreReceiptPath(fixture.dir), { force: true });
+			}
+		});
+
+		it('admits an archive past a restore that stages none yet, waits on a restart, is of another database or process, or is its own job', async function () {
+			const fixture = await engineOnlyDatabase();
+			// an area that exists, so each row is admitted past by its own filter
+			const existing = await stage(fixture);
+			const other = await engineOnlyDatabase();
+			const elsewhere = await stage(other);
+			const staged = (fields = {}) => ({
+				operation: 'restore_backup',
+				database: fixture.name,
+				staging_id: existing.record.staging_id,
+				...fields,
+			});
+			const rows = [
+				// a managed backup's restore, and a pull that has not staged its archive
+				await ownedJob({ request: { operation: 'restore_backup', database: fixture.name } }),
+				await ownedJob({ request: { operation: 'restore_backup', database: fixture.name, archive_source: {} } }),
+				await ownedJob({ deferred_to: 'restart', request: staged() }),
+				await ownedJob({ request: staged({ database: other.name, staging_id: elsewhere.record.staging_id }) }),
+				await ownedJob({ owner_instance: 'an-earlier-process', request: staged() }),
+				// its area is gone, as when settling it failed after the area was removed
+				await ownedJob({ request: staged({ staging_id: mintStagingId() }) }),
+			];
+			const own = await ownedJob({
+				staging_id: existing.record.staging_id,
+				request: staged({ staging_id: undefined }),
+			});
+			try {
+				const { record } = await asJob(own.id, () => stage(fixture, { online: { onRestart: false } }));
+				await removeStagingArea(stagedAreas(record));
+			} finally {
+				for (const row of [...rows, own]) await row.remove();
+				await removeStagingArea(stagedAreas(existing.record));
+				await removeStagingArea(stagedAreas(elsewhere.record));
+			}
+		});
+
+		it("fails a pull's hand-off when no row of its job can name the area", async function () {
+			await assert.rejects(recordJobStaging(mintStagingId()), /Could not record the archive staged/);
+			await assert.rejects(
+				asJob(randomUUID(), () => recordJobStaging(mintStagingId())),
+				/Could not record the archive staged/
+			);
+		});
+
+		it('settles a job its exited thread queued but never started, and removes what it staged', async function () {
+			const fixture = await engineOnlyDatabase();
+			const { record } = await stage(fixture);
+			const areas = stagedAreas(record);
+			const exitedThread = 900000 + sequence;
+			const job = await ownedJob({
+				request: { operation: 'restore_backup', database: fixture.name, staging_id: record.staging_id },
+			});
+			const abandonLock = () =>
+				writeFileSync(
+					extractionLockPath(),
+					JSON.stringify({
+						incarnation: JOB_OWNER_INSTANCE_ID,
+						thread_id: exitedThread,
+						pid: process.pid,
+						staging_id: record.staging_id,
+						areas,
+					})
+				);
+			try {
+				// started: its job holds the area
+				markJobWorkerStarted(job.id);
+				abandonLock();
+				await releaseExtractionOfExitedThread(exitedThread);
+				assert.strictEqual(existsSync(extractionLockPath()), false);
+				for (const area of areas) assert.ok(existsSync(area), `${area} is left to the job`);
+				assert.strictEqual((await jobTable().get(job.id)).status, JOB_STATUS_ENUM.IN_PROGRESS);
+
+				// deferred: its worker ran, armed a restart restore and exited
+				forgetJobWorker(job.id);
+				const row = await jobTable().get(job.id);
+				await jobTable().put({ ...row, deferred_to: 'restart' });
+				abandonLock();
+				await releaseExtractionOfExitedThread(exitedThread);
+				for (const area of areas) assert.ok(existsSync(area), `${area} is left to the restart restore`);
+				assert.strictEqual((await jobTable().get(job.id)).status, JOB_STATUS_ENUM.IN_PROGRESS);
+				assert.strictEqual(takeJobWithdrawal(job.id), false, 'it was not withdrawn');
+				await jobTable().put({ ...row, deferred_to: null });
+
+				// never started: nothing will run it
+				forgetJobWorker(job.id);
+				abandonLock();
+				await releaseExtractionOfExitedThread(exitedThread);
+				assert.strictEqual(existsSync(extractionLockPath()), false);
+				for (const area of areas) assert.strictEqual(existsSync(area), false, `${area} is removed`);
+				const settled = await jobTable().get(job.id);
+				assert.strictEqual(settled.status, JOB_STATUS_ENUM.ERROR);
+				assert.match(settled.message, /exited before starting it/);
+				// a start it asked for that arrives now is dropped
+				await startRequestedJob(job.id);
+				assert.strictEqual(withdrawUnstartedJob(job.id), true, 'no worker was started for it');
+				takeJobWithdrawal(job.id);
+			} finally {
+				forgetJobWorker(job.id);
+				await job.remove();
+				for (const area of stagingLeft(fixture.name)) rmSync(area, { recursive: true, force: true });
+			}
+		});
+
+		it('removes what a restore job staged when its worker dies before the claim, unless a receipt names it', async function () {
+			const fixture = await engineOnlyDatabase();
+			const upload = await stage(fixture);
+			const pull = await stage(fixture);
+			const named = await stage(fixture);
+			const uploadJob = await ownedJob({
+				request: { operation: 'restore_backup', database: fixture.name, staging_id: upload.record.staging_id },
+			});
+			// a pull's row names what its job staged, as the job records it
+			const pullJob = await ownedJob({
+				request: { operation: 'restore_backup', database: fixture.name, archive_source: { type: 'url' } },
+			});
+			await asJob(pullJob.id, () => recordJobStaging(pull.record.staging_id));
+			const namedJob = await ownedJob({
+				request: { operation: 'restore_backup', database: fixture.name, staging_id: named.record.staging_id },
+			});
+			// a restore that recorded its own failure before claiming what it staged
+			const failed = await stage(fixture);
+			const failedJob = await ownedJob({
+				status: JOB_STATUS_ENUM.ERROR,
+				request: { operation: 'restore_backup', database: fixture.name, staging_id: failed.record.staging_id },
+			});
+			try {
+				const lock = acquireRestoreLock(fixture.dir);
+				try {
+					writeRestoreReceipt(
+						lock,
+						newRestoreReceipt({
+							route: 'online',
+							state: 'applying',
+							database: fixture.name,
+							database_path: fixture.dir,
+							source_database: fixture.name,
+							backup_dir: backupDirForDatabase(fixture.name),
+							source_kind: 'staged_tree',
+							staging_dir: named.stagingDir,
+							job_id: namedJob.id,
+							options: { accept_unverified_blobs: false, accept_incompatible_backup: false },
+						})
+					);
+				} finally {
+					releaseRestoreLock(lock);
+				}
+				for (const job of [uploadJob, pullJob, namedJob]) assert.strictEqual(await settleAbandonedJob(job.id), true);
+				assert.strictEqual(await settleAbandonedJob(failedJob.id), false, 'its row is already settled');
+				for (const area of [...stagedAreas(upload.record), ...stagedAreas(pull.record), ...stagedAreas(failed.record)])
+					assert.strictEqual(existsSync(area), false, `${area} is removed`);
+				for (const area of stagedAreas(named.record)) assert.ok(existsSync(area), `${area} is kept for its receipt`);
+			} finally {
+				rmSync(restoreReceiptPath(fixture.dir), { force: true });
+				for (const job of [uploadJob, pullJob, namedJob, failedJob]) await job.remove();
+				for (const area of stagingLeft(fixture.name)) rmSync(area, { recursive: true, force: true });
+			}
+		});
+	});
+
 	describe('an archive made with exclude_blobs', function () {
 		it('is refused at its manifest without allow_engine_only, naming the option, and changes nothing', async function () {
 			const fixture = await engineOnlyDatabase();
@@ -1376,6 +1857,7 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 		}
 
 		it('keeps its record and staging when a resume stops before replacing anything, so it can be resumed again', async function () {
+			if (process.platform === 'win32' || process.getuid?.() === 0) this.skip();
 			const fixture = await seededDatabase();
 			const jobId = await claimThenDie(fixture);
 			assert.strictEqual(restoreMarkerPresent(fixture.dir), false);
@@ -1389,33 +1871,71 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 				job.message
 			);
 
-			const restoreRunner = replaceExport(
-				restoreChildRunnerModule,
-				'runRestoreChild',
-				async (command, args, options) => {
-					if (command !== 'apply-and-prove') return runRestoreChild(command, args, options);
-					// the marker reaches the disk and its flush fails, so destruction is never announced
-					markRestoreDestructive({ dbPath: fixture.dir });
-					throw new Error('refused before the purge');
-				}
-			);
+			const markerDir = dirname(restoringMarkerPath(fixture.dir));
+			const mode = statSync(markerDir).mode & 0o777;
+			const [blobRoot] = getBlobPathsForDatabaseName(fixture.name);
+			const engine = statSync(fixture.dir).ino;
+			const blobs = statSync(blobRoot).ino;
+			const preload = require.resolve('./fixtures/unflushableMarkerRestoreChild.cjs');
+			const channel = require('node:diagnostics_channel');
+			let markerLanded = false;
+			let hookError;
+			// readable again once the child that announced the purge is gone, before the runner hears of it: only
+			// the marker's flush fails
+			const hooks = new Map();
+			const onChild = ({ process: child }) => {
+				let announced = false;
+				const sawPurge = (message) => (announced ||= message?.type === 'destroying');
+				const hook = () => {
+					if (!announced) return;
+					try {
+						require('node:fs').chmodSync(markerDir, mode);
+						markerLanded ||= restoreMarkerPresent(fixture.dir);
+					} catch (error) {
+						hookError ??= error;
+					}
+				};
+				hooks.set(child, [sawPurge, hook]);
+				child.on('message', sawPurge);
+				child.once('exit', hook);
+			};
+			const savedExecArgv = process.execArgv;
+			const refusal = 'Could not mark the target before apply-and-prove destroyed it';
 			try {
-				await assert.rejects(
-					requestRestore(fixture.name, { resume: true }),
-					(error) =>
-						error.statusCode === 500 &&
-						error.message.endsWith(
-							'resume=true tries again, and the next Harper startup withdraws it): refused before the purge'
-						)
-				);
+				channel.subscribe('child_process', onChild);
+				process.execArgv = [...savedExecArgv, '--require', preload];
+				process.env.HARPER_UNFLUSHABLE_MARKER_DIR = markerDir;
+				await assert.rejects(requestRestore(fixture.name, { resume: true }), (error) => {
+					assert.strictEqual(error.statusCode, 500);
+					assert.ok(
+						error.message.endsWith(`resume=true tries again, and the next Harper startup withdraws it): ${refusal}`),
+						error.message
+					);
+					let flush = error;
+					while (flush && !(flush.code === 'EACCES' && flush.syscall === 'open' && flush.path === markerDir))
+						flush = flush.cause;
+					assert.ok(flush, 'opening the marker directory to flush it failed');
+					return true;
+				});
 			} finally {
-				restoreRunner();
+				channel.unsubscribe('child_process', onChild);
+				for (const [child, [sawPurge, hook]] of hooks) {
+					child.removeListener('message', sawPurge);
+					child.removeListener('exit', hook);
+				}
+				process.execArgv = savedExecArgv;
+				delete process.env.HARPER_UNFLUSHABLE_MARKER_DIR;
+				require('node:fs').chmodSync(markerDir, mode);
 			}
+			if (hookError) throw hookError;
+			assert.strictEqual(markerLanded, true, 'the marker was in place when the child was killed');
+			assert.strictEqual(statSync(fixture.dir).ino, engine, 'the database directory was not moved aside');
+			assert.strictEqual(statSync(blobRoot).ino, blobs);
 
 			const kept = receiptOf(fixture.dir);
 			assert.deepStrictEqual(
 				{ state: kept.state, attempts: kept.attempts, last_error: kept.last_error },
-				{ state: 'applying', attempts: 2, last_error: 'refused before the purge' }
+				{ state: 'applying', attempts: 2, last_error: refusal }
 			);
 			assert.strictEqual(restoreMarkerPresent(fixture.dir), false);
 			assert.notDeepStrictEqual(stagingLeft(fixture.name), [], 'the record keeps its staging');

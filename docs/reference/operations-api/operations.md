@@ -372,6 +372,8 @@ All bulk import/export operations are asynchronous and return a job ID. Use [`ge
 
 Exports query results to a local path on the server. Formats: `json` or `csv`.
 
+<VersionBadge type="changed" version="v5.5.0" /> A `Bytes` value is written as `{"$base64": "..."}`, which every write to a `Bytes` attribute decodes. See [Bytes in JSON and CSV](../database/schema.md#bytes-in-json-and-csv).
+
 <VersionBadge type="changed" version="v5.4.0" /> If the query fails partway through a `json` export, the job ends with status `ERROR` and the partial file is removed. Before v5.4.0, the job completed and the file could hold a complete-looking array ending in an `error` element.
 
 ```json
@@ -426,6 +428,8 @@ Ingests CSV from a URL.
 ### `export_to_s3`
 
 Exports query results to an AWS S3 bucket as JSON or CSV.
+
+<VersionBadge type="changed" version="v5.5.0" /> A `Bytes` value is written as `{"$base64": "..."}`. See [Bytes in JSON and CSV](../database/schema.md#bytes-in-json-and-csv).
 
 ```json
 {
@@ -2288,19 +2292,20 @@ With an `id`, it returns that one status record:
 { "operation": "get_status" }
 ```
 
-| Field              | Description                                                                                                                                                                                                                                                                                                                                         |
-| ------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `systemStatus`     | Every status record set with `set_status`                                                                                                                                                                                                                                                                                                           |
-| `componentStatus`  | Per-component health, aggregated across threads: `name` plus a `status` of `healthy`, `warning`, `error`, `loading`, or `unknown`. An application reports under its own name, and what it loads under `<application>.<component>`, nesting as packages nest                                                                                         |
-| `restartRequired`  | Whether a restart is pending on this node — set by a deploy that did not restart (see [Deploying without a restart](#deploying-without-a-restart)) or by a component install that succeeded after startup stopped waiting for it (v5.3.0; see [`deployment.startupInstallTimeout`](../configuration/options.md#deployment)), and cleared on restart |
-| `middlewareChains` | The resolved HTTP, upgrade, and WebSocket middleware order (v5.2.0). Present only when the request passes `middleware: true`                                                                                                                                                                                                                        |
-| `components`       | The component statuses as a tree (v5.4.0). Present only when the request passes `components: true`; see [Component tree](#component-tree)                                                                                                                                                                                                           |
+| Field                     | Description                                                                                                                                                                                                                                                                                                                                         |
+| ------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `systemStatus`            | Every status record: those set with `set_status`, and from v5.5.0 the `clone` record a cloning Harper Pro node keeps about its own progress                                                                                                                                                                                                         |
+| `componentStatus`         | Per-component health, aggregated across threads: `name` plus a `status` of `healthy`, `warning`, `error`, `loading`, or `unknown`. An application reports under its own name, and what it loads under `<application>.<component>`, nesting as packages nest                                                                                         |
+| `componentStatusComplete` | `false` when a worker thread it asks (job workers are not asked; see [Component status](#component-status)) did not answer in time, or the request to the workers failed, so `componentStatus` is missing statuses (v5.5.0)                                                                                                                         |
+| `restartRequired`         | Whether a restart is pending on this node — set by a deploy that did not restart (see [Deploying without a restart](#deploying-without-a-restart)) or by a component install that succeeded after startup stopped waiting for it (v5.3.0; see [`deployment.startupInstallTimeout`](../configuration/options.md#deployment)), and cleared on restart |
+| `middlewareChains`        | The resolved HTTP, upgrade, and WebSocket middleware order (v5.2.0). Present only when the request passes `middleware: true`                                                                                                                                                                                                                        |
+| `components`              | The component statuses as a tree (v5.4.0). Present only when the request passes `components: true`; see [Component tree](#component-tree)                                                                                                                                                                                                           |
 
 `restartRequired` is per node: it reports the node that served the request, not the cluster.
 
 #### Component status
 
-Each `componentStatus` entry is one status key: a component, or a key set with [`logger.status()`](../logging/api.md#status) or by Harper itself. Each thread holds its own status for a key, and the entry combines them. `get_status` asks every worker thread (job workers excepted) and waits up to 5 seconds by default; a worker that has not answered by then is left out, so its status is missing from the entry. If the request to the workers fails, only the statuses of the thread that served the request are returned.
+Each `componentStatus` entry is one status key: a component, or a key set with [`logger.status()`](../logging/api.md#status) or by Harper itself. Each thread holds its own status for a key, and the entry combines them. `get_status` asks every worker thread (job workers excepted) and waits up to 5 seconds by default; a worker that has not answered by then is left out, so its status is missing from the entry. If the request to the workers fails, only the statuses of the thread that served the request are returned. In either case `componentStatusComplete` is `false` <VersionBadge version="v5.5.0" />: a key missing from that reply, or reported less severe than before, may still be set on a thread that did not answer, so a monitor should not treat the reply as showing that a problem cleared.
 
 `componentStatus` holds the statuses already recorded on the node that served the request: `get_status` runs no checks of its own, and it does not ask other cluster nodes. A key appears only once something has reported it, so an all-`healthy` list does not show that every check your application expects has run, or that the rest of the cluster is healthy.
 
@@ -2320,19 +2325,20 @@ Each `componentStatus` entry is one status key: a component, or a key set with [
 
 Harper reports some keys itself. With [health checks](../configuration/options.md#status) on, the main thread sets `system.disk`, `system.memory` and `system.cpu`. The keys below record a problem in Harper's own operation. These names are what the current release reports; read `componentStatus` for the full set on a running node.
 
-| Key                                                    | Reported when                                                                          | Clears               |
-| ------------------------------------------------------ | -------------------------------------------------------------------------------------- | -------------------- |
-| `threads.worker-error`, `threads.uncaught-exception`   | A worker thread has an error or an uncaught exception                                  | after 120 s          |
-| `threads.cwd`                                          | A worker could not restore its working directory                                       | after 120 s          |
-| `threads.restart-limit`                                | A worker thread stopped restarting after repeated failures                             | on restart           |
-| `server.port-bind`                                     | A Bun server could not bind its port                                                   | on restart           |
-| `database.write-queue-overloaded`                      | A new write arrived while an earlier commit was taking too long                        | after 60 s           |
-| `database.txn-open-too-long`                           | A write transaction stayed open too long and was aborted                               | after 120 s          |
-| `database.read-txn-long`, `database.read-txn-critical` | A read transaction stayed open too long; at `critical` it was ended. LMDB storage only | after 60 s and 120 s |
-| `database.record-decode`                               | A stored record could not be decoded                                                   | after 120 s          |
-| `database.attribute-update`, `database.primary-key`    | A table's attributes or primary key could not be updated                               | on restart           |
-| `custom-functions.routes`                              | A legacy custom-functions route failed to load                                         | on restart           |
-| `system.time-reversal`                                 | The system clock is earlier than the newest audit log entry                            | on restart           |
+| Key                                                    | Reported when                                                                                                                | Clears                                           |
+| ------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------ |
+| `threads.worker-error`, `threads.uncaught-exception`   | A worker thread has an error or an uncaught exception                                                                        | after 120 s                                      |
+| `threads.cwd`                                          | A worker could not restore its working directory                                                                             | after 120 s                                      |
+| `threads.restart-limit`                                | A worker thread stopped restarting after repeated failures                                                                   | on restart                                       |
+| `threads.recycle-stuck`                                | A recycled or half-started worker thread did not exit within the termination timeout; its slot is not refilled until it does | when every such worker has exited, or on restart |
+| `server.port-bind`                                     | A Bun server could not bind its port                                                                                         | on restart                                       |
+| `database.write-queue-overloaded`                      | A new write arrived while an earlier commit was taking too long                                                              | after 60 s                                       |
+| `database.txn-open-too-long`                           | A write transaction stayed open too long and was aborted                                                                     | after 120 s                                      |
+| `database.read-txn-long`, `database.read-txn-critical` | A read transaction stayed open too long; at `critical` it was ended. LMDB storage only                                       | after 60 s and 120 s                             |
+| `database.record-decode`                               | A stored record could not be decoded                                                                                         | after 120 s                                      |
+| `database.attribute-update`, `database.primary-key`    | A table's attributes or primary key could not be updated                                                                     | on restart                                       |
+| `custom-functions.routes`                              | A legacy custom-functions route failed to load                                                                               | on restart                                       |
+| `system.time-reversal`                                 | The system clock is earlier than the newest audit log entry                                                                  | on restart                                       |
 
 For worker errors, uncaught exceptions, aborted write transactions and records that fail to decode, the status carries only the key, and the details, which can hold application data, stay in the log. The other keys can carry an error message.
 

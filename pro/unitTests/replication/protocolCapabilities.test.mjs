@@ -15,6 +15,8 @@ import {
 	CONFIRMATION_MARKERS_CAPABILITY,
 	peerSupportsConfirmationMarkers,
 	OWN_ORIGIN_RECOVERY_CAPABILITY,
+	LOG_ANSWER_CAPABILITY,
+	peerSupportsLogAnswer,
 	SUBSCRIPTION_SETUP_ACK_CAPABILITY,
 	TABLE_LIFECYCLE_CAPABILITY,
 	buildLocalCapabilities,
@@ -54,6 +56,7 @@ describe('resolvePeerCapabilities — absent and legacy shapes', () => {
 				shardingRecovery: 0,
 				confirmationMarkers: 0,
 				ownOriginRecovery: 0,
+				logAnswer: 0,
 			}
 		);
 	});
@@ -74,6 +77,7 @@ describe('resolvePeerCapabilities — absent and legacy shapes', () => {
 		const resolved = resolvePeerCapabilities({ subscriptionSetupAck: 1, futureThing: 3, somethingElse: 'x' });
 		assert.deepStrictEqual(Object.keys(resolved).sort(), [
 			'confirmationMarkers',
+			'logAnswer',
 			'originCursors',
 			'originFloors',
 			'ownOriginRecovery',
@@ -266,6 +270,7 @@ describe('buildLocalCapabilities / the advertised NODE_NAME frame', () => {
 				shardingRecovery: SHARDING_RECOVERY_CAPABILITY,
 				confirmationMarkers: CONFIRMATION_MARKERS_CAPABILITY,
 				ownOriginRecovery: OWN_ORIGIN_RECOVERY_CAPABILITY,
+				logAnswer: LOG_ANSWER_CAPABILITY,
 			}
 		);
 		assert.strictEqual(Object.isFrozen(local), true);
@@ -278,6 +283,18 @@ describe('buildLocalCapabilities / the advertised NODE_NAME frame', () => {
 			peerSupportsOriginCursors(resolvePeerCapabilities(buildLocalCapabilities(1, true, false))),
 			false
 		);
+	});
+
+	it('advertises logAnswer only with per-origin transaction logs, which a release that certifies floors lacks', () => {
+		assert.strictEqual(buildLocalCapabilities(90_000, true, false).logAnswer, 0);
+		assert.strictEqual(
+			peerSupportsLogAnswer(resolvePeerCapabilities(buildLocalCapabilities(1, true, true, true))),
+			true
+		);
+		const { logAnswer: _omitted, ...releasedBag } = buildLocalCapabilities(1, true, true, true);
+		const released = resolvePeerCapabilities(releasedBag);
+		assert.strictEqual(peerCertifiesCheckpointFloors(released), true);
+		assert.strictEqual(peerSupportsLogAnswer(released), false);
 	});
 
 	it('round-trips through this node into the pre-registry setup behavior', () => {
@@ -313,6 +330,7 @@ describe('buildLocalCapabilities / the advertised NODE_NAME frame', () => {
 				shardingRecovery: SHARDING_RECOVERY_CAPABILITY,
 				confirmationMarkers: CONFIRMATION_MARKERS_CAPABILITY,
 				ownOriginRecovery: OWN_ORIGIN_RECOVERY_CAPABILITY,
+				logAnswer: LOG_ANSWER_CAPABILITY,
 			}
 		);
 	});

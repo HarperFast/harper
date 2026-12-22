@@ -253,6 +253,12 @@ esac
 
 		// A registry in a JSON file: { name: { versions: { version: integrity }, tags: { tag: version } } }, plus
 		// `fail` naming a command that errors and `publishFails` ('before' or 'after' the version is committed).
+		// A registry that serves writes late: after each write, `lag` views still read `served`, the packages as
+		// they were before it; `served` with `staleReads` starts in that state. The next `failViews` views fail
+		// (`failViewsAfterWrite: [passing, failing]` after the first write), views after a write take
+		// `slowViewsAfterWrite` seconds, and `refuse` ({ command, code }) refuses a dist-tag command. `npm12`
+		// prints an object result inside a one-element array, as npm 12.2 does; an array result stays as it is. `dirtyViews`
+		// follows the dist-tags output with text that is not JSON.
 		function registry(packages, extra = {}) {
 			state = join(dir, 'registry.json');
 			writeFileSync(state, JSON.stringify({ packages, ...extra }));
@@ -266,11 +272,38 @@ const registry = JSON.parse(fs.readFileSync(file, 'utf8'));
 const args = process.argv.slice(2);
 fs.appendFileSync(file + '.log', args.join(' ') + '\\n');
 const save = () => fs.writeFileSync(file, JSON.stringify(registry));
-const pkg = (name) =>
-	registry.packages[name] ??
+const lookup = (packages, name) =>
+	packages[name] ??
 	process.exit((console.log(JSON.stringify({ error: { code: 'E404' } })), console.error('npm error code E404'), 1));
+const pkg = (name) => lookup(registry.packages, name);
+const write = () => {
+	if (registry.lag) {
+		registry.served = JSON.parse(JSON.stringify(registry.packages));
+		registry.staleReads = registry.lag;
+	}
+	if (registry.failViewsAfterWrite) {
+		[registry.passViews, registry.failViews] = registry.failViewsAfterWrite;
+		delete registry.failViewsAfterWrite;
+	}
+	registry.slowViews = registry.slowViewsAfterWrite;
+};
 if (registry.fail === args[0] + ' ' + args.at(-1) || registry.fail === args[0]) {
 	console.error('npm error code E500');
+	process.exit(1);
+}
+if (args[0] === 'view' && registry.slowViews) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, registry.slowViews * 1000);
+if (args[0] === 'view' && registry.passViews > 0) {
+	registry.passViews--;
+	save();
+} else if (args[0] === 'view' && registry.failViews > 0) {
+	registry.failViews--;
+	save();
+	console.error('npm error code E503');
+	process.exit(1);
+}
+if (registry.refuse && registry.refuse.command === args.slice(0, 2).join(' ')) {
+	console.error('npm error code ' + registry.refuse.code);
+	console.error('npm error ' + registry.refuse.code.slice(1) + ' Forbidden - PUT https://registry.npmjs.org/-/package/' + args[2]);
 	process.exit(1);
 }
 if (args[0] === 'view' && args[2] === 'dist-tags' && registry.race) {
@@ -282,17 +315,27 @@ if (args[0] === 'view' && args[2] === 'dist-tags' && registry.race) {
 	save();
 }
 if (args[0] === 'view') {
+	let packages = registry.packages;
+	if (registry.staleReads > 0) {
+		registry.staleReads--;
+		packages = registry.served;
+		save();
+	}
 	const [spec, field] = [args[1], args[2]];
 	const at = spec.lastIndexOf('@');
-	if (field === 'dist.integrity') console.log(pkg(spec.slice(0, at)).versions[spec.slice(at + 1)]);
-	else if (field === 'versions') console.log(JSON.stringify(Object.keys(pkg(spec).versions)));
-	else if (field === 'dist-tags') console.log(JSON.stringify(pkg(spec).tags));
+	if (field === 'dist.integrity') console.log(lookup(packages, spec.slice(0, at)).versions[spec.slice(at + 1)]);
+	else if (field === 'versions') console.log(JSON.stringify(Object.keys(lookup(packages, spec).versions)));
+	else if (field === 'dist-tags') {
+		const tags = lookup(packages, spec).tags;
+		console.log(JSON.stringify(registry.npm12 ? [tags] : tags) + (registry.dirtyViews ?? ''));
+	}
 } else if (args[0] === 'publish') {
 	const archive = args[1];
 	const tag = args.find((arg) => arg.startsWith('--tag=')).slice(6);
 	const { name, version } = registry.archives[archive];
 	if (registry.publishFails === 'before') process.exit(1);
 	const integrity = 'sha512-' + createHash('sha512').update(fs.readFileSync(archive)).digest('base64');
+	write();
 	// The registry gives a new package's first version latest, whatever tag the publish names.
 	registry.packages[name] ??= { versions: {}, tags: { latest: version } };
 	registry.packages[name].versions[version] = integrity;
@@ -301,9 +344,17 @@ if (args[0] === 'view') {
 	if (registry.publishFails === 'after') process.exit(1);
 } else if (args[0] === 'dist-tag' && args[1] === 'add') {
 	const at = args[2].lastIndexOf('@');
+	write();
 	pkg(args[2].slice(0, at)).tags[args[3]] = registry.racingWriter ?? args[2].slice(at + 1);
 	save();
+	console.log('+' + args[3] + ': ' + args[2]);
 } else if (args[0] === 'dist-tag' && args[1] === 'rm') {
+	// npm reads the tags afresh, not through the lagging view, before it removes one.
+	if (!(args[3] in pkg(args[2]).tags)) {
+		console.error('npm error ' + args[3] + ' is not a dist-tag on ' + args[2]);
+		process.exit(1);
+	}
+	write();
 	delete pkg(args[2]).tags[args[3]];
 	save();
 }
@@ -313,41 +364,53 @@ if (args[0] === 'view') {
 		}
 		const current = () => JSON.parse(readFileSync(state, 'utf8')).packages;
 		const calls = () => (existsSync(`${state}.log`) ? readFileSync(`${state}.log`, 'utf8') : '');
+		// No sleeps, and a serve deadline already past.
+		const quick = {
+			RELEASE_NPM_POLL_SECONDS: '0',
+			RELEASE_NPM_READBACK_DELAYS: '0 0 0',
+			RELEASE_NPM_SERVE_DEADLINE: '0',
+		};
+		const waiting = () => ({ RELEASE_NPM_SERVE_DEADLINE: String(Math.floor(Date.now() / 1000) + 60) });
 
 		// A registry holds at least the versions its tags name.
 		const published = (tags, more = []) =>
 			Object.fromEntries([...Object.values(tags), ...more].map((version) => [version, 'sha512-other']));
 
-		function distTag(tags, version, more) {
-			registry({ harper: { versions: published(tags, more), tags } });
+		function distTag(tags, version, more, extra) {
+			registry({ harper: { versions: published(tags, more), tags } }, extra);
 			const result = run('release-npm.sh', ['dist-tag', 'harper', version]);
 			assert.strictEqual(result.status, 0, result.stderr);
 			return result.stdout.trim();
 		}
 
-		it('never moves latest with a prerelease, and moves no tag backwards', () => {
-			const cases = [
-				// [current dist-tags, version, chosen tag]
-				[{ latest: '5.4.3' }, '5.5.0-alpha.1', 'next'],
-				[{ latest: '5.4.3', next: '5.4.0-beta.4' }, '5.5.0-beta.1', 'next'],
-				[{ latest: '5.4.3', next: '5.5.0-beta.2' }, '5.4.4-beta.1', 'next-5.4'],
-				[{ latest: '5.4.3', next: '5.5.0-beta.2' }, '5.5.0-beta.1', 'tmp-publish-5.5.0-beta.1'],
-				[{ latest: '5.4.3' }, '5.5.0', 'latest'],
-				[{}, '5.5.0', 'latest'],
-				[{ 'latest': '5.5.1', 'latest-5.4': '5.4.3' }, '5.4.4', 'latest-5.4'],
-				[{ latest: '5.5.1' }, '5.4.4', 'latest-5.4'],
-				[{ latest: '5.4.3' }, '5.4.2', 'tmp-publish-5.4.2'],
-				[{ 'latest': '5.5.1', 'latest-5.4': '5.4.5' }, '5.4.4', 'tmp-publish-5.4.4'],
-				// A line tag is created only once a newer line takes `latest`; until then the line's newest version
-				// stands in for it, prereleases aside for a stable release.
-				[{ latest: '5.6.0' }, '5.5.0', 'tmp-publish-5.5.0', ['5.5.0', '5.5.1']],
-				[{ latest: '5.6.0' }, '5.5.2', 'latest-5.5', ['5.5.1', '5.5.3-beta.1']],
-				[{ latest: '5.6.0', next: '5.7.0-beta.1' }, '5.5.3-beta.1', 'tmp-publish-5.5.3-beta.1', ['5.5.3']],
-			];
-			for (const [tags, version, expected, more] of cases) {
-				assert.strictEqual(distTag(tags, version, more), expected, `${version} over ${JSON.stringify(tags)}`);
+		const selections = [
+			// [current dist-tags, version, chosen tag]
+			[{ latest: '5.4.3' }, '5.5.0-alpha.1', 'next'],
+			[{ latest: '5.4.3', next: '5.4.0-beta.4' }, '5.5.0-beta.1', 'next'],
+			[{ latest: '5.4.3', next: '5.5.0-beta.2' }, '5.4.4-beta.1', 'next-5.4'],
+			[{ latest: '5.4.3', next: '5.5.0-beta.2' }, '5.5.0-beta.1', 'tmp-publish-5.5.0-beta.1'],
+			[{ latest: '5.4.3' }, '5.5.0', 'latest'],
+			[{}, '5.5.0', 'latest'],
+			[{ 'latest': '5.5.1', 'latest-5.4': '5.4.3' }, '5.4.4', 'latest-5.4'],
+			[{ latest: '5.5.1' }, '5.4.4', 'latest-5.4'],
+			[{ latest: '5.4.3' }, '5.4.2', 'tmp-publish-5.4.2'],
+			[{ 'latest': '5.5.1', 'latest-5.4': '5.4.5' }, '5.4.4', 'tmp-publish-5.4.4'],
+			// A line tag is created only once a newer line takes `latest`; until then the line's newest version
+			// stands in for it, prereleases aside for a stable release.
+			[{ latest: '5.6.0' }, '5.5.0', 'tmp-publish-5.5.0', ['5.5.0', '5.5.1']],
+			[{ latest: '5.6.0' }, '5.5.2', 'latest-5.5', ['5.5.1', '5.5.3-beta.1']],
+			[{ latest: '5.6.0', next: '5.7.0-beta.1' }, '5.5.3-beta.1', 'tmp-publish-5.5.3-beta.1', ['5.5.3']],
+		];
+
+		const selects = (extra) => {
+			for (const [tags, version, expected, more] of selections) {
+				assert.strictEqual(distTag(tags, version, more, extra), expected, `${version} over ${JSON.stringify(tags)}`);
 			}
-		});
+		};
+
+		it('never moves latest with a prerelease, and moves no tag backwards', () => selects());
+
+		it('chooses the same tags from the dist-tags npm 12.2 prints inside an array', () => selects({ npm12: true }));
 
 		it('fails rather than read an unreadable registry as an empty one', () => {
 			registry({ harper: { versions: {}, tags: { latest: '5.5.0' } } }, { fail: 'view' });
@@ -356,29 +419,37 @@ if (args[0] === 'view') {
 			assert.strictEqual(result.stdout.trim(), '');
 			const publish = run('release-npm.sh', ['publish', 'harper', '5.4.9', join(dir, 'missing.tgz')]);
 			assert.notStrictEqual(publish.status, 0);
-			const promote = run('release-npm.sh', ['promote', 'harper', '5.4.9']);
+			const promote = run('release-npm.sh', ['promote', 'harper', '5.4.9'], { env: quick });
 			assert.notStrictEqual(promote.status, 0);
+			assert.match(
+				promote.stderr,
+				/does not serve harper@5\.4\.9 by the deadline for this job \(its last read failed\)/
+			);
 			assert.doesNotMatch(calls(), /^(publish|dist-tag)/m);
 		});
 
-		it('creates a package npm has never had, such as a new platform package', () => {
+		function createsAPackage(extra) {
 			const archive = join(dir, 'harperfast-harper-linux-x64-musl-5.5.0.tgz');
 			writeFileSync(archive, 'the checked archive');
 			const name = '@harperfast/harper-linux-x64-musl';
-			registry({}, { archives: { [archive]: { name, version: '5.5.0' } } });
+			registry({}, { archives: { [archive]: { name, version: '5.5.0' } }, ...extra });
 			const preflight = run('release-npm.sh', ['preflight', name, '5.5.0', archive]);
 			assert.strictEqual(preflight.status, 0, preflight.stderr);
 			assert.match(preflight.stdout, /: absent; a publish now takes dist-tag latest/);
 			const publish = run('release-npm.sh', ['publish', name, '5.5.0', archive]);
 			assert.strictEqual(publish.status, 0, publish.stderr);
-			const promote = run('release-npm.sh', ['promote', name, '5.5.0']);
+			const promote = run('release-npm.sh', ['promote', name, '5.5.0'], { env: quick });
 			assert.strictEqual(promote.status, 0, promote.stderr);
 			assert.deepStrictEqual(current()[name].tags, { latest: '5.5.0' });
-		});
+		}
+
+		it('creates a package npm has never had, such as a new platform package', () => createsAPackage());
+
+		it('creates a package npm 12.2 has never had, as it does under npm 11', () => createsAPackage({ npm12: true }));
 
 		it('fails to promote a platform package whose registry reads 404, writing no tag', () => {
 			registry({});
-			const result = run('release-npm.sh', ['promote', '@harperfast/harper-linux-x64-musl', '5.5.0']);
+			const result = run('release-npm.sh', ['promote', '@harperfast/harper-linux-x64-musl', '5.5.0'], { env: quick });
 			assert.notStrictEqual(result.status, 0);
 			assert.doesNotMatch(calls(), /^dist-tag add/m);
 		});
@@ -416,11 +487,18 @@ if (args[0] === 'view') {
 					},
 					{ ...archives(), ...extra }
 				);
-			const promote = () => run('release-npm.sh', ['promote', 'harper', '5.5.0']);
+			const promote = (env) => run('release-npm.sh', ['promote', 'harper', '5.5.0'], { env: { ...quick, ...env } });
 			const writes = () =>
 				calls()
 					.split('\n')
 					.filter((call) => /^(publish|dist-tag)/.test(call));
+			// The views of harper's dist-tags after this run's tag write, but for the one that settles the throwaway tag.
+			const readBacks = () => {
+				const log = calls().split('\n');
+				const after = log.slice(log.findIndex((call) => call.startsWith('dist-tag add')) + 1);
+				return after.filter((call) => call.startsWith('view harper dist-tags')).length - 1;
+			};
+			const beforePublish = (tags) => ({ harper: { versions: published(tags), tags } });
 
 			it('publishes an absent version under the throwaway tag only, moving no tag', () => {
 				const result = publish();
@@ -501,8 +579,203 @@ if (args[0] === 'view') {
 				publishedUnder({ latest: '5.4.3' }, { racingWriter: '5.4.3' });
 				const result = promote();
 				assert.strictEqual(result.status, 1);
-				assert.match(result.stderr, /dist-tag latest of harper is at 5\.4\.3 after this run set it to 5\.5\.0/);
+				assert.match(
+					result.stderr,
+					/dist-tag latest of harper is not at 5\.5\.0 or newer \d+ s after this run set it \(it read 5\.4\.3\)/
+				);
+				assert.strictEqual(readBacks(), 4);
 				assert.ok(!('tmp-publish-5.5.0' in current().harper.tags));
+			});
+
+			it('waits until the registry serves the version before it reads or writes a tag', () => {
+				publishedUnder({ latest: '5.4.3' }, { served: beforePublish({ latest: '5.4.3' }), staleReads: 3 });
+				const result = promote(waiting());
+				assert.strictEqual(result.status, 0, result.stderr);
+				assert.deepStrictEqual(calls().split('\n').slice(0, 5), [
+					...Array(4).fill('view harper versions --fetch-timeout=30000 --fetch-retries=1 --json'),
+					'view harper dist-tags --json',
+				]);
+				assert.deepStrictEqual(writes(), ['dist-tag add harper@5.5.0 latest', 'dist-tag rm harper tmp-publish-5.5.0']);
+				assert.deepStrictEqual(current().harper.tags, { latest: '5.5.0' });
+			});
+
+			it('waits through a failed read, which shows nothing either way', () => {
+				publishedUnder({ latest: '5.4.3' }, { failViews: 2 });
+				const result = promote(waiting());
+				assert.strictEqual(result.status, 0, result.stderr);
+				assert.match(result.stderr, /E503/);
+				assert.deepStrictEqual(current().harper.tags, { latest: '5.5.0' });
+			});
+
+			it('fails naming the version when the registry does not serve it by the deadline, after three reads, writing nothing', () => {
+				publishedUnder({ latest: '5.4.3' }, { served: beforePublish({ latest: '5.4.3' }), staleReads: 1000 });
+				const result = promote();
+				assert.strictEqual(result.status, 1);
+				assert.match(
+					result.stderr,
+					/the registry does not serve harper@5\.5\.0 by the deadline for this job \(its last read lists no 5\.5\.0\)/
+				);
+				assert.deepStrictEqual(
+					calls().trim().split('\n'),
+					Array(3).fill('view harper versions --fetch-timeout=30000 --fetch-retries=1 --json')
+				);
+			});
+
+			it('reads its write again while the registry still serves the tag without it', () => {
+				publishedUnder({}, { lag: 2 });
+				const result = promote();
+				assert.strictEqual(result.status, 0, result.stderr);
+				assert.strictEqual(result.outputs.tag, 'latest');
+				assert.strictEqual(readBacks(), 3);
+				assert.deepStrictEqual(writes(), ['dist-tag add harper@5.5.0 latest', 'dist-tag rm harper tmp-publish-5.5.0']);
+				assert.deepStrictEqual(current().harper.tags, { latest: '5.5.0' });
+			});
+
+			it('stops reading and leaves the tag when a newer release takes it while the registry lags', () => {
+				publishedUnder({ latest: '5.4.3' }, { lag: 1, racingWriter: '5.5.2' });
+				const result = promote();
+				assert.strictEqual(result.status, 0, result.stderr);
+				assert.strictEqual(result.outputs.tag, 'no moving tag');
+				assert.match(result.stdout, /moved on to the newer 5\.5\.2/);
+				assert.strictEqual(readBacks(), 2);
+			});
+
+			it('fails when the registry still serves the older tag after every re-read, still removing the throwaway tag', () => {
+				publishedUnder({ latest: '5.4.3' }, { lag: 100 });
+				const result = promote();
+				assert.strictEqual(result.status, 1);
+				assert.match(
+					result.stderr,
+					/dist-tag latest of harper is not at 5\.5\.0 or newer \d+ s after this run set it \(it read 5\.4\.3\)/
+				);
+				assert.strictEqual(readBacks(), 4);
+				assert.deepStrictEqual(current().harper.tags, { latest: '5.5.0' });
+			});
+
+			it('stops re-reading at its time limit even with delays left', () => {
+				publishedUnder({ latest: '5.4.3' }, { lag: 100 });
+				const result = promote({ RELEASE_NPM_READBACK_SECONDS: '0' });
+				assert.strictEqual(result.status, 1);
+				assert.strictEqual(readBacks(), 1);
+			});
+
+			it('counts the time a read takes against its time limit', () => {
+				publishedUnder({ latest: '5.4.3' }, { lag: 100, slowViewsAfterWrite: 1.2 });
+				const result = promote({ RELEASE_NPM_READBACK_SECONDS: '1' });
+				assert.strictEqual(result.status, 1);
+				assert.strictEqual(readBacks(), 1);
+			});
+
+			it('reports what it last read when the registry stops answering during the re-reads', () => {
+				publishedUnder({ latest: '5.4.3' }, { racingWriter: '5.4.3', failViewsAfterWrite: [1, 10] });
+				const result = promote();
+				assert.strictEqual(result.status, 1);
+				assert.match(
+					result.stderr,
+					/is not at 5\.5\.0 or newer \d+ s after this run set it \(its last read failed; before that, it read 5\.4\.3\)/
+				);
+			});
+
+			it('promotes through the dist-tags npm 12.2 prints inside an array: its choice, its re-reads and the throwaway tag', () => {
+				publishedUnder({}, { lag: 2, npm12: true });
+				const result = promote();
+				assert.strictEqual(result.status, 0, result.stderr);
+				assert.strictEqual(result.outputs.tag, 'latest');
+				assert.match(result.stdout, /harper@5\.5\.0: dist-tag latest/);
+				assert.strictEqual(readBacks(), 3);
+				assert.deepStrictEqual(writes(), ['dist-tag add harper@5.5.0 latest', 'dist-tag rm harper tmp-publish-5.5.0']);
+				assert.deepStrictEqual(current().harper.tags, { latest: '5.5.0' });
+			});
+
+			it('leaves the tag to a newer release when npm 12.2 prints the tags inside an array', () => {
+				publishedUnder({ latest: '5.4.3' }, { npm12: true, lag: 1, racingWriter: '5.5.2' });
+				const result = promote();
+				assert.strictEqual(result.status, 0, result.stderr);
+				assert.strictEqual(result.outputs.tag, 'no moving tag');
+				assert.match(result.stdout, /moved on to the newer 5\.5\.2/);
+			});
+
+			it('still fails on a stale tag after every re-read when npm 12.2 prints the tags inside an array', () => {
+				publishedUnder({ latest: '5.4.3' }, { npm12: true, lag: 100 });
+				const result = promote();
+				assert.strictEqual(result.status, 1);
+				assert.match(
+					result.stderr,
+					/dist-tag latest of harper is not at 5\.5\.0 or newer \d+ s after this run set it \(it read 5\.4\.3\)/
+				);
+				assert.strictEqual(readBacks(), 4);
+			});
+
+			it('takes output that is not one whole JSON value as no read, and writes no tag', () => {
+				for (const [npm12, dirtyViews, message] of [
+					[false, '\n{', /unreadable dist-tags/],
+					[true, '\n{', /unreadable dist-tags/],
+					// A second complete value must not be dropped for the first, or the last one read for the tags.
+					[false, '\n{"latest":"5.6.0"}', /more than one JSON value/],
+					[true, '\n{"latest":"5.6.0"}', /more than one JSON value/],
+				]) {
+					publishedUnder({ latest: '5.4.3' }, { npm12, dirtyViews });
+					writeFileSync(`${state}.log`, '');
+					const result = promote();
+					assert.strictEqual(result.status, 1, `npm12: ${npm12}, ${dirtyViews}`);
+					assert.match(result.stderr, message, `npm12: ${npm12}, ${dirtyViews}`);
+					assert.deepStrictEqual(writes(), [], `npm12: ${npm12}, ${dirtyViews}`);
+				}
+			});
+
+			it('says which npmjs.com setting to fix for the credential the step has when the registry refuses a write', () => {
+				for (const [command, code, what, token, setting] of [
+					[
+						'dist-tag add',
+						'E401',
+						'point dist-tag latest of harper at 5\\.5\\.0',
+						undefined,
+						'authenticates through trusted publishing: on npmjs\\.com, harper needs a trusted publisher .*Allow npm dist-tag',
+					],
+					[
+						'dist-tag rm',
+						'E403',
+						'remove dist-tag tmp-publish-5\\.5\\.0 from harper',
+						'npm-token',
+						'authenticates with NPM_TOKEN: on npmjs\\.com, it must be a valid token that harper',
+					],
+					[
+						'dist-tag rm',
+						'E401',
+						'remove dist-tag tmp-publish-5\\.5\\.0 from harper',
+						'',
+						'authenticates with NPM_TOKEN, which is empty',
+					],
+					[
+						'dist-tag add',
+						'E403',
+						'point dist-tag latest of harper at 5\\.5\\.0',
+						'XXXXX-XXXXX-XXXXX-XXXXX',
+						'authenticates through trusted publishing',
+					],
+				]) {
+					publishedUnder({ latest: '5.4.3' }, { refuse: { command, code } });
+					const result = promote({ NODE_AUTH_TOKEN: token });
+					assert.strictEqual(result.status, 1, command);
+					assert.match(result.stderr, new RegExp(`npm error code ${code}`), command);
+					assert.match(
+						result.stderr,
+						new RegExp(`npm refused to ${what} \\(${code}\\)\\. This step ${setting}`),
+						command
+					);
+				}
+			});
+
+			it('counts a throwaway tag an earlier attempt removed as removed, though a lagging read still lists it', () => {
+				const tags = { 'latest': '5.5.0', 'tmp-publish-5.5.0': '5.5.0' };
+				registry(
+					{ harper: { versions: { '5.5.0': integrity() }, tags: { latest: '5.5.0' } } },
+					{ served: { harper: { versions: { '5.5.0': integrity() }, tags } }, staleReads: 100 }
+				);
+				const result = promote();
+				assert.strictEqual(result.status, 0, result.stderr);
+				assert.strictEqual(result.outputs.tag, 'latest');
+				assert.match(result.stdout, /dist-tag tmp-publish-5\.5\.0 of harper was already removed/);
 			});
 
 			it('reports no moving tag when a newer release takes the tag right after this run set it', () => {
@@ -524,10 +797,10 @@ if (args[0] === 'view') {
 			});
 		});
 
-		it('moves floating image tags only as far as harper moves on npm', () => {
-			// Images are tagged after npm has published the version.
+		// Images are tagged after npm has published the version.
+		function movesImageTags(extra) {
 			const aliases = (tags, version, more = []) => {
-				registry({ harper: { versions: published(tags, [version, ...more]), tags } });
+				registry({ harper: { versions: published(tags, [version, ...more]), tags } }, extra);
 				const result = run('release-npm.sh', ['image-aliases', version]);
 				assert.strictEqual(result.status, 0, result.stderr);
 				return result.outputs;
@@ -552,7 +825,12 @@ if (args[0] === 'view') {
 				aliases({ 'latest': '6.0.0', 'latest-5.5': '5.5.1', 'tmp-publish-5.5.2': '5.5.2' }, '5.5.1', ['5.5.0']),
 				moves(false, false, true)
 			);
-		});
+		}
+
+		it('moves floating image tags only as far as harper moves on npm', () => movesImageTags());
+
+		it('moves the same image tags from the dist-tags npm 12.2 prints inside an array', () =>
+			movesImageTags({ npm12: true }));
 	});
 
 	describe('release-image-tags.sh', function () {
@@ -1041,7 +1319,7 @@ done
 				const expected =
 					name === 'draft'
 						? { contents: 'write' }
-						: name === 'npm'
+						: name === 'npm' || name === 'npm-tags'
 							? { 'contents': 'read', 'id-token': 'write' }
 							: ['announce', 'report', 'certify-openshift'].includes(name)
 								? {}
@@ -1050,7 +1328,7 @@ done
 			}
 		});
 
-		it('publishes harper, its alias and Pro through trusted publishing alone, and the rest with the token', () => {
+		it('publishes and tags harper, its alias and Pro through trusted publishing alone, and the rest with the token', () => {
 			const token = (step) => step.env?.NODE_AUTH_TOKEN;
 			const publishing = jobs.npm.steps.filter((step) => /release-npm\.sh publish/.test(step.run ?? ''));
 			const trusted = publishing.filter((step) =>
@@ -1063,9 +1341,63 @@ done
 			for (const step of trusted) assert.strictEqual(token(step), undefined, step.name);
 			const platform = publishing.find((step) => step.name === 'Publish the platform packages');
 			assert.strictEqual(token(platform), '${{ secrets.NPM_TOKEN }}');
-			for (const step of jobs['npm-tags'].steps.filter((step) => /release-npm\.sh promote/.test(step.run ?? ''))) {
-				assert.strictEqual(token(step), '${{ secrets.NPM_TOKEN }}', step.id ?? step.name);
+			const promoting = jobs['npm-tags'].steps.filter((step) => /release-npm\.sh promote/.test(step.run ?? ''));
+			assert.deepStrictEqual(
+				promoting.map((step) => step.id ?? step.name),
+				['Platform packages', 'harper', 'alias', 'pro']
+			);
+			assert.strictEqual(token(promoting[0]), '${{ secrets.NPM_TOKEN }}');
+			for (const step of promoting.slice(1)) assert.strictEqual(token(step), undefined, step.id);
+			for (const name of ['npm', 'npm-tags']) assert.strictEqual(jobs[name].env.NODE_AUTH_TOKEN, undefined, name);
+		});
+
+		it('tags through trusted publishing only with an npm that exchanges OIDC for dist-tag, checked before publishing', () => {
+			const checks = (job) => job.steps.findIndex((step) => step.run === '.github/scripts/release-npm.sh check-npm');
+			const firstPromote = jobs['npm-tags'].steps.findIndex((step) => /release-npm\.sh promote/.test(step.run ?? ''));
+			assert.ok(checks(jobs['npm-tags']) >= 0 && checks(jobs['npm-tags']) < firstPromote);
+			assert.ok(checks(jobs.verify) >= 0);
+			assert.ok(jobs.npm.needs.includes('verify'));
+			for (const [npmVersion, supported] of [
+				['11.20.0', false],
+				['11.21.0', true],
+				['11.21.3', true],
+				['12.1.0', false],
+				['12.2.0', true],
+				['13.0.0', true],
+				['12.2.0-pre.0', false],
+				['12.2', false],
+				['', false],
+			]) {
+				stub('npm', `#!/bin/sh\necho ${npmVersion}\n`);
+				const result = run('release-npm.sh', ['check-npm']);
+				assert.strictEqual(result.status === 0, supported, `npm ${npmVersion}: ${result.stdout}${result.stderr}`);
 			}
+		});
+
+		it('gives every promotion one registry-wait deadline from the start of npm-tags, inside its timeout', () => {
+			const steps = jobs['npm-tags'].steps;
+			const start = steps.find((step) => step.name === 'Give the registry 30 minutes to serve this release');
+			assert.ok(steps.indexOf(start) < steps.findIndex((step) => /release-npm\.sh promote/.test(step.run ?? '')));
+			const env = join(dir, 'github-env');
+			writeFileSync(env, '');
+			const before = Math.floor(Date.now() / 1000);
+			const result = spawnSync('bash', ['-e', '-c', start.run], {
+				env: { ...process.env, GITHUB_ENV: env },
+				encoding: 'utf8',
+			});
+			assert.strictEqual(result.status, 0, result.stderr);
+			const [, deadline] = readFileSync(env, 'utf8').match(/^RELEASE_NPM_SERVE_DEADLINE=(\d+)$/m);
+			const wait = Number(deadline) - before;
+			assert.ok(wait >= 1800 && wait <= 1802, `${wait}`);
+			// After the deadline, each of the seven platform packages and three main ones can still take a capped
+			// read to find its version, a full read-back overrun by one capped read, and a minute for its other
+			// reads and writes; the last can instead spend its three reads failing.
+			const script = readFileSync(join(scripts, 'release-npm.sh'), 'utf8');
+			const readBack = Number(script.match(/RELEASE_NPM_READBACK_SECONDS:-(\d+)\}/)[1]);
+			const [, fetchTimeout, retries] = script.match(/--fetch-timeout=(\d+) --fetch-retries=(\d+)/).map(Number);
+			const read = ((retries + 1) * fetchTimeout) / 1000 + 10;
+			const budget = wait + 10 * (read + readBack + read + 60) + 3 * read;
+			assert.ok(jobs['npm-tags']['timeout-minutes'] * 60 >= budget, `${budget} s`);
 		});
 
 		it('keeps each image variant to its own digests', () => {

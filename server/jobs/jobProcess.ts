@@ -13,6 +13,7 @@ import * as serverUtils from '../serverHelpers/serverUtilities.ts';
 import { runWithDispatchedOperation } from '../serverHelpers/operationAuthorizationState.ts';
 import { stripSuppliedParsedSqlObject } from '../serverHelpers/requestSanitization.ts';
 import * as jobs from './jobs.ts';
+import { releaseStagingOfJobById } from './jobOwnership.ts';
 import { recordJobResult } from './deferredJobCompletion.ts';
 import cloneDeep from 'lodash/cloneDeep.js';
 
@@ -24,6 +25,8 @@ import { getEnvBuiltInComponents } from './../../components/Application.ts';
 import { PACKAGE_ROOT } from '../../utility/packageUtils.js';
 import * as env from '../../utility/environment/environmentManager.ts';
 import { runStartup } from '../../utility/lifecycle.ts';
+// Its imports register onStartup callbacks that runStartup() below must find already registered.
+import '../itc/serverHandlers.ts';
 import { flushAnalyticsForExit } from '../../resources/analytics/write.ts';
 const JOB_NAME = process.env[(hdbTerms as any).PROCESS_NAME_ENV_PROP] as string;
 const JOB_ID = JOB_NAME.substring(4);
@@ -96,6 +99,9 @@ const JOB_ID = JOB_NAME.substring(4);
 		// A rejected updateJob must not skip handle cleanup and exit scheduling below (that would
 		// leak this worker's process-global RocksDB handles and leave the worker hanging).
 		let recorded = false;
+		// before the row reads ERROR, so a retry is not admitted while the archive it staged is on disk, and
+		// while the row still has the request that names it: this write leaves the row without one
+		if (jobObj.status === hdbTerms.JOB_STATUS_ENUM.ERROR) await releaseStagingOfJobById(JOB_ID);
 		try {
 			await jobs.updateJob(jobObj);
 			recorded = true;
