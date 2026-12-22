@@ -23,6 +23,16 @@ on:
 permissions:
   contents: read
 
+env:
+  # The Node major every native addon build and install check uses (node-gyp 13.1.0 needs ^22.22.2,
+  # ^24.15.0 or >=26). It moves with this file's and npm-package-app-e2e.yml's matrix images, which
+  # Renovate does not see; see renovate.json.
+  # renovate: hold node-native-build
+  NATIVE_BUILD_NODE: 24
+  # package.json's engines floor; Renovate never moves it.
+  # renovate: hold node-engines-floor
+  NODE_ENGINES_FLOOR: 22.18.0
+
 jobs:
   target:
     name: ${{ matrix.target }}
@@ -91,12 +101,11 @@ jobs:
             exit 1
           fi
 
-      # node-gyp 13.1.0 needs Node ^22.22.2, ^24.15.0 or >=26; check-latest takes the newest 24.x.
-      - name: Setup Node.js 24
+      - name: Setup Node.js ${{ env.NATIVE_BUILD_NODE }}
         if: ${{ !matrix.image }}
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 24
+          node-version: ${{ env.NATIVE_BUILD_NODE }}
           check-latest: true
           package-manager-cache: false
 
@@ -151,7 +160,7 @@ jobs:
         if: ${{ !matrix.image }}
         run: npm run typecheck:native
 
-      - name: Test on Node.js 24
+      - name: Test on Node.js ${{ env.NATIVE_BUILD_NODE }}
         if: ${{ !matrix.image }}
         run: npm run test:native
 
@@ -165,14 +174,14 @@ jobs:
           node native/scripts/pack.mts "$TARGET" native-pack "$VERSION"
           node native/scripts/smokeInstalled.mts native-pack
 
-      - name: Setup Node.js 22.18.0
+      - name: Setup Node.js ${{ env.NODE_ENGINES_FLOOR }}
         if: ${{ !matrix.image }}
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 22.24.0
+          node-version: ${{ env.NODE_ENGINES_FLOOR }}
           package-manager-cache: false
 
-      - name: Test on Node.js 22.18.0
+      - name: Test on Node.js ${{ env.NODE_ENGINES_FLOOR }}
         if: ${{ !matrix.image }}
         run: npm run test:native
 
