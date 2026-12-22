@@ -46,9 +46,11 @@ describeUnlessLmdb('offline archive restore and Harper startup', function () {
 
 	afterEach(async function () {
 		// a restore left waiting on its archive would hold the install open
-		writeFileSync(gate, '');
-		await restoring?.catch(() => {});
-		restoring = undefined;
+		if (restoring) {
+			writeFileSync(gate, '');
+			await restoring.catch(() => {});
+			restoring = undefined;
+		}
 		install?.remove();
 	});
 
@@ -152,14 +154,15 @@ describeUnlessLmdb('offline archive restore and Harper startup', function () {
 		const harper = spawn(process.execPath, [...process.execArgv, modules.harper, 'run'], {
 			cwd: install.root,
 			env,
+			// bounds the wait on 'close' below
 			timeout: 60000,
+			killSignal: 'SIGKILL',
 		});
 		let output = '';
 		harper.stdout.on('data', (data) => (output += data));
 		harper.stderr.on('data', (data) => (output += data));
 		const code = await new Promise((resolve, reject) => {
 			harper.once('error', reject);
-			// after its output has all arrived
 			harper.once('close', (exitCode, signal) => resolve(exitCode ?? signal));
 		});
 

@@ -6,19 +6,32 @@
  * The kernel releases it when its holder dies, so a reused process id never reads as a running restore.
  */
 import { randomUUID } from 'node:crypto';
-import { chownSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import {
+	closeSync,
+	constants,
+	fchownSync,
+	fstatSync,
+	openSync,
+	readdirSync,
+	readFileSync,
+	renameSync,
+	rmSync,
+	statSync,
+	writeFileSync,
+} from 'node:fs';
 import { join } from 'node:path';
 import { fileLockRelease, tryFileLock } from '@harperfast/rocksdb-js';
 import { ClientError } from '../utility/errors/hdbError.ts';
 import { getHdbBasePath } from '../utility/environment/environmentManager.ts';
 import logger from '../utility/logging/harper_logger.ts';
+import { isUnwritableRootError } from './restoreMarker.ts';
 
 // never removed: removing an OS-locked file lets two contenders lock different files of one name
 const LOCK_FILE = '.restore-offline.lock';
 // who holds it shared, for the refusal; beside the lock, whose bytes a Windows lock can make unreadable
 const OWNER_PREFIX = '.restore-offline.';
 const OWNER_RECORD =
-	/^\.restore-offline\.\d+-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.json(\.tmp)?$/;
+	/^\.restore-offline\.[1-9]\d*-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.json(\.tmp)?$/;
 
 let serverToken = 0;
 
@@ -32,7 +45,7 @@ function lockFile(base: string, shared: boolean): number {
 	try {
 		token = tryFileLock(path, shared);
 	} catch (error: any) {
-		const advice = ['EACCES', 'EPERM', 'EROFS'].includes(error?.code)
+		const advice = isUnwritableRootError(error)
 			? '; make it readable and writable by the account that runs Harper'
 			: '';
 		throw new Error(
@@ -40,16 +53,29 @@ function lockFile(base: string, shared: boolean): number {
 			{ cause: error }
 		);
 	}
-	// one created by root, as by `sudo harper restore_backup`, must still open for the account that owns the instance
-	if (token !== 0 && process.getuid?.() === 0) {
-		try {
-			const { uid, gid } = statSync(base);
-			chownSync(path, uid, gid);
-		} catch (error) {
-			logger.warn(`Could not give ${path} to the owner of ${base}`, error);
-		}
-	}
+	if (token !== 0 && process.getuid?.() === 0) giveToInstanceOwner(base, path);
 	return token;
+}
+
+/**
+ * One created by root, as by `sudo harper restore_backup`, must still open for the account that owns the
+ * instance. Changed through a descriptor, never followed through a link that account could plant, and
+ * only while root owns it, so access the file already gives is never revoked.
+ */
+function giveToInstanceOwner(base: string, path: string): void {
+	let fd: number | undefined;
+	try {
+		fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+		const file = fstatSync(fd);
+		if (!file.isFile() || file.nlink !== 1 || file.uid !== 0) return;
+		const { uid, gid } = statSync(base);
+		// the flock is on the binding's own descriptor, so closing this one keeps it
+		fchownSync(fd, uid, gid);
+	} catch (error) {
+		logger.warn(`Could not give ${path} to the owner of ${base}`, error);
+	} finally {
+		if (fd !== undefined) closeSync(fd);
+	}
 }
 
 function listDir(directory: string): string[] {
