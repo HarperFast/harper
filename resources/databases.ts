@@ -4680,6 +4680,8 @@ function declareTable<TableResourceType>(target: TableTarget, tableDefinition: T
 		fullTextFields,
 		createdTime,
 	} = tableDefinition;
+	// only a boolean seals or unseals: an untyped table() caller's 'false' would otherwise seal a new table on this thread only
+	if (typeof sealed !== 'boolean') sealed = undefined;
 	if (target.branch && residency) throw new ClientError('Cannot use sharding in application database branches', 400);
 	const auditExplicitlyEnabled = audit === true;
 	const auditExplicitlyDisabled = audit === false;
