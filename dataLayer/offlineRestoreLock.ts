@@ -17,12 +17,23 @@ import logger from '../utility/logging/harper_logger.ts';
 const LOCK_FILE = '.restore-offline.lock';
 // who holds it shared, for the refusal; beside the lock, whose bytes a Windows lock can make unreadable
 const OWNER_PREFIX = '.restore-offline.';
-const OWNER_SUFFIX = '.json';
+const OWNER_RECORD = /^\.restore-offline\.\d+-[0-9a-f-]{36}\.json(\.tmp)?$/;
 
 let serverToken = 0;
 
 function isOwnerRecord(name: string): boolean {
-	return name.startsWith(OWNER_PREFIX) && name.endsWith(OWNER_SUFFIX);
+	return OWNER_RECORD.test(name) && !name.endsWith('.tmp');
+}
+
+function lockFile(path: string, shared: boolean): number {
+	try {
+		return tryFileLock(path, shared);
+	} catch (error: any) {
+		throw new Error(
+			`Cannot open ${path}, which keeps Harper and offline archive restores from running at once (${error?.code ?? error?.message}); make it readable and writable by the account that runs Harper`,
+			{ cause: error }
+		);
+	}
 }
 
 function listDir(directory: string): string[] {
@@ -34,7 +45,7 @@ function listDir(directory: string): string[] {
 }
 
 function processAlive(pid: unknown): boolean {
-	if (!Number.isInteger(pid)) return false;
+	if (!Number.isInteger(pid) || (pid as number) <= 0) return false;
 	try {
 		process.kill(pid as number, 0);
 		return true;
@@ -50,7 +61,8 @@ function runningRestores(base: string): string[] {
 		if (!isOwnerRecord(name)) continue;
 		try {
 			const { pid, database } = JSON.parse(readFileSync(join(base, name), 'utf8'));
-			if (typeof database === 'string' && processAlive(pid)) running.push(`database '${database}' (pid ${pid})`);
+			if (typeof database === 'string' && processAlive(pid))
+				running.push(`database '${database}' (recorded pid ${pid})`);
 		} catch {
 			// removed or half-written: the refusal stands without it
 		}
@@ -58,16 +70,14 @@ function runningRestores(base: string): string[] {
 	return running.sort();
 }
 
-/**
- * Called by Harper's process before it touches the instance; holds the lock until the process exits.
- * Returns why Harper must not start when an offline archive restore holds it.
- */
+/** Held until the process exits; returns why Harper must not start when it cannot be taken. */
 export function holdServerAdmission(): string | undefined {
+	// a restart relaunches from the process that already holds it
 	if (serverToken !== 0) return;
 	const base = getHdbBasePath();
 	if (!base) return;
 	const path = join(base, LOCK_FILE);
-	const token = tryFileLock(path);
+	const token = lockFile(path, false);
 	if (token === 0) {
 		const running = runningRestores(base);
 		return running.length > 0
@@ -77,7 +87,7 @@ export function holdServerAdmission(): string | undefined {
 	serverToken = token;
 	// no offline restore can hold it now, so every record is one a dead restore left
 	for (const name of listDir(base)) {
-		if (!name.startsWith(OWNER_PREFIX) || name === LOCK_FILE) continue;
+		if (!OWNER_RECORD.test(name)) continue;
 		try {
 			rmSync(join(base, name), { force: true });
 		} catch (error) {
@@ -86,24 +96,27 @@ export function holdServerAdmission(): string | undefined {
 	}
 }
 
-/** For an offline archive restore's whole run, from before it reads any restore state to its last cleanup. */
 export function holdOfflineArchiveRestore(databaseName: string): () => void {
 	const base = getHdbBasePath();
-	const token = tryFileLock(join(base, LOCK_FILE), true);
+	const token = lockFile(join(base, LOCK_FILE), true);
 	if (token === 0) {
 		throw new ClientError(
-			'Harper is running or starting on this instance; run restore_backup again once it has started, which restores through it, or stop Harper first',
+			'Harper is running or starting on this instance; stop it and run restore_backup again, or, except for the system database, run it again once Harper has started, which restores through it',
 			409
 		);
 	}
-	const record = join(base, `${OWNER_PREFIX}${process.pid}-${randomUUID()}${OWNER_SUFFIX}`);
+	const record = join(base, `${OWNER_PREFIX}${process.pid}-${randomUUID()}.json`);
 	const temp = `${record}.tmp`;
 	try {
 		writeFileSync(temp, JSON.stringify({ pid: process.pid, database: databaseName }), { mode: 0o600 });
 		renameSync(temp, record);
 	} catch (error) {
-		rmSync(temp, { force: true });
 		logger.warn('Could not record this offline restore for the refusal a starting Harper prints', error);
+		try {
+			rmSync(temp, { force: true });
+		} catch {
+			// the next Harper start removes it
+		}
 	}
 	return () => {
 		try {

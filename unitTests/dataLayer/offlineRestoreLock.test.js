@@ -1,8 +1,10 @@
 'use strict';
 
 const assert = require('node:assert');
-const { existsSync, readdirSync, readFileSync, writeFileSync } = require('node:fs');
+const { spawn } = require('node:child_process');
+const { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } = require('node:fs');
 const { join } = require('node:path');
+const { stripVTControlCharacters } = require('node:util');
 const { isolatedInstall } = require('./fixtures/isolatedInstall.js');
 const { waitFor } = require('../waitFor.js');
 
@@ -13,10 +15,10 @@ const modules = {
 	offlineRestoreLock: require.resolve('#src/dataLayer/offlineRestoreLock'),
 	archiveExtractionLock: require.resolve('#src/dataLayer/archiveExtractionLock'),
 	archiveStaging: require.resolve('#src/dataLayer/archiveStaging'),
+	harper: require.resolve('#src/bin/harper'),
 };
 
-// Harper starting while `harper restore_backup file=` runs with it stopped (#5610): each process here is
-// a fresh one on an install of its own, as the CLI and the server are.
+// #5610: each process is a fresh one on an install of its own, as the CLI and the server are
 describeUnlessLmdb('offline archive restore and Harper startup', function () {
 	this.timeout(120000);
 	let install;
@@ -67,6 +69,8 @@ describeUnlessLmdb('offline archive restore and Harper startup', function () {
 				}, 20);
 				return stream;
 			};
+			// the source lane's restoreArchive.ts imports it by name
+			require('node:module').syncBuiltinESMExports();
 			try {
 				const result = await require(${JSON.stringify(modules.restoreArchive)}).restoreArchiveOffline(
 					{ database: ${JSON.stringify(NAME)} },
@@ -79,7 +83,7 @@ describeUnlessLmdb('offline archive restore and Harper startup', function () {
 		`);
 	}
 
-	/** What bin/run.ts does first, then the staging cleanup a startup it admits runs. */
+	/** bin/run.ts's admission, then the staging cleanup of a startup it admits. */
 	function startHarper() {
 		return install.runToReport(`
 			const refusal = require(${JSON.stringify(modules.offlineRestoreLock)}).holdServerAdmission();
@@ -96,7 +100,6 @@ describeUnlessLmdb('offline archive restore and Harper startup', function () {
 		return existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')) : undefined;
 	}
 
-	/** The restore, once it waits on its archive: its lock is taken and its areas created. */
 	function extracting() {
 		return waitFor(
 			() => {
@@ -127,7 +130,7 @@ describeUnlessLmdb('offline archive restore and Harper startup', function () {
 
 		const { refusal } = await startHarper();
 
-		assert.match(refusal, new RegExp(`offline restore_backup of database '${NAME}' \\(pid ${owner.pid}\\)`));
+		assert.match(refusal, new RegExp(`offline restore_backup of database '${NAME}' \\(recorded pid ${owner.pid}\\)`));
 		for (const area of owner.areas) assert.ok(existsSync(area), `${area} survives the refused start`);
 		assert.deepStrictEqual(extractionOwner(), owner);
 		writeFileSync(gate, '');
@@ -137,6 +140,36 @@ describeUnlessLmdb('offline archive restore and Harper startup', function () {
 		assert.deepStrictEqual(await readAlpha(), { alpha: { n: 1 }, afterArchive: null });
 		assert.deepStrictEqual(offlineRestoreRecords(), []);
 		assert.strictEqual((await startHarper()).refusal, null);
+	});
+
+	it('makes `harper run` exit with that refusal, leaving the restore its staging', async function () {
+		restoring = startOfflineRestore();
+		const owner = await extracting();
+		const home = join(install.root, 'home');
+		mkdirSync(home);
+		const env = { ...process.env, ROOTPATH: install.root, HOME: home, USERPROFILE: home };
+		delete env.STORAGE_PATH;
+		delete env.SCHEMAS_DATA_PATH;
+		const harper = spawn(process.execPath, [...process.execArgv, modules.harper, 'run'], {
+			cwd: install.root,
+			env,
+			timeout: 60000,
+		});
+		let output = '';
+		harper.stdout.on('data', (data) => (output += data));
+		harper.stderr.on('data', (data) => (output += data));
+		const code = await new Promise((resolve, reject) => {
+			harper.once('error', reject);
+			harper.once('exit', (exitCode, signal) => resolve(exitCode ?? signal));
+		});
+
+		const text = stripVTControlCharacters(output).slice(-2000);
+		assert.match(text, new RegExp(`offline restore_backup of database '${NAME}'`));
+		assert.strictEqual(code, 1);
+		for (const area of owner.areas) assert.ok(existsSync(area), area);
+		writeFileSync(gate, '');
+		const { report } = await restoring;
+		assert.strictEqual(report.error, undefined, report.error);
 	});
 
 	it('lets Harper start once the restore is killed, and that start clears what it left', async function () {
