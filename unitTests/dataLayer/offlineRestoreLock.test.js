@@ -140,7 +140,10 @@ describeUnlessLmdb('offline archive restore and Harper startup', function () {
 		`);
 	}
 
-	/** `harper restore_backup resume=true` with Harper stopped, held at its first read of the receipt and at one inside the publish. */
+	/**
+	 * `harper restore_backup resume=true` with Harper stopped, held at its first read of the receipt and again
+	 * past the publish's first await, where a resume that did not await the publish has already let go.
+	 */
 	function startOfflineResume(paused) {
 		return install.run(`
 			const fs = require('node:fs');
@@ -342,6 +345,18 @@ describeUnlessLmdb('offline archive restore and Harper startup', function () {
 			assert.strictEqual(report.statusCode, 409);
 			assert.match(report.error, /Harper is running or starting on this instance/);
 			assert.strictEqual(extractionOwner(), undefined);
+			assert.deepStrictEqual(offlineRestoreRecords(), []);
+
+			const resumed = await install.runToReport(`
+				try {
+					await require(${JSON.stringify(modules.restoreArchive)}).resumeArchiveRestoreOffline(${JSON.stringify(NAME)});
+					report({});
+				} catch (error) {
+					report({ error: error.message, statusCode: error.statusCode });
+				}
+			`);
+			assert.strictEqual(resumed.statusCode, 409);
+			assert.match(resumed.error, /run restore_backup resume=true again with it running/);
 			assert.deepStrictEqual(offlineRestoreRecords(), []);
 		} finally {
 			writeFileSync(gate, '');

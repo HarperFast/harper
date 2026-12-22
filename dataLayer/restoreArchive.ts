@@ -476,7 +476,10 @@ export async function resumeArchiveRestoreOffline(databaseName: string) {
 	validateDatabaseName(databaseName);
 	const databaseDir = resolveDatabasePath(databaseName);
 	// a Harper starting before the claim is retaken would withdraw it, staging and all, when no marker backs it
-	const release = holdOfflineArchiveRestore(databaseName);
+	const release = holdOfflineArchiveRestore(
+		databaseName,
+		'Harper is running or starting on this instance; run restore_backup resume=true again with it running, or, for the system database, once it has stopped. That start withdraws a restore that had not begun replacing the database, whose archive must then be sent again'
+	);
 	try {
 		const read = readRestoreReceipt(databaseDir);
 		const receipt = read.kind === 'valid' ? read.receipt : undefined;
