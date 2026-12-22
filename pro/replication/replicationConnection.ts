@@ -5674,7 +5674,9 @@ export class NodeReplicationConnection extends EventEmitter implements PrivatePa
 	authRejection?: AuthRejection;
 	// `held`: a copy-stall hold or an auth-rejection floor, which nudgeReconnect leaves alone
 	pendingReconnect?: { cancel: () => void; dueAt: number; held: boolean };
-	lastNudgeAt = -Infinity;
+	// one nudge per failure episode; see nudgeReconnect
+	nudgeSpent = false;
+	socketOpenedAt?: number;
 	acceptanceTimer?: ReturnType<typeof setTimeout>;
 	// past the peer's own authorization re-probe budget, which starts after the subscription request
 	acceptanceDelayMs = AUTH_REJECTION_PERSISTENCE_MS + SEND_AUTH_REPROBE_BUDGET_MS;
@@ -5828,6 +5830,7 @@ export class NodeReplicationConnection extends EventEmitter implements PrivatePa
 		logger.debug?.(`Connecting to ${this.url}, db: ${this.databaseName}, process ${process.pid}`);
 		this.socket.on('open', () => {
 			this.socket._socket.unref();
+			if (this.socket === socket) this.socketOpenedAt = this.now();
 			// in normal startup, just use info, but adjust log level to warn if we were previously disconnected, because there was a warn message on the disconnect and we want to keep symmetry
 			const connected = `Connected to ${this.url}${dial.path === PATH_PRIVATE ? ` at its private address ${dial.url}` : ''}, db: ${this.databaseName}`;
 			if (this.authRejection?.reported)
@@ -5933,6 +5936,7 @@ export class NodeReplicationConnection extends EventEmitter implements PrivatePa
 			// finally propagated its close. Acting on it would wrongly tear down the live connection (mark it
 			// disconnected, drop its subscription listener, reset its session). See harper-pro#420.
 			if (this.socket !== socket) return;
+			this.noteSocketClosed();
 			this.noteUnidentifiedSocketEnded(socket, socketError ?? (reasonBuffer?.toString() || `code ${code}`));
 			// This socket's own close listener (retireInstance) has already torn the instance down.
 			if (this.liveSession === session) this.liveSession = undefined;
@@ -6047,18 +6051,22 @@ export class NodeReplicationConnection extends EventEmitter implements PrivatePa
 			held: holdMs > 0 || floorMs > 0,
 		};
 	}
-	// The peer just connected in, so it is up (harper#5382). Without progress, at most once per backoff ceiling: two
-	// peers whose legs both fail after identifying would otherwise nudge each other on every attempt. See DESIGN.md.
+	// The peer just connected in, so it is up (harper#5382). Once until the leg makes progress or holds a socket open
+	// for a backoff ceiling: two peers whose legs both fail after identifying would otherwise keep nudging each other.
 	nudgeReconnect(): boolean {
 		const pending = this.pendingReconnect;
-		if (!pending || pending.held || this.intentionallyUnsubscribed || this.isFinished) return false;
-		const now = this.now();
-		if (now - this.lastNudgeAt < MAX_RETRY_TIME) return false;
+		if (!pending || pending.held || this.nudgeSpent || this.intentionallyUnsubscribed || this.isFinished) return false;
 		const delay = INITIAL_RETRY_TIME + Math.floor(this.random() * INITIAL_RETRY_TIME);
-		if (pending.dueAt - now <= delay) return false;
-		this.lastNudgeAt = now;
+		if (pending.dueAt - this.now() <= delay) return false;
+		this.nudgeSpent = true;
 		this.armReconnect(delay);
 		return true;
+	}
+	// An idle leg makes no progress, so a socket that stayed up this long also ends the episode.
+	noteSocketClosed() {
+		if (this.socketOpenedAt !== undefined && this.now() - this.socketOpenedAt >= MAX_RETRY_TIME)
+			this.nudgeSpent = false;
+		this.socketOpenedAt = undefined;
 	}
 	// A rejection returning within the slow cap of an acceptance continues that episode: the peer's authorization
 	// watch can refuse after its setup ack, and a fresh episode would restart the 30 s grace every time.
@@ -6151,9 +6159,9 @@ export class NodeReplicationConnection extends EventEmitter implements PrivatePa
 		this.quietSessionTimer.unref?.();
 	}
 	resetRetryBackoff() {
-		// a nudge always follows a backoff draw, so this also covers clearing lastNudgeAt off the per-frame path
+		// a nudge always follows a backoff draw, so this also clears nudgeSpent, off the per-frame path
 		if (this.retries !== 0 || this.retryBackoff?.attempts) {
-			this.lastNudgeAt = -Infinity;
+			this.nudgeSpent = false;
 			this.retries = 0;
 			this.retryBackoff?.reset();
 		}
@@ -6296,6 +6304,7 @@ export class NodeReplicationConnection extends EventEmitter implements PrivatePa
 	// connect. See harper-pro#420.
 	forceReconnect() {
 		if (this.intentionallyUnsubscribed || this.isFinished || this.reconnectScheduled) return;
+		this.noteSocketClosed();
 		this.reportDisconnected(false);
 		// Drop this connection's stale subscription listener before reconnecting. The close handler
 		// normally does this (removeAllListeners), but its socket-identity guard early-returns for a

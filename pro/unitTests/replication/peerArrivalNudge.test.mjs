@@ -58,7 +58,7 @@ describe('NodeReplicationConnection.nudgeReconnect', () => {
 		assert.equal(timers.armed.at(-1).ms, 500);
 	});
 
-	it('nudges a leg at most once per backoff ceiling', () => {
+	it('nudges a leg once per failure episode', () => {
 		const { connection, timers } = connectionWithClock({ random: () => 0.999 });
 		failedAttempts(connection, 6);
 		assert.equal(connection.nudgeReconnect(), true);
@@ -66,23 +66,34 @@ describe('NodeReplicationConnection.nudgeReconnect', () => {
 		assert.equal(connection.nudgeReconnect(), false);
 		assert.equal(timers.armed.length, armed);
 
-		timers.now += 29_000;
+		timers.now += 600_000;
 		failedAttempts(connection, 1);
-		assert.equal(connection.nudgeReconnect(), false);
-		timers.now += 1_000;
-		failedAttempts(connection, 1);
-		assert.equal(connection.nudgeReconnect(), true);
+		assert.equal(connection.nudgeReconnect(), false, 'time alone does not end the episode');
 	});
 
-	it('a leg whose nudged dials keep failing is nudged once per backoff ceiling', () => {
+	it('a leg whose nudged dials keep failing is not nudged again, however often its peer arrives', () => {
 		const { connection, timers } = connectionWithClock({ random: () => 0.999 });
 		let nudges = 0;
-		for (let second = 0; second < 90; second++) {
+		for (let second = 0; second < 600; second++) {
 			failedAttempts(connection, 1);
-			if (connection.nudgeReconnect()) nudges++;
+			// a socket that opens and fails within seconds of identifying
+			connection.socketOpenedAt = timers.now;
 			timers.now += 1_000;
+			connection.noteSocketClosed();
+			if (connection.nudgeReconnect()) nudges++;
 		}
-		assert.equal(nudges, 3);
+		assert.equal(nudges, 1);
+	});
+
+	it('a socket that stayed open for a backoff ceiling ends the episode, so an idle leg is nudged again', () => {
+		const { connection, timers } = connectionWithClock({ random: () => 0.999 });
+		failedAttempts(connection, 6);
+		assert.equal(connection.nudgeReconnect(), true);
+		connection.socketOpenedAt = timers.now;
+		timers.now += 30_000;
+		connection.noteSocketClosed();
+		failedAttempts(connection, 5);
+		assert.equal(connection.nudgeReconnect(), true);
 	});
 
 	it('progress after a nudge lets the next outage be nudged at once', () => {
