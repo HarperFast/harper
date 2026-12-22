@@ -40,7 +40,6 @@ const DB = 'data';
 const TABLE = 'StallTest';
 const CONNECT_TIMEOUT_MS = 60_000;
 const POLL_MS = 500;
-// How long one HTTP request to the subscriber may run.
 const PROBE_TIMEOUT_MS = 3_000;
 // The injector self-resumes a stalled worker after this long (keep in sync with workerStallInjector.mjs). The
 // test does not resume it over HTTP: while a worker is blocked, a reusePort listener cannot reliably route a

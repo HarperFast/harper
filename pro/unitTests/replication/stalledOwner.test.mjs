@@ -213,7 +213,7 @@ describe('trustWorkerSilence', () => {
 	});
 });
 
-// Both lags also open a gap past two reconcile intervals between ticks (DESIGN item 10).
+// Either lag opens a gap past two reconcile intervals between ticks (DESIGN item 10).
 describe('silence tracking across a clock step and a main-thread stall', () => {
 	const INTERVAL = 5_000; // subscriptionManager.ts RECONCILE_INTERVAL_MS
 	function tracker() {
