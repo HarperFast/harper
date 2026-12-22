@@ -850,6 +850,8 @@ describeUnlessLmdb('restore publication', function () {
 			undoLinks.push(async () => {
 				if (database) await closeDatabase(database);
 				if (lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink()) unlinkSync(path);
+				// the engine's registry holds a database by its real path until the process exits, so its files stay there
+				if (database) return;
 				if (existsSync(target) && !existsSync(path)) renameSync(target, path);
 				else rmSync(target, { recursive: true, force: true });
 			});
