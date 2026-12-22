@@ -5671,7 +5671,6 @@ export class NodeReplicationConnection extends EventEmitter implements PrivatePa
 	retryBackoff?: Backoff;
 	authBackoff?: Backoff;
 	authRejection?: AuthRejection;
-	// `held`: a copy-stall hold or an auth-rejection floor, which nudgeReconnect leaves alone
 	pendingReconnect?: { cancel: () => void; dueAt: number; held: boolean };
 	nudgeSpent = false;
 	socketOpenedAt?: number;
@@ -6157,8 +6156,7 @@ export class NodeReplicationConnection extends EventEmitter implements PrivatePa
 		this.quietSessionTimer.unref?.();
 	}
 	resetRetryBackoff() {
-		// a nudge always follows a backoff draw, so the guard holds whenever nudgeSpent is set
-		if (this.retries !== 0 || this.retryBackoff?.attempts) {
+		if (this.retries !== 0 || this.retryBackoff?.attempts || this.nudgeSpent) {
 			this.nudgeSpent = false;
 			this.retries = 0;
 			this.retryBackoff?.reset();

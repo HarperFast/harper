@@ -1,5 +1,6 @@
 import assert from 'node:assert';
 import { NodeReplicationConnection } from '#src/pro/replication/replicationConnection';
+import { notifyShardingRecoveryChange } from '#src/pro/replication/shardingRecovery';
 
 // harper#5382
 describe('NodeReplicationConnection.nudgeReconnect', () => {
@@ -152,6 +153,20 @@ describe('NodeReplicationConnection.nudgeReconnect', () => {
 		failedAttempts(connection, 1);
 		assert.ok(timers.armed.at(-1).ms >= 30_000);
 		assert.equal(connection.nudgeReconnect(), false);
+	});
+
+	it('a copy hold that ends early re-arms the rest of the rejection floor once, still held', () => {
+		const { connection, timers } = connectionWithClock();
+		connection.armReconnect(60_000, 60_000, 30_000);
+		timers.now += 5_000;
+		notifyShardingRecoveryChange('db');
+		assert.equal(timers.armed.length, 2);
+		assert.equal(timers.armed[1].ms, 25_000);
+		assert.equal(connection.pendingReconnect.held, true);
+		assert.equal(connection.nudgeReconnect(), false);
+		notifyShardingRecoveryChange('db');
+		assert.equal(timers.armed.length, 2, 'the re-armed floor registers no wake watch of its own');
+		assert.equal(timers.connects, 0);
 	});
 
 	it('does nothing once the leg is unsubscribed', () => {
