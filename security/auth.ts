@@ -776,7 +776,11 @@ function updateSession(this: SessionState, updatedSession) {
 		delete updatedSession.user;
 	if (updatedSession.user != null)
 		updatedSession.signedInAt = signInTimeOf(this.storedSession, updatedSession, signingIn, request.user);
-	const tracksSignIn = updatedSession.user != null || this.storedSession?.user != null;
+	const stored = this.storedSession;
+	// the snapshot later writes date from changes only when this write signs someone in or out
+	const signInChanged =
+		(updatedSession.user ?? null) !== (stored?.user ?? null) ||
+		(updatedSession.user != null && updatedSession.signedInAt !== storedSignInTime(stored));
 	const sessions = getSessionTable();
 	let written;
 	if (pendingPrincipal || endingSession || signsOut) {
@@ -797,10 +801,10 @@ function updateSession(this: SessionState, updatedSession) {
 			if (signsOut) this.providerExpiresAt = undefined;
 		});
 	} else written = sessions.put(updatedSession, { expiresAt });
-	if (!tracksSignIn && !publishAfterWrite) return written;
+	if (!signInChanged && !publishAfterWrite) return written;
 	const { user, signedInAt } = updatedSession;
 	return Promise.resolve(written).then((result) => {
-		if (tracksSignIn) this.storedSession = { user, signedInAt };
+		if (signInChanged) this.storedSession = { user, signedInAt };
 		if (publishAfterWrite) publish();
 		return result;
 	});
@@ -844,7 +848,9 @@ const validTime = (time: unknown): number | undefined =>
 
 /** A session row's sign-in: its `signedInAt`, else (an earlier release's row) its last write. */
 function storedSignInTime(session): number | undefined {
-	return validTime(session?.signedInAt) ?? validTime(session?.getUpdatedTime?.());
+	if (session == null) return undefined;
+	const writtenAt = typeof session.getUpdatedTime === 'function' ? session.getUpdatedTime() : undefined;
+	return validTime(session.signedInAt) ?? validTime(writtenAt);
 }
 
 /**

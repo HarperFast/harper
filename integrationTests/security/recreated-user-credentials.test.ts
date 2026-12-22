@@ -127,6 +127,8 @@ suite(
 		test('a token issued in the same second as the recreation is still refused', async () => {
 			// whole-second `iat` cannot order these; the millisecond claim can
 			const { operation_token } = await tokens();
+			const claims = JSON.parse(Buffer.from(operation_token.split('.')[1], 'base64url').toString());
+			strictEqual(typeof claims.iat_ms, 'number', 'the token carries the millisecond claim');
 			await recreateUser();
 			const byToken = await userInfoWithToken(operation_token);
 			strictEqual(byToken.status, 401, byToken.text);
