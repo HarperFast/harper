@@ -111,10 +111,11 @@ describe('NodeReplicationConnection.nudgeReconnect', () => {
 		connection.random = () => 0.5;
 		assert.equal(connection.nudgeReconnect(), false);
 		assert.equal(timers.armed.length, 1);
+	});
 
-		// time passing counts too: an escalated retry close to firing is not re-armed later
-		connection.random = () => 0.999;
-		failedAttempts(connection, 5);
+	it('leaves an escalated retry that is close to firing alone', () => {
+		const { connection, timers } = connectionWithClock({ random: () => 0.999 });
+		failedAttempts(connection, 6);
 		timers.now = connection.pendingReconnect.dueAt - 200;
 		connection.random = () => 0.5;
 		assert.equal(connection.nudgeReconnect(), false);

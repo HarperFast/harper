@@ -5596,7 +5596,7 @@ export async function createWebSocket(
 
 const INITIAL_RETRY_TIME = 500;
 const MAX_RETRY_TIME = 30_000;
-// Test-only: a fixed reconnect jitter draw in [0, 1).
+// Test-only
 const TEST_RECONNECT_RANDOM = process.env.HARPER_TEST_RECONNECT_RANDOM?.trim()
 	? Number(process.env.HARPER_TEST_RECONNECT_RANDOM)
 	: NaN;
@@ -6151,8 +6151,9 @@ export class NodeReplicationConnection extends EventEmitter implements PrivatePa
 		this.quietSessionTimer.unref?.();
 	}
 	resetRetryBackoff() {
-		this.lastNudgeAt = -Infinity;
+		// a nudge always follows a backoff draw, so this also covers clearing lastNudgeAt off the per-frame path
 		if (this.retries !== 0 || this.retryBackoff?.attempts) {
+			this.lastNudgeAt = -Infinity;
 			this.retries = 0;
 			this.retryBackoff?.reset();
 		}
