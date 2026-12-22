@@ -215,6 +215,7 @@ import {
 	ALTERNATE_COMPARATOR_NAMES,
 	keyPredicate,
 	SCALAR_TYPES,
+	SQL_VALUE,
 } from './search.ts';
 import { logger } from '../utility/logging/logger.ts';
 import { isStaticResourceInstance } from './staticResourceDispatch.ts';
@@ -2076,7 +2077,8 @@ interface TableResourceClass {
 // `chainedConditions` sub-entries are intentionally left shared: planning only
 // reads them (collapsing into the parent's value/comparator), never writes them.
 // Module-scoped (stateless) so it isn't re-created on every search().
-function cloneConditions(conditions: any[]): any[] {
+// `sqlValue` marks each leaf `SQL_VALUE`, for a target the SQL engine built (sqlEngine/DESIGN.md, Pushed values).
+function cloneConditions(conditions: any[], sqlValue = false): any[] {
 	return conditions.map((condition) => {
 		if (condition == null || typeof condition !== 'object') return condition;
 		if (Array.isArray(condition)) {
@@ -2085,7 +2087,8 @@ function cloneConditions(conditions: any[]): any[] {
 			return Object.assign(condition.slice(), condition);
 		}
 		const copy = { ...condition };
-		if (copy.conditions) copy.conditions = cloneConditions(copy.conditions);
+		if (copy.conditions) copy.conditions = cloneConditions(copy.conditions, sqlValue);
+		else if (sqlValue) copy[SQL_VALUE] = true;
 		return copy;
 	});
 }
@@ -9664,7 +9667,7 @@ export function makeTable(options): TableResourceClass {
 			// misplans (harper#1572). Copy the array and every entry (recursing into
 			// nested `and`/`or` groups) up front so all downstream mutation is on our own
 			// objects. Entries are small and shallow; the clone is cheap next to the query.
-			conditions = cloneConditions(conditions);
+			conditions = cloneConditions(conditions, target[SQL_VALUE] === true);
 			if (hasRelationships && isRowScopedUser(context?.user)) refuseScopedConditionPaths(conditions, sort, context);
 			let orderAlignedCondition;
 			let syntheticOrderCondition;
@@ -10459,7 +10462,7 @@ export function makeTable(options): TableResourceClass {
 					if (!attribute) {
 						if (attribute_name != null && !target.allowConditionsOnDynamicAttributes)
 							throw handleHDBError(new Error(), `${attribute_name} is not a defined attribute`, 404);
-					} else if (leafAttribute && condition.target === undefined) {
+					} else if (leafAttribute && condition.target === undefined && !condition[SQL_VALUE]) {
 						if (condition[1] === undefined)
 							condition.value = coerceConditionValue(condition.value, condition.comparator, leafAttribute);
 						else condition[1] = coerceConditionValue(condition[1], condition.comparator, leafAttribute);
