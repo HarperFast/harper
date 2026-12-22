@@ -34,16 +34,21 @@ import { ClientError, ServerError } from '../../utility/errors/hdbError.ts';
 import PermissionResponseObject from '../../security/data_objects/PermissionResponseObject.ts';
 import { sendItcEvent } from '../threads/itc.ts';
 import {
+	getWorkerCount,
 	hasThreadExited,
 	onMessageByType,
 	onThreadExit,
 	registerWorkerDataProvider,
+	workers,
 } from '../threads/manageThreads.ts';
 import {
 	registerWorkerGrantableOperation,
 	unregisterWorkerGrantableOperation,
 } from '../../utility/operationPermissions.ts';
-import { runWithOperationAuthorizationBypass } from './operationAuthorizationState.ts';
+import {
+	isOperationAuthorizationBypassed,
+	runWithOperationAuthorizationBypass,
+} from './operationAuthorizationState.ts';
 import { isOperationLogEnabled, operationLogViewOf, setOperationLogView } from '../../utility/operationLogView.ts';
 import { onStartup } from '../../utility/lifecycle.ts';
 
@@ -61,10 +66,15 @@ const NON_FORWARDABLE_FIELDS = ['baseRequest', 'baseResponse', 'fastifyResponse'
 // Bound how long the main thread waits for a worker to finish a forwarded operation. Past the
 // operations-API connection timeout the client socket is gone anyway; this just prevents a
 // wedged-but-alive worker from leaking pending forwards forever.
-let EXECUTE_TIMEOUT_MS = env.get(terms.CONFIG_PARAMS.OPERATIONSAPI_NETWORK_TIMEOUT) || 120_000;
+let EXECUTE_TIMEOUT_MS = configuredExecuteTimeoutMs();
 onStartup(() => {
-	EXECUTE_TIMEOUT_MS = env.get(terms.CONFIG_PARAMS.OPERATIONSAPI_NETWORK_TIMEOUT) || 120_000;
+	EXECUTE_TIMEOUT_MS = configuredExecuteTimeoutMs();
 });
+
+/** How long the caller of a forwarded operation waits for it to finish. */
+export function configuredExecuteTimeoutMs(): number {
+	return env.get(terms.CONFIG_PARAMS.OPERATIONSAPI_NETWORK_TIMEOUT) || 120_000;
+}
 
 // Dispatch functions injected by serverUtilities at its module load (it statically imports this
 // module, so a plain import here would be a cycle; a runtime require of a .ts path doesn't
@@ -313,14 +323,17 @@ function sendExecuteRequest(
 	targetThreadId: number,
 	forwardBody: any,
 	bypassAuth: boolean,
-	logView: Record<string, unknown> | undefined
+	logView: Record<string, unknown> | undefined,
+	sentAt: number
 ): Promise<any> | undefined {
+	// a fallback hop shares the wait that began with the first send
+	if (sentAt + EXECUTE_TIMEOUT_MS <= Date.now()) throw executeTimedOut(name);
 	const requestId = nextRequestId++;
 	let sent;
 	try {
 		sent = threads.sendToThread(targetThreadId, {
 			type: terms.ITC_EVENT_TYPES.OPERATION_EXECUTE_REQUEST,
-			message: { requestId, body: forwardBody, bypassAuth, originator: threadId, logView },
+			message: { requestId, body: forwardBody, bypassAuth, originator: threadId, logView, sentAt },
 		});
 	} catch (error) {
 		// Structured-clone failure (e.g. a function or native handle on the request body) is a
@@ -333,11 +346,14 @@ function sendExecuteRequest(
 		);
 	}
 	if (!sent) return undefined;
+	// posting clones the body first, which takes time out of the same wait
+	const remaining = sentAt + EXECUTE_TIMEOUT_MS - Date.now();
+	if (remaining <= 0) throw executeTimedOut(name);
 	return new Promise((promiseResolve, promiseReject) => {
 		const timer = setTimeout(() => {
 			pendingExecutions.delete(requestId);
-			promiseReject(new ServerError(`Timed out waiting for another thread to execute operation '${name}'`, 503));
-		}, EXECUTE_TIMEOUT_MS);
+			promiseReject(executeTimedOut(name));
+		}, remaining);
 		timer.unref();
 		pendingExecutions.set(requestId, {
 			targetThreadId,
@@ -353,13 +369,18 @@ function sendExecuteRequest(
 	});
 }
 
+function executeTimedOut(name: string): ServerError {
+	return new ServerError(`Timed out waiting for another thread to execute operation '${name}'`, 503);
+}
+
 async function executeMainThreadOperation(name: string, body: any, bypassAuth: boolean): Promise<any> {
 	const pending = sendExecuteRequest(
 		name,
 		MAIN_THREAD_ID,
 		withoutNonForwardableFields(body),
 		bypassAuth,
-		forwardedLogView(body)
+		forwardedLogView(body),
+		Date.now()
 	);
 	if (!pending) throw new ServerError(`Operation '${name}' runs on the main thread, which is unreachable`, 503);
 	return pending;
@@ -369,13 +390,14 @@ async function executeRemoteOperation(name: string, body: any, bypassAuth: boole
 	const workerIds = registeredByWorker.get(name);
 	const forwardBody = withoutNonForwardableFields(body);
 	const logView = forwardedLogView(body);
+	const sentAt = Date.now();
 
 	// Pick one live registering worker (rotating for spread), pruning ids whose port is gone.
 	// sendToThread returning false means the worker exited; try the next one.
 	while (workerIds?.size) {
 		const candidates = [...workerIds];
 		const targetThreadId = candidates[rotation++ % candidates.length];
-		const pending = sendExecuteRequest(name, targetThreadId, forwardBody, bypassAuth, logView);
+		const pending = sendExecuteRequest(name, targetThreadId, forwardBody, bypassAuth, logView, sentAt);
 		if (pending) return pending;
 		// The port is gone, so this thread's claims go with it — grantability included, which
 		// handleThreadExit would otherwise not retract while other workers still route the name.
@@ -389,6 +411,98 @@ async function executeRemoteOperation(name: string, body: any, bypassAuth: boole
 	);
 }
 
+const forwardedAt = new WeakMap<object, number>();
+
+/** When the thread waiting on a forwarded operation sent it; that thread's wait started then, not when this one began. */
+export function operationForwardedAt(body: unknown): number | undefined {
+	return body !== null && typeof body === 'object' ? forwardedAt.get(body) : undefined;
+}
+
+/** Thrown by a forwarded operation that needs application state its worker lacks, so the next worker is tried. */
+export const APPLICATION_STATE_MISSING = 'APPLICATION_STATE_MISSING';
+
+/**
+ * Whether this worker lacks the application state a forwarded request to `operationFunction` needs. The permission
+ * check runs before the handler, against that same state, so its refusal can mean only that.
+ */
+export function lacksApplicationState(operationFunction: any, body: any): boolean {
+	try {
+		return operationFunction?.lacksApplicationState?.(body) === true;
+	} catch {
+		return false;
+	}
+}
+
+// a forwarding thread reads the code to try the next worker; a client is never meant to see it
+function withoutRoutingCode(error: any): any {
+	if (error?.code === APPLICATION_STATE_MISSING) delete error.code;
+	return error;
+}
+
+/**
+ * Wraps a built-in operation that needs application state, such as a table's source, which components register on
+ * each worker. On a main thread that does not load applications, the operation runs on an admitted shared HTTP worker,
+ * or on an isolated application's worker; that worker runs the permission check again with the forwarded `hdb_user`.
+ */
+export function runOnApplicationWorker<T extends (body: any) => any>(
+	name: string,
+	handler: T,
+	lacksState?: (body: any) => boolean
+): T {
+	const onWorker = async function (body: any) {
+		// a main thread that loads applications (threads.count 0) has a worker count
+		if (!isMainThread || getWorkerCount() !== undefined) {
+			if (operationForwardedAt(body) !== undefined) return handler(body);
+			try {
+				return await handler(body);
+			} catch (error) {
+				throw withoutRoutingCode(error);
+			}
+		}
+		return executeOnApplicationWorker(name, body, isOperationAuthorizationBypassed());
+	};
+	// verifyPerms finds an operation's permissions by its handler's name
+	Object.defineProperty(onWorker, 'name', { value: handler.name, configurable: true });
+	if (lacksState) Object.defineProperty(onWorker, 'lacksApplicationState', { value: lacksState });
+	return onWorker as T;
+}
+
+// a worker that found the table says most, then one that refused a table it does not have, then a missing table
+function missingStateRank(error: any): number {
+	return error.statusCode === 404 ? 0 : error.statusCode === 403 ? 1 : 2;
+}
+
+async function executeOnApplicationWorker(name: string, body: any, bypassAuth: boolean): Promise<any> {
+	const forwardBody = withoutNonForwardableFields(body);
+	const logView = forwardedLogView(body);
+	// a fallback hop after a worker without the application's state does not restart the caller's wait
+	const sentAt = Date.now();
+	// a worker held for a deploy's certification could run the release that deploy is still deciding on
+	const runnable = (worker: any) =>
+		worker.name === terms.THREAD_TYPES.HTTP && !worker.wasShutdown && worker.admitted === true;
+	const shared = workers.filter((worker: any) => runnable(worker) && worker.application === undefined);
+	const start = rotation++;
+	const targets = [
+		...shared.map((_worker, index) => shared[(start + index) % shared.length]),
+		...workers.filter((worker: any) => runnable(worker) && worker.application !== undefined),
+	];
+	let missing: any;
+	for (const target of targets) {
+		// during a rolling deploy, workers of the old release can lack a source the new release added
+		if (!runnable(target)) continue;
+		const pending = sendExecuteRequest(name, target.threadId, forwardBody, bypassAuth, logView, sentAt);
+		if (!pending) continue;
+		try {
+			return await pending;
+		} catch (error) {
+			if (error?.code !== APPLICATION_STATE_MISSING) throw error;
+			if (!missing || missingStateRank(error) > missingStateRank(missing)) missing = error;
+		}
+	}
+	if (missing) throw withoutRoutingCode(missing);
+	throw new ServerError(`Operation '${name}' runs on a worker thread, and no worker thread is available`, 503);
+}
+
 /**
  * ITC handler, receiving side: execute a forwarded operation through the normal dispatch path
  * (permission check + processLocalTransaction) and send the result back to the requesting thread.
@@ -400,10 +514,12 @@ export async function operationExecuteRequestHandler(event: {
 		bypassAuth?: boolean;
 		originator: number;
 		logView?: Record<string, unknown>;
+		sentAt?: number;
 	};
 }) {
-	const { requestId, body, bypassAuth, originator, logView } = event.message;
+	const { requestId, body, bypassAuth, originator, logView, sentAt } = event.message;
 	if (logView) setOperationLogView(body, () => logView);
+	if (typeof sentAt === 'number') forwardedAt.set(body, sentAt);
 	let response;
 	try {
 		const localDispatch = operationDispatchState.local;
