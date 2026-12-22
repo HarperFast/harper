@@ -130,6 +130,10 @@ export function armResumeFence(): ResumeFence | undefined {
  * Whether `connection` may write the (database, peer) subscription truth (state, liveness, close code): it
  * owns the subscription (`nodeSubscriptions`, harper-pro#431) and this worker is not waiting out a resume
  * barrier. Every owner-class write and the fire classification read this, never the marker alone.
+ *
+ * Performance: once armed, this reads `performance.now()` on every call, including once per received record
+ * (`noteReceiveLiveness`): about 18 ns per call on Node 24, against microseconds to decode and write the
+ * record. The read can't move to the timer: a resumed loop may handle a pong or record before the timer turns.
  */
 export function ownsSubscriptionTruth(connection: { nodeSubscriptions?: unknown } | undefined): boolean {
 	return connection?.nodeSubscriptions !== undefined && !fence?.fenced();
