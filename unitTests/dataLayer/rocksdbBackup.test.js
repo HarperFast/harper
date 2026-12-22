@@ -2013,6 +2013,22 @@ describe('rocksdbBackup', function () {
 			);
 		});
 
+		it('restores into a name no LMDB file could have, since .mdb would pass the file name limit', async function () {
+			if (process.platform === 'win32') this.skip(); // the whole path passes MAX_PATH there
+			await fixture(async ({ source, backupId }) => {
+				const target = 'n'.repeat(252);
+				const targetDir = resolveDatabasePath(target);
+				try {
+					assert.throws(() => statSync(`${targetDir}.mdb`), { code: 'ENAMETOOLONG' });
+					await restoreBackupOffline(source, backupId, target);
+					assert(existsSync(join(targetDir, 'CURRENT')));
+				} finally {
+					await closeLoadedDatabases();
+					rmSync(targetDir, { recursive: true, force: true });
+				}
+			});
+		});
+
 		it('checks the loaded RocksDB directory rather than a different computed path', async function () {
 			await fixture(async ({ source, backupId, backupDir }) => {
 				const actualDir = harperDatabase.recordsTable(source).primaryStore.rootStore.path;

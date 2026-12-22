@@ -1664,9 +1664,18 @@ export async function verifyBackupFiles(
 	await backups.verify(backupDir, backupId, { verifyWithChecksum, verifyTables });
 }
 
+function lmdbSiblingPresent(databaseDir: string): boolean {
+	try {
+		return pathPresent(`${resolve(databaseDir)}.mdb`);
+	} catch (error: any) {
+		// the directory's name can fit the filesystem's limit when no file can have it with .mdb appended
+		if (error?.code === 'ENAMETOOLONG') return false;
+		throw error;
+	}
+}
+
 export function assertRestoreTargetNotLmdb(databaseDir: string, databaseName: string): void {
-	const lmdbPath = `${resolve(databaseDir)}.mdb`;
-	if (pathPresent(lmdbPath)) {
+	if (lmdbSiblingPresent(databaseDir)) {
 		const earlier = readRestoreReceipt(databaseDir);
 		// the blob directories now hold the applied restore's blobs, so moving them would strand its records
 		if (earlier.kind === 'valid' && earlier.receipt.state === 'committed') {
