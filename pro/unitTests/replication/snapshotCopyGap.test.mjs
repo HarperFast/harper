@@ -15,6 +15,7 @@ import {
 	settleCopyBounds,
 	snapshotCopiesToPresent,
 	snapshotCopyGap,
+	snapshotRepairEnd,
 } from '#src/pro/replication/replicationConnection';
 import { setMainIsWorker } from '#js/server/threads/manageThreads';
 
@@ -41,6 +42,12 @@ describe('A node that joined from a snapshot, asking the source it was taken fro
 			snapshotCopyGap('', true, () => '-'),
 			undefined
 		);
+	});
+	it('presents a mark that matches nothing when its stamp cannot be read, since the route may stand on a join start', () => {
+		assert.strictEqual(present({ joined: null }), '');
+		assert.strictEqual(present({ joined: null, row: { seqId: FLOOR + 5 } }), '');
+		assert.strictEqual(present({ joined: null, row: undefined }), undefined);
+		assert.strictEqual(present({ joined: null, cursor: { copyStartTime: 1, currentTable: 'Item' } }), undefined);
 	});
 	for (const [label, overrides] of [
 		['once anything has arrived on the route', { row: { seqId: FLOOR + 5 } }],
@@ -106,6 +113,20 @@ describe('A source deciding whether a snapshot it gave still holds what its log 
 	});
 });
 
+describe('The position a copy sent to repair a snapshot ends at', () => {
+	const START = positionBefore(1_700_000_000_000);
+
+	it('is above the requester’s start when this node has been idle since before the snapshot', () => {
+		const end = snapshotRepairEnd(START - 60_000, START);
+		assert.ok(end > START, 'the requester stores it over its join start, and stops presenting its snapshot');
+		assert.ok(end - START < 1, 'and skips nothing later than the start it asked from');
+	});
+	it('is the copy’s own anchor when that is later, and for a copy that repairs no snapshot', () => {
+		assert.strictEqual(snapshotRepairEnd(START + 60_000, START), START + 60_000);
+		assert.strictEqual(snapshotRepairEnd(START - 60_000, undefined), START - 60_000);
+	});
+});
+
 describe('Waiting for the base copy a database is receiving to end', () => {
 	const reservation = (pass) => ({ key: [Symbol.for('copyBound'), 1, 'reserved', pass] });
 	function store(passes, live) {
@@ -135,6 +156,10 @@ describe('Waiting for the base copy a database is receiving to end', () => {
 		stopped = true;
 		assert.strictEqual(await waiting, false);
 	});
+	it('reads nothing once told to stop, as the database may be gone by then', async () => {
+		const retired = { dbisDb: { getRange: () => assert.fail('scanned a retired store') }, hasLock: () => true };
+		assert.strictEqual(await awaitNoLiveCopyPass(retired, 60_000, () => true), false);
+	});
 });
 
 describe('A base copy pass a database begins receiving', function () {
@@ -154,14 +179,12 @@ describe('A base copy pass a database begins receiving', function () {
 		const rootStore = T.primaryStore.rootStore;
 		const copier = getIdOfRemoteNode('copy-pass-sender', T.auditStore);
 		const none = receivedCopiesMark(T.dbisDB);
-		// a commit of a pass already begun leaves the mark alone
 		await persistMergedCopyBounds(T.dbisDB, new Map([[copier, 500]]), copier, rootStore, 'earlier', 400);
 		assert.strictEqual(receivedCopiesMark(T.dbisDB), none);
 		await settleCopyBounds(T.dbisDB, new Map([[copier, 450]]), copier, rootStore, 'earlier');
 
 		assert.ok(rootStore.tryLock(copyPassLockKey('pass-1')));
 		try {
-			// the first commit names the pass even when it reserves nothing new
 			assert.strictEqual(
 				await persistMergedCopyBounds(T.dbisDB, new Map(), copier, rootStore, 'pass-1', undefined, true),
 				true
@@ -186,7 +209,6 @@ describe('A base copy pass a database begins receiving', function () {
 			rootStore.unlock(copyPassLockKey('pass-1'));
 		}
 		assert.strictEqual(await awaitNoLiveCopyPass(rootStore, 50), true);
-		// a snapshot taken now holds the pass, so its joiner is replayed to
 		assert.strictEqual(
 			snapshotCopyGap(receivedCopiesMark(T.dbisDB), true, () => receivedCopiesMark(T.dbisDB)),
 			undefined

@@ -35,7 +35,6 @@ process.env.HARPER_INTEGRATION_TEST_INSTALL_SCRIPT = join(
 
 // a database records its first origin-closed floor on a 5s tick, and one without a floor is copied
 const FIRST_FLOOR_MS = 12_000;
-// how long the joiner waits between restoring the snapshot and joining the leader
 const HOLD_MS = 90_000;
 const RESTORED = `Restored database '${DATABASE}' from the leader's snapshot`;
 
@@ -123,7 +122,6 @@ async function startLeaderBehindItsMember(ctx, expected, started, { leaderEnv = 
 	return { leader, copyIntoLeader, removeMember };
 }
 
-/** Starts a joiner that restores the leader's snapshot and then holds before it joins the leader. */
 async function startHeldJoiner(ctx, leader, started, holdMs) {
 	const hostname = await getNextAvailableLoopbackAddress();
 	const joinerCtx = { name: ctx.name, harper: { hostname } };
@@ -179,18 +177,15 @@ suite(
 				`the leader did not say why it copied to the joiner: ${leaderLog.slice(-4000)}`
 			);
 			ok(leaderLog.includes(copyStartLine(joiner)), 'the leader sent the joiner a base copy');
-			await assertLiveWritesReach(leader, joiner, expected);
-
-			// the joiner has received from the leader, so it asks as any member does and is not copied to again
+			// the leader has written nothing since before the snapshot, so its copy ended at an older position than
+			// the joiner's: a joiner still on its join start would be copied to again on every reconnect
 			await killHarper(joinerCtx);
-			await put(leader, [{ id: 'while-away', value: 'from-leader' }]);
-			expected.set('while-away', 'from-leader');
 			await startHarper(joinerCtx, {
 				config: nodeConfig(joiner.hostname),
 				env: { HARPER_NO_FLUSH_ON_EXIT: true },
 			});
 			await waitForAvailable(joinerCtx.harper);
-			await waitForSameRows([leader, joinerCtx.harper], expected, 'the restarted joiner to follow the leader');
+			await assertLiveWritesReach(leader, joinerCtx.harper, expected);
 			deepStrictEqual(count(await readLogSince(leader, mark), copyStartLine(joiner)), 1, 'one base copy to the joiner');
 		});
 	}
@@ -236,7 +231,7 @@ suite(
 		// how long the leader holds the first commit of the copy it receives, which keeps that pass live
 		const PASS_MS = 90_000;
 		const JOIN_HOLD_MS = 60_000;
-		const ASKED_AGAIN = 'which it is still receiving; closing so the peer asks again';
+		const ASKED_AGAIN = 'this node is still receiving a base copy, so it closes for the peer to ask again';
 
 		after(() => teardownStarted(started));
 
