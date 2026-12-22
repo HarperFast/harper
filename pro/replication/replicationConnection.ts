@@ -13610,7 +13610,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 							: copyStored.storedBlob
 						: undefined;
 				if (tiedStoredBlob && discardTiedRecordBlobs(auditRecord, tableDecoder, id, false, tiedStoredBlob)) {
-					if (!inCopyMode && !recordedFrameTxnLogKey && localSourceNodeId !== 0) {
+					if (!inCopyMode && !recordedFrameTxnLogKey && !fromThisNode) {
 						recordedFrameTxnLogKey = true;
 						replicationSharedStatus[RECEIVED_VERSION_POSITION] = Math.max(
 							frameTxnLogKey,
