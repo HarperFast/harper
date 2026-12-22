@@ -2249,9 +2249,8 @@ export async function startOnMainThread(options) {
 					at: Date.now(),
 					rejected: connection.rejected === true,
 				};
-			if (connection.finished) {
-				return;
-			} // intentionally closed connection
+			// Intentionally closed, or a peer this node has unsubscribed from, which is no failover origin any more.
+			if (connection.finished || existingWorkerEntry.unsubscribed) return;
 			if (shardingLayout(connection.database)) {
 				updateShardingFailover(connection.database);
 				return;
@@ -2487,6 +2486,7 @@ export async function startOnMainThread(options) {
 	// A removed peer, or one this node unsubscribed from for `onlyDatabase`, is no failover origin any more there:
 	// retire every proxy that relays it.
 	function retireProxiesOf(name: string, onlyDatabase?: string) {
+		if (!name) return;
 		const liveWorkers = replicationWorkers();
 		for (const dbReplicationWorkers of connectionReplicationMap.values()) {
 			for (const [database, entry] of dbReplicationWorkers) {
