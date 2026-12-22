@@ -33,7 +33,7 @@ import {
 	type BlobReferenceAssessment,
 } from '../resources/blob.ts';
 import { assertBlobSnapshotRestorable, fsyncTree, restoreBlobSnapshot } from './blobBackup.ts';
-import type { StagedRecord } from './archiveStaging.ts';
+import type { InstalledPart, StagedRecord } from './archiveStaging.ts';
 import type { BackupManifest } from './backupManifest.ts';
 import { readRestoreReceipt } from './restoreReceipt.ts';
 import { RESTORE_META_DIR } from './restoreMarker.ts';
@@ -92,6 +92,7 @@ export interface RestoreEvidence {
 	durability: 'full' | 'no-directory-fsync';
 	/** A staged proof's stores read to their end, beyond the primary stores the blob assessment reads. */
 	stores_read?: string[];
+	installed_parts?: InstalledPart[];
 }
 
 async function probeEngineLock(databaseName: string, databasePath: string): Promise<void> {
@@ -594,12 +595,14 @@ async function proveStaged(args: ProveStagedArgs): Promise<Pick<StagedRecord, 'g
 /**
  * The staged branch of apply-and-prove: verify that the proven parts are still staged or already
  * installed and still belong where configuration puts them, rename each into place, then check that
- * what opens at the destination is the generation the staged proof stamped. An engine-only archive
- * installs its engine part alone, after its references are checked again against the blob roots here,
- * unless its staged proof found none: the staged engine part cannot gain one.
+ * every part is the directory the staged proof recorded and that what opens at the destination is the
+ * generation it stamped. An engine-only archive installs its engine part alone, after its references
+ * are checked again against the blob roots here, unless its staged proof found none: the staged engine
+ * part cannot gain one.
  */
 async function applyStagedAndProve(args: ApplyAndProveArgs): Promise<RestoreEvidence> {
-	const { isEngineOnly, readStagedRecord, verifyStagedSwap, applyStagedSwap } = await import('./archiveStaging.ts');
+	const { isEngineOnly, readStagedRecord, verifyStagedSwap, applyStagedSwap, assertStagedSwapInstalled } =
+		await import('./archiveStaging.ts');
 	const checksLiveBlobs = (record: StagedRecord) =>
 		isEngineOnly(record) && (record.evidence as any)?.blobs?.references !== 0;
 	let rechecked: RestoreEvidence | undefined;
@@ -624,6 +627,7 @@ async function applyStagedAndProve(args: ApplyAndProveArgs): Promise<RestoreEvid
 		applyStagedSwap(record);
 	});
 	return inPhase('prove', async () => {
+		const installedParts = assertStagedSwapInstalled(record);
 		const generation = openRestoredGeneration(args.databasePath, args.databaseName);
 		let opened: DatabaseGeneration | undefined;
 		try {
@@ -656,6 +660,7 @@ async function applyStagedAndProve(args: ApplyAndProveArgs): Promise<RestoreEvid
 		return {
 			...staged,
 			...(rechecked ? { blobs: rechecked.blobs } : {}),
+			installed_parts: installedParts,
 			durability: directoryFsyncSupported(args.databasePath) ? 'full' : 'no-directory-fsync',
 		};
 	});

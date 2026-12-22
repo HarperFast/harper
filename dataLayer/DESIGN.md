@@ -242,8 +242,10 @@ database directory and next to each blob root), and installed by rename (harper#
   roots, so replay and `assessBlobReferences` never touch the live ones, and every opened store is read
   to its end, since the blob assessment reads only primary stores and a block is checksummed only when
   read; a column family no table opens is opened by name and read too. The swap renames only a `proven`
-  record's parts, after rechecking each destination against current configuration; the check after it
-  opens the generation and compares the stamped generation, and is not a second proof.
+  record's parts, after rechecking each destination against current configuration. The check after it
+  is not a second proof: `assertStagedSwapInstalled` stats every recorded part, independently of the
+  swap's loop, and fails unless each destination is the recorded directory (the receipt's
+  `installed_parts`); then the engine's stamped generation is compared.
 - **The swap table is decided from the disk.** Per part, whether the staged directory, the destination
   and `previous/` exist, and whether the destination is the staged directory's recorded inode, decide
   the action (`partAction`); a retry after any crash, on any route, runs the same table, and every

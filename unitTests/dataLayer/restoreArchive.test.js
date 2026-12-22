@@ -231,16 +231,19 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 
 	/**
 	 * A database with an index and a file-backed blob, archived with get_backup, then changed so the live
-	 * state differs from the archive in every record.
+	 * state differs from the archive in every record. `flushed: false` archives it as a serving database
+	 * has it, with the records in its transaction logs alone.
 	 */
-	async function seededDatabase({ gzip = true } = {}) {
+	async function seededDatabase({ gzip = true, flushed = true } = {}) {
 		const name = `restore_archive_${process.pid}_${++sequence}`;
 		databases.push(name);
 		const Items = table(definition(name));
 		await putWithBlob(Items, 'a', 'archived', randomBytes(BLOB_BYTES));
 		await Items.put({ id: 'only-in-archive', label: 'archived' });
-		await Items.primaryStore.rootStore.flush();
-		await Items.indices.label.flush?.();
+		if (flushed) {
+			await Items.primaryStore.rootStore.flush();
+			await Items.indices.label.flush?.();
+		}
 		const archived = await snapshot(Items);
 		const archive = await archiveOf(Items, name, { gzip });
 		await putWithBlob(Items, 'a', 'live', randomBytes(BLOB_BYTES));
@@ -447,6 +450,100 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 				false,
 				'no repository was needed'
 			);
+		});
+
+		/** The committed receipt's evidence, read when the restore publishes, before settling removes the receipt. */
+		async function committedEvidence(fixture, run) {
+			const signalling = require('#js/utility/signalling');
+			const signalSchemaChange = signalling.signalSchemaChange;
+			let evidence;
+			const restoreSignalling = replaceExport(signalling, 'signalSchemaChange', (message) => {
+				if (message?.restorePhase === 'reload' && readRestoreReceipt(fixture.dir).receipt?.state === 'committed') {
+					evidence = receiptOf(fixture.dir).evidence;
+				}
+				return signalSchemaChange(message);
+			});
+			try {
+				return { outcome: await run(), evidence };
+			} finally {
+				restoreSignalling();
+			}
+		}
+
+		function assertInstalledParts(evidence, record) {
+			assert.deepStrictEqual(
+				evidence.installed_parts,
+				record.parts.map((part) => ({
+					kind: part.kind,
+					...(part.index === undefined ? {} : { index: part.index }),
+					ino: String(statSync(part.destination, { bigint: true }).ino),
+				}))
+			);
+			for (const [i, part] of record.parts.entries()) assert.strictEqual(evidence.installed_parts[i].ino, part.ino);
+		}
+
+		it('commits a receipt naming every part it found installed after the swap, as the staged proof recorded it', async function () {
+			const fixture = await seededDatabase({ flushed: false });
+			let record;
+			const restoreRunner = replaceExport(
+				restoreChildRunnerModule,
+				'runRestoreChild',
+				async (command, args, options) => {
+					if (command === 'apply-and-prove') record = partsOf(args.stagingDir).record;
+					return runRestoreChild(command, args, options);
+				}
+			);
+			let committed;
+			try {
+				committed = await committedEvidence(fixture, () => uploadAndRun(fixture.name, fixture.archive));
+			} finally {
+				restoreRunner();
+			}
+
+			assert.ok(
+				record.parts.some((part) => part.kind === 'blobs'),
+				'precondition: the archive carries a blob root'
+			);
+			assertInstalledParts(committed.evidence, record);
+			assert.deepStrictEqual(await snapshot(loadedItems(fixture.name)), fixture.archived);
+			assert.strictEqual(readRestoreReceipt(fixture.dir).kind, 'absent');
+		});
+
+		it('does not commit a swap that left a blob root on the previous generation, and resume finishes it', async function () {
+			const fixture = await seededDatabase({ flushed: false });
+			const injected = join(scratch, `${fixture.name}.skipped`);
+			const savedExecArgv = process.execArgv;
+			process.env.HARPER_SKIP_BLOB_ROOT_FILE = injected;
+			process.execArgv = [...savedExecArgv, '--require', require.resolve('./fixtures/skipBlobRootRestoreChild.cjs')];
+			try {
+				await assert.rejects(
+					uploadAndRun(fixture.name, fixture.archive),
+					(error) =>
+						error.phase === 'prove' && /did not install blob root 0/.test(error.cause?.message ?? error.message)
+				);
+			} finally {
+				process.execArgv = savedExecArgv;
+				delete process.env.HARPER_SKIP_BLOB_ROOT_FILE;
+			}
+			assert.ok(existsSync(injected), 'the child ran the swap that skips blob root 0');
+			const receipt = receiptOf(fixture.dir);
+			assert.notStrictEqual(receipt.state, 'committed');
+			assert.strictEqual(restoreMarkerPresent(fixture.dir), true);
+			assert.strictEqual(loadedItems(fixture.name), undefined, 'the half-swapped database stays blocked');
+			const { record, engine, blobs } = partsOf(receipt.staging_dir);
+			assert.strictEqual(String(statSync(engine.destination, { bigint: true }).ino), engine.ino);
+			assert.ok(existsSync(blobs[0].staged), 'blob root 0 is still staged');
+			assert.ok(!existsSync(blobs[0].previous), 'and its previous generation was never moved aside');
+
+			const { outcome, evidence } = await committedEvidence(fixture, () =>
+				requestRestore(fixture.name, { resume: true })
+			);
+
+			assert.strictEqual(outcome.result.blob_integrity, 'verified');
+			assertInstalledParts(evidence, record);
+			assert.deepStrictEqual(await snapshot(loadedItems(fixture.name)), fixture.archived);
+			assert.strictEqual(readRestoreReceipt(fixture.dir).kind, 'absent');
+			assert.deepStrictEqual(stagingLeft(fixture.name), []);
 		});
 
 		it('begins the restored generation after every write the replaced one took, which a resume position could name', async function () {

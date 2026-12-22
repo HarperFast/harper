@@ -431,7 +431,7 @@ function removeExpiredCharges(location: string): void {
 }
 
 function hasInstalledPart(record: StagedRecord): boolean {
-	return record.parts.some(installedHere);
+	return record.parts.some((part) => installedIdentity(part, true) !== undefined);
 }
 
 /**
@@ -695,33 +695,75 @@ export function stagingDirFor(databaseDir: string, stagingId: string): string {
 
 type PartAction = 'move-aside-and-install' | 'install' | 'installed';
 
-function sameInode(path: string, part: StagedPart): boolean {
+function statIfPresent(path: string, followLink = true) {
 	try {
-		return String(statSync(path, { bigint: true }).ino) === part.ino;
+		return followLink ? statSync(path, { bigint: true }) : lstatSync(path, { bigint: true });
 	} catch (error: any) {
-		if (error?.code === 'ENOENT') return false;
+		if (error?.code === 'ENOENT') return undefined;
 		throw error;
 	}
+}
+
+/** The recorded directory itself, never a link to it, which a rename would install as a link. */
+function isRecordedDirectory(path: string, part: StagedPart): boolean {
+	const found = statIfPresent(path, false);
+	return !!found?.isDirectory() && String(found.ino) === part.ino;
 }
 
 /**
  * An inode number names a directory only within its filesystem, so an installed part is also checked to
  * be on the filesystem of its staging area, which outlives the rename. Both are read now: a device number
- * a reboot or remount renumbered changes on both sides.
+ * a reboot or remount renumbered changes on both sides. `throughLink` accepts a link to the directory,
+ * which only the quota's count may: the installed bytes are on disk either way.
  */
+function installedIdentity(part: StagedPart, throughLink = false): string | undefined {
+	const destination = statIfPresent(part.destination, throughLink);
+	if (!destination?.isDirectory() || String(destination.ino) !== part.ino) return undefined;
+	const area = statIfPresent(dirname(part.staged));
+	return area?.dev === destination.dev ? String(destination.ino) : undefined;
+}
+
 function installedHere(part: StagedPart): boolean {
-	if (!sameInode(part.destination, part)) return false;
-	try {
-		return statSync(part.destination).dev === statSync(dirname(part.staged)).dev;
-	} catch (error: any) {
-		if (error?.code === 'ENOENT') return false;
-		throw error;
-	}
+	return installedIdentity(part) !== undefined;
+}
+
+export interface InstalledPart {
+	kind: StagedPart['kind'];
+	index?: number;
+	ino: string;
+}
+
+/**
+ * After the swap, over the record and not the swap's own loop: every part the staged proof recorded is
+ * the directory now at its destination, so a part the swap left on the previous generation fails the
+ * restore before its receipt commits. Metadata only, so the outage does not grow with the database.
+ */
+export function assertStagedSwapInstalled(record: StagedRecord): InstalledPart[] {
+	return record.parts.map((part) => {
+		const name = part.kind === 'engine' ? 'the database directory' : `blob root ${part.index}`;
+		if (isRecordedDirectory(part.staged, part)) {
+			throw new Error(
+				`The swap did not install ${name} (${part.destination}): the proven directory is still staged at ${part.staged}`
+			);
+		}
+		if (statIfPresent(part.staged, false)) {
+			throw new Error(
+				`After the swap, an unexpected entry is at ${part.staged}, where ${name} (${part.destination}) was staged`
+			);
+		}
+		const ino = installedIdentity(part);
+		if (ino === undefined) {
+			throw new Error(
+				`After the swap, ${name} (${part.destination}) is not the directory the staged proof recorded (inode ${part.ino})`
+			);
+		}
+		return { kind: part.kind, ...(part.index === undefined ? {} : { index: part.index }), ino };
+	});
 }
 
 /** Decided from the disk alone, so a retry after any crash runs the same table. */
 function partAction(part: StagedPart): PartAction {
-	const staged = pathPresent(part.staged);
+	const staged = statIfPresent(part.staged, false) !== undefined;
 	const destination = pathPresent(part.destination);
 	const previous = pathPresent(part.previous);
 	if (!staged) {
@@ -730,7 +772,7 @@ function partAction(part: StagedPart): PartAction {
 			`Restore staging for ${part.destination} is gone and the destination is not the staged directory; the swap cannot continue`
 		);
 	}
-	if (!sameInode(part.staged, part)) {
+	if (!isRecordedDirectory(part.staged, part)) {
 		throw new Error(`The staged directory ${part.staged} is not the one the staged proof recorded`);
 	}
 	if (!destination) return 'install';
