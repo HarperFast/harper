@@ -193,6 +193,10 @@ export interface CopyBoundChange {
  * holds another mark lacks rows no replay of this node's log delivers, since a pass's rows carry no log entry. A
  * malformed row throws: read as absent, it would equal the mark of a database that received nothing.
  */
+export function isReceivedCopiesMark(value: unknown): value is string {
+	return value === NO_COPIES_RECEIVED || (typeof value === 'string' && value.length > 1 && value[0] === '+');
+}
+
 export function receivedCopiesMark(dbisDb: any): string {
 	const row = dbisDb.getSync([COPY_PASS_KEY]);
 	if (row === undefined) return NO_COPIES_RECEIVED;

@@ -116,6 +116,7 @@ import {
 	type CopyBoundChange,
 	copyPassLockKey,
 	copyReservations,
+	isReceivedCopiesMark,
 	receivedCopiesMark,
 	requesterHoldsOwnWrites,
 	generationsNamedFor,
@@ -968,8 +969,8 @@ export function snapshotCopiesToPresent(
 
 /**
  * Why a requester resuming from a snapshot of this node's database cannot be replayed to, or undefined: a pass this
- * node began receiving since wrote rows with no log entry. Without a mark the request is not from a snapshot, and
- * nothing is read.
+ * node began receiving since wrote rows with no log entry. A request without a mark is not from a snapshot, or its
+ * sender holds a finished copy since; nothing is read for it.
  */
 export function snapshotCopyGap(
 	presented: unknown,
@@ -985,7 +986,7 @@ export function snapshotCopyGap(
 		return 'its record of the base copies it received cannot be read';
 	}
 	if (presented === current) return undefined;
-	return typeof presented === 'string' && presented.length > 0
+	return isReceivedCopiesMark(presented)
 		? 'this node began receiving a base copy after that snapshot was taken'
 		: 'the requester has no record of the base copies its snapshot holds';
 }
@@ -1019,6 +1020,8 @@ export async function awaitNoLiveCopyPass(
 const BASE_COPY_COMPLETE = Symbol.for('baseCopyComplete');
 
 const snapshotJoins = new WeakMap<object, SnapshotJoin | undefined>();
+const unreadableJoins = new WeakSet<object>();
+const unreadableCopyCompletions = new Set<string>();
 /** A database's join stamp, which nothing rewrites once the database is open; null when it cannot be read. */
 function snapshotJoinOf(auditStore: any): SnapshotJoin | null | undefined {
 	const rootStore = auditStore.rootStore ?? auditStore;
@@ -1028,7 +1031,10 @@ function snapshotJoinOf(auditStore: any): SnapshotJoin | null | undefined {
 		snapshotJoins.set(rootStore, joined);
 		return joined;
 	} catch (error) {
-		logger.warn?.('Could not read the snapshot join record of a database; its direct routes ask for a copy', error);
+		if (!unreadableJoins.has(rootStore)) {
+			unreadableJoins.add(rootStore);
+			logger.warn?.('Could not read the snapshot join record of a database; its direct routes ask for a copy', error);
+		}
 		return null;
 	}
 }
@@ -4909,7 +4915,8 @@ async function writeCopyBoundRows(
 
 /**
  * Reserves `bounds` for a pass in progress, and raises the peer's copy fence to `fence`, in one commit; resolves true
- * once a raised reservation or fence is committed. `begins` records the pass as the latest this database received.
+ * once a raised reservation, fence or pass row is committed. `begins` records the pass as the latest this database
+ * received.
  */
 export function persistMergedCopyBounds(
 	dbisDB: DbisStore | undefined,
@@ -7225,7 +7232,9 @@ export function replicateOverWS(
 				try {
 					// written ahead of the cursor's removal: if only the removal survived a crash, this node would present
 					// its snapshot once more and be copied to again
-					getDatabaseStores().dbisDB?.put([BASE_COPY_COMPLETE, copyFromNodeId], { copyStartTime: copyModeStartTime });
+					(getDatabaseStores().dbisDB as any)?.putSync([BASE_COPY_COMPLETE, copyFromNodeId], {
+						copyStartTime: copyModeStartTime,
+					});
 				} catch (error) {
 					logger.warn?.(connectionId, 'failed to persist base copy completion', databaseName, error);
 					close(1011, 'Failed to persist base copy completion');
@@ -12404,18 +12413,21 @@ export function replicateOverWS(
 											// a projection goes only to a receiver that asked for it, so it is accepted too
 											if (currentSequenceId > 0 || sendingProjection) subscriptionResidencySender?.replaying();
 											const passRoot = auditStore.rootStore;
+											// a socket in its close handshake drops the frames of a copy started on it
+											const sendingEnded = () =>
+												closed ||
+												wsClosed ||
+												connectionSuperseded() ||
+												ws.readyState === WebSocket.CLOSING ||
+												ws.readyState === WebSocket.CLOSED;
 											if (
 												currentSequenceId === 0 &&
 												presentedCopies !== undefined &&
 												typeof passRoot?.hasLock === 'function'
 											) {
 												// a copy walked now would miss the rows a live pass applies behind the walk
-												const passes = await awaitNoLiveCopyPass(
-													passRoot,
-													COPY_PASS_SETTLE_WAIT_MS,
-													() => closed || wsClosed || connectionSuperseded()
-												);
-												if (closed || wsClosed || connectionSuperseded()) return;
+												const passes = await awaitNoLiveCopyPass(passRoot, COPY_PASS_SETTLE_WAIT_MS, sendingEnded);
+												if (sendingEnded()) return;
 												if (passes !== 'idle') {
 													const receiving = passes === 'live';
 													logger.warn?.(
@@ -12950,10 +12962,10 @@ export function replicateOverWS(
 													frame.writeFloat64(copyStartTime);
 												}
 												// ALWAYS emit the final end_txn at copyStartTime. It carries the REMOTE_SEQUENCE_UPDATE
-												// that advances the follower's seqId and received-version watermark to copyStartTime —
-												// the sole signal that the copy is synced (per-record watermark advance is suppressed
-												// during the copy). Skipping it when the last rows landed exactly on a checkpoint flush
-												// would leave the clone unable to ever reach Available.
+												// that brings the follower's seqId and received-version watermark up to copyStartTime (a
+												// higher seqId it already stored stays) — the sole signal that the copy is synced (per-record
+												// watermark advance is suppressed during the copy). Skipping it when the last rows landed
+												// exactly on a checkpoint flush would leave the clone unable to ever reach Available.
 												sendAuditRecord(
 													{
 														type: 'end_txn',
@@ -12961,8 +12973,7 @@ export function replicateOverWS(
 													currentSequenceId
 												);
 												// The full copy is done — tell the follower to clear its resume cursor and fall back to
-												// normal audit-log replication from the persisted seqId (copyStartTime, or the position it
-												// already stored when that is higher).
+												// normal audit-log replication from the persisted seqId.
 												ws.send(encode([COPY_COMPLETE]));
 												copying = false;
 												if (sendingProjection) return;
@@ -15573,10 +15584,14 @@ export function replicateOverWS(
 									try {
 										return dbisDB?.getSync([BASE_COPY_COMPLETE, nodeId]) !== undefined;
 									} catch (error) {
-										logger.warn?.(
-											`Could not read whether a base copy of ${databaseName} from ${node.name} finished here; asking it as a node still on its snapshot`,
-											error
-										);
+										const route = `${databaseName}\0${node.name}`;
+										if (!unreadableCopyCompletions.has(route)) {
+											unreadableCopyCompletions.add(route);
+											logger.warn?.(
+												`Could not read whether a base copy of ${databaseName} from ${node.name} finished here; asking it as a node still on its snapshot`,
+												error
+											);
+										}
 										return false;
 									}
 								}

@@ -467,7 +467,6 @@ describe('Joining a cluster from a copy of another node’s database', function 
 		const Node = openTable(received.name);
 		const { rootStore } = Node.auditStore;
 		assert.strictEqual(joined.sourceCopies, receivedCopiesMark(rootStore.dbisDb));
-		// a pass this node receives rewrites the row it inherited, and the stamp still names the snapshot
 		await writeCopyBounds(rootStore, 1, { raise: new Map([[1, 5]]), at: ['reserved', 'own'], begins: 'own' });
 		assert.notStrictEqual(receivedCopiesMark(rootStore.dbisDb), joined.sourceCopies);
 		assert.strictEqual(readSnapshotJoin(Node.auditStore).sourceCopies, joined.sourceCopies);

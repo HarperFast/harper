@@ -106,11 +106,15 @@ describe('A source deciding whether a snapshot it gave still holds what its log 
 			/began receiving a base copy/
 		);
 	});
-	for (const malformed of [null, 0, 7, {}, ['+pass-1'], true]) {
-		it(`owes a copy to a requester presenting ${JSON.stringify(malformed)} for a mark`, () => {
-			assert.notStrictEqual(
+	for (const malformed of [null, 0, 7, {}, ['+pass-1'], true, '', '+', 'pass-1']) {
+		it(`owes a copy to a requester presenting ${JSON.stringify(malformed)} for a mark, and says the mark is unknown`, () => {
+			assert.match(
 				snapshotCopyGap(malformed, true, () => '+pass-1'),
-				undefined
+				/no record of the base copies/
+			);
+			assert.match(
+				snapshotCopyGap(malformed, true, () => '-'),
+				/no record of the base copies/
 			);
 		});
 	}
