@@ -29,6 +29,7 @@ import type {
 import { EngineUnsupportedError } from '../errors.ts';
 import { _setDatabasesLoader, loadDatabases, findDatabasesWithTable } from './defaultDatabase.ts';
 import { declaringTables } from './columnScope.ts';
+import { containsAggCall } from '../logical/build.ts';
 
 interface AttributeInfo {
 	name: string;
@@ -49,7 +50,6 @@ export interface BoundTable {
 	/** alias ?? table — the name columns are qualified by in join queries. */
 	effectiveAlias: string;
 	primaryKey?: string;
-	schemaDefined?: boolean;
 	attributes: AttributeInfo[];
 	resource: unknown;
 }
@@ -175,7 +175,6 @@ function bindTableRef(ref: TableRefNode, databases: Record<string, Record<string
 	}
 	const r = resource as {
 		primaryKey?: string;
-		schemaDefined?: boolean;
 		attributes?: {
 			name: string;
 			type?: string;
@@ -206,7 +205,6 @@ function bindTableRef(ref: TableRefNode, databases: Record<string, Record<string
 		alias: ref.alias,
 		effectiveAlias: ref.alias ?? ref.table,
 		primaryKey,
-		schemaDefined: !!r.schemaDefined,
 		attributes,
 		resource,
 	};
@@ -244,31 +242,8 @@ function isIdentityAlias(p: SelectNode['projections'][number], scope: BoundTable
 	return p.expr.table == null || resolveQualifier(p.expr.table, scope) === owners[0];
 }
 
-function isDeclaredColumn(name: string, table: string | undefined, scope: BoundTable[]): boolean {
-	if (table) {
-		const target = resolveQualifier(table, scope);
-		return target != null && target.attributes.some((a) => a.name === name);
-	}
+function isDeclaredColumn(name: string, scope: BoundTable[]): boolean {
 	return declaringTables(name, scope).length > 0;
-}
-
-function containsAgg(expr: ExprNode): boolean {
-	switch (expr.kind) {
-		case 'aggCall':
-			return true;
-		case 'binop':
-			return containsAgg(expr.left) || containsAgg(expr.right);
-		case 'logical':
-			return expr.args.some(containsAgg);
-		case 'funcCall':
-			return expr.args.some(containsAgg);
-		case 'case':
-			return (
-				expr.cases.some((c) => containsAgg(c.when) || containsAgg(c.then)) || (!!expr.else && containsAgg(expr.else))
-			);
-		default:
-			return false;
-	}
 }
 
 function referencesColumnName(expr: ExprNode, name: string): boolean {
@@ -328,22 +303,19 @@ function resolveSelectAliases(stmt: SelectNode, scope: BoundTable[]): void {
 
 	if (hasGroupBy) {
 		for (const g of stmt.groupBy!) {
-			if (
-				g.kind === 'column' &&
-				!g.table &&
-				nonIdentityAliases.has(g.name) &&
-				!isDeclaredColumn(g.name, undefined, scope)
-			) {
+			if (g.kind === 'column' && !g.table && nonIdentityAliases.has(g.name) && !isDeclaredColumn(g.name, scope)) {
 				throw new EngineUnsupportedError('GROUP BY referencing a SELECT alias is not supported');
 			}
 		}
 	}
 
-	const isGrouped = hasGroupBy || stmt.projections.some((p) => containsAgg(p.expr));
+	const isGrouped = hasGroupBy || stmt.projections.some((p) => containsAggCall(p.expr));
 	const groupKeys = isGrouped ? new Set<string>() : undefined;
 	if (groupKeys && hasGroupBy) {
 		for (const g of stmt.groupBy!) {
-			if (g.kind === 'column') groupKeys.add(g.name);
+			if (g.kind === 'column' && (scope.length === 1 || isDeclaredColumn(g.name, scope))) {
+				groupKeys.add(g.name);
+			}
 		}
 	}
 
@@ -367,24 +339,15 @@ function substituteSelectAliases(
 ): ExprNode {
 	switch (expr.kind) {
 		case 'column': {
+			if (expr.table) return expr;
 			const target = aliasMap.get(expr.name);
 			if (target === undefined) return expr;
-			if (!expr.table) {
-				if (!topLevelOrderBy && protectedGroupKeys?.has(expr.name)) return expr;
-				if (!topLevelOrderBy && !protectedGroupKeys && declaringTables(expr.name, scope).length > 0) return expr;
-				if (target === AMBIGUOUS_ALIAS) {
-					throw new EngineUnsupportedError(`ambiguous SELECT alias "${expr.name}"`);
-				}
-				return structuredClone(target);
+			if (!topLevelOrderBy && protectedGroupKeys?.has(expr.name)) return expr;
+			if (!topLevelOrderBy && !protectedGroupKeys && declaringTables(expr.name, scope).length > 0) return expr;
+			if (target === AMBIGUOUS_ALIAS) {
+				throw new EngineUnsupportedError(`ambiguous SELECT alias "${expr.name}"`);
 			}
-			const owner = resolveQualifier(expr.table, scope);
-			if (owner?.schemaDefined && !owner.attributes.some((a) => a.name === expr.name)) {
-				if (target === AMBIGUOUS_ALIAS) {
-					throw new EngineUnsupportedError(`ambiguous SELECT alias "${expr.name}"`);
-				}
-				return structuredClone(target);
-			}
-			return expr;
+			return structuredClone(target);
 		}
 		case 'binop':
 			return {

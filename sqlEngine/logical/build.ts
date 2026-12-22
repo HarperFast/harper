@@ -92,7 +92,7 @@ class AggCollector {
 	}
 }
 
-function containsAggCall(expr: ExprNode): boolean {
+export function containsAggCall(expr: ExprNode): boolean {
 	switch (expr.kind) {
 		case 'aggCall':
 			return true;

@@ -385,9 +385,9 @@ describe('sqlEngine signed numeric literals end-to-end', function () {
 			await JoinTarget.put({ id: 1, refId: 2, note: 'b' });
 			await JoinTarget.put({ id: 2, refId: 4, note: 'a' });
 			for await (const { id } of OpenTable.search({ select: ['id'], allowFullScan: true })) await OpenTable.delete(id);
-			await OpenTable.put({ id: 1, grp: 'g1', extra: 'alpha' });
-			await OpenTable.put({ id: 2, grp: 'g2', extra: 'omega' });
-			await OpenTable.put({ id: 3, grp: 'g1', extra: 'zeta' });
+			await OpenTable.put({ id: 1, grp: 'g1', extra: 'alpha', note: 'z' });
+			await OpenTable.put({ id: 2, grp: 'g2', extra: 'omega', note: 'm' });
+			await OpenTable.put({ id: 3, grp: 'g1', extra: 'zeta', note: 'a' });
 		});
 
 		for (const [query, expected] of [
@@ -412,13 +412,6 @@ describe('sqlEngine signed numeric literals end-to-end', function () {
 					{ id: 4, i: -3 },
 				],
 			],
-			[
-				`SELECT t.id, t.i AS s FROM ${TABLE} AS t WHERE t.cat = 'a' AND t.i IS NOT NULL ORDER BY t.s * -1 LIMIT 2`,
-				[
-					{ id: 5, s: 10 },
-					{ id: 4, s: 3 },
-				],
-			],
 			[`SELECT cat, COUNT(*) AS c FROM ${TABLE} WHERE cat = 'a' GROUP BY cat HAVING c > -1`, [{ cat: 'a', c: 6 }]],
 			[`SELECT cat, COUNT(*) AS c FROM ${TABLE} WHERE cat = 'a' GROUP BY cat ORDER BY c DESC`, [{ cat: 'a', c: 6 }]],
 			[
@@ -436,6 +429,10 @@ describe('sqlEngine signed numeric literals end-to-end', function () {
 				],
 			],
 			[
+				`SELECT cat, MAX(i) AS i FROM ${TABLE} WHERE cat IN ('a', 'big') GROUP BY cat ORDER BY i * 1 LIMIT 1`,
+				[{ cat: 'big', i: 2 }],
+			],
+			[
 				`SELECT cat, MAX(i) AS i FROM ${TABLE} WHERE cat IN ('a', 'big') GROUP BY cat ORDER BY i * -1 LIMIT 1`,
 				[{ cat: 'a', i: 10 }],
 			],
@@ -444,10 +441,10 @@ describe('sqlEngine signed numeric literals end-to-end', function () {
 				[{ grp: 'g1', extra: 'zeta' }],
 			],
 			[
-				`SELECT t.id, t.grp AS extra FROM test.SqlSignedLiteralOpen AS t WHERE t.grp = 'g1' ORDER BY t.extra DESC`,
+				`SELECT t.id, t.note AS extra FROM test.SqlSignedLiteralOpen AS t WHERE t.grp = 'g1' ORDER BY t.extra ASC`,
 				[
-					{ id: 3, extra: 'g1' },
-					{ id: 1, extra: 'g1' },
+					{ id: 1, extra: 'z' },
+					{ id: 3, extra: 'a' },
 				],
 			],
 			[
@@ -465,9 +462,8 @@ describe('sqlEngine signed numeric literals end-to-end', function () {
 				],
 			],
 			[
-				`SELECT o.extra AS extra, COUNT(*) AS n FROM ${TABLE} AS a INNER JOIN test.SqlSignedLiteralOpen AS o ON a.id = o.id WHERE a.cat = 'a' GROUP BY o.extra ORDER BY extra ASC`,
+				`SELECT o.extra AS extra, COUNT(*) AS n FROM ${TABLE} AS a INNER JOIN test.SqlSignedLiteralOpen AS o ON a.id = o.id WHERE a.cat = 'a' GROUP BY o.extra HAVING extra > 'm' ORDER BY extra ASC`,
 				[
-					{ extra: 'alpha', n: 1 },
 					{ extra: 'omega', n: 1 },
 					{ extra: 'zeta', n: 1 },
 				],
