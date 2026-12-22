@@ -3891,7 +3891,7 @@ type SnapshotJoinRoute = {
 	moved: boolean;
 };
 
-/** The route to the source of this node's snapshot join, while its row is still the floorless one the join wrote. */
+/** The route to the source of this node's snapshot join, while its row still holds no floor state. */
 export function snapshotJoinRoute(
 	joined: SnapshotJoin | undefined,
 	thisNodeName: string,
