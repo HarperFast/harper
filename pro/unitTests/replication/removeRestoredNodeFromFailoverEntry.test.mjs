@@ -47,6 +47,8 @@ describe('removeRestoredNodeFromFailoverEntry', () => {
 			database: 'data',
 			url: ENTRY_URL,
 			nodes: [failedOver],
+			// Released first, so the proxy's close cannot stamp the relay's live buffer DOWN.
+			clearStatus: true,
 		});
 		expect(worker.messages[0].url).to.not.equal(RESTORED_URL);
 		expect(entry.nodes).to.deep.equal([own]);
@@ -95,6 +97,8 @@ describe('removeRestoredNodeFromFailoverEntry', () => {
 			database: 'data',
 			url: ENTRY_URL,
 			nodes: [matching],
+			// Released first, so the proxy's close cannot stamp the relay's live buffer DOWN.
+			clearStatus: true,
 		});
 		expect(entry.nodes).to.deep.equal([own]);
 	});
@@ -121,5 +125,50 @@ describe('removeRestoredNodeFromFailoverEntry', () => {
 		removeRestoredNodeFromFailoverEntry(entry, { name: 'restored-node' }, 'data');
 
 		expect(entry.nodes).to.deep.equal([own]);
+	});
+
+	it('keeps the restored node listed when its teardown throws, so a later restore retries it', () => {
+		const restoredNode = { name: 'restored-node', url: RESTORED_URL };
+		let failing = true;
+		const flaky = {
+			messages: [],
+			postMessage(message) {
+				if (failing) throw new Error('port closed');
+				this.messages.push(message);
+			},
+		};
+		const failedOver = makeNode('restored-node', flaky, RESTORED_URL);
+		const own = makeNode('failover-node', makeWorker(), ENTRY_URL);
+		const entry = { url: ENTRY_URL, nodes: [own, failedOver] };
+
+		removeRestoredNodeFromFailoverEntry(entry, restoredNode, 'data');
+		expect(entry.nodes).to.deep.equal([own, failedOver]);
+
+		failing = false;
+		removeRestoredNodeFromFailoverEntry(entry, restoredNode, 'data');
+		expect(entry.nodes).to.deep.equal([own]);
+		expect(flaky.messages).to.have.length(1);
+		expect(flaky.messages[0].type).to.equal('unsubscribe-from-node');
+	});
+
+	it('contains a main-thread unsubscribe that rejects, still dropping the node from the entry', async () => {
+		const unhandled = [];
+		const onUnhandled = (reason) => unhandled.push(reason);
+		process.on('unhandledRejection', onUnhandled);
+		try {
+			const matching = makeNode('restored-node', undefined, RESTORED_URL);
+			const own = makeNode('failover-node', makeWorker(), ENTRY_URL);
+			const entry = { url: ENTRY_URL, nodes: [own, matching] };
+
+			removeRestoredNodeFromFailoverEntry(entry, { name: 'restored-node' }, 'data', () =>
+				Promise.reject(new Error('connection already closed'))
+			);
+			await new Promise((resolve) => setImmediate(resolve));
+
+			expect(unhandled).to.deep.equal([]);
+			expect(entry.nodes).to.deep.equal([own]);
+		} finally {
+			process.off('unhandledRejection', onUnhandled);
+		}
 	});
 });

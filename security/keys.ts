@@ -204,6 +204,21 @@ const filePrivateKeys = new Map<string, string>();
 const TLS_REBUILD_DEBOUNCE_MS = 1500;
 // Bounds the fingerprint re-checks that unrelated changes in a watched directory can cause.
 const TLS_WATCH_RECHECK_DELAY_MS = 1000;
+let tlsRebuildDebounce = TLS_REBUILD_DEBOUNCE_MS;
+let tlsWatchRecheckDelay = TLS_WATCH_RECHECK_DELAY_MS;
+
+/** Tests only: sets the TLS rebuild debounce and watch re-check, keeping any not given; no argument restores both defaults. Returns the previous values. */
+export function setTlsTimingsForTests(timings?: { rebuildDebounce?: number; watchRecheckDelay?: number }) {
+	const previous = { rebuildDebounce: tlsRebuildDebounce, watchRecheckDelay: tlsWatchRecheckDelay };
+	if (!timings) {
+		tlsRebuildDebounce = TLS_REBUILD_DEBOUNCE_MS;
+		tlsWatchRecheckDelay = TLS_WATCH_RECHECK_DELAY_MS;
+	} else {
+		tlsRebuildDebounce = timings.rebuildDebounce ?? tlsRebuildDebounce;
+		tlsWatchRecheckDelay = timings.watchRecheckDelay ?? tlsWatchRecheckDelay;
+	}
+	return previous;
+}
 
 // Self-retry backoff cap: a permanently bad record must not cost every selector on every
 // thread a table scan + X509 parse per debounce interval, forever.
@@ -460,7 +475,7 @@ export function loadAndWatch(path, loadCert, type, relatedPaths: string[] = []) 
 		recheckTimer ??= setTimeout(() => {
 			recheckTimer = undefined;
 			poll(false);
-		}, TLS_WATCH_RECHECK_DELAY_MS).unref();
+		}, tlsWatchRecheckDelay).unref();
 	};
 	const watchedDirectories = new Map<string, { mustPoll: boolean; files: Set<string> }>();
 	for (const filePath of [path, ...relatedPaths]) {
@@ -1267,7 +1282,7 @@ export function createTLSSelector(type, mtlsOptions?, liveReload = true, exclude
 			// Self-retry state for passes with per-record failures: the signature identifies the
 			// failure set, the delay backs off while it is unchanged, and summaries are rate-limited.
 			let failureSignature = '';
-			let failureRetryDelay = TLS_REBUILD_DEBOUNCE_MS;
+			let failureRetryDelay = tlsRebuildDebounce;
 			let failureRetryTimer;
 			let failureRetryCount = 0;
 			let failureLastSummaryAt = 0;
@@ -1289,7 +1304,7 @@ export function createTLSSelector(type, mtlsOptions?, liveReload = true, exclude
 					.join('; ');
 				if (signature !== failureSignature) {
 					failureSignature = signature;
-					failureRetryDelay = TLS_REBUILD_DEBOUNCE_MS;
+					failureRetryDelay = tlsRebuildDebounce;
 					failureRetryCount = 0;
 					failureLastSummaryAt = Date.now();
 					// A timer armed for the previous signature would run the next pass on its stale
@@ -1319,7 +1334,7 @@ export function createTLSSelector(type, mtlsOptions?, liveReload = true, exclude
 					logger.warn?.(`TLS rebuild for the '${type}' listener recovered; all certificates applied`);
 				}
 				failureSignature = '';
-				failureRetryDelay = TLS_REBUILD_DEBOUNCE_MS;
+				failureRetryDelay = tlsRebuildDebounce;
 				failureRetryCount = 0;
 				if (failureRetryTimer) {
 					clearTimeout(failureRetryTimer);
@@ -1363,7 +1378,7 @@ export function createTLSSelector(type, mtlsOptions?, liveReload = true, exclude
 						if (server && !server.tlsSelectorWaitedForSystemDb) {
 							server.tlsSelectorWaitedForSystemDb = true;
 							logger.warn?.(
-								`TLS selector for the '${type}' listener is waiting for system.hdb_certificate to load; retrying every ${TLS_REBUILD_DEBOUNCE_MS}ms`
+								`TLS selector for the '${type}' listener is waiting for system.hdb_certificate to load; retrying every ${tlsRebuildDebounce}ms`
 							);
 						}
 						scheduleRebuild();
@@ -1614,7 +1629,7 @@ export function createTLSSelector(type, mtlsOptions?, liveReload = true, exclude
 						if (server && !server.tlsSelectorWarnedZeroCerts) {
 							server.tlsSelectorWarnedZeroCerts = true;
 							logger.warn?.(
-								`TLS selector for the '${type}' listener resolved zero certificates; retrying every ${TLS_REBUILD_DEBOUNCE_MS}ms`
+								`TLS selector for the '${type}' listener resolved zero certificates; retrying every ${tlsRebuildDebounce}ms`
 							);
 						}
 						if (failedThisPass.length > 0) {
@@ -1700,7 +1715,7 @@ export function createTLSSelector(type, mtlsOptions?, liveReload = true, exclude
 				rebuildTimer = setTimeout(() => {
 					rebuildTimer = undefined;
 					updateTLS();
-				}, TLS_REBUILD_DEBOUNCE_MS).unref();
+				}, tlsRebuildDebounce).unref();
 			};
 
 			updateTLS();

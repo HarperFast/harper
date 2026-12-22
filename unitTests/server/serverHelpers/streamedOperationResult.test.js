@@ -1,0 +1,81 @@
+'use strict';
+
+require('../../testUtils');
+const assert = require('node:assert');
+const { MessageChannel } = require('node:worker_threads');
+const { serveStreamedResult, readStreamedResult } = require('#src/server/serverHelpers/registeredOperations');
+const { ClientError } = require('#src/utility/errors/hdbError');
+const { waitFor } = require('../../waitFor.js');
+
+function streamed(result) {
+	const { port1, port2 } = new MessageChannel();
+	serveStreamedResult(result, port1);
+	return readStreamedResult(port2);
+}
+
+describe('an operation result streamed between threads', () => {
+	it('delivers every row of an async iterable in chunks pulled by the reader', async () => {
+		let produced = 0;
+		async function* rows() {
+			for (let i = 0; i < 1234; i++) {
+				produced++;
+				yield { id: i, value: i * 2 };
+			}
+		}
+		const received = [];
+		const iterable = streamed(rows());
+		for await (const row of iterable) {
+			received.push(row);
+			// the producer runs at most one chunk ahead of the reader
+			assert.ok(produced - received.length <= 500, `${produced} produced, ${received.length} read`);
+		}
+		assert.strictEqual(received.length, 1234);
+		assert.deepStrictEqual(received[1233], { id: 1233, value: 2466 });
+	});
+
+	it('resolves rows that are promises, as a search result yields them', async () => {
+		const received = [];
+		for await (const row of streamed([Promise.resolve({ a: 1 }), { a: 2 }].values())) received.push(row);
+		assert.deepStrictEqual(received, [{ a: 1 }, { a: 2 }]);
+	});
+
+	it('ends the producer when the reader stops early', async () => {
+		let finished = false;
+		async function* rows() {
+			try {
+				for (let i = 0; ; i++) yield { i };
+			} finally {
+				finished = true;
+			}
+		}
+		for await (const row of streamed(rows())) {
+			if (row.i === 10) break;
+		}
+		await waitFor(() => finished, { timeout: 5000, message: 'the producer was returned' });
+	});
+
+	it('rethrows a producer error under its class name', async () => {
+		class NotFoundHere extends ClientError {}
+		async function* rows() {
+			yield { i: 1 };
+			throw new NotFoundHere('missing', 404);
+		}
+		const received = [];
+		await assert.rejects(
+			(async () => {
+				for await (const row of streamed(rows())) received.push(row);
+			})(),
+			(error) => error.constructor.name === 'NotFoundHere' && error.statusCode === 404 && error.message === 'missing'
+		);
+		assert.deepStrictEqual(received, [{ i: 1 }]);
+	});
+
+	it('fails the reader when the producing side goes away', async () => {
+		const { port1, port2 } = new MessageChannel();
+		const iterable = readStreamedResult(port2);
+		port1.close();
+		await assert.rejects(async () => {
+			for await (const _row of iterable);
+		}, /stopped before it finished/);
+	});
+});

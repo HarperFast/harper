@@ -16,6 +16,7 @@ import { getBlobPathsForDatabaseName } from '../resources/blob.ts';
 import { assertNoReplicationPeers } from '../server/replicationMembership.ts';
 import { extractArchiveStream } from './archiveExtraction.ts';
 import { acquireExtractionLock, receiptHoldsStaging } from './archiveExtractionLock.ts';
+import { holdOfflineArchiveRestore } from './offlineRestoreLock.ts';
 import {
 	archiveRouter,
 	assertRocksDestination,
@@ -403,8 +404,21 @@ export async function restoreArchiveOffline(request: any, file: string) {
 	if (options.onRestart || request.retain_previous !== undefined) {
 		throw new ClientError(`'on_restart' needs the server running; with Harper stopped the archive is restored now`);
 	}
+	const target = archiveTarget(options.databaseName, { offline: true });
+	const release = holdOfflineArchiveRestore(options.databaseName);
+	try {
+		return await restoreArchiveFileOffline(options, target, file);
+	} finally {
+		release();
+	}
+}
+
+async function restoreArchiveFileOffline(
+	options: ArchiveRestoreOptions,
+	{ databaseDir, blobRoots }: { databaseDir: string; blobRoots: string[] },
+	file: string
+) {
 	const { databaseName } = options;
-	const { databaseDir, blobRoots } = archiveTarget(databaseName, { offline: true });
 	await assertTargetAdmitsArchive(databaseName, databaseDir, 'offline');
 	const unreadable = (error: any) =>
 		Object.assign(new ClientError(`Cannot read the archive '${file}': ${error?.code ?? error?.message}`), {

@@ -8,6 +8,7 @@ const { ClientError } = require('#src/utility/errors/hdbError');
 const { createHash, randomBytes, randomUUID } = require('node:crypto');
 const {
 	existsSync,
+	lstatSync,
 	mkdirSync,
 	mkdtempSync,
 	readdirSync,
@@ -15,6 +16,7 @@ const {
 	renameSync,
 	rmSync,
 	statSync,
+	symlinkSync,
 	writeFileSync,
 } = require('node:fs');
 const { tmpdir } = require('node:os');
@@ -2238,6 +2240,46 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 			await boot(fixture.name);
 			assert.strictEqual(readRestoreReceipt(fixture.dir).kind, 'absent');
 			assert.deepStrictEqual(await snapshot(loadedItems(fixture.name)), fixture.archived);
+		});
+
+		it('stops at startup before its rollback copy when a blob root became a dangling link, and resumes once it is removed', async function () {
+			const fixture = await seededDatabase({ flushed: false });
+			const { jobId } = await requestRestoreOnRestart(fixture);
+			const staged = stagingLeft(fixture.name);
+			const [blobRoot] = getBlobPathsForDatabaseName(fixture.name);
+			const target = join(scratch, `${fixture.name}-lost-volume`);
+			rmSync(blobRoot, { recursive: true });
+			symlinkSync(target, blobRoot, 'junction');
+			const engine = statSync(fixture.dir).ino;
+			try {
+				await boot(fixture.name);
+				const receipt = receiptOf(fixture.dir);
+				assert.strictEqual(receipt.state, 'terminal');
+				assert.ok(
+					receipt.last_error.includes(`${blobRoot} is a symbolic link to `) &&
+						receipt.last_error.includes(JSON.stringify(target)) &&
+						receipt.last_error.includes('which does not exist') &&
+						receipt.last_error.includes('then retry. This attempt replaced nothing'),
+					receipt.last_error
+				);
+				assert.strictEqual(
+					receipt.pre_restore_backup_id,
+					undefined,
+					'no rollback copy was taken of the blobs it cannot reach'
+				);
+				assert.strictEqual(statSync(fixture.dir).ino, engine, 'the database directory was not moved aside');
+				assert.strictEqual(lstatSync(blobRoot).isSymbolicLink(), true);
+				assert.deepStrictEqual(stagingLeft(fixture.name), staged, 'the archive stays staged');
+				assert.strictEqual((await jobTable().get(jobId)).status, JOB_STATUS_ENUM.ERROR);
+			} finally {
+				if (lstatSync(blobRoot, { throwIfNoEntry: false })?.isSymbolicLink()) rmSync(blobRoot);
+			}
+
+			await requestRestore(fixture.name, { resume: true });
+			await boot(fixture.name);
+			assert.strictEqual(readRestoreReceipt(fixture.dir).kind, 'absent');
+			assert.deepStrictEqual(await snapshot(loadedItems(fixture.name)), fixture.archived);
+			assert.deepStrictEqual(stagingLeft(fixture.name), []);
 		});
 
 		it('refuses an upload without on_restart over a pending restart restore of a backup, before reading it', async function () {

@@ -48,6 +48,7 @@ const {
 	restoreBackupOffline,
 	validateRestoreBackup,
 } = require('#src/dataLayer/rocksdbBackup');
+const { setWithdrawClaimTimeoutForTests } = require('#src/dataLayer/restoreIntent');
 const backupManifestModule = require('#js/dataLayer/backupManifest');
 const { readBackupManifest, writeBackupManifest } = backupManifestModule;
 const blobBackupModule = require('#js/dataLayer/blobBackup');
@@ -598,9 +599,11 @@ describeUnlessLmdb('restore_backup on_restart', function () {
 			const { result } = await requestRestore(fixture.name, { on_restart: true, retain_previous: false });
 			const holder = tryFileLock(restoreLockPath(fixture.dir), true);
 			assert.ok(holder);
+			setWithdrawClaimTimeoutForTests(500);
 			try {
 				await result.onNotRecorded();
 			} finally {
+				setWithdrawClaimTimeoutForTests(undefined);
 				fileLockRelease(holder);
 			}
 
