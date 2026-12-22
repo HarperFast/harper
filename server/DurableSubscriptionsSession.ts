@@ -1862,7 +1862,7 @@ function databaseOf(topic: string): string | undefined {
 	return resources.getMatch(topic.split('?')[0], 'mqtt')?.Resource?.databaseName;
 }
 
-function originNameOf(topic: string, origin: number | undefined): string | undefined {
+function originNameOf(auditStore: any, origin: number | undefined): string | undefined {
 	if (origin === undefined) return;
 	if (origin === getThisNodeId(auditStore)) return getThisNodeName();
 	if (!auditStore) return;
