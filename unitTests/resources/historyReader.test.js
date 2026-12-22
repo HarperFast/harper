@@ -1409,100 +1409,79 @@ describe('bounded history readers', function () {
 			});
 		}
 
-		it('rebuilds cross-origin patches and matches plain history when two origins interleave', async function () {
-			if (lmdb) this.skip();
-			const ownNodeId = 7;
-			const { T, db } = newTableWithOwnNodeId(ownNodeId);
-			const remoteOrigin = getIdOfRemoteNode(`history-interleaved-remote-${sequence}`, T.auditStore);
-			assert(remoteOrigin > 0 && remoteOrigin !== ownNodeId);
-			const writeRemote = async (record, fullUpdate = false) => {
-				const last = entries(T).at(-1);
-				const version = Math.max(Date.now(), (last?.txnLogKey ?? 0) + 0.01);
-				const context = { source: {}, sourceApply: true, timestamp: version };
-				await transaction(context, async () => {
-					const resource = await T.getResource('a', context);
-					await resource._writeUpdate('a', record, fullUpdate, {
-						isNotification: true,
-						nodeId: remoteOrigin,
-						version,
+		for (const ownNodeId of [0, 7]) {
+			it(`rebuilds cross-origin patches and matches plain history when two origins interleave (own id ${ownNodeId})`, async function () {
+				if (lmdb) this.skip();
+				const { T, db } =
+					ownNodeId === 0
+						? (() => {
+								const db = `${database}_interleaved_${ownNodeId}_${++sequence}`;
+								return { T: newTable({ database: db }), db };
+							})()
+						: newTableWithOwnNodeId(ownNodeId);
+				const remoteOrigin = getIdOfRemoteNode(`history-interleaved-remote-${sequence}`, T.auditStore);
+				assert(remoteOrigin > 0 && remoteOrigin !== ownNodeId);
+				const writeRemote = async (record, fullUpdate = false) => {
+					const last = entries(T).at(-1);
+					const version = Math.max(Date.now(), (last?.txnLogKey ?? 0) + 0.01);
+					const context = { source: {}, sourceApply: true, timestamp: version };
+					await transaction(context, async () => {
+						const resource = await T.getResource('a', context);
+						await resource._writeUpdate('a', record, fullUpdate, {
+							isNotification: true,
+							nodeId: remoteOrigin,
+							version,
+						});
 					});
+				};
+				const writeLocal = async (record, fullUpdate = false) => {
+					const last = entries(T).at(-1);
+					while (last && Date.now() <= last.txnLogKey) await delay(1);
+					if (fullUpdate) await T.put(record);
+					else await T.patch('a', record);
+				};
+				await writeLocal({ id: 'a', n: 0, name: 'local-0' }, true);
+				await writeLocal({ n: 1, name: 'local-1' });
+				await writeRemote({ n: 2, payload: 'remote-2' });
+				await writeRemote({ n: 3, payload: 'remote-3' });
+				await writeLocal({ n: 4, name: 'local-4' });
+				await writeRemote({ n: 5, payload: 'remote-5' });
+				await writeLocal({ n: 6, name: 'local-6' });
+				await writeLocal({ n: 7, name: 'local-7' });
+				const all = entries(T);
+				assert.deepStrictEqual(
+					all.map((entry) => entry.nodeId),
+					[ownNodeId, ownNodeId, remoteOrigin, remoteOrigin, ownNodeId, remoteOrigin, ownNodeId, ownNodeId]
+				);
+				const expected = plainHistory(T, 'a');
+				assert.deepStrictEqual(values(await T.getHistoryOfRecord('a')), expected);
+				assert.deepStrictEqual(values(await Array.fromAsync(T.getHistory())), expected);
+				const opResult = await new ResourceBridge().readAuditLog({
+					schema: db,
+					table: T.tableName,
+					search_type: 'hash_value',
+					search_values: ['a'],
 				});
-			};
-			const writeLocal = async (record, fullUpdate = false) => {
-				if (fullUpdate) await T.put(record);
-				else await T.patch('a', record);
-			};
-			await writeLocal({ id: 'a', n: 0, name: 'local-0' }, true);
-			await writeLocal({ n: 1, name: 'local-1' });
-			await writeRemote({ n: 2, payload: 'remote-2' });
-			await writeRemote({ n: 3, payload: 'remote-3' });
-			await writeLocal({ n: 4, name: 'local-4' });
-			await writeRemote({ n: 5, payload: 'remote-5' });
-			await writeLocal({ n: 6, name: 'local-6' });
-			await writeLocal({ n: 7, name: 'local-7' });
-			const all = entries(T);
-			assert.deepStrictEqual(
-				all.map((entry) => entry.nodeId),
-				[ownNodeId, ownNodeId, remoteOrigin, remoteOrigin, ownNodeId, remoteOrigin, ownNodeId, ownNodeId]
-			);
-			const expected = plainHistory(T, 'a');
-			assert.deepStrictEqual(values(await T.getHistoryOfRecord('a')), expected);
-			assert.deepStrictEqual(values(await Array.fromAsync(T.getHistory())), expected);
-			const opResult = await new ResourceBridge().readAuditLog({
-				schema: db,
-				table: T.tableName,
-				search_type: 'hash_value',
-				search_values: ['a'],
-			});
-			assert.deepStrictEqual(
-				opResult.a.map((entry) => entry.records[0]),
-				expected.map((entry) => entry.value)
-			);
-			// Cross-origin transitions must rebuild instead of carrying across origins.
-			const reader = new HistoryReader(T.primaryStore, T.tableId, () => true);
-			try {
-				for (let i = 0; i < all.length; i++) {
-					const beforeNewer = reader.memo.newer;
-					const value = reader.read(all[i]);
-					assert.deepStrictEqual(value, expected[i].value);
-					const prev = i > 0 ? all[i - 1] : undefined;
-					if (all[i].type === 'patch' && prev?.type === 'patch' && i < all.length - 1) {
-						if (all[i].nodeId === prev.nodeId) assert.strictEqual(reader.memo.newer, beforeNewer);
-						else assert(reader.memo.newer > beforeNewer, `expected rebuild at cross-origin entry ${i}`);
-					}
-				}
-			} finally {
-				reader.memo.close();
-			}
-		});
-
-		it('rebuilds when an explicit previousNodeId disagrees with the carried origin', async () => {
-			const ownNodeId = lmdb ? 0 : 7;
-			const T = lmdb ? newTable() : newTableWithOwnNodeId(ownNodeId).T;
-			await T.put({ id: 'a', n: 0, name: 'start' });
-			for (let i = 1; i <= 5; i++) await T.patch('a', { n: i });
-			const all = entries(T);
-			const oracle = (entry) => entry.getValue(T.primaryStore, true, entry.txnLogKey);
-			for (const Reader of [HistoryReader, ReplayReader]) {
-				const reader = new Reader(T.primaryStore, T.tableId, () => true);
+				assert.deepStrictEqual(
+					opResult.a.map((entry) => entry.records[0]),
+					expected.map((entry) => entry.value)
+				);
+				const reader = new HistoryReader(T.primaryStore, T.tableId, () => true);
 				try {
-					for (let i = 0; i < 2; i++) assert.deepStrictEqual(reader.read(all[i]), oracle(all[i]));
-					const mismatched = all[2];
-					mismatched.previousNodeId = ownNodeId + 1;
-					try {
+					for (let i = 0; i < all.length; i++) {
 						const beforeNewer = reader.memo.newer;
-						assert.deepStrictEqual(reader.read(mismatched), oracle(mismatched));
-						assert(reader.memo.newer > beforeNewer, `${Reader.name} must rebuild on mismatched previousNodeId`);
-					} finally {
-						delete mismatched.previousNodeId;
+						const value = reader.read(all[i]);
+						assert.deepStrictEqual(value, expected[i].value);
+						const prev = i > 0 ? all[i - 1] : undefined;
+						if (all[i].type === 'patch' && prev?.type === 'patch' && i < all.length - 1) {
+							if (all[i].nodeId === prev.nodeId) assert.strictEqual(reader.memo.newer, beforeNewer);
+							else assert(reader.memo.newer > beforeNewer, `expected rebuild at cross-origin entry ${i}`);
+						}
 					}
-					const beforeFollowup = reader.memo.newer;
-					assert.deepStrictEqual(reader.read(all[3]), oracle(all[3]));
-					assert.strictEqual(reader.memo.newer, beforeFollowup, `${Reader.name} must carry same-origin follow-up`);
 				} finally {
 					reader.memo.close();
 				}
-			}
-		});
+			});
+		}
 	});
 });

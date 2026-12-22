@@ -373,14 +373,12 @@ function isMutation(entry) {
 }
 
 function canCarryFromImage(entry, image: CarryImage): boolean {
-	const origin = entry.nodeId ?? 0;
 	return (
 		!entry.previousAdditionalAuditRefs?.length &&
 		entry.version > image.version &&
 		entry.previousVersion === image.time &&
 		// a decoded entry has no previousNodeId, so the link is checked as consecutive writes in one origin's log
-		origin === image.origin &&
-		(entry.previousNodeId == null || entry.previousNodeId === image.origin)
+		(entry.nodeId ?? 0) === image.origin
 	);
 }
 
