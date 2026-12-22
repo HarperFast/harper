@@ -140,10 +140,7 @@ describeUnlessLmdb('offline archive restore and Harper startup', function () {
 		`);
 	}
 
-	/**
-	 * `harper restore_backup resume=true` with Harper stopped, held at its first read of the receipt and again
-	 * past the publish's first await, where a resume that did not await the publish has already let go.
-	 */
+	/** The second pause is past the publish's first await, where a resume that did not await the publish has already let go. */
 	function startOfflineResume(paused) {
 		return install.run(`
 			const fs = require('node:fs');
