@@ -18924,7 +18924,7 @@ function collectionScanRanges(thisId: Id): Array<{ start: any; end: any }> {
 const MAX_SCAN_RANGES = 64;
 const MAX_SPLIT_LEVELS = Math.log2(MAX_SCAN_RANGES);
 const MAX_PAIR_LEVELS = 32;
-/** Every array under the prefix, by its first element and the level that follows it */
+/** Every key under the prefix, its arrays bounded by their first element and, to 32 levels, the level after it */
 function pairRanges(levels: string[]): Array<{ start: any; end: any }> {
 	if (levels.length > MAX_PAIR_LEVELS) {
 		// a first element that is, or starts, the first level
@@ -18964,7 +18964,7 @@ function joinedAs(level: string): unknown[] {
 		const number = Number(level);
 		if (Number.isFinite(number) && String(number) === level) elements.push(number);
 		// a BigInt encodes as a number while it is a safe integer
-		if (!Number.isSafeInteger(number) && /^-?[1-9][0-9]*$/.test(level)) {
+		if (!Number.isSafeInteger(number) && level.length <= 21 && /^-?[1-9][0-9]*$/.test(level)) {
 			const integer = BigInt(level);
 			if (integer < 2n ** 64n && integer > -(2n ** 64n)) elements.push(integer);
 		}
