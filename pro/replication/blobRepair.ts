@@ -308,15 +308,15 @@ async function backfillAttempt(request: BlobBackfillRequest): Promise<BlobBackfi
 	const donors = getRepairConnectionsForDB(request.database).filter(
 		(connection) => request.sourceNode === undefined || connection.nodeName !== request.sourceNode
 	);
-	const waiting = donorWait(donors.length, hasDonorLink(request));
-	if (waiting) return waiting;
+	// the stored row is classified before any wait, so a row healed or superseded meanwhile settles at once
 	const outcome = await runExclusiveBackfill(table.primaryStore?.rootStore ?? table.primaryStore, request, () =>
 		repairRecordBlobs(table, request.id, donors, { version: request.version })
 	);
 	switch (outcome) {
+		case 'no-donor':
+			return donorWait(donors.length, hasDonorLink(request)) ?? 'retry';
 		case 'no-entry':
 		case 'stale':
-		case 'no-donor':
 		case 'transient':
 			return 'retry';
 		case 'not-in-place':

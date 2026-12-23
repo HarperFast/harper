@@ -272,6 +272,13 @@ describe('repairRecordBlobs (harper#2134)', () => {
 		assert.strictEqual(askedAfterSettle, true);
 	});
 
+	it('classifies a healthy stored row with no donor connected, rather than reporting no-donor', async () => {
+		assert.strictEqual(
+			await repairRecordBlobs(fakeTable({ version: 5 }), 1, [], { deps: fakeDeps({ healthy: true }) }),
+			'healthy'
+		);
+	});
+
 	it('is no-donor with nothing connected, and unrepairable when every donor lacks a tied copy', async () => {
 		const deps = fakeDeps();
 		assert.strictEqual(await repairRecordBlobs(fakeTable({ version: 5 }), 1, [], { deps }), 'no-donor');
