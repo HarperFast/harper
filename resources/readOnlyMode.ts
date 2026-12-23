@@ -5,7 +5,7 @@ import { ClientError } from '../utility/errors/hdbError.ts';
 /**
  * Check if Harper is running in read-only mode.
  * Read-only mode can be enabled via:
- * - HARPER_READONLY environment variable (truthy value)
+ * - HARPER_READONLY environment variable (anything but empty, 0 or false in any case)
  * - --readonly CLI flag
  * - storage.readOnly config setting
  */
@@ -20,7 +20,7 @@ export function hasReadOnlyFlag(): boolean {
 
 export function isReadOnlyMode(): boolean {
 	if (_isReadOnlyMode !== undefined) return _isReadOnlyMode;
-	const envReadOnly = process.env.HARPER_READONLY;
+	const envReadOnly = process.env.HARPER_READONLY?.trim().toLowerCase();
 	if (envReadOnly && envReadOnly !== '0' && envReadOnly !== 'false') {
 		_isReadOnlyMode = true;
 		return true;

@@ -87,6 +87,8 @@ Compacts eligible LMDB databases when Harper starts, before it serves requests. 
 
 If compaction fails, Harper logs the error and starts with the original databases when it can restore and reopen them safely.
 
+A read-only start (`HARPER_READONLY`, `--readonly`, or `storage.readOnly`) skips compaction, logs that it did, and leaves `compactOnStart` set, so the next writable start compacts. <VersionBadge type="changed" version="v5.5.0" />
+
 Compact on start replaces each database in place under its own name, so the blob roots keep resolving and no blob companion directory is involved. Harper skips RocksDB, the system database, and databases whose storage cannot be replaced as one LMDB file. This includes files opened through more than one filesystem path and databases that share storage with the system database or an alias spanning multiple environments. Harper logs each storage skip and continues with the eligible databases.
 
 > **Note:** the backup `compactOnStartKeepBackup` retains is the pre-compaction database file only. It carries no blobs, and blob files are shared by database name, so blobs deleted or superseded after the compaction are gone from that backup's point of view. Treat it as a rollback for the compaction itself, not as a point-in-time backup. For that, an LMDB database needs a volume snapshot covering the database file and its blob roots together, or a `copy-db` copy kept with its blob companion directory — [`get_backup`](../backups/operations.md#get_backup) on an LMDB database streams the `.mdb` file only.

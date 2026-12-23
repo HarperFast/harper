@@ -9,6 +9,7 @@ const config_utils = require('#src/config/configUtils');
 const copyDB = require('#src/bin/copyDb');
 const { get: envGet } = require('#src/utility/environment/environmentManager');
 const { CONFIG_PARAMS } = require('#src/utility/hdbTerms');
+const { __setReadOnlyModeForTest } = require('#src/resources/readOnlyMode');
 
 describe('Test database copy and compact', () => {
 	const sandbox = sinon.createSandbox();
@@ -276,4 +277,32 @@ describe('Test database copy and compact', () => {
 			resetDatabases();
 		}
 	});
+});
+
+describe('Read-only mode skips the storage jobs that rewrite databases', () => {
+	const config_path = path.join(env_mgr.get(CONFIG_PARAMS.ROOTPATH), 'harper-config.yaml');
+
+	afterEach(() => __setReadOnlyModeForTest(undefined));
+
+	for (const [job, param] of [
+		['compactOnStart', CONFIG_PARAMS.STORAGE_COMPACTONSTART],
+		['migrateOnStart', CONFIG_PARAMS.STORAGE_MIGRATEONSTART],
+	]) {
+		it(`${job} leaves the request in the config`, async () => {
+			const previous = env_mgr.get(param);
+			config_utils.updateConfigValue(param, true);
+			config_utils.updateConfigObject(param, true);
+			const saved = await fs.readFile(config_path, 'utf8');
+			assert.match(saved, new RegExp(`${job}: true`));
+			__setReadOnlyModeForTest(true);
+			try {
+				await copyDB[job]();
+				assert.strictEqual(await fs.readFile(config_path, 'utf8'), saved);
+				assert.strictEqual(env_mgr.get(param), true);
+			} finally {
+				config_utils.updateConfigValue(param, false);
+				config_utils.updateConfigObject(param, previous);
+			}
+		});
+	}
 });
