@@ -12,7 +12,15 @@ import { setHdbBasePath } from '#src/utility/environment/environmentManager';
 import { loadGQLSchema } from '#src/resources/graphql';
 import { tables } from '#src/resources/databases';
 import { HAS_BLOBS, createAuditEntry } from '#src/resources/auditStore';
-import { createBlob, getFileId, isBlobReceiveInFlight } from '#src/resources/blob';
+import {
+	blobFileMissingOrIncompleteAsync,
+	createBlob,
+	getFileId,
+	getFilePathForBlob,
+	isBlobComplete,
+	isBlobReceiveInFlight,
+} from '#src/resources/blob';
+import { unlinkSync } from 'node:fs';
 import { FrameWriter } from '#src/pro/replication/frameWriter';
 import { buildLocalCapabilities } from '#src/pro/replication/protocolCapabilities';
 import {
@@ -459,6 +467,55 @@ describe('replicate: false on the send paths (harper-pro#883)', function () {
 			encode([GET_RECORD_RESPONSE, request[1], { value, version: asked.version, originNode: 'peer-a' }])
 		);
 		assert.equal(await pending, 'behind');
+	});
+
+	it('streams a tied repair answer into the damaged file the stored row already references, and the row reads its bytes again (harper#2134)', async () => {
+		const table = tables.ReplicateFalseBlobs;
+		const healBytes = Buffer.alloc(16384, 9);
+		await table.put({ id: 'heal', payload: createBlob(healBytes) });
+		socket.emit('message', structureFrame(table, 29));
+		for (let turn = 0; turn < 20; turn++) await new Promise((resolve) => setImmediate(resolve));
+		const stored = table.primaryStore.getEntry('heal');
+		const target = stored.value.payload;
+		const fileId = getFileId(target);
+		await target.bytes();
+		unlinkSync(getFilePathForBlob(target));
+		assert.equal(await blobFileMissingOrIncompleteAsync(target), true, 'premise: the stored file is gone');
+		const pending = session.getRecord({
+			table,
+			id: 'heal',
+			blobRepairOnly: true,
+			entry: stored,
+			repairTarget: target,
+			timeoutMs: 5_000,
+		});
+		const request = socket.sent.filter((frame) => frame[0] === GET_RECORD).at(-1);
+		assert.deepEqual(
+			request[5],
+			{ version: stored.version, originNode: getThisNodeName() },
+			'the request names the copy'
+		);
+		const announced = [];
+		const value = Buffer.from(encodeCopyRecordValue(table.primaryStore, stored.value, (blob) => announced.push(blob)));
+		assert.equal(getFileId(announced[0]), fileId, 'premise: the answer carries the blob under the stored fileId');
+		socket.emit(
+			'message',
+			encode([GET_RECORD_RESPONSE, request[1], { value, version: stored.version, originNode: getThisNodeName() }])
+		);
+		for (let turn = 0; turn < 20; turn++) await new Promise((resolve) => setImmediate(resolve));
+		assert.equal(socket.closes.length, 0, 'the answer is handled without closing the link');
+		const chunk = (finished, body) => encode([BLOB_CHUNK, { fileId, size: healBytes.length, finished }, body]);
+		socket.emit('message', chunk(false, healBytes.subarray(0, 4096)));
+		socket.emit('message', chunk(true, healBytes.subarray(4096)));
+		const answer = await pending;
+		assert.ok(answer?.repairSettled, 'a tied answer hands back the in-place transfer');
+		await answer.repairSettled;
+		assert.equal(await isBlobComplete(target), true);
+		const after = table.primaryStore.getEntry('heal');
+		assert.equal(after.version, stored.version, 'the record is never rewritten');
+		assert.equal(getFileId(after.value.payload), fileId, 'the bytes land in the file the row already references');
+		assert.deepEqual(Buffer.from(await after.value.payload.bytes()), healBytes);
+		assert.equal(socket.closes.length, 0);
 	});
 
 	it('resolves a tied repair answer that carries no row to false without disturbing the socket (harper#2134)', async () => {

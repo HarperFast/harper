@@ -14938,7 +14938,7 @@ export function replicateOverWS(
 								() => repairSize ?? stream.expectedSize,
 								repairFetch?.stillReferenced ? { stillReferenced: repairFetch.stillReferenced } : undefined
 							),
-						tableSubscriptionToReplicator.auditStore?.rootStore
+						tableSubscriptionToReplicator?.auditStore?.rootStore
 					);
 				}
 				if (!finished) {
@@ -14967,7 +14967,7 @@ export function replicateOverWS(
 				// we would skip this
 				finished = decodeFromDatabase(
 					() => saveBlob(localBlob).saving,
-					tableSubscriptionToReplicator.auditStore?.rootStore
+					tableSubscriptionToReplicator?.auditStore?.rootStore
 				);
 			}
 		} catch (error) {
