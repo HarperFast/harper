@@ -612,6 +612,32 @@ describe('Re-delivered replicated publishes', function () {
 			}
 		});
 
+		it('settles and raises the applied-key maximum with one atomic read per origin transaction', async () => {
+			const words = [];
+			const counted = (name) => {
+				const original = Atomics[name];
+				Atomics[name] = function (array, ...rest) {
+					if (array instanceof BigUint64Array) words.push(name);
+					return original.call(this, array, ...rest);
+				};
+				return () => (Atomics[name] = original);
+			};
+			const restores = [counted('load'), counted('compareExchange')];
+			try {
+				await apply(
+					originClock(),
+					Array.from({ length: 20 }, (_, n) => ({ id: `expiring/atomic/${n}`, n: 1 }))
+				);
+				await apply(
+					originClock(),
+					Array.from({ length: 20 }, (_, n) => ({ id: `expiring/atomic/${n}`, n: 2 }))
+				);
+			} finally {
+				for (const restore of restores) restore();
+			}
+			assert.deepEqual(words, ['load', 'compareExchange', 'load', 'compareExchange']);
+		});
+
 		it("keeps no applied-key maximum for this node's own id", async () => {
 			const own = getThisNodeId(Topics.auditStore);
 			Topics.auditStore.appliedKeyWords?.delete(own);
