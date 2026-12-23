@@ -5,7 +5,19 @@ testUtils.preTestPrep();
 
 const assert = require('node:assert');
 const { randomBytes, randomUUID } = require('node:crypto');
-const { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } = require('node:fs');
+const {
+	existsSync,
+	lstatSync,
+	mkdirSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	renameSync,
+	rmSync,
+	symlinkSync,
+	unlinkSync,
+	writeFileSync,
+} = require('node:fs');
 const { tmpdir } = require('node:os');
 const { join, resolve } = require('node:path');
 const { writeUnsupportedTableFormat } = require('./fixtures/backupFiles.js');
@@ -25,15 +37,23 @@ const { setMainIsWorker } = require('#src/server/threads/manageThreads');
 const {
 	backupDirForDatabase,
 	createBackup,
+	deleteBackupOffline,
 	restoreBackup,
 	restoreBackupOffline,
 	restorePinId,
 } = require('#src/dataLayer/rocksdbBackup');
-const { backupPinsDir, readBackupPins } = require('#src/dataLayer/backupRepository');
+const {
+	backupPinsDir,
+	pinBackup,
+	readBackupPins,
+	withBackupRepositoryLock,
+} = require('#src/dataLayer/backupRepository');
 const {
 	acquireRestoreLock,
 	checkRestoreState,
+	droppingMarkerPath,
 	markRestoreDestructive,
+	readRestoringMarkerSource,
 	releaseRestoreLock,
 	restoreMarkerPresent,
 	restoreSourceId,
@@ -45,10 +65,12 @@ const {
 	finishCommittedRestoresBeforeStartup,
 	finishOutstandingRestore,
 	recoverRestoresAtStartup,
+	releaseReceiptPins,
 	resetStartupRecoveryForTesting,
 	scanRestoreReceipts,
 } = require('#src/dataLayer/restorePublication');
 const restoreChildRunnerModule = require('#js/dataLayer/restoreChildRunner');
+const backupRepositoryModule = require('#js/dataLayer/backupRepository');
 const { runRestoreChild } = restoreChildRunnerModule;
 
 const describeUnlessLmdb = process.env.HARPER_STORAGE_ENGINE === 'lmdb' ? describe.skip : describe;
@@ -416,17 +438,13 @@ describeUnlessLmdb('restore publication', function () {
 			await closeDatabase(fixture.name);
 			const repair = breakBackup(fixture);
 			const pinFile = join(backupPinsDir(fixture.backupDir), `${restorePinId(fixture.dir)}.json`);
-			// The claim has pinned the source by the time it starts the child: a directory put in the pin's
-			// place there makes releasing the pin fail as a real unlink does.
-			const restoreRunner = replaceExport(restoreChildRunnerModule, 'runRestoreChild', (...args) => {
-				rmSync(pinFile);
-				mkdirSync(join(pinFile, 'occupied'), { recursive: true });
-				return runRestoreChild(...args);
+			const unpinFails = replaceExport(backupRepositoryModule, 'unpinBackup', () => {
+				throw Object.assign(new Error('EACCES: permission denied, unlink'), { code: 'EACCES' });
 			});
 			try {
 				await assert.rejects(restoreBackupOffline(fixture.name, fixture.backupId), /failed verification/);
 			} finally {
-				restoreRunner();
+				unpinFails();
 				repair();
 			}
 
@@ -493,7 +511,534 @@ describeUnlessLmdb('restore publication', function () {
 		});
 	});
 
+	/**
+	 * What a restore's process leaves when it dies after recording its claim and before its child marks
+	 * the target: the receipt and source pin as they stood when the child was started, and no lock.
+	 */
+	async function abandonClaim(fixture, route) {
+		const receiptFile = restoreReceiptPath(fixture.dir);
+		const pinFile = join(backupPinsDir(fixture.backupDir), `${restorePinId(fixture.dir)}.json`);
+		let left;
+		// a living process releases its claim on the way out; only these files are what a dead one leaves
+		const restoreRunner = replaceExport(restoreChildRunnerModule, 'runRestoreChild', async () => {
+			left = { receipt: readFileSync(receiptFile), pin: readFileSync(pinFile) };
+			throw new Error('the restoring process died');
+		});
+		try {
+			if (route === 'offline') await closeDatabase(fixture.name);
+			await assert.rejects(
+				route === 'offline'
+					? restoreBackupOffline(fixture.name, fixture.backupId)
+					: restoreBackup({ ...SU, database: fixture.name, backup_id: fixture.backupId }),
+				/the restoring process died/
+			);
+		} finally {
+			restoreRunner();
+		}
+		await closeDatabase(fixture.name);
+		writeFileSync(receiptFile, left.receipt);
+		writeFileSync(pinFile, left.pin);
+		const receipt = receiptOf(fixture.dir);
+		assert.deepStrictEqual([receipt.route, receipt.state], [route, 'applying']);
+		assert.strictEqual(receipt.source_pin_id, restorePinId(fixture.dir));
+		assert.strictEqual(restoreMarkerPresent(fixture.dir), false);
+		assert.strictEqual(checkRestoreState(fixture.dir), 'pending', 'precondition: the claim reserves the database');
+		return receipt;
+	}
+
+	describe('claim admission', function () {
+		/** Stands in for a restore that dies once the marker is published: the target is left blocked, its files untouched. */
+		async function dieAfterMarking(restore) {
+			const died = replaceExport(restoreChildRunnerModule, 'runRestoreChild', async (command, args, options) => {
+				options.beforeDestruction();
+				throw new Error('the restoring process died after the purge');
+			});
+			try {
+				await assert.rejects(restore(), /died after the purge/);
+			} finally {
+				died();
+			}
+		}
+
+		function plantDropMarker(dir) {
+			const dropMarker = droppingMarkerPath(dir);
+			mkdirSync(join(dropMarker, '..'), { recursive: true });
+			writeFileSync(dropMarker, '');
+			return () => rmSync(dropMarker, { force: true });
+		}
+
+		for (const route of ['online', 'offline']) {
+			it(`refuses an ${route} restore over an incomplete drop with the drop's recovery, not a lock wait`, async function () {
+				const fixture = await seededDatabase();
+				const removeDropMarker = plantDropMarker(fixture.dir);
+				try {
+					if (route === 'offline') await closeDatabase(fixture.name);
+					const restore =
+						route === 'offline'
+							? restoreBackupOffline(fixture.name, fixture.backupId)
+							: restoreBackup({ ...SU, database: fixture.name, backup_id: fixture.backupId });
+					await assert.rejects(restore, (error) => {
+						assert.strictEqual(error.statusCode, 409);
+						assert.strictEqual(error.constructor.name, 'ClientError');
+						assert.strictEqual(
+							error.message,
+							`Database '${fixture.name}' has an incomplete drop; retry drop_database first`
+						);
+						return true;
+					});
+				} finally {
+					removeDropMarker();
+				}
+				assert.deepStrictEqual(pinsOf(fixture), [], 'the refused claim pinned nothing');
+			});
+		}
+
+		it('still answers a drop that holds the lock with the lock wait', async function () {
+			const fixture = await seededDatabase();
+			await closeDatabase(fixture.name);
+			const dropping = acquireRestoreLock(fixture.dir);
+			const removeDropMarker = plantDropMarker(fixture.dir);
+			try {
+				await assert.rejects(restoreBackupOffline(fixture.name, fixture.backupId), (error) => {
+					assert.strictEqual(error.constructor.name, 'BackupInProgressError');
+					assert.match(error.message, /holds its lock; retry once that finishes/);
+					return true;
+				});
+			} finally {
+				removeDropMarker();
+				releaseRestoreLock(dropping);
+			}
+		});
+
+		it('carries the pins it took over through an immutable_source attempt, which writes none, until a rerun retires them', async function () {
+			const fixture = await seededDatabase();
+			const first = fixture.backupId;
+			const second = (await createBackup({ database: fixture.name })).backup_id;
+			await closeDatabase(fixture.name);
+			await dieAfterMarking(() => restoreBackupOffline(fixture.name, first));
+			await dieAfterMarking(() => restoreBackupOffline(fixture.name, second));
+			const minted = receiptOf(fixture.dir).source_pin_id;
+			assert.notStrictEqual(minted, restorePinId(fixture.dir), 'precondition: the rerun minted its pin');
+			const pinsBefore = pinsOf(fixture);
+
+			await dieAfterMarking(() => restoreBackupOffline(fixture.name, second, undefined, undefined, undefined, true));
+			const immutable = receiptOf(fixture.dir);
+			assert.deepStrictEqual([...immutable.superseded_pin_ids].sort(), [restorePinId(fixture.dir), minted].sort());
+			assert.strictEqual(immutable.source_pin_id, undefined);
+			assert.deepStrictEqual(pinsOf(fixture), pinsBefore, 'immutable_source wrote nothing in the repository');
+
+			await restoreBackupOffline(fixture.name, first);
+			assert.deepStrictEqual(pinsOf(fixture), [], 'the committed rerun retired every inherited pin');
+			assert.deepStrictEqual(await snapshot(loadedItems(fixture.name)), fixture.backedUp);
+
+			// the next interrupted restore of the target must not bring back a pin on a backup it never used
+			await closeDatabase(fixture.name);
+			await dieAfterMarking(() => restoreBackupOffline(fixture.name, first));
+			await assert.doesNotReject(deleteBackupOffline(fixture.name, second));
+			await restoreBackupOffline(fixture.name, first);
+		});
+
+		it('retires the pins it took over when an immutable_source restore commits', async function () {
+			const fixture = await seededDatabase();
+			const first = fixture.backupId;
+			const second = (await createBackup({ database: fixture.name })).backup_id;
+			await closeDatabase(fixture.name);
+			await dieAfterMarking(() => restoreBackupOffline(fixture.name, first));
+
+			await restoreBackupOffline(fixture.name, second, undefined, undefined, undefined, true);
+			assert.deepStrictEqual(pinsOf(fixture), []);
+			assert.deepStrictEqual(
+				await snapshot(loadedItems(fixture.name)),
+				fixture.live,
+				'the second backup holds the live data'
+			);
+		});
+
+		it("keeps a marker-less claim's source pinned under a rerun from another backup until that rerun proves", async function () {
+			const fixture = await seededDatabase();
+			const first = fixture.backupId;
+			const second = (await createBackup({ database: fixture.name })).backup_id;
+			await abandonClaim(fixture, 'offline');
+
+			await dieAfterMarking(() => restoreBackupOffline(fixture.name, second));
+			const receipt = receiptOf(fixture.dir);
+			assert.deepStrictEqual(receipt.superseded_pin_ids, [restorePinId(fixture.dir)]);
+			assert.deepStrictEqual(
+				pinsOf(fixture).sort((a, b) => a.backup_id - b.backup_id),
+				[
+					{ pin_id: restorePinId(fixture.dir), backup_id: first },
+					{ pin_id: receipt.source_pin_id, backup_id: second },
+				],
+				'the earlier claim keeps its source pinned; the rerun pins its own beside it'
+			);
+
+			await restoreBackupOffline(fixture.name, second);
+			assert.deepStrictEqual(pinsOf(fixture), []);
+		});
+
+		it("releases a marker-less claim's pins with its own when a rerun over it fails before replacing anything", async function () {
+			const fixture = await seededDatabase();
+			const second = (await createBackup({ database: fixture.name })).backup_id;
+			await abandonClaim(fixture, 'offline');
+
+			const repair = breakBackup(fixture, second);
+			try {
+				await assert.rejects(restoreBackupOffline(fixture.name, second), /failed verification/);
+			} finally {
+				repair();
+			}
+			assert.strictEqual(readRestoreReceipt(fixture.dir).kind, 'absent');
+			assert.deepStrictEqual(pinsOf(fixture), [], 'the target was never touched, so no pin protects anything');
+			assert.deepStrictEqual(await snapshot(loadedItems(fixture.name)), fixture.live);
+		});
+
+		it("releases a failed claim's minted and inherited pins before its record, so a death between them strands none", async function () {
+			const fixture = await seededDatabase();
+			const second = (await createBackup({ database: fixture.name })).backup_id;
+			await abandonClaim(fixture, 'offline');
+
+			const repair = breakBackup(fixture, second);
+			const dies = replaceExport(restoreReceiptModule, 'removeRestoreReceipt', () => {
+				throw new Error('the process died before removing the record');
+			});
+			try {
+				await assert.rejects(restoreBackupOffline(fixture.name, second), /failed verification/);
+			} finally {
+				dies();
+				repair();
+			}
+			assert.deepStrictEqual(pinsOf(fixture), [], 'only the record named these pins, so they go first');
+			assert.strictEqual(receiptOf(fixture.dir).state, 'applying');
+
+			await boot(fixture.name);
+			assert.strictEqual(readRestoreReceipt(fixture.dir).kind, 'absent', 'startup drops the record left behind');
+			assert.deepStrictEqual(await snapshot(loadedItems(fixture.name)), fixture.live);
+		});
+
+		it('retires every other pin when one of them cannot be released', async function () {
+			const fixture = await seededDatabase();
+			const pinFile = (pinId) => join(backupPinsDir(fixture.backupDir), `${pinId}.json`);
+			await withBackupRepositoryLock(fixture.backupDir, fixture.name, async () => {
+				for (const pinId of ['stuck', 'free'])
+					pinBackup(fixture.backupDir, pinId, fixture.backupId, 'test', fixture.dir);
+			});
+			// a directory in the pin's place makes releasing it fail as a real unlink does
+			rmSync(pinFile('stuck'));
+			mkdirSync(join(pinFile('stuck'), 'occupied'), { recursive: true });
+			try {
+				releaseReceiptPins({
+					database: fixture.name,
+					backup_dir: fixture.backupDir,
+					backup_id: fixture.backupId,
+					superseded_pin_ids: ['stuck', 'free'],
+				});
+				assert.strictEqual(existsSync(pinFile('free')), false);
+			} finally {
+				rmSync(pinFile('stuck'), { recursive: true, force: true });
+			}
+		});
+
+		it('retires no source pin for a receipt that names none, such as an archive restore', async function () {
+			const fixture = await seededDatabase();
+			await withBackupRepositoryLock(fixture.backupDir, fixture.name, async () => {
+				pinBackup(fixture.backupDir, 'undefined', fixture.backupId, 'test', fixture.dir);
+			});
+			releaseReceiptPins({ database: fixture.name, backup_dir: fixture.backupDir, staging_dir: fixture.dir });
+			assert.deepStrictEqual(
+				pinsOf(fixture).map((pin) => pin.pin_id),
+				['undefined']
+			);
+		});
+
+		describe('into a target_database another repository left marked', function () {
+			async function twoRepositoriesAndTarget() {
+				const first = await seededDatabase();
+				const second = await seededDatabase();
+				const target = `restore_publication_target_${process.pid}_${++sequence}`;
+				databases.push(target);
+				return { first, second, target, targetDir: resolveDatabasePath(target) };
+			}
+
+			it("takes the target over when nothing of it is on disk, keeping the first repository's backup until a restore succeeds", async function () {
+				const { first, second, target, targetDir } = await twoRepositoriesAndTarget();
+				await dieAfterMarking(() => restoreBackupOffline(first.name, first.backupId, target));
+				assert.strictEqual(readRestoringMarkerSource(targetDir), restoreSourceId(first.backupDir));
+
+				await dieAfterMarking(() => restoreBackupOffline(second.name, second.backupId, target));
+				assert.strictEqual(readRestoringMarkerSource(targetDir), restoreSourceId(second.backupDir));
+				assert.strictEqual(checkRestoreState(targetDir), 'incomplete');
+				await assert.rejects(
+					deleteBackupOffline(first.name, first.backupId),
+					(error) => error.statusCode === 409 && /in use/.test(error.message),
+					'until a restore of the target proves, the first backup may be its only usable source'
+				);
+
+				await restoreBackupOffline(second.name, second.backupId, target);
+				assert.deepStrictEqual(await snapshot(loadedItems(target)), second.backedUp);
+				await assert.doesNotReject(deleteBackupOffline(first.name, first.backupId));
+			});
+
+			it('admits an engine-only backup over blob files it will not replace', async function () {
+				const { first, target, targetDir } = await twoRepositoriesAndTarget();
+				const blobRoot = getBlobPathsForDatabaseName(target)[0];
+				const keptBlob = join(blobRoot, 'kept-blob');
+				mkdirSync(blobRoot, { recursive: true });
+				writeFileSync(keptBlob, 'kept beside the backup');
+				const engineOnly = (await createBackup({ database: first.name, exclude_blobs: true })).backup_id;
+
+				await restoreBackupOffline(first.name, engineOnly, target, true, undefined, undefined, true);
+				assert.strictEqual(checkRestoreState(targetDir), 'clear');
+				assert.strictEqual(readFileSync(keptBlob, 'utf8'), 'kept beside the backup');
+			});
+
+			it('refuses the target while a blob root it would replace holds files, and leaves them in place', async function () {
+				const { first, second, target, targetDir } = await twoRepositoriesAndTarget();
+				await dieAfterMarking(() => restoreBackupOffline(first.name, first.backupId, target));
+				const blobRoot = getBlobPathsForDatabaseName(target)[0];
+				const strayBlob = join(blobRoot, 'stray-blob');
+				mkdirSync(blobRoot, { recursive: true });
+				writeFileSync(strayBlob, 'not restore debris');
+
+				await assert.rejects(restoreBackupOffline(second.name, second.backupId, target), (error) => {
+					assert.strictEqual(error.statusCode, 400);
+					assert.match(error.message, /already exists/);
+					return true;
+				});
+				assert.strictEqual(readFileSync(strayBlob, 'utf8'), 'not restore debris');
+				assert.strictEqual(readRestoringMarkerSource(targetDir), restoreSourceId(first.backupDir));
+				rmSync(blobRoot, { recursive: true, force: true });
+				await restoreBackupOffline(first.name, first.backupId, target);
+			});
+		});
+	});
+
+	describe('a linked destination (harper#5613)', function () {
+		/**
+		 * Like `seededDatabase`, but nothing is flushed: the backup's records, and the live ones that differ
+		 * from it, are only in the transaction logs, as on a server that is serving normally.
+		 */
+		async function unflushedDatabase() {
+			const name = `restore_publication_${process.pid}_${++sequence}`;
+			databases.push(name);
+			const Items = table(definition(name));
+			await putWithBlob(Items, 'a', 'backed-up', randomBytes(BLOB_BYTES));
+			await Items.put({ id: 'only-in-backup', label: 'backed-up' });
+			const backedUp = await snapshot(Items);
+			const backupId = (await createBackup({ database: name })).backup_id;
+			await putWithBlob(Items, 'a', 'live', randomBytes(BLOB_BYTES));
+			await Items.delete('only-in-backup');
+			await Items.put({ id: 'only-live', label: 'live' });
+			const live = await snapshot(Items);
+			return {
+				name,
+				dir: resolveDatabasePath(name),
+				backupDir: backupDirForDatabase(name),
+				backupId,
+				backedUp,
+				live,
+				blobRoot: getBlobPathsForDatabaseName(name)[0],
+			};
+		}
+
+		const undoLinks = [];
+		afterEach(async function () {
+			while (undoLinks.length > 0) await undoLinks.pop()();
+		});
+
+		function linkInPlace(path, target = `${path}-elsewhere`, { database } = {}) {
+			renameSync(path, target);
+			undoLinks.push(async () => {
+				if (database) await closeDatabase(database);
+				if (lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink()) unlinkSync(path);
+				// the engine's registry holds a database by its real path until the process exits, so its files stay there
+				if (database) return;
+				if (existsSync(target) && !existsSync(path)) renameSync(target, path);
+				else rmSync(target, { recursive: true, force: true });
+			});
+			symlinkSync(target, path, 'junction');
+			return target;
+		}
+
+		function filesUnder(root, at = root, files = {}) {
+			for (const entry of readdirSync(at, { withFileTypes: true })) {
+				const path = join(at, entry.name);
+				if (entry.isDirectory()) filesUnder(root, path, files);
+				else files[path.slice(root.length)] = readFileSync(path).toString('base64');
+			}
+			return files;
+		}
+
+		/**
+		 * Outside the storage path, where a rescan would load it as a second database, and inside a container
+		 * under the per-process root: a later suite opens a direct child of that root only if it holds `CURRENT`.
+		 */
+		function outsideStoragePath(fixture) {
+			const parent = join(fixture.dir, '..', '..', 'linked-databases');
+			mkdirSync(parent, { recursive: true });
+			return join(parent, fixture.name);
+		}
+
+		function restoreAs(route, fixture, options = {}) {
+			if (route === 'online') return requestRestore(fixture.name, { backup_id: fixture.backupId, ...options });
+			return closeDatabase(fixture.name).then(() =>
+				restoreBackupOffline(fixture.name, fixture.backupId, undefined, options.allow_engine_only)
+			);
+		}
+
+		function assertNothingClaimed(fixture) {
+			assert.strictEqual(checkRestoreState(fixture.dir), 'clear', 'no marker: nothing was replaced');
+			assert.strictEqual(readRestoreReceipt(fixture.dir).kind, 'absent');
+			assert.deepStrictEqual(readBackupPins(fixture.backupDir), [], 'no pin outlives the refusal');
+		}
+
+		const linkRefusal = (pattern) => (error) => {
+			assert.strictEqual(error.statusCode, 409, error.stack);
+			assert.match(error.message, pattern);
+			return true;
+		};
+
+		for (const route of ['online', 'offline']) {
+			it(`${route}: refuses a linked blob root before replacing anything, leaving the link, its blobs and the records`, async function () {
+				const fixture = await unflushedDatabase();
+				const target = linkInPlace(fixture.blobRoot);
+				const before = filesUnder(target);
+				const opened = getDatabases()[fixture.name].Items;
+
+				await assert.rejects(restoreAs(route, fixture), (error) => {
+					assert.strictEqual(error.phase, undefined, 'refused at admission, before the database was closed');
+					return linkRefusal(/blob path .* is a symbolic link to ".*-elsewhere(\\\\)*": the restore replaces/)(error);
+				});
+				assertNothingClaimed(fixture);
+				assert.ok(lstatSync(fixture.blobRoot).isSymbolicLink(), 'the link is still there');
+				assert.deepStrictEqual(filesUnder(target), before, 'the blobs it points to are as they were');
+				// online, the table that was open stays open, so no rescan can hide an outage
+				const items = route === 'online' ? opened : loadedItems(fixture.name);
+				assert.deepStrictEqual(await snapshot(items), fixture.live);
+			});
+
+			it(`${route}: refuses a blob root linked once the restore was admitted, in its process before the purge`, async function () {
+				const fixture = await unflushedDatabase();
+				let target;
+				const linkFirst = replaceExport(restoreChildRunnerModule, 'runRestoreChild', (...args) => {
+					target = linkInPlace(fixture.blobRoot);
+					return runRestoreChild(...args);
+				});
+				try {
+					await assert.rejects(restoreAs(route, fixture), (error) => {
+						assert.strictEqual(error.phase, 'verify');
+						return linkRefusal(/blob path .* is a symbolic link/)(error);
+					});
+				} finally {
+					linkFirst();
+				}
+				assertNothingClaimed(fixture);
+				assert.ok(lstatSync(fixture.blobRoot).isSymbolicLink());
+				// online, the refusal's reload reopened what the restore closed; a rescan here could do it instead
+				const items = route === 'online' ? getDatabases()[fixture.name]?.Items : loadedItems(fixture.name);
+				assert.deepStrictEqual(await snapshot(items), fixture.live);
+				assert.ok(Object.keys(filesUnder(target)).length > 0);
+			});
+		}
+
+		it('refuses a dangling link at a blob root, as a lost volume leaves it, and restores once it is removed', async function () {
+			const fixture = await unflushedDatabase();
+			const target = linkInPlace(fixture.blobRoot);
+			rmSync(target, { recursive: true });
+
+			await assert.rejects(
+				restoreAs('offline', fixture),
+				linkRefusal(/blob path .* is a symbolic link to ".*-elsewhere(\\\\)*": the restore replaces/)
+			);
+			assertNothingClaimed(fixture);
+			assert.ok(lstatSync(fixture.blobRoot).isSymbolicLink());
+
+			unlinkSync(fixture.blobRoot);
+			await restoreAs('offline', fixture);
+			assert.deepStrictEqual(await snapshot(loadedItems(fixture.name)), fixture.backedUp);
+		});
+
+		it('refuses a link at a configured blob path the backup holds no blobs for, since the purge empties every one', async function () {
+			const fixture = await unflushedDatabase();
+			const configured = env.get(CONFIG_PARAMS.STORAGE_BLOBPATHS);
+			const firstPath = join(fixture.blobRoot, '..');
+			const secondPath = join(firstPath, '..', `second-blob-path-${process.pid}`);
+			mkdirSync(join(secondPath, fixture.name), { recursive: true });
+			linkInPlace(join(secondPath, fixture.name));
+			env.setProperty(CONFIG_PARAMS.STORAGE_BLOBPATHS, [firstPath, secondPath]);
+			try {
+				await assert.rejects(
+					restoreAs('offline', fixture),
+					linkRefusal(new RegExp(`blob path .*second-blob-path-${process.pid}.* is a symbolic link`))
+				);
+			} finally {
+				env.setProperty(CONFIG_PARAMS.STORAGE_BLOBPATHS, configured);
+				rmSync(secondPath, { recursive: true, force: true });
+			}
+			assertNothingClaimed(fixture);
+		});
+
+		it('restores an engine-only backup over a linked blob root, which it leaves in place', async function () {
+			const fixture = await unflushedDatabase();
+			fixture.backupId = (await createBackup({ database: fixture.name, exclude_blobs: true })).backup_id;
+			const target = linkInPlace(fixture.blobRoot);
+			const before = filesUnder(target);
+
+			await restoreAs('offline', fixture, { allow_engine_only: true });
+			assert.ok(lstatSync(fixture.blobRoot).isSymbolicLink());
+			assert.deepStrictEqual(filesUnder(target), before);
+			assert.strictEqual(checkRestoreState(fixture.dir), 'clear');
+		});
+
+		it('restores into the target of a live link at the database directory, keeping the link', async function () {
+			const fixture = await unflushedDatabase();
+			await closeDatabase(fixture.name);
+			const target = linkInPlace(fixture.dir, outsideStoragePath(fixture), { database: fixture.name });
+
+			await restoreAs('offline', fixture);
+			assert.ok(lstatSync(fixture.dir).isSymbolicLink());
+			assert.ok(existsSync(join(target, 'CURRENT')));
+			assert.deepStrictEqual(await snapshot(loadedItems(fixture.name)), fixture.backedUp);
+		});
+
+		it('refuses a dangling link at the database directory before marking it, where the restore failed blocked', async function () {
+			const fixture = await unflushedDatabase();
+			await closeDatabase(fixture.name);
+			const target = linkInPlace(fixture.dir, outsideStoragePath(fixture), { database: fixture.name });
+			const kept = `${target}-kept`;
+			renameSync(target, kept);
+			undoLinks.push(() => existsSync(kept) && renameSync(kept, target));
+
+			await assert.rejects(
+				restoreAs('offline', fixture),
+				linkRefusal(/database directory .* is a symbolic link to ".*linked-[^"]*", which does not exist/)
+			);
+			assertNothingClaimed(fixture);
+			renameSync(kept, target);
+			assert.deepStrictEqual(await snapshot(loadedItems(fixture.name)), fixture.live);
+		});
+	});
+
 	describe('startup discovery', function () {
+		it("releases an abandoned claim's pins before dropping its record, so a death between them strands none", async function () {
+			const fixture = await seededDatabase();
+			await abandonClaim(fixture, 'offline');
+
+			const dies = replaceExport(restoreReceiptModule, 'removeRestoreReceipt', () => {
+				throw new Error('the process died before removing the record');
+			});
+			try {
+				await boot(fixture.name);
+			} finally {
+				dies();
+			}
+			assert.deepStrictEqual(pinsOf(fixture), []);
+			assert.strictEqual(receiptOf(fixture.dir).state, 'applying');
+
+			await boot(fixture.name);
+			assert.strictEqual(readRestoreReceipt(fixture.dir).kind, 'absent');
+			assert.deepStrictEqual(await snapshot(loadedItems(fixture.name)), fixture.live);
+		});
+
 		// SCHEMAS_DATA_PATH places the data database where getDatabases looks for it; recovery must look there too
 		it('scans SCHEMAS_DATA_PATH for receipts, so an unfinished restore of data there is found', function () {
 			const dataRoot = mkdtempSync(join(tmpdir(), 'harper.unit-test.schemas-data-path-'));
@@ -558,41 +1103,6 @@ describeUnlessLmdb('restore publication', function () {
 			assert.strictEqual((await job(jobId)).status, JOB_STATUS_ENUM.COMPLETE);
 			assert.deepStrictEqual(await snapshot(loadedItems(withJob.name)), withJob.backedUp);
 		});
-
-		/**
-		 * What a restore's process leaves when it dies after recording its claim and before its child marks
-		 * the target: the receipt and source pin as they stood when the child was started, and no lock.
-		 */
-		async function abandonClaim(fixture, route) {
-			const receiptFile = restoreReceiptPath(fixture.dir);
-			const pinFile = join(backupPinsDir(fixture.backupDir), `${restorePinId(fixture.dir)}.json`);
-			let left;
-			// a living process releases its claim on the way out; only these files are what a dead one leaves
-			const restoreRunner = replaceExport(restoreChildRunnerModule, 'runRestoreChild', async () => {
-				left = { receipt: readFileSync(receiptFile), pin: readFileSync(pinFile) };
-				throw new Error('the restoring process died');
-			});
-			try {
-				if (route === 'offline') await closeDatabase(fixture.name);
-				await assert.rejects(
-					route === 'offline'
-						? restoreBackupOffline(fixture.name, fixture.backupId)
-						: restoreBackup({ ...SU, database: fixture.name, backup_id: fixture.backupId }),
-					/the restoring process died/
-				);
-			} finally {
-				restoreRunner();
-			}
-			await closeDatabase(fixture.name);
-			writeFileSync(receiptFile, left.receipt);
-			writeFileSync(pinFile, left.pin);
-			const receipt = receiptOf(fixture.dir);
-			assert.deepStrictEqual([receipt.route, receipt.state], [route, 'applying']);
-			assert.strictEqual(receipt.source_pin_id, restorePinId(fixture.dir));
-			assert.strictEqual(restoreMarkerPresent(fixture.dir), false);
-			assert.strictEqual(checkRestoreState(fixture.dir), 'pending', 'precondition: the claim reserves the database');
-			return receipt;
-		}
 
 		for (const route of ['online', 'offline']) {
 			it(`drops an ${route} restore abandoned before it marked its target, with its pin, beside a committed one it finishes`, async function () {

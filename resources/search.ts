@@ -7,6 +7,7 @@ import { INVALIDATED, EVICTED, freezeRecord } from './Table.ts';
 import type { DirectCondition, Id } from './ResourceInterface.ts';
 import { RequestTarget } from './RequestTarget.ts';
 import { lastMetadata } from './RecordEncoder.ts';
+import { CHECKS_BUDGET, EventLoopBudget } from '../utility/eventLoopBudget.ts';
 import { writeKeyId, getReadTransactionGuard } from './DatabaseTransaction.ts';
 import { recordAction } from './analytics/write.ts';
 import { RocksDatabase } from '@harperfast/rocksdb-js';
@@ -927,6 +928,7 @@ function distinctRecords(entries: any, primaryKeyOf?: (entry: any) => Id): Async
 			})
 			.iterate(options);
 	};
+	if (entries[CHECKS_BUDGET]) distinct[CHECKS_BUDGET] = true;
 	return distinct as any;
 }
 
@@ -977,6 +979,7 @@ function overflowResolver(
 			record != null ? overflowedValue(record[attributeName], entry.key, attributeName, matches) : undefined;
 		return entry.recovered === undefined ? SKIP : entry;
 	};
+	let budget: EventLoopBudget;
 	return (sync: boolean, entry) => {
 		if (sync) return recover(entry, Table.primaryStore.getEntry(entry.value, { transaction })?.value);
 		const load = () => {
@@ -986,15 +989,8 @@ function overflowResolver(
 			);
 		};
 		if (!filter) return load();
-		return new Promise((resolve, reject) =>
-			setImmediate(() => {
-				try {
-					resolve(load());
-				} catch (error) {
-					reject(error);
-				}
-			})
-		);
+		const pause = (budget ??= new EventLoopBudget()).pause();
+		return pause ? pause.then(load) : load();
 	};
 }
 
@@ -1008,7 +1004,9 @@ function admitCoveredEntries(
 	sorting: boolean,
 	resolveOverflow: (sync: boolean, entry: any) => any
 ) {
-	return range.map(function (entry) {
+	let budget: EventLoopBudget;
+	const admit = (entry) => (filter({ [attributeName]: entry.key }) ? entry : SKIP);
+	const admitted = range.map(function (entry) {
 		const { key, value: primaryKey } = entry;
 		if (negativeZeroShape(key, primaryKey)) entry.uncovered = true;
 		else if (
@@ -1018,17 +1016,12 @@ function admitCoveredEntries(
 		)
 			return resolveOverflow(this?.isSync, entry);
 		if (!filter) return entry;
-		if (this?.isSync) return filter({ [attributeName]: key }) ? entry : SKIP;
-		return new Promise((resolve, reject) =>
-			setImmediate(() => {
-				try {
-					resolve(filter({ [attributeName]: key }) ? entry : SKIP);
-				} catch (error) {
-					reject(error);
-				}
-			})
-		);
+		if (this?.isSync) return admit(entry);
+		const pause = (budget ??= new EventLoopBudget()).pause();
+		return pause ? pause.then(() => admit(entry)) : admit(entry);
 	});
+	if (filter) admitted[CHECKS_BUDGET] = true;
+	return admitted;
 }
 
 function coverIndexEntries(
@@ -1057,7 +1050,7 @@ function coverIndexEntries(
 			: { [primaryKeyName]: id };
 		return entry;
 	};
-	return entries.map(function (entry) {
+	const projected = entries.map(function (entry) {
 		if (resolveOverflow) {
 			if (negativeZeroShape(entry.key, entry.value)) return entry.value;
 			if (coverAttribute && typeof entry.key === 'string' && entry.key.length > MAX_SEARCH_KEY_LENGTH) {
@@ -1067,6 +1060,8 @@ function coverIndexEntries(
 		} else if (entry.uncovered) return entry.value;
 		return project(entry);
 	});
+	if (entries[CHECKS_BUDGET]) projected[CHECKS_BUDGET] = true;
+	return projected;
 }
 
 function overflowedValue(stored: any, key: string, attributeName: string, filter?: (record: any) => boolean) {
@@ -1154,6 +1149,7 @@ export function searchByIndex(
 		throw new ClientError(`Search condition for ${attribute_name} must have a value`);
 	}
 	let needFullScan;
+	let readsPrimaryStore: boolean | undefined;
 	// `[indexedValue, primaryKey]` is unique, so a scan that stays inside one indexed value cannot
 	// reach a record twice and skips the collapse below
 	let scansOneIndexedValue;
@@ -1358,7 +1354,9 @@ export function searchByIndex(
 				needFullScan = true;
 				break;
 			case 'ne':
-				if (value === null) {
+				readsPrimaryStore =
+					index && !isPrimaryKey && bypassesSecondaryIndex(Table, attribute_name, searchCondition, 'ne', value);
+				if (value === null && !readsPrimaryStore) {
 					// since null is the lowest value in an index, we can treat anything higher as a non-null
 					start = value;
 					exclusiveStart = true;
@@ -1397,8 +1395,13 @@ export function searchByIndex(
 		exclusiveStart = !inclusiveEnd;
 		inclusiveEnd = newEnd;
 	}
-	const skipIndex = index && !isPrimaryKey && bypassesSecondaryIndex(searchCondition, resolvedComparator, value);
-	if (!index || index.isIndexing || needFullScan || (value === null && !index.indexNulls) || skipIndex) {
+	const skipIndex =
+		readsPrimaryStore ??
+		(index &&
+			!isPrimaryKey &&
+			bypassesSecondaryIndex(Table, attribute_name, searchCondition, resolvedComparator, value));
+	const needsNullEntries = value === null && index && !index.indexNulls && !skipIndex;
+	if (!index || index.isIndexing || needFullScan || needsNullEntries || skipIndex) {
 		// no indexed searching available, need a full scan
 		if (allowFullScan === false && !index)
 			throw new ClientError(`"${attribute_name}" is not indexed, can not search for this attribute`, 404);
@@ -1411,7 +1414,7 @@ export function searchByIndex(
 			);
 		if (index?.isIndexing)
 			throw new IndexRebuildingError(`"${attribute_name}" is not indexed yet, can not search for this attribute`);
-		if (value === null && index && !index.indexNulls)
+		if (needsNullEntries)
 			throw new ClientError(
 				`"${attribute_name}" is not indexed for nulls, index needs to be rebuilt to search for nulls, can not search for this attribute`,
 				400
@@ -1443,20 +1446,14 @@ export function searchByIndex(
 			recordRead(entry);
 			return entry;
 		};
+		let budget: EventLoopBudget;
 		const results = index.getRange(rangeOptions).map(function (entry) {
 			if (this?.isSync) return toEntry(entry);
-			// we intentionally yield the event turn so that scanning queries do not hog resources
-			return new Promise((resolve, reject) =>
-				setImmediate(() => {
-					try {
-						resolve(toEntry(entry));
-					} catch (error) {
-						reject(error);
-					}
-				})
-			);
+			const pause = (budget ??= new EventLoopBudget()).pause();
+			return pause ? pause.then(() => toEntry(entry)) : toEntry(entry);
 		});
 		results.hasEntries = true;
+		results[CHECKS_BUDGET] = true;
 		return results;
 	} else if (index && !skipIndex) {
 		if (index.customIndex) {
@@ -1607,6 +1604,7 @@ export function searchByIndex(
 		const dedupe = !scansOneIndexedValue && Boolean(findAttribute(Table.attributes, attribute_name)?.elements);
 		const resolveOverflow =
 			coverEntries && overflowResolver(Table, searchCondition, attribute_name, filter, filtered, transaction);
+		let budget: EventLoopBudget;
 		const admit = coverEntries && (filter !== undefined || dedupe);
 		const scanned = coverEntries
 			? admit
@@ -1628,20 +1626,13 @@ export function searchByIndex(
 									recordMatcher = Table.primaryStore.getSync(value);
 								} else recordMatcher = { [attribute_name]: key };
 								if (this.isSync) return filter(recordMatcher) ? value : SKIP;
-								// for filter operations, we intentionally yield the event turn so that scanning queries
-								// do not hog resources
-								return new Promise((resolve, reject) =>
-									setImmediate(() => {
-										try {
-											resolve(filter(recordMatcher) ? value : SKIP);
-										} catch (error) {
-											reject(error);
-										}
-									})
-								);
+								const pause = (budget ??= new EventLoopBudget()).pause();
+								if (pause) return pause.then(() => (filter(recordMatcher) ? value : SKIP));
+								return filter(recordMatcher) ? value : SKIP;
 							}
 						: ({ value }) => value
 				);
+		if (filter && !coverEntries) scanned[CHECKS_BUDGET] = true;
 		// Collapsing AFTER the map is required, not incidental: the condition's own filter tests one
 		// element at a time, so a record whose first entry fails it and whose second passes must
 		// still be reached. Collapsing first would settle that record on the failing entry and drop
@@ -1652,27 +1643,20 @@ export function searchByIndex(
 			? coverIndexEntries(distinct, Table, attribute_name, coverAttribute, covered, admit ? undefined : resolveOverflow)
 			: distinct;
 	} else {
-		return Table.primaryStore
+		let budget: EventLoopBudget;
+		const admit = (entry) => {
+			recordRead(entry);
+			return entry.value && filter(entry.value) ? entry.key : SKIP;
+		};
+		const scanned = Table.primaryStore
 			.getRange(reverse ? { end: true, transaction, reverse: true } : { start: true, transaction })
 			.map(function (entry) {
-				const { key, value } = entry;
-				if (this.isSync) {
-					recordRead(entry);
-					return value && filter(value) ? key : SKIP;
-				}
-				// for filter operations, we intentionally yield the event turn so that scanning queries
-				// do not hog resources
-				return new Promise((resolve, reject) =>
-					setImmediate(() => {
-						try {
-							recordRead(entry);
-							resolve(value && filter(value) ? key : SKIP);
-						} catch (error) {
-							reject(error);
-						}
-					})
-				);
+				if (this.isSync) return admit(entry);
+				const pause = (budget ??= new EventLoopBudget()).pause();
+				return pause ? pause.then(() => admit(entry)) : admit(entry);
 			});
+		scanned[CHECKS_BUDGET] = true;
+		return scanned;
 	}
 	function recordRead(entry) {
 		if ((Table.databaseName !== 'system' || Table.name === 'hdb_analytics') && entry?.value) {
@@ -2549,14 +2533,25 @@ export function filterByType(searchCondition, Table, context, filtered, isPrimar
 				baseFilter = attributeComparator(attribute, (primaryKey) => !equals(primaryKey));
 			} else {
 				// whole values reach this predicate (allowObjectMatching), so it applies the per-element array rule itself
-				const differs = (element) =>
-					compareKeys((element instanceof Date ? element.getTime() : element) ?? null, value) !== 0;
-				baseFilter = attributeComparator(
-					attribute,
-					(recordValue) => (Array.isArray(recordValue) ? recordValue.some(differs) : differs(recordValue)),
-					false,
-					true
-				);
+				const sql = searchCondition[WHOLE_NULL];
+				let valueDiffers;
+				if (sql && value === null) valueDiffers = (recordValue) => recordValue != null;
+				else {
+					const compares = (element) =>
+						compareKeys((element instanceof Date ? element.getTime() : element) ?? null, value) !== 0;
+					// `compareKeys` reads an object by its `0` property, and no object is null or a scalar
+					const differs =
+						sql || (value === null && Table && !holdsIndexedValues(Table, attribute))
+							? (element) => isObjectValue(element) || compares(element)
+							: compares;
+					valueDiffers = sql
+						? (recordValue) =>
+								Array.isArray(recordValue)
+									? recordValue.length === 0 || recordValue.some(differs)
+									: differs(recordValue)
+						: (recordValue) => (Array.isArray(recordValue) ? recordValue.some(differs) : differs(recordValue));
+				}
+				baseFilter = attributeComparator(attribute, valueDiffers, false, true);
 			}
 			break;
 		}
@@ -2841,12 +2836,47 @@ function relationshipScanRuns(table, path: any[], offset: number, comparator, va
 	return group.operator === 'or' ? group.conditions.every(drives) : group.conditions.some(drives);
 }
 
+// SQL's reading of `ne`: an array or object is a value, so it is not NULL, and an empty array equals no value
+export const WHOLE_NULL = Symbol('wholeNull');
+
+// a condition value SQL already read as a typed literal, which `_prepareQueryConditions` must not re-read as URL text
+export const SQL_VALUE = Symbol('sqlValue');
+
+// declared types `validate` holds to one value on validated writes: `ID` admits an array of strings
+export const SCALAR_TYPES = new Set(['String', 'Int', 'Long', 'Float', 'Boolean', 'Date', 'BigInt']);
+
+function isObjectValue(value): boolean {
+	return (
+		typeof value === 'object' &&
+		value !== null &&
+		!Array.isArray(value) &&
+		!(value instanceof Date) &&
+		!ArrayBuffer.isView(value)
+	);
+}
+
+/**
+ * Whether the `ne null` range of a secondary index is the condition's answer, each record once. An object or an empty
+ * array has no entry, and an array outside a declared list has one per element, which only a list's range collapses.
+ */
+function nullRangeAnswers(table, attributeName, condition): boolean {
+	return !condition[WHOLE_NULL] && holdsIndexedValues(table, attributeName);
+}
+function holdsIndexedValues(table, attributeName): boolean {
+	const attribute = findAttribute(table.attributes, attributeName);
+	return SCALAR_TYPES.has(attribute?.elements ? attribute.elements.type : attribute?.type);
+}
+
 /**
  * Conditions searchByIndex answers from the primary store even on an indexed attribute: their record predicate
- * admits values no secondary-index range reaches, a null below its open start or an omitted one with no entry.
+ * admits values no secondary-index range reaches, a null below its open start, an omitted one with no entry, or
+ * for `ne null` a value the index holds no single entry for.
  */
-function bypassesSecondaryIndex(condition, comparator: string, value): boolean {
-	return Boolean(condition.negated) || (comparator === 'ne' && value !== null);
+function bypassesSecondaryIndex(table, attributeName, condition, comparator: string, value): boolean {
+	return (
+		Boolean(condition.negated) ||
+		(comparator === 'ne' && (value !== null || !nullRangeAnswers(table, attributeName, condition)))
+	);
 }
 
 /**
@@ -2875,7 +2905,7 @@ export function scansInAttributeOrder(table, condition): boolean {
 	if (attributeName == null || attributeName === table.primaryKey) return true;
 	if (!conditionIndex(table, attributeName)) return false;
 	const comparator = ALTERNATE_COMPARATOR_NAMES[condition.comparator] || condition.comparator;
-	return !bypassesSecondaryIndex(condition, comparator, value);
+	return !bypassesSecondaryIndex(table, attributeName, condition, comparator, value);
 }
 
 // must follow searchByIndex's `needFullScan` and missing-index decisions (resources/DESIGN.md)
@@ -2901,9 +2931,9 @@ export function conditionDrivesIndex(table, condition): boolean {
 		if (attributeName.length !== 1) return false;
 		attributeName = attributeName[0];
 	}
-	return scanDrivesIndex(table, attributeName, comparator, value);
+	return scanDrivesIndex(table, attributeName, comparator, value, condition);
 }
-function scanDrivesIndex(table, attributeName, comparator, value): boolean {
+function scanDrivesIndex(table, attributeName, comparator, value, condition?): boolean {
 	if (fullTextComparatorMode(comparator))
 		return (
 			typeof attributeName === 'string' &&
@@ -2918,6 +2948,12 @@ function scanDrivesIndex(table, attributeName, comparator, value): boolean {
 			return false;
 		case 'ne':
 			if (value !== null) return false;
+			if (
+				attributeName != null &&
+				attributeName !== table.primaryKey &&
+				!nullRangeAnswers(table, attributeName, condition ?? {})
+			)
+				return false;
 			break;
 		case 'starts_with':
 			if (!value?.toString().length) return false;
@@ -3049,7 +3085,11 @@ export function estimateCondition(table) {
 			} else if (searchType === 'contains' || searchType === 'ends_with' || searchType === 'ne') {
 				const attribute_name = condition[0] ?? condition.attribute;
 				const index = usableIndex(table, attribute_name);
-				if (condition.value === null && searchType === 'ne') {
+				if (
+					condition.value === null &&
+					searchType === 'ne' &&
+					(!index || nullRangeAnswers(table, attribute_name, condition))
+				) {
 					condition.estimated_count = Math.max(
 						estimatedEntryCount(table.primaryStore) - (index ? index.getValuesCount(null) : 0),
 						0

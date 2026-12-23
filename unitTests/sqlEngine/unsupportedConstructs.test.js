@@ -13,6 +13,7 @@ const { normalizeStatement } = require('#src/sqlEngine/parser/normalizer');
 const { registerStandardFunctions } = require('#src/sqlEngine/functions/standard');
 const { registerAggregateFunctions } = require('#src/sqlEngine/functions/aggregates');
 const { EngineUnsupportedError } = require('#src/sqlEngine/errors');
+const { ClientError } = require('#src/utility/errors/hdbError');
 const { transaction } = require('#src/resources/transaction');
 
 const normalize = (variant, sql) => normalizeStatement(parseSql(sql).statements[0], variant);
@@ -243,10 +244,10 @@ describe('sqlEngine auto falls back to legacy for constructs v2 does not model',
 		`SELECT id, LOWER(name) OVER (ORDER BY id) AS l FROM ${TABLE} WHERE ${INDEXED} ORDER BY id`,
 		`SELECT MAX(n, id) AS m FROM ${TABLE} WHERE ${INDEXED}`,
 		`SELECT MIN(n, id) AS m FROM ${TABLE} WHERE ${INDEXED}`,
-		`SELECT id FROM ${TABLE} WHERE id = 1 AND \`\`false\`\``,
-		`SELECT id FROM ${TABLE} WHERE id = 1 AND \`\`true\`\``,
 	];
 	const LEGACY_FAILS = [
+		`SELECT id FROM ${TABLE} WHERE id = 1 AND \`\`false\`\``,
+		`SELECT id FROM ${TABLE} WHERE id = 1 AND \`\`true\`\``,
 		`SELECT id FROM ${TABLE} WHERE ${INDEXED} AND \`\`n > 15\`\``,
 		`SELECT id FROM ${TABLE} WHERE id = 1 AND EXISTS (SELECT id FROM ${TABLE} WHERE n > 1000)`,
 		`SELECT id FROM ${TABLE} WHERE id = 1 AND NOT EXISTS (SELECT id FROM ${TABLE} WHERE n = 20)`,
@@ -290,15 +291,15 @@ describe('sqlEngine auto falls back to legacy for constructs v2 does not model',
 		const UNCHANGED = [
 			`DELETE FROM ${TABLE} WHERE id = 1 AND ${NO_ROWS}`,
 			`DELETE FROM ${TABLE} WHERE id = 1 AND ${FALSE_JS}`,
+			`DELETE FROM ${TABLE} WHERE id = 1 AND ${TRUE_JS}`,
 			`UPDATE ${TABLE} SET tag = 'hit' WHERE id = 1 AND ${NO_ROWS}`,
 			`UPDATE ${TABLE} SET tag = 'hit' WHERE id = 1 AND ${FALSE_JS}`,
+			`UPDATE ${TABLE} SET tag = 'hit' WHERE id = 1 AND ${TRUE_JS}`,
 		];
 		const OTHERS = [
 			`DELETE FROM ${TABLE} WHERE id = 1 AND ${ONE_ROW}`,
 			`DELETE FROM ${TABLE} WHERE id = 1 OR ${NO_ROWS}`,
-			`DELETE FROM ${TABLE} WHERE id = 1 AND ${TRUE_JS}`,
 			`UPDATE ${TABLE} SET tag = 'hit' WHERE id = 1 AND ${ONE_ROW}`,
-			`UPDATE ${TABLE} SET tag = 'hit' WHERE id = 1 AND ${TRUE_JS}`,
 			`UPDATE ${TABLE} SET tag = 'hit' WHERE id = 1 AND id IN (SELECT id FROM ${TABLE} WHERE n = 20)`,
 		];
 		const seeded = SEED.map(({ id, tag }) => ({ id, tag }));
@@ -320,23 +321,46 @@ describe('sqlEngine auto falls back to legacy for constructs v2 does not model',
 			});
 		}
 
-		it('a true JavaScript predicate changes exactly the target and a false one nothing', async () => {
-			await sql('auto', `DELETE FROM ${TABLE} WHERE id = 1 AND ${FALSE_JS}`);
-			assert.deepStrictEqual(await stored(), seeded);
-			const deleted = await sql('auto', `DELETE FROM ${TABLE} WHERE id = 1 AND ${TRUE_JS}`);
-			assert.deepStrictEqual(deleted.deleted_hashes, [1]);
-			assert.deepStrictEqual(
-				(await stored()).map((row) => row.id),
-				[2, 3, 4, 5]
-			);
-			await sql('auto', `UPDATE ${TABLE} SET tag = 'hit' WHERE id = 2 AND ${FALSE_JS}`);
-			const updated = await sql('auto', `UPDATE ${TABLE} SET tag = 'hit' WHERE id = 2 AND ${TRUE_JS}`);
-			assert.deepStrictEqual(updated.update_hashes, [2]);
-			assert.deepStrictEqual(
-				(await stored()).map((row) => row.tag),
-				['hit', 'seed', 'seed', 'seed']
-			);
-		});
+		for (const engine of ['legacy', 'auto']) {
+			it(`${engine} refuses JavaScript predicates in DELETE and UPDATE with 400 and changes nothing`, async () => {
+				for (const text of [
+					`DELETE FROM ${TABLE} WHERE id = 1 AND ${TRUE_JS}`,
+					`DELETE FROM ${TABLE} WHERE id = 1 AND ${FALSE_JS}`,
+					`DELETE FROM ${TABLE} WHERE id = 1 AND NOT ${FALSE_JS}`,
+					`DELETE FROM ${TABLE} WHERE id IN (${TRUE_JS})`,
+					`UPDATE ${TABLE} SET tag = 'hit' WHERE id = 1 AND ${TRUE_JS}`,
+					`UPDATE ${TABLE} SET tag = 'hit' WHERE id = 1 AND ${FALSE_JS}`,
+				]) {
+					await assert.rejects(
+						() => sql(engine, text),
+						(error) =>
+							error instanceof ClientError &&
+							error.statusCode === 400 &&
+							error.message === 'JavaScript expressions are not supported in SQL',
+						`${engine}: ${text}`
+					);
+				}
+				assert.deepStrictEqual(await stored(), seeded);
+			});
+
+			it(`${engine} refuses a SELECT with a JavaScript expression on an empty table with 400`, async () => {
+				for await (const { id } of T.search({ select: ['id'], allowFullScan: true })) await T.delete(id);
+				for (const text of [
+					`SELECT \`\`1+1\`\` AS v FROM ${TABLE}`,
+					`SELECT id, \`\`1+1\`\` AS v FROM ${TABLE}`,
+					`SELECT id FROM ${TABLE} WHERE id = 1 AND ${TRUE_JS}`,
+				]) {
+					await assert.rejects(
+						() => sql(engine, text),
+						(error) =>
+							error instanceof ClientError &&
+							error.statusCode === 400 &&
+							error.message === 'JavaScript expressions are not supported in SQL',
+						`${engine}: ${text}`
+					);
+				}
+			});
+		}
 	});
 
 	describe('what v2 still runs', () => {

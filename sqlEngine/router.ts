@@ -19,6 +19,7 @@ import { runStatement } from './index.ts';
 
 export type SqlVariant = 'select' | 'insert' | 'update' | 'delete';
 
+// Answers through the callback only: a returned promise is ignored.
 export type LegacyHandler = (statement: unknown, callback: (err: unknown, data?: unknown) => void) => void;
 
 export interface RouteOptions {
@@ -28,7 +29,7 @@ export interface RouteOptions {
 	legacy: LegacyHandler;
 }
 
-function getLogger(): { info: (msg: string) => void; warn: (msg: string) => void } {
+function getLogger(): { info: (msg: string) => void; warn: (...args: unknown[]) => void } {
 	try {
 		const harperLogger = harper_loggerCjsModule;
 		return harperLogger.loggerWithTag ? harperLogger.loggerWithTag('sql-engine') : harperLogger;
@@ -54,10 +55,30 @@ export function route(opts: RouteOptions, callback: (err: unknown, data?: unknow
 		(err: unknown) => {
 			if (config.engine === 'auto' && err instanceof EngineUnsupportedError) {
 				getLogger().info(`SQL engine v2 fallback: ${err.reason}`);
-				opts.legacy(opts.statement, callback);
+				runFallback(opts, callback);
 				return;
 			}
 			callback(err);
 		}
 	);
+}
+
+// Runs inside a rejection handler, where a throw would become a rejection nobody observes and the request would never
+// be answered. The `legacy` branch runs on processAST's stack, inside its try/catch.
+function runFallback(opts: RouteOptions, callback: (err: unknown, data?: unknown) => void): void {
+	let settled = false;
+	const answer = (err: unknown, data?: unknown) => {
+		if (settled) return;
+		settled = true;
+		callback(err, data);
+	};
+	try {
+		opts.legacy(opts.statement, answer);
+	} catch (err) {
+		if (settled) {
+			getLogger().warn('SQL engine legacy fallback threw after answering:', err);
+			return;
+		}
+		answer(err || new Error('SQL engine legacy fallback failed'));
+	}
 }

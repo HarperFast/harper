@@ -80,7 +80,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup Node.js ${{ matrix.node-version }}
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ matrix.node-version }}
           package-manager-cache: false
@@ -96,6 +96,11 @@ jobs:
       - name: Build
         run: npm run build
 
+      # For the uWS leg, which serves through the checkout's own addon.
+      - name: Build the native addon
+        timeout-minutes: 5
+        run: npm run build:native
+
       - name: Remove local development link before upload
         timeout-minutes: 1
         run: |
@@ -108,6 +113,7 @@ jobs:
           path: |
             dist/
             static/
+            native/build/Release/harper.node
             node_modules/
             !node_modules/harper
             package.json
@@ -129,7 +135,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup Node.js ${{ matrix.node-version }}
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ matrix.node-version }}
           package-manager-cache: false
@@ -177,16 +183,20 @@ jobs:
           mkdir -p /tmp/harper-legacy-530-prerelease
           npm install --ignore-scripts --prefix /tmp/harper-legacy-530-prerelease harper@5.3.0-beta.2
 
-      - name: Install harper@5.2.15 and harper@5.3.1 for minor upgrade and rollback tests
+      - name: Install harper@5.2.15, harper@5.3.1 and harper@5.4.6 for minor upgrade, rollback and release gate tests
         timeout-minutes: 5
         env:
           NPM_CONFIG_LOGLEVEL: http
           NPM_CONFIG_TIMING: 'true'
           NPM_CONFIG_LOGS_DIR: /tmp/harper-integration-test-logs/npm-installs
         run: |
-          mkdir -p /tmp/harper-prev-minor-52 /tmp/harper-prev-minor-53
+          mkdir -p /tmp/harper-prev-minor-52 /tmp/harper-prev-minor-53 /tmp/harper-prev-minor-54
           npm install --ignore-scripts --prefix /tmp/harper-prev-minor-52 harper@5.2.15
           npm install --ignore-scripts --prefix /tmp/harper-prev-minor-53 harper@5.3.1
+          # The release gate's target is installed from a checked-in lock, so a red gate is never a
+          # transitive dependency that moved between two runs of one commit.
+          cp integrationTests/upgrade/previous-minor/package.json integrationTests/upgrade/previous-minor/package-lock.json /tmp/harper-prev-minor-54/
+          npm ci --ignore-scripts --prefix /tmp/harper-prev-minor-54
 
       # The SSH deploy-key suite (security/qa581-ssh-deploy-key) starts its own unprivileged sshd with
       # an isolated config on a free loopback port; it only needs the binary. The runner image ships
@@ -211,9 +221,12 @@ jobs:
           HARPER_LEGACY_VERSION_PATH: /tmp/harperdb-legacy/node_modules/harperdb
           HARPER_LEGACY_51_PATH: /tmp/harper-legacy-51/node_modules/harper/dist/bin/harper.js
           HARPER_LEGACY_530_PRERELEASE_PATH: /tmp/harper-legacy-530-prerelease/node_modules/harper/dist/bin/harper.js
-          # Pinned releases of the previous minor and of package.json's own minor; re-pin both when
-          # package.json's minor advances.
-          HARPER_PREVIOUS_MINOR_PATH: /tmp/harper-prev-minor-52/node_modules/harper:/tmp/harper-prev-minor-53/node_modules/harper
+          # Pinned releases of earlier minors. The last is the minor before package.json's, the release
+          # gate's target (integrationTests/upgrade/release-gate.test.ts): re-pin it in
+          # integrationTests/upgrade/previous-minor when package.json's minor advances. The gate fails,
+          # rather than skips, when that install is missing.
+          HARPER_PREVIOUS_MINOR_PATH: /tmp/harper-prev-minor-52/node_modules/harper:/tmp/harper-prev-minor-53/node_modules/harper:/tmp/harper-prev-minor-54/node_modules/harper
+          HARPER_TEST_REQUIRE_PREVIOUS_MINOR: '1'
           HARPER_INTEGRATION_TEST_INSTALL_SCRIPT: dist/bin/harper.js
           HARPER_FULLTEXT_UPGRADE_ROOT: ${{ runner.temp }}/fulltext-upgrade
           # Linux runners have working inotify, so the file-watch-dependent TLS regression
@@ -243,7 +256,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup Node.js 26
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 26
           package-manager-cache: false
@@ -287,7 +300,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup Node.js 26
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 26
           package-manager-cache: false
@@ -350,7 +363,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 26
           package-manager-cache: false
@@ -358,7 +371,7 @@ jobs:
       - name: Setup Bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
-          bun-version: 1.4.4
+          bun-version: 1.4.5
 
       - name: Download build artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -408,7 +421,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 26
           package-manager-cache: false
@@ -446,7 +459,11 @@ jobs:
         timeout-minutes: 3
         run: npm run test:fulltext:install-previous -- "${{ runner.temp }}/fulltext-upgrade" 0.5.0
 
-      # Serve the plaintext app HTTP port(s) through uWebSockets.js instead of the Node http server
+      # Without the addon Harper would serve these ports with Node and the leg would pass untested.
+      - name: Verify the native addon loads
+        run: node -e "require('./dist/native/lib/uws.js').App().close()"
+
+      # Serve the plaintext app HTTP port(s) through uWS (Harper's native addon) instead of the Node http server
       # (#914). Only non-secure, non-operations TCP ports are affected; secure/replication/ops paths
       # keep running on Node, so this exercises the uWS request/streaming/WS/GraphQL/Fastify-fallback
       # path against the full integration suite.

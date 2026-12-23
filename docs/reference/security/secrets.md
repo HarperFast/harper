@@ -47,7 +47,7 @@ JS-level scoping is a slowdown layer, not a hard security boundary — component
 
 Secrets can be managed graphically in [Harper Studio](../studio/overview.md), which provides a friendly interface for creating, granting, and rotating secrets without hand-crafting operation requests. The operations below are the underlying API that Studio (and your own tooling) drives.
 
-All secret operations are **`super_user` only** and are documented in the [Operations Reference](../operations-api/operations.md#secrets). The core operations:
+Secret operations require `super_user`, except `set_secret`, `delete_secret` and `get_secrets_public_key`, which a role can be granted ([Delegating secret writes](#delegating-secret-writes)). They are documented in the [Operations Reference](../operations-api/operations.md#secrets). The core operations:
 
 | Operation                        | Purpose                                                 |
 | -------------------------------- | ------------------------------------------------------- |
@@ -83,7 +83,11 @@ models:
       model: claude-opus-5-5
 ```
 
-Set `ANTHROPIC_API_KEY` as a global secret and restart Harper; the model registers with the stored key. A changed secret reaches the model on the next restart.
+Set `ANTHROPIC_API_KEY` as a global secret and restart Harper; the model registers with the stored key. A changed or deleted secret reaches the model on the next restart, unless that restart carries the old value over; see [How each tier sees a change](#how-each-tier-sees-a-change).
+
+<VersionBadge type="changed" version="v5.5.0" /> A `restart_service` of `http_workers` also delivers it, on the main thread as well as the workers: a model built with the old key is rebuilt with the new one, and one whose key was deleted or set to an empty value is removed. Earlier releases rebuilt the workers' models only, so a model called from the main thread kept the old key until Harper restarted.
+
+None of this applies to a value an in-band restart carried over; see [How each tier sees a change](#how-each-tier-sees-a-change).
 
 ### Create a scoped secret and grant it
 
@@ -113,6 +117,34 @@ Granting a not-yet-deployed component is legal — grants may precede the deploy
 ```json
 { "operation": "grant_secret", "name": "deploy.my-app-pr-_.git.github.com", "component": "my-app-pr-*" }
 ```
+
+### Delegating secret writes
+
+<VersionBadge version="v5.5.0" />
+
+A role that is not `super_user` can write secrets when its [`operations` allowlist](../users-and-roles/overview.md#operation-permissions) names `set_secret`, `delete_secret` or `get_secrets_public_key`. It is how a deploy pipeline can rotate its application's credentials without holding `super_user`:
+
+```json
+{
+	"operation": "add_role",
+	"role": "payments-secrets-writer",
+	"permission": {
+		"operations": ["set_secret", "delete_secret", "get_secrets_public_key"]
+	}
+}
+```
+
+The grant is write-only. Nothing a delegated role can call returns a value, and `grant_secret`, `revoke_secret` and `list_secrets` stay `super_user` only, so such a role can set a secret's `grants` when it writes the secret but cannot list the store. `get_secrets_public_key` lets it [seal a value](#client-side-encryption-encrypt-before-it-leaves-the-client) before sending it rather than send plaintext. The grant is not limited to some secrets: such a role can overwrite or delete any secret, and set any component's `grants` on a secret it writes, though never read a value back. Each operation must be listed on its own. A token minted with an [`operations` scope](./jwt-authentication.md#scoped-tokens-inline-role) must list it too, a `super_user`'s token included.
+
+A delegated role can write a global (`processEnv: true`) secret, but not under a name Harper, Node.js or the tools Harper runs read from the environment:
+
+- a name starting with `HARPER_`, `HDB_`, `CLONE_`, `CLI_`, `ROCKSDB_`, `HNSW_`, `GITHUB_`, `ACTIONS_`, `AWS_`, `NODE_`, `UV_`, `OPENSSL_`, `SSL_`, `NPM_`, `YARN_`, `PNPM_`, `COREPACK_`, `BUN_`, `GIT_`, `SSH_`, `LD_`, `DYLD_`, `BASH_FUNC_`, `PYTHON`, `PERL5`, `LC_`, or one of the native-build prefixes `CC_`, `CXX_`, `AR_`, `LINK_`, `CFLAGS_`, `CXXFLAGS_`, `CPPFLAGS_` and `LDFLAGS_`;
+- a [configuration key](../configuration/overview.md#2-environment-variables) such as `THREADS_COUNT`;
+- operating-system, shell, proxy and build names such as `PATH`, `HOME`, `TZ`, `BASH_ENV`, `HTTPS_PROXY` and `CC`, and a few of Harper's own, such as `ROOTPATH`.
+
+Names are compared without regard to case and with `.` and `-` read as `_`, and a prefix covers every name that starts with it, so `PYTHON_SERVICE_KEY` and `AWS_ACCESS_KEY_ID` are refused too. The refusal is a `403` naming the program that reads the variable. It applies to every write that changes such a global secret: creating it, rotating it, making it scoped, or deleting it, so a role cannot change one a `super_user` created. A scoped secret can use any name. The check covers well-known names, not every variable a component's dependencies might read, so give a delegated role's global secrets names your application owns. A [model entry](../models/overview.md#credentials) names its key in config, as in `apiKey: ${ANTHROPIC_API_KEY}`, so its secret can have any unreserved name. A Bedrock entry is the exception: it takes credentials from the AWS SDK's default chain, whose environment variables start with `AWS_`, so only a `super_user` can supply them as global secrets.
+
+A role that can deploy but is not allowed `set_secret`, or a token whose operation scope leaves `set_secret` out, cannot store a deploy's literal [`credentials`](#private-source-deploy-credentials) token, since storing it writes a secret. It can still deploy with a `secret` reference.
 
 ## Consuming secrets in a component
 
@@ -228,7 +260,9 @@ The two tiers observe changes differently:
 
 **Scoped-tier** consumers see grants, rotations, revokes, and late-arriving custody take effect live, through the accessor or a subscription.
 
-**Global-tier** secrets are materialized into `process.env` once at startup, before components load, and are deliberately **not** re-materialized under running code: child processes inherit `process.env`, and the "a pre-existing real environment variable always wins" precedence must hold. A change to a global secret — or custody that only came up after boot — heals on the next **restart or component reload**, when the store is re-read.
+**Global-tier** secrets are materialized into `process.env` once at startup, before components load, and are deliberately **not** re-materialized under running code: child processes inherit `process.env`, and the "a pre-existing real environment variable always wins" precedence must hold. A change to a global secret — or custody that only came up after boot — heals on the next **component reload**, or on a **restart that starts a fresh process**, when the store is re-read.
+
+Stopping and starting Harper starts a fresh process. So does a restart with `HARPER_EXIT_ON_RESTART` set: Harper exits, and the supervisor that runs it, such as a container runtime, starts it again. Otherwise an in-band restart — the [`restart`](../operations-api/operations.md#restart) operation, or `harper restart` — starts the new process with the running process's environment. Each global secret then keeps the value the running process held, which it loaded at startup or on its latest component reload. The new process treats that value as a real environment variable, which wins over the store. It keeps it through every later reload until Harper is stopped and started: a rotated value is ignored, and a deleted or descoped secret stays in `process.env` ([harper#4466](https://github.com/HarperFast/harper/issues/4466)). A secret the running process never loaded is read from the store.
 
 ## Client-side encryption (encrypt before it leaves the client)
 

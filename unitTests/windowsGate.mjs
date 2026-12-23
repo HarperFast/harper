@@ -56,6 +56,9 @@ const GROUPS = [
 	'unitTests/utility/**/*test.*js',
 	'unitTests/validation/**/*test.*js',
 	// Individually verified files from directories not yet covered wholesale.
+	'unitTests/dataLayer/archiveSources/**/*test.*js',
+	'unitTests/dataLayer/blobBackup.test.js',
+	'unitTests/dataLayer/offlineRestoreLock.test.js',
 	'unitTests/dataLayer/restoreChild.test.js',
 	'unitTests/dataLayer/restoreIntent.test.js',
 	'unitTests/dataLayer/restorePublication.test.js',
@@ -75,6 +78,10 @@ const EXCLUDED = [
 	// `after each` dies with an uncaught `EPERM: operation not permitted, watch` out
 	// of `FSWatcher._handle.onchange`. 39 passing / 2 failing; reproduces on `main`.
 	'unitTests/components/EntryHandler.test.js',
+	// Its loadComponent calls install the same chokidar watcher; on Windows the watcher
+	// leaks that EPERM into a later suite's hook (done() called multiple times). The
+	// derivation itself runs everywhere in server/status/availabilityDrain.test.js.
+	'unitTests/components/componentFailureAvailability.test.js',
 
 	// --- Hangs, never exits (leaked handle) ----------------------------------------
 	// Both produce no output at all and have to be killed rather than failing an
@@ -113,7 +120,7 @@ const EXCLUDED = [
 	'unitTests/validation/fileLoadValidator.test.js',
 
 	// --- Native/HTTP layer ---------------------------------------------------------
-	// uWebSockets.js is not exercised on Windows, and Headers.test.js exits non-zero
+	// uWS is not exercised on Windows, and Headers.test.js exits non-zero
 	// after its own assertions pass (30 passing / 0 failing).
 	'unitTests/server/serverHelpers/Headers.test.js',
 	'unitTests/server/serverHelpers/uwsServer.test.js',

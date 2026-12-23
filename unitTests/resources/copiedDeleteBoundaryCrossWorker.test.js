@@ -8,6 +8,7 @@ const { transaction } = require('#src/resources/transaction');
 const { INVALIDATED, REPLICA } = require('#src/resources/Table');
 const { getIdOfRemoteNode } = require('#src/resources/nodeIdMapping');
 const { server } = require('#src/server/Server');
+const { waitFor } = require('../waitFor');
 
 const isLMDB = process.env.HARPER_STORAGE_ENGINE === 'lmdb';
 // not one of the databases testUtils aliases onto one path: each alias would load its own class
@@ -160,8 +161,14 @@ function fixtureWorker() {
 			assert.ok(stub.metadataFlags & INVALIDATED, 'premise: a stub head');
 			const boundary = await stampWhileCached(T, id, stub.version - 1000);
 			assert.equal((await worker.call('source-get', { key: id })).name, 'from source');
-			const entry = stored(T, id);
-			assert.equal(entry.value.name, 'from source');
+			// a source fill answers before its write commits (Table.ts getFromSource)
+			const entry = await waitFor(
+				() => {
+					const filled = stored(T, id);
+					return filled.value?.name === 'from source' && filled;
+				},
+				{ message: () => `the fill never replaced the stub: ${JSON.stringify(stored(T, id).value)}` }
+			);
 			assert.equal(entry.metadataFlags & INVALIDATED, 0, 'premise: the fill replaced the stub');
 			assert.deepEqual(entry.copiedDeleteBoundary, boundary);
 		});

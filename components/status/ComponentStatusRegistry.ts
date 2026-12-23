@@ -77,6 +77,8 @@ export class ComponentStatusRegistry {
 		} else {
 			const next = new ComponentStatus(status, sanitizedMessage, sanitizedError, source);
 			if (existing?.loadedAt) next.loadedAt = existing.loadedAt;
+			if (existing?.loadFailed) next.loadFailed = true;
+			if (existing?.loadFailedOnWorker) next.loadFailedOnWorker = true;
 			this.statusMap.set(componentName, next);
 		}
 	}
@@ -134,17 +136,50 @@ export class ComponentStatusRegistry {
 	/**
 	 * Mark component as successfully loaded
 	 */
-	public markLoaded(componentName: string, message?: string): void {
+	public markLoaded(componentName: string, message?: string, keepLoadFailed = false): void {
 		this.setStatus(componentName, COMPONENT_STATUS_LEVELS.HEALTHY, message || 'Component loaded successfully');
+		if (!keepLoadFailed) this.markLoadSucceeded(componentName);
 		this.markLoadEnded(componentName);
+	}
+
+	/**
+	 * Record a successful load without replacing a status the component reported while loading
+	 */
+	public markLoadSucceeded(componentName: string): void {
+		const entry = this.statusMap.get(componentName);
+		if (entry?.loadFailed) entry.loadFailed = false;
+		if (entry?.loadFailedOnWorker) entry.loadFailedOnWorker = false;
 	}
 
 	/**
 	 * Mark component as failed to load
 	 */
-	public markFailed(componentName: string, error: Error | string, message?: string): void {
+	public markFailed(componentName: string, error: Error | string, message?: string, onWorker = false): void {
 		this.setStatus(componentName, COMPONENT_STATUS_LEVELS.ERROR, message, error);
+		const entry = this.statusMap.get(componentName)!;
+		entry.loadFailed = true;
+		// Kept through main's own later failure on the key: only the worker running, or the application no longer
+		// being wanted, ends a worker's failure.
+		if (onWorker) entry.loadFailedOnWorker = true;
 		this.markLoadEnded(componentName);
+	}
+
+	public remove(componentName: string): void {
+		this.statusMap.delete(componentName);
+	}
+
+	/**
+	 * Remove a component's status along with its sub-components' (`name.*`), except those under `keepUnder`: a
+	 * component whose name extends this one's (`shop.eu` under `shop`) can be another component altogether.
+	 */
+	public retire(componentName: string, keepUnder: string[] = []): void {
+		this.statusMap.delete(componentName);
+		const prefix = componentName + '.';
+		for (const key of this.statusMap.keys()) {
+			if (!key.startsWith(prefix)) continue;
+			if (keepUnder.some((kept) => key === kept || key.startsWith(kept + '.'))) continue;
+			this.statusMap.delete(key);
+		}
 	}
 
 	/**
@@ -186,8 +221,14 @@ export class ComponentStatusRegistry {
 	public static async getAggregatedFromAllThreads(
 		registry: ComponentStatusRegistry
 	): Promise<Map<string, AggregatedComponentStatus>> {
-		const allStatuses = await crossThreadCollector.collect(registry);
-		return StatusAggregator.aggregate(allStatuses);
+		return (await ComponentStatusRegistry.getAggregatedReportFromAllThreads(registry)).statuses;
+	}
+
+	public static async getAggregatedReportFromAllThreads(
+		registry: ComponentStatusRegistry
+	): Promise<{ statuses: Map<string, AggregatedComponentStatus>; complete: boolean }> {
+		const { statuses, complete } = await crossThreadCollector.collectReport(registry);
+		return { statuses: StatusAggregator.aggregate(statuses), complete };
 	}
 
 	/**

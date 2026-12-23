@@ -455,6 +455,7 @@ describe('Test operation_authorization', function () {
 			terms.OPERATIONS_ENUM.GET_BACKUP,
 			terms.OPERATIONS_ENUM.READ_TRANSACTION_LOG,
 			terms.OPERATIONS_ENUM.CATCHUP,
+			terms.OPERATIONS_ENUM.ACTIVATE_FEATURES,
 		];
 		// Built-ins only, since other suites register throwaway operations on this map; `sql` reaches gate 1
 		// by its API name, not through a handler.
@@ -481,7 +482,7 @@ describe('Test operation_authorization', function () {
 			assert.deepEqual(offenders, []);
 		});
 
-		it('keeps get_backup, read_transaction_log and catchup ungrantable, even by a matching handler name', function () {
+		it('keeps get_backup, read_transaction_log, catchup and activate_features ungrantable, even by a matching handler name', function () {
 			for (const operation of UNGRANTABLE) {
 				assert.ok(dispatched.includes(operation), `${operation} is dispatched`);
 				const listed = [...ALL_OPERATIONS, dispatchedHandlerName(operation)];

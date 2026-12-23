@@ -2,20 +2,23 @@
 
 This directory contains single-node storage and throughput benchmarks for Harper.
 
-| Benchmark           | File                                                 | What it measures                                                                                            |
-| ------------------- | ---------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
-| YCSB                | `ycsb/`                                              | Standard CRUD workloads (A–F) across the REST interface                                                     |
-| HNSW search         | `hnsw-search.js`                                     | In-memory vector index search latency and recall                                                            |
-| Full-text analytics | `fulltext-analytics.mjs`                             | Paired collection-disabled/enabled cost through real Tables, native indexes and analytics persistence       |
-| **Indexed-write**   | `indexed-write/`                                     | Write throughput at 0 / 3 / 5 secondary indexes (**ST-2**)                                                  |
-| **TTL-churn**       | `ttl-churn/`                                         | Storage size stability under continuous insert-with-TTL (**ST-1**)                                          |
-| **Concurrent R+W**  | `concurrent-rw/`                                     | Read p99 under mixed concurrent writes on a highly-indexed table (**ST-5**)                                 |
-| Hot-key commit      | `hot-key-commit/`                                    | Commit throughput, latency and retries per commit when audited transactions contend on a few keys           |
-| **SQL engine A/B**  | `sql-engine/`                                        | New (Resource-API) vs legacy SQL engine latency, per query shape                                            |
-| **Compression**     | `compression/`                                       | RocksDB codec comparison: on-disk size and throughput per codec                                             |
-| WebSocket scale     | [`ws-scale/`](ws-scale/README.md)                    | Memory and CPU per WebSocket connection, subscription and delivered message; write rates that drive fan-out |
-| Lockdown            | `lockdown/`                                          | Per-mode `applications.lockdown` cost in a worker: holey-array string building, msgpackr decode             |
-| Full-text admission | [`full-text-admission.cjs`](full-text-admission.cjs) | Table query preparation with optional scoring and per-field authorization                                   |
+| Benchmark           | File                                                 | What it measures                                                                                             |
+| ------------------- | ---------------------------------------------------- | ------------------------------------------------------------------------------------------------------------ |
+| YCSB                | `ycsb/`                                              | Standard CRUD workloads (A–F) across the REST interface                                                      |
+| HNSW search         | `hnsw-search.js`                                     | In-memory vector index search latency and recall                                                             |
+| Full-text analytics | `fulltext-analytics.mjs`                             | Paired collection-disabled/enabled cost through real Tables, native indexes and analytics persistence        |
+| **Indexed-write**   | `indexed-write/`                                     | Write throughput at 0 / 3 / 5 secondary indexes (**ST-2**)                                                   |
+| **TTL-churn**       | `ttl-churn/`                                         | Storage size stability under continuous insert-with-TTL (**ST-1**)                                           |
+| **Concurrent R+W**  | `concurrent-rw/`                                     | Read p99 under mixed concurrent writes on a highly-indexed table (**ST-5**)                                  |
+| Hot-key commit      | `hot-key-commit/`                                    | Commit throughput, latency and retries per commit when audited transactions contend on a few keys            |
+| **SQL engine A/B**  | `sql-engine/`                                        | New (Resource-API) vs legacy SQL engine latency, per query shape                                             |
+| **Compression**     | `compression/`                                       | RocksDB codec comparison: on-disk size and throughput per codec                                              |
+| WebSocket scale     | [`ws-scale/`](ws-scale/README.md)                    | Memory and CPU per WebSocket connection, subscription and delivered message; write rates that drive fan-out  |
+| Unix socket REST    | [`uds-rest/run.mts`](uds-rest/run.mts)               | REST GET/PUT throughput, Harper CPU per request and p99 over the per-worker socket mirrors, uWS against Node |
+| Lockdown            | `lockdown/`                                          | Per-mode `applications.lockdown` cost in a worker: holey-array string building, msgpackr decode              |
+| Full-text admission | [`full-text-admission.cjs`](full-text-admission.cjs) | Table query preparation with optional scoring and per-field authorization                                    |
+| Ops-API event loop  | [`ops-event-loop/`](ops-event-loop/README.md)        | Longest main-thread event-loop block per operations-API read over the domain socket; worker REST cost        |
+| Row access          | [`row-access.cjs`](row-access.cjs)                   | Per-request cost of `@rowAccess`: scoped one-row reads, serialization and super-user reads beside it         |
 
 The three new benchmarks (ST-1, ST-2, ST-5) address gaps called out in §6.3 of the
 Harper Release Testing Strategy and §5 of the v5 Integration Test Plan.
@@ -25,11 +28,12 @@ Harper Release Testing Strategy and §5 of the v5 Integration Test Plan.
 Runs of the YCSB workload (`ycsb-nightly.yml`) and the ST-1/ST-2/ST-5 storage benchmarks
 (`perf-benchmarks-nightly.yml`) on `main` push their results via
 [`github-action-benchmark`](https://github.com/benchmark-action/github-action-benchmark)
-to the `gh-pages` branch, published at **https://harperfast.github.io/harper/**. The two
-workflows gate publication differently: the storage benchmarks only auto-push at
-`--scale=nightly` (a `quick`-scale `workflow_dispatch` is excluded), while YCSB auto-pushes
-on any `main` run regardless of `--scale` — a manual YCSB dispatch at `quick` or `heavy` scale
-still lands in the trend history today.
+to the `gh-pages` branch, published at **https://harperfast.github.io/harper/**. Each
+workflow auto-pushes only at its publishing scale (`--scale=nightly` for the storage
+benchmarks; `standard` with the default workloads for YCSB), so a manual `workflow_dispatch`
+at another scale stays out of the trend history. Neither alerts on a regression. At its
+publishing scale, each workflow's job summary compares a run with the newest entry from a
+different commit instead.
 
 ## Prerequisites
 
@@ -482,3 +486,20 @@ moved 2.861→2.676 ms and 2.813→2.677 ms. One small operations case rose
 0.522→0.622 ms while p95 stayed near 1.91 ms. Separate localhost runs and ambient
 load limit causal attribution; these are bounded smoke observations, not
 catalog-scale throughput or production latency guarantees.
+
+## Row access (`row-access.cjs`)
+
+Run the opt-in [`@rowAccess` benchmark](row-access.cjs) from the repository root, after `npm ci` and `npm run build`:
+
+```sh
+node node_modules/mocha/bin/mocha.js benchmarks/row-access.cjs
+```
+
+It measures REST-shaped requests (`checkPermission`, response serialized) through real Tables in one process, in groups whose arms must send the same response:
+
+- a one-row search as a provider principal scoped by `@rowAccess`, against the same row found by an explicit `ownerId` condition, with principals cached, past the 1,000-principal cache, and rebuilt per request as a session cookie's are (from a session row the record cache serves, and from one decoded again);
+- a point get of a principal's own row;
+- `toJSON` on records with an `@enumerable` relationship, with and without some other table declaring rules;
+- a super-user get and search through an `@enumerable` relationship into a table with and without rules.
+
+Arms alternate order each round, and each non-baseline arm reports its median delta paired by round, so drift during a round hits both arms. `ROW_ACCESS_BENCH_ROUNDS` (15) and `ROW_ACCESS_BENCH_ITERATIONS` (2000) size a run. On a build without `@rowAccess` it runs only the baseline arms, which compares the two builds' shared paths. Use the default RocksDB engine on a quiet host; no running Harper or loopback setup is needed.

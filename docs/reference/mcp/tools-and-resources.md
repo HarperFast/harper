@@ -128,6 +128,71 @@ The MCP transport audits the `tools/call`, but invokes the custom instance metho
 
 A custom method must pass an armed context or target when delegating to a static Resource operation. The MCP-created instance context carries the authenticated user and a one-shot `authorize` flag, so the first call can use `Orders.get(target, this.getContext())`; that flag is consumed by the first static Resource operation. For every later delegated operation, set `target.checkPermission = true` on a `RequestTarget` so authorization derives from `context.user`, and pass `this.getContext()`. See [delegated-read query reuse](/reference/v5/resources/resource-api#checkpermission) for when a target can be reused. Never accept `checkPermission` from tool arguments or other client input.
 
+An `inputSchema` is sent to clients as written. MCP 2025-11-25 reads a schema with no `$schema` as JSON Schema 2020-12, so write 2020-12 or declare the dialect you use. Harper does not validate `tools/call` arguments against it; the method validates its own input. An error the method throws, a failed argument check included, reaches the client as an `isError` result the model can read and correct, which is what the spec asks for.
+
+#### Server-to-client requests
+
+The method is called as `method(args, context)`. On a call that streams (the client sent `_meta.progressToken` and accepts `text/event-stream`) on a stateful endpoint, `context.serverRequest(method, params)` sends `sampling/createMessage`, `elicitation/create` or `roots/list` to the client on the call's stream and resolves with the client's result; otherwise it is absent, so guard it (`context.serverRequest?.(…)`).
+
+Harper sends a request only when the client declared what it needs at `initialize`, and otherwise rejects with an error whose `code` is set:
+
+| Request                                                | Needs                                                         | Otherwise |
+| ------------------------------------------------------ | ------------------------------------------------------------- | --------- |
+| any of the three                                       | the method's capability: `sampling`, `elicitation` or `roots` | `-32601`  |
+| `elicitation/create` with no `mode`, or `mode: 'form'` | `elicitation: {}` or `elicitation.form`                       | `-32602`  |
+| `elicitation/create` with `mode: 'url'`                | `elicitation.url`                                             | `-32602`  |
+| `sampling/createMessage` with `tools` or `toolChoice`  | `sampling.tools`                                              | `-32602`  |
+
+A non-empty `elicitation` capability that names neither `form` nor `url` counts as not declared. Harper reads `mode`, `tools` and `toolChoice` as own fields of a plain object, and otherwise from the JSON that will be sent, so a field JSON leaves out (an inherited getter, say) does not count. A `mode` that is not a string gets `-32602`.
+
+<VersionBadge type="changed" version="v5.5.0" /> The mode and `sampling.tools` checks follow MCP 2025-11-25, which forbids a server to send a mode or tool use the client did not declare. Clients of earlier revisions declare neither, so they get form elicitation and sampling without tools, which is all those revisions define.
+
+What the request asks is the tool's responsibility. Under 2025-11-25 a form elicitation must not ask for passwords, API keys, access tokens or payment details, which belong in URL mode; a URL elicitation must not carry credentials or personal data in the URL, and the page it opens must confirm it is the same user. Sampling with tools must answer every `tool_use` with a matching `tool_result`.
+
+#### Asking the person to open a URL
+
+<VersionBadge version="v5.5.0" />
+
+A custom tool that cannot finish until the person does something in a browser — approve a price, add a payment method, sign in to another service — throws `UrlElicitationRequiredError` with one or more links. A client that supports [URL-mode elicitation](https://modelcontextprotocol.io/specification/2025-11-25/client/elicitation#url-mode-elicitation) shows the person each full URL, asks before opening it, and then lets them retry the call. Harper keeps nothing between the call and its retry, so this works with [`stateless: true`](./configuration.md#mcpapplicationstateless) too.
+
+```js
+import { Resource, tables, UrlElicitationRequiredError } from 'harper';
+
+export class Plans extends Resource {
+	static mcpTools = [
+		{
+			name: 'change_plan',
+			method: 'changePlan',
+			description: 'Apply a plan change once the person has approved its price',
+			inputSchema: { type: 'object', properties: { requestId: { type: 'string' } }, required: ['requestId'] },
+		},
+	];
+
+	async changePlan({ requestId }) {
+		const request = await tables.ChangeRequest.get(requestId, this.getContext());
+		if (!request) throw new Error(`No change request ${requestId}`);
+		if (request.status !== 'approved') {
+			throw new UrlElicitationRequiredError({
+				elicitationId: requestId,
+				url: `https://studio.example.com/approve?request=${encodeURIComponent(requestId)}`,
+				message: 'Approve the new plan and its price, then come back here.',
+			});
+		}
+		// apply the approved change, then
+		return { applied: requestId };
+	}
+}
+```
+
+- **Each entry** needs an `elicitationId` (a non-empty string, unique within the error), a `url` and a `message` (a non-empty string the client shows with the link). The `url` must be an absolute `https` URL written with `//` after the scheme, or `http` for a loopback host (`localhost`, `127.x.x.x`, `[::1]`), at most 2,048 printable ASCII characters (percent-encode anything else), with its host and port in canonical form (not `127.1`, percent-encoded, or `:443`) and no credentials or backslashes. Pass an array for several steps, and an optional second argument for the error's own message. The constructor throws a `TypeError` for an entry Harper would refuse; Harper checks the entries again when the tool throws, and answers an invalid one as an ordinary tool error.
+- **The retry is a new `tools/call`.** The method must check its own state again on every call, as `changePlan` checks the request's status above, rather than assume the person finished: a retry can come before they do, or more than once. Harper does not send `notifications/elicitation/complete`, so the client offers the person a way to retry.
+- **Commit what the page needs before throwing.** A throw rolls back a transaction it escapes from, so a pending record written inside one would be gone when the person opens the link.
+- **The page the URL opens must check who opened it.** The MCP spec requires the server to confirm that the person signed in there is the one who started the call. The URL must not carry credentials or personal data, and must not sign anyone in by itself.
+- **The reply** to a client that declared URL mode (`capabilities.elicitation.url`) at `initialize` is the JSON-RPC error `-32042` with `data.elicitations`, each entry `{ mode: 'url', elicitationId, url, message }`. Any other client, and every client of a stateless endpoint, gets an `isError` result whose text is JSON with `kind: 'url_elicitation_required'`, the message, a `nextStep` for the model, and the same `elicitations`, so the model can show the person the links. On a stateless endpoint, [`mcp.application.urlElicitation: error`](./configuration.md#mcpapplicationurlelicitation) sends the error instead, and `result` sends the result everywhere. Harper decides from the capability the client declared, not from the protocol version it negotiated.
+- The audit entry has status `url_elicitation_required` and lists each URL without its query string or fragment.
+
+Only custom `mcpTools` methods can send the person to a URL. Thrown from a Resource behind a generated verb tool, or from an operations-profile tool, `UrlElicitationRequiredError` is an ordinary tool error.
+
 ### Custom `mcpResources` opt-in
 
 <VersionBadge version="v5.1.18" />

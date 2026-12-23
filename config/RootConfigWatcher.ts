@@ -3,6 +3,7 @@ import { getConfigFilePath } from './configUtils.ts';
 import { readConfigFileSync } from './readConfigFileSync.ts';
 import { EventEmitter, once } from 'node:events';
 import { statSync, type Stats } from 'node:fs';
+import { basename, normalize } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { parseConfigFile } from './parseConfigFile.ts';
 import {
@@ -99,6 +100,23 @@ export class RootConfigWatcher extends EventEmitter {
 			// `ready` still queued on it would arm the gate on the replacement's behalf and the
 			// replacement's own `ready` would then be a no-op — leaving its scan window unre-read.
 			.on('ready', () => this.#handleArmed(generation));
+		// Linux only: inotify reports `rename` on a file watch only when the inode is deleted or moved, while
+		// kqueue also reports a write that does not extend the file as `rename`.
+		if (!this.#usingPolling && process.platform === 'linux') {
+			// Only the file's own watch: chokidar watches the parent directory while the file is missing, and a
+			// directory at the path reports its children's names.
+			const filePath = normalize(this.#watchPath).replaceAll('\\', '/');
+			const fileName = basename(this.#watchPath);
+			this.#watcher.on('raw', (event: string, name: string | null, details: { watchedPath?: string }) => {
+				if (
+					event === 'rename' &&
+					details?.watchedPath === filePath &&
+					(!name || name === fileName) &&
+					generation === this.#generation
+				)
+					this.#reopenWatcher();
+			});
+		}
 	}
 
 	#handleArmed(generation: number) {
@@ -135,6 +153,9 @@ export class RootConfigWatcher extends EventEmitter {
 		if (this.#closed || this.#reopening) return;
 		const generation = ++this.#generation;
 		this.#armGate.reset();
+		if (!this.#readyEmitted) this.#barrierOpen = false;
+		// the replacement's arming re-read covers it
+		this.#clearTrailingRead();
 		this.#watchedIno = undefined;
 		const previous = this.#watcher;
 		// Start close() from a microtask, so a synchronous throw cannot escape the caller (an 'error'
@@ -151,6 +172,10 @@ export class RootConfigWatcher extends EventEmitter {
 			.catch((error) => {
 				this.#reopening = undefined;
 				logger().warn(`Could not reopen the ${this.#configFilePath} watch`, errorForLog(error));
+				// no replacement will arm, so settle `ready` as arming does
+				this.#barrierOpen = true;
+				this.#read(true);
+				if (!this.#readRetry.pending) this.#emitReady();
 			});
 	}
 

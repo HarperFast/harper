@@ -1,0 +1,4 @@
+env:
+  DRAIN_ON_LOAD_FAILURE_PROBE_SECRET:
+    required: true
+rest: true

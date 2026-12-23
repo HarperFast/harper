@@ -14,15 +14,17 @@ export const whenComponentsLoaded: any = new Promise<any>((resolve) => {
 });
 
 import harperLogger from '../../utility/logging/harper_logger.ts';
+import { recordTlsRefusal } from '../mqttMetrics.ts';
 import * as env from '../../utility/environment/environmentManager.ts';
 import * as terms from '../../utility/hdbTerms.ts';
-import { server } from '../Server.ts';
+import { server, STOP_ACCEPTING } from '../Server.ts';
 import { createServer as _createSecureSocketServer } from 'node:tls';
 let createSecureSocketServer = _createSecureSocketServer;
 import {
 	restartNumber,
 	getWorkerIndex,
 	extendShutdownDeadline,
+	notifyListenersClosing,
 	restoreShutdownDeadline,
 	beginProcessShutdown,
 	isProcessShuttingDown,
@@ -117,23 +119,33 @@ function initializeInspector() {
 if (debugThreads !== undefined && !isMainThread) initializeInspector();
 onStartup(initializeInspector);
 
-process.on('uncaughtException', (error: any) => {
-	if (error.isHandled) return;
-	if (error.code === 'ECONNRESET' || error.code === 'ECONNREFUSED') return; // that's what network connections do
-	if (error.message === 'write EIO') return; // that means the terminal is closed
-	harperLogger.status({ problem: 'threads.uncaught-exception', expires: 120 });
-	harperLogger.error('uncaughtException', error);
-});
+// Any value can be thrown, null or one whose getters throw; a throw from this listener would end the thread.
+export function reportUncaughtException(error: any) {
+	try {
+		if (error?.isHandled) return;
+		if (error?.code === 'ECONNRESET' || error?.code === 'ECONNREFUSED') return; // that's what network connections do
+		if (error?.message === 'write EIO') return; // that means the terminal is closed
+		harperLogger.status({ problem: 'threads.uncaught-exception', expires: 120 });
+		harperLogger.error('uncaughtException', error);
+	} catch {
+		harperLogger.error('uncaughtException: a value whose properties could not be read');
+	}
+}
+process.on('uncaughtException', reportUncaughtException);
 // In both Node.js 15+ and Bun, an unhandled promise rejection exits the worker unless a
 // handler is registered. Without this, any async path that rejects without being caught
 // (e.g. a cache-update commit error when the caller has already resolved) will kill the
 // worker thread. Mirror the uncaughtException behavior: log and continue.
 process.on('unhandledRejection', (reason: any) => {
-	if (reason?.isHandled) return;
-	harperLogger.error('unhandledRejection', reason);
+	try {
+		if (reason?.isHandled) return;
+		harperLogger.error('unhandledRejection', reason);
+	} catch {
+		harperLogger.error('unhandledRejection: a value whose properties could not be read');
+	}
 });
 export { globals };
-export { listenOnDomainSocket };
+export { listenOnDomainSocket, listenOnUwsServer };
 export { listenOnPorts };
 export { startServers };
 export { closeServers };
@@ -155,6 +167,7 @@ function closeServers() {
 				stopped.push(new Promise((resolve) => server.close(resolve)));
 			}
 		}
+		notifyListenersClosing();
 		return Promise.race([Promise.all(stopped), new Promise<any>((resolve) => setTimeout(resolve, 5000).unref())]);
 	}
 	const promises: any = [];
@@ -218,10 +231,11 @@ function closeServers() {
 					clearTimeout(forceExit);
 					requestsDrained();
 					resolve();
-				});
+				}, requestsDrained);
 			})
 		);
 	}
+	notifyListenersClosing();
 	serversClosed = Promise.all(promises);
 	requestsDrainedHere = Promise.all(requestDrains);
 	closeWebSocketsForExit();
@@ -464,13 +478,7 @@ function startServers() {
 function listenOnDomainSocket(port?: any, server?: any) {
 	const bindPath = server.isPerThreadSocket && !isWindows ? mirrorBindPath(port) : port;
 	const overlong = [port, bindPath].find((path) => isDomainSocketPathTooLong(path));
-	if (overlong) {
-		httpComponent.markUdsBindFailed(port);
-		harperLogger.error(
-			`Not binding domain socket listener${server.name ? ` for '${server.name}'` : ''} at ${port}: the ${Buffer.byteLength(overlong)}-byte path ${overlong} exceeds the platform limit of ${getDomainSocketPathMaxBytes()} bytes. Continuing without this domain socket.`
-		);
-		return Promise.resolve({ port, failed: true });
-	}
+	if (overlong) return skipOverlongDomainSocket(port, overlong, server.name);
 	if (bindPath === port && existsSync(port)) unlinkSync(port);
 	return new Promise<any>((resolve, reject) => {
 		function onError(error?: any) {
@@ -504,6 +512,14 @@ function listenOnDomainSocket(port?: any, server?: any) {
 	});
 }
 
+function skipOverlongDomainSocket(port: string, path: string, name?: string) {
+	httpComponent.markUdsBindFailed(port);
+	harperLogger.error(
+		`Not binding domain socket listener${name ? ` for '${name}'` : ''} at ${port}: the ${Buffer.byteLength(path)}-byte path ${path} exceeds the platform limit of ${getDomainSocketPathMaxBytes()} bytes. Continuing without this domain socket.`
+	);
+	return Promise.resolve({ port, failed: true });
+}
+
 let mirrorBindSequence = 0;
 function mirrorBindPath(socketPath?: any) {
 	return join(dirname(socketPath), `.${threadId}.${++mirrorBindSequence}`);
@@ -520,6 +536,8 @@ export function bindsDomainSocketHere(port: string, server: any): boolean {
 	if (server.isPerThreadSocket) httpComponent.markUdsBindFailed(port);
 	return false;
 }
+/** Listeners a shutdown drain stopped, which a bind that had not yet begun must not start. */
+const stoppedListeners = new WeakSet<object>();
 let listening;
 function listenOnPorts() {
 	if (isProcessShuttingDown()) return Promise.resolve([]);
@@ -528,6 +546,7 @@ function listenOnPorts() {
 	listening = [];
 	for (let port in SERVERS) {
 		const server = SERVERS[port];
+		if (stoppedListeners.has(server)) continue;
 
 		// If server is unix domain socket
 		// A worker dedicated to an isolated application binds only its own per-thread mirrors: not the shared
@@ -626,42 +645,116 @@ function listenOnPorts() {
 			})
 		);
 	}
-	// uWS spike (#914): start any uWebSockets.js UDS servers registered by http.ts (HARPER_UWS_UDS).
-	// These replace the Node http UDS mirror; createUwsServer binds the unix socket and bridges each
-	// request through httpChain[port] via UwsRequest.
 	const uwsServeConfigs = httpComponent.uwsServeConfigs;
 	if (uwsServeConfigs) {
 		for (const key in uwsServeConfigs) {
-			const cfg = uwsServeConfigs[key];
-			if (!shouldStartUwsListenerHere(cfg)) continue; // dedicated worker: its own mirrors only
-			if (!shouldBindListenerHere(key)) {
-				httpComponent.markUdsBindFailed(key);
-				continue;
-			}
-			if (cfg.socketPath && existsSync(cfg.socketPath)) unlinkSync(cfg.socketPath);
-			const { createUwsServer } = uwsServerRuntimeModule;
-			listening.push(
-				createUwsServer(cfg).then(({ close }) => {
-					// Register a minimal server-like entry so closeServers() can tear it down. uWS's
-					// close() is synchronous and takes no callback, so wrap it to invoke the callback
-					// closeServers() passes; omit closeIdleConnections so the Node keep-alive drain loop
-					// (which would spin and then force-exit noisily against this shim) is skipped.
-					SERVERS[key] = {
-						close(callback) {
-							close();
-							callback?.();
-						},
-					};
-					// createUwsServer() only resolves once uWS's own listen_unix() confirms the bind, so
-					// ownership is confirmed now (see http.ts's ownership-aware cleanupUdsFiles()).
-					if (cfg.socketPath) httpComponent.recordUdsBindSuccess(cfg.socketPath);
-					harperLogger.info('uWS listening on ' + (cfg.socketPath ?? cfg.port));
-					return { port: key };
-				})
-			);
+			const started = listenOnUwsServer(key, uwsServeConfigs[key]);
+			if (started) listening.push(started);
 		}
 	}
 	return Promise.all(listening);
+}
+
+/** Undefined when this thread does not bind the uWS server. */
+function listenOnUwsServer(key: string, cfg: any) {
+	if (!shouldStartUwsListenerHere(cfg)) return; // dedicated worker: its own mirrors only
+	if (!shouldBindListenerHere(key)) {
+		httpComponent.markUdsBindFailed(key);
+		return;
+	}
+	// a UDS mirror, which the Node server serves whenever uWS cannot
+	const fallbackServer = cfg.fallbackServer;
+	if (fallbackServer) {
+		if (!uwsServerRuntimeModule.uwsUsable()) {
+			harperLogger.debug?.(`Serving ${key} with the Node.js HTTP server: the uWS server cannot load`);
+			return listenOnNodeMirror(key, cfg);
+		}
+		if (nodeServesPort(cfg.chainPort)) {
+			harperLogger.info(`Serving ${key} with the Node.js HTTP server: ${new NodeServesPort(cfg.chainPort).message}`);
+			return listenOnNodeMirror(key, cfg);
+		}
+	}
+	const socketPath = cfg.socketPath;
+	let bindPath = socketPath;
+	if (socketPath) {
+		if (fallbackServer && !isWindows) bindPath = mirrorBindPath(socketPath);
+		const overlong = [socketPath, bindPath].find((path) => isDomainSocketPathTooLong(path));
+		if (overlong) return skipOverlongDomainSocket(key, overlong);
+		if (bindPath === socketPath && existsSync(socketPath)) unlinkSync(socketPath);
+	}
+	const { createUwsServer } = uwsServerRuntimeModule;
+	return createUwsServer(bindPath === socketPath ? cfg : { ...cfg, socketPath: bindPath })
+		.then((uws) => {
+			// One continuation from the shutdown check to SERVERS, so closeServers() either finds this
+			// listener or it is never published: a shutdown that began during the bind must not displace
+			// the mirror still serving this path.
+			try {
+				if (serversClosing || isProcessShuttingDown()) throw new Error(`Not publishing ${key}: shutting down`);
+				// registered while uWS was binding: the Node server is what serves such a port
+				if (fallbackServer && nodeServesPort(cfg.chainPort)) throw new NodeServesPort(cfg.chainPort);
+				// published by rename, as listenOnDomainSocket does, so the path never stops naming a listener
+				if (bindPath !== socketPath) renameSync(bindPath, socketPath);
+			} catch (error) {
+				uws.close();
+				if (bindPath !== socketPath) {
+					try {
+						unlinkSync(bindPath);
+					} catch {}
+				}
+				throw error;
+			}
+			const { drain } = uws;
+			// no closeIdleConnections: closeServers() waits on drain() instead of its Node keep-alive loop
+			SERVERS[key] = {
+				// Requests drain first; like a Node server, the listener is closed once its WebSockets are too.
+				close(callback, requestsDrained) {
+					drain(() => {
+						requestsDrained?.();
+						httpComponent.whenUwsWebSocketsClosed(cfg).then(() => callback?.());
+					});
+				},
+			};
+			if (fallbackServer) cfg.servedBy = 'uws';
+			// createUwsServer() only resolves once uWS's own listen_unix() confirms the bind, so
+			// ownership is confirmed now (see http.ts's ownership-aware cleanupUdsFiles()).
+			if (socketPath) httpComponent.recordUdsBindSuccess(socketPath);
+			harperLogger.info('uWS listening on ' + (socketPath ?? cfg.port));
+			return { port: key };
+		})
+		.catch((error) => {
+			if (!fallbackServer || serversClosing || isProcessShuttingDown()) throw error;
+			if (error instanceof NodeServesPort)
+				harperLogger.info(`Serving ${key} with the Node.js HTTP server: ${error.message}`);
+			else harperLogger.error(`Serving ${key} with the Node.js HTTP server: the uWS server could not bind it`, error);
+			return listenOnNodeMirror(key, cfg);
+		});
+}
+
+class NodeServesPort extends Error {
+	constructor(port: number | string) {
+		super(
+			`port ${port} has server.upgrade() middleware, a server registered with server.http(), or a replication listener`
+		);
+	}
+}
+
+/**
+ * Upgrade middleware may hand the connection's socket to another server, a server registered with
+ * server.http(server) is reached through the Node server's 'unhandled' cascade, and replication reads the
+ * Node socket: uWS can do none of these.
+ */
+function nodeServesPort(port: number | string): boolean {
+	return (
+		httpComponent.hasUpgradeMiddleware(port) ||
+		httpComponent.hasCascadedServer(port) ||
+		httpComponent.hasReplicationListener(port)
+	);
+}
+
+function listenOnNodeMirror(key: string, cfg: any) {
+	cfg.servedBy = 'node';
+	SERVERS[key] = cfg.fallbackServer;
+	return listenOnDomainSocket(key, cfg.fallbackServer);
 }
 
 /**
@@ -816,7 +909,7 @@ async function listenOnPortsBun() {
 	for (let port in SERVERS) {
 		const server = SERVERS[port];
 		// Skip Bun servers (they're already listening) and config objects
-		if (server?.stop || bunServeConfigs[port]) continue;
+		if (server?.stop || bunServeConfigs[port] || stoppedListeners.has(server)) continue;
 		if (server?.listen) {
 			if (port.includes?.('/')) {
 				if (bindsDomainSocketHere(port, server)) rawListeners.push(listenOnDomainSocket(port, server));
@@ -889,6 +982,7 @@ if (
  */
 function onSocket(listener?: any, options?: any) {
 	let socketServer: any;
+	const created: any[] = [];
 	const { threadType } = options;
 	for (const port of [options.securePort, options.port]) {
 		if (!port) continue;
@@ -932,6 +1026,9 @@ function onSocket(listener?: any, options?: any) {
 			listener
 		);
 		socketServer = secureSocketServer;
+		created.push(secureSocketServer);
+		// a handshake that fails never reaches the listener, so it is counted here
+		if (options.usageType === 'mqtt') secureSocketServer.on('tlsClientError', recordTlsRefusal);
 		secureSocketServer.appliedCiphers = effectiveCiphers ?? null;
 		secureSocketServer.verifiesClientCerts = Boolean(options.mtls);
 		secureSocketServer.mtlsRequired = Boolean(options.mtls?.required);
@@ -972,11 +1069,13 @@ function onSocket(listener?: any, options?: any) {
 
 			udsServer.isPerThreadSocket = true;
 			udsServer.rawSocketListener = true;
+			created.push(udsServer);
 			if (threadType) claimListener(udsPath, threadType);
 			SERVERS[udsPath] = udsServer;
 			httpComponent.registerUdsCleanupPaths(udsPath, yamlPath);
 
-			const writeMetadata = () => httpComponent.writeUdsMetadata(yamlPath, options.securePort, secureSocketServer);
+			const writeMetadata = () =>
+				httpComponent.writeUdsMetadata(yamlPath, options.securePort, secureSocketServer, undefined, undefined, true);
 			httpComponent.publishUdsMetadata(udsPath, SNICallback.ready, secureSocketServer, writeMetadata);
 		}
 	}
@@ -989,6 +1088,18 @@ function onSocket(listener?: any, options?: any) {
 		socketServer.dedicatedListener = true;
 		socketServer.rawSocketListener = true;
 		SERVERS[options.port] = socketServer;
+		created.push(socketServer);
 	}
+	if (socketServer)
+		socketServer[STOP_ACCEPTING] = () => {
+			for (const server of created) {
+				stoppedListeners.add(server);
+				try {
+					server.close();
+				} catch (error) {
+					harperLogger.trace('Could not stop a socket listener accepting', error);
+				}
+			}
+		};
 	return socketServer;
 }

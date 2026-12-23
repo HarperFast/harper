@@ -13,7 +13,7 @@ import * as sqlAst from './parser/ast.ts';
 import { parse } from './parser/parser.ts';
 import * as opAuth from '../utility/operation_authorization.ts';
 import logger from '../utility/logging/harper_logger.ts';
-import { assertLegacySqlText } from './legacySqlText.ts';
+import { assertLegacySqlText, isLiteralData } from './legacySqlText.ts';
 import * as hdbUtils from '../utility/common_utils.ts';
 import * as terms from '../utility/hdbTerms.ts';
 import { ClientError, handleHDBError } from '../utility/errors/hdbError.ts';
@@ -193,6 +193,10 @@ export function processAST(jsonMessage: any, parsedSqlObject: any, callback: any
 				statement,
 				legacy: (legacyStatement, legacyCallback) => {
 					try {
+						if (sqlFunction === convertInsert) {
+							const unsupported = unsupportedInsertForm(parsedSqlObject.ast.statements[0]);
+							if (unsupported) throw new ClientError(unsupported);
+						}
 						assertLegacySqlText(parsedSqlObject.ast.statements[0]);
 					} catch (err) {
 						return legacyCallback(err);
@@ -216,6 +220,15 @@ export function processAST(jsonMessage: any, parsedSqlObject: any, callback: any
 function nullFunction(sql, callback) {
 	logger.info(sql);
 	callback('unknown sql statement');
+}
+
+function unsupportedInsertForm(statement): string | undefined {
+	if (statement.select) return 'INSERT … SELECT is not supported';
+	if (statement.setcolumns) return 'INSERT … SET is not supported';
+	if (statement.default) return 'INSERT … DEFAULT VALUES is not supported';
+	if (!Array.isArray(statement.columns)) return 'INSERT requires an explicit column list';
+	if (!Array.isArray(statement.values)) return 'INSERT requires a VALUES list';
+	if (!statement.values.every(Array.isArray)) return 'INSERT VALUES rows must be parenthesized lists';
 }
 
 function convertInsert({ statement, hdb_user }, callback) {
@@ -266,7 +279,7 @@ function createDataObjects(columns, values) {
 					throw 'cannot use a column in insert value';
 				}
 
-				if ('value' in value) {
+				if (isLiteralData(value)) {
 					record[columns[x]] = value.value;
 				} else {
 					record[columns[x]] = memoryEngine.compile(`SELECT ${value.toString()} AS [${terms.FUNC_VAL}] FROM ?`);

@@ -23,6 +23,19 @@ rest:
   webSocket: false
 ```
 
+### Subprotocols
+
+<VersionBadge version="v5.5.0" />
+
+To answer a client that offers several WebSocket subprotocols with one your resources speak, list them under `rest`:
+
+```yaml
+rest:
+  subProtocol: [harper-v2, harper-v1]
+```
+
+The handshake answers the first offered token that is listed (or that another handler on the port registered, as MQTT registers `mqtt`), and a resource reads it from its context as `webSocketProtocol`. When no offered token is listed, Harper answers the first offered token, and `webSocketProtocol` is `undefined`. See [`server.ws()` subprotocols](../http/api.md#subprotocols).
+
 ## Connecting
 
 A WebSocket connection to a resource URL subscribes to that resource and streams change events:
@@ -81,6 +94,34 @@ export class Example extends Resource {
 }
 ```
 
+## Closed Connections
+
+Harper closes a WebSocket connection it will not serve, with a close code that says why:
+
+| Code   | Meaning                                                                                   |
+| ------ | ----------------------------------------------------------------------------------------- |
+| `1007` | A message could not be decoded as the connection's content type                           |
+| `1009` | Too much data was sent before the connection was accepted, or left unread by its resource |
+| `1011` | No resource handles the path, or the resource failed                                      |
+| `3000` | The credentials were rejected                                                             |
+| `3003` | The user is not allowed to connect to the resource                                        |
+
+A connection's content type comes from the path extension (`.json`, `.cbor`, `.msgpack`) when there is one, otherwise from the `Content-Type` header of the upgrade request. It applies to every message, including those sent before the connection is accepted.
+
+A client may send messages as soon as the connection opens, before Harper has authenticated it. Harper holds those messages and delivers them in order once the connection is accepted. <VersionBadge type="changed" version="v5.5.0" /> It holds at most 4 MiB or 1,024 messages for a connection that is not yet accepted, and closes one that sends more with code `1009`. A client that sends large messages on open should wait for the first message from the server, or keep the first messages small.
+
+<VersionBadge type="changed" version="v5.5.0" /> Once a connection is accepted, the messages its resource has not yet read are limited to 4 MiB or 16,384 messages; a connection that sends more is closed with code `1009`, and the unread messages are discarded. A single unread message may be larger than 4 MiB, up to the server's maximum message size, so a resource that is busy when a large message arrives still receives it. A client that waits for replies before sending more is not affected; one that sends without waiting can outrun a resource that waits on other work for each message, and is closed once the resource falls that far behind. A resource that keeps the default `connect()`, as a table does, never reads what the client sends, so once its `connect()` runs, Harper discards those messages as they arrive; only messages sent before then count toward the limit. When the client disconnects, a resource's `for await` over its messages ends rather than waiting for one that cannot arrive; messages it had not read may be discarded. Before 5.5 those messages accumulated without limit, including on a resource that never reads them, such as a table's default `connect()`, which now discards them.
+
+After Harper refuses a connection with one of these codes, or a resource's response ends, it reads no more messages from that connection. A client that does not answer the close frame, or keeps sending, is disconnected: within two seconds on the default HTTP server.
+
+MQTT over WebSockets has the same limit before a connection is accepted, and the same disconnect when the credentials sent with the WebSocket upgrade request are rejected. A refusal of the MQTT `CONNECT` packet itself is answered with a `CONNACK`, as described in [MQTT Overview](../mqtt/overview.md).
+
+## When a Subscriber Falls Behind
+
+<VersionBadge version="v5.4.4" />
+
+A WebSocket subscribed to a table is closed with code `1013` (Try Again Later) and a reason starting `SubscriptionOverflowError:` when it falls more than [`subscriptions.maxQueuedEvents`](../configuration/options.md#subscriptions) events behind, because the client is not reading or reads more slowly than the table is written. A client that stopped reading receives the close after the messages it had not yet read. The messages that were waiting are not sent, so a client that reconnects reloads the current state of the records it follows; a custom `connect` can instead subscribe with `startTime` from the last change the client applied (see [Resuming from a position](../resources/resource-api.md#resuming-from-a-position)). See [When a Subscriber Falls Behind](./server-sent-events.md#when-a-subscriber-falls-behind). This close is not followed by the two-second disconnect described under [Closed Connections](#closed-connections), so a client that is only slow can still read up to it.
+
 ## MQTT over WebSockets
 
 Harper also supports MQTT over WebSockets. The sub-protocol must be set to `mqtt` as required by the MQTT specification:
@@ -88,6 +129,8 @@ Harper also supports MQTT over WebSockets. The sub-protocol must be set to `mqtt
 ```http
 Sec-WebSocket-Protocol: mqtt
 ```
+
+<VersionBadge type="changed" version="v5.5.0" /> With [`mqtt.webSocket`](../mqtt/configuration.md#mqttwebsocket) enabled, a client that offers `mqtt` among other subprotocols is answered with `mqtt`, unless it offers, before `mqtt`, a token another handler on the port registered. It is connected to MQTT unless a component mounted at the request's host and path registered a WebSocket handler not ordered after `mqtt`, in which case that component's handlers receive it.
 
 See [MQTT Overview](../mqtt/overview.md) for full MQTT documentation.
 

@@ -27,7 +27,7 @@ import minimist from 'minimist';
 import * as keys from '../security/keys.ts';
 import { startHTTPThreads } from '../server/threads/socketRouter.ts';
 import { configuredHttpThreadCount } from '../server/threads/workerPools.ts';
-import { beginProcessShutdown, forceUwsWorkersToExit } from '../server/threads/manageThreads.ts';
+import { beginProcessShutdown } from '../server/threads/manageThreads.ts';
 import { createTerminationHandler, shutdownProcess } from '../server/threads/processShutdown.ts';
 import { getProcessShutdownTimeoutMs } from '../components/shutdownDrain.ts';
 import * as hdbInfoController from '../dataLayer/hdbInfoController.ts';
@@ -37,8 +37,12 @@ import { ensureCertificateVerificationTables } from '../security/certificateVeri
 import { getThisNodeName, getThisNodeHostname } from '../server/nodeName.ts';
 import * as hdbTerms from '../utility/hdbTerms.ts';
 import { getHdbPid, isProcessRunning } from '../utility/processManagement/processManagement.ts';
+import { holdServerAdmission } from '../dataLayer/offlineRestoreLock.ts';
 import { PACKAGE_ROOT } from '../utility/packageUtils.js';
 import { enableCompileCache } from '../server/threads/compileCache.ts';
+// Its imports register onStartup callbacks that runStartup() below must find already registered.
+import '../server/itc/serverHandlers.ts';
+import { logRollbackHold } from '../upgrade/featureActivation.ts';
 
 let pmUtils;
 let cmdArgs;
@@ -76,7 +80,7 @@ function addExitListeners() {
 		const onSignal = createTerminationHandler({
 			getTimeoutMs: getProcessShutdownTimeoutMs,
 			shutdown: shutdownProcess,
-			exit: () => void forceUwsWorkersToExit().then(() => process.exit(0)),
+			exit: () => process.exit(0),
 		});
 		process.on('SIGINT', onSignal);
 		process.on('SIGQUIT', onSignal);
@@ -162,6 +166,13 @@ async function initialize(calledByInstall = false, calledByMain = false) {
 		hdbLogger.debug(`Error: ${PRODUCT_NAME} is already running`);
 		console.error(`Error: ${PRODUCT_NAME} is already running (pid: ${hdbPid})`);
 		process.exit(4);
+	}
+	// held to exit: in the launcher too, which reads `system` and finishes committed restores below
+	const offlineRestore = holdServerAdmission();
+	if (offlineRestore) {
+		hdbLogger.error(offlineRestore);
+		console.error(`Error: ${offlineRestore}`);
+		process.exit(1);
 	}
 
 	addExitListeners();
@@ -269,6 +280,13 @@ async function main(calledByInstall = false) {
 		const isScripted = process.env.IS_SCRIPTED_SERVICE && !cmdArgs.service;
 
 		await startHTTPThreads(configuredHttpThreadCount());
+		logRollbackHold();
+		// After every worker has bound its ports, so a metrics port that collides with one of them is the one refused.
+		if (env.get(CONFIG_PARAMS.ANALYTICS_METRICSPORT) != null) {
+			void import('../server/metricsListener.ts')
+				.then(({ startMetricsListener }) => startMetricsListener())
+				.catch((error) => hdbLogger.error('Unable to start the metrics listener', error));
+		}
 		// after main settled interrupted deploys and every pool worker reported what it loaded
 		import('../components/operations.ts').then(
 			({ retryPendingBranchRemovals }) => retryPendingBranchRemovals(),
@@ -415,7 +433,7 @@ function startupLog(portResolutions: any) {
 	let components = [];
 	const configObj = configUtils.getConfigObj();
 	for (const cfg in configObj) {
-		if (configObj[cfg].package) components.push(cfg);
+		if (configObj[cfg]?.package) components.push(cfg);
 	}
 
 	// portResolutions is a Map of port to protocol name and component name built in threadServer.js

@@ -2,7 +2,7 @@
 
 Backup and restore, version gating, system-table bootstrap, storage migration and the legacy SQL executor.
 
-**Read this when:** touching `rocksdbBackup.ts`, `restoreMarker.ts`, `blobBackup.ts`, `restoreArchive.ts`, `archiveStaging.ts`, `hdbInfoController.ts`, `bin/copyDb.ts`, `json/systemSchema.json` or `SQLSearch.ts`.
+**Read this when:** touching `rocksdbBackup.ts`, `restoreMarker.ts`, `blobBackup.ts`, `restoreArchive.ts`, `archiveStaging.ts`, `restorePull.ts`, `archiveSources/`, `hdbInfoController.ts`, `upgrade/featureActivation.ts`, `bin/copyDb.ts`, `json/systemSchema.json` or `SQLSearch.ts`.
 
 Index of every design note: [DESIGN.md](../DESIGN.md).
 
@@ -15,6 +15,14 @@ Index of every design note: [DESIGN.md](../DESIGN.md).
 - `CONFIRM_DOWNGRADE` (env var or `--CONFIRM_DOWNGRADE`; argv wins, `assignCMDENVVariables`) answers non-interactively. With no override and no TTY the prompt throws rather than blocking (#2046). `upgradeCertsPrompt()` has the same guard, honoring `GENERATE_CERTS` first. Upgrades never prompt (`bin/upgrade.ts`).
 - Enforced by `integrationTests/upgrade/minor-downgrade.test.ts` against each release in `HARPER_PREVIOUS_MINOR_PATH`. Known exception (#3102): a table created on 5.3.0+ reads as empty on 5.2.x, and rows 5.2.x writes to it vanish on re-upgrade. Before a downgrade from 5.5, [drain replicas](../docs/reference/database/schema.md#replicaexpiration-and-replicarefreshfraction) on each node. Older builds misread the deadline field in their row headers.
 - A suite that sets the override through `process.argv` leaks it to later files in the same mocha process; save and restore it (`unitTests/dataLayer/hdbInfoController.test.js`).
+
+### `rollbackVersion` holds one-way features off (`upgrade/featureActivation.ts`)
+
+A feature the previous minor cannot read registers with `registerGatedFeature`: off by default while `rollbackVersion` names an earlier version, until `activate_features` (restart-bound: the next start). Symbol comments state the rules, except:
+
+- A feature tolerates being off over its own data: the key or a `false` can arrive later.
+- Per node: a replicated format must not register until senders write for the lowest peer's `rollbackVersion`.
+- Each minor, re-pin `integrationTests/upgrade/previous-minor` and its `integration-tests.yml` step.
 
 ## Opening a source LMDB DBI for migration must thread through `compression`
 
@@ -85,7 +93,11 @@ What keeps that safe:
 - **Job workers close their handles on exit** (`closeLoadedDatabases` in `jobProcess`), or every
   restore after a `create_backup` job would fail its closure check.
 - **The child stamps a new generation before proving it** (`stampDatabaseDirectory`,
-  [database generation](../resources/DESIGN.md#database-generation-and-resumable-positions)).
+  [database generation](../resources/DESIGN.md#database-generation-and-resumable-positions)). A staged
+  archive is stamped while the target still serves, so `applyStagedAndProve` stamps it again after the
+  swap: same id, which a retry matches against `staged.json`, and a wall-clock epoch, or a portable
+  position from that window resumes (harper#5484). It fences the window only while the old writer's log
+  keys stay behind that wall clock: a record-lock claim or a backward clock step can put them ahead.
 - **Drop and restore share the lock.** `dropDatabase` takes the restore lock for every root and
   publishes a `.dropping` marker (blob identity and pinned blob paths under a digest) before deleting
   any, removed once every root and blob path is gone. Scans and opens reject a marked root's whole
@@ -110,10 +122,15 @@ lock blocks a claim until it has.
 - **A pin lives exactly as long as its restore's lock, marker or receipt (`pinIsLive`)**, so it needs
   no owner, expiry or sweep. A marked `target_database` is proved this source's debris by the marker's
   `source` line (`assertTargetClaimable`), never by a pin, except a marker that predates the line
-  (harper#3106); an in-place restore is always admitted. The existence check and the
-  pin are one step under the management lock. A rerun over an interrupted attempt retires the
-  inherited pins (`superseded_pin_ids`) only once its own source has proved: until then the earlier
-  backup may be the blocked database's only recovery source.
+  (harper#3106); an in-place restore is always admitted, and any repository may claim a target whose
+  whole replaced footprint (directory, plus blob roots when the backup restores blobs) is empty. The
+  existence check and the pin are one step under the management lock. A rerun over an interrupted
+  attempt, marked or only recorded, `immutable_source` too, carries that receipt's pins
+  (`inheritedPins`) and retires them (`superseded_pin_ids`) only once its own source has proved: until
+  then the earlier backup may be the blocked database's only recovery source, and a pin dropped from
+  the trail would re-arm the next time the target is blocked. The exception is a claim that fails
+  before it marks the target: the database is intact, so it releases its own and the inherited pins
+  (`abandonOrRelease`).
 - **The restoring marker is an exclusion, not a check.** `withRestoreExclusion` holds the restore lock
   shared across the marker check and the open; `checkRestoreState` probes shared. On an unwritable root
   it degrades to the marker check and warns once.
@@ -130,7 +147,10 @@ restored generation is usable.
   → prove, so a native abort on untrusted data costs only the child. It takes the instance slot and the
   target's `<key>.child.lock`, waits for `authorize`, and exits untouched if its receipt names another
   attempt. It sends `destroying` and waits for the marker before its purge, so the marker exists
-  exactly when destruction may have begun.
+  exactly when destruction may have begun. A child whose IPC channel is open never exits on its own,
+  and its exit can stall in native teardown (RocksDB retrying a close that failed), so the runner
+  kills one that has not exited `EXIT_AFTER_OUTCOME_MS` after it reported; the run still settles from
+  `exit`, so a retry never meets the child's locks.
 - **Receipts (`<key>.intent`).** Written under the lock before anything destructive; `committed`, with
   the evidence, before the marker clears; deleted last, only by its `operation_id`. Clearing the marker
   is the publication boundary: before it a failure leaves the target blocked and rerunnable; after it
@@ -142,7 +162,9 @@ restored generation is usable.
 - **The proof.** Required column families are checked against `requiredStoreNames`
   (`openRestoredGeneration`); replay runs with `policy: 'restore'`, failing on any skipped entry, torn
   transaction or corrupt frame; `assessBlobReferences` decodes every record strictly, and a reference
-  with neither a file nor a capture marker fails unless `accept_unverified_blobs`.
+  with neither a file nor a capture marker fails unless `accept_unverified_blobs`. A managed restore's
+  references resolve through the parent's `blobRoots`, where it wrote the files (`prove`), never the
+  child's own configuration, which only bounds the backup's blob root count before the purge.
 - **Derived indexes are rebuilt, not restored.** A backup never holds a native index file (an HNSW
   plane, a full-text directory). The proof's generation starts no derived index
   (`openRestoredGeneration`): one would write into the generation being proven and still run after its
@@ -191,7 +213,8 @@ restore and the next startup applies it, before anything can open the target.
   any). A `pending` receipt with `retain_previous` takes the pre-restore backup in the restore child
   (`createPreRestoreBackup`, the one backup allowed past the reservation; `pre_restore_for` lets a
   retry, or this attempt once its child fails after the manifest, adopt it) and pins it. Only the copy's
-  own failure, a conflict aside, is terminal (`preRestoreBackupFailed`); a pin failure uses the budget. Then `applyProveAndCommit`, the step online and offline restores share,
+  own failure, a conflict aside, is terminal (`preRestoreBackupFailed`); a pin failure uses the budget. A
+  staged archive's linked destination is refused before the copy, terminally (`assertStagedPartsUnlinked`). Then `applyProveAndCommit`, the step online and offline restores share,
   with the engine-lock probe on: it aborts only on a lock conflict, so a corrupt old directory stays
   replaceable.
 - **Failure never exits.** The receipt keeps its error and the target stays blocked; the next restart
@@ -217,20 +240,31 @@ restore and the next startup applies it, before anything can open the target.
 it arrives into a staged part beside each destination (`` `restore`/<key>.staged/<id>/ `` next to the
 database directory and next to each blob root), and installed by rename (harper#2639).
 
+- **A joining node's archive is stamped before it is proven.** `restoreJoinSnapshot` passes `prove-staged` a
+  join identity, and `stampSnapshotJoin` runs on the staged engine part before the generation stamp, so the
+  proof and the swap see the database the node will open. The proof's own walks of every row and retained
+  log entry then refuse an origin id the joining node takes or the copy has no name for
+  (`joinedOriginIdCheck`), after the replay, so an id only the log carried is seen as the row it became. A
+  refusal answers 409 with nothing at the destination. Its interrupted restore is finished only by the same join, which the receipt's `restored_from` names. No operation carries the identity (harper#5119).
 - **The staged proof precedes destruction.** `prove-staged` runs the restore proof against the staged
   parts while the target serves: blob references resolve through `databasePaths` set to the staged
   roots, so replay and `assessBlobReferences` never touch the live ones, and every opened store is read
   to its end, since the blob assessment reads only primary stores and a block is checksummed only when
   read; a column family no table opens is opened by name and read too. The swap renames only a `proven`
-  record's parts, after rechecking each destination against current configuration; the check after it
-  opens the generation and compares the stamped generation, and is not a second proof.
+  record's parts, after rechecking each destination against current configuration. The check after it
+  is not a second proof: `assertStagedSwapInstalled` stats every recorded part, independently of the
+  swap's loop, and fails unless each destination is the recorded directory (the receipt's
+  `installed_parts`); then the engine's stamped generation is compared.
 - **The swap table is decided from the disk.** Per part, whether the staged directory, the destination
   and `previous/` exist, and whether the destination is the staged directory's recorded inode, decide
   the action (`partAction`); a retry after any crash, on any route, runs the same table, and every
-  other combination fails closed. `previous/` sits in the part's own area so the move aside never
+  other combination fails closed. Each entry is read as the rename meets it (`lstat`): a link at a
+  destination, live or dangling, is refused before anything is renamed (`unlinkedEntry`), since the
+  rename would replace it and leave its target on the old files; at `previous/` only while the
+  destination is present, so a swap stopped after moving a link aside still resumes. `previous/` sits in the part's own area so the move aside never
   crosses a filesystem; a part on another filesystem than its destination is refused, never copied. Destinations
-  at or inside one another are refused too (`assertDestinationsApart`): moving one aside would carry
-  another's installed part away after destruction began.
+  at or inside one another are refused too (`assertDestinationsApart`), as configured, by target and by entry: moving one
+  aside would carry another's installed part, or a link to it, away after destruction began.
 - **An engine-only archive is checked on both sides of the close (`isEngineOnly`).** Each proof
   replays over placeholder roots and reads the referenced files in the live roots (each header, and a
   compressed body in full, as any blob assessment does), so nothing the child runs (audit cleanup included) can remove a live
@@ -241,8 +275,14 @@ database directory and next to each blob root), and installed by rename (harper#
 - **The blob id counter never falls below a restored reference.** `getNextFileId` seeds from the
   files in the roots, so a proof raises the `blob-file-id-floor` audit metadata to the highest id
   its records reference (`raiseBlobFileIdFloor`), and the seed takes the higher of the two.
-- **Staging is owned by its receipt.** Until a receipt names an area, only its creator removes it (the
-  upload handler, or the job that fails before the claim). After, only settle, cancel and the startup
+- **Staging is owned by its receipt.** Until a receipt names an area, it is owned by its extraction (the
+  lock), then by its job row: the extraction lock is released only after the row names the area
+  (`stageArchive`'s `handOff`; a pull records its id on its own row), so an online stage refuses a second
+  archive of the database while such a row is unfinished (`assertNoRestoreQueued`). An owner that dies is
+  cleaned up on main: an exited thread's held extraction (`releaseExtractionOfExitedThread`) withdraws a
+  row no worker was started for, so a late `START_JOB` is dropped (`withdrawUnstartedJob`), and a dead job
+  worker's staging is removed before its row is settled (`settleAbandonedJob`), so the row refuses a retry
+  meanwhile; a row refuses only while the area it names exists. After, only settle, cancel and the startup
   sweep do; a new restore over a non-terminal staged receipt is refused naming `resume`/`cancel`, so a
   successor never removes one. Nor does a resume: failing with nothing replaced, it keeps the receipt it
   resumed (`abandonOrRelease`), where a first attempt releases its own claim; with no marker that lasts
@@ -250,27 +290,57 @@ database directory and next to each blob root), and installed by rename (harper#
   inherited in `superseded_staging_dirs`, and every area of a key whose receipt is unreadable, or that
   has a marker and no readable receipt. A serving thread removes an area one entry at a time
   (`rimrafSteadily`), holding the extraction lock until it is gone; a refused upload is answered without
-  waiting for it. A staged receipt is version 2,
+  waiting for it. An offline archive restore's area, which nothing names while it is proven, is held
+  by its process instead: that process holds `.restore-offline.lock` shared, and Harper's holds it
+  exclusively from `initialize` to exit (`offlineRestoreLock.ts`), so the sweep never runs beside a live
+  one and the kernel frees a dead one's hold, whatever became of its pid. On a filesystem without `flock` (the FUSE mounts behind Docker Desktop bind mounts) the binding's lock is a no-op, so the two are not kept apart there, as with Harper's other restore locks. A staged receipt is version 2,
   which an older Harper reads as unreadable, blocking the database rather than reading the area as a
   repository.
 - **One extraction at a time** (`archiveExtractionLock.ts`), so a statfs sample excludes every earlier
-  upload; a `quota-status.json` sample, read for up to 5 minutes, is charged with every archive
-  extracted since the report (`stagedSinceReport`): one still staged by its `staged.json`, so that
-  charge ends with the area, and one installed by the same record, which `keepInstalledCharge` moves
-  to `<staging id>.charge` in the `` `restore` `` directory before the area goes, since its bytes are
-  then live data. The move is a rename, so it needs no space; if it fails the area stays, still
-  charging, and the startup sweep tries the move again before it removes the area (`sweepMayRemove`).
-  A record or charge that cannot be read is not one that charges nothing: it stays until its own
-  time says it is too old to matter, and until then an admission that meets it is refused with 503. A charge is the payload written under the quota's root (`quota_bytes`, counted even with no fresh report, which a later one can predate), with nothing taken off for the generation it replaced. A file linked into place whole, not
-  an flock: a deploy's worker restarts would strand an flock taken on an HTTP worker. A stale lock is
-  taken over only under a
-  reclaim marker named for its owner. Whoever finds a lock abandoned removes all its parts or none, by
-  whether a receipt names the engine area; the main thread does so when the holding thread exits.
+  upload. The lock is a file linked into place whole, not an flock, which a deploy's worker restarts
+  would strand on an HTTP worker. A stale lock is replaced (`takeOverStaleLock`), under an OS lock held
+  only across synchronous code, by the contender's own, listing the stale owner's areas as `abandoned`
+  until removed, so a dying contender strands no marker; a worker killed there blocks takeovers until
+  restart. Startup removes a lock only if it still names the owner it read, under the same OS lock.
+  Whoever finds a lock abandoned, or the main thread when the holder exits, removes each extraction's
+  parts all or none, by whether a receipt names its engine area.
+- **Quota charges** (`stagedSinceReport`): a `quota-status.json` under 5 minutes old is charged with
+  every archive extracted since it measured: by its `staged.json` while staged, and once installed
+  (live data) by that record renamed to `<staging id>.charge` in `` `restore` `` (`keepInstalledCharge`;
+  a rename needs no space; if it fails the area stays, charging, until `sweepMayRemove` retries at
+  startup). An unreadable record or charge refuses admission with 503 until its own time ages it out. A
+  charge is the payload written under the quota root (`quota_bytes`), counted even with no fresh report
+  (a later one can predate it) and with nothing off for the generation replaced, less what its samples
+  (`quota_written`) show returned from `write()` (as XFS counts) by the measurement (`measuredAt` in
+  the charge window, `updatedAt` less `QUOTA_REPORT_LAG_MS` if absent, else nothing). A record-less
+  area charges files written since the measurement less `WRITE_SETTLE_MS` (`writtenSince`): mtime is
+  stamped before allocation, and Harper sets none.
+
+### Pulled archives: Harper writes a source's credentials to no durable record (`dataLayer/restorePull.ts`)
+
+A `restore_backup_archive` `source` (harper#2639) is fetched by the job, so the request that carries its
+credentials is queued; `system.hdb_job` persists a job's whole request and replicates it. What the
+archive itself carries (manifest, entry names) is recorded as an upload's is, unscrubbed: a store
+that echoes its bearer into the archive it serves gets it recorded (docs: backups/operations.md).
+
+- **The durable request is built, not filtered.** `restoreBackupFromSource` copies `DURABLE_FIELDS`
+  and the adapter's `persisted()` form (`archive_source`, descriptions only) into the job; a field
+  added to a source cannot reach the row by omission. Clients cannot send `archive_source`.
+- **The credential reaches one worker's spawn data, on main.** `executeJob` passes it to
+  `startJobWorker`, which registers a workerData provider for that one options object and marks the
+  worker `replaceable: false`; `startCopy` reuses options and gets none. So a pull asked of a worker
+  thread is forwarded to main (`chooseOperation`). Job workers run with `autoRestart: false`, so a job
+  that loses its worker is never re-run: `settleAbandonedJob` ends it as an `ERROR`. A copy that did run
+  would fail closed in `stagePulledArchive`, never restoring the latest managed backup or re-fetching.
+- **Every adapter fetches through `httpsGet`,** the S3 SDK included (a structural `requestHandler`), so
+  the address policy, deadline and `AcquisitionScope` teardown have one owner. A failure is rebuilt by
+  `sourceFailure` from the description and a status or fixed code: a store's or SDK's message can echo
+  a signed URL.
 
 ## RocksDB managed backups: blob snapshots (`dataLayer/blobBackup.ts`)
 
-`immutable_source` takes no management lock and writes nothing in the repository
-(`withBackupRepositoryReadAccess`): the operator asserts nothing modifies it until the restore
+`immutable_source` takes no management lock and creates no pin in the repository
+(`withBackupRepositoryReadAccess`); its commit, or a claim that fails before marking its target, still tries to remove the pins it took over: the operator asserts nothing modifies it until the restore
 finishes, and the marker's source line proves a rerun's ownership. rocksdb-js `backups.restore`
 tolerates its shared `.backup.lock` only on `EROFS`. Delete and purge reconcile Harper's files even
 after an engine failure.
@@ -283,6 +353,10 @@ engine's backup misses them; every backup operation handles them alongside (`exc
   markers are hard-linked (published blob paths are write-once), `.repair` temporaries are omitted,
   an incomplete blob becomes a PENDING (`0xfe`) marker, and one that vanished after classification an
   ERROR (`0xff`) marker, so a snapshot inode never changes as a live write finishes.
+- **A managed restore refuses a linked blob root, live or dangling (`assertRestoreDestinationsUsable`)**,
+  at admission and in the child's verify phase, before the marker: `restoreBlobSnapshot` replaces the
+  root entry, leaving the link target's blobs behind. A live linked database directory is followed (the
+  engine purges inside it); a destination resolving to no directory is refused, as it fails after the purge.
 - **`get_backup`** appends the blobs under `blobs/<rootIndex>/<relpath>` through one assembly
   (`streamBackupArchive`), since `harper-backup.json` must be the first entry. It asks the binding for
   a plain tar, withholds its 1024-byte trailer (verified all-zero), appends with `tar-stream`, and
@@ -295,7 +369,16 @@ engine's backup misses them; every backup operation handles them alongside (`exc
 snapshot is copied, so `<backupDir>/manifests/<backupId>.json`, recording the blob policy, is written
 atomically only after both phases are durable; a failed snapshot rolls the engine backup back. A
 backup with no manifest is incomplete: `list_backups` hides it and `verify_backup`/`restore_backup`
-reject it. Restore uses the manifest's `blobs` flag, not a snapshot directory's presence. Engine/blob
+reject it. Restore uses the manifest's `blobs` flag, not a snapshot directory's presence. An
+engine-only backup or archive still records the source's `blob_root_count`, since its records address
+those roots by index and nothing else in it says how many there were. The count is the layout the
+producer reads from configuration (`engineOnlyRootCount`), not the highest `storageIndex` in the data:
+a source whose `storage.blobPaths` was shortened can record a short count. A managed restore of it then
+fails its proof naming the index after replacing the database; an archive restore fails before its
+swap. An open handle's resolved roots would raise the count only for `get_backup`, whose archives
+already prove before swapping. Admission refuses a higher count
+than the target's before anything is replaced (`assertBlobSnapshotRestorable`, `admitManifest`, and
+`verifyStagedSwap` again at apply). A recorded 0 is read as unknown: backups made before this say it. Engine/blob
 point-in-time skew remains best-effort: blob writes are not frozen.
 
 **Archive manifest (`dataLayer/backupArchiveManifest.ts`).** `harper-backup.json` is every
@@ -317,12 +400,15 @@ a completion manifest's optional `producer` block.
 ## Legacy SQL pre-fetch narrows only by top-level AND conjuncts (`dataLayer/SQLSearch.ts`)
 
 The legacy executor loads each WHERE column into one row pool and lets its in-memory engine evaluate the
-WHERE over it. `_conditionsToFetchAttributeValues` may narrow a column's fetch only by a leaf of the top-level AND
+WHERE over it. `assertNoJavaScript` rejects any `sqlAst.JavaScript` node in the statement with a 400
+`ClientError` before `_conditionsToFetchAttributeValues` can cast `node.right.value` into a `LogicValue`
+or empty-table early returns skip compilation, and `isRefusal` preserves `ClientError` across every
+stage wrapper. `_conditionsToFetchAttributeValues` may narrow a column's fetch only by a leaf of the top-level AND
 chain, which every result row must satisfy; a predicate under `NOT` or inside another expression must
 see every row (`NOT (c = 'alpha')` returned nothing, #1397 §D). Any `OR` or self-join disables
 narrowing, since the maps are keyed by physical table. Under the default `auto` engine only queries
-`sqlEngine` v2 rejects fall back here. Enforced by `unitTests/dataLayer/SQLSearch.test.js` and
-`integrationTests/database/sql-not-predicate.test.ts`.
+`sqlEngine` v2 rejects fall back here. Enforced by `unitTests/dataLayer/SQLSearch.test.js`,
+`unitTests/sqlEngine/unsupportedConstructs.test.js` and `integrationTests/database/sql-not-predicate.test.ts`.
 
 ## SQL preserves sharding recovery refusals (`dataLayer/SQLSearch.ts`)
 

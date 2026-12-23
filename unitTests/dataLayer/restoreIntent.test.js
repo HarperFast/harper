@@ -5,7 +5,19 @@ testUtils.preTestPrep();
 
 const assert = require('node:assert');
 const { randomBytes, randomUUID } = require('node:crypto');
-const { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } = require('node:fs');
+const {
+	chmodSync,
+	existsSync,
+	lstatSync,
+	mkdirSync,
+	readdirSync,
+	readFileSync,
+	renameSync,
+	rmSync,
+	symlinkSync,
+	unlinkSync,
+	writeFileSync,
+} = require('node:fs');
 
 const { dirname, join } = require('node:path');
 const { writeUnsupportedTableFormat } = require('./fixtures/backupFiles.js');
@@ -36,6 +48,7 @@ const {
 	restoreBackupOffline,
 	validateRestoreBackup,
 } = require('#src/dataLayer/rocksdbBackup');
+const { setWithdrawClaimTimeoutForTests } = require('#src/dataLayer/restoreIntent');
 const backupManifestModule = require('#js/dataLayer/backupManifest');
 const { readBackupManifest, writeBackupManifest } = backupManifestModule;
 const blobBackupModule = require('#js/dataLayer/blobBackup');
@@ -229,6 +242,24 @@ describeUnlessLmdb('restore_backup on_restart', function () {
 		}
 	}
 
+	function linkBlobRoot(name) {
+		const root = getBlobPathsForDatabaseName(name)[0];
+		const target = `${root}-elsewhere`;
+		const undo = () => {
+			if (lstatSync(root, { throwIfNoEntry: false })?.isSymbolicLink()) unlinkSync(root);
+			if (existsSync(target) && !existsSync(root)) renameSync(target, root);
+			else rmSync(target, { recursive: true, force: true });
+		};
+		renameSync(root, target);
+		try {
+			symlinkSync(target, root, 'junction');
+		} catch (error) {
+			undo();
+			throw error;
+		}
+		return undo;
+	}
+
 	/** What a restarted process looks like to the hook: nothing holds the database, and the latch is fresh. */
 	async function boot(name) {
 		await closeDatabase(name);
@@ -329,6 +360,22 @@ describeUnlessLmdb('restore_backup on_restart', function () {
 	}
 
 	describe('request', function () {
+		it('refuses a linked blob root with 409 when the restore is requested, recording nothing', async function () {
+			const fixture = await seededDatabase();
+			const unlink = linkBlobRoot(fixture.name);
+			try {
+				await assert.rejects(requestRestore(fixture.name, { on_restart: true }), (error) => {
+					assert.strictEqual(error.statusCode, 409);
+					assert.match(error.message, /blob path .* is a symbolic link/);
+					return true;
+				});
+				assert.strictEqual(readRestoreReceipt(fixture.dir).kind, 'absent');
+				assert.deepStrictEqual(pinsOf(fixture), []);
+			} finally {
+				unlink();
+			}
+		});
+
 		it('records a pending receipt and a pin that outlives the restart, and defers the job', async function () {
 			const fixture = await seededDatabase();
 			const [backupId] = fixture.backupIds;
@@ -552,9 +599,11 @@ describeUnlessLmdb('restore_backup on_restart', function () {
 			const { result } = await requestRestore(fixture.name, { on_restart: true, retain_previous: false });
 			const holder = tryFileLock(restoreLockPath(fixture.dir), true);
 			assert.ok(holder);
+			setWithdrawClaimTimeoutForTests(500);
 			try {
 				await result.onNotRecorded();
 			} finally {
+				setWithdrawClaimTimeoutForTests(undefined);
 				fileLockRelease(holder);
 			}
 
@@ -1071,6 +1120,65 @@ describeUnlessLmdb('restore_backup on_restart', function () {
 			await restoreBackup({ ...SU, database: fixture.name, cancel: true });
 		});
 
+		it('goes terminal, taking no rollback copy, when the backup needs more blob paths than this start has', async function () {
+			const fixture = await seededDatabase();
+			const [backupId] = fixture.backupIds;
+			await requestRestore(fixture.name, { on_restart: true, backup_id: backupId });
+			const manifest = await readBackupManifest(fixture.backupDir, backupId);
+			// as though storage.blobPaths lost two entries between the request and the restart
+			const roots = (manifest.producer?.blob_root_count ?? 1) + 2;
+			await writeBackupManifest(fixture.backupDir, backupId, false, {
+				...manifest.producer,
+				blobs: false,
+				blob_root_count: roots,
+			});
+
+			await boot(fixture.name);
+
+			const terminal = receiptOf(fixture.dir);
+			assert.strictEqual(terminal.state, 'terminal', 'another boot under the same configuration would refuse it again');
+			assert.strictEqual(terminal.attempts, 1);
+			assert.match(terminal.last_error, new RegExp(`its database had ${roots} blob root\\(s\\).*resume=true`));
+			assert.strictEqual(restoreMarkerPresent(fixture.dir), false, 'nothing was replaced');
+			assert.deepStrictEqual(
+				(await listBackupsInDir(fixture.backupDir)).map((backup) => backup.backupId),
+				fixture.backupIds,
+				'no rollback copy was taken'
+			);
+		});
+
+		it('goes terminal, taking no rollback copy, when a blob root was linked after the request, and restores once resumed', async function () {
+			const fixture = await seededDatabase();
+			const [backupId] = fixture.backupIds;
+			const { jobId } = await requestRestore(fixture.name, { on_restart: true, backup_id: backupId });
+			await closeDatabase(fixture.name);
+			const unlink = linkBlobRoot(fixture.name);
+			const root = getBlobPathsForDatabaseName(fixture.name)[0];
+
+			try {
+				await boot(fixture.name);
+
+				const terminal = receiptOf(fixture.dir);
+				assert.strictEqual(terminal.state, 'terminal', 'another boot over the same link would refuse it again');
+				assert.strictEqual(terminal.attempts, 1);
+				assert.match(terminal.last_error, /blob path .* is a symbolic link .*replaced nothing.*resume=true/);
+				assert.strictEqual(restoreMarkerPresent(fixture.dir), false, 'nothing was replaced');
+				assert.ok(lstatSync(root).isSymbolicLink(), 'the link is still there');
+				assert.deepStrictEqual(
+					(await listBackupsInDir(fixture.backupDir)).map((backup) => backup.backupId),
+					fixture.backupIds,
+					'no rollback copy was taken'
+				);
+				assert.strictEqual((await job(jobId)).status, JOB_STATUS_ENUM.ERROR);
+			} finally {
+				unlink();
+			}
+			const resumed = await requestRestore(fixture.name, { resume: true });
+			await boot(fixture.name);
+			assert.strictEqual((await job(resumed.jobId)).status, JOB_STATUS_ENUM.COMPLETE);
+			assert.deepStrictEqual(await snapshot(loadedItems(fixture.name)), fixture.backedUp[0]);
+		});
+
 		it('goes terminal when the live database cannot be backed up, and replaces it once told to keep no copy', async function () {
 			const fixture = await seededDatabase();
 			const [backupId] = fixture.backupIds;
@@ -1456,6 +1564,8 @@ describeUnlessLmdb('restore_backup on_restart', function () {
 			const receipt = receiptOf(fixture.dir);
 			assert.strictEqual(receipt.retain_previous, false);
 			assert.strictEqual(receipt.pre_restore_backup_id, copy);
+			assert.ok(receipt.pre_restore_pin_id, 'precondition: the rollback copy is inherited');
+			assert.ok(!(receipt.superseded_pin_ids ?? []).includes(receipt.pre_restore_pin_id), 'kept once, as its own');
 			await boot(fixture.name);
 			assert.strictEqual((await job(replacement.jobId)).status, JOB_STATUS_ENUM.COMPLETE);
 			assert.deepStrictEqual(await snapshot(loadedItems(fixture.name)), fixture.backedUp[1]);

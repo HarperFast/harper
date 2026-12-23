@@ -66,6 +66,46 @@ http:
   securePort: 9927
 ```
 
+## Unix Domain Sockets
+
+### `http.domainSocketServer`
+
+<VersionBadge version="v5.5.0" />
+
+Type: `string` (`uws` or `node`)
+
+Default: `uws`
+
+Which server answers on the Unix domain socket that [`tls.unixDomainSockets`](../configuration/options.md#tls) gives each worker thread for each secure HTTP port. A proxy on the same host, such as one that terminates TLS, forwards HTTP/1.1 to these sockets.
+
+- `uws` serves them with uWebSockets.
+- `node` serves them with the Node.js HTTP server, as before v5.5.0.
+
+uWebSockets accepts at most 98 header fields in a request, counting `Host`, and answers `400` to one with more, where the Node.js HTTP server accepts up to 2000.
+
+Both servers read the [PROXY protocol](https://www.haproxy.org/download/2.9/doc/proxy-protocol.txt) v1 or v2 header the proxy may begin a connection with: `request.ip` is the client address it gives (none without one; `X-Forwarded-For` is not read), and a v2 header's TLS facts and verified client certificate become `request.connectionInfo`, `request.peerCertificate` and `request.authorized`, so [`http.mtls`](#httpmtls) authenticates a forwarded certificate as one Harper received itself. Each socket's metadata file declares `proxyProtocolV2: true`, and `mtls`/`mtlsRequired` for a port that verifies client certificates; the proxy enforces `mtlsRequired` when it accepts the TLS connection.
+
+Both apply [`http.headersTimeout`](#httpheaderstimeout), [`http.timeout`](#httptimeout) and [`http.keepAliveTimeout`](#httpkeepalivetimeout) the same way, except that uWebSockets closes a connection that runs out of time, up to 4 seconds after the deadline, where the Node.js HTTP server answers `408`.
+
+This setting does not apply on Windows, where no worker serves these sockets, or under Bun, whose own server serves them. The Node.js HTTP server serves a socket whatever this is set to when:
+
+- the socket belongs to the operations API or to replication;
+- it is the HTTP/2 socket;
+- its port has [`server.upgrade()`](./api.md#serverupgradelistener-options) middleware, which can hand a connection to another server, as an external WebSocket server does;
+- its port has a server registered with [`server.http(server)`](./api.md#serverhttplistener-options), such as a legacy Fastify application, which a request the port's handlers do not answer is passed to;
+- uWebSockets cannot load on the platform or cannot listen on the socket. Harper logs a warning or an error and keeps serving.
+
+This is decided when the socket starts listening: middleware or a server registered after that logs a warning and needs a restart to be served there.
+
+To go back to the Node.js HTTP server, set `node` and restart:
+
+```yaml
+http:
+  domainSocketServer: node
+```
+
+The environment variable `HTTP_DOMAINSOCKETSERVER=node` does the same.
+
 ## Timeouts and Limits
 
 ### `http.headersTimeout`
@@ -74,7 +114,7 @@ Type: `integer`
 
 Default: `60000` (ms)
 
-Maximum time in milliseconds the server waits to receive the complete HTTP headers for a request.
+Maximum time in milliseconds the server waits to receive the complete HTTP headers for a request, from the request's first byte (or, for a connection's first request, from when it connected).
 
 ### `http.keepAliveTimeout`
 
@@ -90,7 +130,7 @@ Type: `integer`
 
 Default: `120000` (ms)
 
-Maximum time in milliseconds before a request times out.
+Maximum time in milliseconds the server waits to receive a whole request, headers and body, from its start, including time a handler spends not reading the body. A slow upload is not cut off before then.
 
 ### `http.maxHeaderSize`
 
@@ -160,9 +200,9 @@ An entry is `*`, an exact origin, or an origin whose host starts with `*.` (Adde
 
 Type: `string`
 
-Default: `"Accept, Content-Type, Authorization"`
+Default: `"Accept, Content-Type, Authorization, X-Hdb-Session"` (`X-Hdb-Session` Added in: v5.5.0)
 
-Comma-separated list of headers allowed in the [`Access-Control-Allow-Headers`](https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Access-Control-Allow-Headers) response header for OPTIONS (preflight) requests.
+Comma-separated list of headers allowed in the [`Access-Control-Allow-Headers`](https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Access-Control-Allow-Headers) response header for OPTIONS (preflight) requests. `X-Hdb-Session` lets a cross-origin page [exchange an identity-provider token for a session](../security/identity-providers.md#browsers-and-sessions).
 
 <VersionBadge version="v5.2.0" /> When CORS is enabled, Harper emits `Vary: Origin` on all responses (including no-origin requests whose `Access-Control-Allow-Origin`-less variant is also origin-dependent), so that shared caches key responses correctly by origin.
 

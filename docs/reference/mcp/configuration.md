@@ -32,6 +32,8 @@ Default: `/mcp`
 
 URL path the MCP endpoint mounts on. Change it if `/mcp` collides with another route in your application.
 
+The path is literal <VersionBadge type="changed" version="v5.5.0" />: a `:` is part of the path, not a route parameter, and a path containing `*` or `?` is refused, with an error logged and no operations endpoint registered. Before 5.5, both were Fastify route syntax.
+
 ### `mcp.operations.allow`
 
 Type: `array<string>` (glob patterns or literal operation names)
@@ -116,15 +118,31 @@ Set to `true` to serve the application profile without sessions, so that any nod
 
 With `stateless: true`:
 
-- `initialize` returns no `Mcp-Session-Id` and stores nothing. Clients then send none, as the MCP Streamable HTTP transport (2025-06-18 and 2025-03-26) allows.
+- `initialize` returns no `Mcp-Session-Id` and stores nothing. Clients then send none, as the MCP Streamable HTTP transport allows.
 - Every `POST` is authenticated and answered on its own. An `Mcp-Session-Id` header, if a client sends one, is ignored, and any supported `MCP-Protocol-Version` is accepted.
 - `GET` and `DELETE` answer `405` with `Allow: POST`: there is no notification stream to open and no session to end.
 - `initialize` advertises `tools`, `resources`, `prompts` and `completions` without `listChanged`, `resources.subscribe` or `logging`. `resources/subscribe`, `resources/unsubscribe` and `logging/setLevel` answer the JSON-RPC error `-32601`.
-- Tool calls still stream progress when the client asks for it, but a tool cannot send server-to-client requests (sampling, elicitation, roots), and `notifications/cancelled` has no effect. A streaming call is still stopped when its connection closes.
+- Tool calls still stream progress when the client asks for it, but a tool cannot send server-to-client requests (sampling, elicitation, roots), and `notifications/cancelled` has no effect. A streaming call is still stopped when its connection closes. A tool can still send the person to a URL by throwing [`UrlElicitationRequiredError`](./tools-and-resources.md#asking-the-person-to-open-a-url), which is the call's own reply; see [`urlElicitation`](#mcpapplicationurlelicitation).
 - `sessionId` is absent from a tool's context, a prompt's render context, the [durable quota handler](#durable-quota-handler)'s argument and audit entries.
 - The per-session [rate limits](#mcpprofileratelimit) apply per user and client address instead, in memory on each thread of each node. Past 100,000 tracked pairs on a thread, new pairs share 64 buckets.
 
 Turn it on for every node of a deployment at the same restart: first upgrade every node to a version that has it, then set it on every node and restart them together. While some nodes are stateless and others are not, a request that moves from a stateless node to a stateful one gets `400` (no `Mcp-Session-Id`), and one that moves the other way loses its session. Once every node is stateless, a client connected before the switch keeps working: its `Mcp-Session-Id` is ignored. The value must be the boolean `true`; a quoted `"true"` fails validation. It is read when the profile starts, so a change applies after a restart.
+
+### `mcp.application.urlElicitation`
+
+<VersionBadge version="v5.5.0" />
+
+Type: `string` (`auto`, `error` or `result`)
+
+Default: `auto`
+
+How Harper answers a tool that throws [`UrlElicitationRequiredError`](./tools-and-resources.md#asking-the-person-to-open-a-url) to send the person to one or more URLs:
+
+- `auto` sends the JSON-RPC error `-32042` (`URLElicitationRequiredError`) to a client that declared URL-mode elicitation (`capabilities.elicitation.url`) at `initialize`, and an `isError` tool result carrying the same message and links to any other client. With [`stateless: true`](#mcpapplicationstateless) Harper keeps no client capabilities, so `auto` always sends the result.
+- `error` also sends `-32042` where Harper does not know the client's capabilities, which with `stateless: true` is every call. Set it on a stateless endpoint whose clients you have tested with URL-mode elicitation, on every node. A session whose client declared no URL mode still gets the result.
+- `result` always sends the `isError` result, whatever the client declared.
+
+A client that does not handle `-32042` treats it as a failed call and usually drops the links, which travel in the error's `data`; that is why Harper sends it only to a client that declared URL mode unless told otherwise. The value is read each time a tool sends the person to a URL.
 
 ### `mcp.application.instructions`
 
@@ -191,7 +209,7 @@ ETag: "..."
 		{
 			"type": "streamable-http",
 			"url": "https://weather.example.com/mcp",
-			"supportedProtocolVersions": ["2025-06-18", "2025-03-26"]
+			"supportedProtocolVersions": ["2025-11-25", "2025-06-18", "2025-03-26"]
 		}
 	]
 }
@@ -322,7 +340,7 @@ Type: `number` (minimum 0)
 
 Default: `10`
 
-Sustained rate of session creation (`initialize`) per client identity (5.4.0+). Set to `0` to turn the limit off. Unlike `perClientPerSecond`, this limit is **on by default**: each session is a persisted row in `system.mcp_session`, kept for [`mcp.session.idleTimeoutSeconds`](#mcpsessionidletimeoutseconds), and the application profile accepts anonymous `initialize`. To keep each row small, `initialize` stores only the names of the client capabilities Harper checks before sending a server-to-client request (`sampling`, `elicitation`, `roots`), each as `{}`, not the capabilities object the client sent.
+Sustained rate of session creation (`initialize`) per client identity (5.4.0+). Set to `0` to turn the limit off. Unlike `perClientPerSecond`, this limit is **on by default**: each session is a persisted row in `system.mcp_session`, kept for [`mcp.session.idleTimeoutSeconds`](#mcpsessionidletimeoutseconds), and the application profile accepts anonymous `initialize`. To keep each row small, `initialize` stores only the names of the client capabilities Harper checks before sending a server-to-client request (`sampling`, `elicitation`, `roots`) and, from 5.5.0, the parts of them it checks (`elicitation.form`, `elicitation.url`, `sampling.tools`), each as `{}`, not the capabilities object the client sent.
 
 Client identity is the socket IP, or the first value of [`identityHeader`](#mcpprofileratelimitidentityheader) when set — the same rules as `perClientPerSecond`. Harper canonicalizes it before counting:
 
@@ -438,7 +456,7 @@ When `true`, Harper accepts client-issued `DELETE /mcp` requests that explicitly
 The MCP endpoint validates the request `Origin` header to defend against DNS-rebinding attacks (a requirement of the MCP Streamable HTTP transport). Validation reuses each profile's existing CORS configuration rather than introducing a separate MCP setting:
 
 - When CORS is **disabled** — or enabled with a `*` (wildcard) allow-list — any `Origin` is accepted. This is appropriate for localhost-only or non-browser clients, where no DNS-rebinding vector exists.
-- When CORS is **enabled** with an explicit allow-list, a request whose `Origin` is not in the list is rejected with `403 Forbidden`.
+- When CORS is **enabled** with an explicit allow-list, a request whose `Origin` is not in the list is rejected with `403 Forbidden`. The check runs before authentication, so a refused `Origin` gets `403` whether or not it sent a credential, and whether that credential was valid <VersionBadge type="changed" version="v5.5.0" />. The `403` carries `Vary: Origin`, so a cache between client and server does not serve it to another origin. Before 5.5, a refused `Origin` got `401` instead when its credential was refused, or when it sent none to an operations mount or an application mount with `authentication.required`.
 - A request with no `Origin` header at all (for example `curl` or server-to-server traffic) is always accepted — DNS rebinding only applies to browser-initiated requests.
 
 **Secure default:** any deployment that exposes the MCP endpoint to browsers beyond loopback should enable CORS with an explicit (non-`*`) allow-list — that is what activates Origin-based DNS-rebinding protection.

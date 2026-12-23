@@ -17,10 +17,11 @@ import * as rocksdbBackup from '../../dataLayer/rocksdbBackup.ts';
 import * as opAuth from '../../utility/operation_authorization.ts';
 import * as jobs from '../jobs/jobs.ts';
 import * as terms from '../../utility/hdbTerms.ts';
-import { ClientError, hdbErrors, handleHDBError } from '../../utility/errors/hdbError.ts';
+import { ClientError, hdbErrors, handleHDBError, ServerError } from '../../utility/errors/hdbError.ts';
 const { HTTP_STATUS_CODES } = hdbErrors;
 import * as restart from '../../bin/restart.ts';
 import * as util from 'node:util';
+import { isMainThread } from 'node:worker_threads';
 import * as insert from '../../dataLayer/insert.ts';
 import * as globalSchema from '../../utility/globalSchema.ts';
 import { systemInformation } from '../../utility/environment/systemInformation.ts';
@@ -36,22 +37,31 @@ import { transformReq } from '../../utility/common_utils.ts';
 import { server } from '../Server.ts';
 const operationLog = harperLogger.loggerWithTag('operation');
 import * as analytics from '../../resources/analytics/read.ts';
+import type { MetricsFormat } from '../../resources/analytics/metrics.ts';
+import { scrapeMetrics } from '../../resources/analytics/write.ts';
+import { historyReadable } from '../../resources/analytics/historyConfig.ts';
 import * as operationFunctionCaller from '../../utility/OperationFunctionCaller.ts';
 import type { OperationRequest, OperationRequestBody } from '../operationsServer.ts';
 import type { Context } from '../../resources/ResourceInterface.ts';
 import * as status from '../status/index.ts';
+import { activateFeatures } from '../../upgrade/featureActivation.ts';
 import * as regDeprecated from '../../resources/registrationDeprecated.ts';
 import * as deploymentOperations from '../../components/deploymentOperations.ts';
 import * as releaseOperations from '../../components/releaseOperations.ts';
 import * as secretOperations from '../../components/secretOperations.ts';
 import * as trustPolicyOperations from '../../security/authn/oidc/trustPolicyOperations.ts';
+import * as identityProviderOperations from '../../security/authn/jwtProviders/providerOperations.ts';
+import { isProviderPrincipal } from '../../security/authn/jwtProviders/providerTokens.ts';
 import * as networkAccess from '../../security/networkAccess.ts';
 import * as tokenExchange from '../../security/authn/oidc/tokenExchange.ts';
 import * as previewOperations from '../../components/previewOperations.ts';
 import { contextStorage } from '../../resources/transaction.ts';
 import {
 	announceRegisteredOperation,
+	forwardToMainThread,
+	mainThreadReachable,
 	getRemoteOperationFunction,
+	isRemoteOperation,
 	setLocalOperationDispatch,
 } from './registeredOperations.ts';
 import { runWithOperationAuthorizationBypass } from './operationAuthorizationState.ts';
@@ -128,6 +138,9 @@ const UNLOGGABLE_FIELDS_BY_OPERATION = new Map<string, ReadonlySet<string>>([
 	['update_ssh_key', new Set(['key'])],
 	// fields mode: the visible operation text, whose sealed leaves would print as ciphertext
 	[terms.OPERATIONS_ENUM.ENCRYPTED_OPERATION, new Set(['op'])],
+	// a pull source: a signed URL, a SAS or keys; restore_backup refuses one, but logs before it does
+	[terms.OPERATIONS_ENUM.RESTORE_BACKUP_ARCHIVE, new Set(['source'])],
+	[terms.OPERATIONS_ENUM.RESTORE_BACKUP, new Set(['source'])],
 ]);
 
 /** Callers gate this on log level: it allocates, and the operations log is often off. */
@@ -268,7 +281,45 @@ export function isJobOperation(operation: string): boolean {
 	return OPERATION_FUNCTION_MAP.get(operation as any)?.job_operation_function !== undefined;
 }
 
-export function chooseOperation(json: OperationRequestBody, bypassAuth = false, forwarded = false) {
+export function getMetrics(
+	user: OperationRequestBody['hdb_user'],
+	format: MetricsFormat
+): Promise<AsyncIterable<string>> {
+	const body = { operation: terms.OPERATIONS_ENUM.GET_ANALYTICS, hdb_user: user };
+	return processLocalTransaction({ body }, chooseOperation(body, false, false, format));
+}
+
+export function chooseOperation(
+	json: OperationRequestBody,
+	bypassAuth = false,
+	forwarded = false,
+	metricsFormat?: MetricsFormat
+) {
+	// An identity-provider principal is an application end user: it reaches data through the Resource API,
+	// where @rowAccess binds it, and never through operations, whose search, SQL and admin paths do not.
+	if (!bypassAuth && isProviderPrincipal(json.hdb_user)) {
+		throw new ClientError(
+			`Operation '${json.operation}' is not available to identity-provider principals`,
+			hdbErrors.HTTP_STATUS_CODES.FORBIDDEN
+		);
+	}
+	// a pull's job worker gets its credentials from the main thread's spawn, so the job is created there;
+	// rollbackVersion is removed where the root config file is written and the process state is owned, the main thread
+	if (
+		!forwarded &&
+		!isMainThread &&
+		(isArchivePull(json) || json.operation === terms.OPERATIONS_ENUM.ACTIVATE_FEATURES)
+	)
+		return forwardToMainThread(json.operation, bypassAuth);
+	const scrape = metricsFormat && json.operation === terms.OPERATIONS_ENUM.GET_ANALYTICS;
+	if (scrape && !isMainThread && !forwarded) return forwardToMainThread(json.operation, bypassAuth, metricsFormat);
+	// analytics history is opened and read only on the main thread; a thread that cannot reach it gets a 503, since the
+	// table it could read instead no longer holds the store's time
+	if (!forwarded && !isMainThread && ANALYTICS_HISTORY_OPERATIONS.has(json.operation) && historyReadable())
+		return forwardToMainThread(json.operation, bypassAuth);
+	// only the main thread holds what components declared
+	if (!forwarded && !isMainThread && json.operation === terms.OPERATIONS_ENUM.DESCRIBE_METRIC && mainThreadReachable())
+		return forwardToMainThread(json.operation, bypassAuth);
 	let getOpResult: OperationFunctionObject;
 	try {
 		getOpResult = getOperationFunction(json);
@@ -507,7 +558,21 @@ export function chooseOperation(json: OperationRequestBody, bypassAuth = false, 
 	} catch (err) {
 		throw handleHDBError(err, `There was an error when trying to choose an operation path`, 500);
 	}
+	if (scrape) return () => scrapeRegisteredMetrics(metricsFormat);
 	return fenceMembershipChange(json, operation_function);
+}
+
+function isRegisteredOperation(name: string) {
+	return OPERATION_FUNCTION_MAP.has(name as OperationFunctionName) || isRemoteOperation(name);
+}
+
+/**
+ * The main thread's scrape. It authorizes nothing: the operations route checks `get_analytics` first, and the metrics
+ * listener's socket is its own access control. The first caller arms the accumulator with this predicate, so both
+ * share it.
+ */
+export function scrapeRegisteredMetrics(format: MetricsFormat): AsyncIterable<string> {
+	return scrapeMetrics(format, isRegisteredOperation);
 }
 
 export function getOperationFunction(json: OperationRequestBody): OperationFunctionObject {
@@ -610,7 +675,14 @@ interface JobResult {
 	job_id: string;
 }
 
-export async function executeJob(json: OperationRequestBody): Promise<JobResult> {
+/**
+ * `transient` goes to the job's first worker in its spawn data and nowhere else: never into the row, and
+ * never to a replacement worker. Only the main thread spawns job workers, so only it may pass one.
+ */
+export async function executeJob(json: OperationRequestBody, transient?: unknown): Promise<JobResult> {
+	if (transient !== undefined && !isMainThread) {
+		throw new ServerError(`A job with transient credentials can only be started on the main thread`);
+	}
 	transformReq(json);
 
 	try {
@@ -618,7 +690,7 @@ export async function executeJob(json: OperationRequestBody): Promise<JobResult>
 		const newJobObject = result.createdJob;
 		if (!newJobObject) throw new Error(result.error || result.message || `Unable to create a ${json.operation} job`);
 		operationLog.info('addJob result', result);
-		const jobRunnerMessage = new jobRunner.RunnerMessage(newJobObject, json);
+		const jobRunnerMessage = new jobRunner.RunnerMessage(newJobObject, json, transient);
 		const returnMessage = await jobRunner.parseMessage(jobRunnerMessage);
 
 		return {
@@ -639,6 +711,13 @@ export async function executeJob(json: OperationRequestBody): Promise<JobResult>
 // these two are the only routes to a restore job, so a staging area named in a job is always one this server minted
 async function restoreBackupRequest(json: OperationRequestBody): Promise<JobResult> {
 	if ((json as any).staging_id !== undefined) throw new ClientError(`'staging_id' is set by the server`);
+	if ((json as any).archive_source !== undefined) throw new ClientError(`'archive_source' is set by the server`);
+	// a server that predates pulls reads restore_backup's source as nothing, and restores its latest managed backup
+	if ((json as any).source !== undefined) {
+		throw new ClientError(
+			`pull an archive with operation '${terms.OPERATIONS_ENUM.RESTORE_BACKUP_ARCHIVE}': restore_backup takes no 'source'`
+		);
+	}
 	if ((json as any).payload !== undefined) {
 		throw new ClientError(
 			`send an archive as operation '${terms.OPERATIONS_ENUM.RESTORE_BACKUP_ARCHIVE}': a server that predates archive restore ignores restore_backup's payload and restores its latest managed backup`
@@ -653,11 +732,51 @@ async function restoreBackupRequest(json: OperationRequestBody): Promise<JobResu
 	return executeJob(json);
 }
 
-/** The archive is extracted into staging on the worker that received it, before the restore job is queued. */
+const ANALYTICS_HISTORY_OPERATIONS = new Set<string>([
+	terms.OPERATIONS_ENUM.GET_ANALYTICS,
+	terms.OPERATIONS_ENUM.LIST_METRICS,
+	terms.OPERATIONS_ENUM.DESCRIBE_METRIC,
+]);
+
+// with a payload too it is refused where it is, since an upload stream cannot be forwarded
+function isArchivePull(json: OperationRequestBody): boolean {
+	return (
+		json.operation === terms.OPERATIONS_ENUM.RESTORE_BACKUP_ARCHIVE &&
+		(json as any).source !== undefined &&
+		(json as any).payload === undefined
+	);
+}
+
+/**
+ * An upload is extracted into staging on the thread that received it, before the restore job is queued; a
+ * pull is admitted here, on the main thread, and extracted by the job.
+ */
 async function restoreBackupArchiveRequest(json: OperationRequestBody): Promise<Record<string, unknown>> {
-	if ((json as any).staging_id !== undefined) throw new ClientError(`'staging_id' is set by the server`);
+	const request = json as any;
+	const refuse = (message: string) => {
+		discardPayload(request.payload);
+		return new ClientError(message);
+	};
+	if (request.staging_id !== undefined) throw refuse(`'staging_id' is set by the server`);
+	if (request.archive_source !== undefined) {
+		throw refuse(`'archive_source' is set by the server; name where to pull the archive from as 'source'`);
+	}
+	if (request.source !== undefined && request.payload !== undefined) {
+		throw refuse(`Send the archive either as 'payload' (an upload) or as 'source' (a pull), not both`);
+	}
+	if (isArchivePull(json)) {
+		if (!isMainThread)
+			throw new ServerError(`A pull restore is started on the main thread, and this request did not reach it`, 503);
+		const { restoreBackupFromSource } = await import('../../dataLayer/restorePull.ts');
+		return restoreBackupFromSource({ ...json, operation: terms.OPERATIONS_ENUM.RESTORE_BACKUP }, executeJob);
+	}
 	const { restoreBackupFromUpload } = await import('../../dataLayer/restoreArchive.ts');
 	return restoreBackupFromUpload({ ...json, operation: terms.OPERATIONS_ENUM.RESTORE_BACKUP }, executeJob);
+}
+
+// a programmatic caller's open stream is otherwise left holding its descriptor or connection
+function discardPayload(payload: any): void {
+	if (typeof payload?.destroy === 'function' && !payload.destroyed) payload.destroy();
 }
 
 function initializeOperationFunctionMap(): Map<OperationFunctionName, OperationFunctionObject> {
@@ -853,6 +972,18 @@ function initializeOperationFunctionMap(): Map<OperationFunctionName, OperationF
 		new OperationFunctionObject(trustPolicyOperations.dropOidcTrust)
 	);
 	opFuncMap.set(
+		terms.OPERATIONS_ENUM.ADD_IDENTITY_PROVIDER,
+		new OperationFunctionObject(identityProviderOperations.addIdentityProvider)
+	);
+	opFuncMap.set(
+		terms.OPERATIONS_ENUM.LIST_IDENTITY_PROVIDERS,
+		new OperationFunctionObject(identityProviderOperations.listIdentityProviders)
+	);
+	opFuncMap.set(
+		terms.OPERATIONS_ENUM.DROP_IDENTITY_PROVIDER,
+		new OperationFunctionObject(identityProviderOperations.dropIdentityProvider)
+	);
+	opFuncMap.set(
 		terms.OPERATIONS_ENUM.EXCHANGE_OIDC_TOKEN,
 		new OperationFunctionObject(tokenExchange.exchangeOidcToken)
 	);
@@ -907,6 +1038,7 @@ function initializeOperationFunctionMap(): Map<OperationFunctionName, OperationF
 	opFuncMap.set(terms.OPERATIONS_ENUM.GET_STATUS, new OperationFunctionObject(status.get));
 	opFuncMap.set(terms.OPERATIONS_ENUM.SET_STATUS, new OperationFunctionObject(status.set));
 	opFuncMap.set(terms.OPERATIONS_ENUM.CLEAR_STATUS, new OperationFunctionObject(status.clear));
+	opFuncMap.set(terms.OPERATIONS_ENUM.ACTIVATE_FEATURES, new OperationFunctionObject(activateFeatures));
 
 	return opFuncMap;
 }

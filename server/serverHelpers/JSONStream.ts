@@ -1,9 +1,12 @@
 import { Readable } from 'stream';
 import * as harperLogger from '../../utility/logging/harper_logger.ts';
 import { when } from '../../utility/when.ts';
+import { CHECKS_BUDGET, EventLoopBudget, observePending } from '../../utility/eventLoopBudget.ts';
 import JSONbig from 'json-bigint-fixes';
 const JSONbigint = JSONbig({ useNativeBigInt: true });
 const BUFFER_SIZE = 10000;
+// an iterator step that rejected: the serializer resumes at once to throw it, whatever the backpressure
+const STEP_FAILED = Symbol('iterator step failed');
 const BIGINT_SERIALIZATION = { message: 'Cannot serialize BigInt to JSON' };
 (BigInt.prototype as any).toJSON = function () {
 	throw BIGINT_SERIALIZATION;
@@ -27,12 +30,15 @@ export function streamAsJSON(value) {
 class JSONStream extends Readable {
 	buffer: (string | Buffer)[];
 	bufferSize: number;
-	jsonIterator: Iterator<string | Buffer> | AsyncIterator<string | Buffer>;
+	jsonIterator: Iterator<string | Buffer | Promise<unknown>> | AsyncIterator<string | Buffer>;
 	activeIterators: (Iterator<any> | AsyncIterator<any>)[];
 	_amReading?: boolean;
+	readRequested?: boolean;
 	done?: boolean;
 	failed?: boolean;
 	failure?: Error;
+	budget?: EventLoopBudget;
+	pendingPause?: Promise<void>;
 
 	constructor(options) {
 		// Calls the stream.Readable(options) constructor
@@ -43,7 +49,10 @@ class JSONStream extends Readable {
 		this.activeIterators = [];
 	}
 
-	*serialize(object: any, _topLevel?: boolean): Generator<string | Buffer, string | Buffer | void, unknown> {
+	*serialize(
+		object: any,
+		_topLevel?: boolean
+	): Generator<string | Buffer | Promise<unknown>, string | Buffer | void, unknown> {
 		// using a generator to serialize JSON for convenience of recursive pause and resume functionality
 		// serialize a value to an iterator that can be consumed by streaming API
 		if (object && typeof object === 'object') {
@@ -54,25 +63,38 @@ class JSONStream extends Readable {
 				let first = true;
 				if ((hasAsyncIterator || hasIterator) && !(object instanceof Array)) {
 					const iterator = hasAsyncIterator ? object[Symbol.asyncIterator]() : object[Symbol.iterator]();
+					const checkedSource = Boolean(object[CHECKS_BUDGET]);
 					this.activeIterators.push(iterator);
 					let iteratorResult;
+					let stepDone;
+					let row;
 					let failed = false;
 					let failure;
+					// each field read once; a full readable can hold a row back, and a promise row must not reject unobserved
+					const takeRow = (result) => {
+						stepDone = result.done;
+						if (stepDone) return;
+						row = result.value;
+						observePending(row);
+					};
 					while (true) {
+						let asyncStep = false;
 						try {
 							iteratorResult = iterator.next();
 							if (iteratorResult.then) {
+								asyncStep = true;
 								yield iteratorResult.then(
 									(result) => {
 										// don't send anything here, assign the iteratorResult and continue
 										// with the serialization loop
 										iteratorResult = result;
+										if (!this.destroyed) takeRow(result);
 										return ''; // return nothing now and serialization will continue below
 									},
 									(error) => {
 										failed = true;
 										failure = error;
-										return '';
+										return STEP_FAILED;
 									}
 								);
 							}
@@ -85,7 +107,9 @@ class JSONStream extends Readable {
 							// thrown rather than yielded, so backpressure cannot stall between the element and the failure
 							throw new StreamFailure(failure, (first ? '' : ',') + stringify(streamError(failure)));
 						}
-						if (iteratorResult.done) {
+						// outside the step's try: a throwing field fails the stream with the iterator still tracked for cleanup
+						if (!asyncStep) takeRow(iteratorResult);
+						if (stepDone) {
 							this.untrackIterator(iterator);
 							yield ']';
 							return;
@@ -95,7 +119,11 @@ class JSONStream extends Readable {
 							} else {
 								yield ',';
 							}
-							yield* this.serialize(iteratorResult.value);
+							yield* this.serialize(row);
+							if (!checkedSource) {
+								const pause = (this.budget ??= new EventLoopBudget()).pause();
+								if (pause) yield (this.pendingPause = pause);
+							}
 						}
 					}
 				}
@@ -105,6 +133,8 @@ class JSONStream extends Readable {
 						yield ',';
 					}
 					yield* this.serialize(element);
+					const pause = (this.budget ??= new EventLoopBudget()).pause();
+					if (pause) yield (this.pendingPause = pause);
 				}
 				yield ']';
 				return;
@@ -134,7 +164,8 @@ class JSONStream extends Readable {
 	_read() {
 		if (this.failed) return;
 		if (this._amReading) {
-			// I don't know why _read is called from within a push call, but if we are already reading, ignore the call
+			// Node calls _read once per demand, so one that arrives mid-read is replayed when the read ends
+			this.readRequested = true;
 			return;
 		}
 		this._amReading = true;
@@ -149,6 +180,10 @@ class JSONStream extends Readable {
 					this.push(null);
 				} else {
 					this._amReading = false;
+					if (this.readRequested && !this.destroyed) {
+						this.readRequested = false;
+						this._read();
+					}
 				}
 			},
 			(error) => this.fail(error)
@@ -177,6 +212,7 @@ class JSONStream extends Readable {
 	push(content) {
 		if (content === null || content instanceof Buffer) {
 			if (this.bufferSize > 0) this.flush();
+			this.readRequested = false;
 			return super.push(content);
 		}
 		this.bufferSize += content.length || content.toString().length;
@@ -188,6 +224,8 @@ class JSONStream extends Readable {
 	}
 
 	flush() {
+		// a push answers any demand recorded before it, and a _read it triggers records demand afresh
+		this.readRequested = false;
 		const pushResult = super.push(this.buffer.join(''));
 		this.buffer = [];
 		this.bufferSize = 0;
@@ -220,16 +258,23 @@ class JSONStream extends Readable {
 				if (nextString == null) {
 					nextString = 'null';
 				} else {
+					if (nextString === this.pendingPause) {
+						this.pendingPause = undefined;
+						if (this.bufferSize > 0 && !this.flush()) return false;
+						return nextString.then(() => (this.destroyed ? false : this.readIterator(iterator)));
+					}
 					if (nextString.then) {
-						this.flush();
+						const canPushMore = this.flush();
 						// an iterator step never rejects, so a rejection here is an element's: a promise row or a deferred stringify
 						return Promise.resolve(nextString).then((resolved) => {
-							if (resolved && typeof resolved.return === 'function') {
-								iterator.childIterator = resolved;
-								return this.readIterator(iterator);
-							} else if (this.push(resolved + '')) {
-								return this.readIterator(iterator);
-							} // else return false
+							// destroy() has already closed the iterators this would pull from
+							if (this.destroyed) return false;
+							if (resolved === STEP_FAILED) return this.readIterator(iterator);
+							if (resolved && typeof resolved.return === 'function') iterator.childIterator = resolved;
+							else if (!this.push(resolved + '')) return false;
+							if (!canPushMore && !this.readRequested) return false;
+							this.readRequested = false;
+							return this.readIterator(iterator);
 						}, rethrowElementFailure);
 					}
 					if (typeof nextString.return === 'function') {

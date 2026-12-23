@@ -216,6 +216,110 @@ describe('Test configValidator module', () => {
 			}
 		});
 
+		it('analytics.historyTiers accepts a tier layout that rolls up and refuses one that cannot', () => {
+			const accepted = [
+				null,
+				[],
+				[{ retention: '72h' }, { period: 300, retention: '14d' }, { period: 3600, retention: '180d' }],
+				[{}, { period: 600 }],
+			];
+			for (const historyTiers of accepted) {
+				const config = testUtils.deepClone(FAKE_CONFIG);
+				config.analytics = { aggregatePeriod: 60, history: true, historyTiers };
+				assert.strictEqual(configValidator(config).error, undefined, `${JSON.stringify(historyTiers)} is accepted`);
+			}
+			const refused = [
+				[{ period: 60 }],
+				[{}, { period: 600 }, { period: 900 }],
+				[{}, { period: 600 }, { period: 300 }],
+				// shorter than twice the next tier's period, so cycles would expire before their bucket rolls up
+				[{ retention: '15m' }],
+				[{}, { retention: '90m' }],
+				[{ retention: '500ms' }],
+				[{ retention: 'soon' }],
+				[{}, {}, {}, {}],
+				// the store reads a quoted period as no period, so it would keep the 3,600 s tier 3 beside a 700 s tier 2
+				[{}, { period: 700 }, { period: '1400' }],
+			];
+			for (const historyTiers of refused) {
+				const config = testUtils.deepClone(FAKE_CONFIG);
+				config.analytics = { aggregatePeriod: 60, history: true, historyTiers };
+				assert.ok(configValidator(config).error, `${JSON.stringify(historyTiers)} is refused`);
+			}
+		});
+
+		it('analytics.historyFinestPeriod and historyFinestRetention accept windows that divide the period, kept long enough', () => {
+			const accepted = [
+				{ aggregatePeriod: 60 },
+				{ aggregatePeriod: 60, historyFinestPeriod: null, historyFinestRetention: null },
+				{ aggregatePeriod: 60, historyFinestPeriod: 1 },
+				{ aggregatePeriod: 60, historyFinestPeriod: 15, historyFinestRetention: '6h' },
+				{ aggregatePeriod: 60, historyFinestPeriod: 60 },
+				{ aggregatePeriod: 60, historyFinestRetention: 120000 },
+				// no 5-second window divides these, so they have no finest tier and its retention binds nothing
+				{ aggregatePeriod: 7 },
+				{ aggregatePeriod: 0.5 },
+				{ aggregatePeriod: 7, historyFinestRetention: '1s' },
+				{ aggregatePeriod: 3600, historyFinestRetention: '2h' },
+				{ aggregatePeriod: 0, historyFinestPeriod: 7 },
+			];
+			for (const analytics of accepted) {
+				const config = testUtils.deepClone(FAKE_CONFIG);
+				config.analytics = { history: true, ...analytics };
+				assert.strictEqual(configValidator(config).error, undefined, `${JSON.stringify(analytics)} is accepted`);
+			}
+			const refused = [
+				[{ aggregatePeriod: 60, historyFinestPeriod: 7 }, 'analytics.historyFinestPeriod (7) must divide'],
+				[{ aggregatePeriod: 60, historyFinestPeriod: 120 }, 'must divide analytics.aggregatePeriod (60)'],
+				[{ aggregatePeriod: 60, historyFinestPeriod: 0 }, 'historyFinestPeriod'],
+				[{ aggregatePeriod: 60, historyFinestPeriod: 2.5 }, 'historyFinestPeriod'],
+				// `convert: false`: the store reads a quoted period as none
+				[{ aggregatePeriod: 60, historyFinestPeriod: '5' }, 'historyFinestPeriod'],
+				[{ aggregatePeriod: 60, historyFinestRetention: '90s' }, 'at least twice analytics.aggregatePeriod'],
+				[{ aggregatePeriod: 3600, historyFinestRetention: '1h' }, 'at least twice analytics.aggregatePeriod'],
+				[{ aggregatePeriod: 60, historyFinestRetention: 'soon' }, 'historyFinestRetention'],
+				// keys are matched without case, as the configuration is applied
+				[{ aggregateperiod: 61, historyFinestPeriod: 5 }, 'must divide analytics.aggregatePeriod (61)'],
+				[{ aggregatePeriod: 60, historyfinestperiod: 2.5 }, 'historyFinestPeriod must be a whole number'],
+				[{ aggregatePeriod: 60, historyfinestperiod: '15' }, 'historyFinestPeriod must be a whole number'],
+				[{ aggregatePeriod: 0, historyfinestperiod: 0 }, 'historyFinestPeriod must be a whole number'],
+				[{ aggregatePeriod: 60, historyfinestretention: 'soon' }, 'historyFinestRetention must be a duration'],
+			];
+			for (const [analytics, message] of refused) {
+				const config = testUtils.deepClone(FAKE_CONFIG);
+				config.analytics = { history: true, ...analytics };
+				const { error } = configValidator(config);
+				assert.ok(error?.message.includes(message), `${JSON.stringify(analytics)}: ${error?.message}`);
+			}
+		});
+
+		it('analytics.metricsPort accepts a TCP port or nothing, and metricsHost a bare host to listen on', () => {
+			for (const metricsPort of [undefined, null, 1, 9927, 65535]) {
+				const config = testUtils.deepClone(FAKE_CONFIG);
+				config.analytics = { aggregatePeriod: 60, metricsPort, metricsHost: '10.0.0.5' };
+				assert.strictEqual(configValidator(config).error, undefined, `${metricsPort} is accepted`);
+			}
+			for (const metricsPort of [0, -1, 65536, 9927.5, 'metrics', true]) {
+				const config = testUtils.deepClone(FAKE_CONFIG);
+				config.analytics = { aggregatePeriod: 60, metricsPort };
+				assert.ok(configValidator(config).error, `${metricsPort} is refused`);
+			}
+			for (const metricsHost of [null, 'localhost', '::1', 'metrics.internal']) {
+				const config = testUtils.deepClone(FAKE_CONFIG);
+				config.analytics = { aggregatePeriod: 60, metricsPort: 9927, metricsHost };
+				assert.strictEqual(configValidator(config).error, undefined, `${metricsHost} is accepted`);
+			}
+			for (const metricsHost of ['', ' ', 'http://10.0.0.5', '10.0.0.5:9927', '[fd00::5]', 9927, true]) {
+				const config = testUtils.deepClone(FAKE_CONFIG);
+				config.analytics = { aggregatePeriod: 60, metricsPort: 9927, metricsHost };
+				const { error } = configValidator(config);
+				assert.ok(error, `${metricsHost} is refused`);
+				if (typeof metricsHost === 'string' && metricsHost.trim()) {
+					assert.ok(!error.message.includes(metricsHost), `the refusal does not echo ${metricsHost}`);
+				}
+			}
+		});
+
 		it('storage.recordCacheSize accepts an integer from 4 to 16777215 and rejects anything else', () => {
 			for (const value of [4, 32768, 65536, 16777215]) {
 				const config = testUtils.deepClone(FAKE_CONFIG);
@@ -1089,6 +1193,22 @@ describe('Test configValidator module', () => {
 			}
 			config.mcp = { application: { stateless: true, instructions: 'x', generatedTools: false, searchMaxResults: 5 } };
 			assert.equal(configValidator(config, true).error, undefined, 'application-only keys stay valid');
+		});
+
+		it('accepts mcp.application.urlElicitation as auto, error or result only (#4678)', () => {
+			const config = testUtils.deepClone(FAKE_CONFIG);
+			for (const urlElicitation of ['auto', 'error', 'result']) {
+				config.mcp = { application: { stateless: true, urlElicitation } };
+				assert.equal(configValidator(config, true).error, undefined, urlElicitation);
+			}
+			for (const urlElicitation of ['always', true, '']) {
+				config.mcp = { application: { urlElicitation } };
+				const message = configValidator(config, true).error?.message ?? '';
+				assert.ok(message.includes("'mcp.application.urlElicitation'"), `${urlElicitation}: ${message}`);
+			}
+			config.mcp = { operations: { urlElicitation: 'error' } };
+			const message = configValidator(config, true).error?.message ?? '';
+			assert.ok(message.includes("'mcp.operations.urlElicitation' is not allowed"), message);
 		});
 
 		it('accepts a partial mcp.application.serverCard and names the field of an invalid one (#4347)', () => {

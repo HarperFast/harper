@@ -7,9 +7,24 @@ import { anchorResidencySender } from './residencyTopology.ts';
  */
 import { getDatabases } from '../../resources/databases.ts';
 import { transaction } from '../../resources/transaction.ts';
-import { onMessageByType, whenThreadsStarted, getWorkerCount } from '../../server/threads/manageThreads.js';
+import {
+	onMessageByType,
+	whenThreadsStarted,
+	getWorkerCount,
+	sinceLastWorkerReport,
+	recycleWorker,
+	canRecycleWorker,
+	lastingRecycleRefusal,
+	workers,
+} from '../../server/threads/manageThreads.js';
 import { collectRecordLockStatus } from './recordLockTransport.ts';
-import { replicationWorkers } from './replicationWorkers.ts';
+import {
+	isReplicationWorker,
+	isWorkerSilent,
+	replicationWorkers,
+	WORKER_RECYCLE_SILENCE_MS,
+	WORKER_SILENCE_THRESHOLD_MS,
+} from './replicationWorkers.ts';
 import { isWorkerPoolActive } from '../../server/threads/workerPools.ts';
 import { setSessionHolderReader } from './recordLockRpc.ts';
 import { lastTimeInAuditStore } from '../../resources/nodeIdMapping.ts';
@@ -60,11 +75,13 @@ import {
 	formatTruthSnapshot,
 	stampWorkerExitDown,
 	describeRefusedWorkerExitStamp,
+	WORKER_STALLED_ERROR_CODE,
 	classifyFire,
 	recordFire,
 	formatFireClassification,
 	type ConnectionTruth,
 	type FireMechanism,
+	AUTH_RETRY_MAX_MS,
 } from './replicationConnection.ts';
 import * as logger from '../../utility/logging/harper_logger.js';
 import { createBackoff, type Backoff } from './backoff.ts';
@@ -99,6 +116,7 @@ type ConnectedWorkerStatus = {
 	// Timestamp (ms) of the most recent transition to connected:false, used by the reconcile to
 	// distinguish a connection that is briefly retrying from one that is wedged. Cleared on connect.
 	disconnectedAt?: number;
+	lastClose?: { code: number; reason?: string; at: number; rejected?: boolean };
 	// Timestamp (ms) the entry was created. A never-connected entry (connected still undefined) never
 	// receives a disconnectedAt — disconnectedFromNode only stamps that on a connected->false transition
 	// — so the wedge reconcile uses disconnectedAt ?? createdAt as its "down since" clock. This lets a
@@ -114,6 +132,11 @@ type ConnectedWorkerStatus = {
 	// The single recovery timer the reconcile has armed for this entry (wedge re-drive or stall kick).
 	reDriveTimer?: ReturnType<typeof setTimeout>;
 	connectGeneration?: number;
+	// Per-entry id that fences a retired owner's late reports; see isRetiredSessionReport.
+	assignment?: number;
+	// Set on an entry that replaced a retired owner still alive to write the shared status buffer, until the
+	// entry's own assignment reports a connect: until then a CONNECTED there may be the retired owner's.
+	awaitingOwnReport?: boolean;
 	// Kept for the entry's life: the main thread cannot see catchup finish, so a replacement worker (a
 	// recreated entry) is sent it again rather than losing the range with the worker that died mid-catchup.
 	selfCatchupNode?: SelfCatchupNode;
@@ -208,6 +231,452 @@ const reportedNonMemberStatus = new Set<string>();
 // level, not an edge, and the 5s reconcile would otherwise report it forever.
 const reportedUnstampedDeadOwner = new Set<string>();
 const connectionReplicationMap = new Map<string, DBReplicationStatusMap>();
+let nextAssignment = 0;
+// Proxies a staggered sweep move is pending for, by proxyOwnerKey, so a later tick does not schedule them twice.
+const pendingProxyMoves = new Set<string>();
+let nextProxyMoveAt = 0;
+
+/**
+ * The delay before a proxy move queued at `now` may run, and the next free slot: moves run `RECONNECT_STAGGER_MS`
+ * apart across every tick and path, so a worker that owned proxies for many databases does not dial them all at once.
+ */
+export function paceProxyMove(now: number, nextFreeAt: number): { delay: number; nextFreeAt: number } {
+	const fireAt = Math.max(now, nextFreeAt);
+	return { delay: fireAt - now, nextFreeAt: fireAt + RECONNECT_STAGGER_MS };
+}
+let lastReconcileAt: number | undefined;
+// The live workers that read silent on the previous reconcile tick, and those the latest tick confirmed
+// silent across two ticks. Only the reconcile updates these (updateSilenceTracking); every other placement
+// caller reads the confirmed set rather than re-measuring report ages, which are stale right after a pause.
+let previouslySilentWorkers: any[] = [];
+let confirmedSilentWorkers: any[] = [];
+
+/**
+ * Whether a worker's report silence says anything about that worker. A gap longer than two reconcile
+ * intervals means the main thread itself missed ticks (the process was paused, or its clock jumped), so every
+ * report is stale by that gap; one on-cadence tick later every live worker has reported again and silence is
+ * readable. Bounded by the cadence, not the silence threshold: a ~29 s gap is under the 30 s threshold yet
+ * still leaves healthy workers reading silent, so the threshold would wrongly trust it.
+ */
+export function trustWorkerSilence(lastTickAt: number | undefined, now: number): boolean {
+	return lastTickAt === undefined || now - lastTickAt <= 2 * RECONCILE_INTERVAL_MS;
+}
+
+/**
+ * The live workers confirmed to have stopped yielding: silent on this reconcile tick AND the previous one,
+ * so a single post-pause tick reading stale report ages cannot evict a healthy worker. An untrusted tick
+ * (the main thread's own tick cadence slipped more than two reconcile intervals, per trustWorkerSilence)
+ * confirms nothing and restarts the count. See harper#4923.
+ */
+export function confirmSilentWorkers(args: {
+	liveWorkers: any[];
+	previouslySilent: any[];
+	now: number;
+	trusted: boolean;
+	isSilent: (worker: any, now: number) => boolean;
+}): { silentNow: any[]; confirmed: any[] } {
+	const { liveWorkers, previouslySilent, now, trusted, isSilent } = args;
+	if (!trusted) return { silentNow: [], confirmed: [] };
+	const silentNow = liveWorkers.filter((worker) => isSilent(worker, now));
+	return { silentNow, confirmed: silentNow.filter((worker) => previouslySilent.includes(worker)) };
+}
+
+/** `pool` minus the excluded workers, or the whole pool when that would empty it (nowhere to move to). */
+export function poolMinusSilent(pool: any[], silent: any[]): any[] {
+	if (silent.length === 0) return pool;
+	const responsive = pool.filter((worker) => !silent.includes(worker));
+	return responsive.length > 0 ? responsive : pool;
+}
+
+/**
+ * Whether `worker` is in `poolMinusSilent` of the `eligible` members of `candidates`, without building either
+ * array: the main thread asks this on every forwarded record-lock RPC.
+ */
+export function inPoolMinusSilent(
+	worker: any,
+	candidates: readonly any[],
+	silent: readonly any[],
+	eligible: (worker: any) => boolean
+): boolean {
+	if (!eligible(worker) || !candidates.includes(worker)) return false;
+	if (!silent.includes(worker)) return true;
+	// The whole pool is kept when every member is silent.
+	for (const candidate of candidates) if (eligible(candidate) && !silent.includes(candidate)) return false;
+	return true;
+}
+
+/**
+ * Whether a wedged entry's re-drive is suppressed because its owner is confirmed non-yielding with nowhere to
+ * relocate to (harper#4923 Expected item 2: do not re-fire indefinitely on a dead worker). A silent worker
+ * never drains its port, so re-driving it cannot reconnect. The owner must be BOTH confirmed silent AND still
+ * in the pool: poolMinusSilent keeps a silent worker only when dropping it would empty the pool, i.e. it is
+ * the node's sole replication worker or every worker is silent. A silent owner that still has a responsive
+ * sibling is dropped from the pool and relocated by the stale path, so it is not suppressed here. Suppressing
+ * stops the indefinite re-fire without the false eviction a fire-count escalation would cause on a slow hold.
+ */
+export function isSuppressedSilentReDrive(worker: any, confirmedSilent: readonly any[], pool: readonly any[]): boolean {
+	return confirmedSilent.includes(worker) && pool.includes(worker);
+}
+
+// At most one recycle per this window: a replacement that wedges the same way again (a deterministic native
+// hang) must not churn threads, each of which may never exit.
+export const WORKER_RECYCLE_COOLDOWN_MS = 10 * 60_000;
+interface RecycleState {
+	lastRecycleAt: number | undefined;
+	refusedReported: Set<any>;
+}
+const recycleState: RecycleState = { lastRecycleAt: undefined, refusedReported: new Set() };
+
+export function recycleOnReconcileTick(args: {
+	state: RecycleState;
+	confirmedSilent: readonly any[];
+	pool: readonly any[];
+	now: number;
+	dedicatedPool: boolean;
+	silenceOf: (worker: any, now: number) => number | undefined;
+	canRecycle: (worker: any) => boolean;
+	lastingRefusal: (worker: any) => string | undefined;
+	recycle: (worker: any, reason: string) => boolean;
+	status: (options: { problem?: string; resolves?: string }) => { error: (...args: any[]) => void } | undefined;
+}): void {
+	const { state, confirmedSilent, pool, now, dedicatedPool, silenceOf, recycle, status } = args;
+	const worker =
+		confirmedSilent.length === 0
+			? undefined
+			: pickWorkerToRecycle({ ...args, lastRecycleAt: state.lastRecycleAt, confirmedSilent, pool });
+	if (worker) {
+		const silence = Math.round((silenceOf(worker, now) ?? 0) / 1000);
+		const reason = `replication worker has not reported for ${silence}s and no responsive sibling can take its subscriptions`;
+		// The cooldown counts attempts: one whose terminate later rejects waits it out too, rather than retrying each tick.
+		if (recycle(worker, reason)) state.lastRecycleAt = now;
+		return;
+	}
+	for (const reported of state.refusedReported) {
+		// Recovered means reporting again, not merely unconfirmed: an untrusted tick (a paused main thread) confirms
+		// nothing while the worker is still silent.
+		const stillStalled =
+			pool.includes(reported) &&
+			(confirmedSilent.includes(reported) || (silenceOf(reported, now) ?? 0) >= WORKER_SILENCE_THRESHOLD_MS);
+		if (!reported.recycled && stillStalled) continue;
+		if (state.refusedReported.size === 1) status({ resolves: 'replication.recycle-refused' });
+		state.refusedReported.delete(reported);
+	}
+	if (!dedicatedPool) return;
+	for (const silent of confirmedSilent) {
+		// A recycled worker that has not exited is reported by the recycle itself (threads.recycle-stuck).
+		if (silent.recycled || !pool.includes(silent) || state.refusedReported.has(silent)) continue;
+		if ((silenceOf(silent, now) ?? 0) < WORKER_RECYCLE_SILENCE_MS) continue;
+		const refusal = args.lastingRefusal(silent);
+		if (!refusal) continue;
+		status({ problem: 'replication.recycle-refused' })?.error(
+			`Replication worker thread ${silent.threadId} stopped yielding and will not be recycled (${refusal}); ` +
+				`only a process restart recovers its subscriptions`
+		);
+		state.refusedReported.add(silent);
+	}
+}
+
+// Only a dedicated replication pool worker qualifies: an HTTP worker carries requests and application code.
+export function pickWorkerToRecycle(args: {
+	confirmedSilent: readonly any[];
+	pool: readonly any[];
+	now: number;
+	lastRecycleAt: number | undefined;
+	dedicatedPool: boolean;
+	silenceOf: (worker: any, now: number) => number | undefined;
+	canRecycle: (worker: any) => boolean;
+}): any {
+	const { confirmedSilent, pool, now, lastRecycleAt, dedicatedPool, silenceOf, canRecycle } = args;
+	if (!dedicatedPool) return undefined;
+	if (lastRecycleAt !== undefined && now - lastRecycleAt < WORKER_RECYCLE_COOLDOWN_MS) return undefined;
+	// A recycled worker that has not exited stays silent in the pool; canRecycle passes over it.
+	return confirmedSilent.find(
+		(worker) =>
+			pool.includes(worker) && canRecycle(worker) && (silenceOf(worker, now) ?? 0) >= WORKER_RECYCLE_SILENCE_MS
+	);
+}
+
+// The workers a subscription may be placed on or dispatched to right now: live membership (read fresh, so an
+// exited worker is never a target) minus the reconcile's confirmed non-yielding set (harper#4923).
+function placementPool(): any[] {
+	return poolMinusSilent(replicationWorkers(), confirmedSilentWorkers);
+}
+
+// Refresh the confirmed non-yielding set from this reconcile tick and the previous one, and return the pool
+// to place on this tick. The only writer of the tracking state the other callers read through placementPool.
+function updateSilenceTracking(liveWorkers: any[], now: number, onCadence: boolean): any[] {
+	// Only the interval timer advances the two-tick confirmation and the clock it is judged against. The
+	// worker-exit handler calls in between (off cadence) to rebind an exited owner at once, which hasDeadOwner
+	// catches on its own; it must not count as a confirmation tick or re-arm trust, or two exits handled
+	// before queued reports drain could confirm healthy workers silent (harper#4923).
+	if (!onCadence) return poolMinusSilent(liveWorkers, confirmedSilentWorkers);
+	const { silentNow, confirmed } = confirmSilentWorkers({
+		liveWorkers,
+		previouslySilent: previouslySilentWorkers,
+		now,
+		trusted: trustWorkerSilence(lastReconcileAt, now),
+		isSilent: isWorkerSilent,
+	});
+	previouslySilentWorkers = silentNow;
+	confirmedSilentWorkers = confirmed;
+	lastReconcileAt = now;
+	return poolMinusSilent(liveWorkers, confirmed);
+}
+
+/**
+ * A connect or disconnect report from the connection a previous owner of this entry still holds. It is
+ * posted once that worker yields again, which can be long after its subscription was rebound, and only the
+ * live owner's reports may move the entry. Main-thread corrections carry no assignment and always pass.
+ */
+export function isRetiredSessionReport(
+	entry: { assignment?: number } | undefined,
+	report: { assignment?: number; url?: string; subscriptionUrl?: string } | undefined,
+	liveProxy?: { assignment?: number }
+): boolean {
+	// A proxied report lands on the relaying peer's entry but speaks for its own subscription, fenced by the
+	// assignment its owner record holds; with no record, its proxy was retired.
+	if (isProxiedReport(report)) return report.assignment !== undefined && report.assignment !== liveProxy?.assignment;
+	return entry?.assignment !== undefined && report?.assignment !== undefined && report.assignment !== entry.assignment;
+}
+
+/**
+ * A report from a failover subscription proxied through another peer (connectToNextWorker): its connection
+ * dials the relaying peer (`url`) for a different node (`subscriptionUrl`).
+ */
+export function isProxiedReport(report: { url?: string; subscriptionUrl?: string } | undefined): boolean {
+	return report?.subscriptionUrl !== undefined && report.subscriptionUrl !== report.url;
+}
+
+/**
+ * Who runs a proxied failover subscription, and the assignment its reports carry. Kept per (database, relaying
+ * peer, proxied node) because the node object is shared: it is also its own entry's `nodes[0]`, whose `worker`
+ * the restore path repoints, so a proxy's teardown cannot read its owner from `node.worker` (harper#5189).
+ */
+interface ProxyOwner {
+	worker?: any;
+	onMain: boolean;
+	assignment?: number;
+}
+export const proxyOwners = new Map<string, ProxyOwner>();
+
+export function proxyOwnerKey(database: string, url: string, node: { url?: string; name?: string }): string {
+	return `${database}\0${url}\0${node.url ?? node.name}`;
+}
+
+/** The worker running a proxy, from its owner record when it has one (see ProxyOwner). */
+export function proxyWorker(database: string, url: string, node: any): any {
+	const owner = proxyOwners.get(proxyOwnerKey(database, url, node));
+	return owner ? owner.worker : node?.worker;
+}
+
+/**
+ * Drop a proxy's owner record, which fences its later reports, and tell its owner to close it: a live worker by
+ * message, the main thread directly. An exited worker has nothing to close.
+ */
+export function retireProxy(
+	database: string,
+	url: string,
+	node: any,
+	liveWorkers: readonly any[],
+	unsubscribe: (request: any) => unknown = unsubscribeFromNode
+): void {
+	const key = proxyOwnerKey(database, url, node);
+	const owner = proxyOwners.get(key);
+	proxyOwners.delete(key);
+	const worker = owner ? owner.worker : node.worker;
+	const onMain = owner ? owner.onMain : !node.worker;
+	const request = proxyRetirement(database, url, node);
+	try {
+		if (worker && liveWorkers.includes(worker)) worker.postMessage(request);
+		else if (onMain)
+			Promise.resolve(unsubscribe(request)).catch((error) =>
+				logger.warn('Error retiring failover subscription', database, node.name, 'via', url, error)
+			);
+	} catch (error) {
+		// Its record is gone, so a late report from it is fenced either way.
+		logger.warn('Error retiring failover subscription', database, node.name, 'via', url, error);
+	}
+}
+
+// Whether an entry replacing `previous` must wait for its own connect before trusting a CONNECTED in the buffer:
+// an earlier retiree that has not yet drained its unsubscribe can still write it.
+export function awaitsOwnReport(previous: { awaitingOwnReport?: boolean }, retiredLiveOwner: boolean): boolean {
+	return retiredLiveOwner || previous.awaitingOwnReport === true;
+}
+
+export function noteOwnReport(entry: ConnectedWorkerStatus, report: { assignment?: number }): void {
+	if (report.assignment !== undefined && report.assignment === entry.assignment) entry.awaitingOwnReport = undefined;
+}
+
+// A proxy relayed through this peer does not show the entry's own session opened: until that session reports,
+// its connect must not mark the entry connected and hide a replacement that never opens from the wedge re-drive.
+export function proxiedReportAwaitsOwn(
+	entry: { awaitingOwnReport?: boolean },
+	report: { url?: string; subscriptionUrl?: string }
+): boolean {
+	return entry.awaitingOwnReport === true && isProxiedReport(report);
+}
+
+/**
+ * Record which worker runs a proxied failover subscription, once its subscribe was dispatched: only the worker
+ * that was posted to holds it, so a deferred (dropped) placement records none and findSilentProxies places it
+ * again. Non-enumerable, so the node object is not serialized with it in a later postMessage.
+ */
+export function recordProxyWorker(node: any, outcome: 'worker' | 'main' | 'deferred', worker: any): void {
+	Object.defineProperty(node, 'worker', { value: outcome === 'worker' ? worker : undefined, configurable: true });
+}
+
+export function proxyRetirement(database: string, url: string, node: any): any {
+	return { type: 'unsubscribe-from-node', database, url, nodes: [node], clearStatus: true };
+}
+
+// Whether a failover can move a peer's subscriptions onto this entry: it must be live and not on
+// its way out, since an unsubscribed host reports connected until its close lands.
+export function canRelayFailover(entry: ReplicationConnectionStatus | undefined, shard: any): boolean {
+	return !!entry && !entry.unsubscribed && entry.connected !== false && entry.nodes?.[0]?.shard === shard;
+}
+
+/**
+ * The relay a failover moves to: the first entry after `fromName` in the sorted node-name order every node shares
+ * that is connected, still subscribed, in the failover shard and may relay the database.
+ */
+export function chooseFailoverRelay(args: {
+	nodeNames: readonly string[];
+	fromName: string;
+	shard: unknown;
+	excluded: ReadonlySet<string>;
+	entryFor: (name: string) => any;
+	canRelay: (name: string) => boolean;
+}): { name: string; entry: any } | undefined {
+	const { nodeNames, fromName, shard, excluded, entryFor, canRelay } = args;
+	const from = nodeNames.indexOf(fromName);
+	for (let step = 1; step <= nodeNames.length; step++) {
+		const name = nodeNames[(from + step) % nodeNames.length];
+		if (excluded.has(name)) continue;
+		const entry = entryFor(name);
+		if (!canRelayFailover(entry, shard) || !canRelay(name)) continue;
+		return { name, entry };
+	}
+}
+
+/**
+ * Which of the proxies a peer hosted go through `target` once that peer stops relaying: not one whose origin is the
+ * target itself (it is reached directly), one that has expired, or one the target already relays.
+ */
+export function planHostedProxyMoves(
+	hosted: readonly any[],
+	target: { name: string; entry: any } | undefined,
+	now = Date.now(),
+	originWanted: (node: any) => boolean = () => true
+): any[] {
+	if (!target) return [];
+	return hosted.filter(
+		(node) =>
+			node &&
+			node.name !== target.name &&
+			originWanted(node) &&
+			!(node.endTime < now) &&
+			!target.entry.nodes?.some((existing) => existing?.name === node.name)
+	);
+}
+
+/**
+ * Failover subscriptions proxied through a peer that no worker in the placement pool runs: their worker is
+ * confirmed silent or gone, or they have none at all, because it exited (clearWorkerFromEntries) or the pool was
+ * empty when they were placed. Their host entry's primary may sit on a healthy worker, and the stale path reads
+ * only `entry.worker`, so it never sees them. `live` says whether that worker can still be told to drop its
+ * session; otherwise any session is the main thread's own. Nothing while the pool is empty: a single-threaded
+ * node runs every proxy on its main thread.
+ */
+export function findSilentProxies(
+	connectionMap: Map<string, DBReplicationStatusMap>,
+	pool: any[],
+	liveWorkers: any[],
+	workerOf: (database: string, entry: ReplicationConnectionStatus, node: any) => any = (_d, _e, node) => node.worker
+): { entry: ReplicationConnectionStatus; database: string; node: any; live: boolean }[] {
+	const found = [];
+	if (pool.length === 0) return found;
+	for (const dbReplicationWorkers of connectionMap.values()) {
+		for (const [database, entry] of dbReplicationWorkers) {
+			if (entry.unsubscribed) continue; // nothing is to run through a host this node dropped
+			const nodes = entry.nodes;
+			for (let i = 1; i < (nodes?.length ?? 0); i++) {
+				const node = nodes[i];
+				if (!node) continue;
+				const worker = workerOf(database, entry, node);
+				if (!pool.includes(worker)) found.push({ entry, database, node, live: liveWorkers.includes(worker) });
+			}
+		}
+	}
+	return found;
+}
+
+// The primary's fresh payload, followed by the failover nodes the entry still proxies for others.
+export function withHostedProxies(nodes: any[], previous: any[] | undefined): any[] {
+	// A proxy with no worker still counts: a main-thread session, or one waiting to be placed again.
+	const hosted = previous?.slice(1).filter((node) => node && !nodes.some((own) => own.name === node.name));
+	return hosted?.length ? [...nodes, ...hosted] : nodes;
+}
+
+/**
+ * The unsubscribes that drop an entry from its previous owner: the primary session, and each failover
+ * subscription proxied through this peer that the same worker holds. A proxy is cached under its own node's
+ * key, so the primary's unsubscribe never reaches it; left in place, it reconnects when the worker yields.
+ * Releasing the status claim first keeps either teardown from stamping over the new owner's, and its
+ * disconnect from being posted.
+ */
+export function stalledOwnerRetirements(
+	entry: Pick<ReplicationConnectionStatus, 'worker' | 'nodes'>,
+	database: string,
+	url: string,
+	name: string,
+	workerOf: (node: any) => any = (node) => node?.worker
+): { messages: any[]; proxies: any[] } {
+	const messages: any[] = [
+		{ type: 'unsubscribe-from-node', database, url, name, nodes: entry.nodes, clearStatus: true },
+	];
+	const proxies = entry.nodes.slice(1).filter((node: any) => node && workerOf(node) === entry.worker);
+	for (const node of proxies) messages.push(proxyRetirement(database, url, node));
+	return { messages, proxies };
+}
+
+/**
+ * Tell a previous owner that is still a live thread to drop the subscription once it yields again. Returns
+ * the failover nodes it was proxying, to be placed again, or undefined when there was no such owner: an
+ * exited worker has no port to post to.
+ */
+function retireStalledOwner(
+	entry: ReplicationConnectionStatus,
+	database: string,
+	url: string,
+	name: string
+): any[] | undefined {
+	const worker = entry.worker;
+	if (!worker || !replicationWorkers().includes(worker)) return undefined;
+	const { messages, proxies } = stalledOwnerRetirements(entry, database, url, name, (node) =>
+		proxyWorker(database, url, node)
+	);
+	try {
+		worker.postMessage(messages[0]);
+	} catch (error) {
+		// The entry is replaced either way; the old session is fenced by its assignment.
+		logger.warn('Error retiring a stalled owner', database, name, error);
+	}
+	const retired = [];
+	for (let i = 1; i < messages.length; i++) {
+		try {
+			worker.postMessage(messages[i]);
+		} catch (error) {
+			// Its record still names the stalled worker, so the sweep retries the drop when it moves it.
+			logger.warn('Error retiring failover subscription', database, proxies[i - 1].name, 'via', url, error);
+			continue;
+		}
+		// Ownerless until placed again: the old session is fenced and none reads the shared node's worker.
+		proxyOwners.set(proxyOwnerKey(database, url, proxies[i - 1]), { onMain: false });
+		retired.push(proxies[i - 1]);
+	}
+	return retired;
+}
 
 interface SubscribeSchedule {
 	timer?: ReturnType<typeof setTimeout>;
@@ -413,11 +882,12 @@ function dispatchSubscribeSetup(url: string, database: string, nodes: any[]) {
 				// Computed at send time so the worker's initial excludeNodes list reflects the
 				// current registry, not the state when this subscribe was scheduled.
 				exclusionOrigins: computeExclusionOrigins(database),
+				assignment: entry.assignment,
 			};
 			const target = dispatchSubscriptionRequest(
 				entry,
 				request,
-				replicationWorkers(),
+				placementPool(),
 				getWorkerCount() === 1,
 				subscribeToNode
 			);
@@ -644,7 +1114,8 @@ export function shouldFireStallKick(args: {
 // boundary: a worker that wedges or is dropped from the pool without its 'exit' ever landing leaves entries
 // pointing at an owner that is gone. The reconcile applies this per entry so the bound is one tick either way.
 //
-// It requires a worker OBJECT that is no longer in the pool, which is provably dead. `worker: undefined` is
+// It requires a worker OBJECT that is no longer in the pool it is handed: exited, or absent from placementPool
+// because its event loop stopped turning over (harper#4923). `worker: undefined` is
 // NOT that: in single-thread mode the entry's subscription runs on the main thread, and that main-thread
 // session writes CONNECTED into the same buffer. Stamping it would flap a healthy link DOWN on every tick and
 // leave a sticky worker-exit code on it. An entry registered while the pool was empty defers its setup until
@@ -682,6 +1153,15 @@ export function findStaleNodeUrls(
 	}
 	return staleNodeUrls;
 }
+// Its retry is armed on the rejection schedule, so a re-drive would only warn; the bound still catches a lost retry.
+export function inRejectionWait(
+	entry: { lastClose?: { at: number; rejected?: boolean } },
+	now: number,
+	thresholdMs: number
+): boolean {
+	const close = entry.lastClose;
+	return close !== undefined && close.rejected === true && now - close.at < AUTH_RETRY_MAX_MS + thresholdMs;
+}
 // Returns the set of node URLs that have a desired replication subscription but have been
 // connected:false on a *live* worker for longer than `thresholdMs`. This is the recovery path for a
 // connection that wedged without a pending retry — most notably the empty-subscription delayed close
@@ -717,6 +1197,7 @@ export function findWedgedNodeUrls(
 				replicationPool.includes(entry.worker) &&
 				downSince != null &&
 				now - downSince >= thresholdMs &&
+				!inRejectionWait(entry, now, thresholdMs) &&
 				isDesired(entry.nodes?.[0], database)
 			) {
 				wedgedNodeUrls.add(url);
@@ -744,7 +1225,7 @@ export function findWedgedNodeUrls(
 // which correction is needed — or undefined on agreement — so the reconcile loop owns the UP restore
 // (via connectedToNode) and the telemetry.
 export function reconcileEntryWithTruth(
-	entry: { connected?: boolean; disconnectedAt?: number },
+	entry: { connected?: boolean; disconnectedAt?: number; awaitingOwnReport?: boolean },
 	truth: ConnectionTruth | undefined,
 	now: number
 ): 'down' | 'up' | undefined {
@@ -754,7 +1235,7 @@ export function reconcileEntryWithTruth(
 		if (entry.disconnectedAt == null) entry.disconnectedAt = now;
 		return 'down';
 	}
-	if (entry.connected === false && truth.connected) return 'up';
+	if (entry.connected === false && truth.connected && !entry.awaitingOwnReport) return 'up';
 	return undefined;
 }
 // the main-thread twin of replicateOverWS's recordFireForLog. Both reconcile nets
@@ -908,21 +1389,31 @@ export function removeRestoredNodeFromFailoverEntry(
 	failOverConnections: ReplicationConnectionStatus,
 	restoredNode: { name: string },
 	database: string,
-	unsubscribe: (request: any) => void = unsubscribeFromNode
+	unsubscribe: (request: any) => unknown = unsubscribeFromNode
 ) {
 	const failOverNodes = failOverConnections.nodes;
 	const filtered = failOverNodes.filter((node) => {
 		if (!node) return false;
 		if (node.name !== restoredNode.name) return true;
-		const request = {
-			type: 'unsubscribe-from-node',
-			database,
-			url: failOverConnections.url,
-			nodes: [node],
-		};
-		// single-threaded instances have no worker assigned; unsubscribe directly on this thread
-		if (node.worker) node.worker.postMessage(request);
-		else unsubscribe(request);
+		// clearStatus, like every proxy retirement: the proxy's close must not stamp the relay's live buffer DOWN.
+		const request = proxyRetirement(database, failOverConnections.url, node);
+		// The owner record names the proxy's worker; node.worker is shared with the restored node's own entry.
+		const key = proxyOwnerKey(database, failOverConnections.url, node);
+		const owner = proxyOwners.get(key);
+		const worker = owner ? owner.worker : node.worker;
+		try {
+			// single-threaded instances have no worker assigned; unsubscribe directly on this thread
+			if (worker) worker.postMessage(request);
+			else if (!owner || owner.onMain)
+				// unsubscribeFromNode is async: its rejection is not this filter's throw, so log it like retireProxy does.
+				Promise.resolve(unsubscribe(request)).catch((error) =>
+					logger.warn('Error tearing down a restored node’s failover subscription', database, node.name, error)
+				);
+		} catch (error) {
+			logger.warn('Error tearing down a restored node’s failover subscription', database, node.name, error);
+			return true; // still listed, so the next restore tries again
+		}
+		proxyOwners.delete(key);
 		return false;
 	});
 	if (filtered.length < failOverNodes.length) {
@@ -1213,7 +1704,9 @@ export async function startOnMainThread(options) {
 	setSessionHolderReader((nodeName, database) => {
 		const node = nodeMap.get(nodeName);
 		const entry = node ? connectionReplicationMap.get(getNodeURL(node))?.get(database) : undefined;
-		if (!entry || hasDeadOwner(entry, replicationWorkers())) return undefined;
+		if (!entry) return undefined;
+		if (entry.worker && !inPoolMinusSilent(entry.worker, workers, confirmedSilentWorkers, isReplicationWorker))
+			return undefined;
 		return entry.worker;
 	});
 	// Round-robin regardless of record-lock ownership: a control entry applied off the coordinating
@@ -1399,8 +1892,12 @@ export async function startOnMainThread(options) {
 					}
 				}
 			}
+			// Before the early return: a proxy relaying it does not depend on this node holding an entry of its own.
+			retireProxiesOf(hostname);
 			if (!dbReplicationWorkers || !url) return;
 			for (const [database, entry] of dbReplicationWorkers) {
+				// The proxies it relayed go to the next relay before its own session is torn down.
+				moveHostedProxies(entry, database, hostname, true);
 				const { worker, nodes } = entry;
 				clearTimeout(entry.reDriveTimer);
 				dbReplicationWorkers.delete(database);
@@ -1563,7 +2060,7 @@ export async function startOnMainThread(options) {
 			}
 			// Existing-entry re-drives also consume this payload, so resolve its URL before the early return.
 			nodes[0].url ??= getNodeURL(nodes[0] as any);
-			const replicationPool = replicationWorkers();
+			const replicationPool = placementPool();
 			// Defensively detect entries that point at a worker no longer in the replication pool.
 			// This happens when the worker.on('exit') handler below never fired (hung WebSocket
 			// refs blocking exit), the identity check rejected the reassignment, or its
@@ -1574,16 +2071,27 @@ export async function startOnMainThread(options) {
 			// Keeps the outgoing buffer alive across the delete/recreate below; a fresh resolve still wins,
 			// since a peer renamed while its worker was down owns a different buffer.
 			let carriedSharedStatus: Float64Array | undefined;
+			let replacesLiveOwner = false;
+			let retiredProxies: any[] | undefined;
+			let hostedProxies: any[] | undefined; // the outgoing entry's nodes, whose failover proxies the replacement keeps
 			if (existingEntry && replicationPool.length > 0 && !replicationPool.includes(existingEntry.worker as any)) {
-				logger.warn(`Subscription for ${databaseName} on node ${node.name} has no live worker; reassigning`);
 				clearTimeout(existingEntry.reDriveTimer);
 				dbReplicationWorkers.delete(databaseName);
 				carriedSharedStatus = existingEntry.sharedStatus;
+				retiredProxies = retireStalledOwner(existingEntry, databaseName, getNodeURL(node), node.name);
+				hostedProxies = existingEntry.nodes;
+				const retiredLiveOwner = retiredProxies !== undefined;
+				replacesLiveOwner = awaitsOwnReport(existingEntry, retiredLiveOwner);
+				if (retiredLiveOwner)
+					logger.warn(
+						`Subscription for ${databaseName} on node ${node.name} is on a worker that stopped yielding; reassigning`
+					);
+				else logger.warn(`Subscription for ${databaseName} on node ${node.name} has no live worker; reassigning`);
 				existingEntry = undefined;
 			}
 			if (existingEntry) {
 				worker = existingEntry.worker;
-				existingEntry.nodes = nodes;
+				existingEntry.nodes = withHostedProxies(nodes, existingEntry.nodes);
 				// Reached again once a database that did not exist at creation appears, which is the earliest
 				// the main thread can hold its buffer. Never clears an anchor a failed resolve cannot replace.
 				const resolvedSharedStatus = resolveSharedStatus(databaseName, nodes[0]?.name);
@@ -1607,6 +2115,8 @@ export async function startOnMainThread(options) {
 					existingEntry.unsubscribed = false;
 					existingEntry.disconnectedAt = undefined;
 					existingEntry.createdAt = Date.now();
+					if (existingEntry.lastClose?.rejected)
+						existingEntry.lastClose = { ...existingEntry.lastClose, rejected: false };
 				}
 			} else if (shouldSubscribe) {
 				worker = placeSubscription(databaseName, replicationPool);
@@ -1622,12 +2132,20 @@ export async function startOnMainThread(options) {
 					// never reaches 'open' (so connectedToNode never clears it and disconnectedFromNode never
 					// stamps disconnectedAt) would otherwise be invisible to findWedgedNodeUrls. See harper-pro#466.
 					createdAt: Date.now(),
+					assignment: ++nextAssignment,
+					awaitingOwnReport: replacesLiveOwner || undefined,
 					// Before the subscribe dispatched below. Resolves nothing for a database the main thread
 					// cannot see yet (clone/leader bootstrap), which leaves the worker sole holder until one
 					// of the re-takes above reaches it.
 					sharedStatus: resolveSharedStatus(databaseName, nodes[0]?.name) ?? carriedSharedStatus,
 				});
 				ensureWorkerExitHandler(worker);
+				if (hostedProxies) {
+					// Kept in the entry, apart from the primary's payload, so a restored node still tears its proxy down.
+					dbReplicationWorkers.get(databaseName).nodes = withHostedProxies(nodes, hostedProxies);
+					for (const proxied of retiredProxies ?? [])
+						queueProxyMove(dbReplicationWorkers.get(databaseName), databaseName, proxied);
+				}
 			}
 			if (shouldSubscribe) {
 				const { leaderName, nodeName } = getLeaderContext();
@@ -1679,7 +2197,17 @@ export async function startOnMainThread(options) {
 				}
 				// Keep the entry for URL/iterator cleanup, but bypass the reuse fast path after an
 				// explicit unsubscribe so restoring membership can schedule subscribe-to-node again.
-				if (existingEntry) existingEntry.unsubscribed = true;
+				// Its hosted proxies would keep relaying through a peer this node dropped. Only a peer that stopped
+				// relaying hands them on; this node no longer replicating the database moves nothing.
+				const keepsRelaying = Boolean(selfNodeRow?.replicates) && Boolean(databases[databaseName]);
+				retireProxiesOf(node.name, databaseName);
+				if (existingEntry) {
+					existingEntry.unsubscribed = true;
+					moveHostedProxies(existingEntry, databaseName, node.name, keepsRelaying);
+				} else if (hostedProxies) {
+					// A stale owner's entry was dropped above, and no replacement takes its proxies.
+					moveHostedProxies({ url: getNodeURL(node), nodes: hostedProxies }, databaseName, node.name, keepsRelaying);
+				}
 				subscribeSetupScheduler.cancel(getNodeURL(node), databaseName);
 				if (existingEntry) {
 					clearTimeout(existingEntry.reDriveTimer);
@@ -1719,13 +2247,23 @@ export async function startOnMainThread(options) {
 				logger.warn('Disconnected node not found in replication map', connection.database, dbReplicationWorkers);
 				return;
 			}
+			if (isRetiredSessionReport(existingWorkerEntry, connection, liveProxyFor(connection))) {
+				logger.info('Ignoring a disconnect reported by a retired owner of', connection.database, connection.url);
+				return;
+			}
 			// Record the first transition to disconnected so the reconcile can tell a wedged connection
 			// from one that is briefly mid-retry; don't reset it on repeated disconnect notifications.
 			if (existingWorkerEntry.connected !== false) existingWorkerEntry.disconnectedAt = Date.now();
 			existingWorkerEntry.connected = false;
-			if (connection.finished) {
-				return;
-			} // intentionally closed connection
+			if (typeof connection.closeCode === 'number')
+				existingWorkerEntry.lastClose = {
+					code: connection.closeCode,
+					reason: connection.closeReason,
+					at: Date.now(),
+					rejected: connection.rejected === true,
+				};
+			// Intentionally closed, or a peer this node has unsubscribed from, which is no failover origin any more.
+			if (connection.finished || existingWorkerEntry.unsubscribed) return;
 			if (shardingLayout(connection.database)) {
 				updateShardingFailover(connection.database);
 				return;
@@ -1753,12 +2291,7 @@ export async function startOnMainThread(options) {
 				const nextNode = nodeMap.get(nextNodeName);
 				dbReplicationWorkers = connectionReplicationMap.get(getNodeURL(nextNode));
 				const failoverWorkerEntry = dbReplicationWorkers?.get(connection.database);
-				if (
-					!failoverWorkerEntry ||
-					failoverWorkerEntry.connected === false ||
-					failoverWorkerEntry.nodes[0].shard !== shard ||
-					!shardingPeerCanRelay(connection.database, nextNodeName)
-				) {
+				if (!canRelayFailover(failoverWorkerEntry, shard) || !shardingPeerCanRelay(connection.database, nextNodeName)) {
 					// try the next node if this isn't connected or isn't in the same shard
 					nextIndex = (nextIndex + 1) % nodeNames.length;
 					continue;
@@ -1766,7 +2299,12 @@ export async function startOnMainThread(options) {
 				const { nodes } = failoverWorkerEntry;
 				// record which node we are now redirecting to
 				let hasMovedNodes = false;
+				const liveWorkers = replicationWorkers();
 				for (const node of existingWorkerEntry.nodes) {
+					// A proxy this peer hosted for another node moves too, a main-thread one included; its own session
+					// would reconnect with this peer.
+					if (node !== existingWorkerEntry.nodes[0])
+						retireProxy(connection.database, existingWorkerEntry.url, node, liveWorkers);
 					if (nodes.some((n) => n.name === node.name)) {
 						logger.info(`Disconnected node is already failing over to ${nextNodeName} for ${connection.database}`);
 						continue;
@@ -1803,7 +2341,19 @@ export async function startOnMainThread(options) {
 			);
 			return;
 		}
+		if (isRetiredSessionReport(mainWorkerEntry, connection, liveProxyFor(connection))) {
+			logger.info('Ignoring a connect reported by a retired owner of', connection.database, connection.url);
+			return;
+		}
+		if (connection.newSocket && isProxiedReport(connection))
+			logger.debug?.(
+				`Proxied failover subscription ${connection.database} ${connection.subscriptionUrl} via ${connection.url} connected on worker ${connection.threadId}`
+			);
+		if (proxiedReportAwaitsOwn(mainWorkerEntry, connection)) return;
+		noteOwnReport(mainWorkerEntry, connection);
 		mainWorkerEntry.connected = true;
+		if (mainWorkerEntry.lastClose?.rejected)
+			mainWorkerEntry.lastClose = { ...mainWorkerEntry.lastClose, rejected: false };
 		if (connectReportAdvancesGeneration(mainWorkerEntry, connection))
 			advanceConnectGeneration(mainWorkerEntry, Date.now(), RECEIVE_STALL_THRESHOLD_MS);
 		subscribeSetupScheduler.noteConnected(connection.url, connection.database);
@@ -1829,7 +2379,9 @@ export async function startOnMainThread(options) {
 			return;
 		}
 
-		mainWorkerEntry.nodes = [restoredNode]; // restart with just our own connection
+		// The entry's own failovers were moved off it (and its list trimmed) when it disconnected, so what follows
+		// nodes[0] here is proxied through this peer for other nodes: their restore still needs them listed to
+		// tear the proxy down, and a pong reaches this path as often as a reconnect does.
 		recordShardingWait(connection.database, restoredNode.name, false);
 		for (const nodeWorkers of connectionReplicationMap.values()) {
 			const failOverConnections = nodeWorkers.get(connection.database);
@@ -1851,20 +2403,113 @@ export async function startOnMainThread(options) {
 		}
 	};
 	function connectToNextWorker(node: any, database: string, connectingNode = node) {
-		const replicationPool = replicationWorkers();
+		// The worker keys the connection by nodes[0].url, and so does the owner record.
+		node.url ??= getNodeURL(node);
+		const replicationPool = placementPool();
 		const worker = placeSubscription(database, replicationPool);
-		// not enumerable property, we don't want this to be serialized in the postMessage
-		Object.defineProperty(node, 'worker', { value: worker, configurable: true });
-		const request = {
-			url: getNodeURL(connectingNode),
+		const url = getNodeURL(connectingNode);
+		// Only a proxy gets an assignment of its own: a direct restore shares the primary connection's key on the
+		// worker and must not replace the primary's.
+		const proxied = node.url !== url;
+		const key = proxied ? proxyOwnerKey(database, url, node) : undefined;
+		// Ownerless until dispatched, and before anything below can throw, so a placement that fails or is dropped
+		// reads as having no worker (never the shared node's) and the sweep places it again; its reports are fenced
+		// meanwhile.
+		if (proxied) proxyOwners.set(key, { onMain: false });
+		const request: any = {
+			url,
 			name: connectingNode.name,
 			type: 'subscribe-to-node',
 			database,
 			nodes: [node],
 			exclusionOrigins: computeExclusionOrigins(database),
 		};
-		if (dispatchSubscriptionRequest({ worker }, request, replicationPool, true, subscribeToNode) === 'deferred')
+		if (proxied) request.assignment = ++nextAssignment;
+		const outcome = dispatchSubscriptionRequest({ worker }, request, replicationPool, true, subscribeToNode);
+		recordProxyWorker(node, outcome, worker);
+		if (proxied) {
+			if (outcome === 'worker') ensureWorkerExitHandler(worker);
+			if (outcome !== 'deferred') {
+				proxyOwners.set(key, {
+					worker: outcome === 'worker' ? worker : undefined,
+					onMain: outcome === 'main',
+					assignment: request.assignment,
+				});
+				logger.debug?.(
+					`Placed proxied failover subscription ${database}/${node.name} via ${connectingNode.name} on worker ${worker?.threadId}`
+				);
+			}
+		}
+		if (outcome === 'deferred')
 			logger.warn('No replication workers available to fail over', database, 'to node', connectingNode.name);
+	}
+	function liveProxyFor(report: { database?: string; url?: string; subscriptionUrl?: string; assignment?: number }) {
+		if (report.assignment === undefined || !isProxiedReport(report)) return undefined;
+		return proxyOwners.get(proxyOwnerKey(report.database, report.url, { url: report.subscriptionUrl }));
+	}
+	// The relay a normal failover from `fromName` would pick: the next connected, still-subscribed entry in the same
+	// shard, in the sorted node order every node shares. A removed peer keeps its place in that order.
+	function nextFailoverRelay(database: string, fromName: string, shard: unknown) {
+		const nodeNames = Array.from(nodeMap.keys());
+		if (!nodeNames.includes(fromName)) nodeNames.push(fromName);
+		return chooseFailoverRelay({
+			nodeNames: nodeNames.sort(),
+			fromName,
+			shard,
+			excluded: new Set([fromName]),
+			entryFor: (name) => {
+				const node = nodeMap.get(name);
+				return node ? connectionReplicationMap.get(getNodeURL(node))?.get(database) : undefined;
+			},
+			canRelay: (name) => shardingPeerCanRelay(database, name),
+		});
+	}
+	/**
+	 * Move the failover proxies `entry` hosts to the relay a disconnect would pick, because its peer stopped
+	 * relaying (unsubscribed or removed); with `relay` false, or no relay to go to, they are only retired. One
+	 * whose origin is the relay itself, or has expired, is retired and not placed again.
+	 */
+	function moveHostedProxies(entry: any, database: string, fromName: string, relay: boolean) {
+		const hosted = entry.nodes?.slice(1).filter(Boolean) ?? [];
+		if (hosted.length === 0) return;
+		entry.nodes = [entry.nodes[0]];
+		const liveWorkers = replicationWorkers();
+		const target = relay
+			? nextFailoverRelay(database, fromName, shardingFailoverShard(database, entry.nodes[0]?.shard))
+			: undefined;
+		// An origin this node has stopped subscribing to is not relayed onward.
+		const placed = planHostedProxyMoves(
+			hosted,
+			target,
+			Date.now(),
+			(node) => !connectionReplicationMap.get(getNodeURL(node))?.get(database)?.unsubscribed
+		);
+		for (const node of hosted) {
+			try {
+				retireProxy(database, entry.url, node, liveWorkers);
+				if (!placed.includes(node)) continue;
+				target.entry.nodes.push(node);
+				logger.info(`Failing over ${database} for ${node.name} from ${fromName} to ${target.name}`);
+				connectToNextWorker(node, database, target.entry.nodes[0]);
+			} catch (error) {
+				logger.warn('Error moving failover subscription', database, node.name, 'from', fromName, error);
+			}
+		}
+	}
+	// A removed peer, or one this node unsubscribed from for `onlyDatabase`, is no failover origin any more there:
+	// retire every proxy that relays it.
+	function retireProxiesOf(name: string, onlyDatabase?: string) {
+		if (!name) return;
+		const liveWorkers = replicationWorkers();
+		for (const dbReplicationWorkers of connectionReplicationMap.values()) {
+			for (const [database, entry] of dbReplicationWorkers) {
+				if (onlyDatabase !== undefined && database !== onlyDatabase) continue;
+				const nodes = entry.nodes;
+				if (!nodes || nodes.length < 2 || !nodes.slice(1).some((node) => node?.name === name)) continue;
+				for (const node of nodes.slice(1)) if (node?.name === name) retireProxy(database, entry.url, node, liveWorkers);
+				entry.nodes = [nodes[0], ...nodes.slice(1).filter((node) => node?.name !== name)];
+			}
+		}
 	}
 	// Read the per-(database, node) replication progress out of the process-shared status buffer the owning
 	// worker writes (the same buffer cluster_status reports from). Used by findStalledReceivingNodeUrls to
@@ -1915,8 +2560,10 @@ export async function startOnMainThread(options) {
 					if (reason) (unstamped ??= []).push(`${databaseName}/${nodeName} ${reason}`);
 				})
 			)
-				reconcileWorkers();
+				reconcileWorkers(false); // off cadence: rebind this exited owner now without advancing silence tracking
 			reportUnstamped('worker exit', unstamped);
+			// The sweep places these proxies again; nothing is left to post to.
+			for (const owner of proxyOwners.values()) if (owner.worker === worker) owner.worker = undefined;
 		});
 	}
 	// Ownership is the CALLER's guard; this only refuses to overwrite a state that is not CONNECTED. Never
@@ -1947,12 +2594,56 @@ export async function startOnMainThread(options) {
 			/* a failing log sink is not worth the recovery path */
 		}
 	}
-	function reconcileWorkers() {
+	// Once per proxy until its move runs; false when one is already queued.
+	function queueProxyMove(entry: any, database: string, node: any): boolean {
+		const key = proxyOwnerKey(database, entry.url, node);
+		if (pendingProxyMoves.has(key)) return false;
+		pendingProxyMoves.add(key);
+		// Monotonic, so a clock stepped back cannot push the queue's next slot out by the step.
+		const { delay, nextFreeAt } = paceProxyMove(performance.now(), nextProxyMoveAt);
+		nextProxyMoveAt = nextFreeAt;
+		const move = () => moveSilentProxy(key, entry.url, database, node);
+		if (delay === 0) move();
+		else setTimeout(move, delay).unref();
+		return true;
+	}
+	// Contained per proxy, like the truth pass. Rechecked when it runs, against the relay's entry then: a staggered move
+	// can find its proxy moved, retired, back on a responsive worker, or taken over by a stale owner's replacement.
+	function moveSilentProxy(key: string, url: string, database: string, node: any) {
+		pendingProxyMoves.delete(key);
+		const entry = connectionReplicationMap.get(url)?.get(database);
+		try {
+			if (!entry || entry.unsubscribed || !entry.nodes?.includes(node)) return;
+			const pool = placementPool();
+			if (pool.length === 0 || pool.includes(proxyWorker(database, entry.url, node))) return;
+			retireProxy(database, entry.url, node, replicationWorkers());
+			connectToNextWorker(node, database, entry.nodes[0]);
+		} catch (error) {
+			logger.warn('Error moving failover subscription', database, node.name, 'via', url, error);
+		}
+	}
+	function reconcileWorkers(onCadence = true) {
 		const now = Date.now();
-		const replicationPool = replicationWorkers();
+		// Pool members that stopped yielding are absent from replicationPool but still threads to retire.
+		const liveWorkers = replicationWorkers();
+		const replicationPool = updateSilenceTracking(liveWorkers, now, onCadence);
+		if (onCadence)
+			recycleOnReconcileTick({
+				state: recycleState,
+				confirmedSilent: confirmedSilentWorkers,
+				pool: replicationPool,
+				now,
+				dedicatedPool: isWorkerPoolActive(THREAD_TYPES.REPLICATION),
+				silenceOf: sinceLastWorkerReport,
+				canRecycle: canRecycleWorker,
+				lastingRefusal: lastingRecycleRefusal,
+				recycle: recycleWorker,
+				status: (options) => logger.status(options),
+			});
 		// Diagnostics for the two lifecycle corrections below, batched into one line each so a mass worker
 		// exit does not emit one log per (database, peer). Allocated only once something is actually wrong.
 		let stampedDeadOwner: string[] | undefined;
+		let stampedStalledOwner: string[] | undefined;
 		let unstampedDeadOwner: string[] | undefined;
 		let clearedNonMembers: string[] | undefined;
 		// Reconcile the inferred `connected` flag against the authoritative shared-memory truth the owning
@@ -2001,7 +2692,13 @@ export async function startOnMainThread(options) {
 						// The entry's owning worker is gone from the live pool. Stamped before the truth read below
 						// so the correction lands on this tick rather than the next one.
 						if (!hasDeadOwner(entry, replicationPool)) reportedUnstampedDeadOwner.delete(key);
-						else if (stampWorkerExitDown(status, now)) {
+						else if (liveWorkers.includes(entry.worker)) {
+							if (stampWorkerExitDown(status, now, WORKER_STALLED_ERROR_CODE))
+								(stampedStalledOwner ??= []).push(
+									`${key} (worker ${entry.worker.threadId}, no report for ${Math.round((sinceLastWorkerReport(entry.worker, now) ?? 0) / 1000)}s)`
+								);
+							reportedUnstampedDeadOwner.delete(key);
+						} else if (stampWorkerExitDown(status, now)) {
 							(stampedDeadOwner ??= []).push(key);
 							reportedUnstampedDeadOwner.delete(key);
 						} else if (!reportedUnstampedDeadOwner.has(key)) {
@@ -2043,6 +2740,11 @@ export async function startOnMainThread(options) {
 				'Marked replication connection truth down for subscriptions whose owning worker is gone:',
 				stampedDeadOwner.join(', ')
 			);
+		if (stampedStalledOwner)
+			logger.warn(
+				'Marked replication connection truth down for subscriptions whose owning worker stopped yielding:',
+				stampedStalledOwner.join(', ')
+			);
 		reportUnstamped('reconcile sweep', unstampedDeadOwner);
 		if (clearedNonMembers)
 			logger.warn(
@@ -2051,6 +2753,22 @@ export async function startOnMainThread(options) {
 				clearedNonMembers.join(', ')
 			);
 		if (upCorrections) for (const connection of upCorrections) connectedToNode(connection);
+		const silentProxies = findSilentProxies(
+			connectionReplicationMap,
+			replicationPool,
+			liveWorkers,
+			(database, entry, node) => proxyWorker(database, entry.url, node)
+		);
+		let movedProxies: string[] | undefined;
+		for (const { entry, database, node } of silentProxies) {
+			if (queueProxyMove(entry, database, node))
+				(movedProxies ??= []).push(`${database}/${node.name} via ${entry.url}`);
+		}
+		if (movedProxies)
+			logger.warn(
+				'Moving failover subscriptions off workers that stopped yielding or are gone:',
+				movedProxies.join(', ')
+			);
 		const staleNodeUrls = findStaleNodeUrls(connectionReplicationMap, replicationPool);
 		const wedgedNodeUrls = findWedgedNodeUrls(
 			connectionReplicationMap,
@@ -2088,7 +2806,7 @@ export async function startOnMainThread(options) {
 		const reDriveBaseDelay = createSubscribeBackoff().nextDelay() ?? NODE_SUBSCRIBE_DELAY;
 		if (staleNodeUrls.size > 0)
 			logger.warn(
-				'Reconciling replication subscriptions for nodes pointing at exited workers:',
+				'Reconciling replication subscriptions for nodes pointing at exited or non-yielding workers:',
 				Array.from(staleNodeUrls)
 			);
 		if (wedgedNodeUrls.size > 0)
@@ -2120,6 +2838,7 @@ export async function startOnMainThread(options) {
 				const entries = connectionReplicationMap.get(url);
 				if (!entries) continue;
 				let reconnectCount = 0;
+				let suppressedSilentNoTarget = 0;
 				const reconcileNow = Date.now();
 				const fireDetails: string[] = []; // W1 T1 (#431): per-entry truth snapshot + prior signals
 				for (const [databaseName, entry] of entries) {
@@ -2132,6 +2851,7 @@ export async function startOnMainThread(options) {
 					if (entry.connected === true) continue;
 					const downSince = entry.disconnectedAt ?? entry.createdAt;
 					if (downSince == null || reconcileNow - downSince < WEDGE_RECONCILE_THRESHOLD_MS) continue;
+					if (inRejectionWait(entry, reconcileNow, WEDGE_RECONCILE_THRESHOLD_MS)) continue;
 					if (!shouldReplicateFromNode(entry.nodes?.[0] as any, databaseName)) continue;
 					// Restart the disconnect clock so this entry is not re-driven on every reconcile
 					// tick until it either connects or exceeds the threshold again. Stamping disconnectedAt
@@ -2139,10 +2859,23 @@ export async function startOnMainThread(options) {
 					const worker = entry.worker;
 					const nodes = entry.nodes;
 					if (!worker || !nodes) continue;
+					// The stale path reassigns an owner dropped from the placement pool.
+					if (!replicationPool.includes(worker)) continue;
+					// Stamping disconnectedAt keeps findWedgedNodeUrls on its normal cadence; a pending re-drive
+					// timer already owns the entry, so count only a claim.
+					if (isSuppressedSilentReDrive(worker, confirmedSilentWorkers, replicationPool)) {
+						if (claimRecovery(entry, 'disconnectedAt', reconcileNow)) suppressedSilentNoTarget++;
+						continue;
+					}
 					if (!claimRecovery(entry, 'disconnectedAt', reconcileNow)) continue;
-					// W1 T1 (#431): record the fire and what the truth + earlier layers said at this moment.
+					// W1 T1 (#431): record the fire and what the truth + earlier layers said at this moment,
+					// annotated with the owner's report silence when it has stopped yielding (harper#4923).
+					const ownerSilence = isWorkerSilent(worker, reconcileNow)
+						? ` owner=no report for ${Math.round((sinceLastWorkerReport(worker, reconcileNow) ?? 0) / 1000)}s`
+						: '';
 					fireDetails.push(
-						recordMainThreadFire('wedge-reconcile', databaseName, entry.nodes?.[0]?.name, entry, reconcileNow)
+						recordMainThreadFire('wedge-reconcile', databaseName, entry.nodes?.[0]?.name, entry, reconcileNow) +
+							ownerSilence
 					);
 					entry.lastRecovery = { mechanism: 'wedge-reconcile', at: reconcileNow };
 					// Stagger reconnects (RECONNECT_STAGGER_MS apart) so opening N TLS connections
@@ -2158,19 +2891,29 @@ export async function startOnMainThread(options) {
 						if (entry.unsubscribed) return; // forceReconnect would reopen work we just told the worker to drop
 						if (entry.worker !== worker) return;
 						if (!entry.nodes?.[0]) return;
-						const requestNodes = attachSelfCatchupNode(entry.nodes, pendingSelfCatchupNode(entry));
+						// The primary's own subscription only: the proxies listed after it run on their own connections.
+						const requestNodes = attachSelfCatchupNode([entry.nodes[0]], pendingSelfCatchupNode(entry));
 						worker.postMessage({
 							...requestNodes[0],
 							type: 'subscribe-to-node',
 							database: databaseName,
 							nodes: requestNodes,
 							forceReconnect: true,
+							assignment: entry.assignment,
 						});
 					});
 				}
 				if (reconnectCount > 0)
 					logger.warn(
 						`Reconciling ${reconnectCount} wedged subscription(s) for ${url} (staggered over ${reconnectCount * RECONNECT_STAGGER_MS}ms) [${fireDetails.join(' | ')}]`
+					);
+				if (suppressedSilentNoTarget > 0)
+					logger.warn(
+						`Suppressed ${suppressedSilentNoTarget} wedge re-drive(s) for ${url} to a non-yielding owner with no ` +
+							`responsive worker to relocate to (sole replication worker, or every worker silent) — a dedicated ` +
+							`replication worker is recycled after ${WORKER_RECYCLE_SILENCE_MS / 1000}s of silence unless that is refused ` +
+							`(restart budget or Bun), or it does not exit; ` +
+							`otherwise only a restart recovers it`
 					);
 			}
 			if (stalledDatabases) {
@@ -2271,7 +3014,7 @@ export async function requestClusterStatus(message?, port?) {
 			if (dbReplicationMap) {
 				for (const [
 					database,
-					{ worker, connected, nodes, latency, backPressureRatio, peerCapabilities, unknownCommandFrames },
+					{ worker, connected, nodes, latency, backPressureRatio, peerCapabilities, unknownCommandFrames, lastClose },
 				] of dbReplicationMap) {
 					databases.push({
 						database,
@@ -2285,6 +3028,7 @@ export async function requestClusterStatus(message?, port?) {
 						peerCapabilities,
 						// Omitted on a healthy link (harper-pro#440), matching blobReplicationFailures.
 						unknownCommandFrames: unknownCommandFrames || undefined,
+						lastClose,
 						nodes: nodes.filter((node) => !(node.endTime < Date.now())).map((node) => node.name),
 					});
 				}

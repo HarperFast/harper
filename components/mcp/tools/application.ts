@@ -58,8 +58,9 @@ import {
 } from '../customResourceRegistry.ts';
 import { notifyPromptsListChanged, notifyResourcesListChanged, notifyToolsListChanged } from '../listChanged.ts';
 import { decodeCursor, encodeCursor } from '../pagination.ts';
-import { resolveAttributes } from '../../../resources/jsonSchemaTypes.ts';
+import { markDeprecated, resolveAttributes, type JsonSchemaFragment } from '../../../resources/jsonSchemaTypes.ts';
 import { serializesToArray, wrapToolResult } from './results.ts';
+import { isUrlElicitationRequired } from '../elicitation.ts';
 import { compileNameFilter, readNameList } from './nameFilter.ts';
 import {
 	type AttributePermissionEntry,
@@ -127,6 +128,8 @@ interface ResourceClassLike {
 	 * ONLY when the call streams (client sent `_meta.progressToken` +
 	 * `Accept: text/event-stream`), so guard them: `context.progress?.(…)`.
 	 * Methods that declare only `(args)` keep working — the extra arg is ignored.
+	 * A method that needs the person to finish a step in a browser first throws
+	 * `UrlElicitationRequiredError` (`../elicitation.ts`).
 	 */
 	mcpTools?: ReadonlyArray<{
 		name: string;
@@ -244,13 +247,21 @@ function pathParamNames(path?: string): string[] {
  */
 function toJsonSchemaNullability(schema: unknown, root = false, allowNull = true): unknown {
 	if (!schema || typeof schema !== 'object' || Array.isArray(schema)) return schema;
-	const { nullable, ...out } = schema as Record<string, unknown>;
+	const { nullable, deprecationReason, sunset, ...out } = schema as Record<string, unknown>;
+	if (out.primaryKey) delete out.deprecated;
+	else if (out.deprecated === true)
+		markDeprecated(out as JsonSchemaFragment, {
+			reason: typeof deprecationReason === 'string' ? deprecationReason : undefined,
+			sunset: typeof sunset === 'string' ? sunset : undefined,
+		});
 	if (out.properties && typeof out.properties === 'object') {
 		out.properties = Object.fromEntries(
 			Object.entries(out.properties).map(([key, sub]) => [key, toJsonSchemaNullability(sub, false, allowNull)])
 		);
 	}
 	if (out.items) out.items = toJsonSchemaNullability(out.items, false, allowNull);
+	if (Array.isArray(out.anyOf))
+		out.anyOf = out.anyOf.map((member) => toJsonSchemaNullability(member, false, allowNull));
 	if (nullable === true && !root && allowNull) {
 		if (out.type !== undefined) {
 			const types = Array.isArray(out.type) ? out.type : [out.type];
@@ -1362,6 +1373,7 @@ function makeCustomMethodHandler(toolName: string, path: string, capturedClass: 
 			const data = await method.call(instance, args ?? {}, mcpContext);
 			return wrapToolResult(data ?? { ok: true });
 		} catch (err) {
+			if (isUrlElicitationRequired(err)) throw err;
 			return wrapError(toolName, err);
 		}
 	};

@@ -1,6 +1,7 @@
 // @ts-nocheck
 import cluster from 'node:cluster';
 import zlib from 'node:zlib';
+import { Readable } from 'node:stream';
 import * as env from '../utility/environment/environmentManager.ts';
 try {
 	env.initSync();
@@ -35,10 +36,10 @@ import {
 	reqBodyValidationHandler,
 } from './serverHelpers/serverHandlers.ts';
 import { registerFastifyInstance } from './http.ts';
-import { registerContentHandlers } from './serverHelpers/contentTypes.ts';
+import { metricsContentType, registerContentHandlers } from './serverHelpers/contentTypes.ts';
 import { getConfigObj } from '../config/configUtils.ts';
-import { registerMcpProfile } from '../components/mcp/index.ts';
-import type { OperationFunctionName } from './serverHelpers/serverUtilities.ts';
+import { operationsOriginGuardMiddleware, registerMcpProfile } from '../components/mcp/index.ts';
+import { getMetrics, type OperationFunctionName } from './serverHelpers/serverUtilities.ts';
 type ParsedSqlObject = any;
 import { generateJsonApi } from '../resources/openApi.ts';
 import { Resources } from '../resources/Resources.ts';
@@ -92,16 +93,18 @@ async function operationsServer(options: ServerOptions & { resources?: Resources
 			// Studio uses to bootstrap a new instance fails with "No session for login".
 			// Node only: on Bun the ops API is served by delegating to Fastify via inject(), and
 			// auth is applied through fastifyAuth's Bun shim (there is no `_nodeRequest` for the
-			// auth middleware to attach the resolved user to). Register per port because `http()`
-			// tags each responder entry with `options.port || port`, so passing both ports in one
-			// call would mis-tag the secure entry with the plain port and leave the secure
-			// listener's chain without authentication.
+			// auth middleware to attach the resolved user to).
+			// The MCP Origin guard goes first: this middleware answers a refused credential with 401 before Fastify runs.
 			if (typeof globalThis.Bun === 'undefined') {
-				if (options.port) serverRegistration.http(authentication, { port: options.port, name: 'authentication' });
-				if (options.securePort)
-					serverRegistration.http(authentication, { securePort: options.securePort, name: 'authentication' });
-				if (!options.port && !options.securePort)
-					serverRegistration.http(authentication, { port: 'all', name: 'authentication' });
+				const mcpOriginGuard = operationsOriginGuardMiddleware(getConfigObj() ?? {});
+				const registerAuthentication = (port: { port?: unknown; securePort?: unknown }) => {
+					if (mcpOriginGuard)
+						serverRegistration.http(mcpOriginGuard, { ...port, name: 'mcp-origin', before: 'authentication' });
+					serverRegistration.http(authentication, { ...port, name: 'authentication' });
+				};
+				if (options.port) registerAuthentication({ port: options.port });
+				if (options.securePort) registerAuthentication({ securePort: options.securePort });
+				if (!options.port && !options.securePort) registerAuthentication({ port: 'all' });
 			}
 			// On Bun, register the Fastify instance so requests can be delegated via inject()
 			if (typeof globalThis.Bun !== 'undefined') {
@@ -243,6 +246,34 @@ function buildServer(isHttps: boolean, resources: Resources): FastifyInstance {
 	} else {
 		app.get('/', (req, res) => res.sendFile('running.html'));
 	}
+
+	// Register after the compression plugin so its onRoute hook sees the scrape route.
+	app.register(async function metricsRoute(instance) {
+		instance.get(
+			'/metrics',
+			{
+				compress: { customTypes: /^(?:application\/openmetrics-text|text\/plain)\b/ },
+				onRequest: (request, _reply, done) => {
+					// Otherwise a metrics-only Accept header masks a 401 with a 406.
+					request.raw.requestedContentType = 'application/json';
+					done();
+				},
+				preValidation: [authAndEnsureUserOnRequest],
+			},
+			async (request, reply) => {
+				const { format, contentType } = metricsContentType(request.headers.accept);
+				const source = await getMetrics(request.hdb_user, format);
+				if (reply.raw.destroyed) {
+					await source[Symbol.asyncIterator]().return?.();
+					return;
+				}
+				const stream = Readable.from(source, { objectMode: false });
+				reply.raw.once('close', () => stream.destroy());
+				reply.header('Vary', 'Accept').header('Cache-Control', 'no-store').type(contentType);
+				return stream;
+			}
+		);
+	});
 
 	// Describe the APIs.
 	app.get('/api/openapi/rest', { preValidation: [authAndEnsureUserOnRequest] }, restOpenAPIHandler(resources));

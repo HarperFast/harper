@@ -8,6 +8,8 @@
 //   get       — read one record back; reports present/absent + byte-for-byte sha check + metadata
 //   reconcile — same as `get` but for a batch of {id, sha} pairs
 //   count     — count of currently-live records (table scan)
+//   scanEvery — set the table's cleanup scanInterval (seconds); without one an @expiresAt
+//               table is scanned once a day
 
 import { createHash, createHmac } from 'node:crypto';
 
@@ -37,6 +39,10 @@ export class Ops672 extends Resource {
 		const action = body && body.action;
 
 		switch (action) {
+			case 'scanEvery': {
+				PageCache672.setTTLExpiration({ scanInterval: Number(body.seconds) });
+				return { ok: true };
+			}
 			case 'store': {
 				const id = String(body.id);
 				const size = Number(body.size) || 64 * 1024;

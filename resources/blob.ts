@@ -52,6 +52,7 @@ import _typestrip_fs_extra from 'fs-extra';
 const { ensureDirSync } = _typestrip_fs_extra;
 import { get as envGet, getHdbBasePath } from '../utility/environment/environmentManager.ts';
 import { CONFIG_PARAMS, MAX_SET_TIMEOUT_MS } from '../utility/hdbTerms.ts';
+import { ServerError } from '../utility/errors/hdbError.ts';
 import { join, dirname } from 'node:path';
 import { logger } from '../utility/logging/logger.ts';
 import { resolveWatchTarget } from '../utility/watchPath.ts';
@@ -2846,9 +2847,9 @@ export function getRootBlobPathsForDB(store: RootDatabase) {
  * have more than one blob root.
  */
 export function getBlobPathsForDatabaseName(databaseName: string): string[] {
-	const blobPaths: string[] = envGet(CONFIG_PARAMS.STORAGE_BLOBPATHS);
+	const blobPaths: string | string[] = envGet(CONFIG_PARAMS.STORAGE_BLOBPATHS);
 	if (blobPaths) {
-		return blobPaths.map((path) => join(path, databaseName));
+		return (Array.isArray(blobPaths) ? blobPaths : [blobPaths]).map((path) => join(path, databaseName));
 	}
 	return [join(getHdbBasePath(), 'blobs', databaseName)];
 }
@@ -2891,9 +2892,15 @@ export async function rimrafSteadily(path: string): Promise<unknown[]> {
 }
 function getFilePath({ storageIndex, fileId, store }: StorageInfo): string {
 	const blobStoragePaths = getRootBlobPathsForDB(store);
+	const root = blobStoragePaths[storageIndex];
+	if (root === undefined) {
+		throw new ServerError(
+			`Blob ${fileId} is stored under blob path index ${storageIndex}, but database '${(store as any)?.databaseName}' has ${blobStoragePaths.length} blob path(s); restore the storage.blobPaths entries it was written with`
+		);
+	}
 	return join(
 		// Use a hierarchy of directories to store the file by id, to avoid to many entries in a single directory. This uses 4096 files or directories per parent directory
-		blobStoragePaths[storageIndex],
+		root,
 		fileId.slice(-9, -6) || '0',
 		fileId.slice(-6, -3) || '0',
 		fileId.length <= 9 ? fileId.slice(-3) : fileId.slice(0, -9) + fileId.slice(-3) // after 68 billion entries, we effectively wrap around and start reusing directories again, assuming the most the entries have been deleted
@@ -2933,6 +2940,81 @@ function generateFilePath(storageInfo: StorageInfo) {
 	if (!existsSync(fileDir)) ensureDirSync(fileDir);
 	storageInfo.filePath = filePath;
 }
+const HEX_DIR_RE = /^[0-9a-f]{1,3}$/i;
+const HEX_FILE_RE = /^[0-9a-f]+$/i;
+
+function isDirectoryPath(entryPath: string): boolean {
+	try {
+		return statSync(entryPath).isDirectory();
+	} catch (error) {
+		const code = (error as { code?: string })?.code;
+		if (code === 'ENOENT' || code === 'ENOTDIR' || code === 'ELOOP') return false;
+		throw error;
+	}
+}
+
+function findHighestBlobFileIdAtDepth(dirPath: string, depth: number, prefixId: number): number {
+	const baseId = prefixId * 0x1000;
+	let entries: string[];
+	try {
+		entries = readdirSync(dirPath);
+	} catch (error) {
+		if ((error as { code?: string })?.code === 'ENOENT') {
+			return depth === 2 ? baseId : baseId * (depth === 0 ? 0x1000000 : 0x1000);
+		}
+		throw error;
+	}
+	if (depth === 2) {
+		let highest = 0;
+		for (let name of entries) {
+			// A repair killed before its rename leaves `<id>.repair` as the only file of an id a record still references.
+			if (name.endsWith(BLOB_REPAIR_SUFFIX)) name = name.slice(0, -BLOB_REPAIR_SUFFIX.length);
+			if (!HEX_FILE_RE.test(name)) continue;
+			const n =
+				name.length > 3
+					? parseInt(name.slice(-3), 16) + parseInt(name.slice(0, -3), 16) * 0x1000000000
+					: parseInt(name, 16);
+			if (Number.isSafeInteger(baseId + n) && n > highest) {
+				highest = n;
+			}
+		}
+		return baseId + highest;
+	}
+	const candidates: { name: string; value: number }[] = [];
+	for (const name of entries) {
+		if (!HEX_DIR_RE.test(name)) continue;
+		candidates.push({ name, value: parseInt(name, 16) });
+	}
+	candidates.sort((a, b) => b.value - a.value);
+	let highest = -1;
+	const highestEntries: string[] = [];
+	for (const candidate of candidates) {
+		if (highest !== -1 && candidate.value < highest) break;
+		if (!isDirectoryPath(join(dirPath, candidate.name))) continue;
+		highest = candidate.value;
+		highestEntries.push(candidate.name);
+	}
+	if (highest === -1) {
+		return depth === 0 ? 0 : baseId * 0x1000;
+	}
+	// getFilePath zero-pads these names, so `highest.toString(16)` may not be the name on disk.
+	let bestId = 0;
+	for (const name of highestEntries) {
+		const candidate = findHighestBlobFileIdAtDepth(join(dirPath, name), depth + 1, baseId + highest);
+		if (candidate > bestId) bestId = candidate;
+	}
+	return bestId;
+}
+
+export function findHighestBlobFileId(blobStoragePaths: Iterable<string>): number {
+	let highestId = 0;
+	for (const rootPath of blobStoragePaths) {
+		const id = findHighestBlobFileIdAtDepth(rootPath, 0, 0);
+		if (id > highestId) highestId = id;
+	}
+	return highestId;
+}
+
 const idIncrementers = new Map<RootDatabase, BigInt64Array>();
 /**
  * Audit metadata at or above every blob file id this database's records reference. The counter seeds from
@@ -2976,33 +3058,10 @@ function getNextFileId(): number {
 	let idIncrementer = idIncrementers.get(currentStore);
 	if (!idIncrementer) {
 		// get the last id by checking the highest id in all the blob storage paths
-		let highestId = 0;
-		const blobStoragePaths = getRootBlobPathsForDB(currentStore);
-		for (let path of blobStoragePaths) {
-			let id = 0;
-			// we need to get the highest id in the directory structure, so we need to iterate through all the directories to find the highest byte sequence
-			for (let i = 0; i < 3; i++) {
-				id = id * 0x1000;
-				let highest = 0;
-				if (existsSync(path)) {
-					for (const entry of readdirSync(path)) {
-						let n = parseInt(entry, 16);
-						if (i === 2 && entry.length > 3) {
-							// the last iteration is filenames, and if they are longer than 3 characters then the last 3 characters of the id, and the preceding characters are the highest value
-							n = parseInt(entry.slice(-3), 16);
-							n += parseInt(entry.slice(0, -3), 16) * 0x1000000000;
-						}
-						if (n > highest) {
-							highest = n;
-						}
-					}
-				}
-				id += highest;
-				path = join(path, highest.toString(16));
-			}
-			highestId = Math.max(highestId, id);
-		}
-		highestId = Math.max(highestId, readBlobFileIdFloor((currentStore as any).auditStore));
+		const highestId = Math.max(
+			findHighestBlobFileId(getRootBlobPathsForDB(currentStore)),
+			readBlobFileIdFloor((currentStore as any).auditStore)
+		);
 		idIncrementer = new BigInt64Array([BigInt(highestId) + 1n]);
 		// now get the selected incrementer buffer, this is the shared buffer was first registered and that all threads will use
 		idIncrementer = new BigInt64Array(currentStore.getUserSharedBuffer('blob-file-id', idIncrementer.buffer));
@@ -4117,6 +4176,24 @@ export interface BlobReferenceAssessment {
 const REPORTED_BLOB_FAILURES = 20;
 
 /**
+ * A record key for an error message. `JSON.stringify` cannot take a BigInt, even with a replacer:
+ * Harper's `BigInt.prototype.toJSON` (server/serverHelpers/JSONStream.ts) throws before it runs.
+ */
+function formatKey(key: unknown): string {
+	if (typeof key === 'bigint') return `${key}n`;
+	if (Array.isArray(key)) return `[${key.map(formatKey).join(',')}]`;
+	try {
+		return JSON.stringify(key);
+	} catch {
+		return String(key);
+	}
+}
+
+// A restore proof reads every store to its end. On cloud block storage 4 KB reads run near 10 MB/s
+// against ~200 MB/s sequential; a 2 MB read-ahead brought a cold primary-store scan from 15 to 140 MB/s.
+export const BULK_SCAN_READAHEAD_BYTES = 2 * 1024 * 1024;
+
+/**
  * Decodes every record of every table and resolves each file-backed blob reference, for a restore that
  * must not publish a generation it cannot read. Unlike {@link findIncompleteBlobRefs}, a record that
  * cannot be decoded is an error rather than a skip. `resolvePath` moves each reference's path before its
@@ -4124,7 +4201,7 @@ const REPORTED_BLOB_FAILURES = 20;
  */
 export async function assessBlobReferences(
 	database: Record<string, any>,
-	{ resolvePath }: { resolvePath?: (path: string) => string } = {}
+	{ resolvePath, inspect }: { resolvePath?: (path: string) => string; inspect?: (entry: any) => void } = {}
 ): Promise<BlobReferenceAssessment> {
 	const { HAS_BLOBS } = await import('./auditStore.ts');
 	const { decodeStrictly } = await import('./RecordEncoder.ts');
@@ -4144,13 +4221,18 @@ export async function assessBlobReferences(
 		const table = database[tableName];
 		let scanned = 0;
 		let entry: any;
-		const entries = table.primaryStore.getRange({ versions: true, snapshot: false })[Symbol.iterator]();
+		let inEntry = false;
+		const entries = table.primaryStore
+			.getRange({ versions: true, snapshot: false, readaheadSize: BULK_SCAN_READAHEAD_BYTES })
+			[Symbol.iterator]();
 		try {
 			// strict only for the synchronous read of each entry: the scan yields between entries, and
 			// reads by anything else on this thread keep the lenient decode
 			for (let step = decodeStrictly(() => entries.next()); !step.done; step = decodeStrictly(() => entries.next())) {
 				entry = step.value;
 				scanned++;
+				inEntry = true;
+				inspect?.(entry);
 				const value = entry.value;
 				if (entry.metadataFlags & HAS_BLOBS && value) {
 					const references: { path: string; size?: number }[] = [];
@@ -4174,13 +4256,16 @@ export async function assessBlobReferences(
 						}
 					}
 				}
+				inEntry = false;
 				if (++i % 1000 === 0) await rest();
 			}
 		} catch (error) {
-			throw new Error(
-				`Could not read record ${scanned + 1} of table ${tableName}${entry ? ` (after id ${JSON.stringify(entry.key)})` : ''} while checking its blob references`,
-				{ cause: error }
-			);
+			// the caller reports only this message
+			const reason = error instanceof ServerError ? `: ${error.message}` : '';
+			const where = inEntry
+				? `record ${scanned} of table ${tableName} (id ${formatKey(entry.key)})`
+				: `record ${scanned + 1} of table ${tableName}${entry ? ` (after id ${formatKey(entry.key)})` : ''}`;
+			throw new Error(`Could not read ${where} while checking its blob references${reason}`, { cause: error });
 		} finally {
 			entries.return?.();
 		}
@@ -4196,11 +4281,12 @@ export async function assessBlobReferences(
  * does, as the orphan scan recognizes, so a floor from current records alone could let a new blob take the
  * path of one a historical read still returns.
  */
-export async function highestAuditedBlobFileId(auditStore: any): Promise<number> {
+export async function highestAuditedBlobFileId(auditStore: any, inspect?: (auditRecord: any) => void): Promise<number> {
 	let highest = 0;
 	if (!auditStore?.tableStores) return highest;
 	let i = 0;
 	for (const auditRecord of auditStore.getRange({ start: 1, snapshot: false })) {
+		inspect?.(auditRecord);
 		const primaryStore = auditStore.tableStores[auditRecord.tableId];
 		if (primaryStore) {
 			let value: unknown;

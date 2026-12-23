@@ -14,7 +14,7 @@ import logger, { errorForLog } from '../utility/logging/harper_logger.ts';
 import { ServerError } from '../utility/errors/hdbError.ts';
 import { ComponentPreparationLockTimeoutError, withComponentPreparationLock } from './componentPreparationLock.ts';
 import { isThreadRunning } from '../server/threads/manageThreads.ts';
-import { CONFIG_PARAMS, STUDIO_CONFIG_PARAMS } from '../utility/hdbTerms.ts';
+import { CONFIG_PARAMS, ROLLBACK_VERSION_CONFIG_KEY, STUDIO_CONFIG_PARAMS } from '../utility/hdbTerms.ts';
 import { RESERVED_COMPONENT_NAMES } from '../utility/componentNames.ts';
 
 /**
@@ -64,6 +64,9 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 
 /** The keys of a root entry its application owns, or `undefined` for all of them. */
 function applicationKeys(component: string, entry: unknown): string[] | undefined {
+	// The whole entry is the setting whatever its shape (a map there is a malformed value that still holds), so no
+	// effect of an application's applies to it either.
+	if (component === ROLLBACK_VERSION_CONFIG_KEY) return [];
 	const sectionKeys = SECTION_KEYS.get(component);
 	return sectionKeys && isPlainObject(entry) ? Object.keys(entry).filter((key) => !sectionKeys.has(key)) : undefined;
 }
@@ -166,7 +169,7 @@ export async function withRootConfigPublicationLock<T>(publish: () => Promise<T>
  * changed.
  */
 export async function applyRootConfigEffect(component: string, effect: RootConfigEffect): Promise<boolean> {
-	if (effect.kind === 'keep') return false;
+	if (effect.kind === 'keep' || component === ROLLBACK_VERSION_CONFIG_KEY) return false;
 	// Answered without the lock when neither the file nor this thread's view of the entry needs anything: the lock
 	// needs write access to the config's directory, and a node whose config is readable but not writable still
 	// takes payload deploys. Any refresh stays under the lock, because on the main thread it can rewrite the file.
@@ -227,7 +230,7 @@ export function readRootConfigEntry(component: string): unknown {
  * are caught; the publish can still fail.
  */
 export async function assertRootConfigEffectPublishable(component: string, effect: RootConfigEffect): Promise<void> {
-	if (effect.kind === 'keep') return;
+	if (effect.kind === 'keep' || component === ROLLBACK_VERSION_CONFIG_KEY) return;
 	const { configFilePath, configDoc, changed } = readRootConfigChange(component, effect);
 	assertEnvLayersKeepEffect(component, effect, configDoc.toJSON() ?? {});
 	if (!changed) return;

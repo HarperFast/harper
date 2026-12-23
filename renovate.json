@@ -12,6 +12,10 @@
 	"lockFileMaintenance": {
 		"enabled": false
 	},
+	"npm": {
+		"description": "Also read pro/package.pro.json as an npm manifest. proPackage.mts requires its pins to equal harper's devDependencies, and Renovate updates the same dependency in every file in one PR, so both files move together. The file has no lockfile of its own: pro's lock is derived from the root package-lock.json at pack time.",
+		"managerFilePatterns": ["/(^|/)package\\.pro\\.json$/"]
+	},
 	"packageRules": [
 		{
 			"groupName": "pin digests",
@@ -28,6 +32,11 @@
 			"description": "Hold tar-stream on 3.2.0: 3.2.1 added a bundled index.d.ts that overrides @types/tar-stream and models Pack/Sink/Extract as streamx rather than Node streams, breaking `tsc --project tsconfig.build.json` in 10 places. Neither removing @types/tar-stream nor pinning that types package fixes it. Drop once our tar usage is ported to the streamx types.",
 			"matchPackageNames": ["tar-stream"],
 			"allowedVersions": "<3.2.1"
+		},
+		{
+			"description": "The pointer-compression base image (pro/build-tools/node-pointer-compression.Dockerfile) compiles this package against a pointer-compressed V8. 5.20.0 and later fail that compile on a `static_assert` in bindings/otel-thread-ctx.cc (DataDog/pprof-nodejs#417), and 5.19.0 has never been built there. That build runs only from the scheduled drift check or a manual pro-publish-node-pc-image dispatch, never in PR CI, so a bump that breaks it turns main red after merge. Drop the ceiling once DataDog/pprof-nodejs#428 ships and a pointer-compression build of the new version passes.",
+			"matchPackageNames": ["@datadog/pprof"],
+			"allowedVersions": "<5.19.0"
 		},
 		{
 			"description": "typescript emits the published dist/ JS and .d.ts, so a compiler major is a runtime and public-type change: never automerge one, and gate it on the Dependency Dashboard. Diff the emitted dist/ against the current compiler before merging.",
@@ -51,6 +60,12 @@
 			"description": "Keep the separately provisioned historical fulltext upgrade engines exact-pinned; remove each fixture when its migration support ends.",
 			"matchManagers": ["npm"],
 			"matchFileNames": ["unitTests/resources/fixtures/fulltext-upgrade/**"],
+			"enabled": false
+		},
+		{
+			"description": "The release gate's previous-minor install stays on the minor before package.json's; re-pin it by hand when that minor advances.",
+			"matchManagers": ["npm"],
+			"matchFileNames": ["integrationTests/upgrade/previous-minor/**"],
 			"enabled": false
 		}
 	]

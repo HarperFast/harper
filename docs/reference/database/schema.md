@@ -302,6 +302,56 @@ type InternalConfig @table @hidden {
 
 `@hidden` is also available as a [field directive](#hidden-field-directive) to suppress individual attributes.
 
+### `@rowAccess`
+
+<VersionBadge version="v5.5.0" />
+
+Limits which rows a principal from an [external identity provider](../security/identity-providers.md) can read and write, by comparing each row with values from that principal's token. Rules are conditions in the [REST query grammar](../rest/querying.md), with `$user.id`, `$user.provider` and `$user.claims.<name>` standing for the principal's id, the name of the provider that issued its token, and its mapped claims.
+
+```graphql
+type Note
+	@table
+	@export
+	@rowAccess(read: ["ownerId==$user.id", "tenantId==$user.claims.tenant&shared==true"], write: "ownerId==$user.id") {
+	id: ID @primaryKey
+	ownerId: String @indexed
+	tenantId: String @indexed
+	shared: Boolean @indexed
+	body: String
+}
+```
+
+`$user.id` is the subject the provider issued, so two providers can issue the same one. If principals from more than one provider can reach a table, qualify the id, for example `ownerId==$user.id&providerId==$user.provider` with both attributes `@indexed`.
+
+A principal can read a row that matches any `read` rule, and write a row that matches the `write` rule. Within a rule, `&` is and, `|` is or, and parentheses group, as in a query string. A rule may also compare the principal alone, such as `$user.claims.role==support`, which admits every row for a principal whose `role` claim is `support`.
+
+`@rowAccess` only applies to identity-provider principals. Users stored in Harper, including `super_user`, keep the access their role gives them. For a provider principal, it narrows the role rather than replacing it: the role still needs table `read` (and `insert`, `update` or `delete`) permission, and a row outside the rules stays out of reach whatever the role allows.
+
+How each kind of access is scoped:
+
+- **Search and queries** - the read rules are added to the query, so the index scan itself is limited. A query with `|` cannot widen it. A scoped search reports no total count, and `GET /Note/` (the table description) omits the table's size.
+- **Get by id** - a row outside the read rules is reported as not found.
+- **Put, patch and delete** - the row as it was and the row as it would be both have to match the `write` rule, or the write is refused with `403`. So a principal cannot change `ownerId` to give a row away, or create a row owned by someone else. On a table with a [source](../resources/overview.md), the source holds the rows, so a scoped principal's puts, patches, deletes and publishes are all refused with `403` before the source sees them, while its reads are scoped as described here. Without a `write` rule, writes are limited only by the role; without a `read` rule, so are reads.
+- **Publish** - a message to a row the `write` rule rejects is refused, and so is a message to the table's root topic. A message to a key with no row is checked as that key's row would be, so `write: "id==$user.id"` lets each principal publish to its own topic only.
+- **Subscriptions** (MQTT, WebSockets, Server-Sent Events) - a change is delivered only when the row as changed matches the read rules. Deletes and messages are not delivered to a scoped subscriber, because there is no row left to check. A subscription to the table is not sent its current rows (MQTT retained messages included): read them with a scoped query, then subscribe from that point, or ask for history with `startTime` or `previousCount`, which is scoped the same way. A subscription to one row is sent that row if it is in scope. Changing any table's rules ends the open subscriptions of every principal the rules scope, and they subscribe again under the new rules.
+- **Relationships** - a scoped principal cannot select, filter or sort through a [relationship](#relationships) into another table that has `@rowAccess` (`403`), since related rows are read past that table's rules, and a REST read leaves an `@enumerable` relationship into one out for it. A record's own serialization (a record your resource returns, a subscription message) leaves such a relationship out for every principal, since it does not know who the record is for; a REST read, or a select that names the relationship, includes it for a principal the related table does not scope, whether the relationship is on the record or on one it relates to. A select that names a relationship without listing its properties returns the related records' own serialization, so list the relationship there too (`select(id,shelf{id,featured})`). Relationships into tables without `@rowAccess` are unaffected.
+
+When a rule refers to a claim the token does not carry, the comparison that uses it is false, so a missing claim never matches a row (`!=` included). A claim that holds a list matches with `==` when the row's value is any member of the list, so `tenantId==$user.claims.tenants` works for a principal in several tenants. Any other comparison against a list, `!=` and the `not_` comparators included, never matches, even when the list is empty.
+
+Rules are checked when the schema loads, and an invalid one fails the load. The attributes they compare must be `@indexed` or the primary key, and cannot be nested paths, relationships or computed attributes. The comparators allowed are `==`, `!=`, `=lt=`, `=le=`, `=gt=`, `=ge=`, `=in=`, `=sw=` and `=between=`. `read` takes a string or a list of up to 32 rules, and each rule is at most 4096 characters.
+
+A table defined in code takes the same rules as an option:
+
+```javascript
+import { defineTable, types } from 'harper';
+
+export const Note = defineTable(
+	'Note',
+	{ id: types.id.primaryKey, ownerId: types.string.indexed, body: types.string.nullable },
+	{ rowAccess: { read: ['ownerId==$user.id'], write: 'ownerId==$user.id' } }
+);
+```
+
 ## Documenting Types and Fields
 
 Harper picks up GraphQL's standard triple-quoted docstrings on type and field definitions. Docstrings flow through to:
@@ -377,6 +427,38 @@ type Product @table {
 If the field value is an array, each element in the array is individually indexed, enabling queries by any individual value.
 
 Null values are indexed by default (Added in: v4.3.0), enabling queries like `GET /Product/?category=null`. That query matches records that store `null`, not records that omit the attribute; see [Null and Omitted Values](../rest/querying.md#null-and-omitted-values).
+
+#### Adding an Index to a Table That Has Records
+
+<VersionBadge type="changed" version="v5.4.4" />
+
+Adding `@indexed` to an attribute of a table that already has records starts a build of the index in the background. The table stays readable and writable while it builds.
+
+Until the build finishes, a query that needs the index is refused with a retryable `503` whose code is `INDEX_REBUILDING`, instead of returning some of the matching records. See [Querying an Attribute Whose Index Is Still Building](../resources/query-optimization.md#querying-an-attribute-whose-index-is-still-building). The index is ready when such a query succeeds. Harper also logs `Indexing <table> attributes` when a build starts and `Finished indexing <table> attributes` when it completes, at the `info` level.
+
+A build that is interrupted, for example by a restart, continues from its last checkpoint the next time the table loads. A build that fails is retried the same way. In both cases the index stays unavailable until a build completes.
+
+From v5.4.4, a build of a plain `@indexed` index indexes every record as it was last written, including records written while the build runs. In earlier releases, a record written during a build could keep an index entry for a value it no longer had, so a query for the old value returned it, or lack the entry for its new value. [Rebuild](#rebuilding-an-index) an index that an earlier release built while its table was taking writes. On LMDB, a build now takes about twice as long.
+
+Two cases are outside that guarantee:
+
+- An index with a `type`, such as `HNSW`, is built by its own mechanism.
+- A write can miss the index when the worker handling it has not loaded the schema change yet. This is most likely for an operation that was already running when the index was added, such as an import job. Let such operations finish before adding or rebuilding an index, or rebuild it once they have.
+
+#### Rebuilding an Index
+
+Removing `@indexed` from an attribute and adding it back builds the index again from the table's records. Use this to repair an index whose entries do not match its records:
+
+- An index built before v5.4.4 while its table was taking writes.
+- An index with `null` entries left wrong by a release before v5.4.0. A record that stores `null` can be missing from `attribute=null` queries, or a record with a value can be returned by them. Writing the record again with the same value does not repair either.
+
+To rebuild:
+
+1. Remove `@indexed` from the attribute and deploy the schema. Until step 2, a query that filters on the attribute scans the table, or is refused where a full scan is not allowed.
+2. Add `@indexed` back and deploy the schema again. Harper clears the index and starts the build.
+3. Wait until a query on the attribute succeeds rather than returning `503` `INDEX_REBUILDING`, then check a query whose result you know, including `attribute=null` if the attribute holds nulls.
+
+From v5.4.4 the table can keep taking writes during these steps, with the limit of any build: a write can miss the index when the worker handling it has not loaded the schema change yet. To rule that out, stop writes to the table from step 2 until the build completes. On an earlier release, stop all writes to the table from step 2 until the build completes, or the rebuilt index can be wrong in the same way.
 
 ### `@embed`
 
@@ -523,7 +605,9 @@ type Event @table {
 
 ### `@expiresAt`
 
-Marks a field as the record's absolute expiration time (Unix epoch milliseconds). Once the timestamp is in the past, the record is treated as expired: it is hidden from reads and physically removed by the eviction sweep. Useful for session, token, or per-record cache-entry tables where each record carries its own expiry.
+<VersionBadge type="changed" version="v5.5.0" /> Deprecated. Give each record its expiry with `context.expiresAt` on the write (see the [source `get` context](../resources/resource-api.md#source-get--controlling-timestamp-and-expiration), or the `expiresAt` of an insert or upsert operation), or give the table an [`expiration`](#table). Harper logs a warning when a schema declares `@expiresAt`.
+
+Marks a field as the record's absolute expiration time (Unix epoch milliseconds). Each write copies the field into the record's expiry, which is what Harper reads: once that time has passed, the record is hidden from `get` and subscriptions, and the next cleanup scan removes it. Useful for session, token, or per-record cache-entry tables where each record carries its own expiry.
 
 ```graphql
 type Session @table {
@@ -533,11 +617,16 @@ type Session @table {
 }
 ```
 
-The `@expiresAt` field is authoritative over the table-level [`expiration`](#table) default, in both directions — a per-record value may extend a record's expiration past (since 5.2), or expire it before, the table default. When a record omits the field, the table default (if any) applies.
+The `@expiresAt` field is authoritative over the table-level [`expiration`](#table) default, in both directions — a per-record value may extend a record's expiration past (since 5.2), or expire it before, the table default. When a record omits the field, the table default (if any) applies. An expiry on the write itself (`context.expiresAt`) wins over the field. `-1` there leaves the record's expiry empty: the record never expires if its field is empty too, and otherwise takes the field's at the next cleanup scan (below).
 
 - The field must be an absolute timestamp (Unix epoch milliseconds), not a duration. Negative values are ignored and fall back to the table default.
 - A full-record `put` that omits the field **clears** it (the record then follows the table default, or never expires if there is none). A `patch` of other fields preserves it — so a session-renewal write must re-include `expiresAt`.
 - On caching tables (with a [source](../resources/resource-api.md#sourcedfromresource-options)), set the per-record TTL via `context.expiresAt` in the source `get()` rather than an `@expiresAt` field.
+- `@expiresAt` does not hide expired records from search results; they remain until the cleanup scan removes them, so filter on the expiry field in the query if needed (for example `?expiresAt=gt=<now>`).
+- The cleanup scan runs every [`scanInterval`](#table) seconds when one is set, every quarter of `expiration` plus `eviction` when the table has those, and otherwise once a day, so a record can stay on disk that long after it expires.
+- <VersionBadge type="changed" version="v5.5.0" /> The field is indexed only when it is also declared [`@indexed`](#indexed). Before 5.5 `@expiresAt` indexed it implicitly; add `@indexed` to keep filtering or sorting on it through an index.
+- A record whose expiry is empty but whose field holds a timestamp gets that timestamp as its expiry at the table's next cleanup scan, or is removed then if it has passed. Until that scan it does not expire. Records written before 5.2 are such records, since earlier builds kept the expiry only in the field, and so is a record written with `expiresAt: -1` that has a field value. Adding `@expiresAt` to an existing table applies it to the records already stored the same way. To keep a record from expiring, leave the field empty.
+- To move off the directive, keep it until each node has run the table's cleanup scan on 5.5 or later (a short `scanInterval` makes that sooner), so the records written before 5.2 get their expiry, then remove it and set `context.expiresAt` on each write. Records already written keep their expiry and the table keeps its cleanup scan.
 
 ### `@hidden` (Field Directive)
 
@@ -556,6 +645,30 @@ type Customer @table {
 ```
 
 `@hidden` is a metadata-visibility directive, not access control: `attribute_permissions` on roles remains the field-level data-access enforcement mechanism. To prevent a role from reading a field value, configure `attribute_permissions` as a whitelist: list every permitted field and omit the restricted field (or list it with `read: false`). Also account for the [filter side-channel on exported Resources](../users-and-roles/overview.md#filter-side-channel-for-read-restricted-attributes).
+
+### `@deprecated`
+
+<VersionBadge version="v5.5.0" />
+
+Marks a field as deprecated, so API consumers and generated clients can move off it before it is removed. This is the GraphQL specification's `@deprecated` directive, with an optional `sunset` argument added by Harper.
+
+```graphql
+type Product @table @export {
+	sku: String! @primaryKey
+	title: String
+	name: String @deprecated(reason: "renamed to title", sunset: "2027-06-01")
+	legacyCode: String @deprecated
+}
+```
+
+- `reason` - Optional. Why the field is deprecated and what to use instead.
+- `sunset` - Optional. The date after which the field may be removed, as an ISO 8601 date such as `2027-06-01`.
+
+An argument given as `null` is the same as leaving it out, and a `@deprecated` with no `reason` stores none: Harper does not fill in the specification's default text. Harper's `schema.graphql` declares the `sunset` argument, so editors that validate against it accept it.
+
+The field reads, writes, and indexes as before. The declaration is kept on the attribute as `deprecated: { reason, sunset }` in `Table.attributes`, and survives restarts. A node that has the table only from a cluster peer's definition keeps the deprecation it first received; a later change reaches it when that node loads the schema itself, as with a field's description. A table's own fields also carry it in [`Table.properties`](../resources/resource-api.md#static-properties-recordstring-jsonschemafragment), as `deprecated: true` with `deprecationReason` and `sunset`. The [OpenAPI document](#openapi-specification) and MCP tool schemas mark the property `deprecated: true` and append the reason and sunset to its description; the OpenAPI document also marks the field's query parameter `deprecated`.
+
+A `sunset` that is not a valid date fails the schema load. Other mistakes are logged as warnings with the field and its location, and the rest of the declaration applies: an argument other than `reason` and `sunset` is ignored, as is a `reason` that is not a string, and a repeated argument or directive keeps the first. On the primary key, which clients must keep sending, `@deprecated` is ignored with a warning.
 
 ## Relationships
 
@@ -813,7 +926,7 @@ This example assumes report IDs are created with the same `encodeURIComponent(us
 
 `eventFilter` receives a shallow read-only view of every non-control event and the live context. It has the same synchronous and fail-closed requirements as `rowFilter` and is composed with it for authoritative row events. When a subscription has a `rowFilter`, non-row events are withheld unless an `eventFilter` explicitly accepts them. Transaction and reload control events continue to pass so the subscription remains coherent.
 
-Live subscriptions are periodically re-authorized with a freshly loaded user. A user that a component's `server.getUser` override builds from a password, a token or an MQTT-over-TLS client certificate for a name with no `hdb_user` record is not reloaded: the recheck runs `allowRead` against the user it admitted, and the subscription ends when the connection closes, or at the user's `authExpiresAt` (epoch seconds) if the override sets one. Any other principal with no role is revoked, including after `drop_user`, except a client authenticated by a certificate that names no `hdb_user`, that arrived with no role, and that `server.getUser` returned as a plain object, as the built-in one does: `allowRead` alone admitted it, so `allowRead` alone rechecks it, until a recheck finds an `hdb_user` record for that name. From then on its connection needs a role, even if the record is dropped; a new connection is admitted afresh. This recheck reruns the operation-level `allowRead` grant; it does not call a custom `subscribe()` override again. The `rowFilter` and `eventFilter` callbacks receive the refreshed context for subsequent events. If an application-specific connection grant must terminate an existing stream when revoked, keep that revocable grant in an `allowRead` override composed with `super.allowRead`; admission logic that runs only in `subscribe()` cannot provide that teardown behavior.
+Live subscriptions are periodically re-authorized with a freshly loaded user. A user that a component's `server.getUser` override builds from a password, a token or an MQTT-over-TLS client certificate for a name with no `hdb_user` record is not reloaded: the recheck runs `allowRead` against the user it admitted, and the subscription ends when the connection closes, or at the user's `authExpiresAt` (epoch seconds) if the override sets one. Any other principal with no role is revoked, including after `drop_user`, except a client authenticated by a certificate that names no `hdb_user`, that arrived with no role, and that `server.getUser` returned as a plain object, as the built-in one does: `allowRead` alone admitted it, so `allowRead` alone rechecks it, until a recheck finds an `hdb_user` record for that name. From then on its connection needs a role, even if the record is dropped; a new connection is admitted afresh. This recheck reruns the operation-level `allowRead` grant, and it also ends the subscription once the user's role can no longer read a stored attribute it could read when the subscription was admitted ([attribute-level rules](../users-and-roles/overview.md#important-rules)), even if an `allowRead` override still admits the user. A subscription such an override admitted while the role had no read on the table ends once the role gains attribute-level read there. The recheck does not call a custom `subscribe()` override again. The `rowFilter` and `eventFilter` callbacks receive the refreshed context for subsequent events. If an application-specific connection grant must terminate an existing stream when revoked, keep that revocable grant in an `allowRead` override composed with `super.allowRead`; admission logic that runs only in `subscribe()` cannot provide that teardown behavior.
 
 The legacy `allowRead`, `allowUpdate`, `allowCreate`, and `allowDelete` hooks are deprecated operation-level gates. When permission checking is active, Harper's standard instance flow evaluates the relevant hook once for the operation rather than once per row. Built-in table handlers with `loadAsInstance = false` likewise use one request/collection-scoped verdict; custom false-mode handlers remain responsible for authorization unless they delegate to those built-in handlers.
 
@@ -996,6 +1109,22 @@ Despite the name, `Long` is bounded by the JavaScript safe-integer range — val
 For true 64-bit integers — IDs, counters, or timestamps that can exceed 2^53 — use `BigInt`, and send the value as an actual bigint (for example, via CBOR or MessagePack) rather than a JSON number. A JSON number above 2^53 has already lost precision before Harper receives it, so the larger value cannot be recovered. `BigInt` attributes, including `@indexed` range queries, store and order distinct values above 2^53 correctly.
 
 Arrays of a type are expressed with `[Type]` syntax (e.g., `[Float]` for a vector).
+
+### Bytes in JSON and CSV
+
+<VersionBadge type="changed" version="v5.5.0" />
+
+JSON and CSV have no binary type. `export_local` and `export_to_s3` write each binary property of a record, and each binary element of an array property, as `{"$base64": "<base64 text>"}`, and an empty value as `{"$base64": ""}`, so an empty value stays distinct from `null`. In CSV the cell holds that JSON text.
+
+Every write to a `Bytes` attribute (`insert`, `update`, `upsert`, REST, `csv_data_load`, `csv_file_load`, `csv_url_load`, `import_from_s3`) decodes the form, so an export loads back with the same bytes. A write also accepts the forms earlier exports used, `{"type": "Buffer", "data": [65, 66]}` and `{"0": 65, "1": 66}`. A malformed `$base64` string, a byte outside 0–255, or any other object is rejected with a `400`. A CSV load decodes a cell that is one of these forms before it writes any row, so a malformed cell fails the whole load.
+
+A plain string written to a `Bytes` attribute is still stored as its UTF-8 bytes. It is not decoded as base64, even when it is valid base64.
+
+Only declared `Bytes` attributes decode the form on import (a `[Bytes]` attribute decodes each element). A binary value in an `Any` attribute is exported in the same form but loads back as the object. A binary value nested in an object property is exported in an older form, `{"type": "Buffer", "data": [...]}` for a `Buffer` and `{"0": 65, ...}` (`{}` when empty) for another `Uint8Array`. A `Bytes` property of that object decodes these forms when the table is defined in code and the object attribute lists its properties, for example `{ name: 'envelope', type: 'Object', properties: [{ name: 'payload', type: 'Bytes' }] }`. A nested type declared in a GraphQL schema (`type Envelope { payload: Bytes }` used as a field of a `@table` type) does not decode them yet: the nested attribute carries no properties at runtime ([harper#4155](https://github.com/HarperFast/harper/issues/4155)), so the write stores the object as given.
+
+A `Bytes` primary key is not decoded on import, because an object is never accepted as a record id.
+
+A CSV cell that is exactly one of these forms, including `{}` for empty bytes, is decoded in a CSV load, so a cell that held the literal text of one of them is now loaded as the bytes it encodes.
 
 ### Blob Type
 

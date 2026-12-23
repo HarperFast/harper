@@ -8,6 +8,7 @@ const { ClientError } = require('#src/utility/errors/hdbError');
 const { createHash, randomBytes, randomUUID } = require('node:crypto');
 const {
 	existsSync,
+	lstatSync,
 	mkdirSync,
 	mkdtempSync,
 	readdirSync,
@@ -15,13 +16,17 @@ const {
 	renameSync,
 	rmSync,
 	statSync,
+	symlinkSync,
+	utimesSync,
 	writeFileSync,
 } = require('node:fs');
+const { setTimeout: delay } = require('node:timers/promises');
 const { tmpdir } = require('node:os');
 const { basename, dirname, join, relative } = require('node:path');
 const { Readable } = require('node:stream');
 const { gunzipSync, gzipSync } = require('node:zlib');
 const { Packr, unpack } = require('msgpackr');
+const { fileLockRelease, tryFileLock } = require('@harperfast/rocksdb-js');
 const tarStream = require('tar-stream');
 const { JOB_STATUS_ENUM, SYSTEM_TABLE_NAMES } = require('#src/utility/hdbTerms');
 const {
@@ -55,9 +60,14 @@ const {
 	restoreStagedArchive,
 	stageArchive,
 } = require('#src/dataLayer/restoreArchive');
-const { acquireExtractionLock, extractionLockPath } = require('#src/dataLayer/archiveExtractionLock');
+const {
+	acquireExtractionLock,
+	extractionLockPath,
+	releaseExtractionOfExitedThread,
+} = require('#src/dataLayer/archiveExtractionLock');
 const {
 	mintStagingId,
+	stagingDirFor,
 	QUOTA_REPORT_LAG_MS,
 	readStagedRecord,
 	removeStagingArea,
@@ -68,10 +78,10 @@ const {
 const { resumeRestartRestore } = require('#src/dataLayer/restoreIntent');
 const { pinBackup, readBackupPins } = require('#src/dataLayer/backupRepository');
 const env = require('#src/utility/environment/environmentManager');
+const { CONFIG_PARAMS } = require('#src/utility/hdbTerms');
 const {
 	RESTORE_META_DIR,
 	acquireRestoreLock,
-	markRestoreDestructive,
 	releaseRestoreLock,
 	restoreMarkerPresent,
 	restoringMarkerPath,
@@ -84,12 +94,23 @@ const {
 	writeRestoreReceipt,
 } = require('#src/dataLayer/restoreReceipt');
 const { recoverRestoresAtStartup, resetStartupRecoveryForTesting } = require('#src/dataLayer/restorePublication');
+const { getDatabaseGeneration } = require('#src/resources/auditStore');
 const { DeferredJobCompletion } = require('#src/server/jobs/deferredJobCompletion');
-const { reconcileInterruptedJobs, settleAbandonedJob } = require('#src/server/jobs/jobOwnership');
+const {
+	JOB_OWNER_INSTANCE_ID,
+	forgetJobWorker,
+	markJobWorkerStarted,
+	reconcileInterruptedJobs,
+	recordJobStaging,
+	settleAbandonedJob,
+	takeJobWithdrawal,
+	withdrawUnstartedJob,
+} = require('#src/server/jobs/jobOwnership');
+const { startRequestedJob } = require('#src/server/jobs/jobRunner');
 const restoreChildRunnerModule = require('#js/dataLayer/restoreChildRunner');
 const archiveStagingModule = require('#js/dataLayer/archiveStaging');
 const { waitFor } = require('../waitFor.js');
-const { runRestoreChild } = restoreChildRunnerModule;
+const { restoreChildSlotLockPath, runRestoreChild } = restoreChildRunnerModule;
 
 const describeUnlessLmdb = process.env.HARPER_STORAGE_ENGINE === 'lmdb' ? describe.skip : describe;
 
@@ -214,16 +235,19 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 
 	/**
 	 * A database with an index and a file-backed blob, archived with get_backup, then changed so the live
-	 * state differs from the archive in every record.
+	 * state differs from the archive in every record. `flushed: false` archives it as a serving database
+	 * has it, with the records in its transaction logs alone.
 	 */
-	async function seededDatabase({ gzip = true } = {}) {
+	async function seededDatabase({ gzip = true, flushed = true } = {}) {
 		const name = `restore_archive_${process.pid}_${++sequence}`;
 		databases.push(name);
 		const Items = table(definition(name));
 		await putWithBlob(Items, 'a', 'archived', randomBytes(BLOB_BYTES));
 		await Items.put({ id: 'only-in-archive', label: 'archived' });
-		await Items.primaryStore.rootStore.flush();
-		await Items.indices.label.flush?.();
+		if (flushed) {
+			await Items.primaryStore.rootStore.flush();
+			await Items.indices.label.flush?.();
+		}
 		const archived = await snapshot(Items);
 		const archive = await archiveOf(Items, name, { gzip });
 		await putWithBlob(Items, 'a', 'live', randomBytes(BLOB_BYTES));
@@ -322,10 +346,43 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 		return gzipSync(Buffer.concat(chunks));
 	}
 
-	/** Moves an archive's time back past the quota report's lag, so a report stamped now measured it. */
+	/** The archive with a pax-named blob file added before README.md, and where that file's zeros end: a cut there reads as a trailer. */
+	async function withLongNamedEntry(archive) {
+		const marker = 'long-named entry';
+		const out = tarStream.pack();
+		const chunks = [];
+		out.on('data', (chunk) => chunks.push(chunk));
+		const packed = new Promise((resolve, reject) => {
+			out.on('end', resolve);
+			out.on('error', reject);
+		});
+		const body = Buffer.concat([Buffer.from(marker), Buffer.alloc(4096)]);
+		const entries = tarStream.extract();
+		entries.on('entry', (header, stream, next) => {
+			if (header.name === 'README.md') {
+				out.entry({ name: `blobs/0/${'n'.repeat(150)}`, size: body.length }, body, (error) => {
+					if (error) return next(error);
+					stream.pipe(out.entry(header, next));
+				});
+			} else stream.pipe(out.entry(header, next));
+		});
+		await new Promise((resolve, reject) => {
+			entries.on('finish', resolve);
+			entries.on('error', reject);
+			entries.end(archive);
+		});
+		out.finalize();
+		await packed;
+		const rewritten = Buffer.concat(chunks);
+		return { archive: rewritten, cut: rewritten.indexOf(marker) + Math.ceil(body.length / 512) * 512 };
+	}
+
+	/** Moves an archive's times back past the quota report's lag, so a report stamped now measured it. */
 	function predateReport(file) {
 		const record = JSON.parse(readFileSync(file, 'utf8'));
-		record.created_at = Date.now() - QUOTA_REPORT_LAG_MS - 1000;
+		const shift = record.created_at - (Date.now() - QUOTA_REPORT_LAG_MS - 1000);
+		record.created_at -= shift;
+		record.quota_written = record.quota_written?.map(([at, bytes]) => [at - shift, bytes]);
 		writeFileSync(file, JSON.stringify(record));
 	}
 
@@ -432,6 +489,130 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 			);
 		});
 
+		/** The committed receipt's evidence, read when the restore publishes, before settling removes the receipt. */
+		async function committedEvidence(fixture, run) {
+			const signalling = require('#js/utility/signalling');
+			const signalSchemaChange = signalling.signalSchemaChange;
+			let evidence;
+			const restoreSignalling = replaceExport(signalling, 'signalSchemaChange', (message) => {
+				if (message?.restorePhase === 'reload' && readRestoreReceipt(fixture.dir).receipt?.state === 'committed') {
+					evidence = receiptOf(fixture.dir).evidence;
+				}
+				return signalSchemaChange(message);
+			});
+			try {
+				return { outcome: await run(), evidence };
+			} finally {
+				restoreSignalling();
+			}
+		}
+
+		function assertInstalledParts(evidence, record) {
+			assert.deepStrictEqual(
+				evidence.installed_parts,
+				record.parts.map((part) => ({
+					kind: part.kind,
+					...(part.index === undefined ? {} : { index: part.index }),
+					ino: String(statSync(part.destination, { bigint: true }).ino),
+				}))
+			);
+			for (const [i, part] of record.parts.entries()) assert.strictEqual(evidence.installed_parts[i].ino, part.ino);
+		}
+
+		it('commits a receipt naming every part it found installed after the swap, as the staged proof recorded it', async function () {
+			const fixture = await seededDatabase({ flushed: false });
+			let record;
+			const restoreRunner = replaceExport(
+				restoreChildRunnerModule,
+				'runRestoreChild',
+				async (command, args, options) => {
+					if (command === 'apply-and-prove') record = partsOf(args.stagingDir).record;
+					return runRestoreChild(command, args, options);
+				}
+			);
+			let committed;
+			try {
+				committed = await committedEvidence(fixture, () => uploadAndRun(fixture.name, fixture.archive));
+			} finally {
+				restoreRunner();
+			}
+
+			assert.ok(
+				record.parts.some((part) => part.kind === 'blobs'),
+				'precondition: the archive carries a blob root'
+			);
+			assertInstalledParts(committed.evidence, record);
+			assert.deepStrictEqual(await snapshot(loadedItems(fixture.name)), fixture.archived);
+			assert.strictEqual(readRestoreReceipt(fixture.dir).kind, 'absent');
+		});
+
+		it('does not commit a swap that left a blob root on the previous generation, and resume finishes it', async function () {
+			const fixture = await seededDatabase({ flushed: false });
+			const injected = join(scratch, `${fixture.name}.skipped`);
+			const savedExecArgv = process.execArgv;
+			process.env.HARPER_SKIP_BLOB_ROOT_FILE = injected;
+			process.execArgv = [...savedExecArgv, '--require', require.resolve('./fixtures/skipBlobRootRestoreChild.cjs')];
+			try {
+				await assert.rejects(
+					uploadAndRun(fixture.name, fixture.archive),
+					(error) =>
+						error.phase === 'prove' && /did not install blob root 0/.test(error.cause?.message ?? error.message)
+				);
+			} finally {
+				process.execArgv = savedExecArgv;
+				delete process.env.HARPER_SKIP_BLOB_ROOT_FILE;
+			}
+			assert.ok(existsSync(injected), 'the child ran the swap that skips blob root 0');
+			const receipt = receiptOf(fixture.dir);
+			assert.notStrictEqual(receipt.state, 'committed');
+			assert.strictEqual(restoreMarkerPresent(fixture.dir), true);
+			assert.strictEqual(loadedItems(fixture.name), undefined, 'the half-swapped database stays blocked');
+			const { record, engine, blobs } = partsOf(receipt.staging_dir);
+			assert.strictEqual(String(statSync(engine.destination, { bigint: true }).ino), engine.ino);
+			assert.ok(existsSync(blobs[0].staged), 'blob root 0 is still staged');
+			assert.ok(!existsSync(blobs[0].previous), 'and its previous generation was never moved aside');
+
+			const { outcome, evidence } = await committedEvidence(fixture, () =>
+				requestRestore(fixture.name, { resume: true })
+			);
+
+			assert.strictEqual(outcome.result.blob_integrity, 'verified');
+			assertInstalledParts(evidence, record);
+			assert.deepStrictEqual(await snapshot(loadedItems(fixture.name)), fixture.archived);
+			assert.strictEqual(readRestoreReceipt(fixture.dir).kind, 'absent');
+			assert.deepStrictEqual(stagingLeft(fixture.name), []);
+		});
+
+		it('begins the restored generation after every write the replaced one took, which a resume position could name', async function () {
+			const fixture = await seededDatabase();
+			let staged;
+			let lateWrite;
+			const restoreRunner = replaceExport(
+				restoreChildRunnerModule,
+				'runRestoreChild',
+				async (command, args, options) => {
+					const result = await runRestoreChild(command, args, options);
+					if (command === 'prove-staged') {
+						staged = result.generation;
+						const Items = table(definition(fixture.name));
+						await Items.put({ id: 'after-stamp', label: 'live' });
+						// the audit log key, which a portable SSE position carries
+						lateWrite = (await Items.getHistoryOfRecord('after-stamp')).at(-1).localTime;
+					}
+					return result;
+				}
+			);
+			try {
+				await uploadAndRun(fixture.name, fixture.archive);
+			} finally {
+				restoreRunner();
+			}
+			assert.ok(lateWrite > staged.epoch, `precondition: the write's log key ${lateWrite} follows the staged stamp`);
+			const restored = getDatabaseGeneration(loadedItems(fixture.name).auditStore);
+			assert.strictEqual(restored.id, staged.id, 'the generation the staged proof stamped');
+			assert.ok(restored.epoch > lateWrite, `epoch ${restored.epoch} must follow the write at ${lateWrite}`);
+		});
+
 		it('restores into a database that does not exist yet', async function () {
 			const fixture = await seededDatabase();
 			const name = `${fixture.name}_new`;
@@ -455,6 +636,30 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 			const fixture = await seededDatabase({ gzip: false });
 			assert.notDeepStrictEqual(fixture.archive.subarray(0, 2), Buffer.from([0x1f, 0x8b]), 'precondition: not gzipped');
 			const outcome = await uploadAndRun(fixture.name, fixture.archive);
+			assert.strictEqual(outcome.result.blob_integrity, 'verified');
+			assert.deepStrictEqual(await snapshot(loadedItems(fixture.name)), fixture.archived);
+			assert.deepStrictEqual(stagingLeft(fixture.name), []);
+		});
+
+		it('restores a plain tar with long-named entries whole, and refuses it cut between two entries after zeros', async function () {
+			// unflushed: the archived records are in its transaction logs alone
+			const fixture = await seededDatabase({ gzip: false, flushed: false });
+			const Items = getDatabases()[fixture.name].Items;
+			const { archive, cut } = await withLongNamedEntry(fixture.archive);
+			const truncated = archive.subarray(0, cut);
+			assert.ok(
+				truncated.subarray(-1024).every((byte) => byte === 0),
+				'precondition: the cut archive ends in zeros'
+			);
+			await assert.rejects(uploadAndRun(fixture.name, truncated), (error) => {
+				assert.strictEqual(error.statusCode, 400);
+				assert.match(error.message, /end-of-archive marker/);
+				return true;
+			});
+			await refusedUploadRemoved(fixture.name);
+			assert.deepStrictEqual(await snapshot(Items), fixture.live);
+			assert.strictEqual(readRestoreReceipt(fixture.dir).kind, 'absent');
+			const outcome = await uploadAndRun(fixture.name, archive);
 			assert.strictEqual(outcome.result.blob_integrity, 'verified');
 			assert.deepStrictEqual(await snapshot(loadedItems(fixture.name)), fixture.archived);
 			assert.deepStrictEqual(stagingLeft(fixture.name), []);
@@ -534,8 +739,9 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 					restoredFrom: 'upload',
 				});
 
+			const bounded = { timeoutMs: 60000 };
 			const whole = await stage();
-			await runRestoreChild('prove-staged', { stagingDir: whole.stagingDir, databaseName: fixture.name });
+			await runRestoreChild('prove-staged', { stagingDir: whole.stagingDir, databaseName: fixture.name }, bounded);
 			const proven = readStagedRecord(whole.stagingDir);
 			assert.strictEqual(proven.state, 'proven');
 			assert.ok(proven.evidence.stores_read.includes('leftover_family'), JSON.stringify(proven.evidence.stores_read));
@@ -552,10 +758,13 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 			contents[8] ^= 0xff;
 			writeFileSync(familyTables[0], contents);
 			await assert.rejects(
-				runRestoreChild('prove-staged', { stagingDir: damaged.stagingDir, databaseName: fixture.name }),
+				runRestoreChild('prove-staged', { stagingDir: damaged.stagingDir, databaseName: fixture.name }, bounded),
 				// RocksDB itself may meet the damaged block first, when the proof's stamp flushes on close
 				/could not read its store 'leftover_family'|block checksum mismatch/
 			);
+			const slot = tryFileLock(restoreChildSlotLockPath());
+			if (slot) fileLockRelease(slot);
+			assert.ok(slot, 'the failed proof left no child holding the instance slot');
 			for (const area of stagingLeft(fixture.name)) rmSync(area, { recursive: true, force: true });
 		});
 
@@ -653,7 +862,10 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 			payload.requestContentLength = 2 ** 60;
 			await assert.rejects(
 				restoreBackupFromUpload({ ...SU, database: fixture.name, payload }, () => assert.fail('nothing is queued')),
-				(error) => error.statusCode === 507 && /more than the \d+ this restore may use/.test(error.message)
+				(error) =>
+					error.statusCode === 507 &&
+					/more than the \d+ this restore may use/.test(error.message) &&
+					/includes the tar and upload framing/.test(error.message)
 			);
 			assert.strictEqual(payload.readableDidRead, false, 'not a byte of it was read');
 			await refusedUploadRemoved(fixture.name);
@@ -789,6 +1001,57 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 			} finally {
 				rmSync(quotaReport, { force: true });
 				rmSync(charge, { force: true });
+				for (const area of stagingLeft(fixture.name)) rmSync(area, { recursive: true, force: true });
+			}
+		});
+
+		it('bounds a blob root inside the quota root by the quota when the database directory outside it shares its device', async function () {
+			const fixture = await seededDatabase({ flushed: false });
+			const rootPath = env.get('rootPath');
+			const outside = mkdtempSync(join(dirname(rootPath), 'harper.unit-test.outside-root-'));
+			const quotaReport = join(rootPath, 'quota-status.json');
+			const stage = () =>
+				stageArchive(Readable.from([fixture.archive]), {
+					databaseName: fixture.name,
+					databaseDir: join(outside, fixture.name),
+					blobRoots: getBlobPathsForDatabaseName(fixture.name),
+					acceptIncompatible: false,
+					restoredFrom: 'upload',
+				});
+			const clear = (staged) => removeStagingArea(stagedAreas(staged.record));
+			try {
+				const first = await stage();
+				await clear(first);
+				const { quota_bytes, payload_bytes } = first.record.archive;
+				assert.strictEqual(
+					statSync(first.record.parts[0].staged, { throwIfNoEntry: false }),
+					undefined,
+					'precondition: removed'
+				);
+				assert.strictEqual(
+					statSync(outside).dev,
+					statSync(getBlobPathsForDatabaseName(fixture.name)[0]).dev,
+					'precondition: one device'
+				);
+				const quotaBytes = 64 * 1024 ** 3;
+				const report = (room) =>
+					writeFileSync(
+						quotaReport,
+						JSON.stringify({
+							usedBytes: quotaBytes - Math.floor(quotaBytes * 0.05) - room,
+							quotaBytes,
+							updatedAt: Date.now(),
+						})
+					);
+				// the device has room for the whole archive; the quota has room for less than its blobs
+				report(Math.floor(quota_bytes / 2));
+				await assert.rejects(stage(), (error) => error.statusCode === 507);
+				// room for the blobs alone admits it: the engine part outside the root takes nothing from the quota
+				report(quota_bytes + Math.floor((payload_bytes - quota_bytes) / 2));
+				await clear(await stage());
+			} finally {
+				rmSync(quotaReport, { force: true });
+				rmSync(outside, { recursive: true, force: true });
 				for (const area of stagingLeft(fixture.name)) rmSync(area, { recursive: true, force: true });
 			}
 		});
@@ -975,6 +1238,227 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 			}
 		});
 
+		describe('what a quota report could not have seen (harper#5605)', function () {
+			let fixture, quotaReport, report;
+			const stage = (input = fixture.archive) =>
+				stageArchive(Readable.from(Buffer.isBuffer(input) ? [input] : input), {
+					databaseName: fixture.name,
+					databaseDir: fixture.dir,
+					blobRoots: getBlobPathsForDatabaseName(fixture.name),
+					acceptIncompatible: false,
+					restoredFrom: 'upload',
+				});
+			/** Room for one extraction and a half under the quota, by a report stamped at `updatedAt`. */
+			async function roomForOneAndAHalf() {
+				fixture = await seededDatabase({ gzip: false, flushed: false });
+				const staged = await stage();
+				await removeStagingArea(stagedAreas(staged.record));
+				const payload = staged.record.archive.payload_bytes;
+				assert.strictEqual(staged.record.archive.quota_bytes, payload, 'precondition: all of it under the root');
+				quotaReport = join(env.get('rootPath'), 'quota-status.json');
+				const quotaBytes = 64 * 1024 ** 3;
+				const usedBytes = quotaBytes - Math.floor(quotaBytes * 0.05) - Math.floor(payload * 1.5);
+				report = (updatedAt, fields = {}) =>
+					writeFileSync(quotaReport, JSON.stringify({ usedBytes, quotaBytes, updatedAt, ...fields }));
+				return payload;
+			}
+			async function admitted() {
+				const staged = await stage();
+				await removeStagingArea(stagedAreas(staged.record));
+			}
+			afterEach(function () {
+				if (quotaReport) rmSync(quotaReport, { force: true });
+				if (fixture) for (const area of stagingLeft(fixture.name)) rmSync(area, { recursive: true, force: true });
+			});
+
+			it('samples, while it extracts, the bytes under the quota root whose writes have completed', async function () {
+				fixture = await seededDatabase({ gzip: false, flushed: false });
+				const half = Math.floor(fixture.archive.length / 2);
+				const metaDir = join(fixture.dir, '..', RESTORE_META_DIR);
+				const onDisk = (path) => {
+					const stats = statSync(path);
+					if (!stats.isDirectory()) return stats.size;
+					let bytes = 0;
+					for (const entry of readdirSync(path)) bytes += onDisk(join(path, entry));
+					return bytes;
+				};
+				const before = existsSync(metaDir) ? onDisk(metaDir) : 0;
+				async function* paused() {
+					yield fixture.archive.subarray(0, half);
+					// once part of the archive is written, long enough for two of the samples taken once a second
+					await waitFor(() => existsSync(metaDir) && onDisk(metaDir) > before, { timeout: 10000 });
+					await delay(2500);
+					yield fixture.archive.subarray(half);
+				}
+				const { record } = await stage(paused());
+				const samples = record.quota_written;
+				assert.ok(Array.isArray(samples) && samples.length > 0, JSON.stringify(record));
+				for (let i = 1; i < samples.length; i++) {
+					assert.ok(samples[i][0] >= samples[i - 1][0] && samples[i][1] > samples[i - 1][1], JSON.stringify(samples));
+				}
+				assert.ok(
+					samples.some(([at, bytes]) => at < record.created_at && bytes > 0 && bytes < record.archive.quota_bytes),
+					`a sample taken in the pause: ${JSON.stringify(samples)} of ${record.archive.quota_bytes}`
+				);
+				// and one when it stops, so the last second of writes is not left out
+				assert.strictEqual(samples.at(-1)[1], record.archive.quota_bytes);
+			});
+
+			it('charges an archive a report measured partway through only for what it wrote after', async function () {
+				const quotaBytes = await roomForOneAndAHalf();
+				const { stagingDir } = await stage();
+				const file = join(stagingDir, 'staged.json');
+				const sampled = (samples) => {
+					const record = JSON.parse(readFileSync(file, 'utf8'));
+					writeFileSync(file, JSON.stringify({ ...record, quota_written: samples, created_at: Date.now() }));
+				};
+				// measured QUOTA_REPORT_LAG_MS ago at the earliest, before the archive was finished
+				report(Date.now());
+				sampled([]);
+				await assert.rejects(stage(), (error) => error.statusCode === 507);
+				// all but 1000 bytes were written before the report measured
+				report(Date.now());
+				sampled([
+					[Date.now() - QUOTA_REPORT_LAG_MS - 60000, 10],
+					[Date.now() - QUOTA_REPORT_LAG_MS - 1000, quotaBytes - 1000],
+				]);
+				await admitted();
+				// a sample taken after the measurement says nothing about what it counted
+				sampled([[Date.now() - QUOTA_REPORT_LAG_MS + 30000, quotaBytes - 1000]]);
+				await assert.rejects(stage(), (error) => error.statusCode === 507);
+				// unless host-manager says it measured later than its lag allows for
+				report(Date.now(), { measuredAt: Date.now() - 10000 });
+				sampled([[Date.now() - 20000, quotaBytes - 1000]]);
+				await admitted();
+				// or earlier: then a sample taken since is not credited, though it is older than the lag allows for
+				report(Date.now(), { measuredAt: Date.now() - QUOTA_REPORT_LAG_MS - 60000 });
+				sampled([[Date.now() - QUOTA_REPORT_LAG_MS - 30000, quotaBytes - 1000]]);
+				await assert.rejects(stage(), (error) => error.statusCode === 507);
+				report(Date.now());
+				// a measurement time it cannot use takes nothing off, and the report still bounds the restore
+				report(Date.now(), { measuredAt: Date.now() - 6 * 60000 });
+				sampled([[Date.now() - 7 * 60000, quotaBytes - 1000]]);
+				await assert.rejects(stage(), (error) => error.statusCode === 507);
+				report(Date.now(), { measuredAt: 'earlier' });
+				await assert.rejects(stage(), (error) => error.statusCode === 507);
+				// an unset one is as absent
+				report(Date.now(), { measuredAt: null });
+				sampled([[Date.now() - QUOTA_REPORT_LAG_MS - 1000, quotaBytes - 1000]]);
+				await admitted();
+				report(Date.now());
+				// nor does one that is not a sample
+				sampled([[Date.now() - QUOTA_REPORT_LAG_MS - 1000, 'all of it']]);
+				await assert.rejects(stage(), (error) => error.statusCode === 507);
+				// nor samples out of order, as a clock stepping back leaves them
+				sampled([
+					[Date.now() - QUOTA_REPORT_LAG_MS + 30000, 10],
+					[Date.now() - QUOTA_REPORT_LAG_MS - 1000, quotaBytes - 1000],
+				]);
+				await assert.rejects(stage(), (error) => error.statusCode === 507);
+				// nor bytes that fall, though they fall after the measurement
+				sampled([
+					[Date.now() - QUOTA_REPORT_LAG_MS - 1000, quotaBytes - 1000],
+					[Date.now() - QUOTA_REPORT_LAG_MS + 30000, quotaBytes - 500],
+					[Date.now() - QUOTA_REPORT_LAG_MS + 40000, quotaBytes - 800],
+				]);
+				await assert.rejects(stage(), (error) => error.statusCode === 507);
+				// nor is an archive finished before the measurement if a sample is later than its own time: a
+				// clock stepped back under it, and it is charged whole
+				report(Date.now(), { measuredAt: Date.now() - 10000 });
+				sampled([[Date.now() - 5000, quotaBytes - 1000]]);
+				const stepped = JSON.parse(readFileSync(file, 'utf8'));
+				writeFileSync(file, JSON.stringify({ ...stepped, created_at: Date.now() - 20000 }));
+				await assert.rejects(stage(), (error) => error.statusCode === 507);
+				writeFileSync(file, JSON.stringify({ ...stepped, created_at: Date.now() - 20000, quota_written: [] }));
+				await admitted();
+				report(Date.now());
+				// and a record with no time of its own is charged as if written since
+				sampled([]);
+				const timeless = JSON.parse(readFileSync(file, 'utf8'));
+				writeFileSync(file, JSON.stringify({ ...timeless, created_at: null }));
+				await assert.rejects(stage(), (error) => error.statusCode === 507);
+				// a charge an installed archive keeps is judged by the same samples
+				report(Date.now());
+				sampled([[Date.now() - QUOTA_REPORT_LAG_MS - 1000, quotaBytes - 1000]]);
+				const charge = join(stagingDir, '..', '..', `${basename(stagingDir)}.charge`);
+				renameSync(file, charge);
+				try {
+					await admitted();
+					const record = JSON.parse(readFileSync(charge, 'utf8'));
+					writeFileSync(charge, JSON.stringify({ ...record, quota_written: [] }));
+					await assert.rejects(stage(), (error) => error.statusCode === 507);
+				} finally {
+					rmSync(charge, { force: true });
+				}
+			});
+
+			it('keeps an installed archive’s charge while the quota report on disk is not one it can trust', async function () {
+				await roomForOneAndAHalf();
+				const name = `${fixture.name}_installed`;
+				databases.push(name);
+				const metaDir = join(fixture.dir, '..', RESTORE_META_DIR);
+				const charges = () => readdirSync(metaDir).filter((entry) => entry.endsWith('.charge'));
+				const earlier = charges();
+				const kept = () => charges().filter((entry) => !earlier.includes(entry)).length;
+				try {
+					// stamped in the future, so it says nothing about when usage was measured
+					report(Date.now() + 10 * 60000);
+					await uploadAndRun(name, fixture.archive);
+					assert.strictEqual(kept(), 1);
+					// one that cannot be read says nothing either
+					writeFileSync(quotaReport, '{"usedBytes":');
+					await uploadAndRun(name, fixture.archive);
+					assert.strictEqual(kept(), 2);
+					// a fresh report that measured before the installs does not count them
+					report(Date.now());
+					await assert.rejects(stage(), (error) => error.statusCode === 507);
+				} finally {
+					for (const entry of charges()) if (!earlier.includes(entry)) rmSync(join(metaDir, entry), { force: true });
+				}
+			});
+
+			it('charges an area left without its record for the files written since the report, until it is removed', async function () {
+				await roomForOneAndAHalf();
+				const { stagingDir, record } = await stage();
+				const areas = stagedAreas(record);
+				// as a removal that took the record and then failed
+				rmSync(join(stagingDir, 'staged.json'));
+				report(Date.now() - 1000);
+				await assert.rejects(stage(), (error) => error.statusCode === 507);
+				// a report that measured well after the files were last written counted them
+				const measuredAt = Date.now() - 1000 - QUOTA_REPORT_LAG_MS;
+				const before = new Date(measuredAt - 5 * 60000);
+				for (const area of areas) for (const path of filesUnder(area, () => true)) utimesSync(path, before, before);
+				await admitted();
+				// one file written since is charged again, and alone
+				const [newest] = filesUnder(areas[0], () => true);
+				writeFileSync(newest, randomBytes(record.archive.payload_bytes));
+				await assert.rejects(stage(), (error) => error.statusCode === 507);
+				// as is one written just before the measurement, whose blocks may have been allocated after it
+				const justBefore = new Date(measuredAt - 5000);
+				utimesSync(newest, justBefore, justBefore);
+				await assert.rejects(stage(), (error) => error.statusCode === 507);
+				// nor is a directory of it that cannot be read an empty one
+				if (process.platform !== 'win32' && process.getuid() !== 0) {
+					utimesSync(newest, before, before);
+					await admitted();
+					const engine = record.parts[0].staged;
+					require('node:fs').chmodSync(engine, 0o000);
+					try {
+						await assert.rejects(stage(), (error) => error.statusCode === 503 && error.message.includes(engine));
+					} finally {
+						require('node:fs').chmodSync(engine, 0o700);
+					}
+				}
+				// nor is a record that cannot be parsed one that charges nothing
+				writeFileSync(join(stagingDir, 'staged.json'), '{"archive":');
+				utimesSync(newest, new Date(), new Date());
+				await assert.rejects(stage(), (error) => error.statusCode === 507);
+				for (const area of areas) rmSync(area, { recursive: true, force: true });
+				await admitted();
+			});
+		});
+
 		it('refuses a second upload while one is being extracted, before reading it', async function () {
 			const fixture = await seededDatabase();
 			const release = await acquireExtractionLock(mintStagingId(), []);
@@ -991,6 +1475,290 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 		});
 	});
 
+	describe('who owns what an upload extracted (harper#4438)', function () {
+		/** A job row this process owns, as `addJob` writes one; removed again by the returned function. */
+		async function ownedJob(fields) {
+			const id = randomUUID();
+			await jobTable().put({
+				id,
+				type: 'restore_backup',
+				status: JOB_STATUS_ENUM.IN_PROGRESS,
+				owner_instance: JOB_OWNER_INSTANCE_ID,
+				owner_pid: process.pid,
+				created_datetime: Date.now(),
+				...fields,
+			});
+			return { id, remove: () => jobTable().delete(id) };
+		}
+
+		function stage(fixture, options = {}) {
+			return stageArchive(Readable.from([fixture.archive]), {
+				databaseName: fixture.name,
+				databaseDir: fixture.dir,
+				blobRoots: getBlobPathsForDatabaseName(fixture.name),
+				acceptIncompatible: false,
+				allowEngineOnly: true,
+				restoredFrom: 'upload',
+				...options,
+			});
+		}
+
+		it('queues the job before releasing the extraction lock, so no instant leaves the area without an owner', async function () {
+			// unflushed: the archive's records are in its transaction logs alone, so the restore must replay them
+			const fixture = await engineOnlyDatabase();
+			const jobId = await seedJob();
+			let queued;
+			await restoreBackupFromUpload(
+				{
+					...SU,
+					operation: 'restore_backup',
+					database: fixture.name,
+					allow_engine_only: true,
+					payload: Readable.from([fixture.archive]),
+				},
+				async (json) => {
+					const lock = JSON.parse(readFileSync(extractionLockPath(), 'utf8'));
+					assert.strictEqual(lock.staging_id, json.staging_id, 'the extraction lock is still held');
+					await validateRestoreBackup(json);
+					queued = json;
+					return { message: `Starting job with id ${jobId}`, job_id: jobId };
+				}
+			);
+			assert.strictEqual(existsSync(extractionLockPath()), false, 'released once the job is queued');
+			const result = await asJob(jobId, () => restoreBackup(queued));
+			assert.strictEqual(result.restored_from, 'upload');
+			assert.deepStrictEqual(await snapshot(loadedItems(fixture.name)), fixture.archived);
+			assert.deepStrictEqual(stagingLeft(fixture.name), []);
+		});
+
+		it('refuses an archive while a restore of the database is queued or running, before reading it', async function () {
+			const fixture = await engineOnlyDatabase();
+			const { record } = await stage(fixture);
+			// named by another name of the same directory: its area is what identifies the database
+			const running = await ownedJob({
+				request: { operation: 'restore_backup', schema: `${fixture.name}_alias`, staging_id: record.staging_id },
+			});
+			try {
+				const payload = Readable.from([fixture.archive]);
+				await assert.rejects(
+					restoreBackupFromUpload({ ...SU, database: fixture.name, payload }, () => assert.fail('nothing is queued')),
+					(error) =>
+						error.statusCode === 409 && error.message.includes(`already queued or running as job ${running.id}`)
+				);
+				assert.strictEqual(payload.readableDidRead, false, 'not a byte of it was read');
+				await waitFor(
+					() =>
+						!existsSync(extractionLockPath()) &&
+						stagingLeft(fixture.name).every((area) => basename(area) === record.staging_id),
+					{ timeout: 30000, message: () => `left: ${JSON.stringify(stagingLeft(fixture.name))}` }
+				);
+			} finally {
+				await running.remove();
+				await removeStagingArea(stagedAreas(record));
+			}
+		});
+
+		it('refuses an archive under the extraction lock when a receipt appeared after the request was admitted', async function () {
+			const fixture = await engineOnlyDatabase();
+			const lock = acquireRestoreLock(fixture.dir);
+			try {
+				writeRestoreReceipt(
+					lock,
+					newRestoreReceipt({
+						route: 'online',
+						state: 'applying',
+						database: fixture.name,
+						database_path: fixture.dir,
+						source_database: fixture.name,
+						backup_dir: backupDirForDatabase(fixture.name),
+						source_kind: 'staged_tree',
+						staging_dir: stagingDirFor(fixture.dir, mintStagingId()),
+						job_id: randomUUID(),
+						options: { accept_unverified_blobs: false, accept_incompatible_backup: false },
+					})
+				);
+			} finally {
+				releaseRestoreLock(lock);
+			}
+			try {
+				const payload = Readable.from([fixture.archive]);
+				await assert.rejects(
+					stageArchive(payload, {
+						databaseName: fixture.name,
+						databaseDir: fixture.dir,
+						blobRoots: getBlobPathsForDatabaseName(fixture.name),
+						acceptIncompatible: false,
+						allowEngineOnly: true,
+						restoredFrom: 'upload',
+						online: { onRestart: false },
+					}),
+					(error) => error.statusCode === 409 && /interrupted restore from an archive/.test(error.message)
+				);
+				assert.strictEqual(payload.readableDidRead, false, 'not a byte of it was read');
+			} finally {
+				rmSync(restoreReceiptPath(fixture.dir), { force: true });
+			}
+		});
+
+		it('admits an archive past a restore that stages none yet, waits on a restart, is of another database or process, or is its own job', async function () {
+			const fixture = await engineOnlyDatabase();
+			// an area that exists, so each row is admitted past by its own filter
+			const existing = await stage(fixture);
+			const other = await engineOnlyDatabase();
+			const elsewhere = await stage(other);
+			const staged = (fields = {}) => ({
+				operation: 'restore_backup',
+				database: fixture.name,
+				staging_id: existing.record.staging_id,
+				...fields,
+			});
+			const rows = [
+				// a managed backup's restore, and a pull that has not staged its archive
+				await ownedJob({ request: { operation: 'restore_backup', database: fixture.name } }),
+				await ownedJob({ request: { operation: 'restore_backup', database: fixture.name, archive_source: {} } }),
+				await ownedJob({ deferred_to: 'restart', request: staged() }),
+				await ownedJob({ request: staged({ database: other.name, staging_id: elsewhere.record.staging_id }) }),
+				await ownedJob({ owner_instance: 'an-earlier-process', request: staged() }),
+				// its area is gone, as when settling it failed after the area was removed
+				await ownedJob({ request: staged({ staging_id: mintStagingId() }) }),
+			];
+			const own = await ownedJob({
+				staging_id: existing.record.staging_id,
+				request: staged({ staging_id: undefined }),
+			});
+			try {
+				const { record } = await asJob(own.id, () => stage(fixture, { online: { onRestart: false } }));
+				await removeStagingArea(stagedAreas(record));
+			} finally {
+				for (const row of [...rows, own]) await row.remove();
+				await removeStagingArea(stagedAreas(existing.record));
+				await removeStagingArea(stagedAreas(elsewhere.record));
+			}
+		});
+
+		it("fails a pull's hand-off when no row of its job can name the area", async function () {
+			await assert.rejects(recordJobStaging(mintStagingId()), /Could not record the archive staged/);
+			await assert.rejects(
+				asJob(randomUUID(), () => recordJobStaging(mintStagingId())),
+				/Could not record the archive staged/
+			);
+		});
+
+		it('settles a job its exited thread queued but never started, and removes what it staged', async function () {
+			const fixture = await engineOnlyDatabase();
+			const { record } = await stage(fixture);
+			const areas = stagedAreas(record);
+			const exitedThread = 900000 + sequence;
+			const job = await ownedJob({
+				request: { operation: 'restore_backup', database: fixture.name, staging_id: record.staging_id },
+			});
+			const abandonLock = () =>
+				writeFileSync(
+					extractionLockPath(),
+					JSON.stringify({
+						incarnation: JOB_OWNER_INSTANCE_ID,
+						thread_id: exitedThread,
+						pid: process.pid,
+						staging_id: record.staging_id,
+						areas,
+					})
+				);
+			try {
+				// started: its job holds the area
+				markJobWorkerStarted(job.id);
+				abandonLock();
+				await releaseExtractionOfExitedThread(exitedThread);
+				assert.strictEqual(existsSync(extractionLockPath()), false);
+				for (const area of areas) assert.ok(existsSync(area), `${area} is left to the job`);
+				assert.strictEqual((await jobTable().get(job.id)).status, JOB_STATUS_ENUM.IN_PROGRESS);
+
+				// deferred: its worker ran, armed a restart restore and exited
+				forgetJobWorker(job.id);
+				const row = await jobTable().get(job.id);
+				await jobTable().put({ ...row, deferred_to: 'restart' });
+				abandonLock();
+				await releaseExtractionOfExitedThread(exitedThread);
+				for (const area of areas) assert.ok(existsSync(area), `${area} is left to the restart restore`);
+				assert.strictEqual((await jobTable().get(job.id)).status, JOB_STATUS_ENUM.IN_PROGRESS);
+				assert.strictEqual(takeJobWithdrawal(job.id), false, 'it was not withdrawn');
+				await jobTable().put({ ...row, deferred_to: null });
+
+				// never started: nothing will run it
+				forgetJobWorker(job.id);
+				abandonLock();
+				await releaseExtractionOfExitedThread(exitedThread);
+				assert.strictEqual(existsSync(extractionLockPath()), false);
+				for (const area of areas) assert.strictEqual(existsSync(area), false, `${area} is removed`);
+				const settled = await jobTable().get(job.id);
+				assert.strictEqual(settled.status, JOB_STATUS_ENUM.ERROR);
+				assert.match(settled.message, /exited before starting it/);
+				// a start it asked for that arrives now is dropped
+				await startRequestedJob(job.id);
+				assert.strictEqual(withdrawUnstartedJob(job.id), true, 'no worker was started for it');
+				takeJobWithdrawal(job.id);
+			} finally {
+				forgetJobWorker(job.id);
+				await job.remove();
+				for (const area of stagingLeft(fixture.name)) rmSync(area, { recursive: true, force: true });
+			}
+		});
+
+		it('removes what a restore job staged when its worker dies before the claim, unless a receipt names it', async function () {
+			const fixture = await engineOnlyDatabase();
+			const upload = await stage(fixture);
+			const pull = await stage(fixture);
+			const named = await stage(fixture);
+			const uploadJob = await ownedJob({
+				request: { operation: 'restore_backup', database: fixture.name, staging_id: upload.record.staging_id },
+			});
+			// a pull's row names what its job staged, as the job records it
+			const pullJob = await ownedJob({
+				request: { operation: 'restore_backup', database: fixture.name, archive_source: { type: 'url' } },
+			});
+			await asJob(pullJob.id, () => recordJobStaging(pull.record.staging_id));
+			const namedJob = await ownedJob({
+				request: { operation: 'restore_backup', database: fixture.name, staging_id: named.record.staging_id },
+			});
+			// a restore that recorded its own failure before claiming what it staged
+			const failed = await stage(fixture);
+			const failedJob = await ownedJob({
+				status: JOB_STATUS_ENUM.ERROR,
+				request: { operation: 'restore_backup', database: fixture.name, staging_id: failed.record.staging_id },
+			});
+			try {
+				const lock = acquireRestoreLock(fixture.dir);
+				try {
+					writeRestoreReceipt(
+						lock,
+						newRestoreReceipt({
+							route: 'online',
+							state: 'applying',
+							database: fixture.name,
+							database_path: fixture.dir,
+							source_database: fixture.name,
+							backup_dir: backupDirForDatabase(fixture.name),
+							source_kind: 'staged_tree',
+							staging_dir: named.stagingDir,
+							job_id: namedJob.id,
+							options: { accept_unverified_blobs: false, accept_incompatible_backup: false },
+						})
+					);
+				} finally {
+					releaseRestoreLock(lock);
+				}
+				for (const job of [uploadJob, pullJob, namedJob]) assert.strictEqual(await settleAbandonedJob(job.id), true);
+				assert.strictEqual(await settleAbandonedJob(failedJob.id), false, 'its row is already settled');
+				for (const area of [...stagedAreas(upload.record), ...stagedAreas(pull.record), ...stagedAreas(failed.record)])
+					assert.strictEqual(existsSync(area), false, `${area} is removed`);
+				for (const area of stagedAreas(named.record)) assert.ok(existsSync(area), `${area} is kept for its receipt`);
+			} finally {
+				rmSync(restoreReceiptPath(fixture.dir), { force: true });
+				for (const job of [uploadJob, pullJob, namedJob, failedJob]) await job.remove();
+				for (const area of stagingLeft(fixture.name)) rmSync(area, { recursive: true, force: true });
+			}
+		});
+	});
+
 	describe('an archive made with exclude_blobs', function () {
 		it('is refused at its manifest without allow_engine_only, naming the option, and changes nothing', async function () {
 			const fixture = await engineOnlyDatabase();
@@ -1001,6 +1769,35 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 			await refusedUploadRemoved(fixture.name);
 			assert.deepStrictEqual(await snapshot(getDatabases()[fixture.name].Items), fixture.live);
 			assert.strictEqual(readRestoreReceipt(fixture.dir).kind, 'absent');
+		});
+
+		it('from a database with more blob paths than this instance is refused at its manifest, and changes nothing', async function () {
+			const configured = env.get(CONFIG_PARAMS.STORAGE_BLOBPATHS);
+			const fixture = await engineOnlyDatabase();
+			const Items = getDatabases()[fixture.name].Items;
+			let archive;
+			// only the manifest reads configuration here: the open database keeps the blob roots it resolved
+			env.setProperty(CONFIG_PARAMS.STORAGE_BLOBPATHS, [
+				join(fixture.dir, 'blob-path-0'),
+				join(fixture.dir, 'blob-path-1'),
+			]);
+			try {
+				archive = await archiveOf(Items, fixture.name, { excludeBlobs: true });
+			} finally {
+				env.setProperty(CONFIG_PARAMS.STORAGE_BLOBPATHS, configured);
+			}
+			const blobsBefore = blobFilesOf(fixture.name);
+			await assert.rejects(
+				uploadAndRun(fixture.name, archive, { allow_engine_only: true }),
+				(error) =>
+					error.statusCode === 400 &&
+					/was made from a database with 2 blob root\(s\), but this instance has 1 blob path/.test(error.message)
+			);
+			await refusedUploadRemoved(fixture.name);
+			assert.deepStrictEqual(await snapshot(getDatabases()[fixture.name].Items), fixture.live);
+			assert.deepStrictEqual(blobFilesOf(fixture.name), blobsBefore);
+			assert.strictEqual(readRestoreReceipt(fixture.dir).kind, 'absent');
+			assert.strictEqual(restoreMarkerPresent(fixture.dir), false);
 		});
 
 		it('with allow_engine_only, installs the engine files alone and keeps the blob files already here', async function () {
@@ -1341,6 +2138,7 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 		}
 
 		it('keeps its record and staging when a resume stops before replacing anything, so it can be resumed again', async function () {
+			if (process.platform === 'win32' || process.getuid?.() === 0) this.skip();
 			const fixture = await seededDatabase();
 			const jobId = await claimThenDie(fixture);
 			assert.strictEqual(restoreMarkerPresent(fixture.dir), false);
@@ -1354,33 +2152,71 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 				job.message
 			);
 
-			const restoreRunner = replaceExport(
-				restoreChildRunnerModule,
-				'runRestoreChild',
-				async (command, args, options) => {
-					if (command !== 'apply-and-prove') return runRestoreChild(command, args, options);
-					// the marker reaches the disk and its flush fails, so destruction is never announced
-					markRestoreDestructive({ dbPath: fixture.dir });
-					throw new Error('refused before the purge');
-				}
-			);
+			const markerDir = dirname(restoringMarkerPath(fixture.dir));
+			const mode = statSync(markerDir).mode & 0o777;
+			const [blobRoot] = getBlobPathsForDatabaseName(fixture.name);
+			const engine = statSync(fixture.dir).ino;
+			const blobs = statSync(blobRoot).ino;
+			const preload = require.resolve('./fixtures/unflushableMarkerRestoreChild.cjs');
+			const channel = require('node:diagnostics_channel');
+			let markerLanded = false;
+			let hookError;
+			// readable again once the child that announced the purge is gone, before the runner hears of it: only
+			// the marker's flush fails
+			const hooks = new Map();
+			const onChild = ({ process: child }) => {
+				let announced = false;
+				const sawPurge = (message) => (announced ||= message?.type === 'destroying');
+				const hook = () => {
+					if (!announced) return;
+					try {
+						require('node:fs').chmodSync(markerDir, mode);
+						markerLanded ||= restoreMarkerPresent(fixture.dir);
+					} catch (error) {
+						hookError ??= error;
+					}
+				};
+				hooks.set(child, [sawPurge, hook]);
+				child.on('message', sawPurge);
+				child.once('exit', hook);
+			};
+			const savedExecArgv = process.execArgv;
+			const refusal = 'Could not mark the target before apply-and-prove destroyed it';
 			try {
-				await assert.rejects(
-					requestRestore(fixture.name, { resume: true }),
-					(error) =>
-						error.statusCode === 500 &&
-						error.message.endsWith(
-							'resume=true tries again, and the next Harper startup withdraws it): refused before the purge'
-						)
-				);
+				channel.subscribe('child_process', onChild);
+				process.execArgv = [...savedExecArgv, '--require', preload];
+				process.env.HARPER_UNFLUSHABLE_MARKER_DIR = markerDir;
+				await assert.rejects(requestRestore(fixture.name, { resume: true }), (error) => {
+					assert.strictEqual(error.statusCode, 500);
+					assert.ok(
+						error.message.endsWith(`resume=true tries again, and the next Harper startup withdraws it): ${refusal}`),
+						error.message
+					);
+					let flush = error;
+					while (flush && !(flush.code === 'EACCES' && flush.syscall === 'open' && flush.path === markerDir))
+						flush = flush.cause;
+					assert.ok(flush, 'opening the marker directory to flush it failed');
+					return true;
+				});
 			} finally {
-				restoreRunner();
+				channel.unsubscribe('child_process', onChild);
+				for (const [child, [sawPurge, hook]] of hooks) {
+					child.removeListener('message', sawPurge);
+					child.removeListener('exit', hook);
+				}
+				process.execArgv = savedExecArgv;
+				delete process.env.HARPER_UNFLUSHABLE_MARKER_DIR;
+				require('node:fs').chmodSync(markerDir, mode);
 			}
+			if (hookError) throw hookError;
+			assert.strictEqual(markerLanded, true, 'the marker was in place when the child was killed');
+			assert.strictEqual(statSync(fixture.dir).ino, engine, 'the database directory was not moved aside');
+			assert.strictEqual(statSync(blobRoot).ino, blobs);
 
 			const kept = receiptOf(fixture.dir);
 			assert.deepStrictEqual(
 				{ state: kept.state, attempts: kept.attempts, last_error: kept.last_error },
-				{ state: 'applying', attempts: 2, last_error: 'refused before the purge' }
+				{ state: 'applying', attempts: 2, last_error: refusal }
 			);
 			assert.strictEqual(restoreMarkerPresent(fixture.dir), false);
 			assert.notDeepStrictEqual(stagingLeft(fixture.name), [], 'the record keeps its staging');
@@ -1614,7 +2450,6 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 			const { jobId } = await requestRestoreOnRestart(fixture, { retain_previous: false });
 			const staged = stagingLeft(fixture.name);
 			const moved = join(scratch, `${fixture.name}-moved-root`);
-			const { CONFIG_PARAMS } = require('#src/utility/hdbTerms');
 			const configured = env.get(CONFIG_PARAMS.DATABASES);
 			env.setProperty(CONFIG_PARAMS.DATABASES, { ...configured, [fixture.name]: { path: moved } });
 			try {
@@ -1684,6 +2519,46 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 			await boot(fixture.name);
 			assert.strictEqual(readRestoreReceipt(fixture.dir).kind, 'absent');
 			assert.deepStrictEqual(await snapshot(loadedItems(fixture.name)), fixture.archived);
+		});
+
+		it('stops at startup before its rollback copy when a blob root became a dangling link, and resumes once it is removed', async function () {
+			const fixture = await seededDatabase({ flushed: false });
+			const { jobId } = await requestRestoreOnRestart(fixture);
+			const staged = stagingLeft(fixture.name);
+			const [blobRoot] = getBlobPathsForDatabaseName(fixture.name);
+			const target = join(scratch, `${fixture.name}-lost-volume`);
+			rmSync(blobRoot, { recursive: true });
+			symlinkSync(target, blobRoot, 'junction');
+			const engine = statSync(fixture.dir).ino;
+			try {
+				await boot(fixture.name);
+				const receipt = receiptOf(fixture.dir);
+				assert.strictEqual(receipt.state, 'terminal');
+				assert.ok(
+					receipt.last_error.includes(`${blobRoot} is a symbolic link to `) &&
+						receipt.last_error.includes(JSON.stringify(target)) &&
+						receipt.last_error.includes('which does not exist') &&
+						receipt.last_error.includes('then retry. This attempt replaced nothing'),
+					receipt.last_error
+				);
+				assert.strictEqual(
+					receipt.pre_restore_backup_id,
+					undefined,
+					'no rollback copy was taken of the blobs it cannot reach'
+				);
+				assert.strictEqual(statSync(fixture.dir).ino, engine, 'the database directory was not moved aside');
+				assert.strictEqual(lstatSync(blobRoot).isSymbolicLink(), true);
+				assert.deepStrictEqual(stagingLeft(fixture.name), staged, 'the archive stays staged');
+				assert.strictEqual((await jobTable().get(jobId)).status, JOB_STATUS_ENUM.ERROR);
+			} finally {
+				if (lstatSync(blobRoot, { throwIfNoEntry: false })?.isSymbolicLink()) rmSync(blobRoot);
+			}
+
+			await requestRestore(fixture.name, { resume: true });
+			await boot(fixture.name);
+			assert.strictEqual(readRestoreReceipt(fixture.dir).kind, 'absent');
+			assert.deepStrictEqual(await snapshot(loadedItems(fixture.name)), fixture.archived);
+			assert.deepStrictEqual(stagingLeft(fixture.name), []);
 		});
 
 		it('refuses an upload without on_restart over a pending restart restore of a backup, before reading it', async function () {

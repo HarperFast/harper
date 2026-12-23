@@ -74,6 +74,20 @@ export function configGeneration(): number {
 	return configGenerationCount;
 }
 let configObj;
+let composedRollbackVersion: { value: unknown } | undefined;
+
+/**
+ * The root `rollbackVersion` value of the config this thread composed, exactly as the document holds it, or
+ * `undefined` while no config has been composed. Never composes: its reader must tell "not read yet" from "not set".
+ */
+export function getComposedRollbackVersion(): { value: unknown } | undefined {
+	return composedRollbackVersion;
+}
+
+// From the nested document: flattenConfig() keeps only the children of a map under a camel-case key.
+function captureRollbackVersion(config: any): void {
+	composedRollbackVersion = { value: config?.[hdbTerms.ROLLBACK_VERSION_CONFIG_KEY] };
+}
 
 // Canonical param names that live in CONFIG_PARAM_MAP but do NOT correspond to a path in the
 // harper-config.yaml schema (BOOT_PROP_PARAMS is boot-props-file-only bookkeeping — see its own
@@ -525,7 +539,13 @@ function composeInstallConfig(
 		baseConfigPath,
 		defaultedArgKeys,
 		argsAreUserAuthored = true,
-	}: { baseConfigPath?: string; defaultedArgKeys?: Set<string>; argsAreUserAuthored?: boolean } = {}
+		rootEntries = {},
+	}: {
+		baseConfigPath?: string;
+		defaultedArgKeys?: Set<string>;
+		argsAreUserAuthored?: boolean;
+		rootEntries?: Record<string, unknown>;
+	} = {}
 ): StagedInstallConfig {
 	const defaultDoc = parseYamlDoc(defaultConfigFile());
 	flatDefaultConfigObj = flattenConfig(defaultDoc.toJSON());
@@ -574,7 +594,7 @@ function composeInstallConfig(
 		}
 
 		if (configParam !== undefined) {
-			const splitParam = configParam.split('_');
+			const splitParam = configParamPath(configParam, configDoc, args);
 			let value = castConfigValue(configParam, args[arg]);
 			if (configParam === 'rootPath' && value?.endsWith('/')) value = value.slice(0, -1);
 			try {
@@ -600,6 +620,11 @@ function composeInstallConfig(
 	}
 
 	if (schemasArgs) setSchemasConfig(configDoc, schemasArgs);
+	for (const [name, entry] of Object.entries(rootEntries)) {
+		// A section is written only through its registered params, so callers' per-param filtering cannot be bypassed.
+		if (isHarperConfigRoot(name)) throw new ServerError(`${name} is Harper's own config, not a root entry`);
+		configDoc.set(name, configDoc.createNode(entry));
+	}
 	if (baseConfigPath) {
 		// Originals and $union must see the defaults of sections that install will keep enabled.
 		const introducedRoots = new Set(
@@ -628,7 +653,9 @@ function composeInstallConfig(
 // Leaves configObj unset until writeStagedInstallConfig() finishes so pre-file readers still see "uninstalled".
 export function stageInstallConfig(args, baseConfigPath?: string, defaultedArgKeys?: Set<string>): StagedInstallConfig {
 	const staged = composeInstallConfig(args, { baseConfigPath, defaultedArgKeys });
-	flatConfigObj = flattenConfig(staged.configDoc.toJSON());
+	const stagedConfig = staged.configDoc.toJSON();
+	captureRollbackVersion(stagedConfig);
+	flatConfigObj = flattenConfig(stagedConfig);
 	configGenerationCount++;
 	return staged;
 }
@@ -636,7 +663,9 @@ export function stageInstallConfig(args, baseConfigPath?: string, defaultedArgKe
 export function validateStagedInstallConfig(staged: StagedInstallConfig, skipFsValidation = false): void {
 	validateConfig(staged.configDoc, skipFsValidation);
 	staged.validated = true;
-	flatConfigObj = flattenConfig(staged.configDoc.toJSON());
+	const stagedConfig = staged.configDoc.toJSON();
+	captureRollbackVersion(stagedConfig);
+	flatConfigObj = flattenConfig(stagedConfig);
 	configGenerationCount++;
 }
 
@@ -669,11 +698,13 @@ export function writeStagedInstallConfig(
  * Builds the Harper config file using user inputs and default values from defaultConfig.yaml
  * @param args - any args that the user provided
  * @param skipFsValidation - when true, skips filesystem existence checks during config validation.
+ * @param rootEntries - root entries that are not Harper config sections (components, plugin settings), written
+ * verbatim, replacing any entry of the same name; the env config layers still apply over them. A section name throws.
  */
-export function createConfigFile(args, skipFsValidation = false) {
+export function createConfigFile(args, skipFsValidation = false, rootEntries: Record<string, unknown> = {}) {
 	// Callers such as harper-pro's clone pass whole flattened configs, not operator choices, so
 	// HARPER_DEFAULT_CONFIG must keep ownership of the paths it supplies.
-	const staged = composeInstallConfig(args, { argsAreUserAuthored: false });
+	const staged = composeInstallConfig(args, { argsAreUserAuthored: false, rootEntries });
 	writeStagedInstallConfig(staged, undefined, skipFsValidation);
 }
 
@@ -1251,6 +1282,23 @@ function lookupConfigParam(arg: string): string | undefined {
 	return Object.hasOwn(CONFIG_PARAM_MAP, name) ? CONFIG_PARAM_MAP[name] : undefined;
 }
 
+let configSectionNames: Set<string> | undefined;
+
+/**
+ * Whether a root config key is Harper's own: a registered param's path or a leading part of it, written at the root
+ * (`http`, `operationsApi_network`, `node_hostname`), which boot reads through the param. Other root entries
+ * (components, plugin settings, `models`, `studio`) have no registered params, so a flattened copy cannot carry them.
+ */
+export function isHarperConfigRoot(name: string): boolean {
+	configSectionNames ??= new Set(
+		Object.values(CONFIG_PARAM_MAP).flatMap((param: string) => {
+			const segments = param.toLowerCase().split('_');
+			return segments.map((_segment, index) => segments.slice(0, index + 1).join('_'));
+		})
+	);
+	return configSectionNames.has(name.toLowerCase()) || lookupConfigParam(name) !== undefined;
+}
+
 const COMPONENT_PARAM_SUFFIXES = ['_package', '_port'];
 
 function suffixEscapedComponentName(arg: string): string | undefined {
@@ -1271,6 +1319,34 @@ function isSuffixEscapedParam(arg: string): boolean {
 	return component !== undefined && !isReservedComponentName(component);
 }
 
+/**
+ * A component name may itself contain `_`, so the whole prefix is the name. The one exception is a component's own
+ * nested port (`my-app_network_port`): it nests under the longest strict prefix that is a user component, meaning a
+ * root entry with a `package` (built-in sections and plugins have none) or one whose `_package` or `_port` is
+ * written alongside.
+ */
+function configParamPath(configParam: string, configDoc: _YAML.Document, args: object = {}): string[] {
+	const name = lookupConfigParam(configParam) === undefined ? suffixEscapedComponentName(configParam) : undefined;
+	if (name === undefined) return configParam.split('_');
+	const leaf = configParam.slice(name.length + 1);
+	if (leaf === 'port' && !configDoc.has(name) && !Object.hasOwn(args, `${name}_package`)) {
+		const segments = name.split('_');
+		for (let length = segments.length - 1; length > 0; length--) {
+			const component = segments.slice(0, length).join('_');
+			if (
+				!isReservedComponentName(component) &&
+				!isHarperConfigRoot(component) &&
+				(configDoc.hasIn([component, 'package']) ||
+					Object.hasOwn(args, `${component}_package`) ||
+					Object.hasOwn(args, `${component}_port`))
+			) {
+				return [component, ...segments.slice(length), leaf];
+			}
+		}
+	}
+	return [name, leaf];
+}
+
 // Written only by set_configuration, as whole values: kept out of CONFIG_PARAM_MAP so a bare env var or CLI arg of
 // the same name (a generic MODELS, say) is never applied at boot.
 const SET_CONFIGURATION_ONLY_PARAMS: ReadonlySet<string> = new Set([
@@ -1280,6 +1356,8 @@ const SET_CONFIGURATION_ONLY_PARAMS: ReadonlySet<string> = new Set([
 ]);
 
 function lookupConfigWriteParam(arg: string): string | undefined {
+	// Before the name is lowercased: the key is read by this spelling alone, so another one is another key.
+	if (arg === hdbTerms.ROLLBACK_VERSION_CONFIG_KEY) return arg;
 	const name = arg.toLowerCase();
 	if (SET_CONFIGURATION_ONLY_PARAMS.has(name)) return name;
 	return lookupConfigParam(arg) ?? (isSuffixEscapedParam(arg) ? arg : undefined);
@@ -1388,7 +1466,7 @@ export function updateConfigValue(
 			}
 		}
 
-		const splitParam = configParam.split('_');
+		const splitParam = configParamPath(configParam, configDoc);
 		const newValue = castConfigValue(configParam, value);
 		clearScalarAncestors(configDoc, splitParam);
 		configDoc.setIn([...splitParam], newValue);
@@ -1428,7 +1506,7 @@ export function updateConfigValue(
 			}
 
 			if (configParam !== undefined) {
-				let splitParam = configParam.split('_');
+				let splitParam = configParamPath(configParam, configDoc, parsedArgs);
 				const legacyParam = hdbTerms.LEGACY_CONFIG_PARAMS[arg.toUpperCase()];
 				if (legacyParam && legacyParam.startsWith('customFunctions') && configDoc.hasIn(legacyParam.split('_'))) {
 					configParam = legacyParam;
@@ -1467,9 +1545,14 @@ export function updateConfigValue(
 		);
 	}
 	const nextDocument = String(configDoc);
-	if (previousDocument === nextDocument) return;
+	if (previousDocument === nextDocument) {
+		// An earlier identical write can have been renamed in without reaching storage.
+		syncFileToStorageSync(configFilePath);
+		return;
+	}
 	if (createBackup === true) backupConfigFile(configFilePath, hdbRoot);
-	atomicWriteFile(configFilePath, nextDocument, { ownerOnly: true });
+	// An operation answers that the setting is stored, and a caller acts on that: an upgrade after a rollbackVersion.
+	atomicWriteFile(configFilePath, nextDocument, { ownerOnly: true, durable: options?.fromOperation === true });
 	if (update_config_obj) {
 		flatConfigObj = setActiveConfig(configDoc.toJSON());
 		configGenerationCount++;
@@ -1504,6 +1587,7 @@ function backupConfigFile(configPath, hdbRoot) {
  * @returns the flattened config
  */
 function setActiveConfig(obj) {
+	captureRollbackVersion(obj);
 	const flatObj = flattenConfig(obj);
 	configObj = obj;
 	return flatObj;
@@ -1556,6 +1640,8 @@ export function flattenConfig(obj) {
  * @returns {*|number|string|string|null|boolean}
  */
 function castConfigValue(param, value) {
+	// A version is text: '5.10' cast to a number is 5.1, which names another release.
+	if (param === hdbTerms.ROLLBACK_VERSION_CONFIG_KEY) return value ?? null;
 	if (isNumber(value)) {
 		return parseFloat(value);
 	}
@@ -1636,6 +1722,21 @@ async function assertStudioSettingsValid(configFields) {
 		else studioConfiguration.validateStudioLanding(value, problems);
 	}
 	if (problems.length > 0) throw new ClientError(`Unable to update config: ${problems.join('; ')}`, 400);
+}
+
+// Boot holds every version-gated feature on a rollbackVersion it cannot read rather than refusing to start, so this
+// write is where a malformed one is refused.
+async function assertRollbackVersionValid(configFields) {
+	const key = hdbTerms.ROLLBACK_VERSION_CONFIG_KEY;
+	const value = configFields[key];
+	if (value === undefined || value === null) return;
+	// Imported lazily: it imports this module.
+	const { packRollbackVersion } = await import('../upgrade/featureActivation.ts');
+	if (!packRollbackVersion(value))
+		throw new ClientError(
+			`Unable to update config: ${key} must be a string naming a major.minor version, such as "5.4", or null`,
+			400
+		);
 }
 
 // `set_configuration` is the one config writer that also fans out (`replicated: true`), so a value
@@ -1727,6 +1828,7 @@ export async function setConfiguration(setConfigJson) {
 	}
 	assertThreadHeapMemoryStartable(configFields);
 	await assertStudioSettingsValid(configFields);
+	await assertRollbackVersionValid(configFields);
 	if (Object.keys(configFields).some((field) => field.toLowerCase() === 'models')) {
 		const { envLayerNamingModels } = await import('../resources/models/bootstrap.ts');
 		const pinnedBy = envLayerNamingModels();
@@ -1928,6 +2030,7 @@ function applyRuntimeEnvVarConfig(
 export function initOldConfig(oldConfigPath: string) {
 	const oldHdbProperties = PropertiesReader(oldConfigPath);
 	flatConfigObj = {};
+	captureRollbackVersion(undefined);
 	configGenerationCount++;
 
 	for (const configParam in CONFIG_PARAM_MAP) {
