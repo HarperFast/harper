@@ -1706,6 +1706,46 @@ describe('read-only startup restore hooks (engine-independent)', function () {
 		});
 	}
 
+	it('reads the markers of a copied data root, not of the root its receipts name', async function () {
+		const originalRoot = join(tempRoot, 'original');
+		const copiedRoot = join(tempRoot, 'copy');
+		const replacing = `ro_copied_${process.pid}`;
+		for (const [name, state] of [
+			['system', 'committed'],
+			[replacing, 'applying'],
+		]) {
+			const directory = join(originalRoot, name);
+			mkdirSync(directory, { recursive: true });
+			const lock = acquireRestoreLock(directory);
+			try {
+				writeRestoreReceipt(
+					lock,
+					newRestoreReceipt({
+						route: 'offline',
+						state,
+						database: name,
+						database_path: directory,
+						source_database: name,
+						backup_dir: join(tempRoot, 'backups'),
+						backup_id: 1,
+						options: {},
+					})
+				);
+				markRestoreDestructive(lock);
+			} finally {
+				releaseRestoreLock(lock);
+			}
+		}
+		renameSync(originalRoot, copiedRoot);
+
+		__setReadOnlyModeForTest(true);
+		const { lines } = await captureLog('error', () => finishCommittedRestoresBeforeStartup([copiedRoot]));
+
+		const settlement = lines.filter((line) => line.includes('skipping pre-startup restore settlement'));
+		assert.strictEqual(settlement.length, 1, JSON.stringify(settlement));
+		assert.ok(settlement[0].includes("for 'system'"), settlement[0]);
+	});
+
 	it('still reports restore safe mode for a pending on_restart receipt whose earlier attempt already started', async function () {
 		const dbName = `ro_started_${process.pid}_${Date.now()}`;
 		const dbDir = join(tempRoot, dbName);

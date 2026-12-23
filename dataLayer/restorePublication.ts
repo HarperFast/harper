@@ -773,6 +773,11 @@ export function scanRestoreReceipts(roots: string[] = databaseRoots()): ScannedR
 	return scanned;
 }
 
+/** A copied root's receipt still names the original database path. */
+function scannedDatabasePath(file: string, receipt: RestoreReceipt): string {
+	return join(dirname(dirname(file)), basename(receipt.database_path));
+}
+
 /** An online or offline attempt that did not commit leaves its job to the process that ran it, or to the sweep. */
 function receiptSettlesJob(receipt: RestoreReceipt): boolean {
 	return Boolean(receipt.job_id) && (receipt.route === 'on_restart' || receipt.state === 'committed');
@@ -817,12 +822,13 @@ export function interruptedArchiveRestoreJobs(scanned: ScannedReceipt[] = scanRe
  */
 export async function finishCommittedRestoresBeforeStartup(roots?: string[]): Promise<void> {
 	if (isReadOnlyMode()) {
-		for (const { read } of scanRestoreReceipts(roots)) {
+		for (const { file, read } of scanRestoreReceipts(roots)) {
 			if (read.kind !== 'valid') continue;
-			const { database, database_path, route, state } = read.receipt;
+			const receipt = { ...read.receipt, database_path: scannedDatabasePath(file, read.receipt) };
+			const { database, database_path, route, state } = receipt;
 			if (
 				(database === 'system' && state === 'committed' && restoreMarkerPresent(database_path)) ||
-				claimAbandonedBeforeDestruction(read.receipt)
+				claimAbandonedBeforeDestruction(receipt)
 			) {
 				logger.error(
 					`Read-only mode: skipping pre-startup restore settlement for '${database}' (${route}, ${state}); a writable boot is required before '${database}' can load`
@@ -935,8 +941,7 @@ function describePendingRestores(scanned: ScannedReceipt[]): string[] {
 		if (read.kind === 'unreadable')
 			pending.push(`${file} (unreadable, so it needs cancel=true, then a restore if still blocked: ${read.reason})`);
 		else if (read.receipt.state === 'terminal') {
-			// a copied root's receipt still names the original database path
-			const databasePath = join(dirname(dirname(file)), basename(read.receipt.database_path));
+			const databasePath = scannedDatabasePath(file, read.receipt);
 			pending.push(
 				`'${read.receipt.database}' (${read.receipt.route}, terminal, so it needs another restore${restoreMarkerPresent(databasePath) ? '' : ' or cancel=true'})`
 			);

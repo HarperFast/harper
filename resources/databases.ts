@@ -1874,8 +1874,8 @@ function reportRelationshipError(key: string, message: string): void {
 function incompleteRestoreAdvice(databaseName: string): string {
 	if (!isReadOnlyMode()) return 'rerun the restore to recover';
 	// an unloaded system database stops a writable start too
-	if (databaseName === 'system') return 'rerun the restore with Harper stopped';
-	return 'start Harper writable, then rerun the restore if it is still blocked';
+	if (databaseName === 'system') return 'finish or rerun the restore with Harper stopped';
+	return 'start Harper writable, then finish or rerun the restore if it is still blocked';
 }
 
 /**
