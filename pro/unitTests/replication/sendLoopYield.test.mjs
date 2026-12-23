@@ -59,6 +59,7 @@ function createSender() {
 		isPausedForBackPressure: false,
 		currentSequenceId: 1000,
 		walkedCursor: { walked: 999, held: false },
+		skippedInPass: false,
 		sentSequenceId: 0,
 		skippedMessageSequenceUpdateTimer: null,
 		updateBackPressureRatio() {},

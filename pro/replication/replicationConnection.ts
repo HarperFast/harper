@@ -10988,6 +10988,7 @@ export function replicateOverWS(
 						let currentSequenceId = Infinity; // the last sequence number in the audit log that we have processed, set this with a finite number from the subscriptions
 						let sentSequenceId; // the last sequence number we have sent
 						const walkedCursor = new WalkedCursor();
+						let skippedInPass = false;
 						// Advertises what the loop has walked past, at most once per SKIPPED_MESSAGE_SEQUENCE_UPDATE_DELAY: armed by
 						// every skip, and by a pass end that moved the walked key, so a run of skips ending a pass is still reported.
 						const armSkippedSequenceUpdate = () => {
@@ -11298,6 +11299,7 @@ export function replicateOverWS(
 								const status = getSharedStatus();
 								if (status) status[skipCounterPosition(reason)]++;
 								if (reason === 'uncovered-own-write') warnOwnOriginSkip();
+								skippedInPass = true;
 								armSkippedSequenceUpdate();
 								return yieldSendLoop();
 							}
@@ -12807,6 +12809,7 @@ export function replicateOverWS(
 										}
 										const ownLogSliced = ownLogRange !== undefined && ownLogRange !== auditLogIterable;
 										walkedCursor.startPass();
+										skippedInPass = false;
 										// read before the scan: every own key below it has settled, so a drained slice delivered them
 										const ownFloorAtPassStart = ownLogSliced ? readOriginClosedFloor(auditStore) : undefined;
 										if (ownLogSliced) {
@@ -12875,7 +12878,7 @@ export function replicateOverWS(
 												!ownLogCorruptRange &&
 												!(ownLogRange && ownLogReadFailed(ownLogRange))
 										);
-										if (walkedCursor.walked > walkedBefore) armSkippedSequenceUpdate();
+										if (skippedInPass && walkedCursor.walked > walkedBefore) armSkippedSequenceUpdate();
 										if (
 											ownLogRange &&
 											ownLogRange === auditLogIterable &&
