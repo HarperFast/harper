@@ -1379,9 +1379,8 @@ export function searchByIndex(
 				throw new ClientError(`Unknown query comparator "${comparator}"`);
 		}
 	let filter;
-	// Secondary indexes store values truncated to MAX_SEARCH_KEY_LENGTH behind OVERFLOW_MARKER. The primary store keeps
-	// keys whole up to its key size: a primary-key range bound past that widens to its prefix's range, and an equality
-	// or prefix past it reads an empty range.
+	// Secondary indexes store values truncated to MAX_SEARCH_KEY_LENGTH behind OVERFLOW_MARKER; the primary store keeps
+	// keys whole up to its key size.
 	let sameBound = false;
 	let startFits = false;
 	let matchesNoKey = false;
