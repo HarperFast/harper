@@ -123,8 +123,16 @@ export function setAnalyticsEnabled(enabled: boolean) {
 	analyticsGeneration++;
 }
 
-function recordExistingAction(value: Value, action: Action) {
-	if ((typeof value === 'number') !== (action.values !== undefined)) return recordOtherKind(value, action);
+function recordExistingAction(
+	value: Value,
+	action: Action,
+	metric: string,
+	path?: string,
+	method?: string,
+	type?: string
+) {
+	if ((typeof value === 'number') !== (action.values !== undefined))
+		return recordOtherKind(value, action, metric, path, method, type);
 	if (typeof value === 'number') {
 		let values: any = action.values;
 		const index = values.index++;
@@ -146,9 +154,8 @@ function recordExistingAction(value: Value, action: Action) {
 }
 
 /** Numbers and counts recorded under one key are two actions, reported as two rows: neither can hold the other's. */
-function recordOtherKind(value: Value, action: Action) {
-	if (action.other) return recordExistingAction(value, action.other);
-	const { metric, path, method, type } = action.description;
+function recordOtherKind(value: Value, action: Action, metric: string, path?: string, method?: string, type?: string) {
+	if (action.other) return recordExistingAction(value, action.other, metric, path, method, type);
 	action.other = recordNewAction(action, value, metric, path, method, type);
 }
 
@@ -210,7 +217,7 @@ export function recordAction(value: Value, metric: string, path?: string, method
 	const actionsByPath = actionIndex.get(metric)?.get(method)?.get(type);
 	const action = actionsByPath?.get(path);
 	if (action !== undefined) {
-		recordExistingAction(value, action);
+		recordExistingAction(value, action, metric, path, method, type);
 		armFlush();
 	} else {
 		const existing = recordKeyedAction(actionKey(metric, path, method, type), value, metric, path, method, type);
@@ -264,7 +271,7 @@ function recordKeyedAction(
 ): Action | undefined {
 	const action = activeActions.get(key);
 	if (action) {
-		recordExistingAction(value, action);
+		recordExistingAction(value, action, metric, path, method, type);
 	} else {
 		recordNewAction(key, value, metric, path, method, type);
 	}

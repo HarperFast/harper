@@ -218,4 +218,30 @@ describe('recordAction', () => {
 			]
 		);
 	});
+
+	it('keeps the labels of a number whose key is also the key of a count under another metric', async function () {
+		this.timeout(30000);
+		const metric = METRIC_PREFIX + 'alias';
+		analytics.setAnalyticsEnabled(true);
+		for (let round = 0; round < 2; round++) {
+			analytics.recordAction(true, metric, 'orders');
+			analytics.recordAction(7, metric + '-orders');
+		}
+		const reported = [];
+		const stop = analytics.addAnalyticsListener((rows) => reported.push(...rows.map((row) => ({ ...row }))));
+		try {
+			await nextReport(metric);
+			assert.deepStrictEqual(
+				reported
+					.filter((row) => row.metric.startsWith(metric))
+					.map((row) => [row.metric, row.path, row.count, row.mean]),
+				[
+					[metric, 'orders', 2, undefined],
+					[metric + '-orders', undefined, 2, 7],
+				]
+			);
+		} finally {
+			stop();
+		}
+	});
 });
