@@ -46,10 +46,12 @@ describe('the never-received blob frame (#5527)', () => {
 				peer: 'relay',
 				subscribedHere: false,
 				directOrigins: ['origin'],
+				originHasCutoff: false,
 				...overrides,
 			});
 		assert.equal(route({}), true, 'the origin reaches this node directly');
 		assert.equal(route({ directOrigins: [] }), false, 'this may be the only route carrying the origin');
+		assert.equal(route({ originHasCutoff: true }), false, 'the direct route may start after the row was written');
 		assert.equal(route({ copyFrame: false }), false, 'a live delivery or a point fetch holds, as before');
 		assert.equal(route({ origin: undefined }), false, 'an unnamed origin holds');
 		// a failover relay: the exclusion set still lists the origin, but this connection is what carries it
