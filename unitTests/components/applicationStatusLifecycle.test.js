@@ -353,6 +353,35 @@ describe('application status across directory scans', function () {
 		assert.equal(statusOf('status-dotted.eu.statusLoadsProbe'), STATUS.HEALTHY);
 	});
 
+	it("keeps the statuses a still-loaded application's nested package reported when an application sharing the key is removed", async () => {
+		const shop = await application('status-kept', 'eu:\n  package: eu\n');
+		await nestedPackage(shop, 'eu', 'statusLoadsProbe: {}\n');
+		await scan();
+		const shopEu = await application('status-kept.eu', 'statusLoadsProbe: {}\n');
+		await scan();
+
+		await fs.rm(shopEu, { recursive: true, force: true });
+		await scan();
+
+		assert.equal(statusOf('status-kept.eu'), STATUS.HEALTHY);
+		assert.equal(statusOf('status-kept.eu.statusLoadsProbe'), STATUS.HEALTHY);
+	});
+
+	it("restores a still-loaded nested package's statuses once the application that reported over them is removed", async () => {
+		const shopEu = await application('status-back.eu', 'statusLoadsProbe: {}\n');
+		await scan();
+		const shop = await application('status-back', 'eu:\n  package: eu\n');
+		await nestedPackage(shop, 'eu', 'statusLoadsProbe: {}\n');
+		await scan();
+
+		await fs.rm(shopEu, { recursive: true, force: true });
+		await scan();
+		await scan();
+
+		assert.equal(statusOf('status-back.eu'), STATUS.HEALTHY);
+		assert.equal(statusOf('status-back.eu.statusLoadsProbe'), STATUS.HEALTHY);
+	});
+
 	it("restores an application's own status once a removed application's nested failure over it is cleared", async () => {
 		const shop = await application('status-over', 'eu:\n  package: eu\n');
 		await nestedPackage(shop, 'eu', 'branchedDatabases: [data]\n');
@@ -588,6 +617,19 @@ describe('application status across directory scans', function () {
 		await scan();
 
 		assert.equal(statusOf('status-sourced'), STATUS.HEALTHY);
+	});
+
+	it('heals an application no longer isolated whose self-report a dedicated worker failure and a main failure carried', async () => {
+		statusForComponent('status-carried').error('reported by the application');
+		lifecycle.dedicatedWorkerFailed('status-carried', new Error('dedicated worker did not start'), 'failed to load');
+		const dir = await application('status-carried', 'branchedDatabases: [data]\n');
+		await scan();
+		assert.equal(statusOf('status-carried'), STATUS.ERROR, 'precondition');
+
+		await fs.writeFile(path.join(dir, 'config.yaml'), 'statusLoadsProbe: {}\n');
+		await scan();
+
+		assert.equal(statusOf('status-carried'), STATUS.HEALTHY);
 	});
 
 	it("keeps a dedicated worker's failure through main's own failure of the application and its retry", async () => {
@@ -985,6 +1027,44 @@ describe('application status on a thread that has run plugins', function () {
 			assert.notEqual(registry.getStatus('status-pinned.eu')?.status, STATUS.ERROR);
 			assert.equal(registry.getStatus('status-pinned.eu.onlyInShop'), undefined);
 		} finally {
+			await fs.rm(shop, { recursive: true, force: true });
+			await fs.rm(shopEu, { recursive: true, force: true });
+		}
+	});
+
+	it("does not leave a removed application's failure on a plugin key another it cannot reload here also loaded", async () => {
+		const root = configUtils.getConfigPath(CONFIG_PARAMS.COMPONENTSROOT);
+		componentLoader.TRUSTED_RESOURCE_PLUGINS.statusServedMaybeThrows = {
+			startOnMainThread(options) {
+				if (options.fail) throw new Error('threw at load');
+			},
+		};
+		const shop = path.join(root, 'status-shared');
+		const shopEu = path.join(root, 'status-shared.eu');
+		await fs.mkdir(shopEu, { recursive: true });
+		await fs.writeFile(path.join(shopEu, 'config.yaml'), 'statusServedMaybeThrows: {}\n');
+		try {
+			await componentLoader.loadComponentDirectories(new Map(), { isWorker: true, set() {} });
+			await fs.mkdir(path.join(shop, 'node_modules', 'eu'), { recursive: true });
+			await fs.writeFile(path.join(shop, 'config.yaml'), 'eu:\n  package: eu\n');
+			await fs.writeFile(
+				path.join(shop, 'node_modules', 'eu', 'config.yaml'),
+				'statusServedMaybeThrows:\n  fail: true\n'
+			);
+			await componentLoader.loadComponentDirectories(new Map(), { isWorker: true, set() {} });
+			assert.equal(
+				registry.getStatus('status-shared.eu.statusServedMaybeThrows')?.status,
+				STATUS.ERROR,
+				'precondition'
+			);
+
+			await fs.rm(shop, { recursive: true, force: true });
+			await componentLoader.loadComponentDirectories(new Map(), { isWorker: true, set() {} });
+
+			assert.notEqual(registry.getStatus('status-shared.eu.statusServedMaybeThrows')?.status, STATUS.ERROR);
+			assert.notEqual(registry.getStatus('status-shared.eu.statusServedMaybeThrows')?.loadFailed, true);
+		} finally {
+			delete componentLoader.TRUSTED_RESOURCE_PLUGINS.statusServedMaybeThrows;
 			await fs.rm(shop, { recursive: true, force: true });
 			await fs.rm(shopEu, { recursive: true, force: true });
 		}

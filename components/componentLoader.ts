@@ -130,6 +130,25 @@ function flattenLoadFailure(key: string, error: unknown): BootLoadFailure {
 // Revisions are `lastChecked`, which every status write replaces.
 const loaderReports = new Map<string, Map<string, Date>>();
 const applicationsToReload = new Set<string>();
+// Every key an application's load named, written or not: one it was kept from writing (`shop`'s nested `eu` under the
+// application `shop.eu`) is still its own once the other is gone.
+const keysNamedBy = new Map<string, Set<string>>();
+
+function nameKey(application: string | undefined, componentStatusName: string): void {
+	if (application === undefined) return;
+	let keys = keysNamedBy.get(application);
+	if (!keys) keysNamedBy.set(application, (keys = new Set()));
+	keys.add(componentStatusName);
+}
+
+function namedByAnother(appName: string, key: string): string | undefined {
+	for (const [other, keys] of keysNamedBy) if (other !== appName && keys.has(key)) return other;
+}
+
+function requeue(appName: string): void {
+	applicationsToReload.add(appName);
+	coveredToReload.add(appName);
+}
 
 function recordLoaderReport(application: string | undefined, componentStatusName: string): void {
 	if (application === undefined) return;
@@ -195,12 +214,14 @@ function loaderMayWrite(application: string | undefined, componentStatusName: st
 }
 
 function loaderLoading(application: string | undefined, componentStatusName: string, message?: string): void {
+	nameKey(application, componentStatusName);
 	if (!loaderMayWrite(application, componentStatusName)) return;
 	componentLifecycle.loading(componentStatusName, message);
 	recordLoaderReport(application, componentStatusName);
 }
 
 function loaderLoaded(application: string | undefined, componentStatusName: string, message: string): void {
+	nameKey(application, componentStatusName);
 	if (!loaderMayWrite(application, componentStatusName)) return;
 	componentLifecycle.loaded(componentStatusName, message);
 	recordLoaderReport(application, componentStatusName);
@@ -233,6 +254,7 @@ function recordLoadFailure(
 	const standing = statusForComponent(componentStatusName).get()?.loadFailed
 		? loadFailureOwners.get(componentStatusName)
 		: undefined;
+	nameKey(application, componentStatusName);
 	if (application !== undefined) {
 		applicationsToReload.add(application);
 		loadFailureOwners.set(componentStatusName, (standing ?? new Set<string>()).add(application));
@@ -257,6 +279,7 @@ function clearLoaderReports(appName: string, retrying = false): void {
 	coveredToReload.delete(appName);
 	const reports = loaderReports.get(appName);
 	loaderReports.delete(appName);
+	keysNamedBy.delete(appName);
 	// A retry queued again before its reload ends finds its reports already cleared; what the first one saw stands.
 	const pending = ownedThroughRetry.get(appName);
 	const owned = new Map<string, OwnedFailure>();
@@ -275,7 +298,7 @@ function clearLoaderReports(appName: string, retrying = false): void {
 		const current = statusForComponent(key).get();
 		if (current?.lastChecked !== recorded || current.loadFailedOnWorker || failureOwnedByAnother(appName, key))
 			continue;
-		const owner = ownerOf(appName, key);
+		const owner = ownerOf(appName, key) ?? namedByAnother(appName, key);
 		if (owner === undefined) componentLifecycle.cleared(key);
 		else if (retrying) covered.set(key, { owner, recorded });
 		else releaseCoveredKey(key, owner);
@@ -314,25 +337,17 @@ function giveUpFailures(appName: string, owned: Map<string, OwnedFailure>): void
 		}
 		if (parked?.has(key) || current.loadFailedOnWorker) continue;
 		componentLifecycle.completed(key);
-		if (blocked && reloadableHere(owner)) {
-			applicationsToReload.add(owner);
-			coveredToReload.add(owner);
-		}
+		if (blocked && reloadableHere(owner)) requeue(owner);
 	}
 }
 
 function releaseCoveredKey(key: string, owner: string): void {
-	// One that cannot load again here keeps what it reported itself, and its own entry unless the cleared application's
-	// failure stands there, rather than losing them until restart.
-	if (!reloadableHere(owner)) {
-		if (key === owner ? statusForComponent(key).get()?.status !== STATUS.ERROR : loaderReports.get(owner)?.has(key))
-			return;
-	}
+	const owns = key === owner || keysNamedBy.get(owner)?.has(key);
+	// One that cannot load again here keeps what it named, short of the cleared application's failure there, rather
+	// than losing it until restart.
+	if (!reloadableHere(owner) && owns && statusForComponent(key).get()?.status !== STATUS.ERROR) return;
 	componentLifecycle.cleared(key);
-	if (reloadableHere(owner) && (key === owner || loaderReports.get(owner)?.has(key))) {
-		applicationsToReload.add(owner);
-		coveredToReload.add(owner);
-	}
+	if (reloadableHere(owner) && owns) requeue(owner);
 }
 
 function settleCovered(appName: string): void {
@@ -381,12 +396,21 @@ function isRootConfigPackage(appName: string): boolean {
 }
 
 function retireApplication(appName: string): void {
+	const reports = loaderReports.get(appName);
 	clearLoaderReports(appName);
 	settleCovered(appName);
 	if (reloadableHere(appName)) forgetLoadedPaths(appName);
-	const standing = [...loadFailureOwners.keys()].filter(
-		(key) => (key === appName || key.startsWith(appName + '.')) && failureStandsForAnother(key)
-	);
+	const under = (key: string) => key === appName || key.startsWith(appName + '.');
+	const standing = [...loadFailureOwners.keys()].filter((key) => under(key) && failureStandsForAnother(key));
+	for (const [other, keys] of keysNamedBy) {
+		for (const key of keys) {
+			if (!under(key)) continue;
+			// what the retired application's components reported since goes; the other writes its own again
+			if (reports?.has(key) && statusForComponent(key).get()?.lastChecked !== reports.get(key)) {
+				if (reloadableHere(other)) requeue(other);
+			} else standing.push(key);
+		}
+	}
 	componentLifecycle.retired(appName, applicationsExtending(appName), standing);
 }
 
