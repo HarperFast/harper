@@ -44,7 +44,6 @@ describe('HARPER_READONLY', () => {
 		});
 	}
 
-	// whether an explicit false should win over the setting is a separate decision
 	it('a false value leaves storage.readOnly in charge', () => {
 		process.env.HARPER_READONLY = 'FALSE';
 		env.setProperty(CONFIG_PARAMS.STORAGE_READONLY, true);

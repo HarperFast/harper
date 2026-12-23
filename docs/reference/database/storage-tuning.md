@@ -534,7 +534,7 @@ Type: `boolean`
 
 Default: `false`
 
-Runs [compaction](./compaction.md) on eligible LMDB databases at startup. After a scheduled restart, the new process compacts the databases before it starts serving requests.
+Runs [compaction](./compaction.md) on eligible LMDB databases at startup. After a scheduled restart, the new process compacts the databases before it starts serving requests. A read-only start skips compaction and leaves it for the next writable start.
 
 ### `storage.compactOnStartKeepBackup`
 

@@ -129,7 +129,7 @@ suite(
 			return files;
 		}
 
-		/** Requests the job, then starts read-only once. Harper is stopped when this returns. */
+		/** Leaves Harper stopped. */
 		async function assertReadOnlyStartSkips(setting: 'compactOnStart' | 'migrateOnStart') {
 			await sendOperation(ctx.harper, { operation: 'set_configuration', [`storage_${setting}`]: true });
 			await exitLmdb();
