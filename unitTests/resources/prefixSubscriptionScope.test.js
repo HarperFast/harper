@@ -36,6 +36,10 @@ describe('a string-path prefix subscription reads one scope on every path', () =
 		[true, 'a'],
 		[9007199254740993n, 'a'],
 		[2e19, 'a'],
+		// 2^53 is both an exact Number and a BigInt level; 2^64 - 1 is the largest BigInt one
+		[9007199254740992, 'a'],
+		[9007199254740992n, 'b'],
+		'18446744073709551615/a',
 		// past the split budget, the ranges are bounded by two elements
 		[1, 2, 3, 4, 5, 6, 'x'],
 		'1/2/3/4/5/6/y',
@@ -55,6 +59,12 @@ describe('a string-path prefix subscription reads one scope on every path', () =
 		['T/true/#', { id: 'true/', isCollection: true }, ['true/a']],
 		['a BigInt level', { id: '9007199254740993/', isCollection: true }, ['9007199254740993/a']],
 		['a Number level past 2^64', { id: '20000000000000000000/', isCollection: true }, ['20000000000000000000/a']],
+		[
+			'a level both a Number and a BigInt',
+			{ id: '9007199254740992/', isCollection: true },
+			['9007199254740992/a', '9007199254740992/b'],
+		],
+		['a BigInt level at 2^64 - 1', { id: '18446744073709551615/', isCollection: true }, ['18446744073709551615/a']],
 		[
 			'T/1/2/3/4/5/6/#',
 			{ id: '1/2/3/4/5/6/', isCollection: true },
@@ -118,18 +128,21 @@ describe('a string-path prefix subscription reads one scope on every path', () =
 		assert.deepStrictEqual(sorted(await collect(T, { id, isCollection: true }, expected)), sorted(expected));
 	});
 
-	for (const [label, levels] of [
+	for (const [label, levels, beside = []] of [
 		['a nested prefix', ['org', 'p1']],
-		['a prefix past the split budget', ['org', 'p1', 's', 't', 'u', 'v', 'w']],
+		// siblings under its first two elements too, which a two-element bound would read
+		['a prefix past the split budget', ['org', 'p1', 's', 't', 'u', 'v', 'w'], [['org', 'p1', 'other']]],
+		['a six-level prefix with a number level', ['org', 'p1', 's', 't', 'u', '7'], [['org', 'p1', 'other']]],
 		['a 42-level prefix', ['org', 'p1', ...Array(40).fill('s')]],
 	]) {
-		it(`reads no rows of ${label}'s siblings that share its first key element`, async () => {
+		it(`reads no rows of ${label}'s siblings that share its first key elements`, async () => {
 			const { T } = await populated();
 			const writes = [];
 			for (let i = 0; i < 500; i++) {
 				writes.push(T.put(['org', 'other', i], { value: i }));
 				// '-', '.' and ' ' sort below the '0' that follows a '/'
 				writes.push(T.put(['org', `p1${'-. '[i % 3]}other`, i], { value: i }));
+				for (const sibling of beside) writes.push(T.put([...sibling, i], { value: i }));
 			}
 			await Promise.all(writes);
 			await T.put([...levels, 'x'], { value: 'in scope' });

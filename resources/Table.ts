@@ -18896,8 +18896,18 @@ function collectionScanRanges(thisId: Id): Array<{ start: any; end: any }> {
 	const scopeKey = keyArrayToString(thisId);
 	if (typeof scopeKey !== 'string' || !scopeKey.endsWith('/')) return [{ start: thisId, end: [thisId, MAXIMUM_KEY] }];
 	const levels = scopeKey.slice(0, -1).split('/');
-	// a plain prefix has 2^levels splits
-	if (levels.length > MAX_SPLIT_LEVELS) return pairRanges(levels);
+	// a plain prefix has 2^levels splits; bounding the arrays by fewer of their elements takes fewer ranges, and reads
+	// the rows beside the scope that share those elements
+	if (levels.length <= MAX_PAIR_LEVELS) {
+		for (let bound = Math.min(levels.length, MAX_SPLIT_LEVELS); bound > 2; bound--) {
+			const ranges = splitRanges(levels, bound);
+			if (ranges) return ranges;
+		}
+	}
+	return pairRanges(levels);
+}
+/** The ranges of every split of the levels across up to `bound` array elements, or undefined past MAX_SCAN_RANGES */
+function splitRanges(levels: string[], bound: number): Array<{ start: any; end: any }> | undefined {
 	const ranges: Array<{ start: any; end: any }> = [];
 	// an array key joins under the prefix by splitting its levels across its elements ('team/a/' is ['team', 'a', …] or
 	// ['team/a', …]); its last split element is followed by more, or is a string the rest continues ('0' follows '/')
@@ -18905,7 +18915,7 @@ function collectionScanRanges(thisId: Id): Array<{ start: any; end: any }> {
 		for (let to = from + 1; to <= levels.length; to++) {
 			const group = levels.slice(from, to).join('/');
 			for (const element of joinedAs(group)) {
-				if (to < levels.length) {
+				if (to < levels.length && elements.length + 1 < bound) {
 					if (!split([...elements, element], to)) return false;
 				} else ranges.push({ start: [...elements, element], end: [...elements, element, MAXIMUM_KEY] });
 			}
@@ -18918,9 +18928,9 @@ function collectionScanRanges(thisId: Id): Array<{ start: any; end: any }> {
 		);
 		return ranges.length <= MAX_SCAN_RANGES;
 	};
-	return split([], 0) ? ranges : pairRanges(levels);
+	return split([], 0) ? ranges : undefined;
 }
-// each range is a seek, mostly empty: past this many (about six plain levels), the splits are bounded by two elements,
+// each range is a seek, mostly empty: past this many, the splits are bounded by fewer elements, down to two,
 // and past 32 levels, by two elements for a first element of up to 32 levels
 const MAX_SCAN_RANGES = 64;
 const MAX_SPLIT_LEVELS = Math.log2(MAX_SCAN_RANGES);
@@ -18957,8 +18967,8 @@ function joinedAs(level: string): unknown[] {
 	else {
 		const number = Number(level);
 		if (Number.isFinite(number) && String(number) === level) elements.push(number);
-		// a BigInt encodes as a number while it is a safe integer
-		if (!Number.isSafeInteger(number) && level.length <= 21 && /^-?[1-9][0-9]*$/.test(level)) {
+		// a BigInt encodes as the number it equals, so it has its own keys only where no number writes the level
+		else if (level.length <= 21 && /^-?[1-9][0-9]*$/.test(level)) {
 			const integer = BigInt(level);
 			if (integer < 2n ** 64n && integer > -(2n ** 64n)) elements.push(integer);
 		}
