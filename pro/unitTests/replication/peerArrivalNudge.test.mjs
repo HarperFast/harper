@@ -139,6 +139,22 @@ describe('NodeReplicationConnection.nudgeReconnect', () => {
 		assert.ok(timers.armed.at(-1).ms > 10_000, 'only the failure right after the nudge is capped');
 	});
 
+	it('a nudged dial that connected is not capped when it later drops', () => {
+		const { connection, timers } = connectionWithClock({ random: () => 0.999 });
+		failedAttempts(connection, 6);
+		timers.now = connection.pendingReconnect.dueAt - 5_000;
+		connection.random = () => 0.5;
+		assert.equal(connection.nudgeReconnect(), true);
+		timers.now += 750;
+		timers.armed.at(-1).fire();
+		connection.noteSocketOpened();
+		timers.now += 10_000;
+		connection.noteSocketClosed();
+		connection.random = () => 0.999;
+		failedAttempts(connection, 1);
+		assert.ok(timers.armed.at(-1).ms > 10_000, `${timers.armed.at(-1).ms} ms`);
+	});
+
 	it('leaves a retry that is already due sooner alone', () => {
 		const { connection, timers } = connectionWithClock({ random: () => 0 });
 		failedAttempts(connection, 1);

@@ -5828,7 +5828,7 @@ export class NodeReplicationConnection extends EventEmitter implements PrivatePa
 		logger.debug?.(`Connecting to ${this.url}, db: ${this.databaseName}, process ${process.pid}`);
 		this.socket.on('open', () => {
 			this.socket._socket.unref();
-			if (this.socket === socket) this.socketOpenedAt = this.now();
+			if (this.socket === socket) this.noteSocketOpened();
 			// in normal startup, just use info, but adjust log level to warn if we were previously disconnected, because there was a warn message on the disconnect and we want to keep symmetry
 			const connected = `Connected to ${this.url}${dial.path === PATH_PRIVATE ? ` at its private address ${dial.url}` : ''}, db: ${this.databaseName}`;
 			if (this.authRejection?.reported)
@@ -5996,7 +5996,7 @@ export class NodeReplicationConnection extends EventEmitter implements PrivatePa
 		const fallbackDueAt = this.nudgeFallbackDueAt;
 		this.nudgeFallbackDueAt = undefined;
 		if (delay === undefined) return;
-		// a failed nudged dial waits no longer than the retry it replaced; a copy hold or an auth floor still wins
+		// before the copy-hold max, and skipped for an auth floor, so both still win
 		if (fallbackDueAt !== undefined && !rejection)
 			delay = Math.min(delay, Math.max(INITIAL_RETRY_TIME, fallbackDueAt - this.now()));
 		const { holdMs, transition } = this.copyStall.noteClosed();
@@ -6066,6 +6066,11 @@ export class NodeReplicationConnection extends EventEmitter implements PrivatePa
 		return true;
 	}
 	// An idle leg makes no progress, so a socket that stayed up this long also ends the episode.
+	// the cap covers a nudged dial that never connected, not a later drop
+	noteSocketOpened() {
+		this.socketOpenedAt = this.now();
+		this.nudgeFallbackDueAt = undefined;
+	}
 	noteSocketClosed() {
 		if (this.socketOpenedAt !== undefined && this.now() - this.socketOpenedAt >= MAX_RETRY_TIME) {
 			this.nudgeSpent = false;
