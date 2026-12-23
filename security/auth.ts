@@ -947,14 +947,17 @@ async function loginWithSession(this: SessionState, username: string, password?:
 		this.providerExpiresAt = undefined;
 		this.endingSession = previousSessionId;
 	}
+	const stored: { user: unknown; credentialsSince?: number } = { user: user && (user.getId?.() ?? user.username) };
+	// a component's principal without record provenance is bound to the record its name holds
+	if (stored.user != null) stored.credentialsSince = userCredentialsSince(user) ?? credentialsSinceOfName(stored.user);
 	// a row the session branch never judged (the request authenticated another way) that an earlier user of this name
 	// signed in: the login starts a fresh session rather than signing that row's other cookies in
 	const previousRow = this.storedSession;
 	const leavesEarlierRow =
 		this.sessionId !== undefined &&
 		previousRow?.user != null &&
-		previousRow.user === (user?.getId?.() ?? user?.username) &&
-		heldByEarlierUser(previousRow, userCredentialsSince(user));
+		previousRow.user === stored.user &&
+		heldByEarlierUser(previousRow, stored.credentialsSince);
 	if (leavesEarlierRow) {
 		this.endingSession ??= this.sessionId;
 		this.sessionId = undefined;
@@ -962,9 +965,6 @@ async function loginWithSession(this: SessionState, username: string, password?:
 	}
 	this.publishAfterWrite = true;
 	this.signingIn = user;
-	const stored: { user: unknown; credentialsSince?: number } = { user: user && (user.getId?.() ?? user.username) };
-	// a component's principal without record provenance is bound to the record its name holds
-	if (stored.user != null) stored.credentialsSince = userCredentialsSince(user) ?? credentialsSinceOfName(stored.user);
 	try {
 		// a login whose session was not stored has not signed anyone in
 		await request.session.update(stored);

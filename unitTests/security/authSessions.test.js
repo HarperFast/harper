@@ -389,6 +389,29 @@ describe('authentication session helpers', function () {
 			}
 		});
 
+		it("ends an earlier same-name row on a login through a component's authenticateUser", async () => {
+			await databases.system.hdb_session.put({ id, user: 'admin', credentialsSince: 1 });
+			await databases.system.hdb_user.patch('admin', { credentials_since: 2 });
+			const original = server.authenticateUser;
+			server.authenticateUser = async (username) => ({ username, role: { permission: { super_user: true } } });
+			try {
+				const login = await authenticate(
+					remoteRequest({
+						cookie: cookieFor(id),
+						authorization: `Basic ${Buffer.from('admin:password').toString('base64')}`,
+					}),
+					(request) => request.login('admin', 'password')
+				);
+				const fresh = sessionIdOf(sessionCookie(login.response));
+				assert.notStrictEqual(fresh, id);
+				assert.strictEqual(await databases.system.hdb_session.get(id), null);
+				await databases.system.hdb_session.delete(fresh);
+			} finally {
+				server.authenticateUser = original;
+				await databases.system.hdb_user.patch('admin', { credentials_since: null });
+			}
+		});
+
 		it('accepts a session stored without credentialsSince after its user record was created', async () => {
 			await recreatedUser();
 			await databases.system.hdb_session.put({ id, user: USERNAME });
