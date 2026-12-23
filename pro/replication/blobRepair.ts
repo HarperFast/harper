@@ -293,15 +293,23 @@ export async function repairBlobs(
 	return { checked, repaired, failed, noConnection };
 }
 
+/**
+ * What an attempt with no connected donor does. A donor link that is reconnecting is waited for without
+ * spending an attempt (a restart outlasts the retries); with no donor link at all the attempt is spent.
+ */
+export function donorWait(connectedDonors: number, hasLink: boolean): 'busy' | 'retry' | undefined {
+	if (connectedDonors > 0) return undefined;
+	return hasLink ? 'busy' : 'retry';
+}
+
 async function backfillAttempt(request: BlobBackfillRequest): Promise<BlobBackfillOutcome> {
 	const table = (databases as any)[request.database]?.[request.table];
 	if (!table) return 'unrepairable';
 	const donors = getRepairConnectionsForDB(request.database).filter(
 		(connection) => request.sourceNode === undefined || connection.nodeName !== request.sourceNode
 	);
-	if (!donors.length) return 'retry';
-	// a donor link that is reconnecting is waited for, as a peer's fetch is: a restart outlasts the retries
-	if (!donors.some((connection) => connection.isConnected !== false)) return 'busy';
+	const waiting = donorWait(donors.length, hasDonorLink(request));
+	if (waiting) return waiting;
 	const outcome = await runExclusiveBackfill(table.primaryStore?.rootStore ?? table.primaryStore, request, () =>
 		repairRecordBlobs(table, request.id, donors, { version: request.version })
 	);

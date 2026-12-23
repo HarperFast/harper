@@ -1,7 +1,7 @@
 import assert from 'node:assert';
 import { createFrameGapGate, runExclusiveBackfill } from '#src/pro/replication/blobBackfill';
 import { relayBlobBackfill } from '#src/pro/replication/subscriptionManager';
-import { blobGapRelayMessage } from '#src/pro/replication/blobRepair';
+import { blobGapRelayMessage, donorWait } from '#src/pro/replication/blobRepair';
 import {
 	repairExpectation,
 	repairExpectationMet,
@@ -254,5 +254,13 @@ describe('repairPublishAllowed: a repair publishes for any record that needs its
 			'the joining record references the target and must not be left on an unpublished file'
 		);
 		assert.strictEqual(asked, false);
+	});
+});
+
+describe('an attempt with no connected donor (harper#2134)', () => {
+	it('waits for a donor link that is reconnecting, spends the attempt with no donor link, and asks when one is up', () => {
+		assert.strictEqual(donorWait(0, true), 'busy');
+		assert.strictEqual(donorWait(0, false), 'retry');
+		assert.strictEqual(donorWait(1, true), undefined);
 	});
 });
