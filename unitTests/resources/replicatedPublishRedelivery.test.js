@@ -592,11 +592,11 @@ describe('Re-delivered replicated publishes', function () {
 			subscription.on('data', (event) => {
 				if (event.type === 'message') received.push(`${event.id}:${event.value?.n}`);
 			});
-			const applyLater = (logKey) => {
+			const applyLater = (logKey, id = 'later/1') => {
 				const context = { source: {}, sourceApply: true, timestamp: logKey };
 				return transaction(context, async () => {
-					const resource = await Later.getResource('later/1', context);
-					resource._writePublish('later/1', { n: 1 }, { isNotification: true, nodeId: peer, version: logKey });
+					const resource = await Later.getResource(id, context);
+					resource._writePublish(id, { n: 1 }, { isNotification: true, nodeId: peer, version: logKey });
 				});
 			};
 			try {
@@ -605,8 +605,12 @@ describe('Re-delivered replicated publishes', function () {
 				Later.setTTLExpiration({ expiration: 3600 });
 				await Later.primaryStore.remove('later/1');
 				await applyLater(logKey);
-				await drainExpiring();
-				assert.deepEqual(received, ['later/1:1']);
+				await applyLater(originClock(), 'later-marker');
+				await waitFor(() => received.includes('later-marker:1'), {
+					timeout: 5000,
+					message: 'later-marker not delivered',
+				});
+				assert.deepEqual(received, ['later/1:1', 'later-marker:1']);
 			} finally {
 				subscription.end();
 			}
