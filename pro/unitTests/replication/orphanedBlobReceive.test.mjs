@@ -419,7 +419,7 @@ describe('blobs a record claims (harper-pro#659)', function () {
 		}
 		const results = () => socket.sent.filter((frame) => frame[0] === LIVE_BLOB_REUSE_RESULT);
 
-		await resumeCursor();
+		const cursor = await resumeCursor();
 		const restore = 'offered-setup-fault';
 		await blockBlobSavesForRestore(DATABASE, restore);
 		try {
@@ -432,8 +432,7 @@ describe('blobs a record claims (harper-pro#659)', function () {
 		assert.deepEqual(results(), [], 'the body must not be declined');
 		assert.equal(Rows.primaryStore.getEntry('offered'), undefined);
 
-		const resumesAt = await resumeCursor();
-		assert.ok(resumesAt < version, `the reconnect resumes at ${resumesAt}, past the held record ${version}`);
+		assert.equal(await resumeCursor(), cursor, 'the reconnect resumes where the first connection did');
 		sendOffered();
 		await until(() => results().length || socket.closes.length, 'the body to be requested');
 		assert.deepEqual(results()[0]?.[1], [[-1, true]]);
@@ -466,7 +465,14 @@ describe('blobs a record claims (harper-pro#659)', function () {
 			return callbacks;
 		}
 
-		async function fetchUnkept(id) {
+		async function runDiscard(discard, between = () => {}) {
+			const later = await captureTimers(1000, 1000, () => discard());
+			await between();
+			for (const callback of later) callback();
+		}
+
+		/** Fetch a record no replica is kept of. `beforeLastChunk` runs while its blob is still arriving. */
+		async function fetchUnkept(id, beforeLastChunk) {
 			announceTable(Rows.tableId);
 			await new Promise((resolve) => setImmediate(resolve));
 			const announced = [];
@@ -475,9 +481,25 @@ describe('blobs a record claims (harper-pro#659)', function () {
 			const discards = await captureTimers(59_000, 60_000, async (scheduled) => {
 				const pending = session.getRecord({ table: Rows, id });
 				const [, requestId] = socket.sent.findLast((frame) => frame[0] === GET_RECORD);
-				sendBlob(getFileId(announced[0]));
+				const fileId = getFileId(announced[0]);
+				const bytes = Buffer.from(PAYLOAD);
+				const sendRest = (offset) =>
+					socket.emit(
+						'message',
+						encode([BLOB_CHUNK, { fileId, size: bytes.length, finished: true }, bytes.subarray(offset)])
+					);
+				if (beforeLastChunk)
+					socket.emit(
+						'message',
+						encode([BLOB_CHUNK, { fileId, size: bytes.length, finished: false }, bytes.subarray(0, 100)])
+					);
+				else sendRest(0);
 				socket.emit('message', encode([GET_RECORD_RESPONSE, requestId, { value, version: (lastVersion += 10) }]));
 				fetched = (await pending).value.payload;
+				if (beforeLastChunk) {
+					await beforeLastChunk(fetched, scheduled);
+					sendRest(100);
+				}
 				assert.equal(await fetched.text(), PAYLOAD);
 				await until(() => scheduled.length, 'the discard to be scheduled');
 			});
@@ -486,11 +508,7 @@ describe('blobs a record claims (harper-pro#659)', function () {
 			return {
 				fetched,
 				fileState,
-				async discard(between = () => {}) {
-					const later = await captureTimers(1000, 1000, () => discards[0]());
-					await between();
-					for (const callback of later) callback();
-				},
+				discard: (between) => runDiscard(discards[0], between),
 			};
 		}
 
@@ -539,6 +557,22 @@ describe('blobs a record claims (harper-pro#659)', function () {
 			await fetch.discard(async () => (commit = await encodeReuse('reused-during-discard', fetch)));
 			await commit();
 			await assertKept('reused-during-discard', fetch);
+		});
+
+		(holdsCommits ? it : it.skip)('keeps the file of a write that waits for a slow transfer', async () => {
+			let stored;
+			const fetch = await fetchUnkept('reused-while-arriving', async (fetched, scheduled) => {
+				const encoded = getBlobHoldStateForTesting(Rows.primaryStore.rootStore, getFileId(fetched)).watch();
+				stored = Rows.put({ id: 'reused-while-arriving', payload: fetched });
+				await until(encoded.referenced, 'the reusing write to encode');
+				encoded.release();
+				assert.equal(Rows.primaryStore.getEntry('reused-while-arriving'), undefined, 'premise: it is uncommitted');
+				await new Promise((resolve) => setTimeout(resolve, 50)); // a discard that does not wait is scheduled by now
+				if (scheduled.length) await runDiscard(scheduled[0]);
+			});
+			await stored;
+			await fetch.discard();
+			await assertKept('reused-while-arriving', fetch);
 		});
 
 		it('reclaims the file when no row references it', async () => {
