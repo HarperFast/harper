@@ -1,12 +1,20 @@
 /** Drives replicateOverWS over a fake socket: an unclaimed blob is released after two settled record frames (#659). */
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
+import { existsSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { decode, encode } from 'msgpackr';
 import { get as getEnv, setHdbBasePath, setProperty } from '#src/utility/environment/environmentManager';
 import { loadGQLSchema } from '#src/resources/graphql';
 import { databases, table } from '#src/resources/databases';
 import { HAS_BLOBS, createAuditEntry } from '#src/resources/auditStore';
-import { getFileId, isBlobReceiveInFlight } from '#src/resources/blob';
+import {
+	getBlobHoldStateForTesting,
+	getFileId,
+	getFilePathForBlob,
+	isBlobReceiveInFlight,
+	setDeletionDelay,
+} from '#src/resources/blob';
 import { FrameWriter } from '#src/pro/replication/frameWriter';
 import { buildLocalCapabilities } from '#src/pro/replication/protocolCapabilities';
 import {
@@ -16,6 +24,9 @@ import {
 	replicateOverWS,
 } from '#src/pro/replication/replicationConnection';
 import { setReplicator } from '#src/pro/replication/replicator';
+
+// an import would load a second copy beside the one Harper requires
+const { Transaction: RocksTransaction } = createRequire(import.meta.url)('@harperfast/rocksdb-js');
 
 const NODE_NAME = 140;
 const NODE_NAME_TO_ID_MAP = 141;
@@ -179,7 +190,7 @@ describe('blobs a record claims (harper-pro#659)', function () {
 	const TABLE_ID = 41;
 	// Its own database: a blob row in a shared one would reach other suites' full copies of it.
 	const DATABASE = 'orphan_blob_claim';
-	let Rows, donor, socket, barrierId;
+	let Rows, donor, socket, session, barrierId;
 	let lastVersion;
 
 	before(async () => {
@@ -202,10 +213,13 @@ describe('blobs a record claims (harper-pro#659)', function () {
 		socket?.close();
 		socket = new FakeSocket();
 		if (connection) connection.socket = socket;
-		replicateOverWS(socket, { connection }, { name: PEER, replicates: true });
+		session = replicateOverWS(socket, { connection }, { name: PEER, replicates: true });
 		socket.emit('message', encode([NODE_NAME, PEER, DATABASE, [], buildLocalCapabilities(90_000, false, true)]));
 		await until(() => socket.sent.some((frame) => frame[0] === NODE_NAME) || socket.closes.length, 'the handshake');
 		socket.emit('message', encode([NODE_NAME_TO_ID_MAP, { [PEER]: 0 }, [PEER]]));
+		announceTable(TABLE_ID);
+	}
+	function announceTable(tableId) {
 		const encoder = Rows.primaryStore.encoder;
 		socket.emit(
 			'message',
@@ -217,7 +231,7 @@ describe('blobs a record claims (harper-pro#659)', function () {
 					attributes: Rows.attributes,
 					schemaDefined: true,
 				},
-				TABLE_ID,
+				tableId,
 				Rows.tableName,
 			])
 		);
@@ -376,5 +390,112 @@ describe('blobs a record claims (harper-pro#659)', function () {
 		await until(() => !isBlobReceiveInFlight(fileId), 'the owner save to settle');
 		assert.equal(await owner.payload.text(), resent);
 		assert.deepEqual(socket.closes, []);
+	});
+
+	describe('discarding the blobs of a fetched record that was not kept', () => {
+		const holdsCommits = process.env.HARPER_STORAGE_ENGINE !== 'lmdb';
+		before(() => setDeletionDelay(0));
+		after(() => setDeletionDelay(undefined));
+
+		/** Run `action`, and return what it scheduled for `shortest` to `longest` ms instead of scheduling it. */
+		async function captureTimers(shortest, longest, action) {
+			const { setTimeout } = globalThis;
+			const callbacks = [];
+			globalThis.setTimeout = (callback, ms, ...args) => {
+				if (!(ms >= shortest && ms <= longest)) return setTimeout(callback, ms, ...args);
+				callbacks.push(callback);
+				return { unref() {} };
+			};
+			try {
+				await action(callbacks);
+			} finally {
+				globalThis.setTimeout = setTimeout;
+			}
+			return callbacks;
+		}
+
+		async function fetchUnkept(id) {
+			announceTable(Rows.tableId);
+			await new Promise((resolve) => setImmediate(resolve));
+			const announced = [];
+			const value = donorRecord((blob) => announced.push(blob));
+			let fetched;
+			const discards = await captureTimers(59_000, 60_000, async (scheduled) => {
+				const pending = session.getRecord({ table: Rows, id });
+				const [, requestId] = socket.sent.findLast((frame) => frame[0] === GET_RECORD);
+				sendBlob(getFileId(announced[0]));
+				socket.emit('message', encode([GET_RECORD_RESPONSE, requestId, { value, version: (lastVersion += 10) }]));
+				fetched = (await pending).value.payload;
+				assert.equal(await fetched.text(), PAYLOAD);
+				await until(() => scheduled.length, 'the discard to be scheduled');
+			});
+			assert.equal(discards.length, 1, 'premise: only the discard is scheduled about a minute out');
+			const fileState = () => getBlobHoldStateForTesting(Rows.primaryStore.rootStore, getFileId(fetched));
+			return {
+				fetched,
+				fileState,
+				async discard(between = () => {}) {
+					const later = await captureTimers(1000, 1000, () => discards[0]());
+					await between();
+					for (const callback of later) callback();
+				},
+			};
+		}
+
+		/** Store a row that references `blob`, stopping between the encode and the commit. */
+		async function encodeReuse(id, { fetched, fileState }) {
+			const encoded = fileState().watch();
+			const { commit: nativeCommit } = RocksTransaction.prototype;
+			let release;
+			RocksTransaction.prototype.commit = function (...args) {
+				if (!encoded.referenced()) return nativeCommit.apply(this, args);
+				RocksTransaction.prototype.commit = nativeCommit;
+				return new Promise((resolve) => (release = resolve)).then(() => nativeCommit.apply(this, args));
+			};
+			let stored;
+			try {
+				stored = Rows.put({ id, payload: fetched });
+				await until(() => release, 'the reusing write to encode');
+			} finally {
+				RocksTransaction.prototype.commit = nativeCommit;
+				encoded.release();
+			}
+			assert.equal(Rows.primaryStore.getEntry(id), undefined, 'premise: the reusing write is uncommitted');
+			return () => {
+				release();
+				return stored;
+			};
+		}
+
+		async function assertKept(id, { fileState }) {
+			await until(() => !fileState().pendingReclamation, 'a queued reclamation to finish or be cancelled');
+			assert.equal(await Rows.primaryStore.getEntry(id).value.payload.text(), PAYLOAD);
+			assert.deepEqual(socket.closes, []);
+		}
+
+		(holdsCommits ? it : it.skip)('keeps the file of a write that is uncommitted when the discard starts', async () => {
+			const fetch = await fetchUnkept('reused-before-discard');
+			const commit = await encodeReuse('reused-before-discard', fetch);
+			await fetch.discard(commit);
+			await commit();
+			await assertKept('reused-before-discard', fetch);
+		});
+
+		(holdsCommits ? it : it.skip)('keeps the file of a write encoded during the discard', async () => {
+			const fetch = await fetchUnkept('reused-during-discard');
+			let commit;
+			await fetch.discard(async () => (commit = await encodeReuse('reused-during-discard', fetch)));
+			await commit();
+			await assertKept('reused-during-discard', fetch);
+		});
+
+		it('reclaims the file when no row references it', async () => {
+			const { fetched, discard } = await fetchUnkept('unreferenced');
+			const filePath = getFilePathForBlob(fetched);
+			assert.ok(existsSync(filePath), 'premise: the fetched blob is stored in a file');
+			await discard();
+			await until(() => !existsSync(filePath), 'the file to be reclaimed');
+			assert.deepEqual(socket.closes, []);
+		});
 	});
 });

@@ -11052,30 +11052,37 @@ export function replicateOverWS(
 											// when they can be safely deleted (we might be able to use a WeakRef with CleanupRegistry).
 											// For now, this should give us plenty of time and provide adequate cleanup measures.
 											// A concurrent fetch of the same record shares these files, so only the ones the
-											// row does not reference by then go. A sweep's delay starts once its saves settle.
-											const removeUnkept = async () => {
-												let retained: Set<string> | undefined;
-												try {
-													retained = collectRetainedFileIds((await requestedTable?.primaryStore.getEntry(key))?.value);
-												} catch {
-													// the table is gone: no row of it can hold these files
-												}
-												for (const blob of blobsToDelete) {
-													try {
-														if (
-															!retained?.has(getFileId(blob)) &&
-															!inPlaceRepairedBlobs.has(blob) &&
-															(!repair || sweepMintedBlobs?.has(blob))
-														)
-															deleteBlob(blob);
-													} catch (error) {
-														logger.debug?.(connectionId, 'Could not clean up a fetched blob of', key, error);
-													}
-												}
+											// row does not reference by then go, and the capture keeps those a record encodes after it
+											// starts; the delay between the two lets a write that had already encoded them commit.
+											const removeUnkept = () => {
+												const reclaim = captureBlobReclamation(
+													blobsToDelete.filter(
+														(blob) => !inPlaceRepairedBlobs.has(blob) && (!repair || sweepMintedBlobs?.has(blob))
+													)
+												);
+												return new Promise<void>((resolve) => {
+													setTimeout(async () => {
+														try {
+															let retained: Set<string> | undefined;
+															try {
+																const stored = requestedTable?.primaryStore.getEntry(key);
+																retained = collectRetainedFileIds((stored?.then ? await stored : stored)?.value);
+															} catch {
+																// the table is gone: no row of it can hold these files
+															}
+															reclaim(retained);
+														} catch (error) {
+															logger.warn?.(connectionId, 'Error discarding the blobs of an unkept record', key, error);
+														} finally {
+															resolve();
+														}
+													}, 1000).unref();
+												});
 											};
-											if (repair)
-												void Promise.allSettled(sweepSettles ?? []).then(() => scheduleNotKeptCleanup(removeUnkept));
-											else scheduleNotKeptCleanup(removeUnkept);
+											// The delay starts once the files are complete, as a write that stores one again waits for that.
+											void Promise.allSettled([...(sweepSettles ?? []), ...blobsToDelete.map(isSaving)]).then(() =>
+												scheduleNotKeptCleanup(removeUnkept)
+											);
 										}
 									});
 								},
