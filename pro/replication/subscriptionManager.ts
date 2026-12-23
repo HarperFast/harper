@@ -2316,22 +2316,27 @@ export async function startOnMainThread(options) {
 				let hasMovedNodes = false;
 				const liveWorkers = replicationWorkers();
 				const moving = existingWorkerEntry.nodes;
-				// Before any move can throw, so a retired proxy is never left listed on this host.
 				existingWorkerEntry.nodes = [moving[0]]; // only keep our own subscription
 				for (const node of moving) {
-					// A proxy this peer hosted for another node moves too, a main-thread one included; its own session
-					// would reconnect with this peer.
-					if (node !== moving[0]) retireProxy(connection.database, existingWorkerEntry.url, node, liveWorkers);
-					if (nodes.some((n) => n.name === node.name)) {
-						logger.info(`Disconnected node is already failing over to ${nextNodeName} for ${connection.database}`);
-						continue;
+					try {
+						// A proxy this peer hosted for another node moves too, a main-thread one included; its own session
+						// would reconnect with this peer.
+						if (node !== moving[0]) retireProxy(connection.database, existingWorkerEntry.url, node, liveWorkers);
+						if (nodes.some((n) => n.name === node.name)) {
+							logger.info(`Disconnected node is already failing over to ${nextNodeName} for ${connection.database}`);
+							continue;
+						}
+						if (node.endTime < Date.now()) continue; // already expired
+						nodes.push(node);
+						recordShardingWait(connection.database, node.name, false);
+						logger.info(`Failing over ${connection.database} from ${connection.name} to ${nextNodeName}`);
+						connectToNextWorker(node, connection.database, failoverWorkerEntry.nodes[0]);
+						hasMovedNodes = true;
+					} catch (error) {
+						// The rest still move; a proxy that could not stays listed here, so the next failover retries it.
+						if (node !== moving[0]) existingWorkerEntry.nodes.push(node);
+						logger.error('Error failing over node', connection.database, node.name, error);
 					}
-					if (node.endTime < Date.now()) continue; // already expired
-					nodes.push(node);
-					recordShardingWait(connection.database, node.name, false);
-					logger.info(`Failing over ${connection.database} from ${connection.name} to ${nextNodeName}`);
-					connectToNextWorker(node, connection.database, failoverWorkerEntry.nodes[0]);
-					hasMovedNodes = true;
 				}
 				if (!hasMovedNodes) {
 					logger.info(`Disconnected node ${connection.name} has no nodes to fail over to ${nextNodeName}`);
