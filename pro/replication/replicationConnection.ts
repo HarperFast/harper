@@ -10770,48 +10770,55 @@ export function replicateOverWS(
 										),
 								};
 								let targetConsumed = false;
-								decodeBlobsWithWrites(
-									() => {
-										entry.value = tableDecoders[tableId].decoder.decode(entry.value);
-										entry.key = key;
-										entry.repairSettled = Promise.all(repairFetch.settled);
-										entry.repairSettled.catch(() => {});
-										// a paused socket delivers no chunks through no fault of the donor: the stream sweep does not count it either
-										entry.repairProgress = () =>
-											pauseReasons > 0
-												? Date.now()
-												: [...repairFetch.streams, ...repairFetch.observed].reduce(
-														(latest, stream) => Math.max(latest, stream.lastChunk ?? 0),
-														0
-													);
-										entry.repairAbort = () => {
-											for (const stream of repairFetch.streams)
-												// a delivery that joined the transfer holds the link's cursor on it: leave it to finish
-												if (!(stream as { joinedByDelivery?: boolean }).joinedByDelivery)
-													stream.destroy(new Error('Blob repair transfer abandoned by the requester'));
-										};
-										void resolve(entry);
-									},
-									auditStore?.rootStore,
-									(remoteBlob) => {
-										if (targetConsumed) {
-											discardIncomingBlobStream(remoteBlob);
-											return remoteBlob;
+								try {
+									decodeBlobsWithWrites(
+										() => {
+											entry.value = tableDecoders[tableId].decoder.decode(entry.value);
+											entry.key = key;
+											entry.repairSettled = Promise.all(repairFetch.settled);
+											entry.repairSettled.catch(() => {});
+											// a paused socket delivers no chunks through no fault of the donor: the stream sweep does not count it either
+											entry.repairProgress = () =>
+												pauseReasons > 0
+													? Date.now()
+													: [...repairFetch.streams, ...repairFetch.observed].reduce(
+															(latest, stream) => Math.max(latest, stream.lastChunk ?? 0),
+															0
+														);
+											entry.repairAbort = () => {
+												for (const stream of repairFetch.streams)
+													// a delivery that joined the transfer holds the link's cursor on it: leave it to finish
+													if (!(stream as { joinedByDelivery?: boolean }).joinedByDelivery)
+														stream.destroy(new Error('Blob repair transfer abandoned by the requester'));
+											};
+											void resolve(entry);
+										},
+										auditStore?.rootStore,
+										(remoteBlob) => {
+											if (targetConsumed) {
+												discardIncomingBlobStream(remoteBlob);
+												return remoteBlob;
+											}
+											targetConsumed = true;
+											return receiveBlobs(
+												remoteBlob,
+												key,
+												undefined,
+												repair.target,
+												tableDecoders[tableId]?.name,
+												undefined,
+												undefined,
+												undefined,
+												repairFetch
+											);
 										}
-										targetConsumed = true;
-										return receiveBlobs(
-											remoteBlob,
-											key,
-											undefined,
-											repair.target,
-											tableDecoders[tableId]?.name,
-											undefined,
-											undefined,
-											undefined,
-											repairFetch
-										);
-									}
-								);
+									);
+								} catch (error) {
+									// a fault setting up the in-place receive fails this fetch, not the donor's link
+									for (const stream of repairFetch.streams)
+										if (!(stream as { joinedByDelivery?: boolean }).joinedByDelivery) stream.destroy(error as Error);
+									reject(error);
+								}
 							}
 						} else if (entry) {
 							let blobsToDelete: any[];
@@ -14978,6 +14985,12 @@ export function replicateOverWS(
 				);
 			}
 		} catch (error) {
+			if (repairFetch && !reclaimedBeforeRecord) {
+				// the link stays up for a failed repair fetch, so release its transfer here rather than at close
+				if (blobsInFlight.get(streamKey) === stream) blobsInFlight.delete(streamKey);
+				stream.destroy(error as Error);
+				unregisterBlobReceiveInFlight(blobId, auditStore?.rootStore);
+			}
 			// Outside blobsInFlight, no sweep or close would release the marker a failed setup leaves.
 			if (reclaimedBeforeRecord) unregisterBlobReceiveInFlight(blobId, auditStore?.rootStore);
 			throw error;

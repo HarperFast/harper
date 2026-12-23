@@ -518,6 +518,38 @@ describe('replicate: false on the send paths (harper-pro#883)', function () {
 		assert.equal(socket.closes.length, 0);
 	});
 
+	it('rejects the repair request, keeping the donor link up, when setting up the in-place receive throws (harper#2134)', async () => {
+		const table = tables.ReplicateFalseBlobs;
+		await table.put({ id: 'throws', payload: createBlob(Buffer.alloc(16384, 3)) });
+		socket.emit('message', structureFrame(table, 30));
+		for (let turn = 0; turn < 20; turn++) await new Promise((resolve) => setImmediate(resolve));
+		const stored = table.primaryStore.getEntry('throws');
+		const target = stored.value.payload;
+		const value = Buffer.from(encodeCopyRecordValue(table.primaryStore, stored.value, () => {}));
+		Object.defineProperty(target, 'size', {
+			get() {
+				throw new Error('setup fault');
+			},
+		});
+		const pending = session.getRecord({
+			table,
+			id: 'throws',
+			blobRepairOnly: true,
+			entry: stored,
+			repairTarget: target,
+			timeoutMs: 5_000,
+		});
+		const request = socket.sent.filter((frame) => frame[0] === GET_RECORD).at(-1);
+		socket.emit(
+			'message',
+			encode([GET_RECORD_RESPONSE, request[1], { value, version: stored.version, originNode: getThisNodeName() }])
+		);
+		await assert.rejects(pending, /setup fault/);
+		assert.equal(socket.closes.length, 0, 'the donor link stays up');
+		const store = table.primaryStore.rootStore ?? table.primaryStore;
+		assert.equal(isBlobReceiveInFlight(getFileId(target), store), false, 'and the failed transfer is released');
+	});
+
 	it('resolves a tied repair answer that carries no row to false without disturbing the socket (harper#2134)', async () => {
 		const table = tables.ReplicateFalseBlobs;
 		socket.emit('message', structureFrame(table, 28));
