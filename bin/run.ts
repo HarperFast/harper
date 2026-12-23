@@ -142,7 +142,7 @@ async function initialize(calledByInstall = false, calledByMain = false) {
 		}
 	}
 
-	// The first read caches the mode, so it otherwise follows the config update above, which can set storage.readOnly
+	// Follows the config update, which can set storage.readOnly
 	if (isReadOnlyMode()) {
 		console.log(chalk.yellow('\n*** RUNNING IN READ-ONLY MODE ***'));
 		console.log(chalk.yellow('Database writes are disabled. Analytics collection is disabled.\n'));

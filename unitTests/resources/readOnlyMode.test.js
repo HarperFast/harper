@@ -36,6 +36,8 @@ describe('HARPER_READONLY', () => {
 		['true', true],
 		['TRUE', true],
 		['1', true],
+		['off', true],
+		['no', true],
 	]) {
 		it(`${value === undefined ? 'unset' : JSON.stringify(value)} is ${expected ? 'read-only' : 'writable'}`, () => {
 			if (value === undefined) delete process.env.HARPER_READONLY;

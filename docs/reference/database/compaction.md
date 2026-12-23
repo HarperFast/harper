@@ -109,10 +109,10 @@ STORAGE_COMPACTONSTART=true STORAGE_COMPACTONSTARTKEEPBACKUP=true harper
 
 ### Options
 
-| Option                     | Type    | Default | Description                                                                       |
-| -------------------------- | ------- | ------- | --------------------------------------------------------------------------------- |
-| `compactOnStart`           | Boolean | `false` | Compact eligible LMDB databases at startup. Resets to `false` before the attempt. |
-| `compactOnStartKeepBackup` | Boolean | `false` | Retain the backup copy created during compact on start                            |
+| Option                     | Type    | Default | Description                                                                                         |
+| -------------------------- | ------- | ------- | --------------------------------------------------------------------------------------------------- |
+| `compactOnStart`           | Boolean | `false` | Compact eligible LMDB databases at the next writable startup. Resets to `false` before the attempt. |
+| `compactOnStartKeepBackup` | Boolean | `false` | Retain the backup copy created during compact on start                                              |
 
 > **Note:** Re-enable `compactOnStart` in the configuration file for each startup where you want it to run. An environment override can request compaction on every startup.
 

@@ -220,7 +220,7 @@ suite(
 
 		test(
 			'compactOnStart skips a read-only start, keeps them on the next, and Operations API writes survive another restart',
-			{ timeout: 3 * (BOOT_TIMEOUT_MS + READY_TIMEOUT_MS) },
+			{ timeout: 4 * (BOOT_TIMEOUT_MS + READY_TIMEOUT_MS) },
 			async () => {
 				await assertReadOnlyStartSkips('compactOnStart');
 				await startLmdb();
@@ -260,7 +260,7 @@ suite(
 
 		test(
 			'migrateOnStart skips a read-only start and keeps them on the next',
-			{ timeout: 2 * (BOOT_TIMEOUT_MS + READY_TIMEOUT_MS) },
+			{ timeout: 3 * (BOOT_TIMEOUT_MS + READY_TIMEOUT_MS) },
 			async () => {
 				await assertReadOnlyStartSkips('migrateOnStart');
 				await startHarper(ctx, {

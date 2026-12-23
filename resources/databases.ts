@@ -1871,6 +1871,13 @@ function reportRelationshipError(key: string, message: string): void {
 	logger.error(message);
 }
 
+function incompleteRestoreAdvice(databaseName: string): string {
+	if (!isReadOnlyMode()) return 'rerun the restore to recover';
+	// an unloaded system database stops a writable start too
+	if (databaseName === 'system') return 'rerun the restore with Harper stopped';
+	return 'start Harper writable, then rerun the restore if it is still blocked';
+}
+
 /**
  * Scan a databases directory's entries for restore lock/marker files and return the names of
  * databases that must not be loaded: a held restore lock means a restore is in progress in some
@@ -1892,7 +1899,7 @@ function databasesBlockedByRestore(databasePath: string): Set<string> {
 				);
 			} else {
 				logger.error(
-					`Incomplete restore of database '${dbName}' detected (a restore started but did not finish); not loading it — ${isReadOnlyMode() ? 'start Harper writable, then rerun the restore if it is still blocked' : 'rerun the restore to recover'}`
+					`Incomplete restore of database '${dbName}' detected (a restore started but did not finish); not loading it — ${incompleteRestoreAdvice(dbName)}`
 				);
 			}
 			blocked.add(dbName);
@@ -3454,7 +3461,7 @@ function openUnlessBlocked(rootPath: string, dbName: string, load: () => void): 
 		(state) => {
 			// a drop holds this lock exclusively too, so 'in-progress' cannot be attributed to a restore
 			logger.warn(
-				`Not loading database '${dbName}': ${state === 'in-progress' ? 'a restore or drop is in progress' : state === 'pending' ? 'a restore has reserved it' : 'an incomplete restore must be rerun'}`
+				`Not loading database '${dbName}': ${state === 'in-progress' ? 'a restore or drop is in progress' : state === 'pending' ? 'a restore has reserved it' : `a restore did not finish; ${incompleteRestoreAdvice(dbName)}`}`
 			);
 			return undefined;
 		}

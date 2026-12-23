@@ -936,7 +936,7 @@ function describePendingRestores(scanned: ScannedReceipt[]): string[] {
 			pending.push(`${file} (unreadable, so it needs cancel=true, then a restore if still blocked: ${read.reason})`);
 		else if (read.receipt.state === 'terminal')
 			pending.push(
-				`'${read.receipt.database}' (${read.receipt.route}, terminal, so it needs another restore, or cancel=true if it had not begun replacing the database)`
+				`'${read.receipt.database}' (${read.receipt.route}, terminal, so it needs another restore${restoreMarkerPresent(read.receipt.database_path) ? '' : ' or cancel=true'})`
 			);
 		else pending.push(`'${read.receipt.database}' (${read.receipt.route}, ${read.receipt.state})`);
 	}
