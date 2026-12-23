@@ -3612,27 +3612,12 @@ export function captureBlobReclamation(object: any): (retainedFileIds?: Set<stri
 }
 
 /**
- * Delete blobs in an object, recursively searching for blobs. When `retainedFileIds`
- * is supplied, blobs whose fileId is in that set are skipped — used by the update path
- * to avoid deleting a blob the new record still references.
- *
- * Background: `RecordEncoder` calls this with the *prior* row's value on every update.
- * If a caller updates an unrelated attribute on a row that still carries a file-backed
- * blob, the unfiltered delete unlinks the blob file ~`deletionDelay` ms later, even
- * though the new row still references the same fileId. The retainedFileIds set
- * prevents that data loss.
- *
- * @param object
- * @param retainedFileIds optional set of fileIds the caller wants to keep on disk
+ * Delete the blobs of a row that is being dropped with its table or database, recursively searching for them. This
+ * starts watching for references only as it queues, so where a later write can reference the same files, use
+ * {@link captureBlobReclamation} instead.
  */
-export function deleteBlobsInObject(object: any, retainedFileIds?: Set<string>): void {
-	findBlobsInObject(object, (blob) => {
-		if (retainedFileIds?.size) {
-			const fileId = getFileId(blob);
-			if (fileId && retainedFileIds.has(fileId)) return;
-		}
-		deleteBlob(blob);
-	});
+export function deleteBlobsInObject(object: any): void {
+	findBlobsInObject(object, deleteBlob);
 }
 
 /**

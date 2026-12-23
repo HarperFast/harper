@@ -10929,10 +10929,9 @@ export function replicateOverWS(
 											// The blobs are asynchronously used, and it is very difficult to actually know
 											// when they can be safely deleted (we might be able to use a WeakRef with CleanupRegistry).
 											// For now, this should give us plenty of time and provide adequate cleanup measures.
-											// A concurrent fetch of the same record shares these files, so only the ones the
-											// row does not reference by then go. A fetch whose row write is encoded and not yet
-											// committed is invisible to that check, so give it a second to land after capturing the
-											// references; one encoded after the capture cancels the reclamation.
+											// A concurrent fetch of the same record shares these files: the row check keeps what a
+											// committed one references, the capture what a later one encodes, and the second between
+											// them lets one already encoded commit.
 											setTimeout(() => {
 												const reclaim = captureBlobReclamation(blobsToDelete);
 												setTimeout(() => {

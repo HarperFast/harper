@@ -6757,9 +6757,9 @@ export function makeTable(options): TableResourceClass {
 					// the entry read in this transaction, not the caller's copy: a resequenced write can reuse its version
 					updateIndices(id, entry.value, null, options, false, Boolean(entry.metadataFlags & INVALIDATED));
 					stageDerivedIndexEviction(transaction as RocksTransaction, id, existingVersion);
-					// not removeEntry: it queues blob reclamation at staging, and this commit can still conflict
-					primaryStore.removeSync(id, options);
+					// not removeEntry: this commit can still conflict, and does not run the transaction's postCommitNotifications
 					if (entry.value && entry.metadataFlags & HAS_BLOBS) releaseBlobs = captureBlobReclamation(entry.value);
+					primaryStore.removeSync(id, options);
 				}
 				committed = true;
 				// Eviction is best-effort cleanup, run fire-and-forget from the read path as well as the

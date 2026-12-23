@@ -439,7 +439,11 @@ export class LMDBTransaction extends DatabaseTransaction {
 					// later write retained survives). Deferred until here so a retry that *would* have
 					// referenced the blob can flip skipped/superseded back to false first.
 					for (const write of this.writes) {
-						if (write?.savedBlobs && (write.skipped || (write.superseded && !write.blobsAuditReferenced)))
+						if (
+							unusedBlobs &&
+							write?.savedBlobs &&
+							(write.skipped || (write.superseded && !write.blobsAuditReferenced))
+						)
 							cleanupUnusedBlobs(
 								write.savedBlobs,
 								collectRetainedFileIds(write.store.getEntry(write.key)?.value),
