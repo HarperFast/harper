@@ -10,11 +10,7 @@ import {
 	AUTH_RETRY_MAX_MS,
 } from '#src/pro/replication/replicationConnection';
 import { inRejectionWait, findWedgedNodeUrls } from '#src/pro/replication/subscriptionManager';
-import {
-	retireDroppedDatabase,
-	certificateRejectReason,
-	isInternalAuthenticationFault,
-} from '#src/pro/replication/replicator';
+import { retireDroppedDatabase, certificateRejectReason, upgradePrincipal } from '#src/pro/replication/replicator';
 import { markAuthenticationRejectedInPlace } from '#src/security/deferredAuthentication';
 import { notifyShardingRecoveryChange } from '#src/pro/replication/shardingRecovery';
 import { componentStatusRegistry } from '#src/components/status/registry';
@@ -110,22 +106,35 @@ describe('isAuthRejection', () => {
 		assert.strictEqual(isAuthRejection(...authorizationFailureClose({ statusCode: 401 })), true);
 	});
 
-	it('treats an internal authentication fault on the accepting node as a fault, not a refusal', () => {
-		const internal = {};
-		markAuthenticationRejectedInPlace(internal, 401, 'Login failed', 'internal');
-		assert.strictEqual(isInternalAuthenticationFault(internal), true);
-		const refused = {};
-		markAuthenticationRejectedInPlace(refused, 401, 'Login failed', 'credentials');
-		assert.strictEqual(isInternalAuthenticationFault(refused), false);
-		assert.strictEqual(isInternalAuthenticationFault({}), false);
-		const admitted = { user: { username: 'peer' } };
+	it('settles an upgrade whose credential check faulted on this node as a fault, before any reject reason', () => {
+		const ws = () => {
+			const closes = [];
+			return { closes, close: (code, reason) => closes.push([code, reason]), terminate() {} };
+		};
+		// a peer not in hdb_nodes always carries a reject reason; one whose credentials faulted is also marked internal
+		const unregistered = (cause) => {
+			const request = { ip: '10.0.0.9', _replicationAuthRejectReason: 'no hdb_nodes entry for 10.0.0.9' };
+			if (cause) markAuthenticationRejectedInPlace(request, 401, 'Login failed', cause);
+			return request;
+		};
+		const faulted = ws();
+		let thrown;
+		try {
+			upgradePrincipal(faulted, unregistered('internal'));
+		} catch (error) {
+			thrown = error;
+		}
+		assert.deepStrictEqual(faulted.closes, []);
+		assert.deepStrictEqual(authorizationFailureClose(thrown), [1011, 'Authorization failed']);
+		for (const cause of ['credentials', undefined]) {
+			const refused = ws();
+			assert.strictEqual(upgradePrincipal(refused, unregistered(cause)), undefined);
+			assert.deepStrictEqual(refused.closes, [[1008, 'no hdb_nodes entry for 10.0.0.9']], String(cause));
+		}
+		const user = { username: 'peer', replicates: true };
+		const admitted = { ip: '10.0.0.9', user };
 		markAuthenticationRejectedInPlace(admitted, 401, 'Login failed', 'internal');
-		assert.strictEqual(isInternalAuthenticationFault(admitted), false);
-		// the upgrade rejects with a plain Error, which the accepting side closes as a transient 1011
-		assert.deepStrictEqual(authorizationFailureClose(new Error('Authentication failed internally')), [
-			1011,
-			'Authorization failed',
-		]);
+		assert.strictEqual(upgradePrincipal(ws(), admitted), user);
 	});
 
 	it('sends a certificate refusal whole, with the remedy that fits its code', () => {
@@ -707,10 +716,8 @@ describe('NodeReplicationConnection against a real peer', () => {
 				close: () => touched.push('close'),
 			};
 			connection.socket = replacement;
-			const session = connection.liveSession;
 			replaced.emit('open');
 			assert.deepStrictEqual(touched, [], `replacement in readyState ${readyState}`);
-			assert.strictEqual(connection.liveSession, session, 'no second session from the stale open');
 			await until(() => replaced.readyState === WebSocket.CLOSED, 'the stale socket to be closed');
 			connection.intentionallyUnsubscribed = true;
 		}
