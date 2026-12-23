@@ -1,4 +1,3 @@
-// Preload: refuses the staged HARPER_SET_CONFIG state the way a full volume does.
 const fs = require('node:fs');
 const { openSync, writeFileSync } = fs;
 

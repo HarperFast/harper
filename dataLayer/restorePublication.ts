@@ -8,7 +8,7 @@
  * dataLayer/DESIGN.md.
  */
 import { existsSync, readdirSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { getEnvironmentData, isMainThread, setEnvironmentData } from 'node:worker_threads';
 import { loadRuntimeModule } from '../utility/packageUtils.js';
 import { ClientError, ServerError } from '../utility/errors/hdbError.ts';
@@ -934,11 +934,13 @@ function describePendingRestores(scanned: ScannedReceipt[]): string[] {
 		if (read.kind === 'absent') continue;
 		if (read.kind === 'unreadable')
 			pending.push(`${file} (unreadable, so it needs cancel=true, then a restore if still blocked: ${read.reason})`);
-		else if (read.receipt.state === 'terminal')
+		else if (read.receipt.state === 'terminal') {
+			// a copied root's receipt still names the original database path
+			const databasePath = join(dirname(dirname(file)), basename(read.receipt.database_path));
 			pending.push(
-				`'${read.receipt.database}' (${read.receipt.route}, terminal, so it needs another restore${restoreMarkerPresent(read.receipt.database_path) ? '' : ' or cancel=true'})`
+				`'${read.receipt.database}' (${read.receipt.route}, terminal, so it needs another restore${restoreMarkerPresent(databasePath) ? '' : ' or cancel=true'})`
 			);
-		else pending.push(`'${read.receipt.database}' (${read.receipt.route}, ${read.receipt.state})`);
+		} else pending.push(`'${read.receipt.database}' (${read.receipt.route}, ${read.receipt.state})`);
 	}
 	return pending;
 }

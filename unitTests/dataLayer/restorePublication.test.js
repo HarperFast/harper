@@ -1662,42 +1662,49 @@ describe('read-only startup restore hooks (engine-independent)', function () {
 		);
 	});
 
-	it('offers cancel=true only for a stopped restore that had not begun replacing its database', async function () {
-		const names = { withdrawable: `ro_stopped_${process.pid}`, replacing: `ro_replacing_${process.pid}` };
-		for (const [kind, name] of Object.entries(names)) {
-			const directory = join(tempRoot, name);
-			mkdirSync(directory, { recursive: true });
-			const lock = acquireRestoreLock(directory);
-			try {
-				writeRestoreReceipt(
-					lock,
-					newRestoreReceipt({
-						route: 'on_restart',
-						state: 'terminal',
-						database: name,
-						database_path: directory,
-						source_database: name,
-						backup_dir: join(tempRoot, 'backups'),
-						backup_id: 1,
-						options: {},
-					})
-				);
-				if (kind === 'replacing') markRestoreDestructive(lock);
-			} finally {
-				releaseRestoreLock(lock);
+	for (const copied of [false, true]) {
+		it(`offers cancel=true only for a stopped restore that had not begun replacing its database${copied ? ', in a copied data root' : ''}`, async function () {
+			const originalRoot = join(tempRoot, 'original');
+			const names = { withdrawable: `ro_stopped_${process.pid}`, replacing: `ro_replacing_${process.pid}` };
+			for (const [kind, name] of Object.entries(names)) {
+				const directory = join(originalRoot, name);
+				mkdirSync(directory, { recursive: true });
+				const lock = acquireRestoreLock(directory);
+				try {
+					writeRestoreReceipt(
+						lock,
+						newRestoreReceipt({
+							route: 'on_restart',
+							state: 'terminal',
+							database: name,
+							database_path: directory,
+							source_database: name,
+							backup_dir: join(tempRoot, 'backups'),
+							backup_id: 1,
+							options: {},
+						})
+					);
+					if (kind === 'replacing') markRestoreDestructive(lock);
+				} finally {
+					releaseRestoreLock(lock);
+				}
 			}
-		}
 
-		__setReadOnlyModeForTest(true);
-		const { lines } = await captureWarnings(() => recoverRestoresAtStartup());
+			const root = copied ? join(tempRoot, 'copy') : originalRoot;
+			if (copied) renameSync(originalRoot, root);
+			databasesModule.databaseRoots = () => [root];
 
-		const warning = lines.find((line) => line.includes(names.replacing)) ?? '';
-		assert.ok(
-			warning.includes(`'${names.withdrawable}' (on_restart, terminal, so it needs another restore or cancel=true)`),
-			warning
-		);
-		assert.ok(warning.includes(`'${names.replacing}' (on_restart, terminal, so it needs another restore)`), warning);
-	});
+			__setReadOnlyModeForTest(true);
+			const { lines } = await captureWarnings(() => recoverRestoresAtStartup());
+
+			const warning = lines.find((line) => line.includes(names.replacing)) ?? '';
+			assert.ok(
+				warning.includes(`'${names.withdrawable}' (on_restart, terminal, so it needs another restore or cancel=true)`),
+				warning
+			);
+			assert.ok(warning.includes(`'${names.replacing}' (on_restart, terminal, so it needs another restore)`), warning);
+		});
+	}
 
 	it('still reports restore safe mode for a pending on_restart receipt whose earlier attempt already started', async function () {
 		const dbName = `ro_started_${process.pid}_${Date.now()}`;
