@@ -10931,8 +10931,9 @@ export function replicateOverWS(
 											// For now, this should give us plenty of time and provide adequate cleanup measures.
 											// A concurrent fetch of the same record shares these files: the row check keeps what a
 											// committed one references, the capture what a later one encodes, and the second between
-											// them lets one already encoded commit.
-											setTimeout(() => {
+											// them lets one already encoded commit. The wait starts when the files are complete, as
+											// a write that stores one again encodes at once and commits only then.
+											const discard = () => {
 												const reclaim = captureBlobReclamation(blobsToDelete);
 												setTimeout(() => {
 													try {
@@ -10947,7 +10948,10 @@ export function replicateOverWS(
 														logger.warn?.(connectionId, 'Error discarding the blobs of an unkept record', key, error);
 													}
 												}, 1000).unref();
-											}, 59000).unref();
+											};
+											void Promise.allSettled(blobsToDelete.map(isSaving)).then(() => {
+												setTimeout(discard, 59000).unref();
+											});
 										}
 									});
 								},
