@@ -36,10 +36,12 @@ describe('a string-path prefix subscription reads one scope on every path', () =
 		[true, 'a'],
 		[9007199254740993n, 'a'],
 		[2e19, 'a'],
-		// 2^53 is both an exact Number and a BigInt level; 2^64 - 1 is the largest BigInt one
+		// 2^53 and 10^19 are both exact Numbers and BigInts
 		[9007199254740992, 'a'],
 		[9007199254740992n, 'b'],
-		// 2^55 + 2 writes the level of the Number it rounds to, 2^55
+		[1e19, 'a'],
+		[10000000000000000000n, 'b'],
+		// 2^55 + 2 writes the level of the Number it rounds to, 2^55; ±(2^64 - 1) are the widest BigInt levels
 		[36028797018963970n, 'a'],
 		[18446744073709551615n, 'a'],
 		[-18446744073709551615n, 'a'],
@@ -74,6 +76,11 @@ describe('a string-path prefix subscription reads one scope on every path', () =
 			['-18446744073709551615/a'],
 		],
 		['a BigInt level past 2^53', { id: '36028797018963970/', isCollection: true }, ['36028797018963970/a']],
+		[
+			'a level past 2^53 both a Number and a BigInt',
+			{ id: '10000000000000000000/', isCollection: true },
+			['10000000000000000000/a', '10000000000000000000/b'],
+		],
 		[
 			'T/1/2/3/4/5/6/#',
 			{ id: '1/2/3/4/5/6/', isCollection: true },
