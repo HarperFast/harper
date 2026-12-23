@@ -59,6 +59,20 @@ describe('main server config for a launched process', () => {
 		});
 	}
 
+	it('drops an inherited STORAGE_READONLY that contradicts the argument, and keeps it otherwise', () => {
+		const original = process.env.STORAGE_READONLY;
+		process.env.STORAGE_READONLY = 'false';
+		try {
+			process.argv = [...originalArgv.slice(0, 2), 'start', '--storage_readOnly=true'];
+			assert.strictEqual(generateMainServerConfig().env.STORAGE_READONLY, undefined);
+			process.argv = [...originalArgv.slice(0, 2), 'start'];
+			assert.strictEqual(generateMainServerConfig().env.STORAGE_READONLY, 'false');
+		} finally {
+			if (original === undefined) delete process.env.STORAGE_READONLY;
+			else process.env.STORAGE_READONLY = original;
+		}
+	});
+
 	it('leaves a launch without the flag writable', () => {
 		process.argv = [...originalArgv.slice(0, 2), 'start'];
 		assert.strictEqual(generateMainServerConfig().env.HARPER_READONLY, undefined);
