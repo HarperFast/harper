@@ -135,6 +135,7 @@ Closing the owning handle releases the fill's lock (`releaseRecordLock` ignores 
 - Skips clean up after commit, never inline: a retry can make the skipped write win. Abort spares files a durable log or audit entry owns (`blobsAuditReferenced`).
 - A deleted file tombstones its `Blob`, so `saveBlob` throws (#2062). `cleanupOrphans` scans every retained audit value: history owns its files.
 - `evict()` unlinks only from its own commit (`evictionBlobs.test.js`); an unavailable source blob never aborts a replicated apply (`blob.test.js`).
+- A repair and a reclaim of one file exclude each other. `repairBlobFile` cancels the file's queued reclamation when it publishes; `options.stillReferenced` refuses the publish (`BlobRepairSupersededError`) when the row has moved on. On the age-cap path `runReclamation` claims the hold slot over its holders, so a write that re-references the file gets `BlobReclamationBusyError` (503) instead of a file being unlinked (`blob.test.js`, harper#2134).
 
 ## Blob compression: policy at `saveBlob`, completeness from the writer lock
 
