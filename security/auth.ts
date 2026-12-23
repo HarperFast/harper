@@ -907,6 +907,13 @@ async function loginWithSession(this: SessionState, username: string, password?:
 		this.providerExpiresAt = undefined;
 		this.endingSession = previousSessionId;
 	}
+	// a row the session branch never judged (the request authenticated another way) that an earlier user of this name
+	// signed in: the login starts a fresh session rather than signing that row's other cookies in
+	const previousRow = this.storedSession;
+	if (previousRow?.user != null && signedInBeforeUser(previousRow, user)) {
+		this.sessionId = undefined;
+		this.storedSession = undefined;
+	}
 	this.publishAfterWrite = true;
 	this.signingIn = user;
 	const stored: { user: unknown; signedInAt?: number } = { user: user && (user.getId?.() ?? user.username) };
@@ -917,6 +924,7 @@ async function loginWithSession(this: SessionState, username: string, password?:
 	} catch (error) {
 		this.sessionId = previousSessionId;
 		this.providerExpiresAt = previousExpiresAt;
+		this.storedSession = previousRow;
 		throw error;
 	}
 	request.user = user;

@@ -218,6 +218,25 @@ describe('authentication session helpers', function () {
 			assert.strictEqual(user?.username, 'admin');
 		});
 
+		it('starts a fresh session for a login on a request authenticated another way over an earlier sign-in', async () => {
+			await databases.system.hdb_session.put({ id, user: 'admin', signedInAt: 1 });
+			await databases.system.hdb_user.patch('admin', { credentials_since: 2 });
+			try {
+				const basicAdmin = `Basic ${Buffer.from('admin:password').toString('base64')}`;
+				const login = await authenticate(
+					remoteRequest({ cookie: cookieFor(id), authorization: basicAdmin }),
+					(request) => request.login('admin', 'password')
+				);
+				const fresh = sessionIdOf(sessionCookie(login.response));
+				assert.notStrictEqual(fresh, id);
+				assert.strictEqual((await databases.system.hdb_session.get(id)).signedInAt, 1, 'the old row is untouched');
+				assert.strictEqual((await authenticate(remoteRequest({ cookie: cookieFor(id) }))).user, undefined);
+				await databases.system.hdb_session.delete(fresh);
+			} finally {
+				await databases.system.hdb_user.patch('admin', { credentials_since: null });
+			}
+		});
+
 		it('accepts a session stored without signedInAt after its user record was created', async () => {
 			await recreatedUser();
 			await databases.system.hdb_session.put({ id, user: USERNAME });
