@@ -58,10 +58,11 @@ async function getJson(url, signal) {
 async function waitForMesh(nodes) {
 	await waitForCondition(
 		async (signal) => {
+			// a node still coming up can refuse cluster_status; keep polling until the deadline
 			const statuses = await Promise.all(
 				nodes.map((n) => sendOperation(n, { operation: 'cluster_status' }, { signal }))
-			);
-			return statuses.every(
+			).catch(() => undefined);
+			return statuses?.every(
 				(s) =>
 					s.connections.length === nodes.length - 1 &&
 					s.connections.every(
