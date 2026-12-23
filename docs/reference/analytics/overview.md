@@ -13,6 +13,133 @@ sidebar_label: 'Overview'
 
 Harper collects real-time telemetry and statistics across all operations, URL endpoints, and messaging topics. This data can be used to monitor server health, understand traffic and usage patterns, identify resource-intensive queries, and inform scaling decisions.
 
+## Scraping metrics
+
+<VersionBadge version="v5.5.0" />
+
+Send `GET /metrics` to the operations server with the same credentials and permissions you use for `get_analytics`.
+The GET checks the authenticated user directly. The POST body's `impersonate` field does not apply.
+Choose a format with the HTTP `Accept` header.
+
+| Accept                                        | Response                                             |
+| --------------------------------------------- | ---------------------------------------------------- |
+| `application/openmetrics-text; version=1.0.0` | OpenMetrics, ending in `# EOF`. This is the default. |
+| `text/plain; version=0.0.4`                   | Prometheus text                                      |
+
+The first scrape starts the running totals, whether it is authorized on the operations server or arrives on the [metrics listener](#scraping-without-credentials). A `HEAD /metrics` on the operations server counts as a scrape; one on the metrics listener does not. Harper includes each report received after that point, apart from samples it skips as invalid or past the series limits in [Names and labels](#names-and-labels).
+The first reporting window can include earlier activity, especially for process and database counters. Use the first reading as a baseline.
+Every collector sees the same totals. Scrapes never clear them. A worker restart keeps them, and a process restart clears them.
+Use `rate()` or `increase()` for changes between scrapes. `harper_process_start_time_seconds` gives the process start time in Unix seconds.
+`harper_build_info` has value 1 and labels `schema_version="1"` and `harper_version`.
+
+The endpoint uses incoming reports and the main thread's existing measurements. It needs no history setting and reads no tables.
+Activity usually appears after the next one-second report. Database and process measurements follow the aggregation schedule.
+With analytics disabled or the node in read-only mode from startup, only start time, build information and the dropped measurement counter are available.
+
+### Scraping without credentials
+
+<VersionBadge version="v5.5.0" />
+
+A collector that cannot hold Harper credentials can scrape a separate listener instead. Set `analytics.metricsPort`, and Harper's main thread opens a plain HTTP listener (no TLS) on that port at `analytics.metricsHost`. Leave `metricsPort` unset and no listener is opened.
+
+The default host is `127.0.0.1`, the IPv4 loopback address only. A collector on the same machine must connect to `127.0.0.1`; `localhost` can resolve to `::1`, where nothing listens.
+
+```yaml
+analytics:
+  metricsPort: 9929
+  metricsHost: 10.0.0.5 # an address only your collector can reach
+```
+
+- It serves `GET /metrics` with the same formats, `Accept` handling, totals and headers as the operations server. The only compression it offers is gzip, when the collector accepts it.
+- `HEAD /metrics` returns the headers only. It does not run a scrape, so it does not start the totals.
+- Harper checks the path first, then the method, then the body. Any other path gets an empty 404, `/metrics` with another method an empty 405, and a `GET` with a body an empty 413. It closes the connection after refusing a body instead of reading it.
+- It renders at most two scrapes at a time; a third gets `503` with `Retry-After: 1`. A connection also gets that `503` for a `GET` it pipelines before its previous scrape has been sent. It closes connections that are slow to send their headers, and ends any response still running after 60 seconds, so a collector that stops reading, or reads slowly, can hold a scrape for up to 60 seconds.
+- Harper reads both settings at startup, so restart after changing them. Harper opens the listener after its own ports, so a `metricsPort` that is already in use, by Harper or anything else, is the one refused: Harper logs an error and runs without the listener.
+
+The listener checks no `Authorization` header, cookie or client certificate, and attaches no Harper user. It is not affected by [`authentication.authorizeLocal`](../security/configuration.md#authorizelocal) and does not need the `get_analytics` permission. Which port a request arrives on is the only access control.
+
+:::warning
+Anyone who can connect to this port can read every metric, including labels that name your databases, tables, resources and operations, and the descriptions of [declared metrics](#declaring-a-metric). Bind it to an address only your collector can reach, such as the container's own address on a private network. Do not publish the port, forward it through a reverse proxy, or bind it to a public interface.
+:::
+
+### Names and labels
+
+Harper prefixes analytics names with `harper_` and replaces each character outside `[a-zA-Z0-9_]` with `_`.
+A named measure adds its name after an underscore, and a known [unit](#units) follows it.
+
+- Counts become counters ending in `_total`. For a Boolean metric, `harper_success_total` counts reports of success or failure and `harper_success_sum_total` counts the true results. The `connections` total is the number of open WebSockets when it was recorded, so it has no sum counter; read the gauge `harper_ws_connections_connections`.
+- Numeric gauges show the latest reading. For `byThread` gauges such as `harper_memory_heapUsed_bytes`, Harper sums the latest reports from live threads. Process RSS is a single reading. For `perThread` gauges and worker utilization, Harper takes the largest reported peak (fields like `maxDelay`) and averages other values across reporting threads.
+- Full-text gauges keep their last reading between samples. When a worker closes its last handle for a named index, Harper removes that worker from the reading. The gauge becomes zero if no workers remain. Database, table and log gauges disappear when the next completed storage collection omits them. This can happen after a failed read. Their counters stay available.
+- Period deltas for resource usage and RocksDB counters accumulate. Use `get_analytics` for nonnumeric fields, including the full-text collector's exact decimal strings.
+- If names collide after sanitizing or adding suffixes, the first family keeps the name. Harper reserves the fixed names and keeps up to 4,096 analytics families. If a report needs more families than remain, Harper refuses its new points together. Each measurement rejected at that limit increments `harper_metrics_dropped_total`. Name collisions and changes of metric kind do not count as capacity losses; Harper logs a warning once for each family a name collision leaves out. If a custom name conflicts with the generated sum, the count can appear without the sum. `harper_response` is reserved for [HTTP responses](#http-responses), and a built-in family's name with its [unit](#units), such as `harper_duration_seconds`, is reserved for that metric, as are the `db-read`, `db-write` and `db-message` histograms' names, such as `harper_db_write`. A row reported under a built-in metric's name in a shape Harper does not record, such as a count under `duration`, is left out with a warning.
+
+Analytics labels are the `path`, `method` and `type` a metric was recorded with, when present. A [declaration](#declaring-a-metric) can give these slots other names. Add host and cluster labels in the scraper.
+Built-in metrics name a slot where it always holds the same kind of value:
+
+| Metric                                                                                   | Labels                                   |
+| ---------------------------------------------------------------------------------------- | ---------------------------------------- |
+| `tls-handshake`, `tls-reused`, `service-unavailable`                                     | `port`                                   |
+| `cache-hit`, `db-read`, `db-write`, `db-message`                                         | `table`                                  |
+| `cache-resolution`                                                                       | `table`, and `outcome` for `type`        |
+| `model-calibrate`                                                                        | `outcome` for `method`                   |
+| `connection`                                                                             | `protocol`, `event`                      |
+| `subscription-overflow`                                                                  | `transport`                              |
+| `mqtt-refused`                                                                           | `reason`, `action`                       |
+| `mqtt-disconnect`                                                                        | `cause`                                  |
+| `fulltext`                                                                               | `index`, `role`                          |
+| `table-size`, `database-size`, `storage-volume`, `rocksdb-stats`, `rocksdb-txnlog-stats` | `database`, `table` and `log` as present |
+
+Harper admits up to 1,000 label combinations per metric and 4,096 series across the process. Each named measure counts separately toward the process limit. A histogram counts once, including all its buckets.
+Admitted series keep their labels for the life of the process. Additional series share one extra `(other)` series per family, in the first label: `path="(other)"`, or the name a declaration gives that slot, such as `database="(other)"`.
+Harper admits the measures of a new row together. If only one slot remains, a new Boolean metric's count and sum both go to overflow. That metric keeps sending new labels to overflow, even if a later report has fewer measures. Existing series keep their labels. If new fields on an existing series cannot all fit, Harper refuses the group and increments `harper_metrics_dropped_total` once per refused field. Traffic can fill the budget before the first storage collection, so check for `(other)` before relying on individual database gauges.
+Unregistered operations without an admitted label, unrecognized HTTP methods and sets of labels longer than 256 bytes after escaping also go there.
+An overflow gauge shows the highest reading among grouped identities in the latest collection or across the latest live thread reports.
+
+Full-text indexes can report at different times. For full-text overflow, Harper uses the latest peak each worker reported for live indexes. A smaller sample can hide a higher reading from another index. Closing one index cannot tell Harper whether all the others closed, so the last peak can remain after they all close. A new live sample replaces it. Disabling full-text telemetry or stopping the worker clears it.
+
+Each report is added to the totals as it arrives, so a scrape reflects every report received before it, apart from the samples skipped as described here.
+An addition that would make a running sum infinite increments `harper_metrics_dropped_total` and leaves the previous value in place. Stored analytics are unaffected.
+
+### Units
+
+Metrics use base units, as Prometheus expects. A family whose unit Harper knows ends in that unit: `_seconds` for times, `_bytes` for sizes and `_ratio` for fractions from 0 to 1. `cpuUtilization`, which exceeds 1 when several cores are busy, has no unit. A counter keeps `_total` after the unit, as in `harper_resource_usage_userCPUTime_seconds_total`. OpenMetrics output adds a `# UNIT` line to each such family; Prometheus text has none.
+
+Harper converts when it writes the response. A value recorded in milliseconds or microseconds is written in seconds, in histogram buckets, `_sum` and gauges alike. Counts are never converted. A family with no known unit keeps its recorded values and has no unit suffix. `get_analytics` and the analytics tables keep the recorded units.
+
+| Metric                                                                                                                                             | Measures                                                       | Unit                             |
+| -------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------- | -------------------------------- |
+| `duration`, `request-time`, `transfer`, `transaction-commit-time`, `mqtt-delivery-latency`, `tls-handshake`, `cache-resolution`, `model-calibrate` | observations                                                   | milliseconds, written as seconds |
+| `bytes-sent`, `bytes-received`                                                                                                                     | observations                                                   | bytes                            |
+| `memory`, `main-thread-utilization`                                                                                                                | `rss`, `heapTotal`, `heapUsed`, `external`, `arrayBuffers`     | bytes                            |
+| `main-thread-utilization`, `utilization`                                                                                                           | `idle`, `active`, `taskQueueLatency`                           | milliseconds, written as seconds |
+| `utilization`                                                                                                                                      | `utilization`                                                  | ratio                            |
+| `resource-usage`                                                                                                                                   | `userCPUTime`, `systemCPUTime`                                 | milliseconds, written as seconds |
+| `event-loop-delay`                                                                                                                                 | `mean`, `maxDelay`                                             | milliseconds, written as seconds |
+| `node-storage`, `table-size`, `database-size`, `storage-volume`                                                                                    | `size`, `used`, `free`, `audit`, `transactionLog`, `available` | bytes                            |
+| `rocksdb-stats`                                                                                                                                    | the byte and cache-size measures                               | bytes                            |
+| `rocksdb-stats`                                                                                                                                    | `stallMicros`                                                  | microseconds, written as seconds |
+| `rocksdb-txnlog-stats`                                                                                                                             | the size and byte measures                                     | bytes                            |
+| `rocksdb-txnlog-stats`, `fulltext`                                                                                                                 | `purgeOldestFileAgeMs`, `observationAgeMilliseconds`           | milliseconds, written as seconds |
+| Harper Pro `cpu-usage`, `gpu-usage`                                                                                                                | observations                                                   | seconds                          |
+| Harper Pro `replication-latency`, `profiler-sampling`                                                                                              | observations, `profiler-sampling`'s sum                        | milliseconds, written as seconds |
+
+A measure whose name already says its unit still gets the suffix: `stallMicros` becomes `harper_rocksdb_stats_stallMicros_seconds_total`.
+
+### HTTP responses
+
+Harper counts HTTP responses in one family, `harper_response_total`, with a `status` label beside the others, such as `harper_response_total{path="Product",method="GET",status="200"}`. `get_analytics` still returns them as `response_200`, `response_404` and so on. Each status keeps its own limit of 1,000 label combinations, and its overflow series keeps its status: `harper_response_total{path="(other)",status="500"}`.
+
+### Histogram buckets
+
+For example, `harper_duration_seconds_bucket{le="0.064"}` counts observations up to and including 64 milliseconds for a series.
+The fixed upper bounds are powers of four in the recorded unit: 0.015625, 0.0625, 0.25, 1, 4, 16, 64, 256, 1024, 4096, 16384, 65536, 262144, 1048576 and `+Inf`. For a metric recorded in milliseconds, Harper writes them in seconds as exact decimals, from 0.000015625 to 1048.576. OpenMetrics writes a whole-number bound with `.0`, such as `le="4.0"`.
+The last bucket equals `harper_duration_seconds_count`. `harper_duration_seconds_sum` uses the reported mean times the count, in seconds.
+
+Use nonnegative observations for histograms. The endpoint skips a histogram row with a negative sum and places nonpositive values in the first bucket of any row it accepts. Skipped histogram rows do not count as capacity losses. `replication-latency` is the local time minus the source's commit time, so clock skew between nodes can make a window's sum negative, and Harper skips that window. For signed custom observations, use `get_analytics` to avoid losing measurements when the reporting window changes.
+
+Bucket counts are exact. Each thread bins every value it records, in 32-bit floating point, and Harper adds the counts. A value counts in the first bucket whose bound it does not exceed.
+`harper_duration_seconds_sum` is the reported mean times the count, so it has the recorder's floating-point rounding.
+
 ## Storage Tables
 
 Analytics data is stored in one system table in the `system` database:
@@ -27,13 +154,13 @@ The table requires `superuser` permission to query. With [`analytics.history`](#
 
 <VersionBadge type="changed" version="v5.5.0" />
 
-Each thread reports its activity to the main thread about once per second, when there is any. The main thread adds each report to the current aggregation period in memory, and when the period ends it writes the period's rows to `hdb_analytics` (or, with [`analytics.history`](#analyticshistory) on, to the history store only). The reports themselves are not stored, so the finest stored resolution is one row per series per [`analytics.aggregatePeriod`](#analyticsaggregateperiod).
+Each thread reports its activity to the main thread about once per second, when there is any. The main thread adds each report, in memory, to the period it arrives in; periods are aligned to the clock (see [`analytics.aggregatePeriod`](#analyticsaggregateperiod)). With [`analytics.history`](#analyticshistory) on, it also adds the report to the [finest window](#analyticshistoryfinestperiod) it arrives in, 5 seconds by default, and stores each window in the history store when it ends, so for the last hour it holds one row per series per window, which `get_analytics` returns for a `bucket_ms` shorter than the period, such as `5000`. With history off, it writes the period's rows to `hdb_analytics` when the period ends, one row per series per aggregation period. The reports themselves are not stored.
 
 Before v5.5.0, every report was written to the `hdb_raw_analytics` table, kept for an hour, and read back by the aggregation. From v5.5.0:
 
 - **`hdb_raw_analytics` is no longer written.** The table is still present in the `system` database. Harper removes the entries an earlier version left in it when the main thread receives its first analytics report after a start, if that is before it begins to shut down, so a node with analytics disabled, or in read-only mode, keeps them, as does a node that stops before any thread has reported; if the removal fails it is logged and tried again at the next start. Once the entries are removed a query against the table returns no rows, and anything that polls it for new entries sees none. Read analytics with [`get_analytics`](./operations.md#get_analytics); for values at a finer resolution than a minute, lower `analytics.aggregatePeriod`.
-- **Periods not yet written are held in memory only.** Stopping or restarting Harper loses the reports not yet written: the period in progress, and a finished period still waiting for its aggregation. Together that is up to about one and a half aggregation periods, a minute and a half by default. If aggregation had fallen behind, it also loses the other finished periods that were waiting, up to ten.
-- **Memory follows the number of series, not the request rate.** A period holds one row for each series, however many reports arrive. If aggregation falls behind, finished periods wait in memory to be written. Once more than ten wait, or they hold more than 50,000 rows between them, the main thread drops the oldest and logs a warning with the number of reports dropped. It never drops the period in progress or the newest finished period, whatever their size.
+- **Reports not yet stored are held in memory only.** With [`analytics.history`](#analyticshistory) on, a clean stop stores them (see Stopping, under `analytics.history`), and a killed process loses up to about one finest window (5 seconds by default) and one report interval while the main thread keeps up. With history off, stopping or restarting Harper loses the period in progress, up to one aggregation period, and any finished period still waiting for its aggregation.
+- **Memory follows the number of series, not the request rate.** A window holds one row for each series, however many reports arrive. If aggregation falls behind, finished windows wait in memory to be written. Once more than ten periods' worth wait, or they hold more than 50,000 rows between them, the main thread drops the oldest and logs a warning with the number of reports dropped. It never drops the window in progress or the newest finished one, whatever their size.
 - **`analytics.aggregatePeriod: 0` stores nothing.** Threads still report, but no period is aggregated and no row is written. Before v5.5.0 that setting still wrote every report to `hdb_raw_analytics`.
 - **`analytics.rawRetentionMs` is ignored.** The setting is still accepted, so an existing configuration loads.
 
@@ -363,7 +490,8 @@ thread with no recordable activity in a given second emits no row at all rather 
 An aggregate row sums, across threads, each thread's highest `maxDepth` in the period and each
 thread's mean `depth`. The per-thread peaks need not have happened at the same moment, so the summed
 `maxDepth` is an upper bound on the node's concurrent depth, and one thread's brief spike shows as that
-thread's share of it. For a finer view, lower [`analytics.aggregatePeriod`](#analyticsaggregateperiod).
+thread's share of it. With [`analytics.history`](#analyticshistory) on, the threads are summed in each
+finest-tier window (5 seconds by default), and the period's `maxDepth` is the largest of those sums. For a finer view, lower [`analytics.aggregatePeriod`](#analyticsaggregateperiod).
 Before v5.5.0 the per-second, per-thread values could be read from `hdb_raw_analytics`, which is no
 longer written (see [Per-thread reports](#per-thread-reports)). Tune the concrete alert threshold
 against a baseline for your workload, since absolute depth scales with worker-thread count and
@@ -434,6 +562,30 @@ A `logicalBatches_completed` count describes wrapper batches; `logicalBatches_en
 
 Applications can record custom metrics using the `server.recordAnalytics()` API. See [HTTP API](../http/api.md) for details.
 
+### Declaring a metric
+
+<VersionBadge version="v5.5.0" />
+
+Declare a custom metric once, when your component loads and before it records, to name its labels, give its unit and describe it for `/metrics`:
+
+```js
+server.describeAnalytics('order-latency', {
+	labels: { path: 'route', method: 'region' },
+	unit: 'milliseconds',
+	description: 'Time to place an order.',
+});
+
+server.recordAnalytics(elapsedMilliseconds, 'order-latency', '/orders', 'eu-west');
+```
+
+`/metrics` then reports `harper_order_latency_seconds_bucket{route="/orders",region="eu-west",le="0.064"}` and the rest of the histogram in seconds, with the description as its `# HELP` text. [`describe_metric`](./operations.md#describe_metric) returns the declaration. `get_analytics` rows do not change: they keep `path`, `method` and `type` and the recorded milliseconds.
+
+- `labels` names the `path`, `method` and `type` slots. A name matches `[a-zA-Z_][a-zA-Z0-9_]*`, has at most 32 characters and differs from the other two slots' names. `le`, `quantile` and names starting with `__` are reserved. A slot you do not name keeps its default name.
+- `unit` is `seconds`, `milliseconds`, `bytes` or `ratio` (a fraction from 0 to 1). Harper writes milliseconds as seconds. It applies to the values recorded with `recordAnalytics` and to the sum of a count-and-total metric, never to a count or to a named field. Leave it out for a value without a unit.
+- `description` is one line of 1 to 1,000 characters.
+
+An invalid declaration throws a `TypeError`. The call returns nothing; `describe_metric` shows the declaration in effect. A declaration applies to the whole process from the main thread or any worker thread Harper starts, and lasts until the process restarts; Harper does not store it. The first declaration of a metric wins: a different one later, including one for a built-in metric, logs one warning and changes nothing. Once `/metrics` has reported a metric, its names stay fixed until a restart, so a declaration arriving after that is ignored with a warning. A declaration reserves no names: if its unit gives a metric a name that a built-in metric or a metric reported earlier writes, such as `memory_heapUsed` with `unit: 'bytes'` (`harper_memory_heapUsed_bytes` belongs to the built-in `memory` metric), `/metrics` leaves out that family of the metric and logs a warning.
+
 ## Analytics Configuration
 
 The `analytics` configuration section controls aggregation, replication, storage-volume sampling and optional [full-text collection](#full-text-analytics). All options are optional.
@@ -454,7 +606,9 @@ Type: `number` (seconds)
 
 Default: `60`
 
-The length of one aggregation period: how often Harper writes what the threads reported, to the `hdb_analytics` summary table or, with [`analytics.history`](#analyticshistory) on, to the history store. Lowering this gives higher-resolution aggregate data at the cost of more frequent aggregation work and more rows in `hdb_analytics` (or more records in the store). With `0`, analytics are collected and never aggregated or stored; `-1` disables analytics.
+The length of one aggregation period: how often Harper writes what the threads reported, to the `hdb_analytics` summary table or, with [`analytics.history`](#analyticshistory) on, to the history store's tier 1. Lowering this gives higher-resolution aggregate data at the cost of more frequent aggregation work and more rows in `hdb_analytics` (or more records in the store). With `0`, analytics are collected and never aggregated or stored; `-1` disables analytics.
+
+From v5.5.0 periods are aligned to the clock: each starts at a whole multiple of its length since the epoch, so a 60-second period runs from one minute to the next, and a restart continues the period that was running instead of starting a new one. Before v5.5.0 a period started when its first report arrived. With [`analytics.history`](#analyticshistory) on, a new period length starts tier 1 empty, as a new [`historyTiers`](#analyticshistorytiers) `period` does for its tier: the entries of the old length are not read while the setting differs, and expire by their retention. Tiers 2 and 3 still hold that time: a read whose `bucket_ms` is a multiple of tier 2's bucket length, or that starts further back than tier 1's retention, gets their buckets. The finest tier still answers a `bucket_ms` shorter than the period for the last hour, if its window divides the new period too. Until tier 1 fills, any other read finds nothing for the time before the change.
 
 ### `analytics.storageInterval`
 
@@ -482,7 +636,7 @@ Type: `boolean`
 
 Default: on, for a new install and for a node upgraded in place; off while [`rollbackVersion`](../configuration/upgrades.md#feature-activation) names a version before 5.5, until `activate_features` removes that key
 
-Keep analytics history in the node's own store, and answer `get_analytics`, `list_metrics` and `describe_metric` from it (see [Analytics history](./operations.md#analytics-history)). The store sits in the storage directory as `` `analytics`/history ``, holds only this node's history, is not replicated and is not part of database backups. It keeps one wide record per aggregation period in three tiers and rolls each tier up into the next, keeping histograms rather than percentiles so rolled-up percentiles stay accurate.
+Keep analytics history in the node's own store, and answer `get_analytics`, `list_metrics` and `describe_metric` from it (see [Analytics history](./operations.md#analytics-history)). The store sits in the storage directory as `` `analytics`/history ``, holds only this node's history, is not replicated and is not part of database backups. It keeps one wide record per [finest window](#analyticshistoryfinestperiod) (5 seconds, for an hour, by default), rolls those up into one record per aggregation period (tier 1), and rolls each tier up into the next coarser one ([`analytics.historyTiers`](#analyticshistorytiers)), keeping histograms rather than percentiles so rolled-up percentiles stay accurate.
 
 Whether history is on:
 
@@ -499,7 +653,8 @@ While history is on, the store is the only place an aggregation period is kept:
 - **Turning history off** (`analytics.history: false`, or `rollbackVersion: '5.4'` set on a node that already has history) sends the read operations back to `hdb_analytics`, which has no rows for the time history was on, so that time reads as empty. The store is kept on disk: with history back on, that time is read again, as far as each tier's retention reaches, and the time history was off after the store's first record is a gap.
 - **Going back to 5.4** has the same effect, with or without `rollbackVersion` set after history was on: 5.4 writes and reads `hdb_analytics`, shows no analytics for the time history was on, and leaves the store's directory alone.
 - **Backups.** The store is not in a database backup, so a node restored from one, or a replacement node, has no analytics for the time history was on.
-- **After a restart**, the first aggregation waits out the period that was running, counted from the store's newest record. On the default tiers the store takes about 90 MB a year at 76 series per aggregation period, and about 830 MB at 764, in a measurement where an eighth of the series are latency series whose values spread over three decades.
+- **Stopping.** A clean stop (`harper stop`, or `SIGTERM` to the main process) stores every report the main thread received before the store closes, the window that was still open included, and each worker's last report. A `harper restart` stores what the main thread had received, without the workers' last reports, and waits at most 5 seconds for it. A process that is killed (`SIGKILL`, a crash) loses the reports of the open window and of one a cycle had not stored yet: up to about one finest window and one report interval while the main thread keeps up (measured: 0.8 and 3.5 seconds of requests, at 5-second windows); a cycle held up, by a slow storage probe for one, holds the windows that end meanwhile in memory until it finishes. A power loss can also lose what was stored since the last sync to disk, which runs once per aggregation period. After a restart within the finest tier's retention, tier 1's record of the period that was running holds both processes' windows; after a longer downtime, the windows the stopped process stored for that period have expired before they were rolled up, so tier 1 lacks that part of one period.
+- **Disk.** On the default tiers the coarser tiers take about 90 MB a year at 76 series per aggregation period, and about 830 MB at 764, in a measurement where an eighth of the series are latency series whose values spread over three decades. The finest tier writes about 2.4 MB an hour at 76 series and 34 MB at 764; a log file is deleted at the hourly purge once its newest record is past the retention, so up to about two hours of it are on disk at the default one-hour retention.
 
 #### Reading `hdb_analytics` directly
 
@@ -509,6 +664,26 @@ A query against the table (`search_by_conditions`, SQL, a REST or resource read)
 - Set `analytics.history: false`, which keeps the table written. 5.4 ignores the setting, so you can add it before the upgrade.
 - Scrape Harper's own metrics endpoint, `/metrics`, in place of the exporter. 5.4 does not have it: keep the table written across the upgrade, with `analytics.history: false` or `rollbackVersion: '5.4'`, until the scrape has moved.
 
+### `analytics.historyFinestPeriod`
+
+<VersionBadge version="v5.5.0" />
+
+Type: `integer` (seconds)
+
+Default: `5`
+
+The window length of the finest history tier, which holds one record per window: what every thread reported in it, one row per series. `get_analytics` reads it only for a `bucket_ms` shorter than the aggregation period (`5000` returns the windows themselves); every other read returns whole aggregation periods. Tier 1 is rolled up from it, so a tier-1 row holds what it would hold without it: counts and totals are added up, histograms merged, a mean is weighted by the samples behind it, and a gauge (a per-thread snapshot such as `memory`) is the mean of its windows and a peak their largest. A summed gauge counts, in each window, the threads that reported in it, so a worker that is silent for part of a period weighs less in that period's row than in a row folded from its reports directly. The window must divide [`analytics.aggregatePeriod`](#analyticsaggregateperiod) into whole windows, and be at least `1`; Harper refuses to start with another value and says which. A window as long as the period, or the default where 5 seconds does not divide the period (a 7-second period), leaves no finest tier: tier 1 then takes one record per aggregation period directly. Shorter windows cost more main-thread time and disk: measured with 4 workers at 10,000 requests a second, 5-second windows add about 0.6 ms of main-thread time a second at 76 series and 3.5 ms at 764. The setting is read when the store opens, so a change takes effect at the next restart, and starts the finest tier empty: its windows of the old length are not read while the setting differs, so until it fills, a `bucket_ms` shorter than the period finds nothing in the last hour from before the change. Tier 1 still holds that time for every other read, except the windows the period running at the change had before the restart.
+
+### `analytics.historyFinestRetention`
+
+<VersionBadge version="v5.5.0" />
+
+Type: duration (`'1h'`, `'90m'`) or `number` (seconds)
+
+Default: `'1h'`, or twice `analytics.aggregatePeriod` if that is longer
+
+How long the finest tier keeps its records. It must be at least twice `analytics.aggregatePeriod`, so a period's windows are still there when the period is rolled up into tier 1; Harper refuses to start with less. Records expire by age alone.
+
 ### `analytics.historyTiers`
 
 <VersionBadge version="v5.5.0" />
@@ -517,7 +692,7 @@ Type: `array`
 
 Default: `[{ retention: '48h' }, { period: 600, retention: '30d' }, { period: 3600, retention: '365d' }]`
 
-Retention of the three history tiers, and the bucket length of tiers 2 and 3 in seconds. Tier 1 holds one record per aggregation period and takes no `period`; tier 3's `period` must be a larger whole multiple of tier 2's, and tiers 1 and 2 must each keep at least twice the next tier's `period`. A tier's records expire by age alone, whether or not they were rolled up, so its disk use stays within its retention. A node that was down longer than a tier's retention loses the part of one coarser bucket that tier had not rolled up yet (at most 10 minutes of tier-1 records, on the default tiers), and a tier whose rollup keeps failing for longer than its retention loses the records that were not rolled up; each failure is logged as a warning. `retention` is a duration (`'30d'`, `'12h'`) or a number of seconds. Changing a tier's `period` starts that tier empty; until it fills, a read that would use it reads the finer tiers, which reach back only as far as their own retention. The records it held at the old `period` are not read, but they stay on disk until they pass the retention that tier had. If you set the old `period` back on the same tier before then, those within the `retention` you set with it are read again. The setting is read when the store opens, so a change takes effect at the next restart. While history is in use, these retentions bound what is kept, and `analytics.aggregateRetentionMs` applies only to the rows `hdb_analytics` still holds.
+Retention of the three history tiers above the [finest one](#analyticshistoryfinestperiod), and the bucket length of tiers 2 and 3 in seconds. Tier 1 holds one record per aggregation period, rolled up from the finest tier when there is one, and takes no `period`; tier 3's `period` must be a larger whole multiple of tier 2's, and tiers 1 and 2 must each keep at least twice the next tier's `period`. A tier's records expire by age alone, whether or not they were rolled up, so its disk use stays within its retention. A node that was down longer than a tier's retention loses the part of one coarser bucket that tier had not rolled up yet (at most 10 minutes of tier-1 records, on the default tiers), and a tier whose rollup keeps failing for longer than its retention loses the records that were not rolled up; each failure is logged as a warning. `retention` is a duration (`'30d'`, `'12h'`) or a number of seconds. Changing a tier's `period` starts that tier empty; until it fills, a read that would use it reads the finer tiers, which reach back only as far as their own retention. The records it held at the old `period` are not read, but they stay on disk until they pass the retention that tier had. If you set the old `period` back on the same tier before then, those within the `retention` you set with it are read again. The setting is read when the store opens, so a change takes effect at the next restart. While history is in use, these retentions bound what is kept, and `analytics.aggregateRetentionMs` applies only to the rows `hdb_analytics` still holds.
 
 ```yaml
 analytics:

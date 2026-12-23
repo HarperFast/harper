@@ -8,7 +8,8 @@ import { EventLoopBudget } from '../../utility/eventLoopBudget.ts';
 import { parseDurationMs } from '../../utility/common_utils.ts';
 import { ServerError } from '../../utility/errors/hdbError.ts';
 import { isReadOnlyMode } from '../readOnlyMode.ts';
-import { SERIES_ATTRIBUTES } from './metadata.ts';
+import { MAX_METRICS, MAX_SERIES_PER_METRIC, OVERFLOW_PATH, SERIES_ATTRIBUTES, seriesOverflows } from './metadata.ts';
+export { MAX_SERIES_PER_METRIC, OVERFLOW_PATH } from './metadata.ts';
 import type { Histogram } from './historyHistogram.ts';
 import {
 	type Block,
@@ -19,8 +20,11 @@ import {
 	decodeBlock,
 	encodeBlock,
 	foldState,
+	addWindow,
+	cloneState,
 	mergeSeries,
 	newState,
+	periodRowState,
 	stateFromRow,
 } from './historyBlock.ts';
 
@@ -33,46 +37,74 @@ export interface Tier {
 	// the tier's log. A log is purged by the retention of the tier that opens it, so no other tier may ever open it: the
 	// name holds the tier's number as well as its period.
 	name: string;
-	// epoch bucket length in ms; 0 for tier 1, which holds one entry per aggregation cycle
+	// epoch bucket length in ms: a window's for the finest tier, the aggregation period's for the period tier
 	period: number;
 	retention: number;
 	// target size of the tier's log files
 	maxSize?: number;
+	// the finest tier, finer than the aggregation period: its windows add up to periods (`addWindow`) when rolled up
+	finest?: boolean;
 }
 
-export const DEFAULT_TIERS: Tier[] = [
-	{ name: 'tier-1', period: 0, retention: 48 * HOUR },
-	{ name: 'tier-2-600000', period: 600000, retention: 30 * DAY },
-	{ name: 'tier-3-3600000', period: HOUR, retention: 365 * DAY },
-];
+interface TierOptions {
+	// the aggregation period
+	periodMs?: number;
+	// equal to the period, there is no finest tier and the period tier is tier 0
+	finestMs?: number;
+	finestRetention?: unknown;
+}
 
-export function tiersFrom(config: unknown): Tier[] {
-	const tiers = DEFAULT_TIERS.map((tier) => ({ ...tier }));
-	if (!Array.isArray(config)) return tiers;
-	config.slice(0, tiers.length).forEach((entry, index) => {
-		if (!entry || typeof entry !== 'object') return;
-		if (index > 0 && Number.isFinite(entry.period) && entry.period > 0) {
-			tiers[index].period = entry.period * 1000;
-			tiers[index].name = `tier-${index + 1}-${tiers[index].period}`;
-		}
-		// RocksDB takes whole milliseconds
-		const retention = Math.round(parseDurationMs(entry.retention));
-		if (retention > 0) tiers[index].retention = retention;
-	});
-	// a tier keeps a bucket's cycles until the next tier has rolled the bucket up, as the config validator requires
+const tierName = (number: number, periodMs: number) => `tier-${number}-${periodMs}`;
+
+/**
+ * The store's tiers: the finest (when finer than the aggregation period), tier 1 (one entry per aggregation period,
+ * `historyTiers[0]`), and the two coarse tiers. Each is named by its place and its period (`tier-<n>-<ms>`, and
+ * `finest-<ms>` outside that numbering), so changing either starts that tier empty: a tier's entries are read and
+ * rolled up by the length it has now, and kept by its own retention, never by another tier's.
+ */
+export function tiersFrom(
+	config: unknown,
+	{ periodMs = 60000, finestMs = 5000, finestRetention }: TierOptions = {}
+): Tier[] {
+	const coarse: Tier[] = [
+		{ name: tierName(1, Math.max(0, periodMs)), period: Math.max(0, periodMs), retention: 48 * HOUR },
+		{ name: tierName(2, 600000), period: 600000, retention: 30 * DAY },
+		{ name: tierName(3, HOUR), period: HOUR, retention: 365 * DAY },
+	];
+	if (Array.isArray(config)) {
+		config.slice(0, coarse.length).forEach((entry, index) => {
+			if (!entry || typeof entry !== 'object') return;
+			if (index > 0 && Number.isFinite(entry.period) && entry.period > 0) {
+				coarse[index].period = entry.period * 1000;
+				coarse[index].name = tierName(index + 1, coarse[index].period);
+			}
+			// RocksDB takes whole milliseconds
+			const retention = Math.round(parseDurationMs(entry.retention));
+			if (retention > 0) coarse[index].retention = retention;
+		});
+	}
+	const tiers = coarse;
+	if (finestMs > 0 && finestMs < periodMs) {
+		const retention = Math.round(parseDurationMs(finestRetention));
+		tiers.unshift({
+			name: 'finest-' + finestMs,
+			period: finestMs,
+			retention: retention > 0 ? retention : Math.max(HOUR, 2 * periodMs),
+			finest: true,
+		});
+	}
+	// a tier keeps a bucket's entries until the next tier has rolled the bucket up, as the config validator requires
 	for (let index = 0; index < tiers.length - 1; index++)
 		tiers[index].retention = Math.max(tiers[index].retention, 2 * tiers[index + 1].period);
 	return tiers;
 }
 
+export const DEFAULT_TIERS: Tier[] = tiersFrom(undefined);
+
 // Per metric, per entry; the rest fold into the metric's overflow series
 export const MAX_SERIES_PER_ENTRY = MAX_BLOCK_SERIES;
-// Over the store's life; ids are never reclaimed in this release
-export const MAX_SERIES_PER_METRIC = 10000;
 // Over the store's life, every metric together: the dictionary lives on the main thread, and is rebuilt there at open
 export const MAX_SERIES = 100000;
-const MAX_METRICS = 4096;
-export const OVERFLOW_PATH = '(other)';
 const LOG_MAX_SIZE = 4 * 1024 * 1024;
 // a rollup call folds at most this many buckets; the rest continue on the next cycle
 export const MAX_BUCKETS_PER_ROLLUP = 64;
@@ -104,15 +136,18 @@ export interface Entry {
 	damage?: unknown;
 }
 
-interface CycleRow {
+export interface CycleRow {
 	row: Record<string, any>;
-	// the series' bucket counts for the cycle, which the entry takes over
+	// the series' bucket counts for the window, which the entry takes over
 	histogram?: Histogram;
+	// REPORT_ROW, SUMMED, UNBINNED (historyBlock.ts), and a summed row's samples per mean
+	flags?: number;
+	weights?: Record<string, number>;
 }
 
 export interface Cycle {
 	rows: CycleRow[];
-	// the time minted for the cycle's first row, which keys its entry
+	// the entry's key: its window's start (or its period's, when the period is tier 0)
 	min: number;
 }
 
@@ -264,6 +299,11 @@ export class HistoryStore {
 		}
 	}
 
+	/** The index of the tier with one entry per aggregation period: 1 under a finest tier, else 0. */
+	get periodTier(): number {
+		return this.tiers[0].finest ? 1 : 0;
+	}
+
 	labels(id: number): Labels | undefined {
 		return this.#seriesById.get(id);
 	}
@@ -399,7 +439,7 @@ export class HistoryStore {
 			string,
 			{ series: Map<string, { labels: Labels; state: SeriesState }>; rows: CycleRow[] }
 		>();
-		// what cannot be stored costs its own metric this period, and no other
+		// what cannot be stored costs its own metric this window, and no other
 		const leftOut = new Map<string, unknown>();
 		for (const cycleRow of cycle.rows) {
 			const { row, histogram } = cycleRow;
@@ -411,9 +451,13 @@ export class HistoryStore {
 			try {
 				const labels = labelsOf(row);
 				const key = seriesKey(labels);
-				const state = stateFromRow(row, histogram);
+				// a window is a period without a finest tier: stored as the period row, which coarser tiers fold as such
+				const state = this.tiers[0].finest
+					? stateFromRow(row, histogram, cycleRow.flags, cycleRow.weights)
+					: stateFromRow(row, histogram);
 				const existing = forMetric.series.get(key);
-				if (existing) foldState(existing.state, state);
+				// a copy: the row's histogram is the listeners' fold's too
+				if (existing) existing.state = addWindow(cloneState(existing.state), state);
 				else forMetric.series.set(key, { labels, state });
 			} catch (error) {
 				leftOut.set(metric, error);
@@ -448,7 +492,7 @@ export class HistoryStore {
 				.map((name) => `'${name.length > 80 ? name.slice(0, 80) + '…' : name}'`);
 			if (leftOut.size > names.length) names.push(`${leftOut.size - names.length} more`);
 			log.warn?.(
-				`Analytics history cannot encode ${names.join(', ')}; this aggregation period is stored without`,
+				`Analytics history cannot encode ${names.join(', ')}; this window is stored without`,
 				leftOut.values().next().value
 			);
 		}
@@ -496,12 +540,11 @@ export class HistoryStore {
 		for (const { labels, state } of entries) {
 			let id = this.#seriesIdByKey.get(seriesKey(labels)) ?? staged.seriesIdByKey.get(seriesKey(labels));
 			if (id === undefined) {
-				const full =
-					info.seriesCount + staged.seriesCountFor(metric) >= MAX_SERIES_PER_METRIC
-						? `series:${metric}`
-						: this.#seriesById.size + staged.series.size >= MAX_SERIES
-							? 'series'
-							: undefined;
+				const full = seriesOverflows(info.seriesCount + staged.seriesCountFor(metric))
+					? `series:${metric}`
+					: this.#seriesById.size + staged.series.size >= MAX_SERIES
+						? 'series'
+						: undefined;
 				if (full) {
 					this.#warnOnce(
 						full,
@@ -522,7 +565,7 @@ export class HistoryStore {
 			const key = seriesKey(labels);
 			const id = this.#seriesIdByKey.get(key) ?? staged.seriesIdByKey.get(key) ?? this.#stageSeries(labels, staged);
 			const index = ids.indexOf(id);
-			if (index >= 0) mergeSeries(states[index], overflow, periods);
+			if (index >= 0) mergeSeries((states[index] = cloneState(states[index])), overflow, periods);
 			else {
 				ids.push(id);
 				states.push(overflow);
@@ -610,6 +653,8 @@ export class HistoryStore {
 				await this.db.syncWal();
 				this.#syncOwed = false;
 			}
+			// the next start folds the bucket again
+			if (tierIndex > 0 && this.stopping) return key;
 			this.#applyStaged(staged);
 			await this.db.transaction(async (transaction: any, attempt: number) => {
 				if (attempt > 1 && transaction.logWritten?.()) return;
@@ -649,11 +694,13 @@ export class HistoryStore {
 
 	/**
 	 * Folds tier n into tier n+1. The next bucket follows the newest tier-(n+1) entry, so a restart neither skips a
-	 * bucket nor folds one twice; a bucket is folded, and its entries decoded, only once tier n holds an entry at or past
-	 * its end. Nothing is folded before the cutover is sealed, so a coarser tier never holds what a lost cutover record
-	 * would leave below the one read back from tier 1.
+	 * bucket nor folds one twice; a bucket is folded, and its entries decoded, only once it is complete: once it ends at
+	 * or before `through`, which the writer passes when it has appended every window before it, else once tier n holds
+	 * an entry at or past its end. Nothing is folded before the cutover is sealed, so a coarser tier never holds what a
+	 * lost cutover record would leave below the one read back from tier 0. The finest tier's windows add up to periods
+	 * (`addWindow`); every later tier folds as `foldState` does.
 	 */
-	async rollup(tierIndex: number): Promise<number> {
+	async rollup(tierIndex: number, through?: number): Promise<number> {
 		if (!this.#cutoverSealed) return 0;
 		const period = this.tiers[tierIndex + 1].period;
 		const budget = new EventLoopBudget();
@@ -665,7 +712,7 @@ export class HistoryStore {
 				bucketStart = Math.floor(entry.key / period) * period;
 				break;
 			}
-			if (bucketStart === undefined || !(this.newestKey(tierIndex) >= bucketStart + period)) break;
+			if (bucketStart === undefined || !((through ?? this.newestKey(tierIndex)) >= bucketStart + period)) break;
 			// folded as read, so a bucket's decoded entries are not all held at once
 			const byMetric = new Map<string, Map<number, SeriesState>>();
 			const damage: Damage = { entries: 0, rebuilt: 0 };
@@ -673,6 +720,7 @@ export class HistoryStore {
 			// the fold ends early at shutdown; the next start folds the bucket again
 			if (this.stopping) break;
 			await this.#writeRollup(tierIndex + 1, bucketStart, byMetric);
+			if (this.stopping) break;
 			if (damage.entries)
 				log.warn?.(
 					`Analytics history could not decode ${damage.entries} entries of the ${this.tiers[tierIndex + 1].name} bucket at ${new Date(bucketStart).toISOString()}; ${damage.rebuilt} were folded from a finer tier instead, the rest are left out`,
@@ -681,6 +729,10 @@ export class HistoryStore {
 			folded++;
 		}
 		return folded;
+	}
+
+	#sums(tierIndex: number): boolean {
+		return tierIndex === 0 && this.tiers[0].finest === true;
 	}
 
 	/**
@@ -696,6 +748,14 @@ export class HistoryStore {
 		damage: Damage,
 		only?: Set<string>
 	): Promise<number> {
+		const fold = this.#sums(tierIndex) ? addWindow : foldState;
+		const into = (metric: string, id: number, state: SeriesState) => {
+			let folding = byMetric.get(metric);
+			if (!folding) byMetric.set(metric, (folding = new Map()));
+			const existing = folding.get(id);
+			if (existing) fold(existing, state);
+			else folding.set(id, state);
+		};
 		let folded = 0;
 		for (const entry of this.#readEntries(tierIndex, from, only ?? ALL, true, to)) {
 			let lost: Set<string> | undefined;
@@ -704,32 +764,25 @@ export class HistoryStore {
 					(lost ??= new Set()).add(metric);
 					continue;
 				}
-				let folding = byMetric.get(metric);
-				if (!folding) byMetric.set(metric, (folding = new Map()));
-				block.ids.forEach((id, index) => {
-					const existing = folding.get(id);
-					if (existing) foldState(existing, block.states[index]);
-					else folding.set(id, block.states[index]);
-				});
+				block.ids.forEach((id, index) => into(metric, id, block.states[index]));
 				folded++;
 			}
 			if (entry.damage !== undefined) {
 				damage.entries++;
 				damage.error ??= entry.damage;
 				const { period } = this.tiers[tierIndex];
-				if (
-					tierIndex > 0 &&
-					(await this.#foldEntries(
-						tierIndex - 1,
-						entry.key,
-						entry.key + period,
-						byMetric,
-						budget,
-						damage,
-						lost ?? only
-					))
-				)
-					damage.rebuilt++;
+				if (tierIndex > 0) {
+					// the entry as it was written: its span's finer entries, which windows add up to, then folded as it would be
+					const rebuilt = new Map<string, Map<number, SeriesState>>();
+					if (
+						await this.#foldEntries(tierIndex - 1, entry.key, entry.key + period, rebuilt, budget, damage, lost ?? only)
+					) {
+						damage.rebuilt++;
+						const windows = this.#sums(tierIndex - 1);
+						for (const [metric, states] of rebuilt)
+							for (const [id, state] of states) into(metric, id, windows ? periodRowState(state, period) : state);
+					}
+				}
 			}
 			const pause = budget.pause();
 			if (pause) await pause;
@@ -738,14 +791,16 @@ export class HistoryStore {
 		return folded;
 	}
 
-	// A missing source cycle is a gap in the bucket, as a missing row is in a table fold.
+	// A missing source window is a gap in the bucket, as a missing row is in a table fold.
 	async #writeRollup(tierIndex: number, bucketStart: number, byMetric: Map<string, Map<number, SeriesState>>) {
+		const windows = this.#sums(tierIndex - 1);
+		const { period } = this.tiers[tierIndex];
 		const folded = new Map<string, { labels: Labels; state: SeriesState }[]>();
 		for (const [metric, folding] of byMetric) {
 			const series = [];
 			for (const [id, state] of folding) {
 				const labels = this.#seriesById.get(id);
-				if (labels) series.push({ labels, state });
+				if (labels) series.push({ labels, state: windows ? periodRowState(state, period) : state });
 			}
 			folded.set(metric, series);
 		}
@@ -766,6 +821,7 @@ export class HistoryStore {
 		for (const series of byMetric.values())
 			for (const { state } of series) if (state.rows > periods) periods = state.rows;
 		for (const [metric, series] of byMetric) {
+			if (this.stopping) return;
 			const block = await this.#prepareBlock(metric, series, staged, key, budget, periods);
 			if (!block) continue;
 			fields[metric] = encodeBlock(block);
@@ -806,12 +862,23 @@ export class HistoryStore {
 			await this.db.flush();
 			await this.#sealCutover();
 		} finally {
-			if (now - this.#lastPurge >= PURGE_INTERVAL && !this.closing) {
+			if (now - this.#lastPurge >= PURGE_INTERVAL && !this.closing && !this.stopping) {
 				// each log's recorded retention, a retired tier's log included; a tier expires by age whatever its rollup did
 				this.db.purgeLogs();
 				this.#lastPurge = now;
 			}
 		}
+	}
+
+	/** A clean stop: what was appended is synced, and a first entry's cutover sealed; no purge. */
+	async flushForExit(): Promise<void> {
+		await this.db.flush();
+		await this.#sealCutover();
+	}
+
+	/** Once in a store's life, before its first rollup, so its first period is rolled up as it ends. */
+	async seal(): Promise<void> {
+		if (!this.#cutoverSealed && this.firstKey !== undefined) await this.flushForExit();
 	}
 
 	#warnOnce(key: string, message: string) {

@@ -37,6 +37,8 @@ import { transformReq } from '../../utility/common_utils.ts';
 import { server } from '../Server.ts';
 const operationLog = harperLogger.loggerWithTag('operation');
 import * as analytics from '../../resources/analytics/read.ts';
+import type { MetricsFormat } from '../../resources/analytics/metrics.ts';
+import { scrapeMetrics } from '../../resources/analytics/write.ts';
 import { historyReadable } from '../../resources/analytics/historyConfig.ts';
 import * as operationFunctionCaller from '../../utility/OperationFunctionCaller.ts';
 import type { OperationRequest, OperationRequestBody } from '../operationsServer.ts';
@@ -57,7 +59,9 @@ import { contextStorage } from '../../resources/transaction.ts';
 import {
 	announceRegisteredOperation,
 	forwardToMainThread,
+	mainThreadReachable,
 	getRemoteOperationFunction,
+	isRemoteOperation,
 	setLocalOperationDispatch,
 } from './registeredOperations.ts';
 import { runWithOperationAuthorizationBypass } from './operationAuthorizationState.ts';
@@ -277,7 +281,20 @@ export function isJobOperation(operation: string): boolean {
 	return OPERATION_FUNCTION_MAP.get(operation as any)?.job_operation_function !== undefined;
 }
 
-export function chooseOperation(json: OperationRequestBody, bypassAuth = false, forwarded = false) {
+export function getMetrics(
+	user: OperationRequestBody['hdb_user'],
+	format: MetricsFormat
+): Promise<AsyncIterable<string>> {
+	const body = { operation: terms.OPERATIONS_ENUM.GET_ANALYTICS, hdb_user: user };
+	return processLocalTransaction({ body }, chooseOperation(body, false, false, format));
+}
+
+export function chooseOperation(
+	json: OperationRequestBody,
+	bypassAuth = false,
+	forwarded = false,
+	metricsFormat?: MetricsFormat
+) {
 	// An identity-provider principal is an application end user: it reaches data through the Resource API,
 	// where @rowAccess binds it, and never through operations, whose search, SQL and admin paths do not.
 	if (!bypassAuth && isProviderPrincipal(json.hdb_user)) {
@@ -294,9 +311,14 @@ export function chooseOperation(json: OperationRequestBody, bypassAuth = false, 
 		(isArchivePull(json) || json.operation === terms.OPERATIONS_ENUM.ACTIVATE_FEATURES)
 	)
 		return forwardToMainThread(json.operation, bypassAuth);
+	const scrape = metricsFormat && json.operation === terms.OPERATIONS_ENUM.GET_ANALYTICS;
+	if (scrape && !isMainThread && !forwarded) return forwardToMainThread(json.operation, bypassAuth, metricsFormat);
 	// analytics history is opened and read only on the main thread; a thread that cannot reach it gets a 503, since the
 	// table it could read instead no longer holds the store's time
 	if (!forwarded && !isMainThread && ANALYTICS_HISTORY_OPERATIONS.has(json.operation) && historyReadable())
+		return forwardToMainThread(json.operation, bypassAuth);
+	// only the main thread holds what components declared
+	if (!forwarded && !isMainThread && json.operation === terms.OPERATIONS_ENUM.DESCRIBE_METRIC && mainThreadReachable())
 		return forwardToMainThread(json.operation, bypassAuth);
 	let getOpResult: OperationFunctionObject;
 	try {
@@ -536,7 +558,21 @@ export function chooseOperation(json: OperationRequestBody, bypassAuth = false, 
 	} catch (err) {
 		throw handleHDBError(err, `There was an error when trying to choose an operation path`, 500);
 	}
+	if (scrape) return () => scrapeRegisteredMetrics(metricsFormat);
 	return fenceMembershipChange(json, operation_function);
+}
+
+function isRegisteredOperation(name: string) {
+	return OPERATION_FUNCTION_MAP.has(name as OperationFunctionName) || isRemoteOperation(name);
+}
+
+/**
+ * The main thread's scrape. It authorizes nothing: the operations route checks `get_analytics` first, and the metrics
+ * listener's socket is its own access control. The first caller arms the accumulator with this predicate, so both
+ * share it.
+ */
+export function scrapeRegisteredMetrics(format: MetricsFormat): AsyncIterable<string> {
+	return scrapeMetrics(format, isRegisteredOperation);
 }
 
 export function getOperationFunction(json: OperationRequestBody): OperationFunctionObject {

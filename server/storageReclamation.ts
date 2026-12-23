@@ -29,6 +29,8 @@ export type QuotaStatusData = {
 	usedBytes: number;
 	quotaBytes?: number;
 	updatedAt: number;
+	/** When host-manager measured `usedBytes`, at the earliest; older writers omit it. */
+	measuredAt?: number;
 };
 
 /**
@@ -87,15 +89,28 @@ function isValidQuotaStatus(status: QuotaStatusData): boolean {
 	);
 }
 
+/** Valid, and young enough to describe the quota now; a negative age (clock skew, a future `updatedAt`) is not fresh. */
+export function isFreshQuotaStatus(status: QuotaStatusData | null | undefined): status is QuotaStatusData {
+	if (!status || !isValidQuotaStatus(status)) return false;
+	const statusAge = Date.now() - status.updatedAt;
+	return statusAge >= 0 && statusAge < QUOTA_STATUS_MAX_AGE_MS;
+}
+
+/** Where host-manager writes quota-status.json; undefined without a root path. */
+export function quotaStatusPath(): string | undefined {
+	const rootPath = envMgr.get(CONFIG_PARAMS.ROOTPATH);
+	return rootPath ? join(rootPath, QUOTA_STATUS_FILE) : undefined;
+}
+
 /**
  * Reads the quota-status.json file written by host-manager.
  * Returns undefined if the file is absent or malformed; does not apply age filtering.
  */
 export async function getQuotaStatus(): Promise<QuotaStatusData | undefined> {
-	const rootPath = envMgr.get(CONFIG_PARAMS.ROOTPATH);
-	if (!rootPath) return undefined;
+	const path = quotaStatusPath();
+	if (!path) return undefined;
 	try {
-		const raw = await readFile(join(rootPath, QUOTA_STATUS_FILE), 'utf8');
+		const raw = await readFile(path, 'utf8');
 		return JSON.parse(raw) as QuotaStatusData;
 	} catch {
 		return undefined;
@@ -168,20 +183,18 @@ export type StorageSpaceStats = {
 /**
  * Get available/free/size storage stats for a path, preferring a fresh quota-status.json (see
  * getQuotaStatus) over statfs. statfs describes the filesystem, which is misleading whenever
- * the data directory is quota-limited on a larger shared volume (#1976).
+ * the data directory is quota-limited on a larger shared volume (#1976). A caller that needs the
+ * report these numbers came from passes the fresh one it read as `status`, or null for none: it judged
+ * freshness once, so a report that ages out under its later calls does not switch them to statfs.
  */
-export async function getStorageSpaceStats(path: string): Promise<StorageSpaceStats> {
+export async function getStorageSpaceStats(path: string, status?: QuotaStatusData | null): Promise<StorageSpaceStats> {
 	const rootPath = envMgr.get(CONFIG_PARAMS.ROOTPATH);
-	const status = await getQuotaStatus();
-	const statusAge = status ? Date.now() - status.updatedAt : undefined;
+	const judged = status !== undefined;
+	if (!judged) status = await getQuotaStatus();
 	if (
 		status &&
-		isValidQuotaStatus(status) &&
+		(judged ? isValidQuotaStatus(status) : isFreshQuotaStatus(status)) &&
 		rootPath &&
-		// A negative age (clock skew, or a corrupt/future updatedAt) is not "fresh" — treat it the
-		// same as stale rather than trusting quota data indefinitely.
-		statusAge >= 0 &&
-		statusAge < QUOTA_STATUS_MAX_AGE_MS &&
 		// Checked last: it's the only async/IO-bound condition, so short-circuit it behind the
 		// cheap synchronous checks above.
 		(await isPathWithinRoot(rootPath, path))

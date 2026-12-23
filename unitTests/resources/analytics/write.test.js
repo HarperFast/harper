@@ -12,7 +12,7 @@ const {
 	buildRocksDBDbMetric,
 	buildRocksDBTableMetric,
 	buildRocksDBTxnLogMetric,
-	findLastAggregationTime,
+	newestLocalRowTime,
 	storeDBSizeMetrics,
 	storeVolumeMetrics,
 	storeRocksDBStatsMetrics,
@@ -519,7 +519,7 @@ describe('buildRocksDBTxnLogMetric', () => {
 	});
 });
 
-describe('findLastAggregationTime (#1538)', () => {
+describe('newestLocalRowTime (#1538)', () => {
 	const NODE = 1890011054; // a stableNodeId-shaped 32-bit int
 	const OTHER = 1120178829;
 
@@ -537,29 +537,30 @@ describe('findLastAggregationTime (#1538)', () => {
 		return store;
 	}
 
-	const composite = (time, nodeId = NODE) => ({ id: [time, nodeId], time, metric: 'aggregation' });
+	// the row's own `time` is its period's last report, before the id was minted
+	const composite = (time, nodeId = NODE) => ({ id: [time, nodeId], time: time - 10, metric: 'aggregation' });
 	const legacyScalar = (time) => ({ id: time, time, metric: 'aggregation' }); // pre-upgrade scalar id
 
 	it('matches the newest record at depth 1 for a healthy node', () => {
 		const store = mockStore([composite(5000), composite(4000), composite(3000)]);
-		expect(findLastAggregationTime(store, NODE)).to.equal(5000);
+		expect(newestLocalRowTime(store, NODE)).to.equal(5000);
 		expect(store.pulled).to.equal(1);
 	});
 
 	it('skips records belonging to other node ids', () => {
 		const store = mockStore([composite(5000, OTHER), composite(4000, OTHER), composite(3000, NODE)]);
-		expect(findLastAggregationTime(store, NODE)).to.equal(3000);
+		expect(newestLocalRowTime(store, NODE)).to.equal(3000);
 		expect(store.pulled).to.equal(3);
 	});
 
 	it('skips legacy scalar-id records and finds a deeper composite match', () => {
 		const store = mockStore([legacyScalar(5000), legacyScalar(4000), composite(3000)]);
-		expect(findLastAggregationTime(store, NODE)).to.equal(3000);
+		expect(newestLocalRowTime(store, NODE)).to.equal(3000);
 	});
 
-	it('skips records without a time', () => {
+	it('reads the time from the id, not the row', () => {
 		const store = mockStore([{ id: [5000, NODE], metric: 'aggregation' }, composite(4000)]);
-		expect(findLastAggregationTime(store, NODE)).to.equal(4000);
+		expect(newestLocalRowTime(store, NODE)).to.equal(5000);
 	});
 
 	it('returns undefined and stays bounded when no record matches within maxScan', () => {
@@ -570,13 +571,13 @@ describe('findLastAggregationTime (#1538)', () => {
 		const entries = [];
 		for (let t = maxScan * 5; t > 0; t--) entries.push(legacyScalar(t));
 		const store = mockStore(entries);
-		expect(findLastAggregationTime(store, NODE, maxScan)).to.equal(undefined);
+		expect(newestLocalRowTime(store, NODE, maxScan)).to.equal(undefined);
 		expect(store.pulled).to.equal(maxScan);
 	});
 
 	it('returns undefined on an empty table', () => {
 		const store = mockStore([]);
-		expect(findLastAggregationTime(store, NODE)).to.equal(undefined);
+		expect(newestLocalRowTime(store, NODE)).to.equal(undefined);
 		expect(store.pulled).to.equal(0);
 	});
 });

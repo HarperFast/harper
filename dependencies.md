@@ -319,3 +319,7 @@ This is the inverse of the entries below — a dependency we took deliberate ste
 - Need for usage: `@harperfast/integration-testing` requires a Harper peer. npm does not treat the root checkout as an installed peer, so it otherwise installs a second released Harper and its older fulltext dependency. The development-only `harper: file:.` link supplies this checkout; the framework-scoped `$harper` override accepts the local prerelease without disabling other peer validation.
 - Boundaries: Build before running integration tests or `npx harper`. CI removes the self-link before uploading dependency artifacts and recreates it with npm after download. Release packaging removes development dependencies and this scoped override; production consumers receive neither the link nor the framework. Historical engines remain isolated migration fixtures.
 - Eventual removal: Remove the self dependency and scoped override together when a released framework makes its Harper peer optional and the explicit/local binary route is qualified. Do not override fulltext inside an older Harper runtime.
+
+## promtext (development only)
+
+The metrics tests parse both OpenMetrics 1.0 and Prometheus 0.0.4 with an independent parser. Harper has no exposition parser. This pinned MIT package is about 19 KB unpacked, has no dependencies or native build and runs only on test fixtures. Remove it if the tests move to another exposition parser.

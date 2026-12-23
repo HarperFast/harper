@@ -16,6 +16,7 @@ import { getBlobPathsForDatabaseName } from '../resources/blob.ts';
 import { assertNoReplicationPeers } from '../server/replicationMembership.ts';
 import { extractArchiveStream } from './archiveExtraction.ts';
 import { acquireExtractionLock, receiptHoldsStaging } from './archiveExtractionLock.ts';
+import { holdOfflineArchiveRestore } from './offlineRestoreLock.ts';
 import {
 	archiveRouter,
 	assertRocksDestination,
@@ -27,6 +28,7 @@ import {
 	readStagedRecord,
 	removeStagingArea,
 	stagedAreas,
+	sampleQuotaWrites,
 	stagedAreasOfReceipt,
 	stagingBudgets,
 	QUOTA_BUDGET,
@@ -223,12 +225,17 @@ export async function stageArchive(
 				},
 				budgetKeys: budgets.keys,
 			});
+			let completed: ((budget: string) => number) | undefined;
+			const quotaWrites = budgets.remaining.has(QUOTA_BUDGET)
+				? sampleQuotaWrites(() => completed?.(QUOTA_BUDGET) ?? 0)
+				: undefined;
 			const extracted = await extractArchiveStream(stream, {
 				router,
 				budgets: budgets.remaining,
 				allowMissingManifest: target.acceptIncompatible,
 				progress: target.progress,
-			});
+				onCompleted: quotaWrites && ((read) => (completed = read)),
+			}).finally(() => quotaWrites?.stop());
 			await scope?.settle();
 			if (target.sha256 && extracted.sha256 !== target.sha256) {
 				throw new ClientError(
@@ -260,6 +267,7 @@ export async function stageArchive(
 				engine_only: engineOnly,
 				waived,
 				parts: withIdentities(parts),
+				quota_written: quotaWrites?.samples,
 				created_at: Date.now(),
 			};
 			writeStagedRecord(plan.stagingDir, record);
@@ -403,8 +411,21 @@ export async function restoreArchiveOffline(request: any, file: string) {
 	if (options.onRestart || request.retain_previous !== undefined) {
 		throw new ClientError(`'on_restart' needs the server running; with Harper stopped the archive is restored now`);
 	}
+	const target = archiveTarget(options.databaseName, { offline: true });
+	const release = holdOfflineArchiveRestore(options.databaseName);
+	try {
+		return await restoreArchiveFileOffline(options, target, file);
+	} finally {
+		release();
+	}
+}
+
+async function restoreArchiveFileOffline(
+	options: ArchiveRestoreOptions,
+	{ databaseDir, blobRoots }: { databaseDir: string; blobRoots: string[] },
+	file: string
+) {
 	const { databaseName } = options;
-	const { databaseDir, blobRoots } = archiveTarget(databaseName, { offline: true });
 	await assertTargetAdmitsArchive(databaseName, databaseDir, 'offline');
 	const unreadable = (error: any) =>
 		Object.assign(new ClientError(`Cannot read the archive '${file}': ${error?.code ?? error?.message}`), {

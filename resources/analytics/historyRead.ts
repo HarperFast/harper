@@ -3,7 +3,7 @@ import type { Conditions } from '../ResourceInterface.ts';
 import { compileConditions } from '../search.ts';
 import { EventLoopBudget } from '../../utility/eventLoopBudget.ts';
 import { PERCENTILE_NAMES } from './historyHistogram.ts';
-import { type SeriesState, foldState, newState, stateFromRow, stateToRow } from './historyBlock.ts';
+import { type SeriesState, foldState, newState, stateFromRow, stateToRow, storedRowState } from './historyBlock.ts';
 import { type Entry, type HistoryStore, closingError, nextDouble, seriesKey } from './historyStore.ts';
 import { SERIES_ATTRIBUTES } from './metadata.ts';
 
@@ -48,11 +48,15 @@ function labelsOnly(conditions: Conditions): boolean {
 	return true;
 }
 
-/** Which tiers a read may use, coarsest last: with `bucket_ms`, only tiers whose period divides it. */
+/**
+ * Which tiers a read may use, coarsest last: with `bucket_ms`, only tiers whose period divides it. Only a `bucket_ms`
+ * shorter than the aggregation period reads the finest tier: any other read has period rows, the one running in none.
+ */
 function usableTiers(store: HistoryStore, bucketMs: number | undefined): number[] {
 	const usable = [];
 	store.tiers.forEach((tier, index) => {
-		if (index === 0 || !bucketMs || (tier.period <= bucketMs && bucketMs % tier.period === 0)) usable.push(index);
+		if (index < store.periodTier && !(bucketMs < store.tiers[store.periodTier].period)) return;
+		if (!usable.length || !bucketMs || (tier.period <= bucketMs && bucketMs % tier.period === 0)) usable.push(index);
 	});
 	return usable;
 }
@@ -89,10 +93,21 @@ function tiersFor(
 ): { usable: number[]; startIndex: number } {
 	const dividing = usableTiers(store, bucketMs);
 	const startIndex = chooseTier(store, dividing, startTime, bucketMs, now);
-	if (!bucketMs || startTime == null || startTime >= now - store.tiers[dividing[startIndex]].retention)
+	// a read from the start, or from before the chosen tier's reach, falls back to the period tier too
+	if (
+		!bucketMs ||
+		(startTime == null
+			? dividing[startIndex] >= store.periodTier
+			: startTime >= now - store.tiers[dividing[startIndex]].retention)
+	)
 		return { usable: dividing, startIndex };
+	// the period tier too, whatever its length: it is the finest that keeps more than the last hour
 	const fitting = [];
-	store.tiers.forEach((tier, index) => (index === 0 || tier.period <= bucketMs) && fitting.push(index));
+	store.tiers.forEach(
+		(tier, index) =>
+			(index === dividing[0] || (index >= dividing[0] && (index <= store.periodTier || tier.period <= bucketMs))) &&
+			fitting.push(index)
+	);
 	return { usable: fitting, startIndex: chooseTier(store, fitting, startTime, bucketMs, now) };
 }
 
@@ -151,7 +166,7 @@ export async function* readHistory(
 		usable,
 		// a fold needs the histograms; a row of one entry takes the percentiles stored with it
 		folds: bucketMs !== undefined,
-		finestFirst: rowFilter !== undefined,
+		finestFirst: rowFilter !== undefined || bucketMs < store.tiers[store.periodTier].period,
 	};
 	const sources = plan(context, start, end, startIndex, new EventLoopBudget());
 	const budget = new EventLoopBudget();
@@ -165,7 +180,7 @@ export async function* readHistory(
 					if (!labels || !passes(block.ids[i], labels)) continue;
 					const row: Metric = { id: piece.entry.key, ...labels };
 					block.row(i, row, percentiles || rowFilter !== undefined);
-					if (piece.tier > 0) row.bucketRows = block.rows[i];
+					if (piece.tier > store.periodTier) row.bucketRows = block.rows[i];
 					row.node = node;
 					if (rowFilter && !rowFilter(row, undefined)) continue;
 					yield project(row);
@@ -214,15 +229,17 @@ export async function* readHistory(
 					if (!labels || !passes(block.ids[i], labels)) continue;
 					if (rowFilter) {
 						const row: Metric = block.row(i, { id: piece.entry.key, ...labels }, true);
-						if (piece.tier > 0) row.bucketRows = block.rows[i];
+						if (piece.tier > store.periodTier) row.bucketRows = block.rows[i];
 						row.node = node;
 						if (!rowFilter(row, undefined)) continue;
 					}
+					const state = block.state(i);
 					fold(
 						bucket,
 						JSON.stringify([seriesKey(labels), node]),
 						() => ({ id: bucket, ...labels, node }),
-						block.state(i)
+						// a window weighs as one stored row, as a period does
+						piece.tier < store.periodTier ? storedRowState(state) : state
 					);
 				}
 			}
@@ -256,7 +273,8 @@ interface PlanContext {
 	metric: string;
 	usable: number[];
 	folds: boolean;
-	// a measure condition is checked on the finest rows kept for each part of the window, not just for its start
+	// each part of the window from the finest rows kept for it, not just for its start: a condition on a measure is checked
+	// on them, and a `bucket_ms` shorter than the period asks for them
 	finestFirst: boolean;
 }
 
@@ -297,6 +315,12 @@ async function* plan(
 	if (tableFrom < tableTo) yield { from: tableFrom, to: tableTo };
 }
 
+/** The time an entry of a tier covers: its bucket, or the whole aggregation period it holds where that is longer. */
+function entrySpan(store: HistoryStore, tierIndex: number): number {
+	const { period } = store.tiers[tierIndex];
+	return tierIndex > store.periodTier ? Math.max(period, store.tiers[store.periodTier].period) : period;
+}
+
 /**
  * The window's entries, each part from the finest usable tier that holds it, whatever the retention settings say: a
  * tier that has expired entries answers from its oldest one rounded up to the next coarser tier's period, so a coarser
@@ -315,7 +339,7 @@ async function* finestEntries(
 	for (let index = 0; index < coarsest && start < to; index++) {
 		const oldest = store.oldestKey(usable[index]);
 		if (oldest === undefined) continue;
-		const coarserPeriod = store.tiers[usable[index + 1]].period;
+		const coarserPeriod = entrySpan(store, usable[index + 1]);
 		// a tier that has expired nothing since the cutover holds every cycle of its oldest bucket
 		const from = oldest <= store.firstKey ? start : Math.max(start, Math.ceil(oldest / coarserPeriod) * coarserPeriod);
 		if (from >= to) continue;
@@ -341,11 +365,11 @@ async function* storeEntries(
 ): AsyncGenerator<Piece> {
 	const { store, metric } = context;
 	const tierIndex = context.usable[usableIndex];
-	const period = store.tiers[tierIndex].period;
+	const span = entrySpan(store, tierIndex);
 	const finer = usableIndex > 0;
 	let cursor = from;
 	for (const entry of store.entries(tierIndex, from, metric, context.folds, to)) {
-		const entryEnd = period ? entry.key + period : nextDouble(entry.key);
+		const entryEnd = span ? entry.key + span : nextDouble(entry.key);
 		if (finer && entry.key > cursor) yield* storeEntries(context, cursor, entry.key, usableIndex - 1, budget);
 		// a held entry is not handed on once the store has started closing during a delegation
 		if (store.closing) throw closingError();

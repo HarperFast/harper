@@ -139,7 +139,8 @@ database's restore lock from its existence check to the publish, which refuses a
 (harper#5119). A snapshot carries `replicate: false` tables and the leader's own state as a node, which a
 copy never sends, so those refuse or are cleared (`LEADER_OWN_KEYS`, `SHARDING_KEYS`). A base copy of the
 new node would resend every origin's rows to nodes that already hold them, mark their routes partial, and
-cannot carry a delete (harper#4860); its log can. A cluster can name a joining node to it before it clones (Fabric does), and its
+would carry a delete only while the source still holds its tombstone (harper#4860); its log carries every delete it
+still retains. A cluster can name a joining node to it before it clones (Fabric does), and its
 workers then replicate at once: a row copy that created the database first would have the restore replace
 it under open sessions.
 

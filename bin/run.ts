@@ -37,6 +37,7 @@ import { ensureCertificateVerificationTables } from '../security/certificateVeri
 import { getThisNodeName, getThisNodeHostname } from '../server/nodeName.ts';
 import * as hdbTerms from '../utility/hdbTerms.ts';
 import { getHdbPid, isProcessRunning } from '../utility/processManagement/processManagement.ts';
+import { holdServerAdmission } from '../dataLayer/offlineRestoreLock.ts';
 import { PACKAGE_ROOT } from '../utility/packageUtils.js';
 import { enableCompileCache } from '../server/threads/compileCache.ts';
 // Its imports register onStartup callbacks that runStartup() below must find already registered.
@@ -166,6 +167,13 @@ async function initialize(calledByInstall = false, calledByMain = false) {
 		console.error(`Error: ${PRODUCT_NAME} is already running (pid: ${hdbPid})`);
 		process.exit(4);
 	}
+	// held to exit: in the launcher too, which reads `system` and finishes committed restores below
+	const offlineRestore = holdServerAdmission();
+	if (offlineRestore) {
+		hdbLogger.error(offlineRestore);
+		console.error(`Error: ${offlineRestore}`);
+		process.exit(1);
+	}
 
 	addExitListeners();
 
@@ -273,6 +281,12 @@ async function main(calledByInstall = false) {
 
 		await startHTTPThreads(configuredHttpThreadCount());
 		logRollbackHold();
+		// After every worker has bound its ports, so a metrics port that collides with one of them is the one refused.
+		if (env.get(CONFIG_PARAMS.ANALYTICS_METRICSPORT) != null) {
+			void import('../server/metricsListener.ts')
+				.then(({ startMetricsListener }) => startMetricsListener())
+				.catch((error) => hdbLogger.error('Unable to start the metrics listener', error));
+		}
 		// after main settled interrupted deploys and every pool worker reported what it loaded
 		import('../components/operations.ts').then(
 			({ retryPendingBranchRemovals }) => retryPendingBranchRemovals(),
