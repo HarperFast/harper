@@ -5673,6 +5673,7 @@ export class NodeReplicationConnection extends EventEmitter implements PrivatePa
 	authRejection?: AuthRejection;
 	pendingReconnect?: { cancel: () => void; dueAt: number; held: boolean };
 	nudgeSpent = false;
+	nudgeFallbackDueAt?: number;
 	socketOpenedAt?: number;
 	acceptanceTimer?: ReturnType<typeof setTimeout>;
 	// past the peer's own authorization re-probe budget, which starts after the subscription request
@@ -5991,8 +5992,13 @@ export class NodeReplicationConnection extends EventEmitter implements PrivatePa
 		});
 		const rejection = this.persistentRejection(this.closeRejected);
 		this.closeRejected = false;
-		const delay = rejection ? this.nextAuthRetryDelay() : this.retryBackoff.nextDelay();
+		let delay = rejection ? this.nextAuthRetryDelay() : this.retryBackoff.nextDelay();
+		const fallbackDueAt = this.nudgeFallbackDueAt;
+		this.nudgeFallbackDueAt = undefined;
 		if (delay === undefined) return;
+		// a nudged dial that fails must not leave the leg later than the retry the nudge replaced
+		if (fallbackDueAt !== undefined && !rejection)
+			delay = Math.min(delay, Math.max(INITIAL_RETRY_TIME, fallbackDueAt - this.now()));
 		const { holdMs, transition } = this.copyStall.noteClosed();
 		const wait = Math.max(delay, holdMs);
 		this.armReconnect(wait, holdMs, rejection ? delay : 0);
@@ -6055,13 +6061,16 @@ export class NodeReplicationConnection extends EventEmitter implements PrivatePa
 		const delay = INITIAL_RETRY_TIME + Math.floor(this.random() * INITIAL_RETRY_TIME);
 		if (pending.dueAt - this.now() <= delay) return false;
 		this.nudgeSpent = true;
+		this.nudgeFallbackDueAt = pending.dueAt;
 		this.armReconnect(delay);
 		return true;
 	}
 	// An idle leg makes no progress, so a socket that stayed up this long also ends the episode.
 	noteSocketClosed() {
-		if (this.socketOpenedAt !== undefined && this.now() - this.socketOpenedAt >= MAX_RETRY_TIME)
+		if (this.socketOpenedAt !== undefined && this.now() - this.socketOpenedAt >= MAX_RETRY_TIME) {
 			this.nudgeSpent = false;
+			this.nudgeFallbackDueAt = undefined;
+		}
 		this.socketOpenedAt = undefined;
 	}
 	// A rejection returning within the slow cap of an acceptance continues that episode: the peer's authorization
@@ -6158,6 +6167,7 @@ export class NodeReplicationConnection extends EventEmitter implements PrivatePa
 		// nudgeSpent implies attempts > 0, so it needs no term of its own on this per-frame path
 		if (this.retries !== 0 || this.retryBackoff?.attempts) {
 			this.nudgeSpent = false;
+			this.nudgeFallbackDueAt = undefined;
 			this.retries = 0;
 			this.retryBackoff?.reset();
 		}

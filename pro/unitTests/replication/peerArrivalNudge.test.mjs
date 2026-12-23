@@ -120,6 +120,25 @@ describe('NodeReplicationConnection.nudgeReconnect', () => {
 		);
 	});
 
+	it('a nudged dial that fails redials no later than the retry the nudge replaced', () => {
+		const { connection, timers } = connectionWithClock({ random: () => 0.999 });
+		failedAttempts(connection, 6);
+		const replacedDueAt = connection.pendingReconnect.dueAt;
+		timers.now = replacedDueAt - 3_000;
+		connection.random = () => 0.5;
+		assert.equal(connection.nudgeReconnect(), true);
+		timers.now += 750;
+		timers.armed.at(-1).fire();
+		connection.random = () => 0.999;
+		failedAttempts(connection, 1);
+		assert.equal(timers.armed.at(-1).ms, replacedDueAt - timers.now);
+		assert.equal(connection.retryBackoff.attempts, 7, 'the failure still escalates the schedule');
+
+		timers.now += timers.armed.at(-1).ms;
+		failedAttempts(connection, 1);
+		assert.ok(timers.armed.at(-1).ms > 10_000, 'only the failure right after the nudge is capped');
+	});
+
 	it('leaves a retry that is already due sooner alone', () => {
 		const { connection, timers } = connectionWithClock({ random: () => 0 });
 		failedAttempts(connection, 1);
