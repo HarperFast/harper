@@ -1,0 +1,118 @@
+import assert from 'node:assert';
+import { NodeReplicationConnection } from '#src/pro/replication/replicationConnection';
+
+// A peer that dials in to this node is up; the armed retry of our own leg to it is pulled forward (harper#5382).
+describe('NodeReplicationConnection.nudgeReconnect', () => {
+	function connectionWithClock({ random = () => 0, holdMs = 0 } = {}) {
+		const connection = new NodeReplicationConnection(null, null, 'db', 'peer');
+		const timers = { armed: [], cleared: 0, connects: 0, now: 1_000_000 };
+		connection.now = () => timers.now;
+		connection.random = random;
+		connection.setReconnectTimer = (fire, ms) => {
+			const timer = { fire, ms, unref: () => timer };
+			timers.armed.push(timer);
+			return timer;
+		};
+		connection.copyStall.noteClosed = () => ({ holdMs });
+		connection.connect = () => timers.connects++;
+		return { connection, timers };
+	}
+	function failedAttempts(connection, attempts) {
+		for (let i = 0; i < attempts; i++) {
+			connection.reconnectScheduled = false;
+			connection.scheduleReconnect();
+		}
+	}
+
+	it('pulls a retry that its outage escalated forward to just above the floor', () => {
+		const { connection, timers } = connectionWithClock({ random: () => 0.999 });
+		failedAttempts(connection, 6);
+		const escalated = timers.armed.at(-1).ms;
+		assert.ok(escalated > 10_000, `escalated delay ${escalated}`);
+
+		connection.random = () => 0.5;
+		assert.equal(connection.nudgeReconnect(), true);
+		const nudged = timers.armed.at(-1);
+		assert.equal(nudged.ms, 750);
+		assert.equal(connection.pendingReconnect.dueAt, timers.now + 750);
+		nudged.fire();
+		assert.equal(timers.connects, 1);
+		assert.equal(connection.pendingReconnect, undefined);
+	});
+
+	it('never waits below the TLS-safety floor', () => {
+		const { connection, timers } = connectionWithClock({ random: () => 0.999 });
+		failedAttempts(connection, 6);
+		connection.random = () => 0;
+		connection.nudgeReconnect();
+		assert.equal(timers.armed.at(-1).ms, 500);
+	});
+
+	it('pulls one armed retry forward once, so peer arrivals cannot drive a redial loop', () => {
+		const { connection, timers } = connectionWithClock({ random: () => 0.999 });
+		failedAttempts(connection, 6);
+		assert.equal(connection.nudgeReconnect(), true);
+		const armed = timers.armed.length;
+		assert.equal(connection.nudgeReconnect(), false);
+		assert.equal(timers.armed.length, armed);
+
+		// the nudged dial fails: the next retry is a fresh one and may be pulled forward again
+		failedAttempts(connection, 1);
+		assert.equal(connection.nudgeReconnect(), true);
+	});
+
+	it('does not reset the backoff, so a nudged dial that fails keeps escalating', () => {
+		const { connection } = connectionWithClock({ random: () => 0.999 });
+		failedAttempts(connection, 4);
+		const ceiling = connection.retryBackoff.ceiling;
+		connection.nudgeReconnect();
+		assert.equal(connection.retryBackoff.ceiling, ceiling);
+		assert.equal(connection.retries, 0, 'scheduleReconnect alone does not count retries');
+	});
+
+	it('leaves a retry that is already due sooner alone', () => {
+		const { connection, timers } = connectionWithClock({ random: () => 0 });
+		failedAttempts(connection, 1);
+		assert.equal(timers.armed.at(-1).ms, 500);
+		connection.random = () => 0.5;
+		assert.equal(connection.nudgeReconnect(), false);
+		assert.equal(timers.armed.length, 1);
+
+		// time passing counts too: an escalated retry close to firing is not re-armed later
+		connection.random = () => 0.999;
+		failedAttempts(connection, 5);
+		timers.now = connection.pendingReconnect.dueAt - 200;
+		connection.random = () => 0.5;
+		assert.equal(connection.nudgeReconnect(), false);
+	});
+
+	it('does nothing without an armed retry (connected, or a dial in flight)', () => {
+		const { connection, timers } = connectionWithClock();
+		assert.equal(connection.nudgeReconnect(), false);
+		assert.equal(timers.armed.length, 0);
+	});
+
+	it('keeps a copy-stall hold on its schedule', () => {
+		const { connection, timers } = connectionWithClock({ random: () => 0.999, holdMs: 900_000 });
+		failedAttempts(connection, 1);
+		assert.ok(timers.armed.at(-1).ms >= 900_000);
+		assert.equal(connection.nudgeReconnect(), false);
+		assert.equal(timers.armed.length, 1);
+	});
+
+	it('keeps a persistent auth rejection on its own backoff', () => {
+		const { connection, timers } = connectionWithClock({ random: () => 0.999 });
+		connection.authRejection = { since: timers.now - 60_000, count: 5, reported: true, code: 1008 };
+		connection.reportAuthRejection = () => {};
+		failedAttempts(connection, 1);
+		assert.ok(timers.armed.at(-1).ms >= 30_000);
+		assert.equal(connection.nudgeReconnect(), false);
+	});
+
+	it('does nothing once the leg is unsubscribed', () => {
+		const { connection } = connectionWithClock({ random: () => 0.999 });
+		failedAttempts(connection, 6);
+		connection.intentionallyUnsubscribed = true;
+		assert.equal(connection.nudgeReconnect(), false);
+	});
+});

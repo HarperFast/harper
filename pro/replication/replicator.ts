@@ -990,6 +990,14 @@ export function forceReconnectToNode({ url, nodes, database }) {
 	if (connection) connection.forceReconnect();
 }
 
+// The main thread's answer to a peer dialing in (subscriptionManager peerArrived): the peer is up, so the armed retry
+// of this leg to it can fire now rather than at the end of its backoff (harper#5382).
+export function nudgeReconnectToNode({ url, nodes, database }) {
+	const connectionKey = getSubscriptionConnectionKey(url, nodes?.[0]?.url);
+	const connection = connections.get(connectionKey)?.get(database);
+	if (connection?.nudgeReconnect()) logger.debug?.(`${url} connected in; redialing it now for ${database}`);
+}
+
 (server as any).replication = {
 	exportIdMapping,
 	getIdOfRemoteNode,
