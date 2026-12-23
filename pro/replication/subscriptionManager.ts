@@ -2318,6 +2318,7 @@ export async function startOnMainThread(options) {
 				const moving = existingWorkerEntry.nodes;
 				existingWorkerEntry.nodes = [moving[0]]; // only keep our own subscription
 				for (const node of moving) {
+					let onRelay = false;
 					try {
 						// A proxy this peer hosted for another node moves too, a main-thread one included; its own session
 						// would reconnect with this peer.
@@ -2328,13 +2329,15 @@ export async function startOnMainThread(options) {
 						}
 						if (node.endTime < Date.now()) continue; // already expired
 						nodes.push(node);
+						onRelay = true;
 						recordShardingWait(connection.database, node.name, false);
 						logger.info(`Failing over ${connection.database} from ${connection.name} to ${nextNodeName}`);
 						connectToNextWorker(node, connection.database, failoverWorkerEntry.nodes[0]);
 						hasMovedNodes = true;
 					} catch (error) {
-						// The rest still move; a proxy that could not stays listed here, so the next failover retries it.
-						if (node !== moving[0]) existingWorkerEntry.nodes.push(node);
+						// The rest still move. A proxy the relay already lists is retried from there; one it does not stays
+						// listed here, so the next failover from this host moves it.
+						if (node !== moving[0] && !onRelay) existingWorkerEntry.nodes.push(node);
 						logger.error('Error failing over node', connection.database, node.name, error);
 					}
 				}
