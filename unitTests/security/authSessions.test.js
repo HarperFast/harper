@@ -301,6 +301,18 @@ describe('authentication session helpers', function () {
 			}
 		});
 
+		it("keeps an anonymous session's values through a login that starts a fresh session", async () => {
+			await databases.system.hdb_session.put({ id, cart: ['mine'] });
+			const login = await authenticate(remoteRequest({ cookie: cookieFor(id) }), async (request) => {
+				await request.login('admin', 'password');
+				await request.session.update({ ...request.session, theme: 'dark' });
+			});
+			const fresh = sessionIdOf(sessionCookie(login.response));
+			assert.notStrictEqual(fresh, id);
+			assert.deepStrictEqual((await databases.system.hdb_session.get(fresh)).cart, ['mine']);
+			await databases.system.hdb_session.delete(fresh);
+		});
+
 		it("clears another user's row fields from the session when a login leaves that row", async () => {
 			await databases.system.hdb_session.put({ id, user: 'someone_else', cart: ['theirs'] });
 			const login = await authenticate(

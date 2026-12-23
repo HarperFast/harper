@@ -971,8 +971,8 @@ async function loginWithSession(this: SessionState, username: string, password?:
 		// a login whose session was not stored has not signed anyone in
 		await request.session.update(stored);
 	} catch (error) {
-		// unless another write moved the session on meanwhile
-		if (this.sessionId === undefined || this.sessionId === previousSessionId) {
+		// only what the login itself cleared (a provider session or an earlier row), unless another write moved it on
+		if (this.sessionId === undefined) {
 			this.sessionId = previousSessionId;
 			this.providerExpiresAt = previousExpiresAt;
 			this.storedSession = previousRow;
@@ -982,7 +982,12 @@ async function loginWithSession(this: SessionState, username: string, password?:
 	request.user = user;
 	// a later update spreads request.session, so it must carry the user this login stored, and nothing from a provider
 	// session it ended
-	if (previousSessionId !== undefined && this.sessionId !== previousSessionId) clearSessionValues(request.session);
+	if (
+		isProviderSessionId(previousSessionId) ||
+		leavesEarlierRow ||
+		(previousRow?.user != null && previousRow.user !== stored.user)
+	)
+		clearSessionValues(request.session);
 	request.session.user = stored.user;
 	request.session.signedInAt = stored.signedInAt;
 	request.session.id = this.sessionId;
