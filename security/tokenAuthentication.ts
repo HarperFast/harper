@@ -418,7 +418,7 @@ export async function refreshOperationToken(tokenObj: TokenObject): Promise<JWTT
  * to this token — nothing here re-checks that.
  */
 export async function createOperationToken(
-	user: { username: string; super_user: boolean; operations?: string[]; credentialsSince?: number },
+	user: { username: string; super_user: boolean; operations?: string[]; credentialsSince: number },
 	expiresIn: StringValue,
 	deploySource?: Record<string, unknown>
 ): Promise<string> {
@@ -426,7 +426,7 @@ export async function createOperationToken(
 	const payload: { username: string; super_user: boolean; operations?: string[]; [CREDENTIALS_CLAIM]: number } = {
 		username: user.username,
 		super_user: user.super_user,
-		[CREDENTIALS_CLAIM]: user.credentialsSince ?? 0,
+		[CREDENTIALS_CLAIM]: user.credentialsSince,
 	};
 	if (deploySource) payload[DEPLOY_SOURCE_CLAIM] = deploySource;
 	// A narrowing scope, never a grant: verifyPerms intersects it with the user's role. An empty scope

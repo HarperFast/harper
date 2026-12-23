@@ -144,6 +144,7 @@ import { VERSION_REUSED } from '../resources/RecordEncoder.ts';
 import { contextStorage } from '../resources/transaction.ts';
 import { deliveryCertified } from '../resources/transactionBroadcast.ts';
 import { writeKey } from 'ordered-binary';
+import { getNextMonotonicTime } from '../utility/lmdb/commonUtility.ts';
 
 function getUserImpl(username: string, password?: string | null): Promise<User> {
 	return findAndValidateUser(username, password, password != null);
@@ -192,7 +193,8 @@ async function addUser(user: User | any): Promise<string> {
 	cleanUser.hash_function = hashFunction;
 	cleanUser.role = searchRole[0].id;
 	// an operator's add_user, after a drop_user of the name included, ends every credential issued before it
-	if (!user[BOOTSTRAP_USER]) cleanUser.credentials_since = Date.now();
+	// unique across threads, so a user dropped and added again within a millisecond still gets another value
+	if (!user[BOOTSTRAP_USER]) cleanUser.credentials_since = getNextMonotonicTime();
 
 	const insertResponse = await insert.insert({
 		operation: 'insert',
@@ -612,7 +614,7 @@ export interface UserProvenance {
 	recordless?: boolean;
 	/** An identity-provider principal: its `provider:id` name is not an hdb_user's, so only its role is checked. */
 	identityProvider?: true;
-	/** The hdb_user record's `credentials_since`: a credential issued before it is an earlier user's of the name. */
+	/** The hdb_user record's `credentials_since`: a credential issued against another value is an earlier user's. */
 	credentialsSince?: number;
 }
 
@@ -649,7 +651,7 @@ function userCredentialsSince(user: User | undefined): number | undefined {
 
 /** The `credentials_since` of the hdb_user record holding `username` now, 0 for none or one without it. */
 function credentialsSinceOfName(username: unknown): number {
-	return credentialsSinceOf(readUserEntries(username as string).user?.value) ?? 0;
+	return credentialsSinceOf(readEntry(systemStore(USER_TABLE_NAME), username)?.value) ?? 0;
 }
 
 function userView(username: string, entries: UserEntries): User {

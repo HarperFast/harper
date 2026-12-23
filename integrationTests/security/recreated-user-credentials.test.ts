@@ -130,7 +130,7 @@ suite(
 		});
 
 		test('a token minted just before the recreation is refused and carries credentials_since', async () => {
-			// whole-second `iat` cannot order these; the millisecond claim can
+			// bound to the record's value, not ordered by time, so even a same-second recreation is refused
 			const { operation_token } = await tokens();
 			const claims = JSON.parse(Buffer.from(operation_token.split('.')[1], 'base64url').toString());
 			strictEqual(typeof claims.credentials_since, 'number', 'the token carries the record it was issued against');

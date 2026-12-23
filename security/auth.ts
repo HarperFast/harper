@@ -697,7 +697,7 @@ interface SessionState {
 	signingIn?: any;
 	/** The session row's user and sign-in: as loaded (none for a refused cookie), then as each write commits. */
 	storedSession?: any;
-	/** The request's cookie named a session refused for predating its user's `credentials_since`. */
+	/** The request's cookie named a session refused as issued against another `credentials_since` than its user's. */
 	refusedSession?: boolean;
 }
 
@@ -721,7 +721,7 @@ function updateSession(this: SessionState, updatedSession) {
 		this.sessionId = this.storedSession = this.providerExpiresAt = undefined;
 	}
 	const { request, headers, origin, pendingPrincipal, endingSession, signingIn } = this;
-	// a fresh cookie that signs someone in is sent only once its row is stored
+	// a rotated session's, or a refused one's replacement's, fresh cookie is sent only once its row is stored
 	const publishAfterWrite =
 		this.publishAfterWrite ||
 		rotatedFrom !== undefined ||
@@ -963,7 +963,8 @@ async function loginWithSession(this: SessionState, username: string, password?:
 	this.publishAfterWrite = true;
 	this.signingIn = user;
 	const stored: { user: unknown; credentialsSince?: number } = { user: user && (user.getId?.() ?? user.username) };
-	if (stored.user != null) stored.credentialsSince = userCredentialsSince(user) ?? 0;
+	// a component's principal without record provenance is bound to the record its name holds
+	if (stored.user != null) stored.credentialsSince = userCredentialsSince(user) ?? credentialsSinceOfName(stored.user);
 	try {
 		// a login whose session was not stored has not signed anyone in
 		await request.session.update(stored);

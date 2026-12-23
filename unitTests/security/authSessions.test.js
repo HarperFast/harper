@@ -6,6 +6,7 @@ const { waitFor } = require('../waitFor');
 const { databases } = require('#src/resources/databases');
 const { Headers } = require('#src/server/serverHelpers/Headers');
 const { authentication } = require('#src/security/auth');
+const { server } = require('#src/server/Server');
 const { runStartup } = require('#src/utility/lifecycle');
 const { setMainIsWorker } = require('#js/server/threads/manageThreads');
 
@@ -368,6 +369,22 @@ describe('authentication session helpers', function () {
 				assert.strictEqual((await authenticate(remoteRequest({ cookie: cookieFor(id) }))).user, undefined);
 				await databases.system.hdb_session.delete(fresh);
 			} finally {
+				await databases.system.hdb_user.patch('admin', { credentials_since: null });
+			}
+		});
+
+		it("binds a login through a component's authenticateUser to the record its name holds", async () => {
+			await databases.system.hdb_user.patch('admin', { credentials_since: 2 });
+			const original = server.authenticateUser;
+			server.authenticateUser = async (username) => ({ username, role: { permission: { super_user: true } } });
+			try {
+				const login = await authenticate(remoteRequest(), (request) => request.login('admin', 'password'));
+				const cookie = sessionCookie(login.response);
+				assert.strictEqual((await storedSession(cookie)).credentialsSince, 2);
+				assert.strictEqual((await authenticate(remoteRequest({ cookie }))).user?.username, 'admin');
+				await databases.system.hdb_session.delete(sessionIdOf(cookie));
+			} finally {
+				server.authenticateUser = original;
 				await databases.system.hdb_user.patch('admin', { credentials_since: null });
 			}
 		});
