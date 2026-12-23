@@ -12,6 +12,7 @@ import {
 	markSourceBlobStatus,
 	isRetriableSourceBlobReadError,
 	skipsNeverReceivedBlob,
+	directRouteHasCutoff,
 	isSourceBlobNeverReceivedError,
 	isUnrecoverableSourceBlobError,
 	markSourceBlobNeverReceived,
@@ -61,6 +62,15 @@ describe('the never-received blob frame (#5527)', () => {
 		assert.equal(route({ origin: 'self', directOrigins: ['self'] }), false, 'no other route owes a node its own rows');
 	});
 
+	it('finds a cutoff on the origin row or on a config route, whichever set it', () => {
+		const routes = ['wss://other:9933', { hostname: 'origin', startTime: '2026-01-01T00:00:00.000Z' }];
+		assert.equal(directRouteHasCutoff('origin', { name: 'origin' }, undefined), false);
+		assert.equal(directRouteHasCutoff('origin', { start_time: 5 }, undefined), true, 'add_node stores start_time');
+		assert.equal(directRouteHasCutoff('origin', { startTime: 5 }, undefined), true);
+		assert.equal(directRouteHasCutoff('origin', { name: 'origin' }, routes), true);
+		assert.equal(directRouteHasCutoff('other', { name: 'other' }, routes), false);
+	});
+
 	it('is skipped only on a row in-place repair can pair: exactly one blob', async () => {
 		const a = new Blob(['a']);
 		const b = new Blob(['b']);
@@ -80,6 +90,10 @@ describe('the never-received blob frame (#5527)', () => {
 			const targets = await collectBlobRepairTargets({ getEntry: () => entry }, 'k', 5, 2, () => true);
 			assert.equal(targets !== null, one);
 		}
+		// the walk does not see a blob inside a Map, so the one it finds must be the one the row delivered
+		const mapRow = { image: a, extra: new Map([['thumbnail', b]]) };
+		assert.equal(hasOneBlob(mapRow, a), true);
+		assert.equal(hasOneBlob(mapRow, b), false);
 	});
 
 	it('the tag alone holds; the decided skip is unrecoverable and keeps the local placeholder', () => {
