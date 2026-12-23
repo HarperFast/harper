@@ -43,10 +43,10 @@ const FENCE_INDEX = WORD_WRITE_FENCE * 2;
 // At or below this key no resume position is issued: the highest reload marker's, or the sample the process's
 // first open took of a log that already held entries. 0 until that open decides.
 export const WORD_UNRESUMABLE = 8;
-// How many reload markers, each in a transaction of its own, have been written and not settled: counted before the
-// transaction reserves the marker's key.
+// How many reload markers may have reserved a key not yet covered elsewhere: counted before the key is reserved, one in
+// a transaction of its own until that settles, one in a caller's until `WORD_RELOAD_JOINED` covers its key.
 export const WORD_RELOAD_PENDING = 9;
-// The highest key a reload marker reserved in a caller's transaction.
+// A clock sample at or above the highest key a reload marker reserved in a caller's transaction.
 export const WORD_RELOAD_JOINED = 10;
 export const HEADER_WORDS = 11;
 const THREAD_WORDS_OFFSET = HEADER_WORDS;

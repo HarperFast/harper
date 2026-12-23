@@ -1062,7 +1062,10 @@ const RELOAD_REFUSAL =
  * subscription issues no position after it.
  */
 export const RESENDS_RELOAD_IN_BAND = Symbol('resendsReloadInBand');
-/** Request symbol: mark each event keyed above this node's clock in `subscription.keysAheadOfClock` (RocksDB). */
+/**
+ * Request symbol: mark in `subscription.keysAheadOfClock` (RocksDB) each event that a resume from its key could carry
+ * past a reload marker: one keyed above this node's clock, or one queued once a marker may not have reached the stream.
+ */
 export const MARKS_KEYS_AHEAD_OF_CLOCK = Symbol('marksKeysAheadOfClock');
 /** Set on a subscribe request by an in-process consumer that cannot resubscribe, so no queued event limit applies. */
 export const UNLIMITED_QUEUE = Symbol('unlimitedQueue');
@@ -1931,6 +1934,10 @@ interface TableResourceClass {
 	 * never replicated (its LOCAL_ONLY bit makes the send path skip it without decoding the
 	 * peers-may-not-know type), and a lost marker self-heals on restart because each subscriber re-scans
 	 * the table when it (re)subscribes.
+	 *
+	 * With `context.transaction` the marker commits with the caller's transaction. Call it before that transaction
+	 * writes anything else to this database: a key the transaction reserved earlier can be below an event id a
+	 * stream issued before the call, and a resume from that id would pass the marker.
 	 */
 	writeReloadMarker(context?: any): void;
 	/**
