@@ -116,7 +116,12 @@ async function call(node, id, data, signal = AbortSignal.timeout(10_000)) {
 
 const write = (id) => call(origin, id, { id, cut: CUT.includes(id) });
 
-/** Resolves once the peer reads each record's blob with the origin's bytes. */
+const pollPeer = (id, signal) =>
+	call(peer, id, undefined, signal).catch((error) => {
+		if (signal.aborted) throw error;
+		return { error: error.message };
+	});
+
 async function waitForSameBlobs(recordIds, timeoutMs, description) {
 	const expected = new Map();
 	for (const id of recordIds) {
@@ -129,7 +134,7 @@ async function waitForSameBlobs(recordIds, timeoutMs, description) {
 		async (signal) => {
 			different = [];
 			for (const id of recordIds) {
-				const read = await call(peer, id, undefined, signal);
+				const read = await pollPeer(id, signal);
 				if (read.hash !== expected.get(id)) different.push({ id, ...read });
 			}
 			return different.length === 0;
@@ -168,7 +173,7 @@ test('a dropped link leaves no unreadable blob on a record written once', { time
 	const cutReads = new Map();
 	await waitForCondition(
 		async (signal) => {
-			for (const id of CUT) cutReads.set(id, await call(peer, id, undefined, signal));
+			for (const id of CUT) cutReads.set(id, await pollPeer(id, signal));
 			return [...cutReads.values()].every(({ status }) => status === 503);
 		},
 		{
