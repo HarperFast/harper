@@ -464,6 +464,41 @@ describe('authentication session helpers', function () {
 		await databases.system.hdb_session.delete(id);
 	});
 
+	it('gives back a minted session id when its write throws synchronously', async () => {
+		const id = `refused-${Math.random().toString(36).slice(2)}`;
+		const table = databases.system.hdb_session;
+		await table.put({ id, user: 'admin', credentialsSince: 1 });
+		await databases.system.hdb_user.patch('admin', { credentials_since: 2 });
+		let failure;
+		try {
+			const { response } = await authenticate(
+				remoteRequest({ cookie: `example_com-hdb-session=${id}` }),
+				async (request) => {
+					const put = table.put;
+					table.put = () => {
+						throw new Error('synchronous failure');
+					};
+					try {
+						await request.session.update({ user: 'admin' });
+					} catch (error) {
+						failure = error;
+					} finally {
+						table.put = put;
+					}
+					await request.session.update({ cart: ['after'] });
+				}
+			);
+			assert.strictEqual(failure?.message, 'synchronous failure');
+			const fresh = sessionIdOf(sessionCookie(response));
+			assert.notStrictEqual(fresh, id);
+			assert.deepStrictEqual((await table.get(fresh)).cart, ['after'], 'the later write sent the cookie for its row');
+			await table.delete(fresh);
+		} finally {
+			await databases.system.hdb_user.patch('admin', { credentials_since: null });
+			await table.delete(id);
+		}
+	});
+
 	it('starts a fresh session when a write signs a user into a planted provider-prefixed id', async () => {
 		const planted = `idp_${Math.random().toString(36).slice(2)}`;
 		const { response } = await authenticate(

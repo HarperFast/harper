@@ -806,31 +806,42 @@ function updateSession(this: SessionState, updatedSession) {
 		delete updatedSession.user;
 	const storedUser = this.storedSession?.user ?? null;
 	const storedCredentials = storedUser === null ? undefined : this.storedSession.credentialsSince;
-	if (updatedSession.user != null)
-		updatedSession.credentialsSince = sessionCredentialsFor(this.storedSession, storedUser, updatedSession, signingIn);
-	const signInChanged =
-		(updatedSession.user ?? null) !== storedUser ||
-		(updatedSession.user != null && updatedSession.credentialsSince !== storedCredentials);
-	const sessions = getSessionTable();
+	let signInChanged = false;
 	let written;
-	if (pendingPrincipal || endingSession || signsOut) {
-		// one transaction, so no failure or crash leaves an ended session signed in or a new one half stored
-		const sessionId = this.sessionId;
-		const principalExpiresAt = this.providerExpiresAt;
-		written = transaction({}, async (txn) => {
-			const inTransaction = { transaction: txn };
-			if (signsOut) await sessions.delete(PRINCIPAL_ROW_PREFIX + sessionId, inTransaction);
-			if (endingSession) {
-				if (isProviderSessionId(endingSession))
-					await sessions.delete(PRINCIPAL_ROW_PREFIX + endingSession, inTransaction);
-				await sessions.delete(endingSession, inTransaction);
-			}
-			if (pendingPrincipal) await sessions.put(pendingPrincipal, { expiresAt: principalExpiresAt, transaction: txn });
-			await sessions.put(updatedSession, { expiresAt, transaction: txn });
-		}).then(() => {
-			if (signsOut) this.providerExpiresAt = undefined;
-		});
-	} else written = sessions.put(updatedSession, { expiresAt });
+	// a synchronous throw rejects like a failed write, so the rollback below still gives back a minted id
+	try {
+		if (updatedSession.user != null)
+			updatedSession.credentialsSince = sessionCredentialsFor(
+				this.storedSession,
+				storedUser,
+				updatedSession,
+				signingIn
+			);
+		signInChanged =
+			(updatedSession.user ?? null) !== storedUser ||
+			(updatedSession.user != null && updatedSession.credentialsSince !== storedCredentials);
+		const sessions = getSessionTable();
+		if (pendingPrincipal || endingSession || signsOut) {
+			// one transaction, so no failure or crash leaves an ended session signed in or a new one half stored
+			const sessionId = this.sessionId;
+			const principalExpiresAt = this.providerExpiresAt;
+			written = transaction({}, async (txn) => {
+				const inTransaction = { transaction: txn };
+				if (signsOut) await sessions.delete(PRINCIPAL_ROW_PREFIX + sessionId, inTransaction);
+				if (endingSession) {
+					if (isProviderSessionId(endingSession))
+						await sessions.delete(PRINCIPAL_ROW_PREFIX + endingSession, inTransaction);
+					await sessions.delete(endingSession, inTransaction);
+				}
+				if (pendingPrincipal) await sessions.put(pendingPrincipal, { expiresAt: principalExpiresAt, transaction: txn });
+				await sessions.put(updatedSession, { expiresAt, transaction: txn });
+			}).then(() => {
+				if (signsOut) this.providerExpiresAt = undefined;
+			});
+		} else written = sessions.put(updatedSession, { expiresAt });
+	} catch (error) {
+		written = Promise.reject(error);
+	}
 	if (!signInChanged && !publishAfterWrite) return written;
 	const { user, credentialsSince } = updatedSession;
 	return Promise.resolve(written).then(
