@@ -25,6 +25,7 @@ if (controlDir) {
 		return { fileId, body };
 	};
 	WebSocket.prototype.send = function cuttableSend(data, ...rest) {
+		if (this.readyState > WebSocket.OPEN) return send.call(this, data, ...rest);
 		if (!lostTransfers.has(this)) {
 			lostTransfers.set(this, new Set());
 			this.once('close', () => lostTransfers.delete(this));
