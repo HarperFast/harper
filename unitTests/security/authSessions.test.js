@@ -283,6 +283,46 @@ describe('authentication session helpers', function () {
 		assert.ok(failure, 'a login that stored no session must not report success');
 	});
 
+	it('keeps the session and sends no cookie when a write that signs a user in cannot be stored', async () => {
+		const { __setReadOnlyModeForTest } = require('#src/resources/readOnlyMode');
+		const id = `anonymous-${Math.random().toString(36).slice(2)}`;
+		await databases.system.hdb_session.put({ id, cart: ['widget'] });
+		let failure;
+		let sessionAfter;
+		const { response } = await authenticate(
+			remoteRequest({ cookie: `example_com-hdb-session=${id}` }),
+			async (request) => {
+				__setReadOnlyModeForTest(true);
+				try {
+					await request.session.update({ ...request.session, user: 'admin' });
+				} catch (error) {
+					failure = error;
+				} finally {
+					__setReadOnlyModeForTest(undefined);
+				}
+				sessionAfter = request.session.id;
+			}
+		);
+		assert.ok(failure, 'the write failed');
+		assert.strictEqual(response.headers.get('Set-Cookie'), undefined, 'no cookie names a row that was not stored');
+		assert.deepStrictEqual((await databases.system.hdb_session.get(id)).cart, ['widget'], 'the old row is kept');
+		assert.notStrictEqual(sessionAfter, undefined);
+		await databases.system.hdb_session.delete(id);
+	});
+
+	it('starts a fresh session when a write signs a user into a planted provider-prefixed id', async () => {
+		const planted = `idp_${Math.random().toString(36).slice(2)}`;
+		const { response } = await authenticate(
+			remoteRequest({ cookie: `example_com-hdb-session=${planted}` }),
+			(request) => request.session.update({ user: 'admin' })
+		);
+		const fresh = sessionIdOf(sessionCookie(response));
+		assert.notStrictEqual(fresh, planted);
+		assert.ok(!fresh.startsWith('idp_'));
+		assert.strictEqual(await databases.system.hdb_session.get(planted), null);
+		await databases.system.hdb_session.delete(fresh);
+	});
+
 	it('overwrites a stored session field named update with the helper', async () => {
 		const first = await authenticate(remoteRequest(), (request) => request.session.update({ update: 'stored' }));
 		const cookie = sessionCookie(first.response);

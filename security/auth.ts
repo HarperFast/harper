@@ -700,17 +700,19 @@ interface SessionState {
 function updateSession(this: SessionState, updatedSession) {
 	// signing a user into a session that held no one or someone else starts a fresh one and ends the old row, so no other
 	// copy of its cookie (an earlier user's of the same name included) is signed in by this write
-	if (
-		this.sessionId &&
-		!isProviderSessionId(this.sessionId) &&
-		updatedSession.user != null &&
-		updatedSession.user !== (this.storedSession?.user ?? null)
-	) {
+	let rotatedFrom: Pick<SessionState, 'sessionId' | 'storedSession' | 'providerExpiresAt'> | undefined;
+	if (this.sessionId && updatedSession.user != null && updatedSession.user !== (this.storedSession?.user ?? null)) {
+		rotatedFrom = {
+			sessionId: this.sessionId,
+			storedSession: this.storedSession,
+			providerExpiresAt: this.providerExpiresAt,
+		};
 		this.endingSession ??= this.sessionId;
-		this.sessionId = undefined;
-		this.storedSession = undefined;
+		this.sessionId = this.storedSession = this.providerExpiresAt = undefined;
 	}
-	const { request, headers, origin, pendingPrincipal, endingSession, publishAfterWrite, signingIn } = this;
+	const { request, headers, origin, pendingPrincipal, endingSession, signingIn } = this;
+	// a fresh cookie is sent only once its row is stored
+	const publishAfterWrite = this.publishAfterWrite || rotatedFrom !== undefined;
 	this.pendingPrincipal = this.endingSession = this.signingIn = undefined;
 	this.publishAfterWrite = false;
 	const expires = env.get(CONFIG_PARAMS.AUTHENTICATION_COOKIE_EXPIRES);
@@ -818,11 +820,18 @@ function updateSession(this: SessionState, updatedSession) {
 	} else written = sessions.put(updatedSession, { expiresAt });
 	if (!signInChanged && !publishAfterWrite) return written;
 	const { user, signedInAt } = updatedSession;
-	return Promise.resolve(written).then((result) => {
-		if (signInChanged) this.storedSession = { user, signedInAt };
-		if (publishAfterWrite) publish();
-		return result;
-	});
+	return Promise.resolve(written).then(
+		(result) => {
+			if (signInChanged) this.storedSession = { user, signedInAt };
+			if (publishAfterWrite) publish();
+			return result;
+		},
+		(error) => {
+			// nothing was stored or ended, so the request keeps the session it had
+			if (rotatedFrom) Object.assign(this, rotatedFrom);
+			throw error;
+		}
+	);
 }
 
 async function startProviderSession(this: SessionState, user: ProviderPrincipal) {
