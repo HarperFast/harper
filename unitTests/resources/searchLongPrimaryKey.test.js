@@ -92,6 +92,18 @@ describe('a query on a primary key longer than the index key limit', () => {
 		assert.deepEqual(await names({ comparator: 'gt', value: tooLarge }), namesOf(ids.filter((id) => id > tooLarge)));
 		assert.deepEqual(await names({ comparator: 'le', value: tooLarge }), namesOf(ids.filter((id) => id <= tooLarge)));
 		assert.deepEqual(await names({ comparator: 'lt', value: tooLarge }), namesOf(ids.filter((id) => id < tooLarge)));
+		// a filter leg, not the scan, tests the too-large prefix here
+		assert.deepEqual(
+			await collect(
+				Long.search({
+					conditions: [
+						{ attribute: 'id', value: ids[0] },
+						{ attribute: 'id', comparator: 'starts_with', value: tooLarge },
+					],
+				})
+			),
+			[]
+		);
 		assert.deepEqual(await names({ value: tooManyBytes }), []);
 		assert.deepEqual(await names({ comparator: 'starts_with', value: tooManyBytes }), []);
 		assert.deepEqual(await names({ comparator: 'lt', value: tooManyBytes }), namesOf(ids));

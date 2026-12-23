@@ -991,7 +991,7 @@ const TEST_WRITE_KEY_BUFFER = Buffer.allocUnsafeSlow(8192);
 const MAX_KEY_BYTES = 1978;
 /** A string over the primary store's key size can't be a stored key, nor a whole search bound over it */
 export function fitsPrimaryKeySize(key: string): boolean {
-	if (key.length < 659) return true; // as in checkValidId, no shorter string can exceed MAX_KEY_BYTES
+	if (key.length < 659) return true; // no shorter string can exceed MAX_KEY_BYTES
 	if (key.length > MAX_KEY_BYTES) return false;
 	return writeKey(key, TEST_WRITE_KEY_BUFFER, 0) <= MAX_KEY_BYTES; // at most 3 bytes a character fits the buffer
 }
