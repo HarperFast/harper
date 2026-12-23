@@ -493,13 +493,13 @@ function startUnexpectedReplacementFor(
 ): void {
 	options.unexpectedRestarts = worker.unexpectedRestarts + 1 + failedStarts;
 	const restart = () => {
-		if (!replacementStillWanted(worker)) return;
-		const replacement = start();
-		// What a restart that left this worker to its recycle waits on (crashReplacementStarted).
-		if (replacement?.on) {
-			worker.crashReplacementStarts = whenStartedOrExited(replacement);
-			worker.emit(CRASH_REPLACEMENT_STARTING);
+		if (!replacementStillWanted(worker)) {
+			if (worker.recycled) noteCrashReplacement(worker, Promise.resolve(false));
+			return;
 		}
+		const replacement = start();
+		// Read by recycledSlotOutcome, for a restart that left this worker to its recycle.
+		if (worker.recycled && replacement?.on) noteCrashReplacement(worker, whenStartedOrExited(replacement));
 	};
 	const deferred = () => {
 		try {
@@ -512,6 +512,10 @@ function startUnexpectedReplacementFor(
 }
 
 const CRASH_REPLACEMENT_STARTING = 'crash-replacement-starting';
+function noteCrashReplacement(worker: any, starts: Promise<boolean>): void {
+	worker.crashReplacementStarts = starts;
+	worker.emit(CRASH_REPLACEMENT_STARTING);
+}
 const RECYCLE_ABANDONED = 'recycle-abandoned';
 // Whether `worker` posts CHILD_STARTED before it exits; unbounded, so a caller bounds it.
 function whenStartedOrExited(worker: any): Promise<boolean> {
@@ -2131,7 +2135,6 @@ async function replaceWorkers(
 						!leftToRecycle(other) &&
 						workers.includes(other)
 				).length;
-		// The loop's own filters, for a worker it has not reached when a break ends it.
 		const inScope = (other) =>
 			(!name || typeMatches(name, other.name)) &&
 			!other.wasShutdown &&
@@ -2154,13 +2157,9 @@ async function replaceWorkers(
 				endedEarly = true;
 				break;
 			}
-			if ((name && !typeMatches(name, worker.name)) || worker.wasShutdown) continue; // filter by type, if specified
-			// a one-shot worker is left to finish: a copy would re-run its work without what only its first spawn was given
-			if (startReplacementThreads && worker.replaceable === false) continue;
-			// exited on its own since the snapshot; its exit handler restarts it (or holds that start for a decision)
-			if (!workers.includes(worker)) continue;
-			if (application !== '*' && worker.application !== application && !(withPool && !worker.application)) continue;
-			if (worker.application && freshlyStarted.has(worker.application)) continue;
+			// Type, a one-shot worker (a copy would re-run its work without what only its first spawn was given), one that
+			// exited on its own since the snapshot (its exit handler restarts it), and the application scope.
+			if (!inScope(worker)) continue;
 			if (leftToRecycle(worker)) {
 				leftToCrashRestart.add(worker);
 				continue;
@@ -2315,6 +2314,8 @@ async function replaceWorkers(
 					// A later replacement that fails its check ends the rollout, as a rejection does.
 					if (checks) {
 						workersKeptOnOldCode += untouchedAfter(index);
+						for (const other of restarting.slice(index + 1))
+							if (inScope(other) && leftToRecycle(other)) leftToCrashRestart.add(other);
 						break;
 					}
 					continue;
@@ -2404,7 +2405,9 @@ async function replaceWorkers(
 		const endsEarly = () =>
 			endedEarly || processShuttingDown || Boolean(certification?.decision && refusesRelease(certification.decision));
 		if (!endsEarly()) {
-			const outcomes = await Promise.all([...leftToCrashRestart].map(recycledSlotOutcome));
+			const outcomes = await Promise.all(
+				[...leftToCrashRestart].map((worker) => recycledSlotOutcome(worker, endsEarly))
+			);
 			// A refusal or shutdown that came during the wait counts nothing it did not start, as at the loop's breaks.
 			if (!endsEarly())
 				for (const outcome of outcomes) {
@@ -2417,36 +2420,47 @@ async function replaceWorkers(
 			: { workersKeptOnOldCode, replacementsNotStarted };
 	}
 }
-// `value` if it settles within `ms`, else `fallback`.
-function within<T>(value: Promise<T>, ms: number, fallback: T): Promise<T> {
-	let timer;
-	return Promise.race([
-		value,
-		new Promise<T>((resolve) => (timer = setTimeout(() => resolve(fallback), ms).unref())),
-	]).finally(() => clearTimeout(timer));
+// Resolves with the first of `events` on `emitter` (its index), `-1` after `ms`, or `-2` once `ended()` reads true.
+function firstEvent(emitter: any, events: string[], ms: number, ended: () => boolean): Promise<number> {
+	return new Promise((resolve) => {
+		const listeners = events.map((event, index) => {
+			const listener = () => settle(index);
+			emitter.once(event, listener);
+			return listener;
+		});
+		const timer = setTimeout(() => settle(-1), ms).unref();
+		const poll = setInterval(() => ended() && settle(-2), 250).unref();
+		function settle(result: number) {
+			clearTimeout(timer);
+			clearInterval(poll);
+			events.forEach((event, index) => emitter.off(event, listeners[index]));
+			resolve(result);
+		}
+	});
 }
 /**
  * How a slot a restart left to its recycle ended: `replaced` once the crash restart's replacement has started,
  * `kept` if the terminate rejected and the worker serves on, and `not-started` if the worker never exited (stuck in
- * native code) or its replacement did not start within the bound a pre-started replacement gets.
+ * native code) or its replacement did not start within the bound a pre-started replacement gets. Settles early,
+ * uncounted, once the restart has been told to end.
  */
-async function recycledSlotOutcome(worker): Promise<'replaced' | 'kept' | 'not-started'> {
+async function recycledSlotOutcome(worker, ended: () => boolean): Promise<'replaced' | 'kept' | 'not-started'> {
 	const startBound = Math.max(threadTerminationTimeout * 2, 60000);
 	if (workers.includes(worker)) {
 		if (!worker.recycled) return 'kept';
-		const exited = new Promise<boolean>((resolve) => {
-			worker.once('exit', () => resolve(true));
-			// The terminate rejecting clears `recycled` without an exit.
-			worker.once(RECYCLE_ABANDONED, () => resolve(false));
-		});
-		if (!(await within(exited, threadTerminationTimeout * 2, false))) return worker.recycled ? 'not-started' : 'kept';
+		const event = await firstEvent(worker, ['exit', RECYCLE_ABANDONED], threadTerminationTimeout * 2, ended);
+		if (event !== 0) return worker.recycled ? 'not-started' : 'kept';
 	}
-	const replacementStarts =
-		worker.crashReplacementStarts ??
-		new Promise<boolean>((resolve) =>
-			worker.once(CRASH_REPLACEMENT_STARTING, () => resolve(worker.crashReplacementStarts))
-		);
-	return (await within(replacementStarts, startBound, false)) ? 'replaced' : 'not-started';
+	if (!worker.crashReplacementStarts) {
+		await firstEvent(worker, [CRASH_REPLACEMENT_STARTING], startBound, ended);
+		if (!worker.crashReplacementStarts) return 'not-started';
+	}
+	let timer;
+	const started = await Promise.race([
+		worker.crashReplacementStarts,
+		new Promise<boolean>((resolve) => (timer = setTimeout(() => resolve(false), startBound).unref())),
+	]).finally(() => clearTimeout(timer));
+	return started ? 'replaced' : 'not-started';
 }
 function typeMatches(name, workerName) {
 	return Array.isArray(name) ? name.includes(workerName) : workerName === name;

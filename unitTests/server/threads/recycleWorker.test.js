@@ -186,7 +186,7 @@ describe('a rolling restart that reaches a worker being recycled (harper#5189)',
 		tracked.push(worker);
 		return worker;
 	}
-	// Its exit, followed by the crash restart's replacement start, through the production start path.
+	// Its exit, then the replacement start the crash restart makes (startUnexpectedReplacementFor).
 	function crashRestart(worker, replacementStarts) {
 		exitWorker(worker);
 		const replacement = new EventEmitter();
@@ -254,9 +254,11 @@ describe('a rolling restart that reaches a worker being recycled (harper#5189)',
 		const timeout = getTerminateTimeout();
 		setTerminateTimeout(50);
 		try {
+			const listening = worker.listenerCount('exit');
 			const result = await restartWorkers(TYPE, 1, true);
 			assert.deepStrictEqual(result, { workersKeptOnOldCode: 0, replacementsNotStarted: 1 });
 			assert.notStrictEqual(worker.wasShutdown, true);
+			assert.strictEqual(worker.listenerCount('exit'), listening, 'no listener left on a worker that stays stuck');
 		} finally {
 			setTerminateTimeout(timeout);
 		}
