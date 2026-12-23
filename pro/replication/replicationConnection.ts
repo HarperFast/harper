@@ -13375,7 +13375,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 				let ownMessageClaim: Int32Array | undefined;
 				if (
 					fromThisNode &&
-					ownOriginRecoveryRequested !== undefined &&
+					ownOriginReturnEpoch !== undefined &&
 					!messageIsCopyFrame &&
 					!(auditRecord.extendedType & HAS_BLOBS)
 				) {
@@ -13397,7 +13397,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 							typeof (claimed = claimRecoveredOwnMessage(
 								auditStore,
 								databaseName,
-								ownOriginRecoveryRequested,
+								ownOriginReturnEpoch,
 								frameTxnLogKey,
 								tableId,
 								id,
@@ -14885,6 +14885,9 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 	let lastSentExcludedNodes: string[] = [];
 	let ownOriginRecoveryRequested: number | undefined;
 	let ownOriginRecoveryRequestId: number | undefined;
+	// A later request can drop recovery while an earlier pass's frames are still arriving, so returned own
+	// entries are checked against the last epoch asked for, not the current request.
+	let ownOriginReturnEpoch: number | undefined;
 	// A frame given up on since a request may be a returned own write this node never applied, so that
 	// request's report is not clean; the next request's pass re-sends it. Counted, not flagged: a frame can
 	// fail after a newer request is sent, and it counts against every request still settling.
@@ -15684,6 +15687,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 					ownOriginRetryTimer = undefined;
 				}
 				ownOriginRecoveryRequested = requestedOwnOrigin;
+				ownOriginReturnEpoch = requestedOwnOrigin ?? ownOriginReturnEpoch;
 				ownOriginRecoveryRequestId = requestId;
 			} else {
 				ownOriginRecoveryRequested = undefined;
