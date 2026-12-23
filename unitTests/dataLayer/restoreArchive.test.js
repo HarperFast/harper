@@ -698,11 +698,14 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 				// the catalogue's table file holds the index's name as a key, and names its own family
 				return contents.includes('Items/label') && !contents.includes('__dbis__');
 			});
-			assert.strictEqual(indexTables.length, 1, 'precondition: the index store is in a table file of its own');
-			const contents = readFileSync(indexTables[0]);
-			// the first data block starts the file; the primary store never reads it
-			contents[8] ^= 0xff;
-			writeFileSync(indexTables[0], contents);
+			// one per flush that carried an index write; Windows runners have made two
+			assert.ok(indexTables.length > 0, 'precondition: the index store is in table files of its own');
+			for (const path of indexTables) {
+				const contents = readFileSync(path);
+				// the first data block starts the file; the primary store never reads it
+				contents[8] ^= 0xff;
+				writeFileSync(path, contents);
+			}
 
 			await assert.rejects(
 				restoreStagedArchive(
