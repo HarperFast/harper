@@ -1060,6 +1060,34 @@ describe('Table event stream resume (harper#515)', function () {
 			assert.deepStrictEqual(withheld, [], 'a key minted in the current millisecond is not ahead of the clock');
 		});
 
+		it('marks a write whose clock sample a reload marker raced past the stream', async () => {
+			const T = tableInOwnDatabase();
+			const url = served(T);
+			const stream = await connect(request, url);
+			const rootStore = T.primaryStore.rootStore;
+			const mint = rootStore.getMonotonicTimestamp;
+			const lead = 60_000;
+			let raised = false;
+			Object.defineProperty(rootStore, 'getMonotonicTimestamp', {
+				configurable: true,
+				value() {
+					if (raised || !new Error().stack.includes('aheadOfClock')) return mint.call(this);
+					// a marker raises the word between the stream's two reads, and the clock then passes the write's key
+					raised = true;
+					raiseUnresumableThrough(rootStore, mint.call(this));
+					return Date.now() + 2 * lead;
+				},
+			});
+			try {
+				await applyFromPeer(T, 'skew-ahead-raced', 'peer', lead);
+				await waitFor(() => stream.frameOf('peer'));
+			} finally {
+				delete rootStore.getMonotonicTimestamp;
+			}
+			assert.ok(raised);
+			assert.strictEqual(stream.frameOf('peer').id, undefined);
+		});
+
 		it('samples the clock once for a key less than a millisecond ahead of it, however many streams ask', () => {
 			let minted = 0;
 			let clock;
@@ -1085,11 +1113,13 @@ describe('Table event stream resume (harper#515)', function () {
 			try {
 				for (let i = 0; i < 20; i++) if (aheadOfClockForTests(rootStore, now + 1000 + i)) ahead++;
 				assert.strictEqual(aheadOfClockForTests(rootStore, now + 0.25), false, 'a key the sample reached');
+				// past the sample but within the wall clock's millisecond: a fresh sample could reach it
+				assert.strictEqual(aheadOfClockForTests(rootStore, now + 0.75), true);
 			} finally {
 				Date.now = wallClock;
 			}
 			assert.strictEqual(ahead, 20);
-			assert.strictEqual(minted, 1);
+			assert.strictEqual(minted, 2);
 		});
 
 		it("gives a write from a node whose clock runs behind this one's its log key as the id", async () => {

@@ -1433,7 +1433,8 @@ function markKeysAheadOfClock(subscription: any, rootStore: any) {
 		const key = event?.localTime;
 		const marked = this.keysAheadOfClock;
 		if (marked && typeof key === 'number' && !event.fromScan && this.unresumableThrough !== Infinity) {
-			if (markerSince || (markerSince = unresumableThrough(rootStore) > sampled) || aheadOfClock(rootStore, key))
+			// the clock before the word: a key the clock has reached is below any marker that raises the word after it
+			if (markerSince || aheadOfClock(rootStore, key) || (markerSince = unresumableThrough(rootStore) > sampled))
 				marked.add(event);
 		}
 		return sendMarked.call(this, event);
