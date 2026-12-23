@@ -1075,6 +1075,23 @@ describe('Table event stream resume (harper#515)', function () {
 			assert.ok(minted <= 2, `minted ${minted} times for 20 streams`);
 		});
 
+		it('samples the clock once in a millisecond for different keys a millisecond or more ahead of it', () => {
+			const now = Date.now();
+			let minted = 0;
+			const rootStore = { getMonotonicTimestamp: () => (minted++, now + 0.5) };
+			const wallClock = Date.now;
+			Date.now = () => now;
+			let ahead = 0;
+			try {
+				for (let i = 0; i < 20; i++) if (aheadOfClockForTests(rootStore, now + 1000 + i)) ahead++;
+				assert.strictEqual(aheadOfClockForTests(rootStore, now + 0.25), false, 'a key the sample reached');
+			} finally {
+				Date.now = wallClock;
+			}
+			assert.strictEqual(ahead, 20);
+			assert.strictEqual(minted, 1);
+		});
+
 		it("gives a write from a node whose clock runs behind this one's its log key as the id", async () => {
 			const T = tableInOwnDatabase();
 			const url = served(T);
