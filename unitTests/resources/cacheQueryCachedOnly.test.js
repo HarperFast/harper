@@ -1,8 +1,5 @@
 'use strict';
 
-// A query on a caching table returns only records the table has cached; only a get by primary key
-// fetches a record from the source (docs/reference/resources/resource-api.md, sourcedFrom).
-
 const assert = require('node:assert');
 const { setupTestDBPath } = require('../testUtils');
 const { table } = require('#src/resources/databases');
@@ -33,6 +30,10 @@ describe('a query on a caching table', () => {
 				return { id, name: `from source ${id}` };
 			},
 		});
+	});
+
+	beforeEach(() => {
+		sourceGets.length = 0;
 	});
 
 	it('does not fetch a record the table has not cached, even by primary key', async () => {
