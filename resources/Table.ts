@@ -18966,11 +18966,14 @@ function joinedAs(level: string): unknown[] {
 	else if (level === 'false') elements.push(false);
 	else {
 		const number = Number(level);
-		if (Number.isFinite(number) && String(number) === level) elements.push(number);
-		// a BigInt encodes as the number it equals, so it has its own keys only where no number writes the level
-		else if (level.length <= 21 && /^-?[1-9][0-9]*$/.test(level)) {
+		const writesNumber = Number.isFinite(number) && String(number) === level;
+		if (writesNumber) elements.push(number);
+		if (level.length <= 21 && /^-?[1-9][0-9]*$/.test(level)) {
 			const integer = BigInt(level);
-			if (integer < 2n ** 64n && integer > -(2n ** 64n)) elements.push(integer);
+			// a BigInt encodes as the number it equals; past 2^53, the number a level writes may round to another one
+			if (integer < 2n ** 64n && integer > -(2n ** 64n) && !(writesNumber && BigInt(number) === integer)) {
+				elements.push(integer);
+			}
 		}
 	}
 	return elements;
