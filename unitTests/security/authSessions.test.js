@@ -288,7 +288,6 @@ describe('authentication session helpers', function () {
 		const id = `anonymous-${Math.random().toString(36).slice(2)}`;
 		await databases.system.hdb_session.put({ id, cart: ['widget'] });
 		let failure;
-		let sessionAfter;
 		const { response } = await authenticate(
 			remoteRequest({ cookie: `example_com-hdb-session=${id}` }),
 			async (request) => {
@@ -300,13 +299,15 @@ describe('authentication session helpers', function () {
 				} finally {
 					__setReadOnlyModeForTest(undefined);
 				}
-				sessionAfter = request.session.id;
+				// the request still holds its session: a later anonymous write lands on the same row
+				await request.session.update({ ...request.session, cart: ['gadget'] });
 			}
 		);
 		assert.ok(failure, 'the write failed');
 		assert.strictEqual(response.headers.get('Set-Cookie'), undefined, 'no cookie names a row that was not stored');
-		assert.deepStrictEqual((await databases.system.hdb_session.get(id)).cart, ['widget'], 'the old row is kept');
-		assert.notStrictEqual(sessionAfter, undefined);
+		const kept = await databases.system.hdb_session.get(id);
+		assert.deepStrictEqual(kept.cart, ['gadget'], 'the later write landed on the old row');
+		assert.strictEqual(kept.user, undefined);
 		await databases.system.hdb_session.delete(id);
 	});
 

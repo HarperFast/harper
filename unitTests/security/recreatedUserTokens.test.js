@@ -6,6 +6,7 @@ const testUtils = require('../testUtils.js');
 const { databases } = require('#src/resources/databases');
 const token_auth = require('#src/security/tokenAuthentication');
 const user = require('#src/security/user');
+const password = require('#src/utility/password');
 
 describe('a token without iat_ms is judged by whole-second iat (harper#1564)', () => {
 	let keys;
@@ -72,6 +73,18 @@ describe('a token without iat_ms is judged by whole-second iat (harper#1564)', (
 		);
 		assert.strictEqual((await token_auth.validateOperationToken(token)).username, 'bootstrap_user');
 		await testUtils.seedUsers([{ username: USERNAME, active: true, credentials_since: createdTime }]);
+	});
+
+	it('refuses a refresh token issued before credentials_since even when its hash is stored', async () => {
+		const refresh = jwt.sign(
+			{ username: USERNAME, super_user: false, iat_ms: createdTime - 1 },
+			{ key: keys.privateKey, passphrase: keys.passphrase },
+			{ algorithm: 'RS256', subject: 'refresh', expiresIn: '1h' }
+		);
+		await databases.system.hdb_user.patch(USERNAME, {
+			refresh_token: password.hash(refresh, password.HASH_FUNCTION.SHA256),
+		});
+		await assert.rejects(token_auth.validateRefreshToken(refresh), { message: 'invalid token' });
 	});
 
 	it('accepts one issued in the second the record was created', async () => {

@@ -699,9 +699,16 @@ interface SessionState {
 
 function updateSession(this: SessionState, updatedSession) {
 	// signing a user into a session that held no one or someone else starts a fresh one and ends the old row, so no other
-	// copy of its cookie (an earlier user's of the same name included) is signed in by this write
+	// copy of its cookie (an earlier user's of the same name included) is signed in by this write; not where no cookie
+	// can reach the client (a WebSocket, or a write after the response), which would only sign it out
 	let rotatedFrom: Pick<SessionState, 'sessionId' | 'storedSession' | 'providerExpiresAt'> | undefined;
-	if (this.sessionId && updatedSession.user != null && updatedSession.user !== (this.storedSession?.user ?? null)) {
+	if (
+		this.sessionId &&
+		updatedSession.user != null &&
+		updatedSession.user !== (this.storedSession?.user ?? null) &&
+		!this.request.isWebSocket &&
+		(this.responseHeaders || this.response?.headers?.set)
+	) {
 		rotatedFrom = {
 			sessionId: this.sessionId,
 			storedSession: this.storedSession,
