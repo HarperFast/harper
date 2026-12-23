@@ -1038,7 +1038,6 @@ describe('Table event stream resume (harper#515)', function () {
 					return mint.call(this);
 				},
 			});
-			const startedAt = Date.now();
 			try {
 				await applyFromPeer(T, 'skew-ahead-fan-out', 'peer', 60_000);
 				await waitFor(() => streams.every((stream) => stream.frameOf('peer')));
@@ -1046,7 +1045,8 @@ describe('Table event stream resume (harper#515)', function () {
 				delete rootStore.getMonotonicTimestamp;
 			}
 			assert.ok(streams.every((stream) => stream.frameOf('peer').id === undefined));
-			assert.ok(minted <= Date.now() - startedAt + 2, `minted ${minted} times for ${streams.length} streams`);
+			// all deliveries happen in one notify pass, so a sample per stream would mint once per stream
+			assert.ok(minted < streams.length / 2, `minted ${minted} times for ${streams.length} streams`);
 		});
 
 		it('gives every write of a local burst its log key as the id', async () => {
