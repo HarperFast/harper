@@ -347,7 +347,9 @@ Marks the specified record as invalid in a caching table, so it will be reloaded
 
 ### `sourcedFrom(Resource, options?)`
 
-Configure a table to use another resource as its data source. When a record is not found locally or has expired, it is fetched from the source and cached. Writes to the table are optionally delegated to the source if the source implements `put`, `patch`, or `delete`.
+Configure a table to use another resource as its data source. When a `get` by primary key does not find a record locally, or finds it expired, the record is fetched from the source and cached. Writes to the table are optionally delegated to the source if the source implements `put`, `patch`, or `delete`.
+
+A query returns only records the table has already cached. It refreshes an expired record it finds from the source, as a `get` does, but it does not fetch a record the table has never cached. This holds for every query, including one whose only condition is the primary key: REST `GET /MyCache/?id=12`, a GraphQL root field such as `{ MyCache(id: "12") { id } }`, a `search()` call, and the related records of a selected `@relationship`. To load a record the cache may not hold yet, `get` it by primary key, as REST `GET /MyCache/12` does.
 
 ```javascript
 tables.MyCache.sourcedFrom(MyDataSource);
