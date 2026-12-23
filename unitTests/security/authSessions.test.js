@@ -219,22 +219,38 @@ describe('authentication session helpers', function () {
 		});
 
 		it('starts a fresh session for a login on a request authenticated another way over an earlier sign-in', async () => {
-			await databases.system.hdb_session.put({ id, user: 'admin', signedInAt: 1 });
+			await databases.system.hdb_session.put({ id, user: 'admin', signedInAt: 1, cart: ['earlier'] });
 			await databases.system.hdb_user.patch('admin', { credentials_since: 2 });
 			try {
 				const basicAdmin = `Basic ${Buffer.from('admin:password').toString('base64')}`;
 				const login = await authenticate(
 					remoteRequest({ cookie: cookieFor(id), authorization: basicAdmin }),
-					(request) => request.login('admin', 'password')
+					async (request) => {
+						await request.login('admin', 'password');
+						await request.session.update({ ...request.session, theme: 'dark' });
+					}
 				);
 				const fresh = sessionIdOf(sessionCookie(login.response));
 				assert.notStrictEqual(fresh, id);
 				assert.strictEqual(await databases.system.hdb_session.get(id), null, 'the old row is ended');
+				assert.strictEqual(
+					(await databases.system.hdb_session.get(fresh)).cart,
+					undefined,
+					'nothing of the earlier row'
+				);
 				assert.strictEqual((await authenticate(remoteRequest({ cookie: cookieFor(id) }))).user, undefined);
 				await databases.system.hdb_session.delete(fresh);
 			} finally {
 				await databases.system.hdb_user.patch('admin', { credentials_since: null });
 			}
+		});
+
+		it('keeps the session id on a WebSocket, where no fresh cookie could reach the client', async () => {
+			await databases.system.hdb_session.put({ id, cart: ['widget'] });
+			const request = remoteRequest({ cookie: cookieFor(id) });
+			request.isWebSocket = true;
+			await authenticate(request, (authenticated) => authenticated.session.update({ user: 'admin' }));
+			assert.strictEqual((await databases.system.hdb_session.get(id))?.user, 'admin');
 		});
 
 		it('starts a fresh session when a write signs a user into a row that held no one, even after clearing it', async () => {

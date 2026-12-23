@@ -556,6 +556,7 @@ export async function authentication(request, nextHandler) {
 				response: undefined,
 				providerExpiresAt: principalRow?.identityPrincipal?.authExpiresAt * 1000 || undefined,
 				storedSession: sessionRefused ? undefined : session,
+				refusedSession: sessionRefused,
 			};
 			// bound rather than closures assigned to a property: security/DESIGN.md
 			request.session.update = updateSession.bind(sessionState);
@@ -695,6 +696,8 @@ interface SessionState {
 	signingIn?: any;
 	/** The session row's user and sign-in: as loaded (none for a refused cookie), then as each write commits. */
 	storedSession?: any;
+	/** The request's cookie named a session refused for predating its user's `credentials_since`. */
+	refusedSession?: boolean;
 }
 
 function updateSession(this: SessionState, updatedSession) {
@@ -706,8 +709,7 @@ function updateSession(this: SessionState, updatedSession) {
 		this.sessionId &&
 		updatedSession.user != null &&
 		updatedSession.user !== (this.storedSession?.user ?? null) &&
-		!this.request.isWebSocket &&
-		(this.responseHeaders || this.response?.headers?.set)
+		canSendCookie(this)
 	) {
 		rotatedFrom = {
 			sessionId: this.sessionId,
@@ -718,8 +720,11 @@ function updateSession(this: SessionState, updatedSession) {
 		this.sessionId = this.storedSession = this.providerExpiresAt = undefined;
 	}
 	const { request, headers, origin, pendingPrincipal, endingSession, signingIn } = this;
-	// a fresh cookie is sent only once its row is stored
-	const publishAfterWrite = this.publishAfterWrite || rotatedFrom !== undefined;
+	// a fresh cookie that signs someone in is sent only once its row is stored
+	const publishAfterWrite =
+		this.publishAfterWrite ||
+		rotatedFrom !== undefined ||
+		(this.refusedSession === true && !this.sessionId && updatedSession.user != null);
 	this.pendingPrincipal = this.endingSession = this.signingIn = undefined;
 	this.publishAfterWrite = false;
 	const expires = env.get(CONFIG_PARAMS.AUTHENTICATION_COOKIE_EXPIRES);
@@ -729,6 +734,7 @@ function updateSession(this: SessionState, updatedSession) {
 		headers.host?.startsWith('127.0.0.1:') ||
 		headers.host?.startsWith('::1');
 	let cookie: string | undefined;
+	const mintsId = !this.sessionId;
 	if (!this.sessionId) {
 		this.sessionId = this.nextSessionId ?? uuid();
 		this.nextSessionId = undefined;
@@ -834,8 +840,8 @@ function updateSession(this: SessionState, updatedSession) {
 			return result;
 		},
 		(error) => {
-			// nothing was stored or ended, so the request keeps the session it had
-			if (rotatedFrom) Object.assign(this, rotatedFrom);
+			// nothing was stored or ended, so the request keeps the session it had, unless a later write moved it on
+			if (rotatedFrom && mintsId && this.sessionId === updatedSession.id) Object.assign(this, rotatedFrom);
 			throw error;
 		}
 	);
@@ -883,6 +889,11 @@ function storedSignInTime(session): number | undefined {
 	const signedInAt = validTime(session.signedInAt);
 	if (signedInAt !== undefined) return signedInAt;
 	return typeof session.getUpdatedTime === 'function' ? validTime(session.getUpdatedTime()) : undefined;
+}
+
+/** Whether a fresh session cookie can still reach the client: not on a WebSocket, nor once the response is gone. */
+function canSendCookie(state: SessionState): boolean {
+	return !state.request.isWebSocket && Boolean(state.responseHeaders || state.response?.headers?.set);
 }
 
 /** Only a login dates a sign-in, so no write can date an earlier user's row after a recreated user's `credentials_since`. */
@@ -938,7 +949,13 @@ async function loginWithSession(this: SessionState, username: string, password?:
 	// a row the session branch never judged (the request authenticated another way) that an earlier user of this name
 	// signed in: the login starts a fresh session rather than signing that row's other cookies in
 	const previousRow = this.storedSession;
-	if (previousRow?.user != null && signedInBeforeUser(previousRow, user) && this.sessionId) {
+	const leavesEarlierRow =
+		this.sessionId !== undefined &&
+		previousRow?.user != null &&
+		previousRow.user === (user?.getId?.() ?? user?.username) &&
+		signedInBeforeUser(previousRow, user) &&
+		canSendCookie(this);
+	if (leavesEarlierRow) {
 		this.endingSession ??= this.sessionId;
 		this.sessionId = undefined;
 		this.storedSession = undefined;
@@ -959,7 +976,7 @@ async function loginWithSession(this: SessionState, username: string, password?:
 	request.user = user;
 	// a later update spreads request.session, so it must carry the user this login stored, and nothing from a provider
 	// session it ended
-	if (isProviderSessionId(previousSessionId)) clearSessionValues(request.session);
+	if (isProviderSessionId(previousSessionId) || leavesEarlierRow) clearSessionValues(request.session);
 	request.session.user = stored.user;
 	request.session.signedInAt = stored.signedInAt;
 	request.session.id = this.sessionId;
