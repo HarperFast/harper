@@ -1,6 +1,12 @@
 import { databaseLiveHoldReason } from './databaseLiveGuard.ts';
 export { databaseLiveHoldReason } from './databaseLiveGuard.ts';
-import { cleanupUnusedBlobs, collectRetainedFileIds, withRestagedBlobSizes } from './blob.ts';
+import {
+	captureUnusedBlobs,
+	cleanupUnusedBlobs,
+	collectRetainedFileIds,
+	endUnusedBlobCapture,
+	withRestagedBlobSizes,
+} from './blob.ts';
 import type { Transaction as LMDBTransaction } from 'lmdb';
 import { getNextMonotonicTime } from '../utility/lmdb/commonUtility.ts';
 import {
@@ -3748,6 +3754,7 @@ export class DatabaseTransaction implements Transaction {
 				// RocksTransaction.commit() resolves with RETRY_NOW_VALUE (a number) under
 				// coordinatedRetry, or void on a normal commit/abort.
 				let commitResolution: Promise<number | void> | void;
+				let unusedBlobs: ReturnType<typeof captureUnusedBlobs>;
 				// Consume this commit's own read reference — exactly once per read handle: retry
 				// recursions, immediate-commit re-entries, and a second top-level commit() (wrapper
 				// commit after an explicit in-handler commit) must not steal a reference owned by an
@@ -3796,6 +3803,7 @@ export class DatabaseTransaction implements Transaction {
 						this.refuseUnconfirmable(transaction);
 						this.assertDatabaseCommitAllowed(transaction);
 						this.markNativeCommitSubmitted();
+						unusedBlobs = captureUnusedBlobs(this.writes);
 						commitResolution = transaction.commit() as Promise<void>;
 						this.setHandleCommitInFlight(transaction, true);
 						if (this.hasLeaseProtectedWrite) {
@@ -3874,6 +3882,7 @@ export class DatabaseTransaction implements Transaction {
 							// Promise<number | void>; it is handled in the resolve callback below.
 							this.assertDatabaseCommitAllowed(transaction);
 							this.markNativeCommitSubmitted();
+							unusedBlobs = captureUnusedBlobs(this.writes);
 							commitResolution = transaction.commit();
 							this.setHandleCommitInFlight(transaction, true);
 							if (this.hasLeaseProtectedWrite) {
@@ -4057,8 +4066,13 @@ export class DatabaseTransaction implements Transaction {
 										)) ||
 									(write.superseded && !write.blobsAuditReferenced)
 								)
-									cleanupUnusedBlobs(write.savedBlobs, collectRetainedFileIds(write.store.getEntry(write.key)?.value));
+									cleanupUnusedBlobs(
+										write.savedBlobs,
+										collectRetainedFileIds(write.store.getEntry(write.key)?.value),
+										unusedBlobs
+									);
 							}
+							endUnusedBlobCapture(unusedBlobs);
 							const committedStagedTxnTime = this.getHandleStagedTxnTime(committedTransaction);
 							// now reset transactions tracking; this transaction be reused and committed again
 							this.clearWrites(committedTransaction);

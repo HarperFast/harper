@@ -27,7 +27,6 @@ import {
 	blobsWereEncoded,
 	captureBlobReclamation,
 	decodeFromDatabase,
-	deleteBlobsInObject,
 	encodeBlobsWithFilePath,
 	findBlobsInObject,
 	getFileId,
@@ -1419,17 +1418,17 @@ function noteStagedAudit(options: any, extendedType: number) {
 }
 export function removeEntry(store: any, entry: any, options?: any, postCommitTarget?: any) {
 	if (!entry) return;
+	// before the removal is queued: a reference encoded from then on must cancel the reclamation
+	const deleteOldBlobs =
+		entry.value && entry.metadataFlags & HAS_BLOBS ? captureBlobReclamation(entry.value) : undefined;
 	const removal = store.remove(entry.key, options);
-	if (entry.value && entry.metadataFlags & HAS_BLOBS) {
+	if (deleteOldBlobs) {
 		// Delete the old blobs only once the removal commits. Scheduling the unlink up front
 		// (as before) orphaned the blob when the removal didn't actually land — an expiration
 		// scan whose transaction is force-committed without this delete, or an aborted/version-
 		// conflicted removal — leaving a record that references a now-missing blob and wedges
 		// replication on ENOENT. The removal promise resolves when the write commits (false on
 		// a conditional-version miss; rejects on abort), so gate the unlink on it. See #1364.
-		const deleteOldBlobs = postCommitTarget
-			? captureBlobReclamation(entry.value)
-			: () => deleteBlobsInObject(entry.value);
 		if (postCommitTarget) {
 			(postCommitTarget.postCommitNotifications ??= new Set()).add(deleteOldBlobs);
 		} else if (removal && typeof removal.then === 'function') {

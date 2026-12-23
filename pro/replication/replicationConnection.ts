@@ -10930,16 +10930,25 @@ export function replicateOverWS(
 											// when they can be safely deleted (we might be able to use a WeakRef with CleanupRegistry).
 											// For now, this should give us plenty of time and provide adequate cleanup measures.
 											// A concurrent fetch of the same record shares these files, so only the ones the
-											// row does not reference by then go.
+											// row does not reference by then go. A fetch whose row write is encoded and not yet
+											// committed is invisible to that check, so give it a second to land after capturing the
+											// references; one encoded after the capture cancels the reclamation.
 											setTimeout(() => {
-												let retained: Set<string> | undefined;
-												try {
-													retained = collectRetainedFileIds(requestedTable?.primaryStore.getEntry(key)?.value);
-												} catch {
-													// the table is gone: no row of it can hold these files
-												}
-												for (const blob of blobsToDelete) if (!retained?.has(getFileId(blob))) deleteBlob(blob);
-											}, 60000).unref();
+												const reclaim = captureBlobReclamation(blobsToDelete);
+												setTimeout(() => {
+													try {
+														let retained: Set<string> | undefined;
+														try {
+															retained = collectRetainedFileIds(requestedTable?.primaryStore.getEntry(key)?.value);
+														} catch {
+															// the table is gone: no row of it can hold these files
+														}
+														reclaim(retained);
+													} catch (error) {
+														logger.warn?.(connectionId, 'Error discarding the blobs of an unkept record', key, error);
+													}
+												}, 1000).unref();
+											}, 59000).unref();
 										}
 									});
 								},

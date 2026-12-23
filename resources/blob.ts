@@ -3549,12 +3549,7 @@ function endCapture(candidate: CapturedBlob): void {
 	candidate.watch = undefined;
 }
 
-/**
- * Watch an object's blob files from now, and return a release that queues for reclamation those
- * that no record version has referenced since and that it is not told to retain. The release
- * decides every file once: a second call does nothing.
- */
-export function captureBlobReclamation(object: any): (retainedFileIds?: Set<string>) => void {
+function watchBlobsInObject(object: any): CapturedBlob[] {
 	const candidates: CapturedBlob[] = [];
 	// One candidate per file: a second one would take its baseline after a mark the first still has to see.
 	let captured: Map<BlobWatch, CapturedBlob> | undefined;
@@ -3584,6 +3579,16 @@ export function captureBlobReclamation(object: any): (retainedFileIds?: Set<stri
 		for (const candidate of candidates) endCapture(candidate);
 		throw error;
 	}
+	return candidates;
+}
+
+/**
+ * Watch an object's blob files from now, and return a release that queues for reclamation those
+ * that no record version has referenced since and that it is not told to retain. The release
+ * decides every file once: a second call does nothing.
+ */
+export function captureBlobReclamation(object: any): (retainedFileIds?: Set<string>) => void {
+	const candidates = watchBlobsInObject(object);
 	const release = (retainedFileIds?: Set<string>) => {
 		try {
 			for (const candidate of candidates) {
@@ -3772,6 +3777,32 @@ export function startPreCommitBlobsForRecord(
 }
 
 /**
+ * Watch the files that a transaction's skipped and superseded writes saved. Call once every write has staged, as a
+ * later write to the same key can encode the file again, and before the commit is submitted. A file that cannot be
+ * watched is left out, so it is not reclaimed. End it with {@link endUnusedBlobCapture}.
+ */
+export function captureUnusedBlobs(
+	writes: ({ savedBlobs?: Blob[]; skipped?: boolean; superseded?: boolean } | undefined)[]
+): Map<Blob, CapturedBlob> | undefined {
+	let blobs: Blob[] | undefined;
+	for (const write of writes) {
+		if (write?.savedBlobs && (write.skipped || write.superseded)) (blobs ??= []).push(...write.savedBlobs);
+	}
+	if (!blobs) return;
+	const captured = new Map<Blob, CapturedBlob>();
+	const candidates = watchBlobsInObject(blobs);
+	for (const candidate of candidates) for (const blob of candidate.blobs) captured.set(blob, candidate);
+	abandonedCaptures.register(captured, candidates, captured);
+	return captured;
+}
+
+export function endUnusedBlobCapture(captured: Map<Blob, CapturedBlob> | undefined): void {
+	if (!captured) return;
+	for (const candidate of captured.values()) endCapture(candidate);
+	abandonedCaptures.unregister(captured);
+}
+
+/**
  * Clean up blob files that were pre-saved as part of a transaction that ended up not committing
  * (e.g. transaction aborted, optimistic-lock retry where the commit handler skipped the update).
  *
@@ -3786,22 +3817,30 @@ export function startPreCommitBlobsForRecord(
  * would corrupt that record (harper-pro#406).
  * @param blobs blobs that were registered via {@link startPreCommitBlobsForRecord}
  * @param retainedFileIds fileIds the committed record still references; never deleted
+ * @param captured what {@link captureUnusedBlobs} returned before the commit; required once it has landed
  */
-export function cleanupUnusedBlobs(blobs: Blob[] | undefined, retainedFileIds?: Set<string>): void {
+export function cleanupUnusedBlobs(
+	blobs: Blob[] | undefined,
+	retainedFileIds?: Set<string>,
+	captured?: Map<Blob, CapturedBlob>
+): void {
 	if (!blobs?.length) return;
 	for (const blob of blobs) {
 		const storageInfo = storageInfoForBlob.get(blob);
 		if (!storageInfo?.fileId || storageInfo.replicationReceive || (blob as FileBackedBlob).saveInRecord) continue;
 		if (retainedFileIds?.has(storageInfo.fileId)) continue; // the committed record still references this blob
+		const candidate = captured?.get(blob);
+		// another write has encoded this file since, so it owns the file and this instance must stay storable
+		if (captured && !(candidate?.watch && blobReferencesSeen(candidate.watch) === candidate.references)) continue;
 		// Tombstone the instance as soon as the deletion is DECIDED, not when the unlink is issued: the
 		// unlink waits for an in-flight save to settle, and a re-store in that window would otherwise
 		// mint a reference to a file that is already condemned (issue #2062).
 		discardStorage(storageInfo);
 		const settle = storageInfo.saving ?? Promise.resolve();
-		settle.then(
-			() => deleteBlob(blob),
-			() => deleteBlob(blob) // even on save failure, attempt cleanup in case a partial file remains
-		);
+		const watch = candidate && watchBlobFile(storageInfo); // shares the capture's until the queue has its own
+		const reclaim = () => queueBlobReclamation(blob, undefined, candidate?.references);
+		// even on save failure, attempt cleanup in case a partial file remains
+		settle.then(reclaim, reclaim).finally(() => unwatchBlobFile(watch));
 	}
 	// idempotent: subsequent calls (e.g. from abort after commit-handler already cleaned up) are no-ops
 	blobs.length = 0;

@@ -482,3 +482,198 @@ describe('eviction keeps a record a same-version write changed after the evictio
 		assert.ok(existsSync(filePath), 'an abandoned batch must not reclaim the blob of a record it left in place');
 	});
 });
+
+describe('a removal reclaims a blob file only while no later write references it', function () {
+	this.timeout(10000);
+	const isLmdb = process.env.HARPER_STORAGE_ENGINE === 'lmdb';
+	const { transaction } = require('#src/resources/transaction');
+	let tableCount = 0;
+
+	before(function () {
+		setupTestDBPath();
+		setMainIsWorker(true);
+		setDeletionDelay(0);
+	});
+
+	after(function () {
+		setDeletionDelay(undefined);
+	});
+
+	const settled = (Table) =>
+		waitFor(() => !Table.primaryStore.hasLock('row'), { message: 'the cache fill must settle' });
+	const removals = [
+		{
+			name: 'evict()',
+			lmdbStep: 'remove',
+			seed: (Table, blob) => Table.put({ id: 'row', tag: 'resident', blob }),
+			remove(Table) {
+				const { value, version } = Table.primaryStore.getEntry('row');
+				return Table.evict('row', value, version);
+			},
+		},
+		{
+			name: 'a cache fill whose source no longer has the record',
+			lmdbStep: 'ifVersion',
+			async seed(Table, blob) {
+				await Table.put('row', { id: 'row', tag: 'resident', blob }, { expiresAt: Date.now() - 60_000 });
+				Table.sourcedFrom({ get: () => null });
+			},
+			async remove(Table) {
+				await Table.get('row');
+				await settled(Table);
+			},
+		},
+		{
+			name: 'a transaction that replaced its own blob',
+			lmdbStep: 'ifVersion',
+			seed() {},
+			remove(Table, blob) {
+				const context = {};
+				return transaction(context, async () => {
+					await Table.put({ id: 'row', tag: 'first', blob }, context);
+					await Table.put({ id: 'row', tag: 'second' }, context);
+				});
+			},
+		},
+		{
+			name: 'a transaction that replaced its own blob after patching the record',
+			lmdbStep: 'ifVersion',
+			seed() {},
+			remove(Table, blob) {
+				const context = {};
+				return transaction(context, async () => {
+					await Table.put({ id: 'row', tag: 'first', blob }, context);
+					await Table.patch('row', { tag: 'patched' }, context);
+					await Table.put({ id: 'row', tag: 'second' }, context);
+				});
+			},
+		},
+		{
+			name: 'a write that lost to a newer version',
+			lmdbStep: 'ifVersion',
+			seed: (Table) => Table.put({ id: 'row', tag: 'newer' }),
+			remove(Table, blob) {
+				const context = { timestamp: Table.primaryStore.getEntry('row').version - 1000 };
+				return transaction(context, () => Table.put({ id: 'row', tag: 'older', blob }, context));
+			},
+		},
+	];
+
+	async function seeded({ seed }) {
+		const Table = table({
+			table: `RemovalReuse${tableCount++}`,
+			database: 'test',
+			audit: false,
+			attributes: [
+				{ name: 'id', isPrimaryKey: true },
+				{ name: 'tag', indexed: true },
+				{ name: 'blob', type: 'Blob' },
+			],
+		});
+		const bytes = randomBytes(20000);
+		const blob = await createBlob(bytes);
+		await seed(Table, blob);
+		return { Table, blob, bytes };
+	}
+
+	const fileState = (Table, blob) => getBlobHoldStateForTesting(Table.primaryStore.rootStore, getFileId(blob));
+
+	/**
+	 * Run `remove` with a write that references `blob` again encoded after the removal's commit and before
+	 * the step that reclaims its file. That write commits only after the step: on RocksDB its native commit
+	 * is held until the removal settles, on LMDB its batch is written after the microtasks that run the step.
+	 */
+	async function removeUnderUncommittedReuse(Table, blob, { remove, lmdbStep }) {
+		let reused;
+		let releaseReuse = () => {};
+		const encodeReuse = async (removed) => {
+			const encoded = fileState(Table, blob).watch();
+			reused = Table.put({ id: 'row', tag: 'reused', blob });
+			for (let turns = 0; !encoded.referenced(); turns++) {
+				if (turns > 1000) throw new Error('precondition: the reusing write must encode');
+				await null;
+			}
+			encoded.release();
+			assert.notEqual(Table.primaryStore.getEntry('row')?.value?.tag, 'reused', 'precondition: it is uncommitted');
+			return removed;
+		};
+		const [target, method] = isLmdb
+			? [Table.primaryStore, lmdbStep]
+			: [require('@harperfast/rocksdb-js').Transaction.prototype, 'commit'];
+		const original = target[method];
+		target[method] = function (...args) {
+			if (isLmdb) target[method] = original;
+			else {
+				const held = new Promise((resolve) => (releaseReuse = resolve));
+				target[method] = function (...reuseArgs) {
+					target[method] = original;
+					return held.then(() => original.apply(this, reuseArgs));
+				};
+			}
+			return original.apply(this, args).then(encodeReuse);
+		};
+		try {
+			await remove(Table, blob);
+			assert.ok(reused, 'precondition: the reusing write must start inside the removal');
+		} finally {
+			target[method] = original;
+			releaseReuse();
+		}
+		await reused;
+	}
+
+	for (const removal of removals) {
+		it(`${removal.name} keeps the file of a write encoded before it reclaims and committed after`, async function () {
+			const { Table, blob, bytes } = await seeded(removal);
+			await removeUnderUncommittedReuse(Table, blob, removal);
+			await waitFor(() => !fileState(Table, blob).pendingReclamation, {
+				message: 'a queued reclamation must finish or be cancelled',
+			});
+			const record = Table.primaryStore.getEntry('row')?.value;
+			assert.equal(record?.tag, 'reused');
+			assert.ok(bytes.equals(Buffer.from(await record.blob.bytes())), "the stored record's blob must be readable");
+		});
+
+		it(`${removal.name} reclaims a file nothing references again`, async function () {
+			const { Table, blob } = await seeded(removal);
+			await removal.remove(Table, blob);
+			const filePath = getFilePathForBlob(blob);
+			assert.ok(filePath, 'precondition: the blob is file-backed');
+			assert.equal(Table.primaryStore.getEntry('row')?.value?.blob, undefined);
+			await waitFor(() => !existsSync(filePath), { message: 'the removal must reclaim the file' });
+		});
+	}
+
+	// LMDB encodes a write inside the batch that commits it, so a removal cannot land between the two
+	(isLmdb ? it.skip : it)('evict() keeps the file of a write encoded before the eviction started', async function () {
+		const [eviction] = removals;
+		const { Table, blob, bytes } = await seeded(eviction);
+		const { prototype } = require('@harperfast/rocksdb-js').Transaction;
+		const { commit } = prototype;
+		let releaseReuse, reachedCommit;
+		const encoded = new Promise((resolve) => (reachedCommit = resolve));
+		prototype.commit = function (...args) {
+			prototype.commit = commit;
+			reachedCommit();
+			return new Promise((resolve) => (releaseReuse = resolve)).then(() => commit.apply(this, args));
+		};
+		let reused;
+		try {
+			reused = Table.put({ id: 'row', tag: 'reused', blob });
+			await encoded;
+			await eviction.remove(Table);
+			assert.equal(Table.primaryStore.getEntry('row'), undefined, 'precondition: the eviction must commit first');
+			await delay(200);
+		} finally {
+			prototype.commit = commit;
+			releaseReuse?.();
+		}
+		await reused;
+		await waitFor(() => !fileState(Table, blob).pendingReclamation, {
+			message: 'a queued reclamation must finish or be cancelled',
+		});
+		const record = Table.primaryStore.getEntry('row')?.value;
+		assert.equal(record?.tag, 'reused');
+		assert.ok(bytes.equals(Buffer.from(await record.blob.bytes())), "the stored record's blob must be readable");
+	});
+});

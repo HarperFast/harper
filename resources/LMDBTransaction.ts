@@ -19,7 +19,7 @@ import {
 	type TransactionWrite,
 	type CommitResolution,
 } from './DatabaseTransaction.ts';
-import { cleanupUnusedBlobs, collectRetainedFileIds } from './blob.ts';
+import { captureUnusedBlobs, cleanupUnusedBlobs, collectRetainedFileIds, endUnusedBlobCapture } from './blob.ts';
 import {
 	ServerError,
 	DatabaseClosingError,
@@ -288,6 +288,7 @@ export class LMDBTransaction extends DatabaseTransaction {
 		let conditionResolutions: Promise<boolean>[] | undefined;
 		const completions = [];
 		let commitCompletions: Promise<void>[];
+		let unusedBlobs: ReturnType<typeof captureUnusedBlobs>;
 		let committedLogPosition: number | undefined;
 		let writeIndex = 0;
 		this.writes = this.writes.filter((write) => write); // filter out removed entries
@@ -334,6 +335,7 @@ export class LMDBTransaction extends DatabaseTransaction {
 				for (const write of this.writes) {
 					doWrite(write);
 				}
+				unusedBlobs = captureUnusedBlobs(this.writes);
 				this.refuseUnconfirmable();
 			}
 		};
@@ -376,6 +378,7 @@ export class LMDBTransaction extends DatabaseTransaction {
 						write.entry = write.store.getEntry(write.key);
 						doWrite(write);
 					}
+					unusedBlobs = captureUnusedBlobs(this.writes);
 					this.refuseUnconfirmable();
 					if (this.confirmationCount) {
 						const afterPosition = latestAuditPosition(auditStore);
@@ -437,8 +440,13 @@ export class LMDBTransaction extends DatabaseTransaction {
 					// referenced the blob can flip skipped/superseded back to false first.
 					for (const write of this.writes) {
 						if (write?.savedBlobs && (write.skipped || (write.superseded && !write.blobsAuditReferenced)))
-							cleanupUnusedBlobs(write.savedBlobs, collectRetainedFileIds(write.store.getEntry(write.key)?.value));
+							cleanupUnusedBlobs(
+								write.savedBlobs,
+								collectRetainedFileIds(write.store.getEntry(write.key)?.value),
+								unusedBlobs
+							);
 					}
+					endUnusedBlobCapture(unusedBlobs);
 					// now reset transactions tracking; this transaction be reused and committed again
 					this.clearWrites();
 					this.timestamp = 0;

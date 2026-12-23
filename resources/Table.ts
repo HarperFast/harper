@@ -6703,7 +6703,7 @@ export function makeTable(options): TableResourceClass {
 		) {
 			if (maintenanceClosed || isReadOnlyMode()) return Promise.resolve();
 			let entry;
-			let removedRecordWithBlobs;
+			let releaseBlobs: ReturnType<typeof captureBlobReclamation> | undefined;
 			// Raw on RocksDB: this method commits or aborts the handle itself, and its catch expects a conflict
 			// to reject with ERR_BUSY (resources/DESIGN.md, over-time transactions).
 			const lmdbTransaction = primaryStore.ifVersion
@@ -6759,7 +6759,7 @@ export function makeTable(options): TableResourceClass {
 					stageDerivedIndexEviction(transaction as RocksTransaction, id, existingVersion);
 					// not removeEntry: it queues blob reclamation at staging, and this commit can still conflict
 					primaryStore.removeSync(id, options);
-					if (entry.value && entry.metadataFlags & HAS_BLOBS) removedRecordWithBlobs = entry.value;
+					if (entry.value && entry.metadataFlags & HAS_BLOBS) releaseBlobs = captureBlobReclamation(entry.value);
 				}
 				committed = true;
 				// Eviction is best-effort cleanup, run fire-and-forget from the read path as well as the
@@ -6794,12 +6794,12 @@ export function makeTable(options): TableResourceClass {
 					else logger.warn?.('Error evicting record', id, error);
 				};
 				const commit = commitTrackedRocksTransaction(transaction as RocksTransaction, primaryStore);
-				if (!removedRecordWithBlobs) return trackMaintenanceCommit(commit.catch(onCommitFailure));
+				if (!releaseBlobs) return trackMaintenanceCommit(commit.catch(onCommitFailure));
 				return trackMaintenanceCommit(
 					commit.then(() => {
 						try {
 							// a write committed since the eviction may reference the same files again
-							deleteBlobsInObject(removedRecordWithBlobs, collectRetainedFileIds(primaryStore.getEntry(id)?.value));
+							releaseBlobs(collectRetainedFileIds(primaryStore.getEntry(id)?.value));
 						} catch (error) {
 							logger.warn?.('Error deleting blobs of evicted record', id, error);
 						}
@@ -16982,7 +16982,6 @@ export function makeTable(options): TableResourceClass {
 			// and let the transaction commit in the background
 			let resolved, sharedEntry: Entry;
 			let stagedWrite: any;
-			let removedRecordWithBlobs;
 			const commitPromise = transaction(sourceContext, async (_txn) => {
 				const start = performance.now();
 				let updatedRecord, createdTimeToAssign, sourceVersion, uncappedAtPin: number;
@@ -17223,7 +17222,6 @@ export function makeTable(options): TableResourceClass {
 					nodeName: 'source',
 					commit: (_txnTime, existingEntry, _retry, transaction: any, committedBy?: DatabaseTransaction) => {
 						sourceWrite.skipped = false; // reset on each retry; cleanup happens after commit if still true
-						removedRecordWithBlobs = undefined;
 						const racedVersion = existingEntry?.version;
 						// A first fill may replace a record that raced it only when its candidate version strictly
 						// orders after that record. The comparison has to be replica-independent, so a tie leaves the
@@ -17362,14 +17360,14 @@ export function makeTable(options): TableResourceClass {
 									'delete',
 									Boolean(invalidated)
 								);
-							} else if (isRocksDB) {
-								// not removeEntry, which would queue the blob files for deletion before this commit lands
-								primaryStore.remove(id, { transaction });
-								if (existingEntry.value && existingEntry.metadataFlags & HAS_BLOBS)
-									removedRecordWithBlobs = existingEntry.value;
 							} else {
-								// joins LMDB's transaction; committedBy defers blob deletion until commit
-								removeEntry(primaryStore, existingEntry, existingVersion, committedBy);
+								// on LMDB the 2nd argument is a version condition, and the removal joins its transaction
+								removeEntry(
+									primaryStore,
+									existingEntry,
+									isRocksDB ? { transaction } : existingVersion,
+									transaction ?? committedBy
+								);
 							}
 						}
 					},
@@ -17411,14 +17409,6 @@ export function makeTable(options): TableResourceClass {
 						fill.unstoredRecord = !stagedWrite && (sharedEntry.value != null || existingEntry != null);
 					}
 					releaseFill();
-					if (removedRecordWithBlobs) {
-						try {
-							// a write committed since the removal may reference the same files again
-							deleteBlobsInObject(removedRecordWithBlobs, collectRetainedFileIds(primaryStore.getEntry(id)?.value));
-						} catch (error) {
-							logger.warn?.(`Error deleting blobs of record ${id} removed from ${tableName}`, error);
-						}
-					}
 				},
 				(error) => {
 					const dropped = disposed && error?.code === 'ERR_COLUMN_FAMILY_DROPPED';
