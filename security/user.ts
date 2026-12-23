@@ -22,6 +22,7 @@ export {
 	listUsersExternal,
 	findAndValidateUser,
 	userCredentialsSince,
+	credentialsSinceOfName,
 	BOOTSTRAP_USER,
 	getUserImpl,
 	getUserWithRole,
@@ -640,9 +641,15 @@ function credentialsSinceOf(record: any): number | undefined {
 	return typeof since === 'number' && Number.isFinite(since) && since > 0 ? since : undefined;
 }
 
-/** The `credentials_since` of the hdb_user record `user` was resolved from, if it was resolved from one. */
+/** The `credentials_since` of the record `user` was resolved by (0 for a record without one, or none); undefined unresolved. */
 function userCredentialsSince(user: User | undefined): number | undefined {
-	return user ? recordedProvenance(user)?.credentialsSince : undefined;
+	const provenance = user ? recordedProvenance(user) : undefined;
+	return provenance ? (provenance.credentialsSince ?? 0) : undefined;
+}
+
+/** The `credentials_since` of the hdb_user record holding `username` now, 0 for none or one without it. */
+function credentialsSinceOfName(username: unknown): number {
+	return credentialsSinceOf(readUserEntries(username as string).user?.value) ?? 0;
 }
 
 function userView(username: string, entries: UserEntries): User {

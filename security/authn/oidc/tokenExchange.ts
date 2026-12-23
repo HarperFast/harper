@@ -252,8 +252,6 @@ export async function exchangeOidcToken(req: any) {
 			);
 		}
 
-		// before the lookup (security/DESIGN.md)
-		const exchangeStarted = Date.now();
 		// Resolved before the token is spent, so a policy naming a deleted or deactivated user fails
 		// without burning a token the runner cannot re-mint.
 		const user = getUserWithRole(policy.user);
@@ -270,7 +268,7 @@ export async function exchangeOidcToken(req: any) {
 				username: user.username,
 				super_user: user.role?.permission?.super_user === true,
 				operations: policy.operations,
-				issuedAt: Math.max(exchangeStarted, userCredentialsSince(user) ?? 0),
+				credentialsSince: userCredentialsSince(user) ?? 0,
 			},
 			EXCHANGED_TOKEN_LIFETIME_SECONDS,
 			// What a deploy made with this token records as its attested source.

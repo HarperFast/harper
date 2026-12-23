@@ -110,7 +110,11 @@ describe('authentication session helpers', function () {
 		await waitFor(async () => (await storedSession(cookie))?.theme === 'dark');
 		const stored = await storedSession(cookie);
 		assert.strictEqual(stored.user, 'admin');
-		assert.strictEqual(typeof stored.signedInAt, 'number', 'the spread keeps when the login signed in');
+		assert.strictEqual(
+			stored.credentialsSince,
+			databases.system.hdb_user.primaryStore.getEntry('admin').value.credentials_since ?? 0,
+			'the spread keeps the record the login signed in against'
+		);
 		const { user } = await authenticate(remoteRequest({ cookie }));
 		assert.strictEqual(user?.username, 'admin');
 		await databases.system.hdb_session.delete(sessionIdOf(cookie));
@@ -135,7 +139,16 @@ describe('authentication session helpers', function () {
 		it('refuses a session signed in before its user record was created', async () => {
 			await recreatedUser();
 			const createdTime = databases.system.hdb_user.primaryStore.getEntry(USERNAME).value.credentials_since;
-			await databases.system.hdb_session.put({ id, user: USERNAME, signedInAt: createdTime - 1 });
+			await databases.system.hdb_session.put({ id, user: USERNAME, credentialsSince: createdTime - 1 });
+			const { user } = await authenticate(remoteRequest({ cookie: cookieFor(id) }));
+			assert.strictEqual(user, undefined);
+		});
+
+		it('refuses a session signed in against another record even when its value is later', async () => {
+			await recreatedUser();
+			const since = databases.system.hdb_user.primaryStore.getEntry(USERNAME).value.credentials_since;
+			// as a node whose clock runs ahead would have stamped it under a time ordering
+			await databases.system.hdb_session.put({ id, user: USERNAME, credentialsSince: since + 1000 });
 			const { user } = await authenticate(remoteRequest({ cookie: cookieFor(id) }));
 			assert.strictEqual(user, undefined);
 		});
@@ -143,12 +156,12 @@ describe('authentication session helpers', function () {
 		it('accepts a session signed in when or after its user record was created', async () => {
 			await recreatedUser();
 			const createdTime = databases.system.hdb_user.primaryStore.getEntry(USERNAME).value.credentials_since;
-			await databases.system.hdb_session.put({ id, user: USERNAME, signedInAt: createdTime });
+			await databases.system.hdb_session.put({ id, user: USERNAME, credentialsSince: createdTime });
 			const { user } = await authenticate(remoteRequest({ cookie: cookieFor(id) }));
 			assert.strictEqual(user?.username, USERNAME);
 		});
 
-		it('refuses a session stored without signedInAt before its user record was created', async () => {
+		it('refuses a session stored without credentialsSince before its user record was created', async () => {
 			await databases.system.hdb_session.put({ id, user: USERNAME });
 			await new Promise((resolve) => setTimeout(resolve, 5));
 			await recreatedUser();
@@ -172,7 +185,7 @@ describe('authentication session helpers', function () {
 		});
 
 		it('signs a login on a refused session into a fresh session, leaving the old cookie refused', async () => {
-			await databases.system.hdb_session.put({ id, user: 'admin', signedInAt: 1 });
+			await databases.system.hdb_session.put({ id, user: 'admin', credentialsSince: 1 });
 			await databases.system.hdb_user.patch('admin', { credentials_since: 2 });
 			try {
 				const login = await authenticate(remoteRequest({ cookie: cookieFor(id) }), (request) =>
@@ -199,13 +212,13 @@ describe('authentication session helpers', function () {
 			assert.strictEqual(other.user?.username, 'admin');
 			const rewritten = await databases.system.hdb_session.get(id);
 			assert.strictEqual(rewritten.user, USERNAME);
-			assert.strictEqual(typeof rewritten.signedInAt, 'number');
+			assert.strictEqual(rewritten.credentialsSince, -1, "still an earlier user's row");
 			const { user } = await authenticate(remoteRequest({ cookie: cookieFor(id) }));
 			assert.strictEqual(user, undefined);
 		});
 
-		it('keeps the date of a login through a later write in the same request that does not spread it', async () => {
-			await databases.system.hdb_session.put({ id, user: 'admin', signedInAt: 1 });
+		it('keeps what a login signed in against through a later write that does not spread it', async () => {
+			await databases.system.hdb_session.put({ id, user: 'admin' });
 			const basicAdmin = `Basic ${Buffer.from('admin:password').toString('base64')}`;
 			await authenticate(remoteRequest({ cookie: cookieFor(id), authorization: basicAdmin }), async (request) => {
 				await request.login('admin', 'password');
@@ -213,13 +226,17 @@ describe('authentication session helpers', function () {
 			});
 			const stored = await databases.system.hdb_session.get(id);
 			assert.strictEqual(stored.step, 1);
-			assert.ok(stored.signedInAt > 1, 'the stale row date came back');
+			assert.strictEqual(
+				stored.credentialsSince,
+				databases.system.hdb_user.primaryStore.getEntry('admin').value.credentials_since ?? 0,
+				'the write kept what the login signed in against'
+			);
 			const { user } = await authenticate(remoteRequest({ cookie: cookieFor(id) }));
 			assert.strictEqual(user?.username, 'admin');
 		});
 
 		it('starts a fresh session for a login on a request authenticated another way over an earlier sign-in', async () => {
-			await databases.system.hdb_session.put({ id, user: 'admin', signedInAt: 1, cart: ['earlier'] });
+			await databases.system.hdb_session.put({ id, user: 'admin', credentialsSince: 1, cart: ['earlier'] });
 			await databases.system.hdb_user.patch('admin', { credentials_since: 2 });
 			try {
 				const basicAdmin = `Basic ${Buffer.from('admin:password').toString('base64')}`;
@@ -254,7 +271,7 @@ describe('authentication session helpers', function () {
 		});
 
 		it('ends an earlier same-name row on a login over a WebSocket, which no fresh cookie reaches', async () => {
-			await databases.system.hdb_session.put({ id, user: 'admin', signedInAt: 1 });
+			await databases.system.hdb_session.put({ id, user: 'admin', credentialsSince: 1 });
 			await databases.system.hdb_user.patch('admin', { credentials_since: 2 });
 			try {
 				const request = remoteRequest({
@@ -276,7 +293,7 @@ describe('authentication session helpers', function () {
 
 		it('gives back the id a failed sign-in on a refused cookie minted, so a later write sends its own cookie', async () => {
 			const { __setReadOnlyModeForTest } = require('#src/resources/readOnlyMode');
-			await databases.system.hdb_session.put({ id, user: 'admin', signedInAt: 1 });
+			await databases.system.hdb_session.put({ id, user: 'admin', credentialsSince: 1 });
 			await databases.system.hdb_user.patch('admin', { credentials_since: 2 });
 			try {
 				let failure;
@@ -334,7 +351,7 @@ describe('authentication session helpers', function () {
 		});
 
 		it('starts a fresh session when a write signs a user into a row that held no one, even after clearing it', async () => {
-			await databases.system.hdb_session.put({ id, user: 'admin', signedInAt: 1 });
+			await databases.system.hdb_session.put({ id, user: 'admin', credentialsSince: 1 });
 			await databases.system.hdb_user.patch('admin', { credentials_since: 2 });
 			try {
 				const basicAdmin = `Basic ${Buffer.from('admin:password').toString('base64')}`;
@@ -355,7 +372,7 @@ describe('authentication session helpers', function () {
 			}
 		});
 
-		it('accepts a session stored without signedInAt after its user record was created', async () => {
+		it('accepts a session stored without credentialsSince after its user record was created', async () => {
 			await recreatedUser();
 			await databases.system.hdb_session.put({ id, user: USERNAME });
 			const { user } = await authenticate(remoteRequest({ cookie: cookieFor(id) }));

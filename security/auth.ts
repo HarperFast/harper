@@ -8,6 +8,7 @@ import {
 	isLocalPrincipal,
 	localPrincipal,
 	trackUserRecords,
+	credentialsSinceOfName,
 	userCredentialsSince,
 	userRecordVersions,
 	type User,
@@ -523,7 +524,7 @@ export async function authentication(request, nextHandler) {
 			try {
 				// or should this be cached in the session?
 				const sessionUser = await server.getUser(session.user, null, request);
-				if (signedInBeforeUser(session, sessionUser)) {
+				if (heldByEarlierUser(session, userCredentialsSince(sessionUser))) {
 					// an earlier user's session is no credential, so `login` can replace it, and no later write in this
 					// request carries that user forward
 					sessionRefused = true;
@@ -804,13 +805,12 @@ function updateSession(this: SessionState, updatedSession) {
 	)
 		delete updatedSession.user;
 	const storedUser = this.storedSession?.user ?? null;
-	const storedAt =
-		storedUser !== null && updatedSession.user === storedUser ? storedSignInTime(this.storedSession) : undefined;
+	const storedCredentials = storedUser === null ? undefined : this.storedSession.credentialsSince;
 	if (updatedSession.user != null)
-		updatedSession.signedInAt = signInTimeOf(storedUser, storedAt, updatedSession, signingIn, request.user);
+		updatedSession.credentialsSince = sessionCredentialsFor(this.storedSession, storedUser, updatedSession, signingIn);
 	const signInChanged =
 		(updatedSession.user ?? null) !== storedUser ||
-		(updatedSession.user != null && updatedSession.signedInAt !== storedAt);
+		(updatedSession.user != null && updatedSession.credentialsSince !== storedCredentials);
 	const sessions = getSessionTable();
 	let written;
 	if (pendingPrincipal || endingSession || signsOut) {
@@ -832,10 +832,10 @@ function updateSession(this: SessionState, updatedSession) {
 		});
 	} else written = sessions.put(updatedSession, { expiresAt });
 	if (!signInChanged && !publishAfterWrite) return written;
-	const { user, signedInAt } = updatedSession;
+	const { user, credentialsSince } = updatedSession;
 	return Promise.resolve(written).then(
 		(result) => {
-			if (signInChanged) this.storedSession = { user, signedInAt };
+			if (signInChanged) this.storedSession = { user, credentialsSince };
 			if (publishAfterWrite) publish();
 			return result;
 		},
@@ -884,38 +884,37 @@ async function startProviderSession(this: SessionState, user: ProviderPrincipal)
 	return identityPrincipal;
 }
 
-const validTime = (time: unknown): number | undefined =>
-	typeof time === 'number' && Number.isFinite(time) && time > 0 ? time : undefined;
-
-/** A session row's sign-in: its `signedInAt`, else (an earlier release's row) its last write. */
-function storedSignInTime(session): number | undefined {
-	if (session == null) return undefined;
-	const signedInAt = validTime(session.signedInAt);
-	if (signedInAt !== undefined) return signedInAt;
-	return typeof session.getUpdatedTime === 'function' ? validTime(session.getUpdatedTime()) : undefined;
-}
-
 /** Whether a fresh session cookie can still reach the client: not on a WebSocket, nor with no response object left. */
 function canSendCookie(state: SessionState): boolean {
 	return !state.request.isWebSocket && Boolean(state.responseHeaders || state.response?.headers?.set);
 }
 
-/** Only a login dates a sign-in, so no write can date an earlier user's row after a recreated user's `credentials_since`. */
-function signInTimeOf(storedUser, storedAt: number | undefined, updated, signingIn, requestUser): number {
-	const supplied = validTime(updated.signedInAt);
-	if (signingIn && supplied !== undefined) return supplied;
-	if (storedUser === updated.user && storedAt !== undefined) return storedAt;
-	const actingUser = signingIn ?? requestUser;
-	const created = actingUser?.username === updated.user ? userCredentialsSince(actingUser) : undefined;
-	return Math.max(Date.now(), created ?? 0);
+/**
+ * Whether a session row was signed in against another user record than the one its user's name holds now
+ * (`since`, from `userCredentialsSince`; undefined unchecked). A row from an earlier release has no
+ * `credentialsSince` and is judged by its last write.
+ */
+function heldByEarlierUser(session, since: number | undefined): boolean {
+	if (since === undefined || session == null) return false;
+	if (typeof session.credentialsSince === 'number') return session.credentialsSince !== since;
+	if (since === 0) return false;
+	const writtenAt = typeof session.getUpdatedTime === 'function' ? session.getUpdatedTime() : undefined;
+	return typeof writtenAt === 'number' && writtenAt > 0 && writtenAt < since;
 }
 
-/** Whether a session was signed in before its user's `credentials_since` (security/DESIGN.md). */
-function signedInBeforeUser(session, user: User | undefined): boolean {
-	const since = userCredentialsSince(user);
-	if (since === undefined) return false;
-	const signedInAt = storedSignInTime(session);
-	return signedInAt !== undefined && signedInAt < since;
+// never a record's credentials_since, so a row stored with it stays refused
+const EARLIER_USER_ROW = -1;
+
+/**
+ * The `credentialsSince` a session write stores: a login's own, the stored row's for any other write to the same
+ * user, and the named record's for a write that signs a user in otherwise, so no write re-dates an earlier user's row.
+ */
+function sessionCredentialsFor(stored, storedUser, updated, signingIn): number {
+	if (signingIn && typeof updated.credentialsSince === 'number') return updated.credentialsSince;
+	if (storedUser !== updated.user) return credentialsSinceOfName(updated.user);
+	if (typeof stored.credentialsSince === 'number') return stored.credentialsSince;
+	const since = credentialsSinceOfName(updated.user);
+	return heldByEarlierUser(stored, since) ? EARLIER_USER_ROW : since;
 }
 
 function clearSessionValues(session) {
@@ -936,8 +935,6 @@ async function loginWithSession(this: SessionState, username: string, password?:
 		request.user = principalFromStored(stored) ?? providerUser;
 		return;
 	}
-	// before the lookup (security/DESIGN.md)
-	const signInStarted = Date.now();
 	const user: any = token
 		? await validateLoginToken(token)
 		: await server.authenticateUser(username, password, request);
@@ -957,7 +954,7 @@ async function loginWithSession(this: SessionState, username: string, password?:
 		this.sessionId !== undefined &&
 		previousRow?.user != null &&
 		previousRow.user === (user?.getId?.() ?? user?.username) &&
-		signedInBeforeUser(previousRow, user);
+		heldByEarlierUser(previousRow, userCredentialsSince(user));
 	if (leavesEarlierRow) {
 		this.endingSession ??= this.sessionId;
 		this.sessionId = undefined;
@@ -965,8 +962,8 @@ async function loginWithSession(this: SessionState, username: string, password?:
 	}
 	this.publishAfterWrite = true;
 	this.signingIn = user;
-	const stored: { user: unknown; signedInAt?: number } = { user: user && (user.getId?.() ?? user.username) };
-	if (stored.user != null) stored.signedInAt = Math.max(signInStarted, userCredentialsSince(user) ?? 0);
+	const stored: { user: unknown; credentialsSince?: number } = { user: user && (user.getId?.() ?? user.username) };
+	if (stored.user != null) stored.credentialsSince = userCredentialsSince(user) ?? 0;
 	try {
 		// a login whose session was not stored has not signed anyone in
 		await request.session.update(stored);
@@ -989,7 +986,7 @@ async function loginWithSession(this: SessionState, username: string, password?:
 	)
 		clearSessionValues(request.session);
 	request.session.user = stored.user;
-	request.session.signedInAt = stored.signedInAt;
+	request.session.credentialsSince = stored.credentialsSince;
 	request.session.id = this.sessionId;
 }
 

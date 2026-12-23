@@ -129,11 +129,11 @@ suite(
 			strictEqual((await userInfoWithCookie(tokenCookie)).status, 200, 'a cookie from the login token');
 		});
 
-		test('a token minted just before the recreation is refused and carries iat_ms', async () => {
+		test('a token minted just before the recreation is refused and carries credentials_since', async () => {
 			// whole-second `iat` cannot order these; the millisecond claim can
 			const { operation_token } = await tokens();
 			const claims = JSON.parse(Buffer.from(operation_token.split('.')[1], 'base64url').toString());
-			strictEqual(typeof claims.iat_ms, 'number', 'the token carries the millisecond claim');
+			strictEqual(typeof claims.credentials_since, 'number', 'the token carries the record it was issued against');
 			await recreateUser();
 			const byToken = await userInfoWithToken(operation_token);
 			strictEqual(byToken.status, 401, byToken.text);
