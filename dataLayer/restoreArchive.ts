@@ -28,6 +28,7 @@ import {
 	readStagedRecord,
 	removeStagingArea,
 	stagedAreas,
+	sampleQuotaWrites,
 	stagedAreasOfReceipt,
 	stagingBudgets,
 	QUOTA_BUDGET,
@@ -224,12 +225,17 @@ export async function stageArchive(
 				},
 				budgetKeys: budgets.keys,
 			});
+			let completed: ((budget: string) => number) | undefined;
+			const quotaWrites = budgets.remaining.has(QUOTA_BUDGET)
+				? sampleQuotaWrites(() => completed?.(QUOTA_BUDGET) ?? 0)
+				: undefined;
 			const extracted = await extractArchiveStream(stream, {
 				router,
 				budgets: budgets.remaining,
 				allowMissingManifest: target.acceptIncompatible,
 				progress: target.progress,
-			});
+				onCompleted: quotaWrites && ((read) => (completed = read)),
+			}).finally(() => quotaWrites?.stop());
 			await scope?.settle();
 			if (target.sha256 && extracted.sha256 !== target.sha256) {
 				throw new ClientError(
@@ -261,6 +267,7 @@ export async function stageArchive(
 				engine_only: engineOnly,
 				waived,
 				parts: withIdentities(parts),
+				quota_written: quotaWrites?.samples,
 				created_at: Date.now(),
 			};
 			writeStagedRecord(plan.stagingDir, record);
