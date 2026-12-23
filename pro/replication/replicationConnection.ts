@@ -5996,7 +5996,7 @@ export class NodeReplicationConnection extends EventEmitter implements PrivatePa
 		const fallbackDueAt = this.nudgeFallbackDueAt;
 		this.nudgeFallbackDueAt = undefined;
 		if (delay === undefined) return;
-		// a nudged dial that fails must not leave the leg later than the retry the nudge replaced
+		// a failed nudged dial waits no longer than the retry it replaced; a copy hold or an auth floor still wins
 		if (fallbackDueAt !== undefined && !rejection)
 			delay = Math.min(delay, Math.max(INITIAL_RETRY_TIME, fallbackDueAt - this.now()));
 		const { holdMs, transition } = this.copyStall.noteClosed();
