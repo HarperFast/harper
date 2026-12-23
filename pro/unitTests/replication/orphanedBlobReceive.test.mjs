@@ -9,10 +9,12 @@ import { loadGQLSchema } from '#src/resources/graphql';
 import { databases, table } from '#src/resources/databases';
 import { HAS_BLOBS, createAuditEntry } from '#src/resources/auditStore';
 import {
+	blockBlobSavesForRestore,
 	getBlobHoldStateForTesting,
 	getFileId,
 	getFilePathForBlob,
 	isBlobReceiveInFlight,
+	resumeBlobSavesForRestore,
 	setDeletionDelay,
 } from '#src/resources/blob';
 import { FrameWriter } from '#src/pro/replication/frameWriter';
@@ -35,6 +37,8 @@ const GET_RECORD = 133;
 const GET_RECORD_RESPONSE = 134;
 const SUBSCRIPTION_REQUEST = 129;
 const BLOB_CHUNK = 146;
+const LIVE_BLOB_REUSE_FRAME = 156;
+const LIVE_BLOB_REUSE_RESULT = 157;
 const REMOTE_SEQUENCE_UPDATE = 11;
 const PEER = 'orphan-blob-peer';
 
@@ -389,6 +393,54 @@ describe('blobs a record claims (harper-pro#659)', function () {
 		const owner = await applied('replayed-owner');
 		await until(() => !isBlobReceiveInFlight(fileId), 'the owner save to settle');
 		assert.equal(await owner.payload.text(), resent);
+		assert.deepEqual(socket.closes, []);
+	});
+
+	it('holds the cursor when an offered blob cannot be set up, and stores it after the reconnect', async () => {
+		const connection = new EventEmitter();
+		connection.nodeSubscriptions = [{ name: PEER, replicateByDefault: true }];
+		async function resumeCursor() {
+			await connect(connection);
+			const request = () => socket.sent.find((frame) => frame[0] === SUBSCRIPTION_REQUEST);
+			await until(() => request() || socket.closes.length, 'the subscription request');
+			return request()[1].find(({ name }) => name === PEER).startTime;
+		}
+		const announced = [];
+		const encodedRecord = donorRecord((blob) => announced.push(blob));
+		const fileId = getFileId(announced[0]);
+		const version = (lastVersion += 10);
+		function sendOffered() {
+			const frame = recordFrame(Rows, 'offered', version, {
+				tableId: TABLE_ID,
+				encodedRecord,
+				extendedType: HAS_BLOBS,
+			});
+			socket.emit('message', encode([LIVE_BLOB_REUSE_FRAME, frame, [[8, fileId, -1]]]));
+		}
+		const results = () => socket.sent.filter((frame) => frame[0] === LIVE_BLOB_REUSE_RESULT);
+
+		await resumeCursor();
+		const restore = 'offered-setup-fault';
+		await blockBlobSavesForRestore(DATABASE, restore);
+		try {
+			sendOffered();
+			await until(() => socket.closes.length, 'the link to close');
+		} finally {
+			resumeBlobSavesForRestore(restore, false);
+		}
+		assert.deepEqual(socket.closes, [1011]);
+		assert.deepEqual(results(), [], 'the body must not be declined');
+		assert.equal(Rows.primaryStore.getEntry('offered'), undefined);
+
+		const resumesAt = await resumeCursor();
+		assert.ok(resumesAt < version, `the reconnect resumes at ${resumesAt}, past the held record ${version}`);
+		sendOffered();
+		await until(() => results().length || socket.closes.length, 'the body to be requested');
+		assert.deepEqual(results()[0]?.[1], [[-1, true]]);
+		const received = PAYLOAD.toUpperCase();
+		sendBlob(fileId, -1, received);
+		const offered = await applied('offered');
+		assert.equal(await offered.payload.text(), received);
 		assert.deepEqual(socket.closes, []);
 	});
 
