@@ -719,7 +719,16 @@ describe('a placed connection’s reports against the retired-owner fence', () =
 	afterEach(async () => {
 		NodeReplicationConnection.prototype.connect = realConnect;
 		try {
-			for (const request of requests) await unsubscribeFromNode(request);
+			// One failed teardown must not leave the later placements subscribed into the next case.
+			let failure;
+			for (const request of requests ?? []) {
+				try {
+					await unsubscribeFromNode(request);
+				} catch (error) {
+					failure ??= error;
+				}
+			}
+			if (failure) throw failure;
 		} finally {
 			Object.assign(subscriptionManager, saved);
 		}

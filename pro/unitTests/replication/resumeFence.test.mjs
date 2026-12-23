@@ -206,6 +206,6 @@ describe('resume fence on subscription-truth writes', () => {
 		assert.deepStrictEqual(seen, ['retired', 'released']);
 		assert.strictEqual(owns(), false, 'the retired session never regains the write');
 		main.close();
-		await once(worker, 'close');
+		await once(worker, 'close', { signal: AbortSignal.timeout(2_000) });
 	});
 });

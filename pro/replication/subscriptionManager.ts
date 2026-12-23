@@ -2315,11 +2315,13 @@ export async function startOnMainThread(options) {
 				// record which node we are now redirecting to
 				let hasMovedNodes = false;
 				const liveWorkers = replicationWorkers();
-				for (const node of existingWorkerEntry.nodes) {
+				const moving = existingWorkerEntry.nodes;
+				// Before any move can throw, so a retired proxy is never left listed on this host.
+				existingWorkerEntry.nodes = [moving[0]]; // only keep our own subscription
+				for (const node of moving) {
 					// A proxy this peer hosted for another node moves too, a main-thread one included; its own session
 					// would reconnect with this peer.
-					if (node !== existingWorkerEntry.nodes[0])
-						retireProxy(connection.database, existingWorkerEntry.url, node, liveWorkers);
+					if (node !== moving[0]) retireProxy(connection.database, existingWorkerEntry.url, node, liveWorkers);
 					if (nodes.some((n) => n.name === node.name)) {
 						logger.info(`Disconnected node is already failing over to ${nextNodeName} for ${connection.database}`);
 						continue;
@@ -2331,7 +2333,6 @@ export async function startOnMainThread(options) {
 					connectToNextWorker(node, connection.database, failoverWorkerEntry.nodes[0]);
 					hasMovedNodes = true;
 				}
-				existingWorkerEntry.nodes = [existingWorkerEntry.nodes[0]]; // only keep our own subscription
 				if (!hasMovedNodes) {
 					logger.info(`Disconnected node ${connection.name} has no nodes to fail over to ${nextNodeName}`);
 				}
