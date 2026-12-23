@@ -72,6 +72,7 @@ import * as tls from 'node:tls';
 import { ServerError } from '../../utility/errors/hdbError.js';
 import { isMainThread } from 'worker_threads';
 import { getHostnamesFromCertificate } from '../../security/keys.js';
+import { getAuthenticationRejectedInPlace } from '../../security/deferredAuthentication.ts';
 import { clearThisNodeName } from '../../server/nodeName';
 
 // allow this to register operations
@@ -231,6 +232,9 @@ export async function start(options) {
 				}
 				return undefined;
 			}
+			// An authentication fault on this node answers 401 in place and leaves no user, which would otherwise close
+			// as a policy refusal; reject instead, so the peer gets a 1011 and stays on its transient retry schedule.
+			if (isInternalAuthenticationFault(request)) throw new Error('Authentication failed internally');
 			const certificatePrincipal = request?.[SHARDING_CERTIFICATE_PRINCIPAL];
 			return certificatePrincipal && request?.user
 				? { ...request.user, [SHARDING_CERTIFICATE_PRINCIPAL]: certificatePrincipal }
@@ -408,6 +412,9 @@ const ISSUER_TRUST_ERROR_CODES = new Set([
  * The close reason for a certificate refused at the TLS handshake. It must fit the 123-byte close-reason cap
  * whole, so it names no peer: the dialer knows whom it dialed, and this node's log names the certificate.
  */
+export function isInternalAuthenticationFault(request: any): boolean {
+	return !request?.user && getAuthenticationRejectedInPlace(request)?.cause === 'internal';
+}
 export function certificateRejectReason(authorizationError: string): string {
 	let remedy = "; see the rejecting node's log";
 	if (ISSUER_TRUST_ERROR_CODES.has(authorizationError))

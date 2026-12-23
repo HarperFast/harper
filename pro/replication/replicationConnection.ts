@@ -5606,7 +5606,8 @@ const POLICY_CLOSE_REASONS = [
 	/^Unauthorized\b/,
 	/^Node name mismatch/,
 	/^no hdb_nodes entry for /,
-	/^Access to database .* is not permitted/,
+	// the name comes before the denial, and a long one leaves the denial past the 123-byte close-reason cap
+	/^Access to database "/,
 	/^certificate not accepted/,
 ];
 const TLS_TRUST_ERROR_CODES = new Set([
@@ -5819,6 +5820,11 @@ export class NodeReplicationConnection extends EventEmitter implements PrivatePa
 		let session;
 		logger.debug?.(`Connecting to ${this.url}, db: ${this.databaseName}, process ${process.pid}`);
 		this.socket.on('open', () => {
+			// A late open from a replaced socket must not touch the replacement, which this.socket now names.
+			if (this.socket !== socket) {
+				socket.terminate();
+				return;
+			}
 			this.socket._socket.unref();
 			// in normal startup, just use info, but adjust log level to warn if we were previously disconnected, because there was a warn message on the disconnect and we want to keep symmetry
 			const connected = `Connected to ${this.url}${dial.path === PATH_PRIVATE ? ` at its private address ${dial.url}` : ''}, db: ${this.databaseName}`;
