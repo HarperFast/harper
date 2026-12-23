@@ -1,4 +1,5 @@
 import { isHarperConfigRoot } from '../../config/configUtils.ts';
+import { ROLLBACK_VERSION_CONFIG_KEY } from '../../utility/hdbTerms.ts';
 import { CONFIG_TO_EXCLUDE_FROM_CLONE } from './configExclusions.ts';
 
 // A root holding excluded params (a v4 leader's `clustering` or `clustering_tls`, too) must reach the clone as flat
@@ -64,7 +65,8 @@ export function cloneRootEntries(
 ): Record<string, unknown> {
 	const entries: Record<string, unknown> = Object.create(null);
 	for (const [name, value] of Object.entries(leaderConfig ?? {})) {
-		if (isFlatCopiedRoot(name)) continue;
+		// The leader's rollback hold is its own: this node is new, and has already opened its stores without one.
+		if (isFlatCopiedRoot(name) || name === ROLLBACK_VERSION_CONFIG_KEY) continue;
 		const entry = withoutLeaderLocalPackage(value);
 		if (entry !== undefined) entries[name] = entry;
 	}

@@ -762,6 +762,14 @@ describe('models config hot reload (#2344)', () => {
 			assert.ok(getBackend('embedding', 'default'), 'set again, the entry serves again');
 		});
 
+		it('stops serving the entry once the variable is set to an empty value', async () => {
+			process.env[VARIABLE] = 'sk-before';
+			await bootstrapModels({ models: block({ default: openaiEntry(placeholder) }) });
+			process.env[VARIABLE] = '';
+			await applyModelsConfig(block({ default: openaiEntry(placeholder) }));
+			assert.throws(() => resolveEmbedding('default'), ModelBackendNotFoundError);
+		});
+
 		it('leaves an application override in place when the variable is unset', async () => {
 			process.env[VARIABLE] = 'sk-before';
 			await bootstrapModels({ models: block({ default: openaiEntry(placeholder) }) });

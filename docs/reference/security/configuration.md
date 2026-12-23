@@ -45,6 +45,12 @@ For these requests, `user_info` returns `username: "local"`, and audit-log entri
 
 Local trust is never saved as session authentication: a cookie created during a locally trusted request does not authenticate anyone when used from elsewhere. Logging in with real credentials over a local connection still creates a normal session for that user.
 
+#### Metrics listener
+
+<VersionBadge version="v5.5.0" />
+
+Setting [`analytics.metricsPort`](../analytics/overview.md#scraping-without-credentials) opens a listener that serves `GET /metrics` to anyone who can connect, by design. It reads no credentials, attaches no user and is not gated by `authorizeLocal`; disabling `authorizeLocal` does not protect it. It serves only metrics, but those include path, method and type labels that name your databases, tables, resources and operations. `analytics.metricsHost` defaults to `127.0.0.1`. Bind it to an address only your collector can reach, and never publish the port, forward it through a proxy, or bind it to a public interface.
+
 ### `cacheTTL`
 
 _Type: number — Default: `30000`_

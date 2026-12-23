@@ -47,7 +47,7 @@ let _table: any;
  * TypeScript source.
  *
  * Retention cleanup removes primary rows directly, so secondary indexes would retain stale entries.
- * Match hdb_raw_analytics by keeping this local telemetry table unindexed and unaudited.
+ * So this local telemetry table is unindexed and unaudited.
  */
 export const MODEL_CALL_ATTRIBUTES = [
 	{ name: 'id', isPrimaryKey: true },
@@ -69,9 +69,8 @@ export const MODEL_CALL_ATTRIBUTES = [
 
 /**
  * Lazy-getter for `hdb_model_calls`. Matches the convention used by
- * `getRawAnalyticsTable()` / `getAnalyticsTable()` in
- * `resources/analytics/write.ts:656-700` and the system-table declarations in
- * `server/DurableSubscriptionsSession.ts:14-50`.
+ * `getAnalyticsTable()` in `resources/analytics/write.ts` and the system-table
+ * declarations in `server/DurableSubscriptionsSession.ts`.
  */
 export function getModelCallsTable(): any {
 	if (_table) return _table;

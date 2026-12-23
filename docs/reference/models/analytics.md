@@ -69,7 +69,7 @@ From v5.3.1, a decision corrected by a [fitted calibration](./calibration) also 
 
 <VersionBadge type="changed" version="v5.3.0" />
 
-Each call also increments Harper's aggregate analytics (visible in `hdb_raw_analytics` alongside the other [analytics metrics](../analytics/overview)):
+Each call also increments Harper's aggregate analytics (read with [`get_analytics`](../analytics/operations.md#get_analytics) alongside the other [analytics metrics](../analytics/overview)):
 
 - `model-embed`, `model-generate`, `model-generateStream`, `model-decide`, `model-scoreChoices`: call counts
 - `model-embed-tokens`, `model-generate-tokens`, `model-generateStream-tokens`, `model-decide-tokens`, `model-scoreChoices-tokens`: token totals

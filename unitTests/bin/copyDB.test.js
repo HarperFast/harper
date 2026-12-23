@@ -34,7 +34,10 @@ describe('Test database copy and compact', () => {
 			databases: env_mgr.get(CONFIG_PARAMS.DATABASES),
 			compact: env_mgr.get(CONFIG_PARAMS.STORAGE_COMPACTONSTART),
 			keepBackup: env_mgr.get(CONFIG_PARAMS.STORAGE_COMPACTONSTARTKEEPBACKUP),
+			history: env_mgr.get(CONFIG_PARAMS.ANALYTICS_HISTORY),
 		};
+		// its store would open under the storage path this file moves and removes
+		env_mgr.setProperty(CONFIG_PARAMS.ANALYTICS_HISTORY, false);
 		storage_path = path.join(previous_config.root, 'copyTest');
 		test_db_path = path.join(storage_path, 'copy-test.mdb');
 		test_db_backup_path = path.join(previous_config.root, 'copy-test.mdb');
@@ -97,6 +100,7 @@ describe('Test database copy and compact', () => {
 		} finally {
 			env_mgr.setProperty(CONFIG_PARAMS.STORAGE_PATH, previous_config.storage);
 			env_mgr.setProperty(CONFIG_PARAMS.ROOTPATH, previous_config.root);
+			env_mgr.setProperty(CONFIG_PARAMS.ANALYTICS_HISTORY, previous_config.history);
 			env_mgr.setProperty(CONFIG_PARAMS.DATABASES, previous_config.databases);
 			env_mgr.setHdbBasePath(previous_config.base);
 			env_mgr.setProperty(CONFIG_PARAMS.STORAGE_COMPACTONSTART, previous_config.compact);

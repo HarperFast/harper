@@ -1,8 +1,21 @@
 'use strict';
 
 import { existsSync } from 'node:fs';
-import { copyFile, link, mkdir, open, readdir, rename, rm, unlink, writeFile } from 'node:fs/promises';
-import { dirname, join, relative } from 'node:path';
+import {
+	copyFile,
+	link,
+	lstat,
+	mkdir,
+	open,
+	readdir,
+	readlink,
+	rename,
+	rm,
+	stat,
+	unlink,
+	writeFile,
+} from 'node:fs/promises';
+import { dirname, join, parse, relative, sep } from 'node:path';
 import { ClientError } from '../utility/errors/hdbError.ts';
 import type { BackupManifest } from './backupManifest.ts';
 import logger from '../utility/logging/harper_logger.ts';
@@ -403,7 +416,7 @@ export async function restoreBlobSnapshot(
 	backupId: number,
 	databaseName: string,
 	blobRoots: string[],
-	{ durable = false }: { durable?: boolean } = {}
+	{ durable = false, targetDatabase = databaseName }: { durable?: boolean; targetDatabase?: string } = {}
 ): Promise<void> {
 	const snapshotDir = blobSnapshotDir(backupDir, backupId);
 	if (!existsSync(snapshotDir)) {
@@ -415,6 +428,7 @@ export async function restoreBlobSnapshot(
 	// defense in depth: the restore flow pre-checks before the engine restore, but re-validate here
 	// so this function never mis-addresses blobs regardless of caller
 	await assertBlobSnapshotRestorable(backupDir, backupId, blobRoots);
+	await assertBlobRootsReplaceable(targetDatabase, blobRoots);
 	const indexDirs = await snapshotRootIndices(snapshotDir);
 	// purge every current blob root first so nothing newer than the backup survives the restore
 	for (const root of blobRoots) {
@@ -432,6 +446,122 @@ export function nearestExistingAncestor(path: string): string {
 	let ancestor = dirname(path);
 	while (!existsSync(ancestor) && dirname(ancestor) !== ancestor) ancestor = dirname(ancestor);
 	return ancestor;
+}
+
+/**
+ * Refuses, with 409 and before a managed restore replaces anything, a destination it would mishandle
+ * (harper#5613). Pass the paths the apply step writes, and no blob roots when it leaves them in place.
+ * A live link at the database directory is followed, as the engine's purge empties it in place.
+ */
+export async function assertRestoreDestinationsUsable(
+	databaseName: string,
+	databaseDir: string,
+	blobRoots: string[]
+): Promise<void> {
+	const path = withoutTrailingSeparator(databaseDir);
+	const entry = await lstatIfPresent(path);
+	const target = entry?.isSymbolicLink() ? await resolvedKind(path) : undefined;
+	if (target ? target !== 'directory' : entry && !entry.isDirectory()) {
+		throw new ClientError(
+			`Cannot restore database '${databaseName}' while its database directory ${path} is ${await describeEntry(path, entry, target)}: the restore would remove the database's files and then fail to write the backup's. ${target ? 'Restore what the link points to, or remove the link' : 'Move it aside'}, then retry.`,
+			409
+		);
+	}
+	if (!entry) await assertCreatableBelow(databaseName, path, 'database directory');
+	await assertBlobRootsReplaceable(databaseName, blobRoots);
+}
+
+async function assertBlobRootsReplaceable(databaseName: string, blobRoots: string[]): Promise<void> {
+	for (const root of blobRoots.map(withoutTrailingSeparator)) {
+		const entry = await lstatIfPresent(root);
+		if (entry?.isSymbolicLink()) {
+			throw new ClientError(
+				`Cannot restore database '${databaseName}' while its blob path ${root} is a symbolic link${await describeLink(root)}: the restore replaces each blob path's directory, which would replace the link rather than what it points to, leaving the old blobs there and the restored ones beside the link. Replace the link with the directory itself, or remove a link whose target is gone, then retry.`,
+				409
+			);
+		}
+		if (entry && !entry.isDirectory()) {
+			throw new ClientError(
+				`Cannot restore database '${databaseName}' while its blob path ${root} is not a directory: the restore would fail after it began replacing the database. Move it aside, then retry.`,
+				409
+			);
+		}
+		if (!entry) await assertCreatableBelow(databaseName, root, 'blob path');
+	}
+}
+
+/**
+ * A trailing separator makes lstat follow a final link. `resolve` would also fold a `..` that follows
+ * a link, which the filesystem does not, and check another path than the one the restore writes.
+ */
+function withoutTrailingSeparator(path: string): string {
+	const { root } = parse(path);
+	let end = path.length;
+	while (end > root.length && (path[end - 1] === '/' || path[end - 1] === sep)) end--;
+	return path.slice(0, end);
+}
+
+async function assertCreatableBelow(databaseName: string, path: string, role: string): Promise<void> {
+	let ancestor = dirname(path);
+	let entry = await lstatIfPresent(ancestor);
+	while (!entry && dirname(ancestor) !== ancestor) {
+		ancestor = dirname(ancestor);
+		entry = await lstatIfPresent(ancestor);
+	}
+	const target = await resolvedKind(ancestor);
+	if (target === 'directory') return;
+	// with no entry the walk reached a root that is gone, as a Windows drive whose volume was lost
+	const remedy = !entry
+		? 'Reconnect its volume'
+		: entry.isSymbolicLink()
+			? 'Restore what it points to'
+			: 'Move it aside';
+	throw new ClientError(
+		`Cannot restore database '${databaseName}' while ${ancestor}, where its ${role} ${path} would be created, is ${await describeEntry(ancestor, entry, target)}: the restore would fail after it began replacing the database. ${remedy}, or correct storage.path or storage.blobPaths, then retry.`,
+		409
+	);
+}
+
+/** Absent includes a path under a file or through a link loop, so the ancestor walk reaches and names it. */
+async function lstatIfPresent(path: string) {
+	try {
+		return await lstat(path);
+	} catch (error) {
+		if (error.code === 'ENOENT' || error.code === 'ENOTDIR' || error.code === 'ELOOP') return undefined;
+		throw error;
+	}
+}
+
+type ResolvedKind = 'directory' | 'missing' | 'other';
+
+async function resolvedKind(path: string): Promise<ResolvedKind> {
+	try {
+		return (await stat(path)).isDirectory() ? 'directory' : 'other';
+	} catch (error) {
+		if (error.code === 'ENOENT') return 'missing';
+		if (error.code === 'ENOTDIR' || error.code === 'ELOOP') return 'other';
+		throw error;
+	}
+}
+
+/** Describes from what was already read: following a link again could wait on a stalled mount. */
+async function describeEntry(
+	path: string,
+	entry: Awaited<ReturnType<typeof lstat>> | undefined,
+	target?: ResolvedKind
+): Promise<string> {
+	if (!entry) return 'missing';
+	return entry.isSymbolicLink() ? `a symbolic link${await describeLink(path, target)}` : 'not a directory';
+}
+
+async function describeLink(path: string, target?: ResolvedKind): Promise<string> {
+	try {
+		const described = ` to ${JSON.stringify(await readlink(path))}`;
+		return target === 'missing' ? `${described}, which does not exist` : described;
+	} catch {
+		// only the description is lost (a link removed since); the lstat decided the refusal
+		return '';
+	}
 }
 
 /**

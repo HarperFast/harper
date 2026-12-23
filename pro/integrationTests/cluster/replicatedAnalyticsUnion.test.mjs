@@ -142,7 +142,7 @@ function getTableWriteAnalytics(node, { startTime, endTime, replicated, signal }
 			metric: 'db-write',
 			start_time: startTime,
 			...(endTime === undefined ? {} : { end_time: endTime }),
-			get_attributes: ['id', 'node', 'path', 'type', 'count', 'mean', 'distribution'],
+			get_attributes: ['id', 'node', 'path', 'type', 'count', 'mean'],
 			conditions: [{ attribute: 'path', comparator: 'equals', value: TABLE }],
 			replicated,
 		},
