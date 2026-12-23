@@ -691,37 +691,42 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 				acceptIncompatible: false,
 				restoredFrom: 'upload',
 			});
-			const { engine } = partsOf(stagingDir);
-			// a table file names its column family in its properties block
-			const indexTables = filesUnder(engine.staged, (path) => path.endsWith('.sst')).filter((path) => {
-				const contents = readFileSync(path);
-				// the catalogue's table file holds the index's name as a key, and names its own family
-				return contents.includes('Items/label') && !contents.includes('__dbis__');
-			});
-			// one per flush that carried an index write; Windows runners have made two
-			assert.ok(indexTables.length > 0, 'precondition: the index store is in table files of its own');
-			for (const path of indexTables) {
-				const contents = readFileSync(path);
-				// the first data block starts the file; the primary store never reads it
-				contents[8] ^= 0xff;
-				writeFileSync(path, contents);
-			}
+			try {
+				const { engine } = partsOf(stagingDir);
+				// a table file names its column family in its properties block
+				const indexTables = filesUnder(engine.staged, (path) => path.endsWith('.sst')).filter((path) => {
+					const contents = readFileSync(path);
+					// the catalogue's table file holds the index's name as a key, and names its own family
+					return contents.includes('Items/label') && !contents.includes('__dbis__');
+				});
+				// one per flush that carried an index write
+				assert.ok(indexTables.length > 0, 'precondition: the index store is in table files of its own');
+				for (const path of indexTables) {
+					const contents = readFileSync(path);
+					// the first data block starts the file; the primary store never reads it
+					contents[8] ^= 0xff;
+					writeFileSync(path, contents);
+				}
 
-			await assert.rejects(
-				restoreStagedArchive(
-					{
-						databaseName: fixture.name,
-						databaseDir: fixture.dir,
-						stagingId: basename(stagingDir),
-						acceptUnverifiedBlobs: false,
-					},
-					() => assert.fail('a failed proof publishes nothing')
-				),
-				// the store scan finds it, unless the engine's own flush or compaction reads the block first
-				/could not read its store 'Items\/label'|block checksum mismatch/
-			);
-			assert.deepStrictEqual(stagingLeft(fixture.name), [], 'a failed proof removes its staging');
-			assert.deepStrictEqual(await snapshot(Items), fixture.live, 'the target was never closed');
+				await assert.rejects(
+					restoreStagedArchive(
+						{
+							databaseName: fixture.name,
+							databaseDir: fixture.dir,
+							stagingId: basename(stagingDir),
+							acceptUnverifiedBlobs: false,
+						},
+						() => assert.fail('a failed proof publishes nothing')
+					),
+					// the store scan finds it, unless the engine's own flush or compaction reads the block first
+					/could not read its store 'Items\/label'|block checksum mismatch/
+				);
+				assert.deepStrictEqual(stagingLeft(fixture.name), [], 'a failed proof removes its staging');
+				assert.deepStrictEqual(await snapshot(Items), fixture.live, 'the target was never closed');
+			} finally {
+				// a failure before the proof leaves the staging, which the quota tests would charge
+				for (const area of stagingLeft(fixture.name)) rmSync(area, { recursive: true, force: true });
+			}
 		});
 
 		it('reads a column family no table opens, and fails the proof when that family is damaged', async function () {
@@ -756,10 +761,12 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 			const familyTables = filesUnder(engine.staged, (path) => path.endsWith('.sst')).filter((path) =>
 				readFileSync(path).includes('leftover_family')
 			);
-			assert.strictEqual(familyTables.length, 1, 'precondition: the family is in a table file of its own');
-			const contents = readFileSync(familyTables[0]);
-			contents[8] ^= 0xff;
-			writeFileSync(familyTables[0], contents);
+			assert.ok(familyTables.length > 0, 'precondition: the family is in table files of its own');
+			for (const path of familyTables) {
+				const contents = readFileSync(path);
+				contents[8] ^= 0xff;
+				writeFileSync(path, contents);
+			}
 			await assert.rejects(
 				runRestoreChild('prove-staged', { stagingDir: damaged.stagingDir, databaseName: fixture.name }, bounded),
 				// RocksDB itself may meet the damaged block first, when the proof's stamp flushes on close
