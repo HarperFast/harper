@@ -982,11 +982,12 @@ describe('Table event stream resume (harper#515)', function () {
 			await T.put('a', { value: 'a' });
 			const before = unresumableThrough(rootStore);
 			const context = { transaction: new DatabaseTransaction() };
-			// another thread's stream can open between any two steps, so the marker is in flight before save() reserves its key
+			// another thread's stream can open, or an open one queue an event, between any two steps, so the marker is in
+			// flight and the word raised before save() reserves its key
 			const saves = [];
 			const save = DatabaseTransaction.prototype.save;
 			DatabaseTransaction.prototype.save = function (...args) {
-				saves.push(reloadInFlight(rootStore));
+				saves.push({ inFlight: reloadInFlight(rootStore), raised: unresumableThrough(rootStore) > before });
 				return save.apply(this, args);
 			};
 			try {
@@ -994,7 +995,11 @@ describe('Table event stream resume (harper#515)', function () {
 			} finally {
 				DatabaseTransaction.prototype.save = save;
 			}
-			assert.deepStrictEqual(saves, [true], 'the key is reserved in the call, while the marker is in flight');
+			assert.deepStrictEqual(
+				saves,
+				[{ inFlight: true, raised: true }],
+				'the key is reserved in the call, while the marker is in flight and the word is raised'
+			);
 			const returnedAt = rootStore.getMonotonicTimestamp();
 			// the caller's transaction has reserved the marker's key and not committed
 			assert.strictEqual(reloadInFlight(rootStore), true, 'a stream opening now marks every event');
