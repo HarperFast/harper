@@ -30,6 +30,7 @@ import { CONFIG_PARAMS, DEFAULT_DATABASE_NAME } from '../utility/hdbTerms.ts';
 import { contentTypes } from '../server/serverHelpers/contentTypes.ts';
 import { markCredentialRejection, credentialRejectionError } from './credentialRejection.ts';
 import { UrlElicitationRequiredError } from '../components/mcp/elicitation.ts';
+import { LogPositionUnusableError, ResumeHistoryUnavailableError } from '../utility/errors/hdbError.ts';
 import type {} from 'ses';
 import { mkdirSync, readFileSync, unlinkSync, realpathSync, statSync } from 'node:fs';
 import { EventEmitter } from 'node:events';
@@ -1136,6 +1137,8 @@ function getHarperExports(scope: ApplicationScope) {
 		markCredentialRejection,
 		credentialRejectionError,
 		UrlElicitationRequiredError,
+		LogPositionUnusableError,
+		ResumeHistoryUnavailableError,
 		Attribute: undefined,
 		Config: undefined,
 		ConfigValue: undefined,
@@ -1144,6 +1147,9 @@ function getHarperExports(scope: ApplicationScope) {
 		FilesOption: undefined,
 		FilesOptionObject: undefined,
 		IterableEventQueue: undefined,
+		LogEvent: undefined,
+		LogPosition: undefined,
+		LogVector: undefined,
 		Logger: undefined,
 		Query: undefined,
 		RecordObject: undefined,
