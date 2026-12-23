@@ -314,7 +314,8 @@ async function backfillAttempt(request: BlobBackfillRequest): Promise<BlobBackfi
 	);
 	switch (outcome) {
 		case 'no-donor':
-			return donorWait(donors.length, hasDonorLink(request)) ?? 'retry';
+			// no donor answered connected, whatever the count was before the row was read
+			return donorWait(0, hasDonorLink(request)) ?? 'retry';
 		case 'no-entry':
 		case 'stale':
 		case 'transient':
