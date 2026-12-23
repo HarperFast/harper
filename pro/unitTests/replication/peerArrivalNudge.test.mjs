@@ -108,10 +108,16 @@ describe('NodeReplicationConnection.nudgeReconnect', () => {
 	it('does not reset the backoff, so a nudged dial that fails keeps escalating', () => {
 		const { connection } = connectionWithClock({ random: () => 0.999 });
 		failedAttempts(connection, 4);
-		const ceiling = connection.retryBackoff.ceiling;
-		connection.nudgeReconnect();
+		const { ceiling, attempts } = connection.retryBackoff;
+		assert.equal(connection.nudgeReconnect(), true);
 		assert.equal(connection.retryBackoff.ceiling, ceiling);
-		assert.equal(connection.retries, 0, 'scheduleReconnect alone does not count retries');
+		assert.equal(connection.retryBackoff.attempts, attempts);
+		failedAttempts(connection, 1);
+		assert.equal(connection.retryBackoff.attempts, attempts + 1);
+		assert.ok(
+			connection.retryBackoff.ceiling > ceiling,
+			'the failed nudged dial escalates from where the outage left it'
+		);
 	});
 
 	it('leaves a retry that is already due sooner alone', () => {
