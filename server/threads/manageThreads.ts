@@ -1812,10 +1812,11 @@ function startWorker(path?: any, options: any = {}, startOptions: any = {}) {
 						.status({ problem: 'threads.restart-limit' })
 						.error(`Thread has been restarted or failed to restart ${restarts} times and will not be restarted`);
 					options.onRestartExhausted?.(worker);
+					if (worker.recycled) noteCrashReplacement(worker, Promise.resolve(false));
 				};
 				if (worker.unexpectedRestarts < MAX_UNEXPECTED_RESTARTS) startReplacementWithRetry(worker, exhausted);
 				else exhausted();
-			}
+			} else if (worker.recycled) noteCrashReplacement(worker, Promise.resolve(false));
 			notifyWorkerRelease();
 		});
 		workers.push(worker);
@@ -2443,8 +2444,7 @@ function firstEvent(emitter: any, events: string[], ms: number, ended: () => boo
 /**
  * How a slot a restart left to its recycle ended: `replaced` once the crash restart's replacement has started,
  * `kept` if the terminate rejected and the worker serves on, and `not-started` if the worker never exited (stuck in
- * native code) or its replacement did not start within the bound a pre-started replacement gets. Settles early,
- * uncounted, once the restart has been told to end.
+ * native code), no replacement was attempted, or it did not start within the bound a pre-started replacement gets.
  */
 async function recycledSlotOutcome(worker, ended: () => boolean): Promise<'replaced' | 'kept' | 'not-started'> {
 	const startBound = Math.max(threadTerminationTimeout * 2, 60000);
@@ -2458,10 +2458,17 @@ async function recycledSlotOutcome(worker, ended: () => boolean): Promise<'repla
 		if (!worker.crashReplacementStarts) return 'not-started';
 	}
 	let timer;
+	let poll;
 	const started = await Promise.race([
 		worker.crashReplacementStarts,
-		new Promise<boolean>((resolve) => (timer = setTimeout(() => resolve(false), startBound).unref())),
-	]).finally(() => clearTimeout(timer));
+		new Promise<boolean>((resolve) => {
+			timer = setTimeout(() => resolve(false), startBound).unref();
+			poll = setInterval(() => ended() && resolve(false), 250).unref();
+		}),
+	]).finally(() => {
+		clearTimeout(timer);
+		clearInterval(poll);
+	});
 	return started ? 'replaced' : 'not-started';
 }
 function typeMatches(name, workerName) {
