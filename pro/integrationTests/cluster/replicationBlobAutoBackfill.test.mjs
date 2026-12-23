@@ -98,17 +98,20 @@ const INJECTOR_FIRED = /\[blob-fail-source-read\] failing read open/g;
 
 // Start a node with the fixture components pre-installed, so no deploy/restart is needed and the
 // fixture's process env is exactly what we pass here. Returns the node handle startHarper can start again.
-async function startWithComponents(name, hostname, fixtures, options) {
+// The node joins `started` before it starts, so teardown reaches a node whose start (or a later one's) fails.
+// It holds the wrapper: startHarper replaces node.harper once the node is up.
+async function startWithComponents(name, hostname, fixtures, options, started) {
 	const dataRootDir = await mkdtemp(
 		join(process.env.HARPER_INTEGRATION_TEST_INSTALL_PARENT_DIR || tmpdir(), 'harper-integration-test-')
 	);
+	const node = { name, harper: { dataRootDir, hostname } };
+	started.push(node);
 	for (const fixture of fixtures) {
 		await cp(join(import.meta.dirname, fixture), join(dataRootDir, 'components', fixture), {
 			recursive: true,
 			dereference: true,
 		});
 	}
-	const node = { name, harper: { dataRootDir, hostname } };
 	await startHarper(node, options);
 	return node;
 }
@@ -180,6 +183,7 @@ suite(
 			const hostB = await getNextAvailableLoopbackAddress();
 			const hostC = await getNextAvailableLoopbackAddress();
 			const env = { HARPER_NO_FLUSH_ON_EXIT: true, ...replicationPoolOffEnv() };
+			ctx.started = [];
 			ctx.nodeA = await startWithComponents(
 				ctx.name,
 				hostA,
@@ -191,14 +195,24 @@ suite(
 						HARPER_TEST_BLOB_READ_FAIL_MODULUS: READ_FAIL_MODULUS,
 						HARPER_TEST_BLOB_READ_FAIL_ARM_FILE: ctx.armFile,
 					},
-				}
+				},
+				ctx.started
 			);
-			ctx.nodeB = await startWithComponents(ctx.name, hostB, ['fixture-large-blob-authoritative'], {
-				config: sharedConfig(hostB),
-				env,
-			});
+			ctx.nodeB = await startWithComponents(
+				ctx.name,
+				hostB,
+				['fixture-large-blob-authoritative'],
+				{ config: sharedConfig(hostB), env },
+				ctx.started
+			);
 			ctx.startC = { config: sharedConfig(hostC), env };
-			ctx.nodeC = await startWithComponents(ctx.name, hostC, ['fixture-large-blob-authoritative'], ctx.startC);
+			ctx.nodeC = await startWithComponents(
+				ctx.name,
+				hostC,
+				['fixture-large-blob-authoritative'],
+				ctx.startC,
+				ctx.started
+			);
 			ctx.nodes = [ctx.nodeA.harper, ctx.nodeB.harper, ctx.nodeC.harper];
 			ok(
 				(await readLog(ctx.nodeA.harper)).includes('[blob-fail-source-read] installed'),
@@ -208,11 +222,13 @@ suite(
 
 		after(async () => {
 			if (ctx.armFile) await rm(dirname(ctx.armFile), { recursive: true, force: true }).catch(() => null);
-			if (!ctx.nodes) return;
+			// a setup that failed part-way leaves only the nodes it began starting
+			const nodes = ctx.nodes ?? ctx.started?.map((n) => n.harper).filter(Boolean);
+			if (!nodes) return;
 			// a restarted node is no longer the child teardown knows; stopped donors are already down
-			for (const node of ctx.nodes) await stopNodeProcess(node).catch(() => null);
-			await Promise.all(ctx.nodes.map((n) => teardownHarper({ harper: n }).catch(() => null)));
-			await Promise.all(ctx.nodes.map((n) => rm(n.dataRootDir, { recursive: true, force: true }).catch(() => null)));
+			for (const node of nodes) await stopNodeProcess(node).catch(() => null);
+			await Promise.all(nodes.map((n) => teardownHarper({ harper: n }).catch(() => null)));
+			await Promise.all(nodes.map((n) => rm(n.dataRootDir, { recursive: true, force: true }).catch(() => null)));
 		});
 
 		test('C gets the bytes from B, into the file its record already references, and keeps them', async () => {
