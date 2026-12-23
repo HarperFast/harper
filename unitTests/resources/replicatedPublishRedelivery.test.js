@@ -701,6 +701,42 @@ describe('Re-delivered replicated publishes', function () {
 			assert.deepEqual(deliveries, ['expiring/11:1']);
 		});
 
+		it('distrusts what an earlier thread wrote when the database has no generation', async () => {
+			const generation = Topics.auditStore.databaseGeneration;
+			try {
+				Topics.auditStore.databaseGeneration = undefined;
+				establishAbortMarkedHistory(Topics.auditStore);
+				const logKey = originClock();
+				await apply(logKey, [{ id: 'expiring/12', n: 1 }]);
+				await evict('expiring/12');
+				establishAbortMarkedHistory(Topics.auditStore);
+				await apply(logKey, [{ id: 'expiring/12', n: 1 }]);
+				await drainExpiring();
+				assert.deepEqual(deliveries, ['expiring/12:1', 'expiring/12:1']);
+			} finally {
+				Topics.auditStore.databaseGeneration = generation;
+			}
+		});
+
+		it('gives each entry read from one log the position at its own end', async () => {
+			const logKey = originClock();
+			await apply(logKey, [
+				{ id: 'expiring/position/1', n: 1 },
+				{ id: 'expiring/position/2', n: 1 },
+			]);
+			await apply(originClock(), [{ id: 'expiring/position/3', n: 1 }]);
+			const raw = Topics.auditStore.logById(peer).query({ start: logKey });
+			const ends = [];
+			for (const _entry of raw) ends.push(raw.position);
+			for (const exactStart of [false, true]) {
+				const read = [
+					...Topics.auditStore.getRange({ start: logKey, exactStart, log: peer, includeLogPosition: true }),
+				].map((entry) => entry.logPosition);
+				assert.ok(read.length >= 3);
+				assert.deepEqual(read, ends.slice(0, read.length));
+			}
+		});
+
 		it('reads no log for an evicted topic while which entries to trust is unknown', async () => {
 			const logKey = originClock();
 			await apply(logKey, [{ id: 'expiring/5', n: 1 }]);

@@ -1899,11 +1899,13 @@ export function logHoldsHistoryOf(auditStore: any, name: string): boolean {
 const OPENED_AT_KEY_PREFIX = 'abortMarkedOpenedAt:';
 const OFFSET_BITS = 0xffffffffn;
 
-// Per database generation, so a copy that replaces the database within one process starts over
+// Per database generation, so a copy that replaces the database within one process starts over; without one,
+// each thread keeps its own open position
 function openedAtWord(auditStore: any, name: string): BigUint64Array | undefined {
 	const rootStore = auditStore.rootStore;
-	if (typeof rootStore?.getUserSharedBuffer !== 'function') return;
-	const key = `${OPENED_AT_KEY_PREFIX}${auditStore.databaseGeneration?.id ?? ''}:${name}`;
+	const generation = auditStore.databaseGeneration?.id;
+	if (!generation || typeof rootStore?.getUserSharedBuffer !== 'function') return;
+	const key = `${OPENED_AT_KEY_PREFIX}${generation}:${name}`;
 	return new BigUint64Array(rootStore.getUserSharedBuffer(key, new ArrayBuffer(8)));
 }
 
@@ -1955,27 +1957,21 @@ function appliedKeyWord(auditStore: any, nodeId: number): BigUint64Array | undef
 /**
  * Raises, before a publish from `nodeId` at origin key `key` is logged, the highest key any thread of this
  * process logged a publish at for that origin; raising first means a concurrent reader can only over-count.
+ * Returns whether `key` was above it: only entries this process wrote are trusted without a record, so a message
+ * above everything it logged for that origin cannot be found, and needs no read.
  */
-export function raiseAppliedMessageKey(auditStore: any, nodeId: number, key: number): void {
-	if (!(key > 0) || !Number.isFinite(key)) return;
+export function raiseAppliedMessageKey(auditStore: any, nodeId: number, key: number): boolean {
+	if (!(key > 0) || !Number.isFinite(key)) return false;
 	const word = appliedKeyWord(auditStore, nodeId);
-	if (!word) return;
+	if (!word) return false;
 	const bits = keyBits(key);
 	let current = Atomics.load(word, 0);
 	while (bits > current) {
 		const prior = Atomics.compareExchange(word, 0, current, bits);
-		if (prior === current) return;
+		if (prior === current) return true;
 		current = prior;
 	}
-}
-
-/**
- * Whether this process can have logged a publish from `nodeId` at `key`: only entries it wrote are trusted
- * without a record, so one above everything it logged for that origin cannot be found, and needs no read.
- */
-export function mayHaveLoggedMessage(auditStore: any, nodeId: number, key: number): boolean {
-	const word = appliedKeyWord(auditStore, nodeId);
-	return !word || !(key > 0) || !Number.isFinite(key) || keyBits(key) <= Atomics.load(word, 0);
+	return false;
 }
 
 /** A log this process creates holds nothing an earlier process wrote, so a thread that opens it later trusts it all. */

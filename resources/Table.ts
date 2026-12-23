@@ -264,7 +264,6 @@ import {
 	abortMarkedFrom,
 	endsAfter,
 	raiseAppliedMessageKey,
-	mayHaveLoggedMessage,
 	type AuditRecord,
 	revokeOwnLogWhole,
 } from './auditStore.ts';
@@ -435,7 +434,6 @@ type AppliedOrigin = {
 	key: number;
 	peer: boolean;
 	above: boolean;
-	raised: boolean;
 	next?: AppliedOrigin;
 };
 const appliedOriginsByTransaction = new WeakMap<object, AppliedOrigin>();
@@ -12464,10 +12462,6 @@ export function makeTable(options): TableResourceClass {
 							write.skipped = true;
 							return;
 						}
-						if (origin?.above && !origin.raised) {
-							raiseAppliedMessageKey(auditStore, origin.nodeId, originKey);
-							origin.raised = true;
-						}
 					}
 					if (rowWriteCheck) {
 						const existing = existingEntry?.value;
@@ -16700,9 +16694,9 @@ export function makeTable(options): TableResourceClass {
 	}
 
 	/**
-	 * The applying transaction's record of an origin transaction: whether it is a peer, and whether its
-	 * key is above every key the process logged a publish at for that origin, settled before its own publishes raise
-	 * the maximum. One per origin key, usually the only one, so later messages match it without allocating.
+	 * The applying transaction's record of an origin transaction: whether it is a peer, and whether its key was above
+	 * every key the process logged a publish at for that origin, settled as its first message raises the maximum. One
+	 * per origin key, usually the only one, so later messages match it without allocating.
 	 */
 	function appliedOrigin(applying: DatabaseTransaction, nodeId: number, key: number): AppliedOrigin {
 		const first = appliedOriginsByTransaction.get(applying);
@@ -16714,8 +16708,8 @@ export function makeTable(options): TableResourceClass {
 			nodeId,
 			key,
 			peer,
-			above: peer && !mayHaveLoggedMessage(auditStore, nodeId, key),
-			raised: false,
+			// a message above the maximum is logged next: the skip needs one at or below it
+			above: peer && raiseAppliedMessageKey(auditStore, nodeId, key),
 			next: first,
 		};
 		appliedOriginsByTransaction.set(applying, origin);
