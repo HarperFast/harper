@@ -1936,8 +1936,8 @@ interface TableResourceClass {
 	 * the table when it (re)subscribes.
 	 *
 	 * With `context.transaction` the marker commits with the caller's transaction. Call it before that transaction
-	 * writes anything else to this database: a key the transaction reserved earlier can be below an event id a
-	 * stream issued before the call, and a resume from that id would pass the marker.
+	 * reads or writes anything else in this database: its key can be taken from a handle opened earlier, below an event
+	 * id a stream issued before the call, and a resume from that id would pass the marker.
 	 */
 	writeReloadMarker(context?: any): void;
 	/**
