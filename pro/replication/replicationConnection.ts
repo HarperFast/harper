@@ -2825,12 +2825,13 @@ export function repairExpectation(
  */
 export function repairOriginNameable(table: any, entry: { version?: number; nodeId?: number }): boolean {
 	let nameToId: Record<string, number> | undefined;
+	let ownNodeId = 0;
 	try {
 		nameToId = exportIdMapping(table.auditStore);
+		if (table.auditStore) ownNodeId = getThisNodeId(table.auditStore);
 	} catch {
 		nameToId = undefined;
 	}
-	const ownNodeId = table.auditStore ? getThisNodeId(table.auditStore) : 0;
 	return repairExpectation(entry, getThisNodeName(), nameToId, ownNodeId).originNode !== undefined;
 }
 
@@ -15097,9 +15098,9 @@ export function replicateOverWS(
 											maxCycles: BLOB_GAP_ESCALATION_CYCLES,
 											maxHoldMs: BLOB_GAP_ESCALATION_MS,
 										}) +
-										`; advancing the resume cursor past it — the record's blob stays diverged until a peer backfills it (queued on commit, harper#2134); local file ${getFileId(localBlob)}`
+										`; advancing the resume cursor past it — the record's blob stays diverged until a peer backfills it (queued on commit, harper#2134) or repair_blob_data runs; local file ${getFileId(localBlob)}`
 								: `Blob ${blobId} for record ${id} is unrecoverable at source ${remoteNodeName} (${errorToString(err)}); ` +
-										`advancing the resume cursor past it — the record's blob stays diverged until a peer backfills it (queued on commit, harper#2134); local file ${getFileId(localBlob)}`
+										`advancing the resume cursor past it — the record's blob stays diverged until a peer backfills it (queued on commit, harper#2134) or repair_blob_data runs; local file ${getFileId(localBlob)}`
 						);
 						// Missing is the unambiguous backfill signal for a freshly minted file. An in-place repair
 						// target is the file the stored record already referenced, left as it was by the failed
