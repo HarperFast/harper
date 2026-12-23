@@ -49,6 +49,7 @@ http:
 - `port` — HTTP port; _Default_: `9926`
 - `securePort` — HTTPS port; requires [TLS configuration](../http/tls.md); _Default_: `null`
 - `http2` — Enable HTTP/2; _Default_: `false` (Added in: v4.5.0)
+- `domainSocketServer` <VersionBadge version="v5.5.0" /> — Server for each worker's [Unix domain socket](#tls): `uws` or `node`; see [`http.domainSocketServer`](../http/configuration.md#httpdomainsocketserver); _Default_: `uws`
 - `timeout` — Request timeout (ms); _Default_: `120000`
 - `mtls` — Enable [mTLS authentication](../security/mtls-authentication.md) for incoming connections; sub-options: `user`, `required`, `certificateVerification` (see [Certificate Verification](../security/certificate-verification.md))
 - `logging` — HTTP request logging (disabled by default, Added in: v4.6.0); sub-options: `level`, `path`, `timing`, `headers`, `id`. See [Logging Configuration](../logging/configuration.md)
@@ -223,7 +224,7 @@ tls:
 - `certificateAuthority` — Path to CA file; _Default_: `<rootPath>/keys/ca.pem`
 - `privateKey` — Path to private key; _Default_: `<rootPath>/keys/privateKey.pem`
 - `ciphers` — Allowed TLS cipher suites
-- `unixDomainSockets` <VersionBadge version="v5.1.0" /> — `true` makes each HTTP worker thread also listen on a Unix domain socket under `<rootPath>/sockets` for each secure port, for a proxy on the same host to forward to. [Isolated applications](../components/applications.md#isolated-applications) are reachable only this way, so they require it; _Default_: `false`
+- `unixDomainSockets` <VersionBadge version="v5.1.0" /> — `true` makes each HTTP worker thread also listen on a Unix domain socket under `<rootPath>/sockets` for each secure port, for a proxy on the same host to forward to. From v5.5.0 an HTTP port's socket is served by uWebSockets unless [`http.domainSocketServer`](../http/configuration.md#httpdomainsocketserver) is `node`. [Isolated applications](../components/applications.md#isolated-applications) are reachable only this way, so they require it; _Default_: `false`
 
 With `tls` as a single object, put `unixDomainSockets: true` inside it. With an SNI certificate array, put `tls_unixDomainSockets: true` at the root of `harper-config.yaml`, alongside `tls`; placing `unixDomainSockets` inside an array entry does not enable the global setting. On v5.3.0, a standalone `TLS_UNIXDOMAINSOCKETS=true` environment variable does not enable this SNI configuration; use the root YAML setting:
 
@@ -256,6 +257,21 @@ mqtt:
 - `webSocket` — Enable MQTT over WebSocket on HTTP port; _Default_: `true`
 - `requireAuthentication` — Require credentials or mTLS; _Default_: `true`
 - `logging` — MQTT event logging (Added in: v4.6.0); sub-options: `path`, `level`, `tag`, `stdStreams`. See [Logging Configuration](../logging/configuration.md)
+
+---
+
+## `subscriptions`
+
+<VersionBadge version="v5.4.4" />
+
+Real-time subscriptions to tables, over [Server-Sent Events](../rest/server-sent-events.md), [WebSockets](../rest/websockets.md), [MQTT](../mqtt/overview.md) or application code.
+
+```yaml
+subscriptions:
+  maxQueuedEvents: 10000
+```
+
+- `maxQueuedEvents` — Most events a subscriber may fall behind its subscription before Harper disconnects it. A subscriber that stops reading, or reads more slowly than its table is written, has its events held in memory until it takes them; once it falls more than this many events behind, Harper ends that subscription with a `SubscriptionOverflowError` instead of holding more, and other subscribers are unaffected. A subscriber that reads faster than its table is written is not ended, however many events it still has to read. While a subscription is still sending its initial records or a resume, the changes that arrive meanwhile are held for after them, and it is ended once they outnumber what the client has read by this many. How each transport reports it, and how a client resumes, is described in [When a Subscriber Falls Behind](../rest/server-sent-events.md#when-a-subscriber-falls-behind). It is a count of events: the memory it allows grows with the size of the records, and the records themselves are shared by every subscriber that is waiting on them. An integer of at least `1000`. A change applies to subscriptions opened after it takes effect ([`restart_service`](../operations-api/operations.md#restart_service)); _Default_: `10000`
 
 ---
 
@@ -400,9 +416,16 @@ analytics:
   replicate: false
 ```
 
-- `aggregatePeriod` — Aggregation interval (seconds); _Default_: `60` (Added in: v4.5.0)
+- `aggregatePeriod` — Aggregation interval (seconds); `0` collects analytics without aggregating or storing them; _Default_: `60` (Added in: v4.5.0)
+- `rawRetentionMs` <VersionBadge type="changed" version="v5.5.0" /> — Ignored: per-thread reports are no longer stored. See [Per-thread reports](../analytics/overview.md#per-thread-reports)
 - `storageInterval` — Aggregation cycles between storage-volume measurements (`0` disables); _Default_: `10`
-- `replicate` — Replicate analytics data across cluster; _Default_: `false`
+- `replicate` — Replicate analytics data across cluster; _Default_: `false` (before v5.5.0, a configuration without the key replicated)
+- `history` <VersionBadge version="v5.5.0" /> — Keep analytics history in the node's own tiered store, in place of new `hdb_analytics` rows, and answer the analytics read operations from it. See [`analytics.history`](../analytics/overview.md#analyticshistory); _Default_: on, or off while [`rollbackVersion`](./upgrades.md#feature-activation) names a version before 5.5
+- `historyFinestPeriod` <VersionBadge version="v5.5.0" /> — Window length (seconds) of the finest history tier, which tier 1 is rolled up from; must divide `aggregatePeriod`. See [`analytics.historyFinestPeriod`](../analytics/overview.md#analyticshistoryfinestperiod); _Default_: `5`
+- `historyFinestRetention` <VersionBadge version="v5.5.0" /> — How long the finest history tier keeps its records; at least twice `aggregatePeriod`. See [`analytics.historyFinestRetention`](../analytics/overview.md#analyticshistoryfinestretention); _Default_: `'1h'`
+- `historyTiers` <VersionBadge version="v5.5.0" /> — Retention and bucket length of the history tiers. See [`analytics.historyTiers`](../analytics/overview.md#analyticshistorytiers)
+- `metricsPort` <VersionBadge version="v5.5.0" /> — Port (1 to 65535) of a plain HTTP listener that serves `GET /metrics` without authentication. Unset opens no listener. Read at startup. See [Scraping without credentials](../analytics/overview.md#scraping-without-credentials); _Default_: unset
+- `metricsHost` <VersionBadge version="v5.5.0" /> — Hostname or IP address that listener binds. Anyone who can reach it can read the metrics, so use an address only your collector can reach. Read at startup; _Default_: `127.0.0.1` (IPv4 loopback only)
 - `logging` — Per-subsystem logger override for analytics writes. See [Logging Configuration](../logging/configuration.md#analyticslogging)
 - `fullText` <VersionBadge version="v5.4.0" /> — Optional full-text telemetry collection and export; defaults to omitted/off. See [Full-text analytics](../analytics/overview.md#full-text-analytics).
 - `profiling` <VersionBadge type="changed" version="v5.4.0" /> — Harper Pro only. Run the CPU profiler that records `cpu-usage`; it samples only in short windows and flags the `utilization` samples it affects. See [`analytics.profiling`](../analytics/overview.md#analyticsprofiling); _Default_: `true`
@@ -530,6 +553,27 @@ Root directory for all Harper persistent data, config, logs, and components.
 ```yaml
 rootPath: /var/lib/harper
 ```
+
+---
+
+## `rollbackVersion`
+
+<VersionBadge version="v5.5.0" />
+
+Type: `string` (a quoted `major.minor`)
+
+Default: unset
+
+The version this node must stay able to roll back to. While it is set, a feature that arrives in a later version and cannot be rolled back stays off, unless that feature's own setting turns it on. Set it on the version you are running, before you upgrade; see [Feature Activation](./upgrades.md#feature-activation) for the steps.
+
+```yaml
+rollbackVersion: '5.4'
+```
+
+- **Quote the value.** Unquoted, `5.10` is the number 5.1. A value that is not a string naming a version is invalid, and an invalid value holds every such feature off until it is corrected or removed; Harper still starts, and logs an error at each start. From a configuration variable, an empty map is ignored instead and a malformed `$union` stops the start ([Limits](./upgrades.md#limits)).
+- **Read at startup only.** Set it in the configuration file, through `set_configuration` (which refuses an invalid value), or through `HARPER_SET_CONFIG`, `HARPER_CONFIG` or `HARPER_DEFAULT_CONFIG`. There is no `ROLLBACKVERSION` environment variable or CLI flag.
+- **Removed by [`activate_features`](../operations-api/operations.md#activate_features)**, which also turns the held features on in the running process.
+- **Per node.** A cloned node does not copy it. `rollbackVersion` is a reserved component name.
 
 ---
 

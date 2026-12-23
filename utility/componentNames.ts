@@ -137,8 +137,10 @@ export function deriveGitSecretName(component: string, host: string): string {
  * that breaks its section: `sql`'s schema is closed to unknown keys, so a stray application entry
  * fails the next boot's config validation, and `studio` holds the cluster's Studio settings, which
  * `set_configuration` writes and a deploy or drop of a `studio` application would wipe.
+ * `rollbackVersion` is a setting, not a section: an entry under it holds version-gated features off, so a deploy
+ * would install a hold and a drop would lift one (upgrade/featureActivation.ts).
  */
-export const RESERVED_COMPONENT_NAMES = new Set(['sql', 'studio']);
+export const RESERVED_COMPONENT_NAMES = new Set(['sql', 'studio', 'rollbackVersion']);
 
 export function isReservedComponentName(project: string): boolean {
 	return typeof project === 'string' && RESERVED_COMPONENT_NAMES.has(project);

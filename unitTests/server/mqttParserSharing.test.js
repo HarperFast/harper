@@ -39,6 +39,7 @@ function client(listener, protocolVersion) {
 	socket.removeListener = (event, handler) => {
 		if (socket.handlers[event] === handler) delete socket.handlers[event];
 	};
+	socket.once = () => {};
 	const headers = { 'sec-websocket-protocol': 'mqtt' };
 	const request = { headers: { asObject: headers, get: (name) => headers[name.toLowerCase()] }, user };
 	listener(socket, request, Promise.resolve({ status: 200 }), () => {});

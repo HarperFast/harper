@@ -16,7 +16,7 @@ import { isMainThread } from 'node:worker_threads';
 import { parseDocument } from 'yaml';
 import * as env from '../utility/environment/environmentManager.ts';
 import { PACKAGE_ROOT, getRuntimeModuleURL } from '../utility/packageUtils.js';
-import { CONFIG_PARAMS, HDB_ROOT_DIR_NAME, ITC_EVENT_TYPES } from '../utility/hdbTerms.ts';
+import { CONFIG_PARAMS, HDB_ROOT_DIR_NAME, ITC_EVENT_TYPES, ROLLBACK_VERSION_CONFIG_KEY } from '../utility/hdbTerms.ts';
 import * as graphqlHandler from '../resources/graphql.ts';
 import * as graphqlQueryHandler from '../server/graphqlQuerying.ts';
 import * as roles from '../resources/roles.ts';
@@ -1354,6 +1354,8 @@ export async function loadComponent(
 		// iterate through the app handlers so they can each do their own loading process
 		for (const componentName in config) {
 			if (componentName === 'env') continue; // handled above — not a plugin
+			// a setting, in every shape: a map under it is a malformed value, never an application to load
+			if (isRoot && componentName === ROLLBACK_VERSION_CONFIG_KEY) continue;
 			// For root components, use just the component name
 			// For application components, use applicationName.componentName format (directoryName.componentName)
 			const componentStatusName = isRoot ? componentName : `${statusName}.${componentName}`;

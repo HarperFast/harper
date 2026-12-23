@@ -15,12 +15,18 @@ import { resolveDatabasePath } from '../resources/databases.ts';
 import { getStorageSpaceStats } from '../server/storageReclamation.ts';
 import { DeferredJobCompletion, JobCompletion } from '../server/jobs/deferredJobCompletion.ts';
 import { acquireMembershipFence, assertNoReplicationPeers } from '../server/replicationMembership.ts';
-import { pinBackup, readBackupPins, withBackupRepositoryLock } from './backupRepository.ts';
+import { pinBackup, withBackupRepositoryLock } from './backupRepository.ts';
 import { type BackupManifest, readAllManifests, readBackupManifest } from './backupManifest.ts';
-import { assertBlobSnapshotRestorable, assertEngineOnlyRestoreAllowed, nearestExistingAncestor } from './blobBackup.ts';
+import {
+	assertBlobSnapshotRestorable,
+	assertEngineOnlyRestoreAllowed,
+	assertRestoreDestinationsUsable,
+	nearestExistingAncestor,
+} from './blobBackup.ts';
 import {
 	acquireRestoreLock,
 	databaseDropMarkerPresent,
+	incompleteDropRefusal,
 	releaseRestoreLock,
 	restoreMarkerPresent,
 	restoreSourceId,
@@ -46,6 +52,7 @@ import {
 	type ApplyOptions,
 	finishCommittedRestore,
 	finishOutstandingRestore,
+	inheritedPins,
 	interruptedArchiveRestore,
 	releaseReceiptPins,
 	removeReceiptStaging,
@@ -60,7 +67,6 @@ import {
 	isRocksDbLockError,
 	listBackupsInDir,
 	resolveCompleteBackup,
-	restorePinId,
 	restoreSourceHint,
 } from './rocksdbBackup.ts';
 
@@ -69,6 +75,12 @@ const RESTORE_INTENT_OWNER = 'restore-intent';
 const PRE_RESTORE_SPACE_MARGIN = 1.1;
 const WITHDRAW_CLAIM_TIMEOUT_MS = 10_000;
 const WITHDRAW_CLAIM_POLL_MS = 100;
+let withdrawClaimTimeout = WITHDRAW_CLAIM_TIMEOUT_MS;
+
+/** Tests only: how long a withdrawal waits for the restore lock; `undefined` restores it. */
+export function setWithdrawClaimTimeoutForTests(milliseconds: number | undefined): void {
+	withdrawClaimTimeout = milliseconds ?? WITHDRAW_CLAIM_TIMEOUT_MS;
+}
 
 export interface RestartRestoreRequest {
 	databaseName: string;
@@ -136,10 +148,9 @@ async function assertRoomForPreRestoreBackup(databaseName: string, databaseDir: 
 
 function claimTarget(databaseName: string, databaseDir: string): RestoreLock {
 	const lock = acquireRestoreLockFor(databaseName, databaseDir);
-	// as claimRestore refuses: a drop that has begun owns the directory until it finishes
 	if (databaseDropMarkerPresent(databaseDir)) {
 		releaseRestoreLock(lock);
-		throw new ClientError(`Database '${databaseName}' has an incomplete drop; retry drop_database first`, 409);
+		throw incompleteDropRefusal(databaseName);
 	}
 	return lock;
 }
@@ -208,7 +219,7 @@ function deferredUntilRestart(receipt: RestoreReceipt, message: string): Deferre
 
 /** Opens and pin-liveness probes hold the lock shared for a moment, so a claim that must not be skipped waits. */
 async function acquireRestoreLockWaiting(databaseDir: string): Promise<RestoreLock> {
-	const deadline = Date.now() + WITHDRAW_CLAIM_TIMEOUT_MS;
+	const deadline = Date.now() + withdrawClaimTimeout;
 	for (;;) {
 		try {
 			return acquireRestoreLock(databaseDir);
@@ -285,15 +296,6 @@ function restartAfterWithdrawal(
 		);
 	}
 	return { restarting: keptOffBy === undefined, keptOffBy };
-}
-
-function inheritedPins(backupDir: string, databaseDir: string, earlier: RestoreReceipt | undefined): string[] {
-	const ids = new Set(
-		[restorePinId(databaseDir), earlier?.source_pin_id, ...(earlier?.superseded_pin_ids ?? [])].filter(Boolean)
-	);
-	return readBackupPins(backupDir)
-		.filter((pin) => ids.has(pin.pin_id))
-		.map((pin) => pin.pin_id);
 }
 
 /** A rollback copy in another repository is one this request's repository can neither resolve nor release. */
@@ -378,6 +380,7 @@ export async function requestRestartRestore(request: RestartRestoreRequest): Pro
 					backupHasBlobs: resolved.manifest.blobs,
 					allowEngineOnly: request.allowEngineOnly,
 				});
+				await assertRestoreDestinationsUsable(databaseName, databaseDir, resolved.manifest.blobs ? blobRoots : []);
 				selected = resolved;
 			}
 			const lock = claimTarget(databaseName, databaseDir);
@@ -432,7 +435,9 @@ export async function requestRestartRestore(request: RestartRestoreRequest): Pro
 				const sourcePinId = staged ? undefined : `restore-intent-${planned.operation_id}`;
 				// the displaced restore's source stays pinned until this one commits: until then it may be the
 				// blocked database's only usable recovery source
-				const superseded = inheritedPins(backupDir, databaseDir, displaced);
+				const superseded = inheritedPins(backupDir, databaseDir, displaced)
+					.map((pin) => pin.pin_id)
+					.filter((pinId) => pinId !== rollbackCopy?.pre_restore_pin_id);
 				if (sourcePinId) {
 					pinBackup(
 						backupDir,
@@ -715,8 +720,10 @@ async function adoptOrTakePreRestoreBackup(lock: RestoreLock, receipt: RestoreRe
 }
 
 /**
- * A source this start's blob paths cannot address, or whose recorded count is malformed, is refused
- * the way a moved database path is: terminally, since another boot would refuse it again.
+ * A source this start's blob paths cannot address, or whose recorded count is malformed, or a staged
+ * archive's destination that is a link, or a destination a managed restore would mishandle
+ * (`assertRestoreDestinationsUsable`), is refused the way a moved database path is: terminally, since
+ * another boot would refuse it again.
  */
 async function refusedForBlobRoots(lock: RestoreLock, receipt: RestoreReceipt, check: () => unknown): Promise<boolean> {
 	try {
@@ -724,10 +731,11 @@ async function refusedForBlobRoots(lock: RestoreLock, receipt: RestoreReceipt, c
 		return false;
 	} catch (error) {
 		if (!(error instanceof ClientError)) throw error;
+		const refusal = /[.!?]$/.test(error.message) ? error.message : `${error.message}.`;
 		await failAttempt(
 			lock,
 			receipt,
-			`${error.message} This attempt replaced nothing; once that is fixed, finish it with restore_backup resume=true, or withdraw it with restore_backup cancel=true`,
+			`${refusal} This attempt replaced nothing; once that is fixed, finish it with restore_backup resume=true, or withdraw it with restore_backup cancel=true`,
 			true
 		);
 		return true;
@@ -831,21 +839,28 @@ export async function runRestartAttempt(found: RestoreReceipt): Promise<boolean>
 			return false;
 		}
 		const blobRoots = getBlobPathsForDatabaseName(receipt.database);
-		const countCheck = (manifest?: BackupManifest) => () =>
-			assertBlobSnapshotRestorable(receipt.backup_dir, receipt.backup_id!, blobRoots, manifest);
+		const restorableHere = (manifest: BackupManifest) => async () => {
+			await assertBlobSnapshotRestorable(receipt.backup_dir, receipt.backup_id!, blobRoots, manifest);
+			await assertRestoreDestinationsUsable(receipt.database, receipt.database_path, manifest.blobs ? blobRoots : []);
+		};
 		let staged: { waived?: string[] } | undefined;
 		// A source this instance cannot address is refused ahead of the rollback copy it would waste. A
 		// managed manifest that cannot be read yet is left to the full resolution after the copy.
 		if (isStagedReceipt(receipt)) {
-			const { assertStagedRootCount, readStagedRecord } = await import('./archiveStaging.ts');
+			const { assertStagedPartsUnlinked, assertStagedRootCount, readStagedRecord } =
+				await import('./archiveStaging.ts');
 			const record = readStagedRecord(receipt.staging_dir!, receipt.database);
-			if (await refusedForBlobRoots(lock, receipt, () => assertStagedRootCount(record, blobRoots))) return false;
+			const check = () => {
+				assertStagedRootCount(record, blobRoots);
+				assertStagedPartsUnlinked(record);
+			};
+			if (await refusedForBlobRoots(lock, receipt, check)) return false;
 			staged = record;
 		} else {
 			const early = await readBackupManifest(receipt.backup_dir, receipt.backup_id!).catch(() => null);
 			// best effort: only a refusal decides here, anything else is the full check's to report
 			const earlyCheck = () =>
-				countCheck(early!)().catch((error) => {
+				restorableHere(early!)().catch((error) => {
 					if (error instanceof ClientError) throw error;
 				});
 			if (early && (await refusedForBlobRoots(lock, receipt, earlyCheck))) return false;
@@ -884,7 +899,7 @@ export async function runRestartAttempt(found: RestoreReceipt): Promise<boolean>
 				receipt.source_database,
 				receipt.options.accept_incompatible_backup === true
 			);
-			if (await refusedForBlobRoots(lock, receipt, countCheck(source.manifest))) return false;
+			if (await refusedForBlobRoots(lock, receipt, restorableHere(source.manifest))) return false;
 		}
 		receipt = writeRestoreReceipt(lock, { ...receipt, state: 'applying' });
 		receipt = await applyProveAndCommit(lock, receipt, {

@@ -21,7 +21,7 @@ import * as http from 'node:http';
 // getter there at load time, and we read it here at call time.
 import { getDatabases } from './databasesRef.ts';
 
-const ISO_DATE =
+export const ISO_DATE =
 	/^((\d{4}-[01]\d-[0-3]\dT[0-2]\d:[0-5]\d:[0-5]\d\.\d+([+-][0-2]\d:[0-5]\d|Z))|(\d{4}-[01]\d-[0-3]\dT[0-2]\d:[0-5]\d:[0-5]\d([+-][0-2]\d:[0-5]\d|Z))|(\d{4}-[01]\d-[0-3]\dT[0-2]\d:[0-5]\d([+-][0-2]\d:[0-5]\d|Z)))$/;
 
 import * as util from 'node:util';
@@ -209,6 +209,7 @@ export function autoCastJSON(data: any) {
 }
 export function autoCastJSONDeep(data: any) {
 	if (data && typeof data === 'object') {
+		if (ArrayBuffer.isView(data)) return data;
 		if (Array.isArray(data)) {
 			for (let i = 0, l = data.length; i < l; i++) {
 				let element = data[i];

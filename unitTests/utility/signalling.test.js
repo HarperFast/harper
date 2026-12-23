@@ -66,6 +66,48 @@ describe('Test signalling module', () => {
 		);
 	});
 
+	async function withLocalHandlers(getServerItcHandlers, run) {
+		const real = itc_utils.getServerItcHandlers;
+		itc_utils.getServerItcHandlers = getServerItcHandlers;
+		try {
+			await run();
+		} finally {
+			itc_utils.getServerItcHandlers = real;
+		}
+	}
+
+	it('raises a restore close barrier failure while the local drain is still pending', async () => {
+		await withLocalHandlers(
+			() => ({ default: { schema: () => new Promise(() => {}) } }),
+			async () => {
+				send_itc_event_stub.rejects(new Error('restore barrier timed out'));
+				let deadline;
+				const outcome = await Promise.race([
+					signalling.signalSchemaChange({ operation: 'restore_backup', restorePhase: 'close' }).then(
+						() => 'resolved',
+						(error) => error.message
+					),
+					new Promise((resolve) => (deadline = setTimeout(resolve, 2000, 'still waiting on the local drain'))),
+				]);
+				clearTimeout(deadline);
+				assert.strictEqual(outcome, 'restore barrier timed out');
+			}
+		);
+	});
+
+	it('still broadcasts when the local handlers fail to load', async () => {
+		await withLocalHandlers(
+			() => {
+				throw new Error('handlers failed to load');
+			},
+			async () => {
+				await signalling.signalSchemaChange({ operation: 'create_schema', schema: 'unit_test' });
+				assert.strictEqual(send_itc_event_stub.callCount, 1);
+				assert.strictEqual(log_error_stub.lastCall.args[0].message, 'handlers failed to load');
+			}
+		);
+	});
+
 	it('broadcasts a peer-first schema completion twice when requested', async () => {
 		const message = {
 			operation: 'drop_schema',

@@ -4,6 +4,7 @@ const assert = require('node:assert');
 const {
 	chmodSync,
 	existsSync,
+	lstatSync,
 	mkdirSync,
 	mkdtempSync,
 	readFileSync,
@@ -15,10 +16,14 @@ const {
 	writeFileSync,
 } = require('node:fs');
 const { tmpdir } = require('node:os');
+const { spawn } = require('node:child_process');
+const { createHash } = require('node:crypto');
 const { dirname, join } = require('node:path');
 const { threadId } = require('node:worker_threads');
 const {
 	applyStagedSwap,
+	archiveRouter,
+	assertStagedSwapInstalled,
 	assertUploadFits,
 	createStagingAreas,
 	keepInstalledCharge,
@@ -41,6 +46,7 @@ const {
 const { RESTORE_META_DIR, restoreMetaKey, restoringMarkerPath } = require('#src/dataLayer/restoreMarker');
 const { inheritedStagingDirs, restoreReceiptPath } = require('#src/dataLayer/restoreReceipt');
 const durableFileModule = require('#js/utility/durableFile');
+const { processIncarnation } = require('#src/server/threads/processIncarnation');
 
 const EARLIER_PROCESS = 'deadbeefdeadbeef';
 const earlierId = (thread = 1) => `${EARLIER_PROCESS}-${thread}-${require('node:crypto').randomUUID()}`;
@@ -154,6 +160,7 @@ describe('archive staging', function () {
 					parts: [{ ...engine, destination: elsewhere, ino: String(statSync(elsewhere, { bigint: true }).ino) }],
 				};
 				assert.throws(() => applyStagedSwap(record), /is gone and the destination is not the staged directory/);
+				assert.throws(() => assertStagedSwapInstalled(record), /is not the directory the staged proof recorded/);
 			} finally {
 				rmSync(elsewhere, { recursive: true, force: true });
 			}
@@ -182,6 +189,199 @@ describe('archive staging', function () {
 			rmSync(record.parts[0].staged, { recursive: true });
 			renameSync(impostor, record.parts[0].staged);
 			assert.throws(() => verifyStagedSwap(record, databaseDir, blobRoots), /not the one the staged proof recorded/);
+
+			rmSync(root, { recursive: true, force: true });
+			stage();
+			// a link to the recorded directory, which a rename would install as a link
+			const moved = `${record.parts[1].staged}.moved`;
+			renameSync(record.parts[1].staged, moved);
+			symlinkSync(moved, record.parts[1].staged, 'junction');
+			assert.throws(() => verifyStagedSwap(record, databaseDir, blobRoots), /not the one the staged proof recorded/);
+
+			rmSync(root, { recursive: true, force: true });
+			stage();
+			// a dangling link where an installed part was staged, which a path check following links reads as gone
+			applyStagedSwap({ ...record, parts: [record.parts[0]] });
+			symlinkSync(join(root, 'nowhere'), record.parts[0].staged, 'junction');
+			assert.throws(() => verifyStagedSwap(record, databaseDir, blobRoots), /not the one the staged proof recorded/);
+		});
+
+		it('confirms after the swap that every recorded part is installed, from the disk and not the swap', function () {
+			stage();
+			assert.throws(() => assertStagedSwapInstalled(record), /did not install the database directory .* still staged/);
+
+			applyStagedSwap({ ...record, parts: record.parts.filter((part) => part.index !== 0) });
+			assert.throws(
+				() => assertStagedSwapInstalled(record),
+				(error) =>
+					error.message.includes(`did not install blob root 0 (${blobRoots[0]})`) &&
+					error.message.includes(record.parts[1].staged)
+			);
+			assert.strictEqual(readFileSync(join(blobRoots[0], 'content'), 'utf8'), 'live');
+
+			applyStagedSwap(record);
+			assertInstalled();
+			assert.deepStrictEqual(assertStagedSwapInstalled(record), [
+				{ kind: 'engine', ino: record.parts[0].ino },
+				{ kind: 'blobs', index: 0, ino: record.parts[1].ino },
+				{ kind: 'blobs', index: 1, ino: record.parts[2].ino },
+			]);
+			symlinkSync(join(root, 'nowhere'), record.parts[0].staged, 'junction');
+			assert.throws(() => assertStagedSwapInstalled(record), /unexpected entry is at .* where the database directory/);
+			rmSync(record.parts[0].staged);
+
+			const [, , second] = record.parts;
+			const elsewhere = join(root, 'elsewhere');
+			renameSync(second.destination, elsewhere);
+			symlinkSync(elsewhere, second.destination, 'junction');
+			assert.throws(() => assertStagedSwapInstalled(record), /blob root 1 .* is not the directory the staged proof/);
+			rmSync(second.destination);
+			mkdirSync(second.destination);
+			assert.throws(() => assertStagedSwapInstalled(record), /blob root 1 .* is not the directory the staged proof/);
+		});
+
+		it('refuses before renaming anything a blob root that is a dangling link, naming the link and its target', function () {
+			stage();
+			const engine = statSync(databaseDir).ino;
+			const target = join(root, 'lost-volume', 'orders');
+			rmSync(blobRoots[0], { recursive: true });
+			symlinkSync(target, blobRoots[0], 'junction');
+			assert.throws(
+				() => verifyStagedSwap(record, databaseDir, blobRoots),
+				(error) =>
+					error.statusCode === 409 &&
+					error.message.includes(`${blobRoots[0]} is a symbolic link to `) &&
+					error.message.includes(JSON.stringify(target)) &&
+					/which does not exist/.test(error.message)
+			);
+			assert.strictEqual(statSync(databaseDir).ino, engine, 'the database directory was not moved aside');
+			assert.strictEqual(readFileSync(join(databaseDir, 'content'), 'utf8'), 'live');
+			for (const part of record.parts) assert.ok(existsSync(part.staged), `${part.staged} is still staged`);
+
+			rmSync(blobRoots[0]);
+			verifyStagedSwap(record, databaseDir, blobRoots);
+			applyStagedSwap(record);
+			assert.strictEqual(readFileSync(join(blobRoots[0], 'content'), 'utf8'), 'staged blobs');
+		});
+
+		it('refuses a destination that is a link to a directory, which a rename would replace rather than restore', function () {
+			stage();
+			for (const destination of [databaseDir, blobRoots[0]]) {
+				const target = `${destination}-elsewhere`;
+				renameSync(destination, target);
+				symlinkSync(target, destination, 'junction');
+				assert.throws(
+					() => verifyStagedSwap(record, databaseDir, blobRoots),
+					(error) =>
+						error.statusCode === 409 &&
+						error.message.includes(`${destination} is a symbolic link to `) &&
+						error.message.includes(JSON.stringify(target)) &&
+						!/does not exist/.test(error.message)
+				);
+				assert.strictEqual(readFileSync(join(target, 'content'), 'utf8'), 'live');
+				assert.strictEqual(lstatSync(destination).isSymbolicLink(), true, 'the link was not moved aside');
+				rmSync(destination);
+				renameSync(target, destination);
+			}
+			// refused as a link, not as the overlap the link makes
+			rmSync(blobRoots[0], { recursive: true });
+			symlinkSync(databaseDir, blobRoots[0], 'junction');
+			assert.throws(
+				() => verifyStagedSwap(record, databaseDir, blobRoots),
+				(error) => error.statusCode === 409 && error.message.includes(`${blobRoots[0]} is a symbolic link to `)
+			);
+			for (const part of record.parts) assert.ok(existsSync(part.staged), `${part.staged} is still staged`);
+		});
+
+		it('refuses a link where a present destination would be moved aside, and resumes past one already moved there', async function () {
+			const plan = stage();
+			const engine = statSync(databaseDir).ino;
+			symlinkSync(join(root, 'nowhere'), record.parts[1].previous, 'junction');
+			assert.throws(
+				() => verifyStagedSwap(record, databaseDir, blobRoots),
+				(error) =>
+					error.statusCode === 409 &&
+					error.message.includes(`${record.parts[1].previous} is a symbolic link`) &&
+					/Move that link out of the staging area/.test(error.message)
+			);
+			assert.strictEqual(statSync(databaseDir).ino, engine, 'the database directory was not moved aside');
+			rmSync(record.parts[1].previous);
+
+			// a swap by an earlier build moved a linked blob root aside, then stopped before installing it
+			const target = `${blobRoots[0]}-elsewhere`;
+			renameSync(blobRoots[0], target);
+			symlinkSync(target, record.parts[1].previous, 'junction');
+			verifyStagedSwap(record, databaseDir, blobRoots);
+			applyStagedSwap(record);
+			assert.strictEqual(readFileSync(join(blobRoots[0], 'content'), 'utf8'), 'staged blobs');
+			assert.deepStrictEqual(assertStagedSwapInstalled(record).length, record.parts.length);
+			await removeStagingArea(plan.areas);
+			assert.strictEqual(
+				readFileSync(join(target, 'content'), 'utf8'),
+				'live',
+				'removing the staging unlinked the link only'
+			);
+		});
+
+		it('refuses at admission a database directory that is a link, before creating anything', function () {
+			const dir = join(root, 'database', 'orders');
+			mkdirSync(dirname(dir), { recursive: true });
+			mkdirSync(join(root, 'volume', 'orders'), { recursive: true });
+			for (const target of [join(root, 'volume', 'orders'), join(root, 'lost-volume', 'orders')]) {
+				symlinkSync(target, dir, 'junction');
+				const plan = planStaging(dir, [join(root, 'blobs', 'orders')], mintStagingId());
+				assert.throws(
+					() => createStagingAreas(plan),
+					(error) => error.statusCode === 409 && error.message.includes(`${dir} is a symbolic link to `)
+				);
+				for (const area of plan.areas) assert.strictEqual(existsSync(area), false, `${area} was not created`);
+				rmSync(dir);
+			}
+		});
+
+		it('refuses a linked blob root once the archive carries blobs, but not for an engine-only archive', function () {
+			const dir = join(root, 'database', 'orders');
+			const blobRoot = join(root, 'blobs', 'orders');
+			mkdirSync(dirname(blobRoot), { recursive: true });
+			mkdirSync(join(root, 'volume', 'orders'), { recursive: true });
+			for (const target of [join(root, 'volume', 'orders'), join(root, 'lost-volume', 'orders')]) {
+				symlinkSync(target, blobRoot, 'junction');
+				const plan = planStaging(dir, [blobRoot], mintStagingId());
+				createStagingAreas(plan);
+				const withBlobs = archiveRouter(plan, { acceptIncompatible: true, allowEngineOnly: false, onManifest() {} });
+				assert.throws(
+					() => withBlobs.admitManifest(null),
+					(error) => error.statusCode === 409 && error.message.includes(`${blobRoot} is a symbolic link to `)
+				);
+				const engineOnly = archiveRouter(plan, { acceptIncompatible: true, allowEngineOnly: true, onManifest() {} });
+				engineOnly.admitManifest(null);
+				assert.strictEqual(engineOnly.engineOnly, true);
+				rmSync(blobRoot);
+			}
+		});
+
+		it('admits a blob root linked to another filesystem by the link, refusing it only for an archive with blobs', function () {
+			// a second writable filesystem: tmpfs on Linux; elsewhere there is none to mount without privileges
+			const other = '/dev/shm';
+			if (!existsSync(other) || statSync(other).dev === statSync(root).dev) this.skip();
+			const volume = mkdtempSync(join(other, 'harper-linked-root-'));
+			try {
+				const blobRoot = join(root, 'blobs', 'orders');
+				mkdirSync(dirname(blobRoot), { recursive: true });
+				symlinkSync(volume, blobRoot, 'junction');
+				const plan = planStaging(join(root, 'database', 'orders'), [blobRoot], mintStagingId());
+				createStagingAreas(plan);
+				const withBlobs = archiveRouter(plan, { acceptIncompatible: true, allowEngineOnly: false, onManifest() {} });
+				assert.throws(
+					() => withBlobs.admitManifest(null),
+					(error) =>
+						error.statusCode === 409 &&
+						error.message.includes(`${blobRoot} is a symbolic link to ${JSON.stringify(volume)}`)
+				);
+				archiveRouter(plan, { acceptIncompatible: true, allowEngineOnly: true, onManifest() {} }).admitManifest(null);
+			} finally {
+				rmSync(volume, { recursive: true, force: true });
+			}
 		});
 
 		it('flushes the parents of a rename a retry finds already done, which the failed attempt never flushed', function () {
@@ -267,6 +467,20 @@ describe('archive staging', function () {
 				() => createStagingAreas(planStaging(dir, [join(root, 'alias', 'orders')], mintStagingId())),
 				/ is also /
 			);
+			// a blob root inside the database directory but linked out of it
+			mkdirSync(join(root, 'volume'), { recursive: true });
+			mkdirSync(dir, { recursive: true });
+			symlinkSync(join(root, 'volume'), join(dir, 'blobs'), 'junction');
+			assert.throws(
+				() => createStagingAreas(planStaging(dir, [join(dir, 'blobs')], mintStagingId())),
+				(error) => error.statusCode === 400 && error.message.includes(`${join(dir, 'blobs')} is inside ${dir}`)
+			);
+			assert.throws(
+				() => createStagingAreas(planStaging(dir, [join(dir, 'blobs', 'orders')], mintStagingId())),
+				(error) =>
+					error.statusCode === 400 && error.message.includes(`${join(dir, 'blobs', 'orders')} is inside ${dir}`)
+			);
+			rmSync(dir, { recursive: true });
 			// a sibling whose name only starts with the other's is apart
 			createStagingAreas(planStaging(dir, [`${dir}-blobs`], mintStagingId()));
 
@@ -719,8 +933,10 @@ describe('archive staging', function () {
 			const refused = outcomes.filter((outcome) => outcome.status === 'rejected');
 			assert.strictEqual(acquired.length, 1, JSON.stringify(outcomes.map((outcome) => outcome.status)));
 			assert.strictEqual(refused[0].reason.statusCode, 409);
-			assert.match(refused[0].reason.message, /clearing an abandoned archive extraction.*starting Harper clears it/);
+			// the first replaced the stale lock with its own before awaiting anything
+			assert.match(refused[0].reason.message, /Another archive is being extracted/);
 			acquired[0].value();
+			for (const area of plan.areas) assert.strictEqual(existsSync(area), false, `${area} is removed`);
 			assert.strictEqual(existsSync(extractionLockPath()), false);
 			assert.deepStrictEqual(
 				require('node:fs')
@@ -729,6 +945,93 @@ describe('archive staging', function () {
 				[],
 				'no reclaim marker or temp is left'
 			);
+		});
+
+		it('ignores a reclaim marker an earlier version left when its contender died', async function () {
+			const { plan } = extractionAreas('legacy-marker');
+			const staging_id = earlierId();
+			staleLock(plan.areas, staging_id);
+			const marker =
+				extractionLockPath() +
+				'.reclaim-' +
+				createHash('sha256')
+					.update(JSON.stringify([EARLIER_PROCESS, 2 ** 22 + 7, staging_id]))
+					.digest('hex')
+					.slice(0, 32);
+			writeFileSync(marker, '12345');
+			try {
+				(await acquireExtractionLock(mintStagingId(), []))();
+				for (const area of plan.areas) assert.strictEqual(existsSync(area), false, `${area} is removed`);
+			} finally {
+				rmSync(marker, { force: true });
+			}
+		});
+
+		it('refuses a takeover while another holds it, and admits one once that holder has died', async function () {
+			const { plan } = extractionAreas('contended-takeover');
+			staleLock(plan.areas);
+			const takeoverLock = join(dirname(extractionLockPath()), '.restore-extraction.reclaim.lock');
+			// a process that dies mid-takeover, as an offline restore killed there would
+			const holder = spawn(
+				process.execPath,
+				[
+					'-e',
+					`require('@harperfast/rocksdb-js').tryFileLock(${JSON.stringify(takeoverLock)}) || process.exit(2); console.log('held'); setInterval(() => {}, 1000);`,
+				],
+				{ cwd: join(__dirname, '..', '..'), stdio: ['ignore', 'pipe', 'inherit'] }
+			);
+			const exited = new Promise((resolve) => {
+				holder.once('exit', resolve);
+				holder.once('error', resolve);
+			});
+			try {
+				await new Promise((resolve, reject) => {
+					const deadline = setTimeout(() => reject(new Error('the holder never took the lock')), 30_000);
+					let output = '';
+					holder.stdout.on('data', (chunk) => {
+						output += chunk;
+						if (output.includes('held')) {
+							clearTimeout(deadline);
+							resolve();
+						}
+					});
+					exited.then((code) => {
+						clearTimeout(deadline);
+						reject(new Error(`the holder exited with ${code}`));
+					});
+				});
+				await assert.rejects(
+					acquireExtractionLock(mintStagingId(), []),
+					(error) => error.statusCode === 409 && /taking over an abandoned archive extraction/.test(error.message)
+				);
+				for (const area of plan.areas) assert.ok(existsSync(area), `${area} is kept while the takeover is held`);
+			} finally {
+				holder.kill('SIGKILL');
+				await exited;
+			}
+			(await acquireExtractionLock(mintStagingId(), []))();
+			for (const area of plan.areas) assert.strictEqual(existsSync(area), false, `${area} is removed`);
+		});
+
+		it('names what it took over in its own lock, so its own exit removes it if the takeover could not', async function () {
+			const { plan } = extractionAreas('taken-over');
+			staleLock(plan.areas);
+			const acquiring = acquireExtractionLock(mintStagingId(), []);
+			const owner = JSON.parse(readFileSync(extractionLockPath(), 'utf8'));
+			(await acquiring)();
+			assert.strictEqual(owner.incarnation, processIncarnation);
+			assert.deepStrictEqual(owner.abandoned, [plan.areas], 'the takeover is named before its removal starts');
+
+			// that lock, left by a thread that died before the removal finished
+			const second = extractionAreas('taken-over-then-exited');
+			const exitedThread = threadId + 1000;
+			writeFileSync(
+				extractionLockPath(),
+				JSON.stringify({ ...owner, thread_id: exitedThread, areas: [], abandoned: [second.plan.areas] })
+			);
+			await releaseExtractionOfExitedThread(exitedThread);
+			assert.strictEqual(existsSync(extractionLockPath()), false);
+			for (const area of second.plan.areas) assert.strictEqual(existsSync(area), false, `${area} is removed`);
 		});
 
 		it('is released, with every part of its extraction, when the thread holding it exits', async function () {

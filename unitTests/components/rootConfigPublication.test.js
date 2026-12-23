@@ -229,6 +229,20 @@ describe('root config publication', () => {
 			assert.deepStrictEqual(readRootConfig().sql, { maxSortRows: 1000 });
 		});
 
+		for (const [shape, entry] of [
+			['a version', '5.4'],
+			['a map', { package: 'npm:app@1', urlPath: '/app' }],
+			['an empty map', {}],
+		]) {
+			it(`leaves rollbackVersion, which is a setting whatever it holds, when it is ${shape}`, async () => {
+				writeEntry('rollbackVersion', entry);
+
+				assert.strictEqual(hasRootConfigEntry('rollbackVersion'), false, 'no application owns it');
+				assert.strictEqual(await applyRootConfigEffect('rollbackVersion', { kind: 'remove' }), false);
+				assert.deepStrictEqual(readRootConfig().rollbackVersion, entry);
+			});
+		}
+
 		it('keeps the rest of the document, comments included, byte for byte outside the entry', async () => {
 			const withComment =
 				fs.readFileSync(getConfigFilePath(), 'utf8') + '\n# kept by the operator\nweb:\n  package: npm:web@1\n';

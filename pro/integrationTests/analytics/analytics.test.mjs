@@ -20,6 +20,8 @@ const AGGREGATE_PERIOD_SECONDS = 2;
 const MAX_WAIT_RETRIES = 10;
 
 suite('Analytics profiling user code', { timeout: 60000 }, (ctx) => {
+	let start;
+
 	before(async () => {
 		await setupHarperWithFixture(ctx, FIXTURE_PATH, {
 			config: {
@@ -33,23 +35,21 @@ suite('Analytics profiling user code', { timeout: 60000 }, (ctx) => {
 				},
 			},
 		});
+		// The profiler captures one and two aggregate periods after a worker starts, and then not for a thousand
+		// (pro/analytics/profile.ts), so all the work a test looks for runs now and not when that test starts.
+		start = Date.now();
+		await Promise.all([triggerCpuWork({ doExpensiveComputation: true }), triggerCpuWork({ spawnChildren: true })]);
 	});
 
 	after(async () => {
 		await teardownHarper(ctx);
 	});
 
-	async function queryAnalytics(start) {
+	async function queryAnalytics() {
 		const response = await fetch(ctx.harper.operationsAPIURL, {
 			method: 'POST',
 			headers: { 'Content-Type': 'application/json' },
-			body: JSON.stringify({
-				operation: 'search_by_conditions',
-				database: 'system',
-				table: 'hdb_raw_analytics',
-				conditions: [{ attribute: 'id', comparator: 'greater_than_equal', value: start }],
-				get_attributes: ['id', 'metrics'],
-			}),
+			body: JSON.stringify({ operation: 'get_analytics', metric: 'cpu-usage', start_time: start }),
 		});
 		if (!response.ok) return [];
 		const data = await response.json();
@@ -71,19 +71,14 @@ suite('Analytics profiling user code', { timeout: 60000 }, (ctx) => {
 	}
 
 	test('can sample user code and record it', async () => {
-		const start = Date.now();
-		await triggerCpuWork({ doExpensiveComputation: true });
-
 		let userUsageRecorded = false;
 		let harperUsageRecorded = false;
 		for (let i = 0; i < MAX_WAIT_RETRIES; i++) {
 			await delay(1000);
-			const records = await queryAnalytics(start);
-			for (const { metrics = [] } of records) {
-				for (const { metric, path } of metrics) {
-					if (metric === 'cpu-usage' && path === 'user') userUsageRecorded = true;
-					if (metric === 'cpu-usage' && path === 'harper') harperUsageRecorded = true;
-				}
+			for (const { path, method } of await queryAnalytics()) {
+				// child-process time is recorded under the same path
+				if (path === 'user' && method !== 'child-processes') userUsageRecorded = true;
+				if (path === 'harper') harperUsageRecorded = true;
 			}
 			if (userUsageRecorded && harperUsageRecorded) break;
 		}
@@ -93,20 +88,12 @@ suite('Analytics profiling user code', { timeout: 60000 }, (ctx) => {
 	});
 
 	test('can track child process CPU time', async () => {
-		const start = Date.now();
-		await triggerCpuWork({ spawnChildren: true });
-
 		let childProcessTime = 0;
 		for (let i = 0; i < MAX_WAIT_RETRIES; i++) {
 			await delay(1000);
-			const records = await queryAnalytics(start);
 			childProcessTime = 0;
-			for (const { metrics = [] } of records) {
-				for (const { metric, method, mean } of metrics) {
-					if (metric === 'cpu-usage' && method === 'child-processes') {
-						childProcessTime += mean;
-					}
-				}
+			for (const { method, mean } of await queryAnalytics()) {
+				if (method === 'child-processes') childProcessTime += mean;
 			}
 			if (childProcessTime > 0) break;
 		}

@@ -42,6 +42,7 @@ import * as transactionLog from '../utility/logging/transactionLog.ts';
 import * as npmUtilities from './npmUtilities.ts';
 import * as analytics from '../resources/analytics/read.ts';
 import * as status from '../server/status/index.ts';
+import { activateFeatures } from '../upgrade/featureActivation.ts';
 import { FULL_TEXT_COMPARATORS } from '../resources/indexes/fullTextQueryProtocol.ts';
 import PermissionResponseObject from '../security/data_objects/PermissionResponseObject.ts';
 import {
@@ -61,6 +62,7 @@ import * as releaseOperations from '../components/releaseOperations.ts';
 import * as secretOperations from '../components/secretOperations.ts';
 import * as encryptedOperation from '../components/encryptedOperation.ts';
 import * as trustPolicyOperations from '../security/authn/oidc/trustPolicyOperations.ts';
+import * as identityProviderOperations from '../security/authn/jwtProviders/providerOperations.ts';
 import * as networkAccess from '../security/networkAccess.ts';
 import * as tokenExchange from '../security/authn/oidc/tokenExchange.ts';
 import * as previewOperations from '../components/previewOperations.ts';
@@ -289,6 +291,8 @@ requiredPermissions.set(
 requiredPermissions.set(status.clear.name, new permission(true, [], terms.OPERATIONS_ENUM.CLEAR_STATUS));
 requiredPermissions.set(status.get.name, new permission(true, [], terms.OPERATIONS_ENUM.GET_STATUS));
 requiredPermissions.set(status.set.name, new permission(true, [], terms.OPERATIONS_ENUM.SET_STATUS));
+// No allowlist may grant it: it closes the node's path back to the previous minor.
+requiredPermissions.set(activateFeatures.name, new permission(true, [], null));
 
 //this operation must be available to all users so they can create authentication tokens and login
 requiredPermissions.set(
@@ -437,6 +441,20 @@ requiredPermissions.set(
 requiredPermissions.set(
 	trustPolicyOperations.dropOidcTrust.name,
 	new permission(true, [], terms.OPERATIONS_ENUM.DROP_OIDC_TRUST)
+);
+// Identity providers decide which external tokens become principals and with which role, so they are SU-only
+// for the same reason, and their handlers also enforce super_user.
+requiredPermissions.set(
+	identityProviderOperations.addIdentityProvider.name,
+	new permission(true, [], terms.OPERATIONS_ENUM.ADD_IDENTITY_PROVIDER)
+);
+requiredPermissions.set(
+	identityProviderOperations.listIdentityProviders.name,
+	new permission(true, [], terms.OPERATIONS_ENUM.LIST_IDENTITY_PROVIDERS)
+);
+requiredPermissions.set(
+	identityProviderOperations.dropIdentityProvider.name,
+	new permission(true, [], terms.OPERATIONS_ENUM.DROP_IDENTITY_PROVIDER)
 );
 // An application's PR-preview identity is a role, a user and trust policies, so enabling or disabling it is SU-only,
 // and the handlers ALSO enforce super_user so a role's `operations` allowlist cannot delegate them.

@@ -1,6 +1,7 @@
 import type { Server as NetServer, Socket } from 'node:net';
 import { _assignPackageExport } from '../globals.js';
 import type { Value } from '../resources/analytics/write.ts';
+import type { AnalyticsDeclaration } from '../resources/analytics/declarations.ts';
 import type { Resources } from '../resources/Resources.ts';
 import type { McpQuotaHandler } from '../components/mcp/quota.ts';
 import type { McpServerCardInfo } from '../components/mcp/applicationInfo.ts';
@@ -71,7 +72,12 @@ export interface Server {
 	http?(listener: HttpListener, options?: HttpOptions): void;
 	request?(listener: HttpListener, options?: HttpOptions): void;
 	ws?(
-		listener: (ws: WebSocket, request: Request, requestCompletion: Promise<any>) => any,
+		listener: (
+			ws: WebSocket,
+			request: Request,
+			requestCompletion: Promise<any>,
+			next: (ws: WebSocket, request: Request, requestCompletion: Promise<any>) => any
+		) => any,
 		options?: WebSocketOptions
 	): void;
 	upgrade?(listener: UpgradeListener, options?: UpgradeOptions): void;
@@ -113,6 +119,12 @@ export interface Server {
 	 */
 	setMcpServerCard(card: McpServerCardInfo | undefined): void;
 	recordAnalytics(value: Value, metric: string, path?: string, method?: string, type?: string): void;
+	/**
+	 * Name a metric's label slots, give its unit and describe it, for `/metrics` and `describe_metric`. Throws a
+	 * `TypeError` for an invalid declaration. The first declaration of a metric wins; the main thread logs a warning for
+	 * one it refuses.
+	 */
+	describeAnalytics(metric: string, declaration: AnalyticsDeclaration): void;
 	nodes: Node[];
 	shards: Map<number, string[]>;
 	hostname: string;
@@ -158,7 +170,11 @@ export interface ServerOptions {
 	host?: string;
 }
 interface WebSocketOptions extends ServerOptions {
-	subProtocol: string;
+	/**
+	 * Subprotocols this handler speaks. A handshake on the port answers the first offered token any handler there
+	 * registered, exposed to handlers as `request.webSocketProtocol`; with none registered it answers the first offered token.
+	 */
+	subProtocol?: string | string[];
 }
 export interface UpgradeOptions extends ServerOptions {}
 

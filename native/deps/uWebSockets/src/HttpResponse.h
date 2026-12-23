@@ -59,9 +59,13 @@ private:
         if (us_socket_is_shut_down(SSL, (us_socket_t *) this)) {
             return;
         }
+        if (getHttpContextData()->timedReceive) {
+            settleTimedReceiveDeadline();
+            return;
+        }
         HttpResponseData<SSL> *httpResponseData = getHttpResponseData();
         bool owed;
-        if (!(httpResponseData->state & HttpResponseData<SSL>::HTTP_RESPONSE_PENDING) && Super::isPaused()) {
+        if (!(httpResponseData->state & (HttpResponseData<SSL>::HTTP_RESPONSE_PENDING | HttpResponseData<SSL>::HTTP_READ_HELD)) && Super::isPaused()) {
             /* Only a resume the poll refused leaves a finished exchange unread: the deadline closes it */
             owed = true;
         } else if (httpResponseData->state & HttpResponseData<SSL>::HTTP_DISCARDING) {
@@ -78,16 +82,146 @@ private:
         Super::setReceiveDeadline(owed);
     }
 
-    /* Once the response is complete, read on, for the rest of the body or the next request. A
-     * connection committed to close dispatches nothing more: what still arrives is read and dropped, so
-     * that unread input does not turn the close into a reset */
+    HttpContextData<SSL> *getHttpContextData() {
+        return (HttpContextData<SSL> *) us_socket_context_ext(SSL, us_socket_context(SSL, (us_socket_t *) this));
+    }
+
+    static const uint64_t PROXY_HEADER_TIMEOUT_MS = 10000;
+
+    /* Timed receive deadlines follow facts that the parser's own events record: when the next request's
+     * first byte came (connectionOpened, timedBytesArrived, timedParsed), when the dispatched request's
+     * budget ends (timedHeadersComplete), and when the connection fell idle. settleTimedReceiveDeadline
+     * derives the deadline from them and the exchange's state, whatever path calls it */
+    void timedConnectionOpened() {
+        HttpResponseData<SSL> *httpResponseData = getHttpResponseData();
+        HttpContextData<SSL> *httpContextData = getHttpContextData();
+        uint64_t now = Super::steadyMilliseconds();
+        httpResponseData->nextStart = now;
+        /* A PROXY app bounds the wait for the PROXY header by itself, as Harper's Node server does */
+        if (httpContextData->proxyProtocol) {
+            httpResponseData->proxyDue = now + PROXY_HEADER_TIMEOUT_MS;
+        }
+        settleTimedReceiveDeadline();
+    }
+
+    /* Bytes arrived while no request is under way: they begin the next one */
+    void timedBytesArrived() {
+        HttpResponseData<SSL> *httpResponseData = getHttpResponseData();
+        if (!httpResponseData->nextStart && (httpResponseData->state & HttpResponseData<SSL>::HTTP_BODY_RECEIVED)) {
+            httpResponseData->nextStart = Super::steadyMilliseconds();
+            httpResponseData->idleDue = 0;
+        }
+    }
+
+    /* After a read is parsed: the PROXY header has been decided, or not, and the start of a request the
+     * read did not complete is held */
+    void timedParsed() {
+        HttpResponseData<SSL> *httpResponseData = getHttpResponseData();
+#ifdef UWS_WITH_PROXY
+        if (httpResponseData->proxyDue && httpResponseData->proxyParser.isDecided()) {
+            httpResponseData->proxyDue = 0;
+        }
+#endif
+        if (!httpResponseData->nextStart && (httpResponseData->state & HttpResponseData<SSL>::HTTP_BODY_RECEIVED) &&
+            httpResponseData->holdsRequestBytes()) {
+            httpResponseData->nextStart = Super::steadyMilliseconds();
+            httpResponseData->idleDue = 0;
+        }
+    }
+
+    /* A request's headers are complete and it is dispatched: its whole budget ends requestTimeout after it began */
+    void timedHeadersComplete() {
+        HttpResponseData<SSL> *httpResponseData = getHttpResponseData();
+        HttpContextData<SSL> *httpContextData = getHttpContextData();
+        uint64_t start = httpResponseData->nextStart ? httpResponseData->nextStart : Super::steadyMilliseconds();
+        httpResponseData->bodyDue = httpContextData->requestTimeout ? start + httpContextData->requestTimeout : 0;
+        httpResponseData->nextStart = 0;
+        httpResponseData->idleDue = 0;
+        httpResponseData->proxyDue = 0;
+    }
+
+    void settleTimedReceiveDeadline() {
+        HttpResponseData<SSL> *httpResponseData = getHttpResponseData();
+        HttpContextData<SSL> *httpContextData = getHttpContextData();
+        int state = httpResponseData->state;
+        if (!(state & (HttpResponseData<SSL>::HTTP_RESPONSE_PENDING | HttpResponseData<SSL>::HTTP_READ_HELD)) && Super::isPaused()) {
+            /* Only a resume the poll refused leaves a finished exchange unread: the deadline closes it */
+            Super::setReceiveDeadline(true);
+            return;
+        }
+        uint64_t due = 0;
+        if (state & HttpResponseData<SSL>::HTTP_DISCARDING) {
+            due = 0;
+        } else if (state && !(state & HttpResponseData<SSL>::HTTP_BODY_RECEIVED)) {
+            /* A dispatched request's body is owed, read or not */
+            due = httpResponseData->bodyDue;
+        } else if ((state & (HttpResponseData<SSL>::HTTP_RESPONSE_PENDING | HttpResponseData<SSL>::HTTP_CONNECTION_CLOSE)) ||
+                   httpResponseData->buffer.length() || (Super::isCorked() && Super::getLoopData()->corkOffset)) {
+            /* A reply is owed or still leaving (queued, or corked until the uncork that settles again): a next
+             * request that has begun, and keep-alive, are timed once it has left */
+            httpResponseData->idleDue = 0;
+            due = 0;
+        } else if (httpResponseData->nextStart) {
+            /* The next request has begun: its headers are owed */
+            uint64_t start = httpResponseData->nextStart;
+            for (uint64_t timeout : {httpContextData->headersTimeout, httpContextData->requestTimeout}) {
+                if (timeout && (!due || start + timeout < due)) {
+                    due = start + timeout;
+                }
+            }
+            if (httpResponseData->proxyDue && (!due || httpResponseData->proxyDue < due)) {
+                due = httpResponseData->proxyDue;
+            }
+        } else {
+            /* The exchange is over and its output has left: the connection is idle */
+            if (!httpResponseData->idleDue) {
+                httpResponseData->idleDue = httpContextData->keepAliveTimeout ? Super::steadyMilliseconds() + httpContextData->keepAliveTimeout : UINT64_MAX;
+            }
+            due = httpResponseData->idleDue == UINT64_MAX ? 0 : httpResponseData->idleDue;
+        }
+        if (!due) {
+            if (httpResponseData->receiveDeadline != AsyncSocketData<SSL>::NO_DEADLINE) {
+                Super::setReceiveDeadline(false);
+            }
+        } else if (httpResponseData->receiveDue != due || httpResponseData->receiveDeadline == AsyncSocketData<SSL>::NO_DEADLINE) {
+            Super::setReceiveDue(due);
+        }
+    }
+
+    /* The socket timer woke for a timed receive deadline that has not fallen yet, with no send deadline
+     * due: it is re-armed for the rest */
+    bool rearmEarlyReceiveWake() {
+        AsyncSocketData<SSL> *asyncSocketData = Super::getAsyncSocketData();
+        if (!asyncSocketData->receiveDue) {
+            return false;
+        }
+        if (asyncSocketData->sendDeadline != AsyncSocketData<SSL>::NO_DEADLINE && !Super::sendDeadlineAhead()) {
+            return false;
+        }
+        if (Super::steadyMilliseconds() >= asyncSocketData->receiveDue) {
+            return false;
+        }
+        Super::setReceiveDue(asyncSocketData->receiveDue);
+        return true;
+    }
+
+    /* Once the response is complete, read on, for the rest of the body or the next request, unless the
+     * application paused reading the body, which it resumes as it reads. A connection committed to close
+     * dispatches nothing more: what still arrives is read and dropped, so that unread input does not turn
+     * the close into a reset */
     void responseCompleted() {
         HttpResponseData<SSL> *httpResponseData = getHttpResponseData();
         if (httpResponseData->state & HttpResponseData<SSL>::HTTP_CONNECTION_CLOSE) {
             httpResponseData->state |= HttpResponseData<SSL>::HTTP_DISCARDING;
+            httpResponseData->state &= ~HttpResponseData<SSL>::HTTP_READ_HELD;
         }
-        Super::resume();
-        settleReceiveDeadline(true);
+        if (httpResponseData->deferred.length() && !(httpResponseData->state & HttpResponseData<SSL>::HTTP_DISCARDING)) {
+            /* A request was deferred behind this response: it is parsed next, and reading resumes after it */
+            HttpContext<SSL>::replayDeferred((us_socket_t *) this);
+        } else if (!(httpResponseData->state & HttpResponseData<SSL>::HTTP_READ_HELD)) {
+            Super::resume();
+        }
+        settleReceiveDeadline(!Super::isPaused());
     }
 
     /* Closing at once with input unread would reset the connection and could cost the peer the end of
@@ -318,6 +452,22 @@ private:
     }
 
 public:
+    /* A value the application keeps for this connection: every request on it, and its upgrade request, sees
+     * it. One it replaces, and the last one when the connection closes or upgrades, goes to the app's
+     * onConnectionDataRelease */
+    void *getConnectionData() {
+        return getHttpResponseData()->connectionData;
+    }
+
+    void setConnectionData(void *connectionData) {
+        HttpResponseData<SSL> *httpResponseData = getHttpResponseData();
+        void *previous = httpResponseData->connectionData;
+        httpResponseData->connectionData = connectionData;
+        if (previous && previous != connectionData) {
+            getHttpContextData()->releaseConnectionData(previous);
+        }
+    }
+
 #ifdef UWS_WITH_PROXY
     /* The PROXY protocol header this connection began with, empty if it sent none */
     std::string_view getProxyHeader() {
@@ -413,6 +563,9 @@ public:
         /* Move any backpressure out of HttpResponse */
         BackPressure backpressure(std::move(((AsyncSocketData<SSL> *) getHttpResponseData())->buffer));
 
+        /* The connection's value belongs to its HTTP state, which ends here */
+        setConnectionData(nullptr);
+
         /* Destroy HttpResponseData */
         getHttpResponseData()->~HttpResponseData();
 
@@ -470,12 +623,23 @@ public:
     using Super::getRemotePort;
     using Super::getNativeHandle;
 
+    /* Whether the request's body is still arriving to a data handler, which the application may go on pausing
+     * and resuming after the response completes */
+    bool isReceivingBody() {
+        HttpResponseData<SSL> *httpResponseData = getHttpResponseData();
+        int state = httpResponseData->state;
+        return state && !(state & HttpResponseData<SSL>::HTTP_BODY_RECEIVED) && httpResponseData->inStream;
+    }
+
     /* Throttle reads; queued output keeps draining */
     HttpResponse *pause() {
         if (us_socket_is_closed(SSL, (us_socket_t *) this)) {
             return this;
         }
         Super::pause();
+        if (isReceivingBody()) {
+            getHttpResponseData()->state |= HttpResponseData<SSL>::HTTP_READ_HELD;
+        }
         /* Nothing is owed while we do not read; a send deadline keeps running */
         settleReceiveDeadline(!Super::isPaused());
         return this;
@@ -485,6 +649,7 @@ public:
         if (us_socket_is_closed(SSL, (us_socket_t *) this)) {
             return this;
         }
+        getHttpResponseData()->state &= ~HttpResponseData<SSL>::HTTP_READ_HELD;
         Super::resume();
         /* The rest of the body is owed now, even if the poll refused to resume */
         settleReceiveDeadline(true);
@@ -496,6 +661,18 @@ public:
     HttpResponse *writeContinue() {
         Super::template write<true>("HTTP/1.1 100 Continue\r\n\r\n", 25);
         return this;
+    }
+
+    /* Write a 103 Early Hints response with these header lines, each ending in CRLF, before the status;
+     * returns false once the status has been written */
+    bool writeEarlyHints(std::string_view headerLines) {
+        if (getHttpResponseData()->state & HttpResponseData<SSL>::HTTP_STATUS_CALLED) {
+            return false;
+        }
+        Super::template write<true>("HTTP/1.1 103 Early Hints\r\n", 26);
+        Super::template write<true>(headerLines.data(), (int) headerLines.length());
+        Super::template write<true>("\r\n", 2);
+        return true;
     }
 
     /* Write the HTTP status */

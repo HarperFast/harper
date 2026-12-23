@@ -244,6 +244,7 @@ export const SYSTEM_TABLE_NAMES = {
 	MODEL_OUTCOMES_TABLE_NAME: 'hdb_model_outcomes',
 	MODEL_CALIBRATIONS_TABLE_NAME: 'hdb_model_calibrations',
 	NETWORK_ACCESS_TABLE_NAME: 'hdb_network_access',
+	IDENTITY_PROVIDER_TABLE_NAME: 'hdb_identity_provider',
 } as const;
 
 /** Hash attribute for the system info table */
@@ -377,6 +378,7 @@ export const OPERATIONS_ENUM = {
 	GET_STATUS: 'get_status',
 	SET_STATUS: 'set_status',
 	CLEAR_STATUS: 'clear_status',
+	ACTIVATE_FEATURES: 'activate_features',
 	LIST_DEPLOYMENTS: 'list_deployments',
 	GET_DEPLOYMENT: 'get_deployment',
 	LIST_RELEASES: 'list_releases',
@@ -390,6 +392,9 @@ export const OPERATIONS_ENUM = {
 	ADD_OIDC_TRUST: 'add_oidc_trust',
 	LIST_OIDC_TRUST: 'list_oidc_trust',
 	DROP_OIDC_TRUST: 'drop_oidc_trust',
+	ADD_IDENTITY_PROVIDER: 'add_identity_provider',
+	LIST_IDENTITY_PROVIDERS: 'list_identity_providers',
+	DROP_IDENTITY_PROVIDER: 'drop_identity_provider',
 	EXCHANGE_OIDC_TOKEN: 'exchange_oidc_token',
 	ENABLE_PREVIEWS: 'enable_previews',
 	DISABLE_PREVIEWS: 'disable_previews',
@@ -561,6 +566,12 @@ export const CONFIG_PARAMS = {
 	ANALYTICS_FULL_TEXT_HISTOGRAMS: 'analytics_fullText_histograms',
 	ANALYTICS_FULL_TEXT_SNAPSHOT_BYTES: 'analytics_fullText_snapshotBytes',
 	ANALYTICS_AGGREGATERETENTIONMS: 'analytics_aggregateRetentionMs',
+	ANALYTICS_HISTORY: 'analytics_history',
+	ANALYTICS_HISTORYFINESTPERIOD: 'analytics_historyFinestPeriod',
+	ANALYTICS_HISTORYFINESTRETENTION: 'analytics_historyFinestRetention',
+	ANALYTICS_HISTORYTIERS: 'analytics_historyTiers',
+	ANALYTICS_METRICSHOST: 'analytics_metricsHost',
+	ANALYTICS_METRICSPORT: 'analytics_metricsPort',
 	ANALYTICS_RAWRETENTIONMS: 'analytics_rawRetentionMs',
 	ANALYTICS_REPLICATE: 'analytics_replicate',
 	ANALYTICS_STORAGEINTERVAL: 'analytics_storageInterval',
@@ -645,6 +656,7 @@ export const CONFIG_PARAMS = {
 	HTTP_READREQUESTQUEUELIMIT: 'http_readRequestQueueLimit',
 	HTTP_MAXREQUESTBODYSIZE: 'http_maxRequestBodySize',
 	HTTP_HTTP2: 'http_http2',
+	HTTP_DOMAINSOCKETSERVER: 'http_domainSocketServer',
 	HTTP_LOGGING_LEVEL: 'http_logging_level',
 	HTTP_LOGGING_PATH: 'http_logging_path',
 	HTTP_LOGGING_ROOT: 'http_logging_root',
@@ -920,6 +932,7 @@ export const CONFIG_PARAMS = {
 	MQTT_LOGGING_ROOT: 'mqtt_logging_root',
 	MQTT_LOGGING_STDSTREAMS: 'mqtt_logging_stdStreams',
 	MQTT_LOGGING_TAG: 'mqtt_logging_tag',
+	SUBSCRIPTIONS_MAXQUEUEDEVENTS: 'subscriptions_maxQueuedEvents',
 	COMPONENTSROOT: 'componentsRoot',
 	TLS_CERTIFICATE: 'tls_certificate',
 	TLS_PRIVATEKEY: 'tls_privateKey',
@@ -945,6 +958,13 @@ export const STUDIO_CONFIG_PARAMS = {
 	NAVIGATION: 'studio_navigation',
 	LANDING: 'studio_landing',
 } as const;
+
+/**
+ * The root config key naming the `major.minor` a node must stay able to roll back to
+ * (upgrade/featureActivation.ts). Kept out of CONFIG_PARAMS: a bare env var or CLI arg is applied after stores can
+ * open, and the argument parser reads `5.10` as the number 5.1.
+ */
+export const ROLLBACK_VERSION_CONFIG_KEY = 'rollbackVersion';
 
 // storage.restorePull's durations, in ms; the config validator holds a configured value to these bounds
 export const RESTORE_PULL_TIMEOUTS = {
