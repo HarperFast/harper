@@ -2471,9 +2471,9 @@ export function markSourceBlobUnavailable(error: Error, escalation?: BlobGapEsca
 /**
  * Whether a never-received blob (`BLOB_NEVER_RECEIVED_FRAME`) is skipped, or held as the 503 it is.
  * Skipped only for a base-copy row whose origin another route is known to deliver to this node: the
- * origin is in the connection's exclusion set and this connection does not itself carry it. A route that
- * may be the only one carrying the origin holds, this node's own rows included, and the escalation
- * budget bounds it.
+ * origin is in the connection's exclusion set, this connection does not itself carry it, and the direct
+ * route has no `start_time` cutoff, below which it never delivers a row. A route that may be the only one
+ * carrying the origin holds, this node's own rows included, and the escalation budget bounds it.
  */
 export function skipsNeverReceivedBlob(route: {
 	copyFrame: boolean;
@@ -2482,8 +2482,9 @@ export function skipsNeverReceivedBlob(route: {
 	peer: string | undefined;
 	subscribedHere: boolean;
 	directOrigins: readonly string[];
+	originHasCutoff: boolean;
 }): boolean {
-	if (!route.copyFrame || !route.origin || route.subscribedHere) return false;
+	if (!route.copyFrame || !route.origin || route.subscribedHere || route.originHasCutoff) return false;
 	if (route.origin === route.thisNode || route.origin === route.peer) return false;
 	return route.directOrigins.includes(route.origin);
 }
@@ -13656,6 +13657,7 @@ export function replicateOverWS(
 				let receivedBlobs: any[] | undefined;
 				// Set once the decode is done, for a blob save of this copy row that fails later.
 				let copyRow: { oneBlob: boolean } | undefined;
+				let fileBlobsReceived = 0;
 				// Dangling-blob repair pairing (#699): computed only for blob-carrying records in the windows
 				// where identity-tie duplicates occur — every copy frame and a resume's leading-duplicate tail —
 				// so live replication never pays the existing-entry read. A tie's re-delivered bytes stream
@@ -13751,6 +13753,7 @@ export function replicateOverWS(
 						auditStore?.rootStore,
 						(blob) => {
 							const repairTarget = repairTargets?.[repairIndex++];
+							fileBlobsReceived++;
 							let localBlob;
 							try {
 								localBlob = receiveBlobs(
@@ -13774,7 +13777,8 @@ export function replicateOverWS(
 							return localBlob;
 						}
 					);
-					if (copyRow) copyRow.oneBlob = hasOneBlob(event?.value);
+					// the received count sees a blob inside a Map, which the walk does not
+					if (copyRow) copyRow.oneBlob = fileBlobsReceived === 1 && hasOneBlob(event?.value);
 				} catch (error) {
 					// tableDecoder is guaranteed set here (the unknown-tableId case returns above), so the derefs
 					// below are safe without optional chaining. Every failure is counted; classifyReplicationDecodeError
@@ -14878,13 +14882,18 @@ export function replicateOverWS(
 	function neverReceivedBlobIsSkipped(copyFrame: boolean, originId: number | undefined): boolean {
 		if (!copyFrame || originId === undefined) return false;
 		try {
+			const origin = getNodeNameForId(auditStore, originId, true);
+			// the system database ignores the cutoff, as the subscription does
+			const originRow: any =
+				origin && databaseName !== 'system' ? getHDBNodeTable().primaryStore.getSync(origin) : undefined;
 			return skipsNeverReceivedBlob({
 				copyFrame,
-				origin: getNodeNameForId(auditStore, originId, true),
+				origin,
 				thisNode: getThisNodeName(),
 				peer: remoteNodeName,
 				subscribedHere: receivingDataFromNodeIds.includes(originId),
 				directOrigins: options.connection?.exclusionOrigins ?? [],
+				originHasCutoff: (originRow?.startTime ?? originRow?.start_time) != null,
 			});
 		} catch (error) {
 			logger.debug?.('Could not resolve the route of a never-received blob', error);
@@ -14989,7 +14998,7 @@ export function replicateOverWS(
 							const key = repairInFlightKey;
 							repairInFlightKey = undefined;
 							try {
-								unregisterBlobReceiveInFlight(key, auditStore?.rootStore);
+								unregisterBlobReceiveInFlight(key, repairInFlightStore);
 							} catch (error) {
 								logger.warn?.(`Could not release the repair registration for blob ${blobId}`, error);
 							}

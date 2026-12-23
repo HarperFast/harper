@@ -118,7 +118,7 @@ async function stampedPlaceholder(node) {
 	equal(count(log, /\[blob-pending-source\] stamped /g), 1, 'expected exactly one stamped blob');
 }
 
-async function addNode(node, source) {
+async function addNode(node, source, options) {
 	const tokenResp = await sendOperation(source, {
 		operation: 'create_authentication_tokens',
 		authorization: source.admin,
@@ -128,6 +128,7 @@ async function addNode(node, source) {
 		rejectUnauthorized: false,
 		hostname: source.hostname,
 		authorization: 'Bearer ' + tokenResp.operation_token,
+		...options,
 	});
 }
 
@@ -175,8 +176,9 @@ async function copyIsNoLongerHeld(node) {
 	return log;
 }
 
-// Seeds O, lets S receive it and stamp one blob, takes O down, then has B copy from S.
-async function copyFromRelayWithOriginDown(ctx, seedEndpoint) {
+// Seeds O, lets S receive it and stamp one blob, takes O down, then has B copy from S. With `cutoff`, B first
+// joins O from a start_time after the seed, so that route never delivers the seeded rows.
+async function copyFromRelayWithOriginDown(ctx, { seedEndpoint, cutoff } = {}) {
 	const [O, S, B] = ctx.nodes;
 	const ids = Array.from({ length: SEED_RECORDS }, (_, id) => id);
 	await seed(O, ids, seedEndpoint);
@@ -185,6 +187,7 @@ async function copyFromRelayWithOriginDown(ctx, seedEndpoint) {
 	await addNode(S, O);
 	await holdsRecords(S, SEED_RECORDS);
 	await stampedPlaceholder(S);
+	if (cutoff) await addNode(B, O, { start_time: new Date().toISOString() });
 
 	// Nothing can now complete S's placeholder, and no node B can reach holds the blob.
 	await teardownHarper({ harper: O });
@@ -224,24 +227,25 @@ suite("A relay's PENDING placeholder does not hold a base copy (#5527)", { timeo
 	});
 });
 
-suite(
-	"A relay's placeholder for a two-blob record is held, then recorded as a hole (#5527)",
-	{ timeout: 300000 },
-	(ctx) => {
+for (const [heldCase, copyOptions] of [
+	['for a two-blob record', { seedEndpoint: 'SeedTwoBlobAuthLocation' }],
+	["for a row below the origin route's start_time", { cutoff: true }],
+]) {
+	suite(`A relay's placeholder ${heldCase} is held, then recorded as a hole (#5527)`, { timeout: 300000 }, (ctx) => {
 		// Cycles only, so the count asserted below is exact.
 		before(relayCluster(ctx, { blobGapEscalationCycles: ESCALATION_CYCLES, blobGapEscalationMs: 0 }));
 
 		after(teardown(ctx));
 
 		test('the copy holds the blob for the budget, records the hole, and then finalizes', async () => {
-			const { O, S, B } = await copyFromRelayWithOriginDown(ctx, 'SeedTwoBlobAuthLocation');
+			const { O, S, B } = await copyFromRelayWithOriginDown(ctx, copyOptions);
 
 			const escalation = await waitForCondition(
 				async () =>
 					(await readLog(B)).match(
 						/stayed transiently unavailable at source .*blob-gap escalation budget exhausted after (\d+) reconnect cycle/
 					) ?? false,
-				{ timeoutMs: 180000, description: 'B to spend the budget on the two-blob record (a skip would never get here)' }
+				{ timeoutMs: 180000, description: 'B to spend the budget on the held record (a skip would never get here)' }
 			);
 			equal(Number(escalation[1]), ESCALATION_CYCLES, `escalated after ${escalation[1]} cycles`);
 			const bLog = await readLog(B);
@@ -265,8 +269,8 @@ suite(
 			await holdsRecords(B, SEED_RECORDS + 1);
 			await copyIsNoLongerHeld(B);
 		});
-	}
-);
+	});
+}
 
 suite("A PENDING placeholder on the record's origin is held, within the budget (#5527)", { timeout: 300000 }, (ctx) => {
 	before(async () => {
