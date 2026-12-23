@@ -2812,10 +2812,12 @@ export function repairExpectation(
 	nameToId: Record<string, number> | undefined,
 	ownNodeId = 0
 ): { version?: number; originNode?: string } {
-	// this node's own writes carry id 0, or its stored non-zero id (#5204)
-	if (!entry.nodeId || entry.nodeId === ownNodeId) return { version: entry.version, originNode: thisNodeName };
+	// this node's own writes carry its stored own id (#5204); on a clone, 0 is the source's and is named
+	// through the mapping like any other id, as the donor names it
+	const nodeId = entry.nodeId ?? 0;
+	if (nodeId === ownNodeId) return { version: entry.version, originNode: thisNodeName };
 	for (const [name, id] of Object.entries(nameToId ?? {}))
-		if (id === entry.nodeId) return { version: entry.version, originNode: name };
+		if (id === nodeId) return { version: entry.version, originNode: name };
 	return { version: entry.version };
 }
 
@@ -2828,16 +2830,22 @@ export function repairOriginNameable(table: any, entry: { version?: number; node
 	let ownNodeId = 0;
 	try {
 		nameToId = exportIdMapping(table.auditStore);
-		if (table.auditStore) ownNodeId = getThisNodeId(table.auditStore);
 	} catch {
 		nameToId = undefined;
+	}
+	try {
+		if (table.auditStore) ownNodeId = getThisNodeId(table.auditStore);
+	} catch {
+		ownNodeId = 0;
 	}
 	return repairExpectation(entry, getThisNodeName(), nameToId, ownNodeId).originNode !== undefined;
 }
 
 /**
- * Whether a repair may publish into its target. A delivery that joined the transfer committed a record that
- * references the target, so the file is needed whatever happened to the record the repair was asked for.
+ * Whether a repair may publish into its target. A delivery that joined the transfer is applying a record that
+ * references the target, so the file is needed whatever happened to the record the repair was asked for. The
+ * flag is set as the delivery decodes, before it commits: a delivery that then fails leaves the file to the
+ * orphan sweep.
  */
 export function repairPublishAllowed(
 	streams: Array<{ joinedByDelivery?: boolean }>,
@@ -2869,10 +2877,9 @@ export function blobRepairTie(
 	if (typeof answer.version !== 'number' || answer.version !== stored.version) return false;
 	if (typeof answer.originNode !== 'string' || answer.originNode === '') return false;
 	const storedNodeId = stored.nodeId ?? 0;
-	if (storedNodeId === 0 || storedNodeId === naming.ownNodeId)
+	if (storedNodeId === (naming.ownNodeId ?? 0))
 		return naming.thisNodeName !== undefined && answer.originNode === naming.thisNodeName;
-	const localId = naming.localIdOf(answer.originNode);
-	return typeof localId === 'number' && localId > 0 && localId === storedNodeId;
+	return naming.localIdOf(answer.originNode) === storedNodeId;
 }
 
 const COPY_FRAME_NOT_TIED = Object.freeze({ tie: false, repairTargets: null });

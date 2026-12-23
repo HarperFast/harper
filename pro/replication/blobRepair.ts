@@ -299,7 +299,9 @@ async function backfillAttempt(request: BlobBackfillRequest): Promise<BlobBackfi
 	const donors = getRepairConnectionsForDB(request.database).filter(
 		(connection) => request.sourceNode === undefined || connection.nodeName !== request.sourceNode
 	);
-	if (!donors.some((connection) => connection.isConnected !== false)) return 'retry';
+	if (!donors.length) return 'retry';
+	// a donor link that is reconnecting is waited for, as a peer's fetch is: a restart outlasts the retries
+	if (!donors.some((connection) => connection.isConnected !== false)) return 'busy';
 	const outcome = await runExclusiveBackfill(table.primaryStore?.rootStore ?? table.primaryStore, request, () =>
 		repairRecordBlobs(table, request.id, donors, { version: request.version })
 	);
@@ -366,7 +368,7 @@ export function blobGapRelayMessage(gap: BlobBackfillRequest, queuedHere: boolea
 	return queuedHere ? { type: 'blob-backfill', origin: ownThreadId, ...gap } : { type: 'blob-backfill', ...gap };
 }
 
-/** Observe the gaps this worker announces (metrics, tests). Returns the function that stops observing. */
+/** Observe the gaps this worker announces (tests). Returns the function that stops observing. */
 export function onBlobGapAnnounced(listener: (gap: BlobBackfillRequest) => void): () => void {
 	gapListeners.add(listener);
 	return () => gapListeners.delete(listener);
@@ -386,7 +388,8 @@ export function announceBlobGap(gap: BlobBackfillRequest): void {
 		}
 	}
 	try {
-		// a worker linked only to the source leaves the gap to the workers the relay reaches
+		// a worker with no donor link queues nothing here: the relay brings the gap back to it with every other
+		// worker holding a link of the database, in case its donor link is placed but not yet created
 		const admitted = hasDonorLink(gap) ? scheduleBlobBackfill(gap) : undefined;
 		if (admitted === 'duplicate' || admitted === 'cooling') return;
 		const message = blobGapRelayMessage(gap, admitted !== undefined);

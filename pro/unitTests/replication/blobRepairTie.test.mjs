@@ -49,7 +49,13 @@ describe('blobRepairTie (harper#2134)', () => {
 		const own = { ...naming, thisNodeName: 'me', ownNodeId: 7 };
 		assert.strictEqual(blobRepairTie({ version: 5, originNode: 'me' }, { version: 5, nodeId: 7 }, own), true);
 		assert.strictEqual(blobRepairTie({ version: 5, originNode: 'other' }, { version: 5, nodeId: 7 }, own), false);
-		assert.strictEqual(blobRepairTie({ version: 5, originNode: 'me' }, { version: 5, nodeId: 0 }, own), true);
+	});
+
+	it("on a clone, id 0 is the source's: a row copied from it ties with an answer naming the source, not this node", () => {
+		const clone = { thisNodeName: 'me', ownNodeId: 7, localIdOf: (name) => ({ leader: 0, me: 7 })[name] };
+		assert.strictEqual(blobRepairTie({ version: 5, originNode: 'leader' }, { version: 5, nodeId: 0 }, clone), true);
+		assert.strictEqual(blobRepairTie({ version: 5, originNode: 'me' }, { version: 5, nodeId: 0 }, clone), false);
+		assert.strictEqual(blobRepairTie({ version: 5, originNode: 'other' }, { version: 5, nodeId: 0 }, clone), false);
 	});
 
 	it('refuses with no answer or no stored row', () => {

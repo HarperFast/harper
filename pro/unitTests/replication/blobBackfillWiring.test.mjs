@@ -177,6 +177,12 @@ describe('a repair request names the copy it can use, so a donor holding another
 			version: 5,
 			originNode: 'me',
 		});
+		// on a clone, 0 is the source's id: it is named through the mapping, as the donor names it
+		assert.deepStrictEqual(repairExpectation({ version: 5, nodeId: 0 }, 'me', { leader: 0, me: 7 }, 7), {
+			version: 5,
+			originNode: 'leader',
+		});
+		assert.deepStrictEqual(repairExpectation({ version: 5, nodeId: 0 }, 'me', { me: 7 }, 7), { version: 5 });
 	});
 
 	it('a donor serves the bytes only for the named version and origin; a request naming nothing is served as before', () => {
