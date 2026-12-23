@@ -257,10 +257,18 @@ function clearLoaderReports(appName: string, retrying = false): void {
 	coveredToReload.delete(appName);
 	const reports = loaderReports.get(appName);
 	loaderReports.delete(appName);
+	// A retry queued again before its reload ends finds its reports already cleared; what the first one saw stands.
+	const pending = ownedThroughRetry.get(appName);
 	const owned = new Map<string, OwnedFailure>();
 	for (const [key, owners] of loadFailureOwners) {
 		if (owners.has(appName))
-			owned.set(key, { reported: reports?.has(key) ?? false, revision: statusForComponent(key).get()?.lastChecked });
+			owned.set(
+				key,
+				pending?.get(key) ?? {
+					reported: reports?.has(key) ?? false,
+					revision: statusForComponent(key).get()?.lastChecked,
+				}
+			);
 	}
 	const covered = new Map<string, { owner: string; recorded: Date }>();
 	for (const [key, recorded] of reports ?? []) {

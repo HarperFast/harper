@@ -708,6 +708,27 @@ describe('application status across directory scans', function () {
 		assert.equal(registry.getStatus('status-newer.eu')?.message, 'reported during the retry');
 	});
 
+	it('keeps a newer report on a key it owned when a release queues its retry again before its reload', async () => {
+		const shop = await application('status-twice', 'b:\n  package: b\n');
+		await nestedPackage(shop, 'b', 'branchedDatabases: [data]\n');
+		const middle = await application('status-twice.b', 'c:\n  package: c\n');
+		await nestedPackage(middle, 'c', 'branchedDatabases: [data]\n');
+		await application('status-twice.b.c', 'statusLoadsProbe: {}\n');
+		await scan();
+		assert.equal(registry.getStatus('status-twice.b.c')?.loadFailed, true, 'precondition');
+		statusForComponent('status-twice.b.c').warning('reported after the failure');
+
+		// healing `status-twice` releases `status-twice.b` after the pre-load retry, and its deferred reload retries it again
+		await fs.writeFile(path.join(shop, 'config.yaml'), '');
+		await fs.writeFile(path.join(middle, 'config.yaml'), '');
+		componentLoader.trackBootOutcomes(['status-twice.b']);
+		await scan(new Map([['status-twice.b', new ComponentPreparationLockTimeoutError('preparation in progress')]]));
+		await waitFor(() => componentLoader.bootVerdictOf('status-twice.b').outcome !== 'pending', 5000);
+
+		assert.equal(registry.getStatus('status-twice.b.c')?.message, 'reported after the failure');
+		assert.notEqual(registry.getStatus('status-twice.b.c')?.loadFailed, true);
+	});
+
 	it('keeps the failure over an application no longer isolated while the application failing over it keeps failing', async () => {
 		lifecycle.dedicatedWorkerFailed('status-still.eu', new Error('dedicated worker did not start'), 'failed to load');
 		const shop = await application('status-still', 'eu:\n  package: eu\n');
