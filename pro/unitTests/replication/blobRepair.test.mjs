@@ -8,7 +8,12 @@ function fakeTable(entry) {
 	return { tableName: 'Thing', primaryStore: { getEntry: () => entry } };
 }
 
-function fakeDeps({ healthy = false, multi = false, isComplete = async () => false } = {}) {
+function fakeDeps({
+	healthy = false,
+	multi = false,
+	isComplete = async () => false,
+	originNameable = () => true,
+} = {}) {
 	return {
 		collectTargets: async (_decoder, _id, _version, _nodeId, _damaged, declines) => {
 			if (healthy) {
@@ -23,6 +28,7 @@ function fakeDeps({ healthy = false, multi = false, isComplete = async () => fal
 		},
 		blobDamaged: async () => true,
 		isComplete,
+		originNameable,
 	};
 }
 
@@ -45,6 +51,18 @@ describe('repairRecordBlobs (harper#2134)', () => {
 		const deps = fakeDeps();
 		assert.strictEqual(await repairRecordBlobs(fakeTable(undefined), 1, [peer], { version: 5, deps }), 'no-entry');
 		assert.strictEqual(await repairRecordBlobs(fakeTable({ version: 4 }), 1, [peer], { version: 5, deps }), 'stale');
+		assert.strictEqual(peer.calls.length, 0);
+	});
+
+	it('is unrepairable without asking any donor when the stored row names an origin this node cannot name', async () => {
+		const peer = donor('B', () => ({ repairSettled: Promise.resolve() }));
+		assert.strictEqual(
+			await repairRecordBlobs(fakeTable({ version: 5, nodeId: 9, value: {} }), 1, [peer], {
+				version: 5,
+				deps: fakeDeps({ isComplete: async () => true, originNameable: () => false }),
+			}),
+			'unrepairable'
+		);
 		assert.strictEqual(peer.calls.length, 0);
 	});
 

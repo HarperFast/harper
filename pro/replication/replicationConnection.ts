@@ -2820,6 +2820,21 @@ export function repairExpectation(
 }
 
 /**
+ * Whether this node can name the stored row's origin. A row it cannot name never ties with a donor's answer
+ * (blobRepairTie resolves the same mapping), so asking would only stream bytes to discard.
+ */
+export function repairOriginNameable(table: any, entry: { version?: number; nodeId?: number }): boolean {
+	let nameToId: Record<string, number> | undefined;
+	try {
+		nameToId = exportIdMapping(table.auditStore);
+	} catch {
+		nameToId = undefined;
+	}
+	const ownNodeId = table.auditStore ? getThisNodeId(table.auditStore) : 0;
+	return repairExpectation(entry, getThisNodeName(), nameToId, ownNodeId).originNode !== undefined;
+}
+
+/**
  * Whether a repair may publish into its target. A delivery that joined the transfer committed a record that
  * references the target, so the file is needed whatever happened to the record the repair was asked for.
  */

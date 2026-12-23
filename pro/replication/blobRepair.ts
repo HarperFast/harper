@@ -7,7 +7,7 @@ import {
 	BlobRepairSupersededError,
 } from '../../resources/blob.ts';
 import { getRepairConnectionsForDB, hasRepairLinkForDB } from './replicator.ts';
-import { collectBlobRepairTargets } from './replicationConnection.ts';
+import { collectBlobRepairTargets, repairOriginNameable } from './replicationConnection.ts';
 import { databases } from '../../resources/databases.ts';
 import { server } from '../../server/Server.ts';
 import harperLogger from '../../utility/logging/harper_logger.js';
@@ -86,6 +86,7 @@ interface RepairRecordBlobsDeps {
 	collectTargets: typeof collectBlobRepairTargets;
 	blobDamaged: typeof blobFileMissingOrIncompleteAsync;
 	isComplete: typeof isBlobComplete;
+	originNameable: typeof repairOriginNameable;
 }
 
 function withTimeout<T>(promise: Promise<T>, timeoutMs: number, what: string): Promise<T> {
@@ -134,6 +135,7 @@ export async function repairRecordBlobs(
 		collectTargets: collectBlobRepairTargets,
 		blobDamaged: blobFileMissingOrIncompleteAsync,
 		isComplete: isBlobComplete,
+		originNameable: repairOriginNameable,
 		...options.deps,
 	};
 	let entry = deps.readEntry(table, recordId);
@@ -153,6 +155,7 @@ export async function repairRecordBlobs(
 		entry
 	);
 	if (!targets) return declines.healthy ? 'healthy' : 'not-in-place';
+	if (!deps.originNameable(table, entry)) return 'unrepairable';
 	const target = targets[0];
 	const timeoutMs = options.timeoutMs ?? REPAIR_FETCH_TIMEOUT_MS;
 	let asked = 0;
@@ -314,13 +317,20 @@ async function backfillAttempt(request: BlobBackfillRequest): Promise<BlobBackfi
 }
 
 const dropWarnThrottle = createThrottleState();
+const settleWarnThrottle = createThrottleState();
 const backfillQueue = createBlobBackfillQueue({
 	attempt: backfillAttempt,
 	onSettled(request, outcome, attempts) {
 		if (outcome === 'repaired' || outcome === 'healthy' || outcome === 'superseded') return;
-		logger.debug?.(
-			`Blob backfill for record ${String(request.id)} in ${request.database}.${request.table} ended ${outcome} after ${attempts} attempt(s)`
-		);
+		const message = `Blob backfill for record ${String(request.id)} in ${request.database}.${request.table} ended ${outcome} after ${attempts} attempt(s)`;
+		// every worker holding a link of the database queues a relayed gap; only one with a donor link could heal it
+		if (!hasDonorLink(request)) return logger.debug?.(message);
+		const { emit, suppressedCount } = decideThrottledWarn(settleWarnThrottle, Date.now());
+		if (emit)
+			logger.warn?.(
+				`${message}; its blob stays missing until repair_blob_data runs for ${request.database}` +
+					(suppressedCount ? ` (${suppressedCount} more unhealed since the last warning)` : '')
+			);
 	},
 	onDropped(request, pending) {
 		const { emit, suppressedCount } = decideThrottledWarn(dropWarnThrottle, Date.now());
@@ -341,6 +351,20 @@ function hasDonorLink(gap: BlobBackfillRequest): boolean {
 }
 
 const gapListeners = new Set<(gap: BlobBackfillRequest) => void>();
+let mainThreadRelay: ((message: any) => void) | undefined;
+
+/** The main thread's relay, for a gap a link on the main thread detects (it has no parentPort to post to). */
+export function setMainThreadBlobGapRelay(relay: (message: any) => void): void {
+	mainThreadRelay = relay;
+}
+
+/**
+ * The relay message for a gap. Only a thread that queued the gap names itself as origin: the relay drops the
+ * echo to its origin, so a thread that queued nothing still receives the gap once a donor link lands on it.
+ */
+export function blobGapRelayMessage(gap: BlobBackfillRequest, queuedHere: boolean, ownThreadId = threadId) {
+	return queuedHere ? { type: 'blob-backfill', origin: ownThreadId, ...gap } : { type: 'blob-backfill', ...gap };
+}
 
 /** Observe the gaps this worker announces (metrics, tests). Returns the function that stops observing. */
 export function onBlobGapAnnounced(listener: (gap: BlobBackfillRequest) => void): () => void {
@@ -363,9 +387,11 @@ export function announceBlobGap(gap: BlobBackfillRequest): void {
 	}
 	try {
 		// a worker linked only to the source leaves the gap to the workers the relay reaches
-		const admitted = hasDonorLink(gap) ? scheduleBlobBackfill(gap) : 'relayed';
-		if (admitted !== 'duplicate' && admitted !== 'cooling')
-			parentPort?.postMessage({ type: 'blob-backfill', origin: threadId, ...gap });
+		const admitted = hasDonorLink(gap) ? scheduleBlobBackfill(gap) : undefined;
+		if (admitted === 'duplicate' || admitted === 'cooling') return;
+		const message = blobGapRelayMessage(gap, admitted !== undefined);
+		if (parentPort) parentPort.postMessage(message);
+		else mainThreadRelay?.(message);
 	} catch (error) {
 		logger.warn?.(
 			`Could not queue a blob backfill for record ${String(gap.id)} in ${gap.database}.${gap.table}`,

@@ -169,7 +169,7 @@ async function addNode(node, leader) {
 async function connectedPeers(node, signal) {
 	const status = await sendOperation(node, { operation: 'cluster_status' }, { signal }).catch(() => undefined);
 	return (status?.connections ?? [])
-		.filter((c) => (c.database_sockets ?? []).every((s) => s.connected))
+		.filter((c) => c.database_sockets?.length > 0 && c.database_sockets.every((s) => s.connected))
 		.map((c) => c.url ?? c.name ?? '?');
 }
 

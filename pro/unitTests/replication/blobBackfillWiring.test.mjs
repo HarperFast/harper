@@ -1,6 +1,7 @@
 import assert from 'node:assert';
 import { createFrameGapGate, runExclusiveBackfill } from '#src/pro/replication/blobBackfill';
 import { relayBlobBackfill } from '#src/pro/replication/subscriptionManager';
+import { blobGapRelayMessage } from '#src/pro/replication/blobRepair';
 import {
 	repairExpectation,
 	repairExpectationMet,
@@ -128,6 +129,20 @@ describe('relayBlobBackfill: the main thread hands a gap to every worker holding
 			{ links, schedule: (m) => scheduled.push(m.id), ownThreadId: 0 }
 		);
 		assert.deepStrictEqual(scheduled, ['from-worker']);
+	});
+
+	it('names the announcing thread as origin only when it queued the gap, so a thread that did not still gets the relay', () => {
+		assert.deepStrictEqual(blobGapRelayMessage(gap('q'), true, 4), { type: 'blob-backfill', origin: 4, ...gap('q') });
+		const unqueued = blobGapRelayMessage(gap('u'), false, 4);
+		assert.strictEqual('origin' in unqueued, false);
+		const inbox = [];
+		const links = new Map([['wss://b', new Map([['data', { worker: worker('w4', inbox) }]])]]);
+		relayBlobBackfill(unqueued, { links, schedule: () => {}, ownThreadId: 0 });
+		assert.deepStrictEqual(
+			inbox.map(([name]) => name),
+			['w4'],
+			'the announcing worker, whose donor link was placed but not yet created, receives its own gap'
+		);
 	});
 
 	it('keeps relaying to the other workers when one post throws', () => {

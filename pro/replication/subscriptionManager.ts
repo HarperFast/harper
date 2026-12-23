@@ -17,7 +17,7 @@ import {
 	lastingRecycleRefusal,
 	workers,
 } from '../../server/threads/manageThreads.js';
-import { scheduleBlobBackfill } from './blobRepair.ts';
+import { scheduleBlobBackfill, setMainThreadBlobGapRelay } from './blobRepair.ts';
 import { collectRecordLockStatus } from './recordLockTransport.ts';
 import {
 	isReplicationWorker,
@@ -2985,6 +2985,7 @@ export async function startOnMainThread(options) {
 	onMessageByType('connected-to-node', connectedToNode);
 	onMessageByType('request-cluster-status', requestClusterStatus);
 	onMessageByType('blob-backfill', (message) => relayBlobBackfill(message));
+	setMainThreadBlobGapRelay(relayBlobBackfill);
 }
 
 /**
