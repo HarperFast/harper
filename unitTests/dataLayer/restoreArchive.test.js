@@ -747,35 +747,38 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 					restoredFrom: 'upload',
 				});
 
-			const bounded = { timeoutMs: 60000 };
-			const whole = await stage();
-			await runRestoreChild('prove-staged', { stagingDir: whole.stagingDir, databaseName: fixture.name }, bounded);
-			const proven = readStagedRecord(whole.stagingDir);
-			assert.strictEqual(proven.state, 'proven');
-			assert.ok(proven.evidence.stores_read.includes('leftover_family'), JSON.stringify(proven.evidence.stores_read));
-			assert.ok(proven.evidence.stores_read.includes('Items/label'), 'and the index store');
-			for (const area of stagingLeft(fixture.name)) rmSync(area, { recursive: true, force: true });
+			try {
+				const bounded = { timeoutMs: 60000 };
+				const whole = await stage();
+				await runRestoreChild('prove-staged', { stagingDir: whole.stagingDir, databaseName: fixture.name }, bounded);
+				const proven = readStagedRecord(whole.stagingDir);
+				assert.strictEqual(proven.state, 'proven');
+				assert.ok(proven.evidence.stores_read.includes('leftover_family'), JSON.stringify(proven.evidence.stores_read));
+				assert.ok(proven.evidence.stores_read.includes('Items/label'), 'and the index store');
+				for (const area of stagingLeft(fixture.name)) rmSync(area, { recursive: true, force: true });
 
-			const damaged = await stage();
-			const { engine } = partsOf(damaged.stagingDir);
-			const familyTables = filesUnder(engine.staged, (path) => path.endsWith('.sst')).filter((path) =>
-				readFileSync(path).includes('leftover_family')
-			);
-			assert.ok(familyTables.length > 0, 'precondition: the family is in table files of its own');
-			for (const path of familyTables) {
-				const contents = readFileSync(path);
-				contents[8] ^= 0xff;
-				writeFileSync(path, contents);
+				const damaged = await stage();
+				const { engine } = partsOf(damaged.stagingDir);
+				const familyTables = filesUnder(engine.staged, (path) => path.endsWith('.sst')).filter((path) =>
+					readFileSync(path).includes('leftover_family')
+				);
+				assert.ok(familyTables.length > 0, 'precondition: the family is in table files of its own');
+				for (const path of familyTables) {
+					const contents = readFileSync(path);
+					contents[8] ^= 0xff;
+					writeFileSync(path, contents);
+				}
+				await assert.rejects(
+					runRestoreChild('prove-staged', { stagingDir: damaged.stagingDir, databaseName: fixture.name }, bounded),
+					// RocksDB itself may meet the damaged block first, when the proof's stamp flushes on close
+					/could not read its store 'leftover_family'|block checksum mismatch/
+				);
+				const slot = tryFileLock(restoreChildSlotLockPath());
+				if (slot) fileLockRelease(slot);
+				assert.ok(slot, 'the failed proof left no child holding the instance slot');
+			} finally {
+				for (const area of stagingLeft(fixture.name)) rmSync(area, { recursive: true, force: true });
 			}
-			await assert.rejects(
-				runRestoreChild('prove-staged', { stagingDir: damaged.stagingDir, databaseName: fixture.name }, bounded),
-				// RocksDB itself may meet the damaged block first, when the proof's stamp flushes on close
-				/could not read its store 'leftover_family'|block checksum mismatch/
-			);
-			const slot = tryFileLock(restoreChildSlotLockPath());
-			if (slot) fileLockRelease(slot);
-			assert.ok(slot, 'the failed proof left no child holding the instance slot');
-			for (const area of stagingLeft(fixture.name)) rmSync(area, { recursive: true, force: true });
 		});
 
 		it('proves the staged blobs, never the live blob roots', async function () {
