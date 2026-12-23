@@ -703,7 +703,7 @@ interface SessionState {
 function updateSession(this: SessionState, updatedSession) {
 	// signing a user into a session that held no one or someone else starts a fresh one and ends the old row, so no other
 	// copy of its cookie (an earlier user's of the same name included) is signed in by this write; not where no cookie
-	// can reach the client (a WebSocket, or a write after the response), which would only sign it out
+	// can reach the client (a WebSocket, or no response object left), which would only sign it out
 	let rotatedFrom: Pick<SessionState, 'sessionId' | 'storedSession' | 'providerExpiresAt'> | undefined;
 	if (
 		this.sessionId &&
@@ -840,8 +840,12 @@ function updateSession(this: SessionState, updatedSession) {
 			return result;
 		},
 		(error) => {
-			// nothing was stored or ended, so the request keeps the session it had, unless a later write moved it on
-			if (rotatedFrom && mintsId && this.sessionId === updatedSession.id) Object.assign(this, rotatedFrom);
+			// nothing was stored or ended and no cookie was sent, so the id this write minted names nothing: the request keeps
+			// the session it had, unless a later write moved it on
+			if (mintsId && publishAfterWrite && this.sessionId === updatedSession.id) {
+				if (rotatedFrom) Object.assign(this, rotatedFrom);
+				else this.sessionId = undefined;
+			}
 			throw error;
 		}
 	);
@@ -891,7 +895,7 @@ function storedSignInTime(session): number | undefined {
 	return typeof session.getUpdatedTime === 'function' ? validTime(session.getUpdatedTime()) : undefined;
 }
 
-/** Whether a fresh session cookie can still reach the client: not on a WebSocket, nor once the response is gone. */
+/** Whether a fresh session cookie can still reach the client: not on a WebSocket, nor with no response object left. */
 function canSendCookie(state: SessionState): boolean {
 	return !state.request.isWebSocket && Boolean(state.responseHeaders || state.response?.headers?.set);
 }
@@ -953,8 +957,7 @@ async function loginWithSession(this: SessionState, username: string, password?:
 		this.sessionId !== undefined &&
 		previousRow?.user != null &&
 		previousRow.user === (user?.getId?.() ?? user?.username) &&
-		signedInBeforeUser(previousRow, user) &&
-		canSendCookie(this);
+		signedInBeforeUser(previousRow, user);
 	if (leavesEarlierRow) {
 		this.endingSession ??= this.sessionId;
 		this.sessionId = undefined;
@@ -968,15 +971,18 @@ async function loginWithSession(this: SessionState, username: string, password?:
 		// a login whose session was not stored has not signed anyone in
 		await request.session.update(stored);
 	} catch (error) {
-		this.sessionId = previousSessionId;
-		this.providerExpiresAt = previousExpiresAt;
-		this.storedSession = previousRow;
+		// unless another write moved the session on meanwhile
+		if (this.sessionId === undefined || this.sessionId === previousSessionId) {
+			this.sessionId = previousSessionId;
+			this.providerExpiresAt = previousExpiresAt;
+			this.storedSession = previousRow;
+		}
 		throw error;
 	}
 	request.user = user;
 	// a later update spreads request.session, so it must carry the user this login stored, and nothing from a provider
 	// session it ended
-	if (isProviderSessionId(previousSessionId) || leavesEarlierRow) clearSessionValues(request.session);
+	if (previousSessionId !== undefined && this.sessionId !== previousSessionId) clearSessionValues(request.session);
 	request.session.user = stored.user;
 	request.session.signedInAt = stored.signedInAt;
 	request.session.id = this.sessionId;

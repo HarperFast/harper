@@ -253,6 +253,74 @@ describe('authentication session helpers', function () {
 			assert.strictEqual((await databases.system.hdb_session.get(id))?.user, 'admin');
 		});
 
+		it('ends an earlier same-name row on a login over a WebSocket, which no fresh cookie reaches', async () => {
+			await databases.system.hdb_session.put({ id, user: 'admin', signedInAt: 1 });
+			await databases.system.hdb_user.patch('admin', { credentials_since: 2 });
+			try {
+				const request = remoteRequest({
+					cookie: cookieFor(id),
+					authorization: `Basic ${Buffer.from('admin:password').toString('base64')}`,
+				});
+				request.isWebSocket = true;
+				let fresh;
+				await authenticate(request, async (authenticated) => {
+					await authenticated.login('admin', 'password');
+					fresh = authenticated.session.id;
+				});
+				assert.strictEqual(await databases.system.hdb_session.get(id), null);
+				if (fresh) await databases.system.hdb_session.delete(fresh);
+			} finally {
+				await databases.system.hdb_user.patch('admin', { credentials_since: null });
+			}
+		});
+
+		it('gives back the id a failed sign-in on a refused cookie minted, so a later write sends its own cookie', async () => {
+			const { __setReadOnlyModeForTest } = require('#src/resources/readOnlyMode');
+			await databases.system.hdb_session.put({ id, user: 'admin', signedInAt: 1 });
+			await databases.system.hdb_user.patch('admin', { credentials_since: 2 });
+			try {
+				let failure;
+				const { response } = await authenticate(remoteRequest({ cookie: cookieFor(id) }), async (request) => {
+					__setReadOnlyModeForTest(true);
+					try {
+						await request.session.update({ user: 'admin' });
+					} catch (error) {
+						failure = error;
+					} finally {
+						__setReadOnlyModeForTest(undefined);
+					}
+					await request.session.update({ cart: ['after'] });
+				});
+				assert.ok(failure);
+				const fresh = sessionIdOf(sessionCookie(response));
+				assert.notStrictEqual(fresh, id);
+				assert.deepStrictEqual((await databases.system.hdb_session.get(fresh)).cart, ['after']);
+				await databases.system.hdb_session.delete(fresh);
+			} finally {
+				await databases.system.hdb_user.patch('admin', { credentials_since: null });
+			}
+		});
+
+		it("clears another user's row fields from the session when a login leaves that row", async () => {
+			await databases.system.hdb_session.put({ id, user: 'someone_else', cart: ['theirs'] });
+			const login = await authenticate(
+				remoteRequest({
+					cookie: cookieFor(id),
+					authorization: `Basic ${Buffer.from('admin:password').toString('base64')}`,
+				}),
+				async (request) => {
+					await request.login('admin', 'password');
+					await request.session.update({ ...request.session, theme: 'dark' });
+				}
+			);
+			const fresh = sessionIdOf(sessionCookie(login.response));
+			assert.notStrictEqual(fresh, id);
+			const row = await databases.system.hdb_session.get(fresh);
+			assert.strictEqual(row.user, 'admin');
+			assert.strictEqual(row.cart, undefined);
+			await databases.system.hdb_session.delete(fresh);
+		});
+
 		it('starts a fresh session when a write signs a user into a row that held no one, even after clearing it', async () => {
 			await databases.system.hdb_session.put({ id, user: 'admin', signedInAt: 1 });
 			await databases.system.hdb_user.patch('admin', { credentials_since: 2 });
