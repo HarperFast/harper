@@ -2472,7 +2472,7 @@ export function markSourceBlobUnavailable(error: Error, escalation?: BlobGapEsca
  * Whether a never-received blob (`BLOB_NEVER_RECEIVED_FRAME`) is skipped, or held as the 503 it is.
  * Skipped only for a base-copy row whose origin another route is known to deliver to this node: the
  * origin is in the connection's exclusion set, this connection does not itself carry it, and the direct
- * route has no `start_time` cutoff, below which it never delivers a row. A route that may be the only one
+ * route has no start cutoff, below which it never delivers a row. A route that may be the only one
  * carrying the origin holds, this node's own rows included, and the escalation budget bounds it.
  */
 export function skipsNeverReceivedBlob(route: {
@@ -2489,17 +2489,29 @@ export function skipsNeverReceivedBlob(route: {
 	return route.directOrigins.includes(route.origin);
 }
 
+/** Whether the direct route to an origin starts at a cutoff: `add_node`'s `start_time` on its row, or a config route's `startTime`. */
+export function directRouteHasCutoff(origin: string, nodeRow: any, routes: any[] | undefined): boolean {
+	if ((nodeRow?.startTime ?? nodeRow?.start_time) != null) return true;
+	for (const route of iterateRoutes({ routes: routes ?? [] })) {
+		if (route.name === origin && route.startTime != null) return true;
+	}
+	return false;
+}
+
 /**
  * Whether in-place repair can pair a re-delivered blob with this record's stored one: the value holds
  * exactly one blob, inline ones counted, which is `collectBlobRepairTargets`' own rule. A never-received
  * blob is skipped without a hole only on such a row, since no route's re-delivery heals any other.
+ * `received` is the file blob the row's decode delivered: the walk does not see one inside a `Map`.
  */
-export function hasOneBlob(value: unknown): boolean {
+export function hasOneBlob(value: unknown, received?: Blob): boolean {
 	let blobs = 0;
-	findBlobsInObject(value, () => {
+	let found: Blob | undefined;
+	findBlobsInObject(value, (blob) => {
 		blobs++;
+		found = blob;
 	});
-	return blobs === 1;
+	return blobs === 1 && (received === undefined || found === received);
 }
 
 /** The frame carried `sourceNeverReceived`: still a held 503 until the save's `.catch` decides by route and row. */
@@ -13658,6 +13670,7 @@ export function replicateOverWS(
 				// Set once the decode is done, for a blob save of this copy row that fails later.
 				let copyRow: { oneBlob: boolean } | undefined;
 				let fileBlobsReceived = 0;
+				let receivedFileBlob: any;
 				// Dangling-blob repair pairing (#699): computed only for blob-carrying records in the windows
 				// where identity-tie duplicates occur — every copy frame and a resume's leading-duplicate tail —
 				// so live replication never pays the existing-entry read. A tie's re-delivered bytes stream
@@ -13774,11 +13787,11 @@ export function replicateOverWS(
 							// coalesced reuse from an earlier record in this message) — never let the decode-failure
 							// cleanup below unlink it.
 							if (!inPlaceRepairedBlobs.has(localBlob)) (receivedBlobs ??= []).push(localBlob);
+							receivedFileBlob = localBlob;
 							return localBlob;
 						}
 					);
-					// the received count sees a blob inside a Map, which the walk does not
-					if (copyRow) copyRow.oneBlob = fileBlobsReceived === 1 && hasOneBlob(event?.value);
+					if (copyRow) copyRow.oneBlob = fileBlobsReceived === 1 && hasOneBlob(event?.value, receivedFileBlob);
 				} catch (error) {
 					// tableDecoder is guaranteed set here (the unknown-tableId case returns above), so the derefs
 					// below are safe without optional chaining. Every failure is counted; classifyReplicationDecodeError
@@ -14506,15 +14519,15 @@ export function replicateOverWS(
 		});
 	}
 	// The writer lock is looked at before the registry: a repair registers before it takes that lock, so
-	// a writer seen here that the registry does not know is not one that counts, unless it was a
-	// registered repair that finished between the two looks, which the second look at the file settles.
-	// Anything unreadable keeps the 503.
+	// a writer seen here that the registry does not know is not one that counts. A registered repair can
+	// still start or finish between the two looks, which the second look at the file settles. Anything
+	// unreadable keeps the 503.
 	function placeholderIsAbandoned(blob: Blob, fileId: string): boolean {
 		try {
 			const receiveKey = localBlobReceiveKey(databaseName, fileId);
 			let idle = isIdlePendingPlaceholder(blob);
 			let inFlight = isBlobReceiveInFlight(receiveKey, auditStore?.rootStore);
-			if (idle === undefined && !inFlight) {
+			if (idle !== false && !inFlight) {
 				idle = isIdlePendingPlaceholder(blob);
 				inFlight = isBlobReceiveInFlight(receiveKey, auditStore?.rootStore);
 			}
@@ -14883,9 +14896,6 @@ export function replicateOverWS(
 		if (!copyFrame || originId === undefined) return false;
 		try {
 			const origin = getNodeNameForId(auditStore, originId, true);
-			// the system database ignores the cutoff, as the subscription does
-			const originRow: any =
-				origin && databaseName !== 'system' ? getHDBNodeTable().primaryStore.getSync(origin) : undefined;
 			return skipsNeverReceivedBlob({
 				copyFrame,
 				origin,
@@ -14893,7 +14903,15 @@ export function replicateOverWS(
 				peer: remoteNodeName,
 				subscribedHere: receivingDataFromNodeIds.includes(originId),
 				directOrigins: options.connection?.exclusionOrigins ?? [],
-				originHasCutoff: (originRow?.startTime ?? originRow?.start_time) != null,
+				// the system database ignores the cutoff, as the subscription does
+				originHasCutoff:
+					origin !== undefined &&
+					databaseName !== 'system' &&
+					directRouteHasCutoff(
+						origin,
+						getHDBNodeTable().primaryStore.getSync(origin),
+						env.get(CONFIG_PARAMS.REPLICATION_ROUTES)
+					),
 			});
 		} catch (error) {
 			logger.debug?.('Could not resolve the route of a never-received blob', error);

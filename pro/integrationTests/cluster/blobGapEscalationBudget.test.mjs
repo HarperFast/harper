@@ -233,6 +233,7 @@ suite('Blob-gap escalation budget bounds a 503-forever source (#432)', { timeout
 			`expected at least ${ESCALATION_CYCLES - 1} blob-gap watchdog reconnects before escalation, saw ${firesAtEscalation}`
 		);
 		ok(bLog.includes('Blob pending replication'), 'the escalated failure should be the source 503 (PENDING) class');
+		ok(!bLog.includes('with no receive in flight at the source'), 'A should have reported the blob as in flight');
 		console.log(
 			`[#432] escalated blob ${blobId} of record ${recordId} after ${cyclesText} cycles; watchdog fires so far ${firesAtEscalation}`
 		);
