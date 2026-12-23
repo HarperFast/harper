@@ -2335,8 +2335,8 @@ export async function startOnMainThread(options) {
 						connectToNextWorker(node, connection.database, failoverWorkerEntry.nodes[0]);
 						hasMovedNodes = true;
 					} catch (error) {
-						// The rest still move. A proxy the relay already lists is retried from there; one it does not stays
-						// listed here, so the next failover from this host moves it.
+						// The rest still move. One the relay does not list yet stays listed here for the next failover from
+						// this host; one it lists is left to the relay, never on both.
 						if (node !== moving[0] && !onRelay) existingWorkerEntry.nodes.push(node);
 						logger.error('Error failing over node', connection.database, node.name, error);
 					}
