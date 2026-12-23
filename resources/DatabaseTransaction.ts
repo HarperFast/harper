@@ -4049,9 +4049,10 @@ export class DatabaseTransaction implements Transaction {
 							// or whose stored record a later write to the same key replaced without an audit entry
 							// keeping its blobs reachable (checked against the final committed record, so a blob the
 							// later write retained survives). Deferred until here so a retry that *would* have
-							// referenced the blob can flip skipped/superseded back to false first.
+							// referenced the blob can flip skipped/superseded back to false first. A write superseded only
+							// since the commit was submitted has no watched file, so it is left alone.
 							for (const write of this.writes) {
-								if (!write?.saved || !write.savedBlobs) continue;
+								if (!unusedBlobs || !write?.saved || !write.savedBlobs) continue;
 								if (
 									committedImmediate
 										? write.stagedOn !== committedTransaction
