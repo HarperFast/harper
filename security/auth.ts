@@ -698,6 +698,18 @@ interface SessionState {
 }
 
 function updateSession(this: SessionState, updatedSession) {
+	// signing a user into a session that held no one or someone else starts a fresh one and ends the old row, so no other
+	// copy of its cookie (an earlier user's of the same name included) is signed in by this write
+	if (
+		this.sessionId &&
+		!isProviderSessionId(this.sessionId) &&
+		updatedSession.user != null &&
+		updatedSession.user !== (this.storedSession?.user ?? null)
+	) {
+		this.endingSession ??= this.sessionId;
+		this.sessionId = undefined;
+		this.storedSession = undefined;
+	}
 	const { request, headers, origin, pendingPrincipal, endingSession, publishAfterWrite, signingIn } = this;
 	this.pendingPrincipal = this.endingSession = this.signingIn = undefined;
 	this.publishAfterWrite = false;
@@ -910,7 +922,8 @@ async function loginWithSession(this: SessionState, username: string, password?:
 	// a row the session branch never judged (the request authenticated another way) that an earlier user of this name
 	// signed in: the login starts a fresh session rather than signing that row's other cookies in
 	const previousRow = this.storedSession;
-	if (previousRow?.user != null && signedInBeforeUser(previousRow, user)) {
+	if (previousRow?.user != null && signedInBeforeUser(previousRow, user) && this.sessionId) {
+		this.endingSession ??= this.sessionId;
 		this.sessionId = undefined;
 		this.storedSession = undefined;
 	}

@@ -229,7 +229,29 @@ describe('authentication session helpers', function () {
 				);
 				const fresh = sessionIdOf(sessionCookie(login.response));
 				assert.notStrictEqual(fresh, id);
-				assert.strictEqual((await databases.system.hdb_session.get(id)).signedInAt, 1, 'the old row is untouched');
+				assert.strictEqual(await databases.system.hdb_session.get(id), null, 'the old row is ended');
+				assert.strictEqual((await authenticate(remoteRequest({ cookie: cookieFor(id) }))).user, undefined);
+				await databases.system.hdb_session.delete(fresh);
+			} finally {
+				await databases.system.hdb_user.patch('admin', { credentials_since: null });
+			}
+		});
+
+		it('starts a fresh session when a write signs a user into a row that held no one, even after clearing it', async () => {
+			await databases.system.hdb_session.put({ id, user: 'admin', signedInAt: 1 });
+			await databases.system.hdb_user.patch('admin', { credentials_since: 2 });
+			try {
+				const basicAdmin = `Basic ${Buffer.from('admin:password').toString('base64')}`;
+				const writes = await authenticate(
+					remoteRequest({ cookie: cookieFor(id), authorization: basicAdmin }),
+					async (request) => {
+						await request.session.update({ user: null });
+						await request.session.update({ user: 'admin' });
+					}
+				);
+				const fresh = sessionIdOf(sessionCookie(writes.response));
+				assert.notStrictEqual(fresh, id);
+				assert.strictEqual(await databases.system.hdb_session.get(id), null);
 				assert.strictEqual((await authenticate(remoteRequest({ cookie: cookieFor(id) }))).user, undefined);
 				await databases.system.hdb_session.delete(fresh);
 			} finally {
