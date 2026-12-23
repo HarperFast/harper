@@ -14986,8 +14986,11 @@ export function replicateOverWS(
 			}
 		} catch (error) {
 			if (repairFetch && !reclaimedBeforeRecord) {
-				// the link stays up for a failed repair fetch, so release its transfer here rather than at close
+				// the link stays up for a failed repair fetch, so release its transfer here rather than at close;
+				// the tombstone drops the donor's remaining chunks instead of letting them open a reader-less stream
 				if (blobsInFlight.get(streamKey) === stream) blobsInFlight.delete(streamKey);
+				orphanedBlobs.forget(streamKey);
+				if (!stream.writableEnded) skippedBlobIds.set(streamKey, Date.now());
 				stream.destroy(error as Error);
 				unregisterBlobReceiveInFlight(blobId, auditStore?.rootStore);
 			}
