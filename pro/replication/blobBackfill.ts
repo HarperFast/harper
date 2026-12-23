@@ -24,7 +24,7 @@ export interface BlobBackfillQueueOptions {
 	maxAttempts?: number;
 	retryDelayMs?: number;
 	cooldownMs?: number;
-	/** How long a key may wait on another worker's attempt without spending its own. */
+	/** How long a key may wait on another worker's attempt, or on a reconnecting donor link, without spending its own. */
 	busyLimitMs?: number;
 	busyDelayMs?: number;
 	random?: () => number;
@@ -40,6 +40,7 @@ interface BlobBackfillEntry {
 	backoff?: Backoff;
 	timer?: unknown;
 	busySince?: number;
+	busyTurns?: number;
 }
 
 const DEFAULT_MAX_PENDING = 10_000;
@@ -50,6 +51,7 @@ const DEFAULT_COOLDOWN_MS = 30_000;
 // well past a typical fetch (a 60 s answer deadline, then an idle-bounded transfer); a longer hold spends attempts
 const DEFAULT_BUSY_LIMIT_MS = 150_000;
 const DEFAULT_BUSY_DELAY_MS = 2_000;
+const BUSY_DELAY_MAX_FACTOR = 16;
 const READY_COMPACTION_THRESHOLD = 1024;
 
 /**
@@ -204,6 +206,7 @@ export function createBlobBackfillQueue(options: BlobBackfillQueueOptions) {
 			existing.attempts = 0;
 			existing.backoff?.reset();
 			existing.busySince = undefined;
+			existing.busyTurns = 0;
 			if (existing.timer !== undefined) {
 				cancel(existing.timer);
 				existing.timer = undefined;
@@ -272,21 +275,27 @@ export function createBlobBackfillQueue(options: BlobBackfillQueueOptions) {
 			entry.attempts = 0;
 			entry.backoff?.reset();
 			entry.busySince = undefined;
+			entry.busyTurns = 0;
 			enqueue(entry);
 		} else if (outcome === 'busy' && now() - (entry.busySince ??= now()) < busyLimitMs) {
-			// another worker is fetching this record: wait for it without spending an attempt
+			// another worker is fetching this record, or every donor link is reconnecting: wait without spending an
+			// attempt, backing off so a burst of waiting keys does not poll once a second each
 			entry.attempts--;
+			const turns = (entry.busyTurns = (entry.busyTurns ?? 0) + 1);
 			entry.timer = schedule(
 				() => {
 					entry.timer = undefined;
 					enqueue(entry);
 				},
-				Math.round(busyDelayMs * (0.5 + random() / 2))
+				Math.round(busyDelayMs * Math.min(2 ** (turns - 1), BUSY_DELAY_MAX_FACTOR) * (0.5 + random() / 2))
 			);
 			(entry.timer as { unref?: () => void } | undefined)?.unref?.();
 		} else if (outcome === 'retry' || outcome === 'busy') {
 			// a key whose busy allowance is spent keeps it spent
-			if (outcome === 'retry') entry.busySince = undefined;
+			if (outcome === 'retry') {
+				entry.busySince = undefined;
+				entry.busyTurns = 0;
+			}
 			entry.backoff ??= createBackoff({
 				initialMs: retryDelayMs,
 				maxMs: retryDelayMs * maxAttempts,

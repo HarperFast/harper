@@ -267,8 +267,23 @@ describe('createBlobBackfillQueue (harper#2134)', () => {
 			onSettled: (req, outcome, n) => settled.push([outcome, n]),
 		});
 		queue.schedule(request(1));
-		await clock.tick(400);
+		await clock.tick(700);
 		assert.deepStrictEqual(settled, [['repaired', 1]], 'three busy turns cost no attempt');
+	});
+
+	it('backs off a key that stays busy, so a burst of waiting keys does not poll at the base delay', async () => {
+		const clock = fakeClock();
+		const runs = [];
+		const queue = queueWith(clock, {
+			attempt: async () => (runs.push(clock.now()), 'busy'),
+			busyDelayMs: 100,
+			busyLimitMs: 100_000,
+			random: () => 1,
+		});
+		queue.schedule(request(1));
+		await clock.tick(10_000);
+		const gaps = runs.slice(1).map((at, i) => at - runs[i]);
+		assert.deepStrictEqual(gaps.slice(0, 6), [100, 200, 400, 800, 1600, 1600], 'doubling, capped at 16x');
 	});
 
 	it('a newer version replacing a key whose attempt came back busy runs at once with a clean budget', async () => {
