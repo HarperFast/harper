@@ -22,6 +22,22 @@ const NEXT_TABLE_ID = 50;
 const BOOT_TIMEOUT_MS = 300_000;
 const READY_TIMEOUT_MS = 60_000;
 const LMDB_ENV = { HARPER_STORAGE_ENGINE: 'lmdb', HARPER_EXIT_ON_RESTART: 'true' };
+const REFUSE_CONFIG_STATE = resolve(import.meta.dirname, 'refuse-config-state-writes-preload.cjs');
+let keepAliveTimeout = 30_000;
+const READ_ONLY_STARTS = [
+	{ name: 'HARPER_READONLY=1', options: () => ({ env: { HARPER_READONLY: '1' } }) },
+	{
+		// a full volume refuses to save the env config, then an unrelated changed option rewrites and reloads the file
+		name: 'an unsaved storage.readOnly and a changed option',
+		options: () => ({
+			config: { storage: { readOnly: true } },
+			env: {
+				NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ''} --require=${JSON.stringify(REFUSE_CONFIG_STATE)}`.trim(),
+				HTTP_KEEPALIVETIMEOUT: String(++keepAliveTimeout),
+			},
+		}),
+	},
+];
 
 interface Verification {
 	engine: string;
@@ -96,9 +112,9 @@ suite(
 			strictEqual((await stat(databasePath)).ino, ino, 'the outgoing process must leave the database file in place');
 		}
 
-		const startLmdb = (env = {}) =>
+		const startLmdb = ({ config = {}, env = {} } = {}) =>
 			startHarper(ctx, {
-				config: { threads: { count: 1 } },
+				config: { threads: { count: 1 }, ...config },
 				env: { ...LMDB_ENV, ...env },
 				startupTimeoutMs: BOOT_TIMEOUT_MS,
 			});
@@ -139,26 +155,39 @@ suite(
 				'precondition: the data database is one LMDB file'
 			);
 
-			const previousLogDir = ctx.harper.logDir;
-			await startLmdb({ HARPER_READONLY: '1' });
-			const result = await verify(`on a read-only start with ${setting}`);
-			ok(!/Rocks/.test(result.engine), `expected an LMDB store, got ${result.engine}`);
-			assertComplete(result, `on a read-only start with ${setting}`);
-			await killHarper(ctx);
+			for (const { name, options } of READ_ONLY_STARTS) {
+				const label = `on a read-only start with ${setting} (${name})`;
+				// a start logs to the saved directory, the previous start's, until it applies its own
+				const logDirs = new Set([ctx.harper.logDir, join(ctx.harper.dataRootDir, 'log')]);
+				const count = async (text: string) => {
+					let total = 0;
+					for (const directory of logDirs)
+						if (directory)
+							total += (await readFile(join(directory, 'hdb.log'), 'utf8').catch(() => '')).split(text).length - 1;
+					return total;
+				};
+				const skipLine = `Read-only mode: skipping storage.${setting}`;
+				const skipsBefore = await count(skipLine);
+				const refusalsBefore = await count('Storage exhausted');
 
-			deepStrictEqual(await storageFiles(), before, `a read-only start with ${setting} must not change database files`);
-			const config = parse(await readFile(join(ctx.harper.dataRootDir, 'harper-config.yaml'), 'utf8'));
-			strictEqual(config.storage[setting], true, `${setting} must stay requested for the next writable start`);
-			// a start logs to the saved directory, the previous start's, until it applies its own
-			const logDirs = new Set([previousLogDir, ctx.harper.logDir, join(ctx.harper.dataRootDir, 'log')]);
-			let log = '';
-			for (const directory of logDirs)
-				if (directory) log += await readFile(join(directory, 'hdb.log'), 'utf8').catch(() => '');
-			strictEqual(
-				log.split(`Read-only mode: skipping storage.${setting}`).length - 1,
-				1,
-				'one line for the skipped job'
-			);
+				await startLmdb(options());
+				const result = await verify(label);
+				ok(!/Rocks/.test(result.engine), `expected an LMDB store ${label}, got ${result.engine}`);
+				assertComplete(result, label);
+				logDirs.add(ctx.harper.logDir);
+				await killHarper(ctx);
+
+				deepStrictEqual(await storageFiles(), before, `database files must not change ${label}`);
+				const config = parse(await readFile(join(ctx.harper.dataRootDir, 'harper-config.yaml'), 'utf8'));
+				strictEqual(config.storage[setting], true, `${setting} must stay requested ${label}`);
+				strictEqual((await count(skipLine)) - skipsBefore, 1, `one line for the skipped job ${label}`);
+				// Bun ignores NODE_OPTIONS, so nothing is refused there
+				if (options().env.NODE_OPTIONS && process.env.HARPER_RUNTIME !== 'bun')
+					ok(
+						(await count('Storage exhausted')) > refusalsBefore,
+						`precondition: the env config was not saved ${label}`
+					);
+			}
 		}
 
 		before(
