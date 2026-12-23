@@ -1892,7 +1892,7 @@ function databasesBlockedByRestore(databasePath: string): Set<string> {
 				);
 			} else {
 				logger.error(
-					`Incomplete restore of database '${dbName}' detected (a restore started but did not finish); not loading it — rerun the restore to recover`
+					`Incomplete restore of database '${dbName}' detected (a restore started but did not finish); not loading it — ${isReadOnlyMode() ? 'start Harper writable, then rerun' : 'rerun'} the restore to recover`
 				);
 			}
 			blocked.add(dbName);

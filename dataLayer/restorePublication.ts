@@ -569,7 +569,7 @@ async function applyAndPublish(
 				? 'rerun restore_backup to recover'
 				: restoreMarkerPresent(databaseDir)
 					? 'restore_backup resume=true to recover'
-					: 'nothing was replaced; restore_backup resume=true tries again, and the next Harper startup withdraws it';
+					: 'nothing was replaced; restore_backup resume=true tries again, and the next writable Harper startup withdraws it';
 			throw withRecoveryGuidance(
 				error,
 				`Restore of database '${targetDatabase}' from ${describeRestoreSource(receipt)} failed (${recover}): ${error.message}`
@@ -804,7 +804,7 @@ export function interruptedArchiveRestoreJobs(scanned: ScannedReceipt[] = scanRe
 		// with no marker the claim lasts only until startup drops it (`dropAbandonedClaim`)
 		const message = restoreMarkerPresent(database_path)
 			? `Its restore of database '${database}' from an archive is unfinished: ${actions}.`
-			: `Its restore of database '${database}' from an archive stopped before replacing anything: ${actions}, as the next Harper startup also does.`;
+			: `Its restore of database '${database}' from an archive stopped before replacing anything: ${actions}, as the next writable Harper startup also does.`;
 		for (const jobId of [job_id, interrupted_job_id]) if (jobId) guidance.set(jobId, message);
 	}
 	return guidance;
@@ -932,10 +932,11 @@ function describePendingRestores(scanned: ScannedReceipt[]): string[] {
 	const pending: string[] = [];
 	for (const { file, read } of scanned) {
 		if (read.kind === 'absent') continue;
-		if (read.kind === 'unreadable') pending.push(`${file} (unreadable, so it needs cancel=true: ${read.reason})`);
+		if (read.kind === 'unreadable')
+			pending.push(`${file} (unreadable, so it needs cancel=true, then a restore if still blocked: ${read.reason})`);
 		else if (read.receipt.state === 'terminal')
 			pending.push(
-				`'${read.receipt.database}' (${read.receipt.route}, terminal, so it needs another restore or cancel=true)`
+				`'${read.receipt.database}' (${read.receipt.route}, terminal, so it needs another restore, or cancel=true if it had not begun replacing the database)`
 			);
 		else pending.push(`'${read.receipt.database}' (${read.receipt.route}, ${read.receipt.state})`);
 	}
