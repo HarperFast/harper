@@ -79,9 +79,11 @@ export function scanFailed(range: any, boundary: boolean): boolean {
 
 /**
  * The highest key the send loop has read past, which is all a skip-driven `SEQUENCE_ID_UPDATE` may advertise
- * (harper#4819). It is built only from keys a pass actually read: mid-pass from a key-ordered range, where a greater
- * key proves every lower one was read, and at the end of a clean pass from the highest key that pass read. A pass
- * that stops short gives back what it promoted, and a dropped range holds the cursor until a clean pass reads again.
+ * (harper#4819). It is built only from keys a pass actually read: mid-pass from a merged range, once a greater key
+ * shows the merge has moved past a transaction, and at the end of a clean pass from the highest key that pass read.
+ * It never names a transaction still being read, and never exceeds the highest key read. A pass that stops short gives
+ * back what it promoted, and a dropped range holds the cursor until a clean pass reads again. A log can still append a
+ * lower key later; the receiver's certified floors and the own log's append anchor cover that, not this cursor.
  */
 export class WalkedCursor {
 	walked = 0;
@@ -94,9 +96,9 @@ export class WalkedCursor {
 		this.atPassStart = this.walked;
 	}
 
-	read(key: number, keyOrdered: boolean): void {
+	read(key: number, promoteMidPass: boolean): void {
 		if (key > this.passKey) {
-			if (keyOrdered && this.passKey > this.walked) this.walked = this.passKey;
+			if (promoteMidPass && this.passKey > this.walked) this.walked = this.passKey;
 			this.passKey = key;
 		}
 	}

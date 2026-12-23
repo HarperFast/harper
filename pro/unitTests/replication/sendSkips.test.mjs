@@ -153,6 +153,40 @@ describe('send-side skips (harper#4819)', function () {
 			assert.equal(cursor.held, false);
 			assert.equal(cursor.walked, 1200);
 		});
+		it('never exceeds the highest key read, in any append order and across failed and dropped passes', () => {
+			// keys arrive out of order, as a merge of append-ordered logs yields them, with failed and dropped passes
+			let seed = 4819;
+			const random = () => (seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648;
+			for (let run = 0; run < 200; run++) {
+				const cursor = new WalkedCursor();
+				let highestRead = 0;
+				for (let pass = 0; pass < 5; pass++) {
+					cursor.startPass();
+					let current;
+					for (let record = 0; record < 20; record++) {
+						current = 1000 + Math.floor(random() * 100);
+						cursor.read(current, random() < 0.7);
+						if (current > highestRead) highestRead = current;
+						assert.ok(cursor.walked <= highestRead, `walked ${cursor.walked} past ${highestRead}`);
+					}
+					const outcome = random();
+					if (outcome < 0.2) cursor.dropRange();
+					else cursor.endPass(outcome > 0.4);
+					assert.ok(cursor.walked <= highestRead);
+				}
+			}
+		});
+
+		it('names no key of the transaction it is reading until a greater key or the pass end', () => {
+			const cursor = new WalkedCursor();
+			cursor.startPass();
+			for (let record = 0; record < 5; record++) cursor.read(1500, true);
+			assert.equal(cursor.walked, 0);
+			cursor.read(1200, true); // a lower key a log appended later
+			assert.equal(cursor.walked, 0);
+			cursor.read(1600, true);
+			assert.equal(cursor.walked, 1500);
+		});
 	});
 
 	describe('scanFailed', () => {

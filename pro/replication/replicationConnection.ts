@@ -12838,10 +12838,11 @@ export function replicateOverWS(
 											// before a record of another log can flush the frame a failure cut short
 											if (ownLogReadFailed(ownLogRange) && failOwnLogRead()) return;
 										}
-										// A greater key proves every lower one read only on a key-ordered range: not an append-order own or
-										// boundary range, not past a cut own slice, and not once the scan has stopped short.
-										const keyOrderedRange =
-											!boundaryLogName && ownLogRange !== auditLogIterable && !(ownLogSliced && !ownLogSlice.drained);
+										// Mid-pass, a greater key means the merge has passed every entry appended before it with a lower key; not
+										// so on an append-order own or boundary range, or once the scan has stopped short. A lower key a log
+										// appends later is not covered by this cursor but by the receiver's certified floors and the own log's
+										// append anchor, as it was when the timer advertised the highest key read (non-obvious behavior 41).
+										const mergedRange = !boundaryLogName && ownLogRange !== auditLogIterable;
 										for (const auditRecord of auditLogIterable) {
 											const key: number = auditRecord.txnLogKey;
 											if (closed || wsClosed) return;
@@ -12861,7 +12862,7 @@ export function replicateOverWS(
 											// late-committed older entry would otherwise drag the resume point back over records sent.
 											walkedCursor.read(
 												key,
-												keyOrderedRange && !ownLogCorruptRange && !scanFailed(auditLogIterable, false)
+												mergedRange && !ownLogCorruptRange && !scanFailed(auditLogIterable, false)
 											);
 											if (key > currentSequenceId) currentSequenceId = key;
 											await sendAuditRecord(auditRecord, key);
