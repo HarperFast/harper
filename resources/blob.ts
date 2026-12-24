@@ -1972,30 +1972,24 @@ function dispatchReclamationUnlink(filePath: string, pending: PendingReclamation
 }
 
 /**
- * Delete the file of a blob that no committed record version or retained log entry has ever
- * referenced, which the caller must have established (replication: a file it minted for a record it
- * then skipped). Nothing can have resolved such a file, so once this process has saved it completely
- * the unlink is submitted now rather than after `storage.blobRetention`: that wait is an in-memory
- * timer, and a process that stops inside it keeps the file. A save that did not complete must wait,
- * because its failure path writes a stub into the file without awaiting it and an unlink ahead of
- * that write would be undone. So must a file whose hash slot something holds, and one already
- * queued. Those take {@link deleteBlob}'s queue, and can still be left behind by a stop inside the
- * window, as can an unlink the process exits before completing.
+ * Delete a blob's file without the `storage.blobRetention` wait where possible, else through
+ * {@link deleteBlob}'s queue. The caller must have established that no committed record version or
+ * retained log entry ever referenced the file.
  */
 export function deleteUncommittedBlob(blob: Blob): void {
 	const storageInfo = storageInfoForBlob.get(blob);
 	const filePath = getFilePathForBlob(blob as any);
 	if (!filePath) return;
 	const store = storageInfo.store;
-	// A restore that replaced the blob roots since the save owns this path now, whatever it holds:
-	// neither unlink nor queue. One that aborted left the file this save wrote.
+	// The restored generation owns this path now, so neither unlink nor queue.
 	if (blobRootsReplacedSince(store, storageInfo.restoreEpoch)) return;
+	// A failed save can settle with its stub write still pending (a source that is gone, or a PENDING
+	// marker that timed out), and that write would recreate a file unlinked now.
 	if (!storageInfo.saved || pendingReclamation.has(filePath) || isBlobRestoreFenced(store)) {
 		queueBlobReclamation(blob);
 		return;
 	}
 	try {
-		// The slot is shared by hash, so another file's consumer can hold it.
 		if (isBlobHeld(storageInfo, true)) {
 			queueBlobReclamation(blob);
 			return;
@@ -2174,9 +2168,8 @@ const blobRestoreFences = new Map<string, string>();
 // entire restore happen while it awaits an unlink, and then keep deleting on a verdict reached
 // against the generation that restore replaced. Long-running work captures this instead.
 const blobRestoreEpochs = new Map<string, number>();
-// The restore epoch at which a database's blob roots were last replaced. A restore that aborts before
-// destroying anything bumps the epoch above without moving this, so a file saved before it is still
-// the file at its path.
+// The restore epoch at which a database's blob roots were last replaced, which an aborted restore
+// does not move.
 const blobRootReplacementEpochs = new Map<string, number>();
 const inFlightBlobSaves = new Map<string, Set<Promise<void>>>();
 // Count of blob-root unlinks dispatched per database, with the waiters a fence parks on until that

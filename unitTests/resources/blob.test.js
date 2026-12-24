@@ -2216,6 +2216,7 @@ describe('Blob test', () => {
 			} finally {
 				resumeBlobSavesForRestore('restore-uncommitted');
 			}
+			assert.strictEqual(isQueued(fenced), false, 'the reload discards the removal queued behind its fence');
 			deleteUncommittedBlob(stale.blob);
 			assert.strictEqual(isQueued(stale), false);
 			await delay(50);

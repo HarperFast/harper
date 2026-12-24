@@ -28,8 +28,7 @@ export function createSkippedBlobReclaimer<B extends object>(
 			awaitingRetirement.delete(blob);
 			return;
 		}
-		// A save that failed before its transfer's final chunk leaves the destroyed stream registered, still able to
-		// hand this blob to a later record: that record must adopt the failed save, not a deleted file.
+		// A stream still registered can hand this blob to a later record.
 		if (!transferRetired(state.stream, state.streamKey)) {
 			awaitingRetirement.add(blob);
 			return;
