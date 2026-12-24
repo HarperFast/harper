@@ -265,8 +265,8 @@ describe('a replay that crosses a reload marker', () => {
 	const scopes = [
 		['root', {}, pathId, ['back', 'other-back']],
 		['array-prefix', { id: 'team', isCollection: true }, (group, name) => [group, name], ['back']],
-		// the current-scope scan reads no string-path descendants (harper#3481)
-		['path-prefix', { id: 'team/', isCollection: true }, pathId, []],
+		// the current-scope scan reads string-path descendants, as live delivery reaches them (harper#3481)
+		['path-prefix', { id: 'team/', isCollection: true }, pathId, ['back']],
 	];
 
 	for (const [label, scope, id, backfilled] of scopes) {

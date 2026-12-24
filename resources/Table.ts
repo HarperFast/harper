@@ -128,6 +128,7 @@ import {
 	certifiedThrough,
 	completedReplayThrough,
 	isDispatching,
+	subscriptionScopeLevel,
 } from './transactionBroadcast.ts';
 import { keyArrayToString } from './Resources.ts';
 import {
@@ -2436,6 +2437,8 @@ type SubscriberState = {
 	subscription: any;
 	thisId: Id;
 	isCollection: boolean;
+	/** Whether a record is in a collection's scope, as its live delivery reaches it; undefined for every record */
+	inScope: ((id: Id) => boolean) | undefined;
 	rawEvents: boolean;
 	getFullRecord: boolean;
 	includeSuperseded: boolean;
@@ -11564,14 +11567,14 @@ export function makeTable(options): TableResourceClass {
 			}
 			const inBand = (request as any)[RESENDS_RELOAD_IN_BAND] === true;
 			// Only a whole table's re-send covers what a copy changed: a record's cannot report that the copy removed
-			// it, and a prefix's scan range is not its scope (string-path descendants are missed, harper#3481, and other
-			// keys can fall inside it). Those end at a reload, on LMDB too.
+			// it. Those, and prefixes, end at a reload, on LMDB too.
 			const isCollection = request.isCollection ?? thisId == null;
 			const resendCoversScope = isCollection && thisId == null;
 			const state: SubscriberState = {
 				subscription: undefined,
 				thisId,
 				isCollection,
+				inScope: isCollection ? collectionScope(thisId, Boolean(request.onlyChildren)) : undefined,
 				rawEvents: Boolean(request.rawEvents),
 				getFullRecord: !request.rawEvents,
 				includeSuperseded: request.includeSuperseded ?? request.rawEvents ?? false,
@@ -11688,16 +11691,8 @@ export function makeTable(options): TableResourceClass {
 					state.pendingRealTimeQueue = null;
 					state.dropDuringReplay = true;
 					const targetKey = isCollection ? undefined : keyArrayToString(thisId);
-					const prefix = thisId == null ? '' : String(keyArrayToString(thisId)).replace(/\/$/, '') + '/';
-					const inScope = (id: Id): boolean => {
-						if (!isCollection) return keyArrayToString(id) === targetKey;
-						if (thisId != null && !isDescendantId(thisId, id)) return false;
-						if (!request.onlyChildren) return true;
-						// a direct child, as live routing's ancestor depth decides it
-						const path = String(keyArrayToString(id));
-						const rest = (path.startsWith(prefix) ? path.slice(prefix.length) : path).replace(/\/$/, '');
-						return !rest.includes('/');
-					};
+					const inScope = (id: Id): boolean =>
+						isCollection ? !state.inScope || state.inScope(id) : keyArrayToString(id) === targetKey;
 					const refuse = (refusal: Error): false => {
 						logger.debug?.(`Refused resuming a subscription to ${tableName} from a checkpoint: ${refusal.message}`);
 						try {
@@ -11895,7 +11890,7 @@ export function makeTable(options): TableResourceClass {
 									state.reloadPending = true;
 									fenceReload(state, auditRecord.txnLogKey);
 									if (!isActive()) return;
-								} else if (thisId == null || isReload || isDescendantId(thisId, id)) {
+								} else if (isReload || !state.inScope || state.inScope(id)) {
 									// as live delivery converts it: a live entry dropped during the replay is delivered only here
 									const event = eventFromAudit(
 										state,
@@ -11968,7 +11963,7 @@ export function makeTable(options): TableResourceClass {
 								if (auditRecord.tableId !== tableId || auditRecord.type === 'evict') continue;
 								if (isLockControlType(auditRecord.type)) continue;
 								const id = auditRecord.recordId;
-								if (thisId == null || auditRecord.type === 'reload' || isDescendantId(thisId, id)) {
+								if (auditRecord.type === 'reload' || !state.inScope || state.inScope(id)) {
 									// Bound entries INSPECTED for THIS scope, independent of `count` (entries
 									// ACCEPTED) — an all-deny rowFilter must not force a full walk of the retained
 									// audit log, even though it returns fewer than `count` accepted events. Counted
@@ -12039,18 +12034,14 @@ export function makeTable(options): TableResourceClass {
 						// if a post-subscribe write hits a key the cursor also visits. This is
 						// idempotent for "current state then live updates" — both deliveries land at
 						// the same final state. We don't dedupe.
-						for (const { key: id, value, version, localTime, expiresAt, size } of primaryStore.getRange({
-							start: thisId ?? false,
-							end: thisId == null ? undefined : [thisId, MAXIMUM_KEY],
-							versions: true,
-							snapshot: false, // no need for a snapshot, just want the latest data
-						})) {
+						for (const { key: id, value, version, localTime, expiresAt, size } of currentScopeEntries(thisId)) {
 							if (++recordsSinceYield >= REPLAY_YIELD_INTERVAL) {
 								recordsSinceYield = 0;
 								await rest();
 								if (!isActive()) return;
 								now = Date.now();
 							}
+							if (state.inScope && !state.inScope(id)) continue;
 							// Update cursorMaxTime BEFORE the !value / expiresAt checks so deletion tombstones
 							// (which have null value but a real localTime/version) and expired rows still raise the gate.
 							const t = localTime ?? version;
@@ -14566,24 +14557,34 @@ export function makeTable(options): TableResourceClass {
 	// rescan off the raw marker, which a per-row re-emit cannot express (it can't drop stale rows).
 	// Yields the latest committed value (snapshot:false) and skips tombstones, mirroring the
 	// omitCurrent initial-snapshot scan.
+	/** The latest entries of the primary-key ranges a collection's records are in, which also hold others */
+	function currentScopeEntries(thisId: Id): Iterable<any> {
+		const ranges = collectionScanRanges(thisId);
+		const read = (range: { start: any; end: any }) =>
+			primaryStore.getRange({
+				...range,
+				versions: true,
+				snapshot: false, // no need for a snapshot, just want the latest data
+			});
+		if (ranges.length === 1) return read(ranges[0]);
+		return (function* () {
+			for (const range of ranges) yield* read(range);
+		})();
+	}
 	async function* currentScopeRecords(state: SubscriberState) {
 		const { thisId, subscription } = state;
 		if (!isSubscriptionActive(subscription)) return;
 		if (state.isCollection) {
 			let sinceYield = 0;
 			let now = Date.now();
-			for (const { key: id, value, version, localTime, expiresAt, size } of primaryStore.getRange({
-				start: thisId ?? false,
-				end: thisId == null ? undefined : [thisId, MAXIMUM_KEY],
-				versions: true,
-				snapshot: false, // no need for a snapshot, just want the latest data
-			})) {
+			for (const { key: id, value, version, localTime, expiresAt, size } of currentScopeEntries(thisId)) {
 				if (++sinceYield >= REPLAY_YIELD_INTERVAL) {
 					sinceYield = 0;
 					await rest();
 					if (!isSubscriptionActive(subscription)) return;
 					now = Date.now();
 				}
+				if (state.inScope && !state.inScope(id)) continue;
 				if (!value) continue; // skip tombstones
 				if (isHiddenExpiry(expiresAt, now)) continue;
 				yield { id, localTime, value, version, type: 'put', size, fromScan: true };
@@ -18991,6 +18992,123 @@ function refuseReplay(subscription: any, tableName: string, refusal: Error): fal
 	}
 	return false;
 }
+/**
+ * Whether a collection subscription's replay and current-scope reads hand over a record: the ones its live delivery's
+ * key walk reaches it with, a slash-terminated string id taking string and array descendants alike (harper#3481). An
+ * id with no trailing '/', which that walk reaches with no descendant, keeps the array descendants these reads take.
+ */
+function collectionScope(thisId: Id, onlyChildren: boolean): ((id: Id) => boolean) | undefined {
+	if (thisId == null && !onlyChildren) return;
+	const scopeKey = keyArrayToString(thisId);
+	if (thisId == null || (typeof scopeKey === 'string' && scopeKey.endsWith('/'))) {
+		return (id) => {
+			const level = subscriptionScopeLevel(scopeKey, id);
+			return level === 0 || (level > 0 && (!onlyChildren || level === 1));
+		};
+	}
+	const prefix = String(scopeKey) + '/';
+	return (id) => {
+		if (!isDescendantId(thisId, id)) return false;
+		if (!onlyChildren) return true;
+		const path = String(keyArrayToString(id));
+		const rest = (path.startsWith(prefix) ? path.slice(prefix.length) : path).replace(/\/$/, '');
+		return !rest.includes('/');
+	};
+}
+
+/**
+ * The primary-key ranges a collection's records are in; collectionScope filters out the others they hold. Under a
+ * slash-terminated id, a string descendant sorts above `[id, MAXIMUM_KEY]` and an array one (['team', 'a'] for
+ * team/a) below the id, so neither is in the range of the id's own array children.
+ */
+function collectionScanRanges(thisId: Id): Array<{ start: any; end: any }> {
+	if (thisId == null) return [{ start: false, end: undefined }];
+	const scopeKey = keyArrayToString(thisId);
+	if (typeof scopeKey !== 'string' || !scopeKey.endsWith('/')) return [{ start: thisId, end: [thisId, MAXIMUM_KEY] }];
+	const levels = scopeKey.slice(0, -1).split('/');
+	// a plain prefix has 2^levels splits; bounding the arrays by fewer of their elements takes fewer ranges, and reads
+	// the rows beside the scope that share those elements
+	if (levels.length <= MAX_PAIR_LEVELS) {
+		for (let bound = Math.min(levels.length, MAX_SPLIT_LEVELS); bound > 2; bound--) {
+			const ranges = splitRanges(levels, bound);
+			if (ranges) return ranges;
+		}
+	}
+	return pairRanges(levels);
+}
+/** The ranges of every split of the levels across up to `bound` array elements, or undefined past MAX_SCAN_RANGES */
+function splitRanges(levels: string[], bound: number): Array<{ start: any; end: any }> | undefined {
+	const ranges: Array<{ start: any; end: any }> = [];
+	// an array key joins under the prefix by splitting its levels across its elements ('team/a/' is ['team', 'a', …] or
+	// ['team/a', …]); its last split element is followed by more, or is a string the rest continues ('0' follows '/')
+	const split = (elements: unknown[], from: number): boolean => {
+		for (let to = from + 1; to <= levels.length; to++) {
+			const group = levels.slice(from, to).join('/');
+			for (const element of joinedAs(group)) {
+				if (to < levels.length && elements.length + 1 < bound) {
+					if (!split([...elements, element], to)) return false;
+				} else ranges.push({ start: [...elements, element], end: [...elements, element, MAXIMUM_KEY] });
+			}
+		}
+		const rest = levels.slice(from).join('/');
+		ranges.push(
+			elements.length === 0
+				? { start: rest + '/', end: rest + '0' }
+				: { start: [...elements, rest + '/'], end: [...elements, rest + '0'] }
+		);
+		return ranges.length <= MAX_SCAN_RANGES;
+	};
+	return split([], 0) ? ranges : undefined;
+}
+// each range is a seek, mostly empty: past this many, the splits are bounded by fewer elements, down to two,
+// and past 32 levels, by two elements for a first element of up to 32 levels
+const MAX_SCAN_RANGES = 64;
+const MAX_SPLIT_LEVELS = Math.log2(MAX_SCAN_RANGES);
+const MAX_PAIR_LEVELS = 32;
+/** Every key under the prefix, its arrays bounded by the level after their first element's, to 32 levels */
+function pairRanges(levels: string[]): Array<{ start: any; end: any }> {
+	const prefix = levels.join('/');
+	const ranges: Array<{ start: any; end: any }> = [];
+	const depth = Math.min(levels.length, MAX_PAIR_LEVELS);
+	for (let to = 1; to <= depth; to++) {
+		for (const first of joinedAs(levels.slice(0, to).join('/'))) {
+			if (to === levels.length) {
+				ranges.push({ start: [first], end: [first, MAXIMUM_KEY] });
+				continue;
+			}
+			// the next element is the next level, or a string that continues it past a '/'
+			for (const next of joinedAs(levels[to])) {
+				ranges.push({ start: [first, next], end: [first, next, MAXIMUM_KEY] });
+				if (typeof next === 'string') ranges.push({ start: [first, next + '/'], end: [first, next + '0'] });
+			}
+		}
+	}
+	// a string under the prefix and, as an array sorts after the string of its first element, an array whose first
+	// element spans more levels than the ranges above take
+	const head = levels.length > MAX_PAIR_LEVELS ? levels.slice(0, MAX_PAIR_LEVELS).join('/') : prefix;
+	ranges.push({ start: head + '/', end: head + '0' });
+	return ranges;
+}
+function joinedAs(level: string): unknown[] {
+	const elements: unknown[] = [level];
+	if (level === '') elements.push(null);
+	else if (level === 'true') elements.push(true);
+	else if (level === 'false') elements.push(false);
+	else {
+		const number = Number(level);
+		const writesNumber = Number.isFinite(number) && String(number) === level;
+		if (writesNumber) elements.push(number);
+		if (level.length <= 21 && /^-?[1-9][0-9]*$/.test(level)) {
+			const integer = BigInt(level);
+			// a BigInt encodes as the number it equals; past 2^53, the number a level writes may round to another one
+			if (integer < 2n ** 64n && integer > -(2n ** 64n) && !(writesNumber && BigInt(number) === integer)) {
+				elements.push(integer);
+			}
+		}
+	}
+	return elements;
+}
+
 function isDescendantId(ancestorId, descendantId): boolean {
 	if (ancestorId == null) return true; // ancestor of all ids
 	if (descendantId == null) return false;
