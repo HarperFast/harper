@@ -11,6 +11,7 @@
  * function via a future component-author hook (v1.1).
  */
 import harperLogger, { CREDENTIAL_KEY_PATTERN } from '../../utility/logging/harper_logger.ts';
+import { RESTORE_SOURCE_FIELDS } from '../../utility/hdbTerms.ts';
 
 export interface AuditEntry {
 	timestamp: string;
@@ -35,9 +36,10 @@ const REDACTION_FIELDS_BY_TOOL = new Map<string, ReadonlySet<string>>([
 	['set_env_value', SECRET_VALUE_FIELDS],
 	['add_ssh_key', new Set(['key'])],
 	['update_ssh_key', new Set(['key'])],
-	// a pull source carries a signed URL or SAS in fields the credential pattern does not match
-	['restore_backup_archive', new Set(['source'])],
-	['restore_backup', new Set(['source'])],
+	// a pull source carries a signed URL or SAS in fields the credential pattern does not match;
+	// client-supplied archive_source is refused by the handler, but MCP audits arguments afterwards
+	['restore_backup_archive', RESTORE_SOURCE_FIELDS],
+	['restore_backup', RESTORE_SOURCE_FIELDS],
 ]);
 const REDACTION_PLACEHOLDER = '[redacted]';
 const MAX_REDACTION_DEPTH = 10;

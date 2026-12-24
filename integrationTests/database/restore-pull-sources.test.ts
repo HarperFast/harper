@@ -39,7 +39,19 @@ const S3 = { accessKeyId: 'AKIDPULLTEST', secretAccessKey: 'SECRET-S3-ACCESS-KEY
 const AZURE_KEY = Buffer.from('SECRET-AZURE-ACCOUNT-KEY-0123456789').toString('base64');
 const URL_TOKEN = 'SECRET-URL-TOKEN';
 const URL_SIGNATURE = 'SECRET-URL-SIGNATURE';
-const SECRETS = [S3.secretAccessKey, S3.sessionToken, AZURE_KEY, URL_TOKEN, URL_SIGNATURE];
+const ARCHIVE_SOURCE_URL_SECRET = 'SECRET-ARCHIVE-SOURCE-URL-SIG';
+const ARCHIVE_SOURCE_SAS_SECRET = 'SECRET-ARCHIVE-SOURCE-SAS-SIG';
+const ARCHIVE_SOURCE_S3_SECRET = 'SECRET-ARCHIVE-SOURCE-S3-KEY';
+const SECRETS = [
+	S3.secretAccessKey,
+	S3.sessionToken,
+	AZURE_KEY,
+	URL_TOKEN,
+	URL_SIGNATURE,
+	ARCHIVE_SOURCE_URL_SECRET,
+	ARCHIVE_SOURCE_SAS_SECRET,
+	ARCHIVE_SOURCE_S3_SECRET,
+];
 
 function assertNoSecret(value: unknown, where: string) {
 	const text = typeof value === 'string' ? value : JSON.stringify(value);
@@ -244,6 +256,7 @@ suite(
 				config: {
 					threads: { count: 2, preloadRequire: PRELOAD },
 					logging: { level: 'trace', file: true, root: logRoot },
+					mcp: { operations: { mountPath: '/mcp', allow: ['restore_backup', 'restore_backup_archive'] } },
 				},
 				env: { HARPER_TEST_ARCHIVE_TRANSPORT: JSON.stringify(transport) },
 			});
@@ -379,6 +392,113 @@ suite(
 				refuseWith = undefined;
 			}
 			deepStrictEqual(await records(), live);
+		});
+
+		test('refused archive_source requests leave no secret in hdb.log, read_log or mcp.audit', async () => {
+			const startedAt = new Date(Date.now() - 1000).toISOString();
+			const archiveSourceUrl = {
+				type: 'url',
+				url: `https://store.example.com/x.tar.gz?X-Amz-Signature=${ARCHIVE_SOURCE_URL_SECRET}`,
+				sas: `sv=2023-11-03&sig=${ARCHIVE_SOURCE_SAS_SECRET}`,
+			};
+			const archiveSourceS3 = {
+				type: 's3',
+				bucket: 'backups',
+				key: 'nightly/x.tar.gz',
+				region: 'us-east-1',
+				credentials: { access_key_id: 'AKIDREFUSED', secret_access_key: ARCHIVE_SOURCE_S3_SECRET },
+			};
+			const opMarkers = ['refused_archive_source_op_archive', 'refused_archive_source_op_managed'];
+			const opRequests = [
+				{ operation: 'restore_backup_archive', database: opMarkers[0], archive_source: archiveSourceUrl },
+				{ operation: 'restore_backup', database: opMarkers[1], archive_source: archiveSourceS3 },
+			];
+			for (const body of opRequests) {
+				const res = await op(body);
+				strictEqual(res.status, 400, res.text);
+				match(res.text, /'archive_source' is set by the server/);
+				assertNoSecret(res.text, `400 response for ${body.operation}`);
+			}
+
+			const mcpUrl = new URL('/mcp', ctx.harper.operationsAPIURL).toString();
+			const initRes = await fetch(mcpUrl, {
+				method: 'POST',
+				headers: {
+					'content-type': 'application/json',
+					'accept': 'application/json, text/event-stream',
+					'authorization': authorization(),
+				},
+				body: JSON.stringify({
+					jsonrpc: '2.0',
+					id: 1,
+					method: 'initialize',
+					params: {
+						protocolVersion: '2025-06-18',
+						capabilities: {},
+						clientInfo: { name: 'restore-archive-source-redaction-test', version: '1.0.0' },
+					},
+				}),
+				signal: AbortSignal.timeout(60_000),
+			});
+			strictEqual(initRes.status, 200, await initRes.text());
+			const sessionId = initRes.headers.get('mcp-session-id');
+			ok(sessionId, 'MCP initialize must return Mcp-Session-Id');
+
+			const mcpMarkers = ['refused_archive_source_mcp_archive', 'refused_archive_source_mcp_managed'];
+			const mcpCalls = [
+				{ name: 'restore_backup_archive', arguments: { database: mcpMarkers[0], archive_source: archiveSourceUrl } },
+				{ name: 'restore_backup', arguments: { database: mcpMarkers[1], archive_source: archiveSourceS3 } },
+			];
+			for (let i = 0; i < mcpCalls.length; i++) {
+				const callRes = await fetch(mcpUrl, {
+					method: 'POST',
+					headers: {
+						'content-type': 'application/json',
+						'accept': 'application/json, text/event-stream',
+						'authorization': authorization(),
+						'mcp-session-id': sessionId,
+					},
+					body: JSON.stringify({ jsonrpc: '2.0', id: i + 2, method: 'tools/call', params: mcpCalls[i] }),
+					signal: AbortSignal.timeout(60_000),
+				});
+				const callText = await callRes.text();
+				strictEqual(callRes.status, 200, callText);
+				const callJson = JSON.parse(callText);
+				strictEqual(callJson.result?.isError, true, callText);
+				match(callText, /'archive_source' is set by the server/);
+				assertNoSecret(callText, `MCP tools/call response for ${mcpCalls[i].name}`);
+			}
+
+			for (const marker of opMarkers) {
+				const entries = await until(`read_log entry for ${marker}`, async () => {
+					const r = await op({ operation: 'read_log', level: 'info', filter: marker, from: startedAt, limit: 50 });
+					strictEqual(r.status, 200, r.text);
+					return Array.isArray(r.body) && r.body.length > 0 ? r.body : undefined;
+				});
+				assertNoSecret(entries, `read_log for ${marker}`);
+			}
+
+			for (const marker of mcpMarkers) {
+				const entries = await until(`read_log mcp.audit entry for ${marker}`, async () => {
+					const r = await op({ operation: 'read_log', level: 'info', filter: marker, from: startedAt, limit: 50 });
+					strictEqual(r.status, 200, r.text);
+					const audit = Array.isArray(r.body)
+						? r.body.filter((entry: any) => String(entry.message ?? '').includes('mcp.audit'))
+						: [];
+					return audit.length > 0 ? r.body : undefined;
+				});
+				assertNoSecret(entries, `read_log mcp.audit for ${marker}`);
+				ok(
+					entries.some((entry: any) => String(entry.message ?? '').includes("archive_source: '[redacted]'")),
+					`mcp.audit entry for ${marker} must record archive_source as [redacted]: ${JSON.stringify(entries)}`
+				);
+			}
+
+			const log = logText();
+			for (const marker of [...opMarkers, ...mcpMarkers]) {
+				ok(log.includes(marker), `hdb.log must contain ${marker}`);
+			}
+			assertNoSecret(log, 'hdb.log after refused archive_source requests');
 		});
 
 		test('no source secret reached the log', () => {
