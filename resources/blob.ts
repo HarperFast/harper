@@ -3549,14 +3549,14 @@ function endCapture(candidate: CapturedBlob): void {
 	candidate.watch = undefined;
 }
 
-function watchBlobsInObject(object: any): CapturedBlob[] {
+function watchBlobsInObject(object: any, retainedFileIds?: Set<string>): CapturedBlob[] {
 	const candidates: CapturedBlob[] = [];
 	// One candidate per file: a second one would take its baseline after a mark the first still has to see.
 	let captured: Map<BlobWatch, CapturedBlob> | undefined;
 	try {
 		findBlobsInObject(object, (blob) => {
 			const info = storageInfoForBlob.get(blob);
-			if (!info?.fileId || !info.store) return;
+			if (!info?.fileId || !info.store || retainedFileIds?.has(info.fileId)) return;
 			const watch = watchBlobFile(info);
 			if (!watch) return;
 			const candidate = captured ? captured.get(watch) : candidates[0]?.watch === watch ? candidates[0] : undefined;
@@ -3583,12 +3583,15 @@ function watchBlobsInObject(object: any): CapturedBlob[] {
 }
 
 /**
- * Watch an object's blob files from now, and return a release that queues for reclamation those
- * that no record version has referenced since and that it is not told to retain. The release
- * decides every file once: a second call does nothing.
+ * Watch an object's blob files from now, except those already known to be retained, and return a
+ * release that queues for reclamation those that no record version has referenced since and that it
+ * is not told to retain. The release decides every file once: a second call does nothing.
  */
-export function captureBlobReclamation(object: any): (retainedFileIds?: Set<string>) => void {
-	const candidates = watchBlobsInObject(object);
+export function captureBlobReclamation(
+	object: any,
+	alreadyRetained?: Set<string>
+): (retainedFileIds?: Set<string>) => void {
+	const candidates = watchBlobsInObject(object, alreadyRetained);
 	const release = (retainedFileIds?: Set<string>) => {
 		try {
 			for (const candidate of candidates) {

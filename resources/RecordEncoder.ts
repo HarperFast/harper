@@ -1250,13 +1250,13 @@ export function recordUpdater(
 				// carries a file-backed blob unlinks the blob ~deletionDelay ms later, leaving
 				// the new (otherwise valid) row pointing at a missing file. See HarperFast/harper#641
 				// (deployment tracking) for the production repro.
-				releaseBlobs = captureBlobReclamation(existingEntry.value);
 				if (record) {
 					findBlobsInObject(record, (blob) => {
 						const fileId = getFileId(blob);
 						if (fileId) (retainedFileIds ??= new Set()).add(fileId);
 					});
 				}
+				releaseBlobs = captureBlobReclamation(existingEntry.value, retainedFileIds);
 				const auditFiles = retainAuditBlobs?.(id, existingEntry, retainedFileIds, notificationTarget);
 				if (auditFiles) for (const fileId of auditFiles) (retainedFileIds ??= new Set()).add(fileId);
 			}
