@@ -14554,7 +14554,8 @@ export function replicateOverWS(
 			}
 		});
 	ws.on('pong', resetPingTimer);
-	ws.on('pong', () => {
+	ws.on('pong', (payload?: Buffer) => {
+		if (payload?.length) return; // answers a blob offer's ping, which lastPingTime does not time
 		if (options.connection) {
 			// every pong we can use to update our connection information (and latency)
 			const latency = performance.now() - lastPingTime;
