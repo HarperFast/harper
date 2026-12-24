@@ -3256,19 +3256,75 @@ describe('record lock delegations', () => {
 
 	describe('the release control entry', () => {
 		it('round-trips through the private packr', () => {
-			for (const key of ['record-1', 42, 9007199254740993n, ['a', 1], [1, ['b']]]) {
+			const { unpack } = require('../packageBindings.mts').packageBindings('msgpackr');
+			const keys = [
+				'record-1',
+				42,
+				-(2n ** 63n),
+				9007199254740993n,
+				2n ** 63n - 1n,
+				2n ** 63n,
+				2n ** 64n - 1n,
+				-(2n ** 63n) - 1n,
+				-(2n ** 64n + 1n),
+				2n ** 64n,
+				2n ** 70n + 1n,
+				['a', 1],
+				[1, ['b']],
+				[2n ** 70n + 1n, 'k'],
+			];
+			for (const key of keys) {
+				for (const dependencies of [
+					undefined,
+					[
+						['alpha', 11],
+						['beta', 11],
+					],
+				]) {
+					const entry = {
+						type: 'lockRelease',
+						key,
+						requester: 'alpha',
+						token: [1, 2, 7],
+						...(dependencies !== undefined ? { dependencies } : undefined),
+					};
+					const encoded = encodeLockControlPayload(entry);
+					assert.deepStrictEqual(decodeLockControlPayload('lockRelease', encoded), entry);
+					// Bare msgpackr unpack decodes ext 0x42 without setting useBigIntExtension.
+					assert.deepStrictEqual(decodeLockControlPayload('lockRelease', unpack(encoded)), entry);
+				}
+			}
+		});
+
+		it('encodes 64-bit-range keys byte-identically to a packr without useBigIntExtension', () => {
+			const { Packr } = require('../packageBindings.mts').packageBindings('msgpackr');
+			const legacyPackr = new Packr({ structures: [] });
+			const inRangeKeys = [
+				'record-1',
+				42,
+				64,
+				127,
+				-(2n ** 63n),
+				-1n,
+				0n,
+				1n,
+				9007199254740993n,
+				2n ** 63n - 1n,
+				2n ** 63n,
+				2n ** 64n - 1n,
+				['a', 1],
+			];
+			for (const key of inRangeKeys) {
 				const entry = {
 					type: 'lockRelease',
 					key,
 					requester: 'alpha',
 					token: [1, 2, 7],
-					dependencies: [
-						['alpha', 11],
-						['beta', 11],
-					],
+					dependencies: [['alpha', 11]],
 				};
-				const decoded = decodeLockControlPayload('lockRelease', encodeLockControlPayload(entry));
-				assert.deepStrictEqual(decoded, entry);
+				const actual = Buffer.from(encodeLockControlPayload(entry));
+				const expected = Buffer.from(legacyPackr.pack([1, key, 'alpha', 1, 2, 7, [['alpha', 11]]]));
+				assert.strictEqual(Buffer.compare(actual, expected), 0, `bytes drifted for key ${String(key)}`);
 			}
 		});
 
