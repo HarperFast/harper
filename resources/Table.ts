@@ -843,6 +843,11 @@ function isFrozenRecordObject(value: any): boolean {
 // shallow anyway, so a typed-array root needs none. Only freeze plain objects: skip ArrayBuffer
 // views/ArrayBuffers, and short-circuit primitives/null/undefined to avoid a needless native
 // Object.freeze call on the hot read/scan path.
+/**
+ * Entries whose body came from the record's owner or source rather than from this store, so a subscriber
+ * can be started from one that says more than what is stored here.
+ */
+const fetchedEntries = new WeakSet<object>();
 export function freezeRecord(value: any): void {
 	if (value !== null && typeof value === 'object' && !ArrayBuffer.isView(value) && !(value instanceof ArrayBuffer))
 		Object.freeze(value);
@@ -2471,6 +2476,10 @@ type SubscriberState = {
 	/** How far live events held during the replay have outrun what the consumer took, as of `pendingTaken`. */
 	pendingLag: number;
 	pendingTaken: number;
+	/** The write a single-record subscriber was started from, for startingWriteListener. */
+	startKey: number;
+	startVersion: number;
+	startNodeId: number;
 };
 
 type ProgressState = {
@@ -6093,6 +6102,18 @@ export function makeTable(options): TableResourceClass {
 			const operation = this.#savingOperation;
 			if (!operation || operation.saved || operation.dropped || operation instanceof ConditionLockWait) return;
 			return operation;
+		}
+		/** The entry this instance loaded for `id`, unless it holds a write its own transaction has not committed. */
+		#committedEntryFor(id: Id): Entry | undefined {
+			const entry = this.#entry;
+			if (!entry || entry.localTime === PENDING_LOCAL_TIME || this.#stagedWrite()) return;
+			// an override may subscribe to another record than the one this instance loaded
+			const keyId = writeKeyId(id);
+			const loadedId = this.getId();
+			if (!Object.is(id, loadedId) && keyId !== writeKeyId(loadedId)) return;
+			for (let link = (this.getContext() as any)?.transaction; link; link = link.next)
+				if (link.hasPendingWriteTo?.(primaryStore, keyId)) return;
+			return entry;
 		}
 		/**
 		 * A fresh lock() on this record would reload over this instance's staged write, which can still be in
@@ -11589,6 +11610,9 @@ export function makeTable(options): TableResourceClass {
 				replaySent: 0,
 				pendingLag: 0,
 				pendingTaken: 0,
+				startKey: 0,
+				startVersion: 0,
+				startNodeId: 0,
 			};
 			const { getFullRecord, includeSuperseded } = state;
 			const resnapshotsReload = !request.rawEvents && databaseName !== 'system';
@@ -12084,18 +12108,55 @@ export function makeTable(options): TableResourceClass {
 					}
 				} else {
 					if (count && !startTime) startTime = 0;
-					let entry = this.#entry;
-					let localTime = entry?.localTime;
-					if (!entry) {
-						entry = primaryStore.getEntry(thisId);
+					let entry: Entry | undefined;
+					let localTime: number | undefined;
+					let fetchedCurrent: Entry | undefined;
+					if (!(request.omitCurrent && startTime === undefined)) {
+						// The entry this request loaded was read before authorization, so a commit broadcast since then
+						// reached no listener and only what is stored now delivers it.
+						// of use only when it was fetched, or on RocksDB where its version can be vouched for
+						const loaded = isRocksDB || fetchedEntries.has(this.#entry) ? this.#committedEntryFor(thisId) : undefined;
+						const fetched = loaded !== undefined && fetchedEntries.has(loaded);
+						// the verification table holding its version means no write to the key since a read stored it
+						if (
+							isRocksDB &&
+							loaded?.version > 0 &&
+							!fetched &&
+							(primaryStore as any).verifyVersion(thisId, loaded.version)
+						)
+							entry = loaded;
+						else {
+							if (!isRocksDB) {
+								// a read of a closing LMDB store arms a reset timer that throws outside this subscription
+								const status = (primaryStore.rootStore ?? primaryStore).status;
+								if (status === 'closing' || status === 'closed') throw new DatabaseClosingError(databaseName);
+								// LMDB answers from the snapshot of an earlier read until its read transaction is reset
+								primaryStore.resetReadTxn?.();
+							}
+							entry = primaryStore.getEntry(thisId);
+							if (entry?.localTime === PENDING_LOCAL_TIME) {
+								// we can't use the pending commit because it doesn't have the local audit time yet,
+								// so try to retrieve the previous/committed record
+								primaryStore.cache?.delete(thisId);
+								entry = primaryStore.getEntry(thisId);
+								logger.trace?.('re-retrieved record', PENDING_LOCAL_TIME, entry?.localTime);
+							}
+							// the value is shared with the record cache
+							freezeRecord(entry?.value);
+						}
 						localTime = entry?.localTime;
-					} else if (localTime === PENDING_LOCAL_TIME) {
-						// we can't use the pending commit because it doesn't have the local audit time yet,
-						// so try to retrieve the previous/committed record
-						primaryStore.cache?.delete(thisId);
-						entry = primaryStore.getEntry(thisId);
-						logger.trace?.('re-retrieved record', localTime, this.#entry?.localTime);
-						localTime = entry?.localTime;
+						// A row fetched from its owner or source can hold more than what is stored here (a stub of its
+						// indexed fields, or nothing), so it is the value sent unless something newer is stored. A reused
+						// version does not say which is newer, so there only a stub gives way. History and the duplicate
+						// filter below still go by the stored entry.
+						if (
+							fetched &&
+							(!entry ||
+								loaded.version > entry.version ||
+								(loaded.version === entry.version &&
+									(!(entry.metadataFlags & VERSION_REUSED) || entry.metadataFlags & INVALIDATED)))
+						)
+							fetchedCurrent = loaded;
 					}
 					let nodeId = entry?.nodeId;
 					// the head locates history; with no startTime (and no count) none is read below
@@ -12104,6 +12165,23 @@ export function makeTable(options): TableResourceClass {
 						localTime = head.txnLogKey;
 						nodeId = head.nodeId;
 					}
+					// The log key of the write the entry came from, where no further read is needed for it: an unresolved
+					// RocksDB head is its version unless the row carries refs. Left unset where the live entry says more
+					// than the start did: every version (an MQTT session acknowledges each), a raw payload, a
+					// transaction's begin, or that the row is only a stub.
+					const headKey =
+						!entry ||
+						includeSuperseded ||
+						state.rawEvents ||
+						request.supportsTransactions ||
+						entry.metadataFlags & INVALIDATED
+							? undefined
+							: !isRocksDB || startTime !== undefined
+								? localTime
+								: entry.additionalAuditRefs?.length
+									? undefined
+									: entry.version;
+					const headNodeId = nodeId;
 					logger.trace?.('Subscription from', startTime, 'from', thisId, localTime);
 					let newestRefKey = 0;
 					if (isRocksDB)
@@ -12315,14 +12393,31 @@ export function makeTable(options): TableResourceClass {
 								});
 							}
 						}
+						let replayedHead = false;
 						for (let i = history.length; i > 0;) {
-							if (!send(history[--i], true)) return;
+							const event = history[--i];
+							if (!send(event, true)) return;
+							if (
+								headKey !== undefined &&
+								event.localTime === headKey &&
+								event.version === entry.version &&
+								event.type !== 'message'
+							)
+								replayedHead = true;
 						}
+						if (replayedHead) startedFrom(state, headKey, entry.version, headNodeId);
 						// with no entry, a pruned tombstone may have taken the history with it
 					} else if (checkResume && !entry && !checkResume()) return;
-					if (!request.omitCurrent && entry?.value && !isHiddenExpiry(entry?.expiresAt)) {
+					const currentEntry = fetchedCurrent ?? entry;
+					if (!request.omitCurrent && currentEntry?.value && !isHiddenExpiry(currentEntry?.expiresAt)) {
 						// if retain and it exists, send the current value first
-						if (!send(currentRecordEvent(thisId, entry))) return;
+						const current = currentRecordEvent(thisId, currentEntry);
+						if (!allowsEvent || allowsEvent(current)) {
+							if (!send(current, true)) return;
+							// a fetched value is not the stored write, whose live copy then still has to arrive
+							if (headKey !== undefined && currentEntry === entry)
+								startedFrom(state, headKey, entry.version, headNodeId);
+						} else if (!isActive()) return;
 					}
 				}
 				// a record's walk reads no copy bound, and a copy can land after a collection's last check
@@ -14448,6 +14543,34 @@ export function makeTable(options): TableResourceClass {
 		for (const { boundary } of boundaries.values()) if (boundary < floor) floor = boundary;
 		return floor;
 	}
+	function startedFrom(state: SubscriberState, key: number, version: number, nodeId: number | undefined) {
+		if (!isSubscriptionActive(state.subscription)) return;
+		state.startKey = key;
+		state.startVersion = version;
+		state.startNodeId = nodeId ?? 0;
+		state.subscription.listener = startingWriteListener;
+	}
+	/**
+	 * A commit on another thread is readable before this thread's broadcast reaches it, so the write a subscriber
+	 * was started from can be dispatched after its result was sent. This drops that one entry, and hands back
+	 * once the broadcast is past it.
+	 */
+	function startingWriteListener(this: any, id: Id, auditRecord: any, txnLogKey?: any, beginTxn?: any) {
+		const state: SubscriberState = this.state;
+		if (txnLogKey > state.startKey) this.listener = subscriptionListener;
+		else if (
+			txnLogKey === state.startKey &&
+			auditRecord.version === state.startVersion &&
+			(auditRecord.nodeId ?? 0) === state.startNodeId
+		) {
+			const type = auditRecord.type;
+			if (type === 'put' || type === 'patch' || type === 'delete' || type === 'invalidate' || type === 'relocate') {
+				this.listener = subscriptionListener;
+				return;
+			}
+		}
+		return subscriptionListener.call(this, id, auditRecord, txnLogKey, beginTxn);
+	}
 	/** The event a buffered live event is kept as once the record has moved on: undefined drops it. */
 	function keepCurrentRecordEvent(event: any, getFullRecord: boolean) {
 		const type = event.type;
@@ -14970,6 +15093,7 @@ export function makeTable(options): TableResourceClass {
 		const checkActive = options.transaction && getReadTransactionGuard(options.transaction);
 		return sourceLoad(entry).then((loaded) => {
 			checkActive?.();
+			if (loaded && typeof loaded === 'object') fetchedEntries.add(loaded);
 			return withEntry(options.transaction?.isDone ? null : loaded, id, true);
 		});
 	}
@@ -15687,6 +15811,7 @@ export function makeTable(options): TableResourceClass {
 		if (residentRoute ?? needsResidentLoad(entry, context))
 			return sourceLoad(entry).then((loaded) => {
 				if (context && loaded?.version > (context.lastModified || 0)) context.lastModified = loaded.version;
+				if (loaded && typeof loaded === 'object') fetchedEntries.add(loaded);
 				return loaded;
 			});
 		if (hasSourceGet) {
@@ -17129,6 +17254,7 @@ export function makeTable(options): TableResourceClass {
 						residencyId: 0,
 						receivedIdentityRefs: reusedCachedRecord && !audit ? existingIdentityRefs : undefined,
 					} as any;
+					if (updatedRecord && !reusedCachedRecord) fetchedEntries.add(resolvedEntry);
 					// Give the plain object the RecordObject prototype so getExpiresAt/getUpdatedTime
 					// are available on the immediately-resolved entry.
 					if (updatedRecord && updatedRecord.constructor === Object) {
