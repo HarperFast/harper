@@ -167,6 +167,34 @@ mqtt:
     mtls: true
 ```
 
+## Shutdown
+
+### `mqtt.shutdownDisconnectWindow`
+
+<VersionBadge version="v5.5.0" />
+
+Type: `integer` (milliseconds)
+
+Default: `2000`
+
+The time over which a stopping worker spreads its MQTT disconnects. Harper closes the connections at random times across this window, so the clients do not all reconnect at the same moment. A worker with more clients than it can close in that time finishes later. `0` disconnects them without spreading them, as releases before v5.5.0 do.
+
+```yaml
+mqtt:
+  network:
+    port: 1883
+    securePort: 8883
+  shutdownDisconnectWindow: 15000
+threads:
+  shutdownTimeout: 26000 # 5 s for last wills + the 15 s window + 6 s for the rest of the shutdown
+```
+
+- **When it starts.** The window opens once [last wills](./overview.md#last-will) have been published, or after at most five seconds, less if the shutdown time runs out first. Connections that have not completed a CONNECT are closed when it opens.
+- **Stopping Harper.** The window ends at least six seconds before [`threads.shutdownTimeout`](../configuration/options.md#shutting-down-on-a-termination-signal), to leave time for the rest of the shutdown. With the default timeout of 8 seconds, that leaves two seconds for last wills and the window together. If last wills take longer than that, they use part of the six seconds and there is no window: every client is disconnected at once when they finish. For a longer window, raise `threads.shutdownTimeout` as in the example, and your orchestrator's grace period with it. Harper keeps serving HTTP requests until the window ends.
+- **Restarting workers.** [`restart_service`](../operations-api/operations.md#restart_service) and a component deploy replace workers in batches, and each batch with MQTT clients takes up to this much longer. The window is also limited by `replication.blobSendDrainTimeout` (10 minutes by default). Where one worker owns the MQTT port (macOS, Windows, Bun), the port is closed until its replacement starts after the window, so a short window or `0` suits those platforms.
+- **While it is open.** A client that has not been disconnected yet keeps receiving messages and can publish, unless it has a last will: the will must be its last message, so Harper ignores the ones it sends later and does not acknowledge them.
+- **The [`restart`](../operations-api/operations.md#restart) operation** ends the process without a window. The restart that [restores a backup](../backups/operations.md) shuts down as a termination signal does, with one.
+
 ## Logging
 
 ### `mqtt.logging`

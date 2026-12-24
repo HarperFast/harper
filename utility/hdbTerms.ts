@@ -927,6 +927,7 @@ export const CONFIG_PARAMS = {
 	MQTT_NETWORK_MTLS_CERTIFICATEAUTHORITY: 'mqtt_network_mtls_certificateAuthority',
 	MQTT_NETWORK_MTLS_USER: 'mqtt_network_mtls_user',
 	MQTT_REQUIREAUTHENTICATION: 'mqtt_requireAuthentication',
+	MQTT_SHUTDOWNDISCONNECTWINDOW: 'mqtt_shutdownDisconnectWindow',
 	MQTT_LOGGING_LEVEL: 'mqtt_logging_level',
 	MQTT_LOGGING_PATH: 'mqtt_logging_path',
 	MQTT_LOGGING_ROOT: 'mqtt_logging_root',

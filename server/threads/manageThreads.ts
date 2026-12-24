@@ -181,7 +181,8 @@ function extendShutdownDeadline(deadlineMs?: any) {
 	selfExitDrainDeadline = Math.max(selfExitDrainDeadline, deadlineMs);
 	if (selfExitTimer) armSelfExit(0); // re-arm honoring the (now recorded) drain deadline
 	try {
-		parentPort?.postMessage({ type: EXTEND_SHUTDOWN_DEADLINE, deadlineMs });
+		// main applies the latest request it gets, so a shorter one must not cut an earlier one short
+		parentPort?.postMessage({ type: EXTEND_SHUTDOWN_DEADLINE, deadlineMs: selfExitDrainDeadline });
 	} catch {}
 }
 
@@ -189,6 +190,7 @@ function extendShutdownDeadline(deadlineMs?: any) {
 // the remaining shutdown steps (closeServers / scope disposal) so a later hang is still force-killed
 // promptly. Posting a now-deadline re-arms the main thread's terminate timer back to its normal window.
 function restoreShutdownDeadline() {
+	if (!selfExitDrainDeadline) return;
 	selfExitDrainDeadline = 0;
 	if (selfExitTimer) armSelfExit(threadTerminationTimeout);
 	try {

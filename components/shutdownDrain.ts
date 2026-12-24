@@ -10,8 +10,8 @@
  * Core stays deliberately generic here — it knows nothing about blobs or replication. A component
  * (harper-pro replication) registers a {@link ShutdownDrain}; the worker shutdown path
  * ({@link server/threads/threadServer}) awaits {@link runShutdownDrains} before `closeServers`, and
- * extends its termination backstops (see manageThreads `extendShutdownDeadline`) only while
- * {@link shutdownDrainsHaveWork} reports real in-flight work — so a worker that hangs for an unrelated
+ * extends its termination backstops (see manageThreads `extendShutdownDeadline`) to the drain deadline only
+ * while {@link shutdownDrainsHaveWork} reports real in-flight work — so a worker that hangs for an unrelated
  * reason is still force-killed on the normal short timeout.
  *
  * State is module-local, so it is naturally per-worker (each worker is a fresh module realm).
@@ -26,17 +26,27 @@ const DEFAULT_DRAIN_CEILING_MS = 600_000; // 10 minutes
 export const MAX_TIMER_MS = 2_147_483_647; // 2^31 - 1
 
 /**
- * The configured drain ceiling in ms. Config values can arrive as strings from YAML / HARPER_CONFIG,
- * so coerce; but treat blank/null/empty as "unset" and fall back to the default (a blank config must
- * not read as `Number('') === 0`, which would silently disable the drain). Clamp to the max timer
- * value so a huge misconfig can't overflow setTimeout. Used both to size the drain deadline and to cap
- * the main thread's force-terminate extension. An explicit `0` still disables draining.
+ * A configured duration in ms. Config values can arrive as strings from YAML / HARPER_CONFIG, so coerce;
+ * but treat blank/null/empty as "unset" and fall back to the default (a blank config must not read as
+ * `Number('') === 0`, which would silently disable the drain). Clamp to the max timer value so a huge
+ * misconfig can't overflow setTimeout. An explicit `0` passes through.
  */
-export function getShutdownDrainCeilingMs(): number {
-	const raw = env.get(CONFIG_PARAMS.REPLICATION_BLOBSENDDRAINTIMEOUT);
-	if (raw === null || raw === undefined || String(raw).trim() === '') return DEFAULT_DRAIN_CEILING_MS;
+function configuredMs(param: string, fallback: number): number {
+	const raw = env.get(param);
+	if (raw === null || raw === undefined || String(raw).trim() === '') return fallback;
 	const ms = Number(raw);
-	return Number.isFinite(ms) && ms >= 0 ? Math.min(ms, MAX_TIMER_MS) : DEFAULT_DRAIN_CEILING_MS;
+	return Number.isFinite(ms) && ms >= 0 ? Math.min(ms, MAX_TIMER_MS) : fallback;
+}
+
+/** Sizes the drain deadline and caps the main thread's force-terminate extension. `0` disables draining. */
+export function getShutdownDrainCeilingMs(): number {
+	return configuredMs(CONFIG_PARAMS.REPLICATION_BLOBSENDDRAINTIMEOUT, DEFAULT_DRAIN_CEILING_MS);
+}
+
+const DEFAULT_MQTT_DISCONNECT_WINDOW_MS = 2000;
+
+export function getMqttDisconnectWindowMs(): number {
+	return configuredMs(CONFIG_PARAMS.MQTT_SHUTDOWNDISCONNECTWINDOW, DEFAULT_MQTT_DISCONNECT_WINDOW_MS);
 }
 
 export function trackThreadDrains<Thread>(threads: Iterable<Thread>, onDrained: () => void) {
@@ -52,16 +62,12 @@ const DEV_MODE_PROCESS_SHUTDOWN_TIMEOUT_MS = 30000;
 
 /**
  * `threads.shutdownTimeout`: how long a terminating signal waits for the graceful shutdown before the process
- * exits anyway. Coerced and clamped like {@link getShutdownDrainCeilingMs}: config strings survive validation
- * here, a blank value is unset, and `0` exits at once.
+ * exits anyway. `0` exits at once.
  */
 export function getProcessShutdownTimeoutMs(): number {
 	const devMode = process.env.DEV_MODE === 'true' || process.env.DEV_MODE === '1';
 	const fallback = devMode ? DEV_MODE_PROCESS_SHUTDOWN_TIMEOUT_MS : DEFAULT_PROCESS_SHUTDOWN_TIMEOUT_MS;
-	const raw = env.get(CONFIG_PARAMS.THREADS_SHUTDOWNTIMEOUT);
-	if (raw === null || raw === undefined || String(raw).trim() === '') return fallback;
-	const ms = Number(raw);
-	return Number.isFinite(ms) && ms >= 0 ? Math.min(ms, MAX_TIMER_MS) : fallback;
+	return configuredMs(CONFIG_PARAMS.THREADS_SHUTDOWNTIMEOUT, fallback);
 }
 
 /**
