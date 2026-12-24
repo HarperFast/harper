@@ -174,6 +174,8 @@ storage:
 
 If the process exits before a deferred reclamation runs, the file is left behind until the `cleanup_orphan_blobs` operation reclaims it — a longer window widens that gap.
 
+A superseded file is also left for `cleanup_orphan_blobs` when Harper cannot track references to it while it waits.
+
 ## Read & Write Behavior
 
 ### `storage.prefetchWrites`
