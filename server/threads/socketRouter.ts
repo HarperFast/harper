@@ -211,7 +211,7 @@ function reportDedicatedWorker(application: string, report: () => void) {
 }
 
 function reportIsolatedFailure(application: string, error: Error, message: string) {
-	reportDedicatedWorker(application, () => componentLifecycle.workerFailed(application, error, message));
+	reportDedicatedWorker(application, () => componentLifecycle.dedicatedWorkerFailed(application, error, message));
 }
 
 // The failure marks are this thread's record of the worker, so a running worker clears them even when a later report
@@ -220,7 +220,7 @@ export function markDedicatedWorkerRunning(application: string): void {
 	componentLifecycle.completed(application);
 	if (dedicatedWorkerOwnsStatus(application)) {
 		reportDedicatedWorker(application, () =>
-			componentLifecycle.loaded(application, `Dedicated worker for '${application}' is running`)
+			componentLifecycle.dedicatedWorkerRunning(application, `Dedicated worker for '${application}' is running`)
 		);
 	}
 }
@@ -292,7 +292,9 @@ export function reportIsolatedRefusal(name: string, refusal: string) {
 		`Application '${name}' is isolated but gets no dedicated worker: ${refusal}; it is not loaded anywhere`
 	);
 	if (!logged) harperLogger.error(error.message);
-	reportDedicatedWorker(name, () => componentLifecycle.workerFailed(name, error, `Component '${name}' failed to load`));
+	reportDedicatedWorker(name, () =>
+		componentLifecycle.dedicatedWorkerFailed(name, error, `Component '${name}' failed to load`)
+	);
 }
 
 /**
