@@ -1,0 +1,3 @@
+rest: true
+sharedLoadProbe:
+  timeout: 10000
