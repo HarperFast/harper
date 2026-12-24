@@ -26,6 +26,9 @@ const {
 	cleanupUnusedBlobs,
 	collectRetainedFileIds,
 	getFileId,
+	markReplicatedBlobReceive,
+	captureUnusedBlobs,
+	endUnusedBlobCapture,
 	saveBlob,
 	decodeFromDatabase,
 	startPreCommitBlobsForRecord,
@@ -703,6 +706,21 @@ describe('Blob test', () => {
 		second.release();
 		second.release();
 		assert.equal(state.watches, 0, 'a watch is withdrawn once, by its last user');
+	});
+	it('a skipped write watches only files that its cleanup can reclaim', async () => {
+		const store = BlobTest.primaryStore.rootStore;
+		const [own, received] = [await createBlob(randomBytes(20000)), await createBlob(randomBytes(20000))];
+		await BlobTest.put({ id: 530971, blob: own });
+		await BlobTest.put({ id: 530972, blob: received });
+		markReplicatedBlobReceive(received);
+		const watches = (blob) => getBlobHoldStateForTesting(store, getFileId(blob)).watches;
+		const captured = captureUnusedBlobs([{ skipped: true, savedBlobs: [own, received] }]);
+		assert.deepEqual([watches(own), watches(received)], [1, 0]);
+		endUnusedBlobCapture(captured);
+		assert.equal(watches(own), 0);
+		assert.equal(captureUnusedBlobs([{ skipped: true, savedBlobs: [received] }]), undefined);
+		await BlobTest.delete(530971);
+		await BlobTest.delete(530972);
 	});
 	it('a reference to a colliding file between capture and release does not cancel the release (#5309)', async () => {
 		setDeletionDelay(0);
