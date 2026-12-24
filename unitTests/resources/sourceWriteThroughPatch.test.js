@@ -55,6 +55,8 @@ describe('Incremental writes through a caching table to its source', function ()
 		await origin.gates.shift();
 		if (origin.failure) throw origin.failure;
 		if (origin.answersStatus) return { status: origin.answersStatus, headers: {}, body: 'part' };
+		if (origin.answersType)
+			return new Response(JSON.stringify(record), { headers: { 'Content-Type': origin.answersType } });
 		if (origin.notModified) return { status: 304, headers: {} };
 		// the documented conditional read: a source that finds nothing newer answers with the cached record
 		if (origin.conditional && context.replacingVersion) return context.replacingRecord;
@@ -200,6 +202,7 @@ describe('Incremental writes through a caching table to its source', function ()
 				origin.failure = undefined;
 				origin.unavailable = false;
 				origin.answersStatus = undefined;
+				origin.answersType = undefined;
 				origin.availabilityFailure = undefined;
 				origin.gates.length = 0;
 				origin.putGates.length = 0;
@@ -300,6 +303,49 @@ describe('Incremental writes through a caching table to its source', function ()
 				origin.answersStatus = 501;
 				await assert.rejects(
 					async () => Table.patch('not-implemented', { title: 'patched' }),
+					(error) => error.statusCode === 502
+				);
+				assert.strictEqual(origin.puts.length, 0);
+			});
+
+			it('merges into the record in a Response of the source, cached or not', async function () {
+				const record = { id: 'response', price: 10, title: 'original' };
+				origin.records.set('response', record);
+				origin.answersType = 'application/json';
+				await Table.patch('response', { title: 'patched' });
+				assert.deepStrictEqual(origin.puts, [{ ...record, title: 'patched' }]);
+				assert.ok(isStub(Table, 'response'));
+				await Table.get('response');
+				await filled(Table, 'response');
+				await Table.patch('response', { price: 20 });
+				assert.deepStrictEqual(origin.puts[1], { ...record, title: 'patched', price: 20 });
+				// merged into the stored response, the change would be beside the record
+				assert.ok(isStub(Table, 'response'));
+			});
+
+			it('does not write a Response whose body is not parsed as a record', async function () {
+				origin.records.set('unparsed', { id: 'unparsed', title: 'original' });
+				origin.answersType = 'application/octet-stream';
+				await assert.rejects(
+					async () => Table.patch('unparsed', { title: 'patched' }),
+					(error) => error.statusCode === 502
+				);
+				origin.records.set('listed', [{ title: 'original' }]);
+				origin.answersType = 'application/json';
+				await assert.rejects(
+					async () => Table.patch('listed', { title: 'patched' }),
+					(error) => error.statusCode === 502
+				);
+				assert.strictEqual(origin.puts.length, 0);
+			});
+
+			it('does not write a part of the record that a read cached', async function () {
+				seed(origin, 'cached-part');
+				origin.answersStatus = 206;
+				await Table.get('cached-part');
+				await filled(Table, 'cached-part');
+				await assert.rejects(
+					async () => Table.patch('cached-part', { title: 'patched' }),
 					(error) => error.statusCode === 502
 				);
 				assert.strictEqual(origin.puts.length, 0);
@@ -891,7 +937,7 @@ describe('Incremental writes through a caching table to its source', function ()
 
 				(isLMDB ? it.skip : it)('find the record invalidated when the store rejects the commit', async function () {
 					await warm('unstored');
-					const { Transaction } = require('@harperfast/rocksdb-js');
+					const { Transaction } = require('../rocksdbBindings.mts').rocksdbBindings();
 					const targetDb = Table.primaryStore.store.db;
 					const originalCommit = Transaction.prototype.commit;
 					let rejected = 0;
