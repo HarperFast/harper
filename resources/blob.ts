@@ -1973,15 +1973,14 @@ function dispatchReclamationUnlink(filePath: string, pending: PendingReclamation
 
 /**
  * Delete a blob's file without the `storage.blobRetention` wait where possible, else through
- * {@link deleteBlob}'s queue. The caller must have established that no committed record version or
- * retained log entry ever referenced the file.
+ * {@link deleteBlob}'s queue. The caller must have saved the blob in this process, and established
+ * that no committed record version or retained log entry ever referenced its file.
  */
 export function deleteUncommittedBlob(blob: Blob): void {
 	const storageInfo = storageInfoForBlob.get(blob);
 	const filePath = getFilePathForBlob(blob as any);
 	if (!filePath) return;
 	const store = storageInfo.store;
-	// The restored generation owns this path now, so neither unlink nor queue.
 	if (blobRootsReplacedSince(store, storageInfo.restoreEpoch)) return;
 	// A failed save can settle with its stub write still pending (a source that is gone, or a PENDING
 	// marker that timed out), and that write would recreate a file unlinked now.
