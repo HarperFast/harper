@@ -776,7 +776,8 @@ describe('archive staging', function () {
 		it('keeps a record or a charge it cannot read while that could still charge the quota', async function () {
 			const databases = join(root, 'database');
 			const metaDir = join(databases, RESTORE_META_DIR);
-			const tenMinutesAgo = new Date(Date.now() - 10 * 60 * 1000);
+			// past the sweep's 10-minute cutoff, not at it: a sweep in the same millisecond keeps what is exactly there
+			const elevenMinutesAgo = new Date(Date.now() - 11 * 60 * 1000);
 			// a directory in the record's place: a read of it fails, and not as a missing file
 			const unread = (databaseName) => {
 				const path = area(databases, databaseName, earlierId());
@@ -785,7 +786,7 @@ describe('archive staging', function () {
 			};
 			const young = unread('young');
 			const old = unread('old');
-			utimesSync(join(old, 'staged.json'), tenMinutesAgo, tenMinutesAgo);
+			utimesSync(join(old, 'staged.json'), elevenMinutesAgo, elevenMinutesAgo);
 			// nothing there, and not JSON: neither charges anything
 			const absent = area(databases, 'absent', earlierId());
 			const garbled = area(databases, 'garbled', earlierId());
@@ -802,7 +803,7 @@ describe('archive staging', function () {
 			const oldUnread = charge('old-unread', '{}');
 			if (canDenyReads) {
 				for (const path of [youngUnread, oldUnread]) chmodSync(path, 0o000);
-				utimesSync(oldUnread, tenMinutesAgo, tenMinutesAgo);
+				utimesSync(oldUnread, elevenMinutesAgo, elevenMinutesAgo);
 			}
 
 			// the restore that removes its staging is told, so it leaves the area
