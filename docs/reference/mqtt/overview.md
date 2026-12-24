@@ -121,6 +121,44 @@ Existing will rows without a process identifier, including older rows keyed only
 
 Harper handles structured data natively. Messages can be published and received in any supported structured format — JSON, CBOR, or MessagePack — and Harper stores and delivers them as structured objects. Different clients can independently choose their preferred format: one client may publish in JSON while another subscribes and receives in CBOR.
 
+## Event Type
+
+<VersionBadge version="v5.5.0" />
+
+A message Harper delivers to an MQTT v5 subscriber carries a `type` [user property](https://docs.oasis-open.org/mqtt/mqtt/v5.0/os/mqtt-v5.0-os.html#_Toc3901116) naming the event that produced it, except in the cases listed below the example. The values are the same as the `type` field of [server-sent events](../rest/server-sent-events.md) and [WebSocket](../rest/websockets.md) messages:
+
+| `type`    | Delivered for                                                                                      |
+| --------- | -------------------------------------------------------------------------------------------------- |
+| `put`     | The record's current value, on subscribe and after a write (a PATCH included) that leaves a record |
+| `delete`  | A deleted record; for a table record the payload is `null`                                         |
+| `message` | A publish without the `retain` flag                                                                |
+| `patch`   | A partial update, from a custom resource that yields `patch` events                                |
+
+A subscriber can therefore tell a deleted record from a record whose value is `null`, and a record write from a published message, though the payloads are the same as before. With the `mqtt` npm package, read it from the packet:
+
+```javascript
+client.on('message', (topic, payload, packet) => {
+	switch (packet.properties?.userProperties?.type) {
+		case 'put': // the whole record
+			replaceLocalCopy(topic, JSON.parse(payload));
+			break;
+		case 'patch': // only the changed properties
+			mergeIntoLocalCopy(topic, JSON.parse(payload));
+			break;
+		case 'delete':
+			removeLocalCopy(topic);
+			break;
+		case 'message': // a published message; the record is unchanged
+			handleMessage(topic, JSON.parse(payload));
+			break;
+		default: // no type: a null payload may be a delete or a null value
+			refetchRecord(topic);
+	}
+});
+```
+
+Harper sets `type` itself and does not forward user properties a publisher sends. A message carries no `type` when a custom resource yields an event without one, when the property would take the message over the Maximum Packet Size the client declared in its `CONNECT` or over MQTT's 256 MiB packet limit, or when the node the client is connected to runs a version before v5.5.0. MQTT v3.1.1 has no user properties, so v3.1.1 subscribers receive the same bytes as before.
+
 ## Ordering and Distributed Delivery
 
 Harper is designed for distributed, low-latency message delivery. Messages are delivered to subscribers immediately on arrival — Harper does not delay delivery to coordinate consensus across nodes.
@@ -173,36 +211,36 @@ Available events:
 
 ## Feature Support Matrix
 
-| Feature                                       | Support                                                      |
-| --------------------------------------------- | ------------------------------------------------------------ |
-| MQTT v3.1.1 connections                       | ✅                                                           |
-| MQTT v5 connections                           | ✅                                                           |
-| Secure MQTTS (TLS)                            | ✅                                                           |
-| MQTT over WebSockets                          | ✅                                                           |
-| Authentication via username/password          | ✅                                                           |
-| Authentication via mTLS                       | ✅ (added v4.3.0)                                            |
-| Publish                                       | ✅                                                           |
-| Subscribe                                     | ✅                                                           |
-| Multi-level wildcard (`#`)                    | ✅                                                           |
-| Single-level wildcard (`+`)                   | ✅ (added v4.3.0)                                            |
-| QoS 0                                         | ✅                                                           |
-| QoS 1                                         | ✅                                                           |
-| QoS 2                                         | Not fully supported — conversation supported, not guaranteed |
-| Keep-Alive monitoring                         | ✅                                                           |
-| Clean session                                 | ✅                                                           |
-| Durable session                               | ✅                                                           |
-| Distributed durable session                   | Not supported                                                |
-| Last Will                                     | ✅                                                           |
-| MQTT V5 Subscribe retain handling             | ✅ (added v4.3.0)                                            |
-| MQTT V5 User properties                       | Not supported                                                |
-| MQTT V5 Will properties                       | Will Delay Interval during graceful shutdown                 |
-| MQTT V5 Connection properties                 | Not supported                                                |
-| MQTT V5 Connection acknowledgement properties | Not supported                                                |
-| MQTT V5 Publish properties                    | Not supported                                                |
-| MQTT V5 Subscribe properties (general)        | Not supported                                                |
-| MQTT V5 Ack properties                        | Not supported                                                |
-| MQTT V5 AUTH command                          | Not supported                                                |
-| MQTT V5 Shared subscriptions                  | Not supported                                                |
+| Feature                                       | Support                                                                     |
+| --------------------------------------------- | --------------------------------------------------------------------------- |
+| MQTT v3.1.1 connections                       | ✅                                                                          |
+| MQTT v5 connections                           | ✅                                                                          |
+| Secure MQTTS (TLS)                            | ✅                                                                          |
+| MQTT over WebSockets                          | ✅                                                                          |
+| Authentication via username/password          | ✅                                                                          |
+| Authentication via mTLS                       | ✅ (added v4.3.0)                                                           |
+| Publish                                       | ✅                                                                          |
+| Subscribe                                     | ✅                                                                          |
+| Multi-level wildcard (`#`)                    | ✅                                                                          |
+| Single-level wildcard (`+`)                   | ✅ (added v4.3.0)                                                           |
+| QoS 0                                         | ✅                                                                          |
+| QoS 1                                         | ✅                                                                          |
+| QoS 2                                         | Not fully supported — conversation supported, not guaranteed                |
+| Keep-Alive monitoring                         | ✅                                                                          |
+| Clean session                                 | ✅                                                                          |
+| Durable session                               | ✅                                                                          |
+| Distributed durable session                   | Not supported                                                               |
+| Last Will                                     | ✅                                                                          |
+| MQTT V5 Subscribe retain handling             | ✅ (added v4.3.0)                                                           |
+| MQTT V5 User properties                       | `type` on delivered messages (added v5.5.0); not forwarded                  |
+| MQTT V5 Will properties                       | Will Delay Interval during graceful shutdown                                |
+| MQTT V5 Connection properties                 | Not supported                                                               |
+| MQTT V5 Connection acknowledgement properties | Not supported                                                               |
+| MQTT V5 Publish properties                    | Delivered messages carry `type`; a publisher's properties are not forwarded |
+| MQTT V5 Subscribe properties (general)        | Not supported                                                               |
+| MQTT V5 Ack properties                        | Not supported                                                               |
+| MQTT V5 AUTH command                          | Not supported                                                               |
+| MQTT V5 Shared subscriptions                  | Not supported                                                               |
 
 ## Related
 
