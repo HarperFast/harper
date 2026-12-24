@@ -165,6 +165,30 @@ export function interruptedArchiveRestoreReceipt(receipt: RestoreReceipt): boole
 	return isStagedReceipt(receipt) && receipt.route !== 'on_restart' && receipt.state === 'applying';
 }
 
+/**
+ * `archive` admits an interrupted online or offline archive restore too, which the request routes to its
+ * own resume; the restart resume, under the lock, never takes one, since startup does not retry that route.
+ */
+export function resumableReceipt(
+	databaseName: string,
+	read: RestoreReceiptRead,
+	{ archive = false } = {}
+): RestoreReceipt {
+	if (archive && read.kind === 'valid' && interruptedArchiveRestoreReceipt(read.receipt)) return read.receipt;
+	if (
+		read.kind !== 'valid' ||
+		read.receipt.route !== 'on_restart' ||
+		read.receipt.state === 'committed' ||
+		read.receipt.record_lost
+	) {
+		throw new ClientError(
+			`Database '${databaseName}' has no restore to resume: no restart restore is pending and no archive restore was interrupted`,
+			404
+		);
+	}
+	return read.receipt;
+}
+
 /** A receipt that is not `committed` — or that cannot be read — keeps the target undiscoverable. */
 export function receiptBlocksDiscovery(read: RestoreReceiptRead): boolean {
 	if (read.kind === 'absent') return false;

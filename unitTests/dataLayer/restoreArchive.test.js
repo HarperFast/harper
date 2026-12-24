@@ -54,6 +54,7 @@ const {
 	validateRestoreBackup,
 } = require('#src/dataLayer/rocksdbBackup');
 const {
+	releaseUnclaimedStaging,
 	restoreArchiveOffline,
 	restoreBackupFromUpload,
 	resumeArchiveRestoreOffline,
@@ -2045,6 +2046,31 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 			assert.deepStrictEqual(stagingLeft(fixture.name), []);
 		});
 
+		it('refuses resume=true while an LMDB file sits beside the database, running or stopped, and finishes once it is moved', async function () {
+			const fixture = await seededDatabase();
+			await interruptAfterEnginePart(fixture);
+			const before = readFileSync(restoreReceiptPath(fixture.dir));
+			const staged = stagingLeft(fixture.name);
+			const lmdb = `${fixture.dir}.mdb`;
+			writeFileSync(lmdb, 'an LMDB environment');
+			try {
+				const request = { ...SU, operation: 'restore_backup', database: fixture.name, resume: true };
+				const stopped = () => resumeArchiveRestoreOffline(fixture.name);
+				for (const resume of [validateRestoreBackup, restoreBackup, stopped]) {
+					await assert.rejects(resume(request), { statusCode: 409, message: /an LMDB database already exists/ });
+				}
+				assert.deepStrictEqual(readFileSync(restoreReceiptPath(fixture.dir)), before);
+				assert.deepStrictEqual(stagingLeft(fixture.name), staged);
+				assert.strictEqual(readFileSync(lmdb, 'utf8'), 'an LMDB environment');
+			} finally {
+				rmSync(lmdb, { force: true });
+			}
+
+			await requestRestore(fixture.name, { resume: true });
+			assert.deepStrictEqual(await snapshot(loadedItems(fixture.name)), fixture.archived);
+			assert.strictEqual(readRestoreReceipt(fixture.dir).kind, 'absent');
+		});
+
 		it('checks an engine-only archive’s blob files where its engine part was installed, when resumed after it was', async function () {
 			const fixture = await engineOnlyDatabase();
 			const [[blobPath, blobBytes]] = blobFilesOf(fixture.name);
@@ -2452,10 +2478,14 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 			const moved = join(scratch, `${fixture.name}-moved-root`);
 			const configured = env.get(CONFIG_PARAMS.DATABASES);
 			env.setProperty(CONFIG_PARAMS.DATABASES, { ...configured, [fixture.name]: { path: moved } });
+			// the moved database may be using the blob directories that the LMDB refusal says to move
+			const lmdb = `${fixture.dir}.mdb`;
+			writeFileSync(lmdb, 'an LMDB environment');
 			try {
 				assert.notStrictEqual(resolveDatabasePath(fixture.name), fixture.dir, 'precondition: configuration moved it');
 				await boot(fixture.name);
 			} finally {
+				rmSync(lmdb, { force: true });
 				env.setProperty(CONFIG_PARAMS.DATABASES, configured);
 			}
 			const receipt = receiptOf(fixture.dir);
@@ -2482,8 +2512,8 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 			try {
 				await boot(fixture.name);
 				const receipt = receiptOf(fixture.dir);
-				assert.notStrictEqual(receipt.state, 'committed');
-				assert.match(receipt.last_error, /uses the LMDB storage engine/);
+				assert.strictEqual(receipt.state, 'terminal');
+				assert.match(receipt.last_error, /an LMDB database already exists/);
 				assert.strictEqual(readFileSync(lmdb, 'utf8'), 'an LMDB environment');
 				assert.strictEqual(statSync(fixture.dir).ino, engine, 'the database directory was not moved aside');
 				assert.deepStrictEqual(stagingLeft(fixture.name), staged, 'the archive stays staged');
@@ -2682,6 +2712,61 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 				const request = { ...SU, operation: 'restore_backup', database: 'refused', sha256, ...fields };
 				await assert.rejects(validateRestoreBackup(request), /this request uploads none/, JSON.stringify(fields));
 				await assert.rejects(restoreBackup(request), /this request uploads none/, JSON.stringify(fields));
+			}
+		});
+
+		it('removes the staging of a queued archive when an LMDB file appears beside the database before its job runs', async function () {
+			const fixture = await seededDatabase();
+			const lmdb = `${fixture.dir}.mdb`;
+			for (const options of [{}, { on_restart: true, retain_previous: false }]) {
+				const jobId = await seedJob();
+				let queued;
+				const payload = Readable.from([fixture.archive]);
+				await restoreBackupFromUpload(
+					{ ...SU, operation: 'restore_backup', database: fixture.name, ...options, payload },
+					async (json) => {
+						await validateRestoreBackup(json);
+						queued = json;
+						return { message: `Starting job with id ${jobId}`, job_id: jobId };
+					}
+				);
+				assert.notDeepStrictEqual(stagingLeft(fixture.name), [], 'precondition: the archive is staged');
+				writeFileSync(lmdb, 'an LMDB environment');
+				try {
+					await assert.rejects(
+						asJob(jobId, () => restoreBackup(queued)),
+						/LMDB/,
+						JSON.stringify(options)
+					);
+					assert.deepStrictEqual(stagingLeft(fixture.name), [], JSON.stringify(options));
+					assert.strictEqual(readRestoreReceipt(fixture.dir).kind, 'absent');
+					assert.strictEqual(readFileSync(lmdb, 'utf8'), 'an LMDB environment');
+				} finally {
+					rmSync(lmdb, { force: true });
+				}
+			}
+			assert.deepStrictEqual(await snapshot(loadedItems(fixture.name)), fixture.live);
+		});
+
+		it('removes the staging of a job that will not run while an LMDB file sits beside the database', async function () {
+			const fixture = await seededDatabase();
+			const lmdb = `${fixture.dir}.mdb`;
+			let queued;
+			await restoreBackupFromUpload(
+				{ ...SU, operation: 'restore_backup', database: fixture.name, payload: Readable.from([fixture.archive]) },
+				async (json) => {
+					queued = json;
+					return { message: 'Starting job with id never-started', job_id: 'never-started' };
+				}
+			);
+			assert.notDeepStrictEqual(stagingLeft(fixture.name), [], 'precondition: the archive is staged');
+			writeFileSync(lmdb, 'an LMDB environment');
+			try {
+				await releaseUnclaimedStaging(queued, queued.staging_id);
+				assert.deepStrictEqual(stagingLeft(fixture.name), []);
+				assert.strictEqual(readFileSync(lmdb, 'utf8'), 'an LMDB environment');
+			} finally {
+				rmSync(lmdb, { force: true });
 			}
 		});
 
