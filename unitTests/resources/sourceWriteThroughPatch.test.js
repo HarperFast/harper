@@ -60,6 +60,13 @@ describe('Incremental writes through a caching table to its source', function ()
 		if (origin.notModified) return { status: 304, headers: {} };
 		// the documented conditional read: a source that finds nothing newer answers with the cached record
 		if (origin.conditional && context.replacingVersion) return context.replacingRecord;
+		if (origin.unconvertible)
+			return {
+				...record,
+				toJSON() {
+					throw Object.assign(new Error('no related record'), { statusCode: 404 });
+				},
+			};
 		return record && (record.banner ? { ...record, banner: createBlob(record.banner) } : { ...record });
 	}
 	function gate(origin, gates = origin.gates) {
@@ -203,6 +210,7 @@ describe('Incremental writes through a caching table to its source', function ()
 				origin.unavailable = false;
 				origin.answersStatus = undefined;
 				origin.answersType = undefined;
+				origin.unconvertible = false;
 				origin.availabilityFailure = undefined;
 				origin.gates.length = 0;
 				origin.putGates.length = 0;
@@ -319,7 +327,6 @@ describe('Incremental writes through a caching table to its source', function ()
 				await filled(Table, 'response');
 				await Table.patch('response', { price: 20 });
 				assert.deepStrictEqual(origin.puts[1], { ...record, title: 'patched', price: 20 });
-				// merged into the stored response, the change would be beside the record
 				assert.ok(isStub(Table, 'response'));
 			});
 
@@ -355,6 +362,45 @@ describe('Incremental writes through a caching table to its source', function ()
 				origin.answersStatus = 404;
 				await Table.patch('answered-missing', { title: 'created' });
 				assert.deepStrictEqual(origin.puts, [{ id: 'answered-missing', title: 'created' }]);
+			});
+
+			it('does not take a 404 thrown while converting the record as a missing record', async function () {
+				origin.records.set('unconvertible', { id: 'unconvertible', title: 'original' });
+				origin.unconvertible = true;
+				await assert.rejects(async () => Table.patch('unconvertible', { title: 'patched' }), /no related record/);
+				assert.strictEqual(origin.puts.length, 0);
+			});
+
+			it('releases the record lock when looking at the cached record throws', async function () {
+				seed(origin, 'unreadable');
+				await Table.get('unreadable');
+				await filled(Table, 'unreadable');
+				const { primaryStore } = Table;
+				const getEntry = primaryStore.getEntry;
+				let thrown = 0;
+				// a record whose `headers` attribute has a resolver that throws
+				primaryStore.getEntry = function (...args) {
+					const entry = getEntry.apply(this, args);
+					if (!primaryStore.hasLock('unreadable')) return entry;
+					const value = Object.create(entry.value, {
+						headers: {
+							get() {
+								thrown++;
+								throw new Error('resolver failed');
+							},
+						},
+					});
+					return { ...entry, value };
+				};
+				try {
+					await assert.rejects(async () => Table.patch('unreadable', { title: 'patched' }), /resolver failed/);
+				} finally {
+					primaryStore.getEntry = getEntry;
+				}
+				assert.strictEqual(thrown, 1);
+				assert.ok(!primaryStore.hasLock('unreadable'));
+				await Table.patch('unreadable', { title: 'patched' });
+				await assertOrigin(origin, 'unreadable', { title: 'patched' });
 			});
 
 			it('does not take a failed availability check as a missing record', async function () {
@@ -585,6 +631,12 @@ describe('Incremental writes through a caching table to its source', function ()
 					const deleting = Table.delete('kept', context);
 					patching.catch?.(() => {});
 					deleting.catch?.(() => {});
+					// LMDB stages a write once its record has loaded, and one staged after the refusal is not part of this
+					await waitFor(() => {
+						let staged = 0;
+						for (let link = context.transaction; link; link = link.next) staged += link.writes.length;
+						return staged === 2;
+					});
 					await Refusing.put('refused', { title: 'replacement' }, context);
 				});
 				await assert.rejects(committing, (error) => error.statusCode === 405);
