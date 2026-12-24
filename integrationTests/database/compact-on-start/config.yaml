@@ -1,0 +1,3 @@
+graphqlSchema:
+  files: schema.graphql
+rest: true
