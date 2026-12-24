@@ -2206,6 +2206,26 @@ describe('Blob test', () => {
 			await waitFor(() => !existsSync(held.path), { timeout: 8000, message: 'reclaimed once the hold is released' });
 		});
 
+		it('neither takes nor releases a claim on the hold slot it shares', async () => {
+			const claimedByAnotherFile = -1 << 20;
+			const first = await savedStreamBlob('c');
+			const { table, slot } = getBlobHoldStateForTesting(first.store, getFileId(first.blob));
+			deleteUncommittedBlob(first.blob);
+			assert.strictEqual(Atomics.load(table, slot), 0, 'a write in this slot must not be refused meanwhile');
+			await waitFor(() => !isQueued(first) && !existsSync(first.path));
+
+			const second = await savedStreamBlob('d');
+			const state = getBlobHoldStateForTesting(second.store, getFileId(second.blob));
+			Atomics.store(state.table, state.slot, claimedByAnotherFile);
+			try {
+				deleteUncommittedBlob(second.blob);
+				await waitFor(() => !isQueued(second) && !existsSync(second.path));
+				assert.strictEqual(Atomics.load(state.table, state.slot), claimedByAnotherFile);
+			} finally {
+				Atomics.store(state.table, state.slot, 0);
+			}
+		});
+
 		it('leaves a path alone once a restore has replaced the generation that saved it', async () => {
 			const fenced = await savedStreamBlob('r');
 			const stale = await savedStreamBlob('t');

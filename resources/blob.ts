@@ -1936,12 +1936,12 @@ function runReclamation(): void {
 					`still held, but has reached the blob retention age cap`
 			);
 		}
-		dispatchReclamationUnlink(filePath, pending);
+		dispatchReclamationUnlink(filePath, pending, !expired);
 	}
 	if (earliest !== Infinity) scheduleReclamation(earliest);
 }
 
-function dispatchReclamationUnlink(filePath: string, pending: PendingReclamation): void {
+function dispatchReclamationUnlink(filePath: string, pending: PendingReclamation, claimed: boolean): void {
 	const storageInfo = pending.fileInfo;
 	// Keep the entry until the unlink lands so a concurrent re-reference can tell that the file is
 	// already going away instead of silently adopting a doomed path.
@@ -1963,7 +1963,7 @@ function dispatchReclamationUnlink(filePath: string, pending: PendingReclamation
 		if (pendingReclamation.size === 0) queueTailDeadline = 0;
 		// Hand the slot back: it is shared by hash, so leaving it claimed would make every later
 		// hold on a colliding fileId report the file as already reclaimed.
-		releaseReclaimClaim(storageInfo);
+		if (claimed) releaseReclaimClaim(storageInfo);
 		if (error && (error as NodeJS.ErrnoException).code !== 'ENOENT') {
 			logger.debug?.('Error trying to remove blob file', error);
 			settleReclamationWaiters(pending, error);
@@ -1989,7 +1989,8 @@ export function deleteUncommittedBlob(blob: Blob): void {
 		return;
 	}
 	try {
-		if (isBlobHeld(storageInfo, true)) {
+		// Not claimed: nothing else can reach this file, and a claim refuses unrelated writes in its slot.
+		if (isBlobHeld(storageInfo)) {
 			queueBlobReclamation(blob);
 			return;
 		}
@@ -2009,7 +2010,7 @@ export function deleteUncommittedBlob(blob: Blob): void {
 		supersededAt: now,
 	};
 	pendingReclamation.set(filePath, pending);
-	dispatchReclamationUnlink(filePath, pending);
+	dispatchReclamationUnlink(filePath, pending, false);
 }
 
 /**
