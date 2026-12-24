@@ -2244,18 +2244,21 @@ describe('Blob test', () => {
 			const saved = await savedStreamBlob('a');
 			const failed = await failedStreamBlob();
 			deleteUncommittedBlob(failed.blob, failed.generation);
-			assert.strictEqual(isQueued(failed), true);
+			const alreadyQueued = await savedStreamBlob('q');
+			deleteBlob(alreadyQueued.blob);
+			deleteUncommittedBlob(alreadyQueued.blob, alreadyQueued.generation);
+			assert(isQueued(failed) && isQueued(alreadyQueued));
 			const { databaseName } = saved.store;
 			await blockBlobSavesForRestore(databaseName, 'restore-first');
-			for (const { path } of [saved, failed]) writeFileSync(path, 'restored bytes');
+			for (const { path } of [saved, failed, alreadyQueued]) writeFileSync(path, 'restored bytes');
 			await blockBlobSavesForRestore(databaseName, 'restore-second');
 			resumeBlobSavesForRestore('restore-first');
 			resumeBlobSavesForRestore('restore-second', false);
 			deleteUncommittedBlob(saved.blob, saved.generation);
 			assert.strictEqual(isQueued(saved), false);
-			await waitFor(() => !isQueued(failed));
+			await waitFor(() => !isQueued(failed) && !isQueued(alreadyQueued));
 			await delay(400);
-			for (const { path } of [saved, failed]) {
+			for (const { path } of [saved, failed, alreadyQueued]) {
 				assert.strictEqual(readFileSync(path, 'utf8'), 'restored bytes');
 				unlinkSync(path);
 			}
@@ -2274,18 +2277,30 @@ describe('Blob test', () => {
 			unlinkSync(failed.path);
 		});
 
+		const declareRoot = (database) =>
+			table({
+				table: 'DroppedBlob',
+				database,
+				attributes: [
+					{ name: 'id', isPrimaryKey: true },
+					{ name: 'blob', type: 'Blob' },
+				],
+			}).primaryStore.rootStore;
+
+		it('unlinks at once a file whose path a dropped database still has queued', async () => {
+			setDeletionDelay(5000);
+			const old = await savedStreamBlob('o', declareRoot('uncommittedblobreuse'));
+			deleteBlob(old.blob);
+			await dropDatabase('uncommittedblobreuse');
+			const fresh = await savedStreamBlob('n', declareRoot('uncommittedblobreuse'));
+			assert.strictEqual(fresh.path, old.path, 'the recreated database reuses the file id');
+			deleteUncommittedBlob(fresh.blob, fresh.generation);
+			await waitFor(() => !existsSync(fresh.path), { timeout: 1500 });
+		});
+
 		it('leaves the files of a recreated database alone', async () => {
 			setDeletionDelay(300);
-			const declare = () =>
-				table({
-					table: 'DroppedBlob',
-					database: 'uncommittedblobdrop',
-					attributes: [
-						{ name: 'id', isPrimaryKey: true },
-						{ name: 'blob', type: 'Blob' },
-					],
-				}).primaryStore.rootStore;
-			const store = declare();
+			const store = declareRoot('uncommittedblobdrop');
 			const saved = await savedStreamBlob('a', store);
 			const failed = await failedStreamBlob(store);
 			deleteUncommittedBlob(failed.blob, failed.generation);
@@ -2293,7 +2308,7 @@ describe('Blob test', () => {
 			assert.strictEqual(failedState.pendingReclamation, true);
 			await dropDatabase('uncommittedblobdrop');
 			assert(!existsSync(saved.path) && !existsSync(failed.path), 'the drop removes the blob roots');
-			declare();
+			declareRoot('uncommittedblobdrop');
 			for (const { path } of [saved, failed]) {
 				mkdirSync(dirname(path), { recursive: true });
 				writeFileSync(path, 'recreated bytes');
