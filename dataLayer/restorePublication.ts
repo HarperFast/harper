@@ -18,7 +18,11 @@ import { databaseRoots, resetDatabases } from '../resources/databases.ts';
 import { acquireMembershipFence, assertNoReplicationPeers } from '../server/replicationMembership.ts';
 import { JobCompletion } from '../server/jobs/deferredJobCompletion.ts';
 import { pinBackup, readBackupPin, unpinBackup, type BackupPin } from './backupRepository.ts';
-import { assertBlobSnapshotRestorable, assertEngineOnlyRestoreAllowed } from './blobBackup.ts';
+import {
+	assertBlobSnapshotRestorable,
+	assertEngineOnlyRestoreAllowed,
+	assertRestoreDestinationsUsable,
+} from './blobBackup.ts';
 import type { BackupManifest } from './backupManifest.ts';
 import {
 	RESTORE_META_DIR,
@@ -470,6 +474,11 @@ async function claimManagedSource(request: PublishRestoreRequest): Promise<Claim
 				backupHasBlobs: selected.manifest.blobs,
 				allowEngineOnly: request.allowEngineOnly,
 			});
+			await assertRestoreDestinationsUsable(
+				targetDatabase,
+				databaseDir,
+				selected.manifest.blobs ? request.blobRoots : []
+			);
 			const claimed = beginRestoreForDatabase(databaseDir, targetDatabase, backupDir, (preexisting, claimLock) => {
 				const earlier = admitOverEarlierReceipt(databaseDir, targetDatabase, request.route);
 				assertTargetClaimable(

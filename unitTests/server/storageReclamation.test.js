@@ -606,6 +606,18 @@ describe('storageReclamation module', function () {
 
 				assert.equal(stats.basis, 'filesystem');
 			});
+
+			it('uses a report its caller judged fresh, though it has aged out since', async function () {
+				// one admission judges its report once, so a part read after the report ages out is not moved to statfs
+				const report = { usedBytes: 1, quotaBytes: QUOTA_100GB, updatedAt: Date.now() - 10 * 60 * 1000 };
+				const stats = await storageReclamation.getStorageSpaceStats(tmpDir, report);
+				assert.equal(stats.basis, 'quota');
+				assert.equal(stats.available, QUOTA_100GB - 1);
+				assert.equal((await storageReclamation.getStorageSpaceStats(tmpDir, null)).basis, 'filesystem');
+				// but not one that is no report at all
+				const invalid = await storageReclamation.getStorageSpaceStats(tmpDir, { ...report, quotaBytes: 0 });
+				assert.equal(invalid.basis, 'filesystem');
+			});
 		});
 
 		describe('defaultGetAvailableSpaceRatio', function () {
