@@ -3774,7 +3774,11 @@ export function captureUnusedBlobs(
 ): Map<Blob, CapturedBlob> | undefined {
 	let blobs: Blob[] | undefined;
 	for (const write of writes) {
-		if (write?.savedBlobs && (write.skipped || write.superseded)) (blobs ??= []).push(...write.savedBlobs);
+		if (!write?.savedBlobs || !(write.skipped || write.superseded)) continue;
+		for (const blob of write.savedBlobs) {
+			// cleanup leaves a received file to its receive
+			if (!storageInfoForBlob.get(blob)?.replicationReceive) (blobs ??= []).push(blob);
+		}
 	}
 	if (!blobs) return;
 	const captured = new Map<Blob, CapturedBlob>();
