@@ -1266,8 +1266,14 @@ interface PendingReclamation {
 	deadline: number;
 	enqueuedAt: number;
 	supersededAt: number;
+	// Only for a file nothing ever committed: the `blobRestoreGeneration` its path was minted under
+	savedAt?: BlobRestoreGeneration;
 	unlinking?: boolean;
 	waiters?: Array<{ resolve: () => void; reject: (error: Error) => void }>;
+}
+interface BlobRestoreGeneration {
+	database?: string;
+	epoch: number;
 }
 // Keyed by file path, which is unique per store — a fileId is a per-store counter, so two databases
 // can hold the same one.
@@ -1869,6 +1875,10 @@ function runReclamation(): void {
 	let earliest = Infinity;
 	for (const [filePath, pending] of pendingReclamation) {
 		if (pending.unlinking) continue;
+		if (pending.savedAt && !ownsUncommittedPath(pending.fileInfo.store, pending.savedAt)) {
+			dropReclamation(filePath, pending);
+			continue;
+		}
 		// Unlinking during a restore would delete bytes it just wrote at this path.
 		if (isBlobRestoreFenced(pending.fileInfo?.store)) continue;
 		if (pending.deadline > now) {
@@ -1970,32 +1980,30 @@ function dispatchReclamationUnlink(filePath: string, pending: PendingReclamation
 	});
 }
 
+/** False once a restore, or a drop and recreate, may have given a never-committed file's path to other data. */
+function ownsUncommittedPath(store: any, savedAt: BlobRestoreGeneration): boolean {
+	return store?.status !== 'closed' && !blobRestoreGenerationChanged(savedAt);
+}
+
 /**
- * Delete a blob's file without the `storage.blobRetention` wait where possible, else through
- * {@link deleteBlob}'s queue. The caller must have established that no committed record version or
- * retained log entry ever referenced the file, and pass the {@link blobRestoreGeneration} it read before
- * saving the blob: a restore since then may own the path, so the file is left to `cleanupOrphans`.
+ * Delete the file of a blob that no committed record version or retained log entry ever referenced, and
+ * that no reader holds. A completed save skips the `storage.blobRetention` wait. `savedAt` is the
+ * {@link blobRestoreGeneration} read before the save; a file whose database was restored or closed since
+ * is left to `cleanupOrphans`.
  */
-export function deleteUncommittedBlob(blob: Blob, savedAt: { database?: string; epoch: number }): void {
+export function deleteUncommittedBlob(blob: Blob, savedAt: BlobRestoreGeneration): void {
 	const filePath = getFilePathForBlob(blob as any);
-	if (!filePath || blobRestoreGenerationChanged(savedAt)) return;
+	if (!filePath || pendingReclamation.has(filePath)) return;
 	const storageInfo = storageInfoForBlob.get(blob);
+	if (!ownsUncommittedPath(storageInfo.store, savedAt)) return;
 	// A failed save can settle with its stub write still pending (a source that is gone, or a PENDING
 	// marker that timed out), and that write would recreate a file unlinked now.
-	if (!storageInfo.saved || pendingReclamation.has(filePath)) {
+	if (!storageInfo.saved) {
 		queueBlobReclamation(blob);
+		pendingReclamation.get(filePath)!.savedAt = savedAt;
 		return;
 	}
-	try {
-		// Not claimed: nothing else can reach this file, and a claim refuses unrelated writes in its slot.
-		if (isBlobHeld(storageInfo)) {
-			queueBlobReclamation(blob);
-			return;
-		}
-	} catch {
-		queueBlobReclamation(blob);
-		return;
-	}
+	// The hold slot is neither read nor claimed: only another file with the same hash can be using it.
 	const now = Date.now();
 	const pending: PendingReclamation = {
 		blobs: [new WeakRef(blob)],
@@ -2249,7 +2257,7 @@ function isBlobRestoreFenced(store: any): boolean {
  * A token for work that outlives a single check -- an orphan sweep, say -- so it can tell whether any
  * restore has touched this database since it started, not merely whether one is running right now.
  */
-export function blobRestoreGeneration(store: any): { database?: string; epoch: number; fenced: boolean } {
+export function blobRestoreGeneration(store: any): BlobRestoreGeneration & { fenced: boolean } {
 	const database = blobSaveDatabaseName(store);
 	return {
 		database,
@@ -2259,7 +2267,7 @@ export function blobRestoreGeneration(store: any): { database?: string; epoch: n
 }
 
 /** True once a restore has fenced this database since `since` was taken, or is fencing it now. */
-export function blobRestoreGenerationChanged(since: { database?: string; epoch: number }): boolean {
+export function blobRestoreGenerationChanged(since: BlobRestoreGeneration): boolean {
 	if (!since.database) return false;
 	if (blobRestoreFences.has(since.database)) return true;
 	return (blobRestoreEpochs.get(since.database) ?? 0) !== since.epoch;
