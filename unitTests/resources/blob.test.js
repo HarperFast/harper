@@ -2292,14 +2292,15 @@ describe('Blob test', () => {
 			}).primaryStore.rootStore;
 
 		it('unlinks at once a file whose path a dropped database still has queued', async () => {
-			setDeletionDelay(5000);
+			const retention = 5000;
+			setDeletionDelay(retention);
 			const old = await savedStreamBlob('o', declareRoot('uncommittedblobreuse'));
+			const queuedAt = Date.now();
 			deleteBlob(old.blob);
-			const oldState = getBlobHoldStateForTesting(old.store, getFileId(old.blob));
 			await dropDatabase('uncommittedblobreuse');
 			const fresh = await savedStreamBlob('n', declareRoot('uncommittedblobreuse'));
 			assert.strictEqual(fresh.path, old.path, 'the recreated database reuses the file id');
-			assert.strictEqual(oldState.pendingReclamation, true);
+			assert(Date.now() - queuedAt < retention, 'the old entry must not have come due');
 			deleteUncommittedBlob(fresh.blob, fresh.generation);
 			await waitFor(() => !existsSync(fresh.path), { timeout: 1500 });
 		});

@@ -7649,7 +7649,6 @@ export function replicateOverWS(
 	// Blobs whose file was (or is being) repaired IN PLACE (#699): these are files a committed
 	// record already references, so they must never enter a decode-failure/relocation cleanup list.
 	const inPlaceRepairedBlobs = new WeakSet();
-	// Created by the first blob minted inside a resume window.
 	let skippedBlobReclaimer: SkippedBlobReclaimer<Blob, ReturnType<typeof blobRestoreGeneration>> | undefined;
 	// Latch a resume's leading-duplicate repair window OFF once the resumed stream has passed the
 	// re-delivered span: a run of stored-entry misses means later records are new and the per-record
