@@ -954,6 +954,31 @@ export function admitCheckpoint(
 	return { startByLog, boundaries, retainsZeroStarts };
 }
 
+const SCOPE_PARTS = 9;
+const FILTER_KEY_PART = 8;
+// 5.5.0-alpha.1 appended the digest to the filter key
+const LEGACY_ROW_SCOPE = /(?:^|\|)rowAccess:[\w-]{43}$/;
+/**
+ * `scope` without its bound `@rowAccess` read scope, or undefined when it is not a `checkpointScope`. `legacyDigest`
+ * also reads one at the end of a nine-part scope's filter key, where 5.5.0-alpha.1 put it for a principal the rules
+ * can scope.
+ */
+export function scopeWithoutRowAccess(scope: string, legacyDigest: boolean): string | undefined {
+	let parts: unknown;
+	try {
+		parts = JSON.parse(scope);
+	} catch {
+		return undefined;
+	}
+	if (!Array.isArray(parts) || (parts.length !== SCOPE_PARTS && parts.length !== SCOPE_PARTS + 1)) return undefined;
+	const filterKey = parts[FILTER_KEY_PART];
+	const legacy =
+		legacyDigest && parts.length === SCOPE_PARTS && typeof filterKey === 'string' && LEGACY_ROW_SCOPE.exec(filterKey);
+	// with no separator before the digest, there was no application key
+	if (legacy) parts[FILTER_KEY_PART] = legacy[0].startsWith('|') ? filterKey.slice(0, legacy.index) : null;
+	return JSON.stringify(parts.slice(0, SCOPE_PARTS));
+}
+
 /** Canonical scope identity: what a checkpoint's evaluation guarantee is bound to. */
 export function checkpointScope(parts: {
 	database: string;
@@ -965,8 +990,10 @@ export function checkpointScope(parts: {
 	includeSuperseded?: boolean;
 	onlyChildren?: boolean;
 	filterKey?: string;
+	/** A digest of the principal's bound `@rowAccess` read scope; a scope without one has one part fewer. */
+	rowScope?: string;
 }): string {
-	return JSON.stringify([
+	const scope: unknown[] = [
 		parts.database,
 		parts.table,
 		parts.tableGeneration ?? null,
@@ -976,5 +1003,7 @@ export function checkpointScope(parts: {
 		Boolean(parts.includeSuperseded),
 		Boolean(parts.onlyChildren),
 		parts.filterKey ?? null,
-	]);
+	];
+	if (parts.rowScope !== undefined) scope.push(parts.rowScope);
+	return JSON.stringify(scope);
 }

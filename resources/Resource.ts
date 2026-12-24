@@ -20,7 +20,7 @@ import {
 import { isReadOnlyMode, readOnlyModeError } from './readOnlyMode.ts';
 import { IterableEventQueue } from './IterableEventQueue.ts';
 import { _assignPackageExport } from '../globals.js';
-import { ClientError, AccessViolation } from '../utility/errors/hdbError.ts';
+import { ClientError, AccessViolation, RowAccessRulesChangedError } from '../utility/errors/hdbError.ts';
 import { transaction, contextStorage } from './transaction.ts';
 import { parseQuery } from './search.ts';
 import { RequestTarget } from './RequestTarget.ts';
@@ -1341,13 +1341,12 @@ function registerLiveSubscriptionForContext(
 				// (authExpiresAt above) and closing are their only revocation besides allowRead. An identity
 				// provider's change ends its principal's subscriptions as it does its requests, and its role is read again.
 				if (user._identityProvider === true) {
-					// the scope its subscription delivers under was bound from the rules it was admitted with
-					if (rowAccessRulesVersion() !== rulesAtAdmission) return false;
 					providerTokens ??= await import('../security/authn/jwtProviders/providerTokens.ts');
 					const current = providerTokens.currentProviderPrincipal(providerPrincipal);
 					if (!current) return false;
 					if (current !== providerPrincipal && context) (context as any).user = current;
 					providerPrincipal = current;
+					if (rowAccessRulesVersion() !== rulesAtAdmission) throw new RowAccessRulesChangedError();
 				}
 				fresh = viewer = providerPrincipal;
 			} else {
@@ -1384,6 +1383,9 @@ function registerLiveSubscriptionForContext(
 			}
 			// Re-run the same operation-level allowRead that granted the subscription.
 			if (!(await (sharedDecision ? pass.memo(fresh, resourceClass, evaluate) : evaluate(viewer)))) return false;
+			// again after allowRead, which may await: its scope was bound from the rules it was admitted with
+			if (user._identityProvider === true && rowAccessRulesVersion() !== rulesAtAdmission)
+				throw new RowAccessRulesChangedError();
 			if (admittedAttributes === UNWATCHED_ATTRIBUTES) return true;
 			const current: ReadonlySet<string> | null | undefined = resourceClass._readableAttributes(fresh);
 			if (current !== verifiedAttributes) {
@@ -1408,7 +1410,13 @@ function registerLiveSubscriptionForContext(
 	// Admitted by records that changed before it registered, so the notification for that change may already
 	// have run without it: recheck before any delivery.
 	return handle.verify().then((outcome) => {
-		if (outcome === 'revoked') throw new AccessViolation(user);
+		if (outcome === 'revoked') throw handle.revokedWith() ?? new AccessViolation(user);
+		// the rules can change after the recheck's last look and before this runs
+		if (outcome === 'authorized' && user._identityProvider === true && rowAccessRulesVersion() !== rulesAtAdmission) {
+			const error = new RowAccessRulesChangedError();
+			handle.terminate(error);
+			throw error;
+		}
 		// closed by its owner meanwhile, perhaps with a terminal error the caller acts on
 		return subscription;
 	});

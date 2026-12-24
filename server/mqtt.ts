@@ -71,6 +71,7 @@ import {
 import {
 	DatabaseGenerationChangedError,
 	ResumeHistoryUnavailableError,
+	RowAccessRulesChangedError,
 	SubscriptionOverflowError,
 } from '../utility/errors/hdbError.ts';
 import { METRIC } from '../resources/analytics/metadata.ts';
@@ -875,6 +876,7 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 				const describable =
 					error instanceof DatabaseGenerationChangedError ||
 					error instanceof ResumeHistoryUnavailableError ||
+					error instanceof RowAccessRulesChangedError ||
 					error instanceof SubscriptionOverflowError ||
 					hasClientSafeMessage(error);
 				const reasonString =
@@ -989,35 +991,49 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 	// now (a rule change has already ended its table subscriptions). A role is reread after a change notification, and at
 	// most ROLE_RECHECK_MS apart regardless, since an hdb_role that keeps no audit log sends none.
 	function providerChanged(): boolean {
-		if (!principalStale()) return false;
-		if (!connection.closing)
-			closeConnection(Object.assign(new Error('Identity provider changed'), { mqttReasonCode: 0x87 }));
+		const stale = principalStale();
+		if (!stale) return false;
+		if (!connection.closing) {
+			const error =
+				stale === 'principal'
+					? Object.assign(new Error('Identity provider changed'), { mqttReasonCode: 0x87 })
+					: new RowAccessRulesChangedError();
+			// positions taken under the old rules would resume past rows the new rules exclude, which nothing removes
+			if (rowAccessRulesVersion() !== rulesAtAuthentication && session?.reset) session.reset(error);
+			else closeConnection(error);
+		}
 		return true;
 	}
-	function principalStale(): boolean {
+	function principalStale(admitting = false): false | 'principal' | 'rules' {
 		if (!isProviderPrincipal(user)) return false;
-		if (isCurrentProviderPrincipal(user) && rowAccessRulesVersion() === rulesAtAuthentication) {
-			const userChanges = userChangeCount();
-			// monotonic, so a wall-clock step back does not postpone the recheck
-			const now = performance.now();
-			if (userChanges === seenUserChanges && now < nextRoleCheck) return false;
+		if (!isCurrentProviderPrincipal(user)) return 'principal';
+		const rulesChanged = rowAccessRulesVersion() !== rulesAtAuthentication;
+		const userChanges = userChangeCount();
+		// monotonic, so a wall-clock step back does not postpone the recheck
+		const now = performance.now();
+		// a connection a rule change ends rereads its role only if a user or role change was notified; a CONNECT still
+		// admitted with a CONNACK rereads it when due
+		if (userChanges !== seenUserChanges || ((admitting || !rulesChanged) && now >= nextRoleCheck)) {
 			let current: boolean;
 			try {
 				current = isCurrentUser(user);
 			} catch {
 				current = false;
 			}
-			if (current) {
-				seenUserChanges = userChanges;
-				nextRoleCheck = now + ROLE_RECHECK_MS;
-				return false;
-			}
+			if (!current) return 'principal';
+			seenUserChanges = userChanges;
+			nextRoleCheck = now + ROLE_RECHECK_MS;
 		}
-		return true;
+		return rulesChanged ? 'rules' : false;
 	}
-	/** A CONNECT to refuse with a CONNACK: its provider or role changed, or its token lapsed, while it waited. */
+	/**
+	 * A CONNECT to refuse with a CONNACK: its provider or role changed, or its token lapsed, while it waited. A rule change
+	 * alone is admitted, and its first packet or delivery resets the session (`providerChanged`).
+	 */
 	function admissionLapsed(): boolean {
-		return principalStale() || (isProviderPrincipal(user) && user.authExpiresAt * 1000 <= Date.now());
+		return (
+			principalStale(true) === 'principal' || (isProviderPrincipal(user) && user.authExpiresAt * 1000 <= Date.now())
+		);
 	}
 	function armAuthExpiry(expiresAt: number) {
 		clearTimeout(authExpiryTimer);
@@ -1407,6 +1423,8 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 					});
 					session.setListener(listener);
 					if (session.sessionWasPresent) {
+						// rules that changed after getSession checked what the session owes reset it before it releases any
+						if (providerChanged()) break;
 						// [MQTT-4.4.0-1] a PUBREL the client never completed is sent again before anything new
 						for (const messageId of session.awaitingCompletion?.keys() ?? [])
 							generateAndSendPacket({ cmd: 'pubrel', messageId, reasonCode: 0 });
@@ -1429,6 +1447,7 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 									: 0x8f; // invalid topic indicated
 							if (!grantedSubscription && !subscriberGone()) recordRefusal(MQTT_REASON.TOPIC_INVALID, 'subscribe');
 						} catch (error) {
+							if (error instanceof RowAccessRulesChangedError && providerChanged()) break;
 							if (!subscriberGone()) recordRefusal(refusalReasonFor(error), 'subscribe');
 							emitMqttEvent(mqttSettings, 'error', error, socket, subscription, session);
 							if (error.statusCode) {
@@ -1506,6 +1525,8 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 					const failed = packet.reasonCode >= 0x80;
 					const known = await session.received(packet.messageId, failed);
 					if (failed) break;
+					// a rule change while its save ran resets the session, so the client is not released a row it now excludes
+					if (connection.closing || providerChanged()) break;
 					if (known) {
 						// a successful PUBREL is the same four bytes in every protocol version
 						const pubrel = Buffer.allocUnsafe(4);

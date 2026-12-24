@@ -4,8 +4,9 @@ const testUtils = require('../testUtils.js');
 testUtils.preTestPrep();
 
 const assert = require('node:assert');
-const { AccessViolation } = require('#src/utility/errors/hdbError');
+const { AccessViolation, RowAccessRulesChangedError } = require('#src/utility/errors/hdbError');
 const { EventEmitter } = require('node:events');
+const { IterableEventQueue } = require('#src/resources/IterableEventQueue');
 
 // The module reads its interval once at import and the first register() starts a real timer; a
 // background tick landing mid-test would add rechecks the test does not count on.
@@ -519,6 +520,89 @@ describe('liveSubscriptionAuth.ts registerLiveSubscription', () => {
 			await _sweepNow();
 
 			assert.strictEqual(calls, 1, 'a rejected revoke is best effort: the registry does not retry it');
+		});
+
+		it("ends Harper's queue on a rule change with that error as its last value", async () => {
+			const subscription = new IterableEventQueue();
+			let ended = 0;
+			subscription.on('close', () => ended++);
+			register({
+				subscription,
+				username: 'rules-changed-queue',
+				recheck: async () => {
+					throw new RowAccessRulesChangedError();
+				},
+			});
+			handles.pop();
+			await _sweepNow();
+			const values = [];
+			for await (const value of subscription) values.push(value);
+			assert.strictEqual(values.length, 1);
+			assert.ok(values[0] instanceof RowAccessRulesChangedError);
+			assert.strictEqual(ended, 1);
+			assert.strictEqual(_liveSubscriptionCount(), 0);
+		});
+
+		for (const [label, endFails] of [
+			['an end that throws', 'throw'],
+			['an async end that rejects', 'reject'],
+		]) {
+			it(`tears down another stream on a rule change as on any revocation, containing ${label}`, async () => {
+				const subscription = fakeSubscription();
+				const failure = new Error('end failed');
+				const closedWith = [];
+				let ended = 0;
+				subscription.end =
+					endFails === 'throw'
+						? () => {
+								ended++;
+								throw failure;
+							}
+						: async () => {
+								ended++;
+								throw failure;
+							};
+				subscription.close = (error) => closedWith.push(error);
+				const escaped = [];
+				const onUnhandled = (reason) => escaped.push(reason);
+				process.on('unhandledRejection', onUnhandled);
+				try {
+					register({
+						subscription,
+						username: 'rules-changed-stream',
+						recheck: async () => {
+							throw new RowAccessRulesChangedError();
+						},
+					});
+					handles.pop();
+					await _sweepNow();
+					await new Promise((resolveTick) => setImmediate(resolveTick));
+					assert.strictEqual(ended, 1);
+					assert.deepStrictEqual(closedWith, [], 'its close() is not given the error');
+					assert.strictEqual(_liveSubscriptionCount(), 0);
+					assert.deepStrictEqual(
+						escaped.filter((reason) => reason === failure),
+						[],
+						'a teardown failure escaped'
+					);
+				} finally {
+					process.off('unhandledRejection', onUnhandled);
+				}
+			});
+		}
+
+		it('reports the error a verify ended it with, whatever the subscription keeps', async () => {
+			const subscription = fakeSubscription();
+			const handle = register({
+				subscription,
+				username: 'rules-changed-verify',
+				recheck: async () => {
+					throw new RowAccessRulesChangedError();
+				},
+			});
+			assert.strictEqual(await handle.verify(), 'revoked');
+			assert.ok(handle.revokedWith() instanceof RowAccessRulesChangedError);
+			assert.strictEqual(subscription.closedWith, undefined);
 		});
 
 		it('a never-settling revoke cannot wedge the sweep or block the entries after it', async () => {

@@ -6,10 +6,17 @@ const { waitFor } = require('../waitFor');
 const { databases } = require('#src/resources/databases');
 const { loadGQLSchema } = require('#src/resources/graphql');
 const { setMainIsWorker } = require('#src/server/threads/manageThreads');
-const { compileRowAccess, bindRowAccess, rowAccessPrincipalKey } = require('#src/resources/rowAccess');
+const {
+	compileRowAccess,
+	bindRowAccess,
+	rowAccessPrincipalKey,
+	rowAccessRulesVersion,
+} = require('#src/resources/rowAccess');
 const { RequestTarget } = require('#src/resources/RequestTarget');
 const { contextStorage } = require('#src/resources/transaction');
 const { publishedRow } = require('#src/resources/Table');
+const { checkpointScope, scopeWithoutRowAccess } = require('#src/resources/subscriptionCheckpoint');
+const { createHash } = require('node:crypto');
 
 const ATTRIBUTES = [
 	{ name: 'id', isPrimaryKey: true },
@@ -690,6 +697,19 @@ describe('@rowAccess (#5166)', () => {
 			await Notes.publish('b1', { hello: 'world' }, { user: bob });
 		});
 
+		it("sees an edit to the caller's rule array as a rule change", () => {
+			const read = ['ownerId==$user.id', 'shared==true'];
+			Notes.setRowAccess({ read, write: 'ownerId==$user.id' });
+			try {
+				const before = rowAccessRulesVersion();
+				read[1] = 'shared==false';
+				Notes.setRowAccess({ read, write: 'ownerId==$user.id' });
+				assert.notStrictEqual(rowAccessRulesVersion(), before);
+			} finally {
+				Notes.setRowAccess({ read: ['ownerId==$user.id', 'shared==true'], write: 'ownerId==$user.id' });
+			}
+		});
+
 		it("checks a publish to a key with no record as that key's row", async () => {
 			Notes.setRowAccess({ read: ['ownerId==$user.id', 'shared==true'], write: 'id==$user.id' });
 			try {
@@ -842,6 +862,8 @@ describe('@rowAccess (#5166)', () => {
 				// subscription has no recheck to end it
 				await Notes.put('a6', { ownerId: 'alice', shared: false, notes: 'never bob' });
 				await waitFor(() => subscription.closed, { message: 'the subscription outlived its rules' });
+				assert.strictEqual(subscription.closedWith?.code, 'ROW_ACCESS_RULES_CHANGED');
+				assert.strictEqual(subscription.closedWith.statusCode, 409);
 				await Notes.put('a5', { ownerId: 'alice', shared: true, notes: 'no longer shared with bob' });
 				await new Promise((resolve) => setTimeout(resolve, 100));
 				assert.deepStrictEqual(
@@ -852,6 +874,141 @@ describe('@rowAccess (#5166)', () => {
 				Notes.setRowAccess({ read: ['ownerId==$user.id', 'shared==true'], write: 'ownerId==$user.id' });
 				subscription.end?.();
 				await Notes.delete('a6');
+			}
+		});
+
+		it('ends a replay with RowAccessRulesChangedError when the rules change before it sends', async () => {
+			const startTime = Date.now() - 1;
+			await Notes.put('r1', { ownerId: 'bob', shared: false, notes: 'replayed' });
+			await Notes.put('r2', { ownerId: 'bob', shared: false, notes: 'not replayed' });
+			const target = new RequestTarget('/');
+			target.isCollection = true;
+			const resource = await Notes.getResource(target, { user: bob }, { isCollection: true });
+			const events = [];
+			const subscription = await resource.subscribe({
+				isCollection: true,
+				startTime,
+				listener: (event) => {
+					events.push(event);
+					if (events.length === 1) Notes.setRowAccess({ read: 'ownerId==$user.id', write: 'ownerId==$user.id' });
+				},
+			});
+			try {
+				await waitFor(() => subscription.closed, { message: 'the replay outlived its rules' });
+				assert.deepStrictEqual(
+					events.map((event) => event.code ?? event.id),
+					['r1', 'ROW_ACCESS_RULES_CHANGED']
+				);
+			} finally {
+				Notes.setRowAccess({ read: ['ownerId==$user.id', 'shared==true'], write: 'ownerId==$user.id' });
+				subscription.end?.();
+				await Notes.delete('r1');
+				await Notes.delete('r2');
+			}
+		});
+
+		it("reads an alpha.1 scope's application key back as it was, an empty one included", () => {
+			const unbound = (filterKey) =>
+				checkpointScope({ database: 'd', table: 't', target: null, collection: true, filterKey });
+			const digest = `rowAccess:${'A'.repeat(43)}`;
+			for (const filterKey of [undefined, '', 'feed']) {
+				const issued = unbound([filterKey, digest].filter((key) => key != null).join('|'));
+				assert.strictEqual(scopeWithoutRowAccess(issued, true), unbound(filterKey));
+				assert.strictEqual(scopeWithoutRowAccess(issued, false), issued, 'an application key is kept whole');
+			}
+		});
+
+		it('refuses a checkpoint issued under another bound row scope with RowAccessRulesChangedError', async function () {
+			// checkpoints are issued and resumed on RocksDB only
+			if (process.env.HARPER_STORAGE_ENGINE === 'lmdb') this.skip();
+			const digest = (scope, table = Notes.tableName) =>
+				`rowAccess:${createHash('sha256')
+					.update(JSON.stringify([Notes.databaseName, table, scope]))
+					.digest('base64url')}`;
+			const tokenFor = (rowScope, table = Notes.tableName, filterKey) => ({
+				v: 1,
+				scope: checkpointScope({
+					database: Notes.databaseName,
+					table,
+					tableGeneration: Notes.storageGeneration,
+					target: null,
+					collection: true,
+					filterKey,
+					rowScope,
+				}),
+				time: 10,
+				overlap: 0,
+				exceptions: {},
+				members: '0'.repeat(64),
+			});
+			const resume = (token) =>
+				Notes.subscribe({ isCollection: true, omitCurrent: true, resume: token }, undefined, { user: bob });
+			const bound = Notes._rowAccessFor({ user: bob }, 'read').scope;
+			// the scope bob binds now passes the scope check, so whatever refuses this token is later
+			await assert.rejects(
+				resume(tokenFor(digest(bound))),
+				(error) => error.code !== 'ROW_ACCESS_RULES_CHANGED' && !/different subscription scope/.test(error.message)
+			);
+			const other = { attribute: 'ownerId', comparator: 'equals', value: 'alice' };
+			// 5.5.0-alpha.1 put the scope at the end of filterKey, where nothing tells it from an application key, so
+			// even the scope bob binds now is read again
+			for (const token of [
+				tokenFor(digest(other)),
+				tokenFor(undefined),
+				tokenFor(undefined, undefined, digest(other)),
+				tokenFor(undefined, undefined, digest(bound)),
+			]) {
+				await assert.rejects(
+					resume(token),
+					(error) => error.code === 'ROW_ACCESS_RULES_CHANGED' && error.statusCode === 409
+				);
+			}
+			for (const token of [tokenFor(digest(bound), 'AnotherTable'), tokenFor(undefined, undefined, 'another')]) {
+				await assert.rejects(
+					resume(token),
+					(error) => error.statusCode === 409 && /different subscription scope/.test(error.message)
+				);
+			}
+			// an unscoped subscriber's application key that ends the way an alpha.1 digest does is its own
+			const unscoped = Notes.subscribe(
+				{
+					isCollection: true,
+					omitCurrent: true,
+					filterKey: 'feed',
+					resume: tokenFor(undefined, undefined, `feed|${digest(bound)}`),
+				},
+				undefined,
+				{ user: admin }
+			);
+			await assert.rejects(
+				unscoped,
+				(error) => error.statusCode === 409 && /different subscription scope/.test(error.message)
+			);
+			// nor is one the rules now leave unscoped resumed past rows it was not sent
+			const rules = Notes.rowAccess.definition;
+			Notes.setRowAccess(undefined);
+			try {
+				for (const token of [tokenFor(digest(bound)), tokenFor(undefined, undefined, digest(bound))]) {
+					await assert.rejects(resume(token), (error) => error.code === 'ROW_ACCESS_RULES_CHANGED');
+				}
+			} finally {
+				Notes.setRowAccess(rules);
+			}
+		});
+
+		it('refuses a position taken on another table under the same rules', async () => {
+			const Cached = databases.row_access_test.RowAccessCached;
+			const rules = Notes.rowAccess.definition;
+			Notes.setRowAccess({ read: 'ownerId==$user.id' });
+			try {
+				const elsewhere = Cached._rowScopeKey({ user: bob });
+				assert.notStrictEqual(Notes._rowScopeKey({ user: bob }), elsewhere);
+				await assert.rejects(
+					Notes.subscribe({ isCollection: true, omitCurrent: true, rowScope: elsewhere }, undefined, { user: bob }),
+					(error) => error.code === 'ROW_ACCESS_RULES_CHANGED'
+				);
+			} finally {
+				Notes.setRowAccess(rules);
 			}
 		});
 
