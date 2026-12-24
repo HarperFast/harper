@@ -338,5 +338,58 @@ describe('legacy SQL function library', function () {
 			assert.strictEqual(aggregate('VARP', [2, null]), 1);
 			assert.ok(Number.isNaN(aggregate('VAR', [2, undefined])));
 		});
+
+		it('the VAR family reads text as the number it spells and skips text that spells none', function () {
+			for (const values of [
+				[1, '2', 3],
+				[1, 3, '2'],
+				['2', 1, 3],
+				['1', '2', '3'],
+			]) {
+				assert.strictEqual(aggregate('VAR', values), 1);
+				assert.strictEqual(aggregate('STDEV', values), 1);
+				assert.strictEqual(aggregate('VARP', values), aggregate('VARP', [1, 2, 3]));
+				assert.strictEqual(aggregate('STD', values), aggregate('STD', [1, 2, 3]));
+			}
+			assert.strictEqual(aggregate('VAR', [1, 'x', 3]), 2);
+			assert.strictEqual(aggregate('VAR', ['x', 1, 3]), 2);
+			// VARP counts the NULL as 0, and the word not at all
+			assert.strictEqual(aggregate('VARP', [2, 'x', null]), 1);
+			assert.strictEqual(aggregate('VARP', ['x', 2, null]), 1);
+			assert.strictEqual(aggregate('VARP', ['x', 'y']), 0);
+			assert.strictEqual(aggregate('VAR', ['x']), 0);
+			assert.strictEqual(aggregate('STDEVP', ['x']), 0);
+		});
+
+		it('MEDIAN, MEAN, PROD and MAD read text the same way, and leave any other value to mathjs', function () {
+			for (const values of [
+				[1, '2', 3],
+				[1, 3, '2'],
+				['2', 1, 3],
+			]) {
+				assert.strictEqual(aggregate('MEDIAN', values), 2);
+				assert.strictEqual(aggregate('MEAN', values), 2);
+				assert.strictEqual(aggregate('PROD', values), 6);
+				assert.strictEqual(aggregate('MAD', values), 1);
+			}
+			assert.strictEqual(aggregate('MEDIAN', [1, 'x', 3]), 2);
+			assert.strictEqual(aggregate('MEAN', ['x', 1, 3]), 2);
+			assert.strictEqual(aggregate('PROD', [1, 'x', 3]), 3);
+			assert.strictEqual(aggregate('MAD', [1, 'x', 3]), 1);
+			for (const name of ['MEDIAN', 'MEAN', 'PROD', 'MAD']) assert.strictEqual(aggregate(name, ['x', 'y']), null);
+			assert.strictEqual(aggregate('MEDIAN', [1, 'x', 3n]), 2n);
+			// mathjs flattens an array and reads a boolean; a Date is still its error
+			assert.strictEqual(
+				aggregate('PROD', [
+					[2, 3],
+					[4, 5],
+				]),
+				120
+			);
+			assert.strictEqual(aggregate('MEAN', [1, true, '4']), 2);
+			assert.throws(() => aggregate('MEDIAN', [1, new Date(0)]), /unexpected type/);
+			// MODE counts text as text
+			assert.deepStrictEqual(aggregate('MODE', ['a', 'a', 1]), ['a']);
+		});
 	});
 });

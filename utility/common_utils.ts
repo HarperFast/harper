@@ -591,7 +591,7 @@ export function getLimitKey() {
  */
 export function backtickASTSchemaItems(statement: any) {
 	try {
-		let iterator = new RecursiveIterator(statement);
+		let iterator = new RecursiveIterator(statement, 0, true);
 		for (let { node } of iterator) {
 			if (node) {
 				if (node.columnid && typeof node.columnid !== 'string') {

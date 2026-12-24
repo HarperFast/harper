@@ -180,6 +180,15 @@ describe('SQL UPDATE SET evaluation on the v2 engine', function () {
 			assert.strictEqual(await concurrently(Untyped, { id: 1, qty: new Date(0) }, 'qty = qty + 1'), CONCURRENT);
 		});
 
+		it('validates a quoted increment of a number as the value it evaluates to', async () => {
+			await seed(Typed, { id: 1, qty: 2147483647 });
+			await assert.rejects(
+				sql("UPDATE test.SqlSetFoldTyped SET qty = qty + '1' WHERE id = 1"),
+				(error) => error.statusCode === 400
+			);
+			assert.strictEqual((await Typed.get(1)).qty, 2147483647);
+		});
+
 		it('does not apply an add operation to a String attribute', async () => {
 			assert.strictEqual((await updated(Typed, { id: 1, name: null }, 'name = name + 5')).name, null);
 			await seed(Typed, { id: 1, name: 'abc' });
@@ -203,10 +212,54 @@ describe('SQL UPDATE SET evaluation on the v2 engine', function () {
 			);
 		});
 
-		it('rejects a fractional increment of a bigint', async () => {
+		it('rejects a fractional increment of a bigint with a 400', async () => {
 			await seed(Untyped, { id: 1, qty: 10n });
-			await assert.rejects(sql('UPDATE test.SqlSetFoldUntyped SET qty = qty + 0.5 WHERE id = 1'), RangeError);
+			await assert.rejects(sql('UPDATE test.SqlSetFoldUntyped SET qty = qty + 0.5 WHERE id = 1'), (error) => {
+				assert.strictEqual(error.statusCode, 400);
+				assert.match(error.message, /whole-number operands/);
+				return true;
+			});
 			assert.strictEqual((await Untyped.get(1)).qty, 10n);
+		});
+
+		it('keeps the exact add for a bigint on an untyped column', async () => {
+			assert.strictEqual(
+				(await updated(Untyped, { id: 1, qty: 9007199254740992n }, 'qty = qty + 1')).qty,
+				9007199254740993n
+			);
+			assert.strictEqual(await concurrently(Untyped, { id: 1, qty: 10n }, 'qty = qty + 1'), 10n + BigInt(CONCURRENT));
+			assert.strictEqual(
+				await concurrently(Untyped, { id: 1, qty: 10n }, "qty = qty + '9007199254740993'"),
+				10n + 9007199254740993n * BigInt(CONCURRENT)
+			);
+		});
+
+		it('writes a bigint quotient, truncated, without an add operation', async () => {
+			assert.strictEqual((await updated(Typed, { id: 1, big: 7n }, 'big = big / 2')).big, 3n);
+		});
+
+		it('rejects a BigInt result written to a number attribute with a 400, as any BigInt written there is', async () => {
+			for (const [column, expression] of [
+				['ratio', 'ABS(big)'],
+				['qty', 'ROUND(big)'],
+			]) {
+				await seed(Typed, { id: 1, big: -3n, ratio: 0, qty: 0 });
+				await assert.rejects(
+					sql(`UPDATE test.SqlSetFoldTyped SET ${column} = ${expression} WHERE id = 1`),
+					(error) => error.statusCode === 400
+				);
+				assert.strictEqual((await Typed.get(1))[column], 0);
+			}
+		});
+
+		it('rejects a fractional number written to a BigInt attribute with a 400', async () => {
+			await seed(Typed, { id: 1, big: 7n });
+			await assert.rejects(sql('UPDATE test.SqlSetFoldTyped SET big = 3.5 WHERE id = 1'), (error) => {
+				assert.strictEqual(error.statusCode, 400);
+				assert.match(error.message, /must be a bigint/);
+				return true;
+			});
+			assert.strictEqual((await Typed.get(1)).big, 7n);
 		});
 
 		it('leaves a value with no numeric conversion unchanged', async () => {

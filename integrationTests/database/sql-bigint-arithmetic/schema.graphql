@@ -1,0 +1,7 @@
+type Ledger @table @export {
+	id: Int @primaryKey
+	grp: String @indexed
+	amount: BigInt
+	anyAmount: Any
+	qty: Int
+}
