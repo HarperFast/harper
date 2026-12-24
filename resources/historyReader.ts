@@ -366,8 +366,33 @@ function recordStamp(current) {
 	return `${current?.version}|${current?.localTime}|${current?.nodeId}|${current?.metadataFlags}|${current?.size}`;
 }
 
+type CarryImage = { record: any; time: number; origin: number; version: number };
+
 function isMutation(entry) {
 	return entry.type === 'put' || entry.type === 'patch' || entry.type === 'delete' || entry.type === 'invalidate';
+}
+
+function canCarryFromImage(entry, image: CarryImage): boolean {
+	return (
+		!entry.previousAdditionalAuditRefs?.length &&
+		entry.version > image.version &&
+		entry.previousVersion === image.time &&
+		// a decoded entry has no previousNodeId, so the link is checked as consecutive writes in one origin's log
+		(entry.nodeId ?? 0) === image.origin
+	);
+}
+
+function carryPatch(memo: HistoryMemo, id: any, entry, time: number, image: CarryImage) {
+	if (!canCarryFromImage(entry, image)) return undefined;
+	const frame = readAuditFrame(memo.store.rootStore.auditStore, memo.tableId, id, time, entry.nodeId, true, memo);
+	const mutations = frame.filter(isMutation);
+	if (mutations.length !== 1 || mutations[0].type !== 'patch') return undefined;
+	const update = entry.getValue(memo.store, false);
+	if (update == null || Object.prototype.toString.call(update) !== '[object Object]')
+		throw new Error('Unreadable history patch');
+	const record = copyImage(image.record, memo.maxBytes).record;
+	applyForward(record, update);
+	return record;
 }
 
 export class HistoryReader {
@@ -430,24 +455,8 @@ export class HistoryReader {
 		let record;
 		let computed = false;
 		try {
-			const image = memo.get(imageKey);
-			const frame = readAuditFrame(memo.store.rootStore.auditStore, memo.tableId, id, time, entry.nodeId, true, memo);
-			const mutations = frame.filter(isMutation);
-			if (
-				image &&
-				mutations.length === 1 &&
-				mutations[0].type === 'patch' &&
-				!entry.previousAdditionalAuditRefs?.length &&
-				entry.version > image.version &&
-				entry.previousVersion === image.time &&
-				(entry.previousNodeId ?? 0) === image.origin
-			) {
-				record = copyImage(image.record, memo.maxBytes).record;
-				const update = entry.getValue(memo.store, false);
-				if (update == null || Object.prototype.toString.call(update) !== '[object Object]')
-					throw new Error('Unreadable history patch');
-				applyForward(record, update);
-			} else record = rebuild();
+			const image: CarryImage | undefined = memo.get(imageKey);
+			record = (image ? carryPatch(memo, id, entry, time, image) : undefined) ?? rebuild();
 			computed = true;
 			if (record && memo.fallbacks === before) {
 				const image = copyImage(record, memo.maxBytes);
@@ -493,7 +502,6 @@ export const CARRY_SCAN_LIMIT = 16_384;
 // with fewer later versions than this, the rebuilds left cost less than the walk that would replace them
 const CARRY_MIN_NEWER = 3;
 
-type CarryImage = { record: any; time: number; origin: number; version: number };
 type Carry = { stamp: string; allowed: boolean; image?: CarryImage };
 
 /**
@@ -535,7 +543,7 @@ export class ReplayReader {
 				carry = undefined;
 			}
 		}
-		let record = carry?.image ? this.#carried(entry, time, carry.image) : undefined;
+		let record = carry?.image ? this.#carried(id, entry, time, carry.image) : undefined;
 		if (record === undefined) {
 			const visits = memo.visits;
 			const newer = memo.newer;
@@ -560,33 +568,9 @@ export class ReplayReader {
 		return record;
 	}
 
-	#carried(entry, time: number, image: CarryImage) {
-		if (
-			entry.previousAdditionalAuditRefs?.length ||
-			!(entry.version > image.version) ||
-			entry.previousVersion !== image.time ||
-			// a decoded entry has no previousNodeId, so the link is checked as consecutive writes in one origin's log
-			(entry.nodeId ?? 0) !== image.origin
-		)
-			return;
-		const { memo } = this;
+	#carried(id: any, entry, time: number, image: CarryImage) {
 		try {
-			const frame = readAuditFrame(
-				memo.store.rootStore.auditStore,
-				memo.tableId,
-				entry.recordId,
-				time,
-				entry.nodeId,
-				true,
-				memo
-			);
-			const mutations = frame.filter(isMutation);
-			if (mutations.length !== 1 || mutations[0].type !== 'patch') return;
-			const update = entry.getValue(memo.store, false);
-			if (update == null || Object.prototype.toString.call(update) !== '[object Object]') return;
-			const record = copyImage(image.record, memo.maxBytes).record;
-			applyForward(record, update);
-			return record;
+			return carryPatch(this.memo, id, entry, time, image);
 		} catch {
 			return;
 		}
