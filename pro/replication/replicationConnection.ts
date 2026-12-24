@@ -3042,7 +3042,7 @@ export function matchesCloneCopyCompletion(marker: DbisCursor | undefined, clone
  */
 export type DatabaseSubscription = {
 	then?: unknown; // present only on the unresolved placeholder
-	retired?: boolean; // a placeholder given up on by a bounded wait — never usable, always re-derive
+	retired?: boolean; // an expired placeholder, or a subscription whose stores closed; never usable again
 	auditStore?: any;
 	dbisDB?: DbisStore;
 	[key: string]: any;
@@ -3295,17 +3295,82 @@ export function activeDatabaseSubscription(subscription?: DatabaseSubscription):
 	return subscription?.retired ? undefined : subscription;
 }
 
+function storeClosing(store: any): boolean {
+	const status = store?.status;
+	return status === 'closing' || status === 'closed';
+}
+
+export function databaseSubscriptionClosed(subscription?: DatabaseSubscription): boolean {
+	if (!subscription || subscription.then) return false;
+	const { auditStore, dbisDB } = subscription;
+	// a standalone legacy LMDB audit root has no rootStore, and a database close shuts dbisDB before the root
+	return storeClosing(auditStore?.rootStore ?? auditStore) || storeClosing(dbisDB);
+}
+
+const retiredQueueSessionChecks = new Set<(retired: DatabaseSubscription) => void>();
+
+export function retireDatabaseSubscription(
+	databaseName: string,
+	subscription: DatabaseSubscription,
+	subscriptions: Map<string, any>
+): void {
+	if (subscription.retired) return;
+	subscription.retired = true;
+	if (subscriptions.get(databaseName) === subscription) subscriptions.delete(databaseName);
+	try {
+		subscription.close?.();
+	} catch (error) {
+		logger.warn?.('could not close the retired subscription queue for', databaseName, error);
+	}
+	for (const closeIfBound of retiredQueueSessionChecks) {
+		try {
+			closeIfBound(subscription);
+		} catch (error) {
+			logger.warn?.('could not close a replication session for the retired subscription to', databaseName, error);
+		}
+	}
+}
+
+export function retireClosedDatabaseSubscriptions(subscriptions: Map<string, any>): void {
+	for (const [databaseName, subscription] of subscriptions) {
+		if (databaseSubscriptionClosed(subscription)) retireDatabaseSubscription(databaseName, subscription, subscriptions);
+	}
+}
+
+export function registeredDatabaseSubscription(
+	databaseName: string,
+	subscriptions: Map<string, any>
+): DatabaseSubscription | undefined {
+	const subscription = subscriptions.get(databaseName);
+	if (!databaseSubscriptionClosed(subscription)) return activeDatabaseSubscription(subscription);
+	retireDatabaseSubscription(databaseName, subscription, subscriptions);
+}
+
+export function cachedDatabaseSubscription(
+	cached: DatabaseSubscription | undefined,
+	databaseName: string,
+	subscriptions: Map<string, any>
+): DatabaseSubscription | undefined {
+	// a settled placeholder resolved to a queue that may since have been retired; the registry holds what replaced it
+	if (cached?.then) return subscriptions.get(databaseName) === cached ? activeDatabaseSubscription(cached) : undefined;
+	if (databaseSubscriptionClosed(cached)) retireDatabaseSubscription(databaseName, cached, subscriptions);
+	return activeDatabaseSubscription(cached);
+}
+
 export function subscriptionForConnection(
 	cached: DatabaseSubscription | undefined,
 	databaseName: string,
 	subscriptions: Map<string, any>
 ): DatabaseSubscription {
-	return activeDatabaseSubscription(cached) ?? subscriptionForDatabase(databaseName, subscriptions);
+	return (
+		cachedDatabaseSubscription(cached, databaseName, subscriptions) ??
+		subscriptionForDatabase(databaseName, subscriptions)
+	);
 }
 
 export function subscriptionForDatabase(databaseName: string, subscriptions: Map<string, any>): DatabaseSubscription {
 	return (
-		activeDatabaseSubscription(subscriptions.get(databaseName)) ??
+		registeredDatabaseSubscription(databaseName, subscriptions) ??
 		createPendingDatabaseSubscription(databaseName, subscriptions)
 	);
 }
@@ -6600,8 +6665,7 @@ export function replicateOverWS(
 	if (tableSubscriptionToReplicator?.then)
 		(tableSubscriptionToReplicator as Promise<any>)
 			.then((sub) => {
-				if (!sub) return;
-				tableSubscriptionToReplicator = sub;
+				if (!sub || wsClosed || connectionSuperseded() || !adoptSubscription(sub)) return;
 				if (tableSubscriptionToReplicator.auditStore) auditStore = tableSubscriptionToReplicator.auditStore;
 				bindReceivingNodeIds();
 			})
@@ -7474,12 +7538,11 @@ export function replicateOverWS(
 		)
 			return;
 		try {
-			if (tableSubscriptionToReplicator?.retired)
-				tableSubscriptionToReplicator = subscriptionForConnection(
-					tableSubscriptionToReplicator,
-					databaseName,
-					dbSubscriptions
-				);
+			if (tableSubscriptionToReplicator?.retired) {
+				if (closeIfQueueRetired()) return;
+				const current = subscriptionForConnection(tableSubscriptionToReplicator, databaseName, dbSubscriptions);
+				if (!adoptSubscription(current)) return;
+			}
 			if (!tableSubscriptionToReplicator?.send) {
 				if (attempt < 60) {
 					setTimeout(() => flushRouteState(attempt + 1), 1000).unref();
@@ -8662,23 +8725,60 @@ export function replicateOverWS(
 		}
 	}
 	/**
-	 * A closed queue takes an event without calling its onCommit or onFailure, so the event's marks stay pending and
-	 * a cursor removal it carried goes back in line. The cached subscription is not retired, so the replacement the
+	 * A closed queue refuses an event, so neither its onCommit nor its onFailure runs: the event's marks stay pending and
+	 * a cursor removal it carried goes back in line. The cached subscription might not be retired, so the replacement the
 	 * database now holds, if any, is taken explicitly, and a placeholder is adopted once it resolves: nothing marks it
 	 * retired, so the retries would otherwise keep reading the placeholder.
 	 */
 	function afterRefusedSend(removalNodeId?: number): void {
+		if (closeIfQueueRetired(true)) return;
 		const replacement = subscriptionForDatabase(databaseName, dbSubscriptions);
-		tableSubscriptionToReplicator = replacement;
-		if (replacement?.then)
+		if (!adoptSubscription(replacement)) return;
+		if (replacement.then)
 			(replacement as Promise<DatabaseSubscription | undefined>)
 				.then((resolved) => {
-					if (resolved?.send && tableSubscriptionToReplicator === replacement && !connectionSuperseded())
-						tableSubscriptionToReplicator = resolved;
+					if (!resolved?.send || tableSubscriptionToReplicator !== replacement || wsClosed || connectionSuperseded())
+						return;
+					adoptSubscription(resolved);
 				})
 				.catch((error) => logger.warn?.(connectionId, 'replacement subscription failed for', databaseName, error));
 		if (removalNodeId !== undefined) deferCopyCursorRemoval(removalNodeId);
 		else scheduleRouteStateFlushRetry();
+	}
+	// a session still holding a closed generation's stores reconnects rather than pair them with a newer queue
+	function adoptSubscription(subscription: DatabaseSubscription): boolean {
+		tableSubscriptionToReplicator = subscription;
+		if (subscription.then) return true;
+		if (closeIfQueueRetired(true)) return false;
+		const held = resolveDatabaseStores(undefined, tables);
+		if (databaseSubscriptionClosed(held) || databaseSubscriptionClosed({ auditStore })) {
+			closeForRetiredQueue();
+			return false;
+		}
+		auditStore ??= subscription.auditStore;
+		return true;
+	}
+	let closedForRetiredQueue = false;
+	function closeIfQueueRetired(checkStores = false): boolean {
+		const subscription = tableSubscriptionToReplicator;
+		if (!subscription || subscription.then) return false;
+		if (!subscription.retired) {
+			if (!checkStores || !databaseSubscriptionClosed(subscription)) return false;
+			retireDatabaseSubscription(databaseName, subscription, dbSubscriptions);
+		}
+		closeForRetiredQueue();
+		return true;
+	}
+	function closeForRetiredQueue(): void {
+		if (closedForRetiredQueue) return;
+		closedForRetiredQueue = true;
+		// inbound off before the close, as closeOnInboundMessageError does: queued frames must not apply after it
+		wsClosed = true;
+		logger.info?.(connectionId, 'the subscription for', databaseName, 'was retired; reconnecting');
+		close(1011, `Subscription for database ${databaseName} was retired`);
+	}
+	function closeIfBoundTo(retired: DatabaseSubscription): void {
+		if (retired === tableSubscriptionToReplicator) closeForRetiredQueue();
 	}
 	function scheduleRouteStateVerification(_event?: any): void {
 		enqueuePostSeqWriteBarrier();
@@ -9405,12 +9505,11 @@ export function replicateOverWS(
 	 * then abandon the message rather than fall through to a `.send()`.
 	 */
 	async function whenSubscriptionResolved(): Promise<boolean> {
-		if (tableSubscriptionToReplicator?.retired)
-			tableSubscriptionToReplicator = subscriptionForConnection(
-				tableSubscriptionToReplicator,
-				databaseName,
-				dbSubscriptions
-			);
+		if (tableSubscriptionToReplicator?.retired) {
+			if (closeIfQueueRetired()) return false;
+			const current = subscriptionForConnection(tableSubscriptionToReplicator, databaseName, dbSubscriptions);
+			if (!adoptSubscription(current)) return false;
+		}
 		if (!tableSubscriptionToReplicator?.then) return true;
 		// Socket intake is paused for the duration of the wait — see awaitPendingSubscription. Liveness while
 		// paused belongs to the pause-stall watchdog, whose threshold is floored above
@@ -9429,12 +9528,14 @@ export function replicateOverWS(
 			);
 			// 1011 (internal error), no `finish`: same transient-close semantics as an inbound message error,
 			// so the normal retry path reconnects with backoff and re-streams from the durable cursor.
+			// inbound off first: a queued frame applied now would move the cursor past this abandoned one
+			wsClosed = true;
 			close(1011, `No local subscription registered for database ${databaseName}`);
 			return false;
 		}
-		tableSubscriptionToReplicator = resolved;
-		auditStore ??= resolved.auditStore;
-		return true;
+		// a timed-out wait above still expires the placeholder of a session that has closed
+		if (wsClosed || connectionSuperseded()) return false;
+		return adoptSubscription(resolved);
 	}
 	async function onWSMessage(body: Buffer): Promise<void> {
 		// A replication header should begin with either a transaction timestamp or messagepack message of
@@ -10265,7 +10366,7 @@ export function replicateOverWS(
 						lastSequenceIdReceived = data;
 						// The resume cursor is persisted by the subscription queue, so this needs the resolved
 						// subscription just like the record path below (harper-pro#622).
-						if (!(await whenSubscriptionResolved())) return;
+						if (!(await whenSubscriptionResolved()) || wsClosed || connectionSuperseded()) return;
 						// Clamp: a sequence-id update carries no commit/blob-durability gate, so while any blob is not
 						// yet durable it must not push the resume cursor past the last fully-durable point (same as the
 						// inline REMOTE_SEQUENCE_UPDATE branch below). seqUpdateEndTxn also gates copy-apply durability.
@@ -10796,6 +10897,7 @@ export function replicateOverWS(
 						};
 						let skippedMessageSequenceUpdateTimer: ReturnType<typeof setTimeout> | undefined;
 						let copying = false;
+						if (closeIfQueueRetired(true)) return;
 						// dbSubscriptions, not the module-level map: that is the map Replicator.subscribe() resolves
 						// from for this connection, so writing anywhere else would leave a placeholder pending forever.
 						tableSubscriptionToReplicator = subscriptionForConnection(
@@ -11598,7 +11700,7 @@ export function replicateOverWS(
 									}
 								);
 								if (!resolvedDatabaseSubscription || closed || wsClosed || connectionSuperseded()) return;
-								tableSubscriptionToReplicator = resolvedDatabaseSubscription;
+								if (!adoptSubscription(resolvedDatabaseSubscription)) return;
 								auditStore = tableSubscriptionToReplicator.auditStore;
 								bindReceivingNodeIds();
 								residencySender = subscriptionResidencySender = registerResidencySender(
@@ -14239,6 +14341,7 @@ export function replicateOverWS(
 		instanceRetired = true;
 		wsClosed = true;
 		endCopyPassHold(copyPassHold);
+		retiredQueueSessionChecks.delete(closeIfBoundTo);
 		stopShardingConfigurationWatch();
 		unregisterHomesDigestAnnouncer?.();
 		if (residencySender && code === 1011 && reasonBuffer?.toString() === OWNED_SLOTS_COPY_REFUSAL) {
@@ -14306,6 +14409,7 @@ export function replicateOverWS(
 		logger.debug?.(connectionId, 'closed', code, reasonBuffer?.toString());
 	}
 	ws.on('close', retireInstance);
+	retiredQueueSessionChecks.add(closeIfBoundTo);
 
 	function close(code?, reason?, intentional?: boolean) {
 		try {
@@ -15941,12 +16045,15 @@ export function replicateOverWS(
 		return true;
 	}
 	function setDatabase(databaseName) {
-		tableSubscriptionToReplicator =
-			activeDatabaseSubscription(tableSubscriptionToReplicator) ??
-			activeDatabaseSubscription(dbSubscriptions.get(databaseName));
 		if (!checkDatabaseAccess(databaseName)) {
 			throw new Error(`Access to database "${databaseName}" is not permitted`);
 		}
+		// unbound first: a handshake has no positions yet, so retiring a closed cached queue must not close it
+		const cached = tableSubscriptionToReplicator;
+		tableSubscriptionToReplicator = undefined;
+		tableSubscriptionToReplicator =
+			cachedDatabaseSubscription(cached, databaseName, dbSubscriptions) ??
+			registeredDatabaseSubscription(databaseName, dbSubscriptions);
 		if (!tableSubscriptionToReplicator) {
 			logger.warn?.(`No database named "${databaseName}" was declared and registered`);
 		}
