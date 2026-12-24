@@ -180,7 +180,13 @@ function buildProbeTarget(
 	} else {
 		conditions = [{ conditions: opts.innerBaseConditions, operator: 'or' }, probe];
 	}
-	const target: Record<string | symbol, unknown> = { conditions, operator: 'and', allowFullScan: false };
+	// a join reads what the inner table holds; one source fetch per outer row would not be a join
+	const target: Record<string | symbol, unknown> = {
+		conditions,
+		operator: 'and',
+		allowFullScan: false,
+		fillsUncachedKeys: false,
+	};
 	target[SQL_VALUE] = true;
 	if (innerSelect) target.select = innerSelect;
 	return target;
