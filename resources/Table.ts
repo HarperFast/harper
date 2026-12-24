@@ -6516,6 +6516,7 @@ export function makeTable(options): TableResourceClass {
 						'invalidate'
 					);
 					write.stagedEntry = {
+						invalidates: true,
 						value: partialRecord,
 						metadataFlags: INVALIDATED | (options?.localOnly ? LOCAL_ONLY : 0),
 						receivedIdentityRefs,
@@ -7911,6 +7912,7 @@ export function makeTable(options): TableResourceClass {
 					this.#version = txnTime;
 					let incrementalUpdateToApply: any;
 					let applyAsReplacement = fullUpdate;
+					let keepsHeadValue = false;
 
 					this.#savingOperation = null;
 					write.stagedIn = undefined; // nothing may pin this write's transaction past its commit
@@ -8769,6 +8771,27 @@ export function makeTable(options): TableResourceClass {
 									: rebuildUpdateBefore(incrementalUpdateToApply ?? recordUpdate, newerUpdate, fullUpdate);
 								if (!incrementalUpdateToApply) return writeCommit(false); // if all changes are overwritten, nothing left to do
 							}
+							const headHidesNewerWrites =
+								precedesExisting < 0 && (auditWalkCapped || auditHistoryMissing) && existingRecord != null;
+							let supersededByStaged = false;
+							if (headHidesNewerWrites && priorChange) {
+								// A head this transaction staged has no committed entry for the walk to find, but its
+								// newer writes to the key are known: fold them like collected patches.
+								const collected = incrementalUpdateToApply ?? recordUpdate;
+								const folded = rebuildBeforeStagedWrites(
+									collected,
+									write,
+									txnTime,
+									options?.nodeId,
+									transaction?.getTimestamp?.(),
+									fullUpdate
+								);
+								if (folded !== collected) {
+									auditRecordToStore = recordUpdate;
+									if (folded) incrementalUpdateToApply = folded;
+									else supersededByStaged = true;
+								}
+							}
 							if (
 								fullUpdate &&
 								!incrementalUpdateToApply &&
@@ -8787,6 +8810,15 @@ export function makeTable(options): TableResourceClass {
 								// still falls through and applies. (harperdb/harper#1170)
 								write.skipped = true;
 								return;
+							}
+							if (headHidesNewerWrites) {
+								let remaining = supersededByStaged ? null : (incrementalUpdateToApply ?? recordUpdate);
+								if (remaining && !(priorChange && followsCommittedHead(id, txnTime, options?.nodeId)))
+									remaining = remainingAgainstRecord(remaining, existingRecord);
+								// Emptied, it still stores the row: its receipt, placement and audit ref ride on that write.
+								keepsHeadValue = !remaining;
+								incrementalUpdateToApply = remaining ?? {};
+								logger.debug?.('Audit history incomplete, keeping the fields the head holds for', id);
 							}
 						} else if (belowAuditFloor) {
 							// The walk cannot reach this write, so it may contribute only what is order-independent: its
@@ -9163,6 +9195,12 @@ export function makeTable(options): TableResourceClass {
 								localOnly: options?.localOnly,
 								copyFrame: options?.copyFrame,
 								copyApply: isCopyApply,
+								// Full-text admission drops a row flagged as reusing its version; elsewhere that flag is what
+								// makes another thread re-read the header.
+								unchangedValue:
+									keepsHeadValue &&
+									Boolean(TableResource.fullTextIndexes?.length) &&
+									!(omitLocalRecord && !keepWriterReplica),
 							},
 							type,
 							false,
@@ -16757,6 +16795,46 @@ export function makeTable(options): TableResourceClass {
 
 	function committedEntry(id: Id): Entry | undefined {
 		return primaryStore.getEntry(id, COMMITTED_READ);
+	}
+
+	// A patch loses the same fields to newer writes in any order; a full update takes their values oldest first.
+	function rebuildBeforeStagedWrites(
+		update: any,
+		write: any,
+		version: number,
+		nodeId: number | undefined,
+		frameVersion: number | undefined,
+		fullUpdate: boolean
+	) {
+		let newer: any[] | undefined;
+		for (let prior = write.priorWrite; prior && update; prior = prior.priorWrite) {
+			const staged = prior.stagedEntry;
+			let removes = staged !== undefined && staged.value === undefined && !(staged.metadataFlags & INVALIDATED);
+			// A patch or publish onto a stub also stages `INVALIDATED`, so the invalidate marks its own entry.
+			if (fullUpdate && staged?.invalidates) removes = true;
+			if (prior.skipped || !(prior.pendingChanges || removes)) continue;
+			const priorVersion = prior.recordVersion ?? frameVersion ?? Infinity;
+			if (
+				precedesExistingVersion(version, { version: priorVersion, nodeId: prior.nodeId, key: write.key }, nodeId) >= 0
+			)
+				continue;
+			if (removes || prior.fullUpdate) return null;
+			if (fullUpdate) (newer ??= []).unshift(prior);
+			else update = rebuildUpdateBefore(update, prior.pendingChanges);
+		}
+		if (newer) {
+			if (newer.length > 1) {
+				const versionOf = (prior: any) => prior.recordVersion ?? frameVersion ?? Infinity;
+				newer.sort((a, b) => (versionOf(a) === versionOf(b) ? 0 : versionOf(a) < versionOf(b) ? -1 : 1));
+			}
+			for (const prior of newer) update = rebuildUpdateBefore(update, prior.pendingChanges, true);
+		}
+		return update;
+	}
+
+	function followsCommittedHead(id: Id, version: number, nodeId: number | undefined): boolean {
+		const committed = committedEntry(id);
+		return !committed || precedesExistingVersion(version, committed, nodeId) > 0;
 	}
 
 	function needsOwnerBody(id: Id, entry: Partial<Entry> | undefined): boolean {
