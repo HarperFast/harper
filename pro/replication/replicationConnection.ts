@@ -15266,7 +15266,14 @@ export function replicateOverWS(
 				logger.debug?.(connectionId, 'copy tail alias unusable, taking the sent bytes', 'id', id, error);
 			}
 			if (usable) {
-				discardIncomingBlobStream(remoteBlob, true);
+				try {
+					discardIncomingBlobStream(remoteBlob, true);
+				} catch (error) {
+					// a sync throw here holds and reconnects (BlobSetupError), so the claim must not outlive it
+					borrowHold?.();
+					aliasSource?.destroy();
+					throw error;
+				}
 				if (borrowHold) {
 					lastBorrowHold = borrowHold;
 					return tiedAlias.blob;
@@ -15278,9 +15285,9 @@ export function replicateOverWS(
 		let stream: any;
 		let reclaimedBeforeRecord = false;
 		if (aliasCopySource) {
-			stream = createBlobReceiveStream(blobTimeout);
-			stream.fileId = blobId;
 			try {
+				stream = createBlobReceiveStream(blobTimeout);
+				stream.fileId = blobId;
 				registerBlobReceiveInFlight(blobId, auditStore?.rootStore);
 			} catch (error) {
 				aliasSource.destroy();
