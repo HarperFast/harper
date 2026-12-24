@@ -709,6 +709,10 @@ function isServableToWaiter(entry: Partial<Entry> | undefined): boolean {
 		!(entry.expiresAt != undefined && entry.expiresAt < Date.now())
 	);
 }
+// What getFromSource stores for a source that answers with a Response: a reader is given its body.
+function isStoredResponse(record: any): boolean {
+	return Boolean(record.headers && ('data' in record || record.body instanceof Blob));
+}
 // A put that first reads the source would otherwise land after a later write of its transaction to the key.
 function afterPriorSourceWrite(
 	write: any,
@@ -14967,7 +14971,8 @@ export function makeTable(options): TableResourceClass {
 				throw error;
 			}
 			// not the instance's record: one held across other writes, or loaded stale, can be older
-			if (isServableToWaiter(local)) return { value: local.value, releaseWriteBase: heldRecordLock(id) };
+			if (isServableToWaiter(local) && !isStoredResponse(local.value))
+				return { value: local.value, releaseWriteBase: heldRecordLock(id) };
 		}
 		if (context?.onlyIfCached) {
 			if (lockHeld) releaseRecordLock(id);
@@ -16054,14 +16059,22 @@ export function makeTable(options): TableResourceClass {
 										);
 									}
 								}
-								if (data !== undefined) {
+								if (writeBase) {
+									// a put replaces the record, which is the body and not the response stored for it
+									if (!data || typeof data !== 'object' || Array.isArray(data))
+										throw new ServerError(
+											`The source answered a read of record ${id} of ${tableName} with a body that is not a record`,
+											502
+										);
+									updatedRecord = data;
+								} else if (data !== undefined) {
 									// we have structured data that we have parsed
 									delete headers['content-type']; // don't store the content type if we have already parsed it
 									updatedRecord = { headers, data };
 								} else {
 									updatedRecord = { headers, body: createBlob(updatedRecord.body) };
 								}
-								if (status !== 200) updatedRecord.status = status;
+								if (status !== 200 && !writeBase) updatedRecord.status = status;
 							}
 						}
 						if (typeof updatedRecord.toJSON === 'function') updatedRecord = updatedRecord.toJSON();
