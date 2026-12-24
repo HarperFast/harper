@@ -12,6 +12,7 @@ const { setMainIsWorker } = require('#src/server/threads/manageThreads');
 const { transaction } = require('#src/resources/transaction');
 const { getIdOfRemoteNode } = require('#src/resources/nodeIdMapping');
 const { replicationConfirmation, setReplicationConfirmationDefaults } = require('#src/resources/DatabaseTransaction');
+const { RequestTarget } = require('#src/resources/RequestTarget');
 const { logger } = require('#src/utility/logging/logger');
 const { REPLICATION_APPLY } = require('#src/resources/databaseLiveGuard');
 
@@ -298,13 +299,15 @@ describe('Incremental writes through a caching table to its source', function ()
 				}
 			});
 
-			it('does not write a record the source supplies part of', async function () {
+			it('does not write a record the source supplies part of, or only accepted the request for', async function () {
 				seed(origin, 'partial');
-				origin.answersStatus = 206;
-				await assert.rejects(
-					async () => Table.patch('partial', { title: 'patched' }),
-					(error) => error.statusCode === 502
-				);
+				for (const status of [206, 202]) {
+					origin.answersStatus = status;
+					await assert.rejects(
+						async () => Table.patch('partial', { title: 'patched' }),
+						(error) => error.statusCode === 502
+					);
+				}
 				assert.strictEqual(origin.puts.length, 0);
 			});
 
@@ -642,6 +645,7 @@ describe('Incremental writes through a caching table to its source', function ()
 					await Refusing.put('refused', { title: 'replacement' }, context);
 				});
 				await assert.rejects(committing, (error) => error.statusCode === 405);
+				assert.strictEqual(origin.gets, 1);
 				answer();
 				// asserts a non-event: the put and the queued delete would follow the read within a few turns
 				for (let turn = 0; turn < 5; turn++) await new Promise(setImmediate);
@@ -1120,10 +1124,10 @@ describe('Incremental writes through a caching table to its source', function ()
 					for (const release of held.values()) release();
 				});
 				function holdInvalidations() {
-					Table.invalidate = (id, context) =>
+					Table.invalidate = (target, context) =>
 						new Promise((resolve) =>
-							held.set(id, () => {
-								if (held.delete(id)) resolve(invalidate.call(Table, id, context));
+							held.set(target.id, () => {
+								if (held.delete(target.id)) resolve(invalidate.call(Table, target, context));
 							})
 						);
 				}
@@ -1153,6 +1157,38 @@ describe('Incremental writes through a caching table to its source', function ()
 						const { title, price } = await Table.get(id);
 						assert.deepStrictEqual({ title, price }, { title: 'patched', price: 10 });
 					}
+				});
+
+				it('invalidates a record that took only some fields of the write', async function () {
+					await Table.put('partial', { id: 'partial', title: 'original' });
+					const { version } = Table.primaryStore.getEntry('partial');
+					await Table.patch('partial', { title: 'newer' });
+					const newer = Table.primaryStore.getEntry('partial').version;
+					await Table.patch('partial', { title: 'patched', price: 20 }, { timestamp: (version + newer) / 2 });
+					assert.deepStrictEqual(records.get('partial'), { id: 'partial', title: 'patched', price: 20 });
+					assert.strictEqual(isStub(Table, 'partial'), true);
+					assert.strictEqual((await Table.get('partial')).title, 'patched');
+				});
+
+				it('keeps a record that took every field of the write it was resequenced behind', async function () {
+					await Table.put('disjoint', { id: 'disjoint', title: 'original' });
+					const { version } = Table.primaryStore.getEntry('disjoint');
+					await Table.patch('disjoint', { title: 'newer' });
+					const newer = Table.primaryStore.getEntry('disjoint').version;
+					await Table.patch('disjoint', { price: 20 }, { timestamp: (version + newer) / 2 });
+					assert.strictEqual(isStub(Table, 'disjoint'), false);
+					await Table.patch('disjoint', { title: 'last' });
+					assert.strictEqual(gets, 0);
+					assert.deepStrictEqual(records.get('disjoint'), { id: 'disjoint', title: 'last', price: 20 });
+				});
+
+				it('invalidates a record whose key has a part that is an object', async function () {
+					const id = ['part', Buffer.from('key')];
+					const target = Object.assign(new RequestTarget(), { id });
+					await Table.put(target, { id, title: 'original', price: 10 });
+					const { version } = Table.primaryStore.getEntry(id);
+					await Table.patch(target, { title: 'patched' }, { timestamp: version - 1 });
+					assert.strictEqual(isStub(Table, id), true);
 				});
 
 				it('answers the writer when the record cannot be invalidated, and asks the source for the next write', async function () {
