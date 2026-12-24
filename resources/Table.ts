@@ -7279,7 +7279,7 @@ export function makeTable(options): TableResourceClass {
 								const created = createdTimeProperty?.name;
 								if (created && baseRecord?.[created] != null && merged[created] !== baseRecord[created])
 									merged = Object.freeze({ ...merged, [created]: baseRecord[created] });
-								else if (!baseRecord && primaryKey && merged[primaryKey] === undefined)
+								else if (!baseRecord && primaryKey && merged?.[primaryKey] === undefined)
 									merged = Object.freeze({ [primaryKey]: id, ...merged });
 								putSettled = noteSourceWritePending(write, id, transaction);
 								written = source.put(id, merged, context);
@@ -17109,9 +17109,9 @@ export function makeTable(options): TableResourceClass {
 		for (const name in indices) {
 			// reading a computed name would run its resolver; a stub keeps no computed values
 			if (primaryStore.encoder.resolvedAttributeNames?.has(name)) continue;
-			stub[name] = record[name];
+			stub[name] = record?.[name];
 		}
-		if (createdTimeProperty && record[createdTimeProperty.name] != null) {
+		if (createdTimeProperty && record?.[createdTimeProperty.name] != null) {
 			stub[createdTimeProperty.name] = record[createdTimeProperty.name];
 		}
 		return stub;
