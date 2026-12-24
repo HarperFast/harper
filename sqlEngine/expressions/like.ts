@@ -42,8 +42,8 @@ export function assertLikeEscape(escape: unknown): asserts escape is string {
 	}
 }
 
-export function compileLike(pattern: string, escape?: string): LikeMatcher {
-	return compileLikeTokens(tokenizeLike(pattern, escape));
+export function compileLike(pattern: string, escape?: string, caseInsensitive = false): LikeMatcher {
+	return compileLikeTokens(tokenizeLike(pattern, escape), caseInsensitive);
 }
 
 interface Segment {

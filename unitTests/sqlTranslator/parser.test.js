@@ -128,6 +128,38 @@ describe('SQL parser', function () {
 		});
 	});
 
+	describe('LIKE operators', function () {
+		it('keeps ILIKE, NOT ILIKE, ~~* and !~~* apart from LIKE, NOT LIKE, ~~ and !~~', function () {
+			for (const [spelling, op] of [
+				['ILIKE', 'ILIKE'],
+				['iLike', 'ILIKE'],
+				['~~*', 'ILIKE'],
+				['NOT ILIKE', 'NOT ILIKE'],
+				['not \n ilike', 'NOT ILIKE'],
+				['!~~*', 'NOT ILIKE'],
+				['LIKE', 'LIKE'],
+				['~~', 'LIKE'],
+				['NOT LIKE', 'NOT LIKE'],
+				['!~~', 'NOT LIKE'],
+			]) {
+				assert.strictEqual(where(`SELECT a FROM t WHERE a ${spelling} 'x%'`).op, op, spelling);
+			}
+		});
+
+		it('writes an ILIKE and its ESCAPE back as SQL that parses to the same operator', function () {
+			const sql = "SELECT id FROM t WHERE c ~~* 't0!%' ESCAPE '!' AND d NOT ILIKE 'x#_' ESCAPE '#' AND e !~~* 'y'";
+			const text = where(sql).toString();
+			assert.strictEqual(text, "c ILIKE 't0!%' ESCAPE '!' AND d NOT ILIKE 'x#_' ESCAPE '#' AND e NOT ILIKE 'y'");
+			assert.strictEqual(where(`SELECT id FROM t WHERE ${text}`).toString(), text);
+		});
+
+		it('still reads ILIKE as the LIKE of REMOVE COLUMNS', function () {
+			const removed = (op) => JSON.stringify(first(`SELECT * REMOVE COLUMNS ${op} 'a%' FROM data.Item`).removecolumns);
+			assert.strictEqual(removed('ILIKE'), '[{"like":{"value":"a%"}}]');
+			assert.strictEqual(removed('LIKE'), removed('ILIKE'));
+		});
+	});
+
 	describe('names', function () {
 		it('reads a non-reserved keyword as a lower-cased name where nothing else fits', function () {
 			const statement = first('SELECT temp, View, a value FROM t key');

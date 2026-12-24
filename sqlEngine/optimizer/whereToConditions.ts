@@ -631,7 +631,8 @@ function convertLeaf(expr: ExprNode, attributes: IndexedAttribute[] | undefined)
 			const name = expr.expr.name;
 			if (typeOf(name, attributes) !== 'String') return undefined;
 			if (expr.pattern.kind !== 'literal' || typeof expr.pattern.value !== 'string') return undefined;
-			if (expr.negated) return undefined;
+			// an index condition compares case-sensitively and replaces the row filter
+			if (expr.negated || expr.caseInsensitive) return undefined;
 			const tokens = tokenizeLike(expr.pattern.value, expr.escape);
 			const startsPct = tokens[0]?.kind === 'any';
 			const endsPct = tokens.at(-1)?.kind === 'any';
