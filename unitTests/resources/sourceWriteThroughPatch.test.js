@@ -442,6 +442,11 @@ describe('Incremental writes through a caching table to its source', function ()
 				await assertOrigin(origin, 'declined', {});
 			});
 
+			it('creates the record from an update that names no field', async function () {
+				await Table.patch('empty', {});
+				assert.deepStrictEqual(origin.records.get('empty'), { id: 'empty' });
+			});
+
 			it('creates the record when the source reports it missing', async function () {
 				origin.failure = Object.assign(new Error('no such record'), { statusCode: 404 });
 				const land = gate(origin, origin.putGates);
