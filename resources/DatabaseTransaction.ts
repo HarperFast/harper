@@ -2410,7 +2410,7 @@ export class DatabaseTransaction implements Transaction {
 					continue;
 				write.releaseResidencyMapFence?.();
 				const invalidation = write.sourceWriteSettled?.(stored && Boolean(write.saved) && !write.skipped);
-				if (invalidation) (invalidations ??= []).push(invalidation);
+				if (stored && invalidation) (invalidations ??= []).push(invalidation);
 				if (fromAbort && !write.saved) write.dropped = true;
 				this.detachWrite(write);
 			}
@@ -2430,7 +2430,7 @@ export class DatabaseTransaction implements Transaction {
 			if (!write) continue;
 			write.releaseResidencyMapFence?.();
 			const invalidation = write.sourceWriteSettled?.(stored && Boolean(write.saved) && !write.skipped);
-			if (invalidation) (invalidations ??= []).push(invalidation);
+			if (stored && invalidation) (invalidations ??= []).push(invalidation);
 			// a hold instance still pointing at it restages its changes at its next save()
 			if (fromAbort && !write.saved) write.dropped = true;
 			if (write.stagedIn === this) write.stagedIn = undefined;
