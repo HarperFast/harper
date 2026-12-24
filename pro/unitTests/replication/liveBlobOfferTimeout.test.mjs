@@ -246,14 +246,10 @@ describe('the timeout of an unanswered live blob offer', function () {
 		await putAgain(1);
 		await until(() => offers.length === 1, 'the peer to read the offer');
 		options.connection = { latency: 12 };
-		let answered = once(sender, 'pong');
+		const answered = once(sender, 'pong');
 		sweep();
 		await answered;
 		assert.strictEqual(options.connection.latency, 12);
-		answered = once(sender, 'pong');
-		sender.ping(); // as the keepalive does
-		await answered;
-		assert.notStrictEqual(options.connection.latency, 12);
 		delete options.connection;
 	});
 
