@@ -453,6 +453,26 @@ describe('Concurrent source misses on one key', function () {
 		);
 	});
 
+	it('name the record of a failed fetch whose error another table already reported', async function () {
+		const OtherTable = table({
+			table: 'SourceFillCoalescingReusedErrorTable',
+			database: 'test',
+			attributes: [{ name: 'id', isPrimaryKey: true }, { name: 'name' }],
+		});
+		const reused = sourceError(500);
+		OtherTable.sourcedFrom({
+			get() {
+				throw reused;
+			},
+		});
+		respond = () => {
+			throw reused;
+		};
+		await assert.rejects(CoalescingTable.get('first-report'), / while resolving record first-report for /);
+		await delay(5);
+		await assert.rejects(OtherTable.get('second-report'), / while resolving record second-report for /);
+	});
+
 	it('do not share a nested source failure that the nested source kept to its own request', async function () {
 		const OuterTable = table({
 			table: 'SourceFillCoalescingPrivateOuterTable',
