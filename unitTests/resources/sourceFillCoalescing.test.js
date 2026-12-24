@@ -436,6 +436,23 @@ describe('Concurrent source misses on one key', function () {
 		);
 	});
 
+	it('keep only the failed fetch context when an outer read joins a fetch of its own table already running', async function () {
+		respond = (id) => {
+			if (id === 'outer-late') return CoalescingTable.get('inner-running');
+			throw sourceError(500);
+		};
+		holdFirstCall('inner-running', 1);
+		const inner = CoalescingTable.get('inner-running');
+		await waitFor(() => sourceCalls === 1);
+		const [direct, outer] = await Promise.allSettled([inner, CoalescingTable.get('outer-late')]);
+		assert.equal(sourceCalls, 2);
+		assert.equal(direct.reason, outer.reason);
+		assert.equal(
+			direct.reason.message,
+			'origin answered 500 while resolving record inner-running for SourceFillCoalescingTable'
+		);
+	});
+
 	it('do not share a nested source failure that the nested source kept to its own request', async function () {
 		const OuterTable = table({
 			table: 'SourceFillCoalescingPrivateOuterTable',
@@ -708,6 +725,26 @@ describe('Concurrent source misses on one key', function () {
 				...Array(10).fill('stale unavailable'),
 			]
 		);
+	});
+
+	it('do not report a stale record served for a shared failure as just refreshed', async function () {
+		await expire('stale-age');
+		await delay(50);
+		const readAt = Date.now();
+		respond = () => {
+			throw sourceError(503);
+		};
+		holdFirstCall('stale-age', 1);
+		const contexts = [{ staleIfError: true }, { staleIfError: true }];
+		const records = await Promise.all(contexts.map((context) => CoalescingTable.get('stale-age', context)));
+		assert.equal(sourceCalls, 1);
+		assert.deepEqual(
+			records.map((record) => record.name),
+			['stale stale-age', 'stale stale-age']
+		);
+		for (const context of contexts) {
+			assert.ok(context.lastRefreshed < readAt, `refreshed ${context.lastRefreshed - readAt}ms after the read began`);
+		}
 	});
 
 	it('do not share a record whose headers a response would merge into in place', async function () {

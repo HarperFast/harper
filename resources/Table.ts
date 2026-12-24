@@ -489,9 +489,9 @@ const DROPPED_SOURCE_CALL = Symbol('droppedSourceCall');
 const callFunction = Function.prototype.call;
 // when an opted-out fill failed with each error: a fill running then (its source read that table) keeps it unshared
 const unsharedFailures = new WeakMap<object, number>();
-// the fill that gave each failure its record context; an outer fill (another table's, or one started earlier) adds
-// none, since every request holding the error would show it
-const annotatedFailures = new WeakMap<object, { start: number; table: unknown }>();
+// when, and for which table, each failure got its record context; an outer fill (another table's, or one running then)
+// adds none, since every request holding the error would show it
+const annotatedFailures = new WeakMap<object, { at: number; table: unknown }>();
 const STALE_IF_ERROR_STATUSES = new Set([500, 502, 503, 504]);
 // Cap on eviction-batch commits in flight at once, so commit I/O overlaps scan/staging without
 // letting an unbounded number of open transactions (and their snapshots) accumulate.
@@ -15756,7 +15756,8 @@ export function makeTable(options): TableResourceClass {
 						logger.error?.('Can not assign a record that is already a resource');
 					if (context) {
 						if (entry?.version > (context.lastModified || 0)) context.lastModified = entry.version;
-						context.lastRefreshed = Date.now(); // localTime is probably not available yet
+						// localTime is probably not available yet
+						if (!(entry as any)?.staleOnError) context.lastRefreshed = Date.now();
 					}
 					return entry;
 				});
@@ -16915,7 +16916,7 @@ export function makeTable(options): TableResourceClass {
 		if (!lockAcquired) {
 			const budget = waitBudget ?? sourceTimeouts.get(source) ?? DEFAULT_SOURCE_TIMEOUT;
 			const waitStart = budget ? (waitingSince ?? performance.now()) : undefined;
-			// a retry joins a fill of its own thread that ends within a full budget from now, as it would one it led
+			// a fill led or joined after a wait gets a full budget, since every request on it shares its deadline
 			const parkedAt = waitStart !== undefined && waitingSince !== undefined ? performance.now() : waitStart;
 			let timer: ReturnType<typeof setTimeout>;
 			if (heldFill) heldFill.waiters = (heldFill.waiters ?? 0) + 1;
@@ -16961,7 +16962,10 @@ export function makeTable(options): TableResourceClass {
 						entry?.version,
 						entry?.receivedIdentityRefs
 					);
-					if (stale) return stale;
+					if (stale) {
+						advanceClockPast(clockLink(context), stale.version);
+						return stale;
+					}
 					throw heldFill.failure;
 				}
 				if (waitStart !== undefined && performance.now() - waitStart >= budget) {
@@ -16969,10 +16973,13 @@ export function makeTable(options): TableResourceClass {
 						`Timed out after ${budget / 1000} seconds waiting for the record from its source`,
 						504
 					);
-					annotatedFailures.set(error, { start: waitStart, table: TableResource });
+					annotatedFailures.set(error, { at: performance.now(), table: TableResource });
 					appendRecordContext(error, id);
 					const stale = staleOnError(error, context, id, entry?.value, entry?.version, entry?.receivedIdentityRefs);
-					if (stale) return stale;
+					if (stale) {
+						advanceClockPast(clockLink(context), stale.version);
+						return stale;
+					}
 					throw error;
 				}
 				// try again — entry still not valid, need to actually fetch from source
@@ -16984,7 +16991,6 @@ export function makeTable(options): TableResourceClass {
 			}
 		}
 		// lock acquired — this request will actually load from source
-		// a full timeout even after a wait, since the waiters that join this fill share its deadline
 		const deadline = sourceTimeouts.get(source) ?? DEFAULT_SOURCE_TIMEOUT;
 		const start = performance.now();
 		const fill: SourceFill = { source, deadline: deadline ? start + deadline : undefined };
@@ -17033,8 +17039,10 @@ export function makeTable(options): TableResourceClass {
 								else reject(error);
 							}
 							if (TableResource.getResource !== unavailableResource) fill.failure = error;
-							annotatedFailures.set(error, { start, table: TableResource });
+							annotatedFailures.set(error, { at: performance.now(), table: TableResource });
 							appendRecordContext(error, id);
+							// a refresh whose promise already resolved has no other report
+							if (lockHeld && !leaderWaiting) logger.warn?.(error);
 							if (leaderWaiting) {
 								const elapsed = performance.now() - start;
 								recordAction(elapsed, 'cache-resolution', tableName, null, 'fail');
@@ -17283,7 +17291,7 @@ export function makeTable(options): TableResourceClass {
 					// so every path here has to end in resolve() or reject().
 					try {
 						const annotatedBy = annotatedFailures.get(error);
-						const annotate = !(annotatedBy && (annotatedBy.table !== TableResource || annotatedBy.start > start));
+						const annotate = !(annotatedBy && (annotatedBy.table !== TableResource || annotatedBy.at >= start));
 						// Not a thrown Response: REST serves it as the response, reading its body once and merging into its headers.
 						if (utilTypes.isNativeError(error)) {
 							if (presetNoCacheStore || sourceContext.noCacheStore || isRequestAborted(context))
@@ -17294,7 +17302,7 @@ export function makeTable(options): TableResourceClass {
 						}
 						if (annotate) {
 							if (typeof error === 'object' && error !== null)
-								annotatedFailures.set(error, { start, table: TableResource });
+								annotatedFailures.set(error, { at: performance.now(), table: TableResource });
 							appendRecordContext(error, id);
 						}
 						const stale = staleOnError(error, context, id, existingRecord, existingVersion, existingIdentityRefs);
@@ -17588,7 +17596,13 @@ export function makeTable(options): TableResourceClass {
 		} catch {
 			return;
 		}
-		return { key: id, version, value: record, receivedIdentityRefs: audit ? undefined : identityRefs } as any;
+		return {
+			key: id,
+			version,
+			value: record,
+			staleOnError: true,
+			receivedIdentityRefs: audit ? undefined : identityRefs,
+		} as any;
 	}
 	function warnWaitersOfFailedFill(fill: SourceFill, id: Id, error: any): void {
 		const waiting = fill.waiters;

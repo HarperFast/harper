@@ -153,6 +153,37 @@ describe('Write after ensureLoaded() on a caching table', function () {
 		assert.equal(await settledValue('waited'), 8);
 	});
 
+	it("keeps a write made after waiting on another request's failed fill and receiving the stale record", async function () {
+		this.timeout(30_000);
+		await Target.get('warm');
+		await settledValue('warm');
+		await Target.put('stale-waited', { value: 1 }, { expiresAt: 1 });
+		let failSource, otherRequest;
+		sourceGate = new Promise(
+			(resolve, reject) => (failSource = () => reject(Object.assign(new Error('down'), { statusCode: 503 })))
+		);
+		sourceGate.catch(() => {});
+		const fetching = new Promise((resolve) => (sourceStarted = resolve));
+		try {
+			await transaction({ staleIfError: true }, async (txn) => {
+				const context = txn.getContext();
+				await Target.get('warm', context);
+				otherRequest = Target.get('stale-waited').catch((error) => error);
+				await fetching;
+				const waiting = Target.get('stale-waited', context);
+				// committed after this transaction's first read, so its version is above the transaction's clock
+				await separateTxn((other) => Target.put('stale-waited', { value: 2 }, { ...other, expiresAt: 1 }));
+				failSource();
+				assert.equal((await waiting).value, 2);
+				await Target.put('stale-waited', { value: 8 }, context);
+			});
+		} finally {
+			failSource();
+			await otherRequest;
+		}
+		assert.equal(await settledValue('stale-waited'), 8);
+	});
+
 	it('keeps a write when the transaction writes another record while its fill is in flight', async function () {
 		this.timeout(30_000);
 		await Target.get('warm');
