@@ -1263,7 +1263,8 @@ export function recordUpdater(
 				result = encodeBlobsWithFilePath(
 					() => (isRocksDB ? store.putSync(id, record, putOptions) : store.put(id, record, putOptions)),
 					id,
-					store.rootStore
+					store.rootStore,
+					store
 				);
 				if (blobsWereEncoded) {
 					extendedType |= HAS_BLOBS;
@@ -1276,7 +1277,7 @@ export function recordUpdater(
 					// replication payload), so it takes the same projection — except for message/publish
 					// entries, whose auditRecord IS the published payload and must reach subscribers verbatim.
 					if (type !== 'message' && type !== 'publish') auditRecord = storedFieldsOnly(store.encoder, auditRecord);
-					encodeBlobsWithFilePath(() => store.encoder.encode(auditRecord), id, store.rootStore);
+					encodeBlobsWithFilePath(() => store.encoder.encode(auditRecord), id, store.rootStore, store);
 					if (blobsWereEncoded) {
 						extendedType |= HAS_BLOBS;
 					}

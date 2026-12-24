@@ -12,6 +12,7 @@
  */
 
 import { addExtension, Packr } from 'msgpackr';
+import { toBufferKey } from 'ordered-binary';
 import {
 	readFile,
 	rename,
@@ -68,6 +69,8 @@ type StorageInfo = {
 	store?: any;
 	filePath?: string;
 	recordId?: number;
+	recordStore?: unknown;
+	recordKey?: string;
 	contentBuffer?: Buffer;
 	source?: Readable;
 	compress?: boolean;
@@ -156,12 +159,20 @@ export function isBlobReceiveInFlight(fileId: string | null | undefined, store: 
 	}
 	return true;
 }
+/**
+ * A composite or binary primary key decodes to a fresh object per read, so equal keys of a table compare by their
+ * stored bytes, taken when the blob is bound since a caller can mutate its key afterwards.
+ */
+function objectKeyBytes(id: unknown): string | undefined {
+	return typeof id === 'object' && id !== null ? toBufferKey(id as any).toString('latin1') : undefined;
+}
 let currentBlobCallback: (blob: Blob) => Blob | void;
 export const Blob = global.Blob || polyfillBlob(); // use the global Blob class if it exists (it doesn't on Node v16)
 const blobNameHasSetter = Boolean(Object.getOwnPropertyDescriptor(Blob.prototype, 'name')?.set);
 let encodeForStorageForRecordId: number = undefined; // only enable encoding of the file path if we are saving to the DB, not for serialization to external clients, and only for one record
 let promisedWrites: Array<Promise<void>>;
 let currentStore: any; // the root store of the database we are currently encoding for
+let currentRecordStore: any; // the table store of the record being encoded
 export let blobsWereEncoded = false; // keep track of whether blobs were encoded with file paths
 let restagedBlobSizes: Map<string, number> | undefined;
 // the header is 8 bytes
@@ -3388,15 +3399,22 @@ async function createFrequencyTableForStoragePaths(blobStoragePaths: string[]) {
  * @param encodingId
  * @param objectToClear
  */
-export function encodeBlobsWithFilePath<T>(callback: () => T, encodingId: number, store: RootDatabase): T {
+export function encodeBlobsWithFilePath<T>(
+	callback: () => T,
+	encodingId: number,
+	store: RootDatabase,
+	recordStore?: unknown
+): T {
 	encodeForStorageForRecordId = encodingId;
 	currentStore = store;
+	currentRecordStore = recordStore;
 	blobsWereEncoded = false;
 	try {
 		return callback();
 	} finally {
 		encodeForStorageForRecordId = undefined;
 		currentStore = undefined;
+		currentRecordStore = undefined;
 	}
 }
 
@@ -3851,10 +3869,17 @@ addExtension({
 	},
 	pack: function (blob) {
 		let storageInfo = storageInfoForBlob.get(blob);
+		let recordKey: string | undefined;
 		if (encodeForStorageForRecordId !== undefined) {
 			blobsWereEncoded = true;
-			if (storageInfo?.recordId !== undefined && storageInfo.recordId !== encodeForStorageForRecordId) {
-				throw new Error('Cannot use the same blob in two different records');
+			if (storageInfo?.recordId !== undefined) {
+				// a caller can mutate or reuse an object key, so it is judged by its bytes and table even when identical
+				const sameRecord =
+					storageInfo.recordKey === undefined
+						? storageInfo.recordId === encodeForStorageForRecordId
+						: storageInfo.recordStore === currentRecordStore &&
+							storageInfo.recordKey === (recordKey = objectKeyBytes(encodeForStorageForRecordId));
+				if (!sameRecord) throw new Error('Cannot use the same blob in two different records');
 			}
 		}
 		// saveBeforeCommit/saveInRecord are origin-local write instructions, not blob data;
@@ -3886,6 +3911,8 @@ addExtension({
 				throw new Error('Unable to save blob without file id');
 			}
 			storageInfo.recordId = encodeForStorageForRecordId;
+			storageInfo.recordStore = currentRecordStore;
+			storageInfo.recordKey = recordKey ?? objectKeyBytes(encodeForStorageForRecordId);
 			// Per-node hint only — a replication sender uses it to skip the header sniff for the
 			// uncompressed majority, but always confirms against the local file header before sending
 			// raw: a relayed record (or an in-place repair) can outlive the storage form recorded here.
