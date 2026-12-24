@@ -7772,7 +7772,6 @@ export function replicateOverWS(
 	// Only files a repair_blob_data answer minted may go in its not-kept cleanup.
 	let sweepMintedBlobs: WeakSet<object> | undefined;
 	let sweepSaves: WeakMap<object, Promise<unknown>> | undefined;
-	// Created by the first blob minted inside a resume window.
 	let skippedBlobReclaimer: SkippedBlobReclaimer<Blob, ReturnType<typeof blobRestoreGeneration>> | undefined;
 	// Latch a resume's leading-duplicate repair window OFF once the resumed stream has passed the
 	// re-delivered span: a run of stored-entry misses means later records are new and the per-record
