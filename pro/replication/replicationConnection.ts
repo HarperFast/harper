@@ -7791,7 +7791,6 @@ export function replicateOverWS(
 	const peerLiveBlobs = new Map<string, true>();
 	const pendingBlobOffers = new Map<number, { blob: Blob; recordId: any; sent: boolean; release: () => void }>();
 	let nextBlobOfferId = -1; // copy transfer IDs are positive
-	// The oldest offer still unanswered, and how many pings sent behind it the peer has answered.
 	let offerProbe: { offerId: number; pongs: number; awaiting?: string } | undefined;
 	let offerPingCount = 0;
 	function liveBlobReuseEnabled() {
@@ -7841,8 +7840,13 @@ export function replicateOverWS(
 	}
 	ws.on('pong', (payload?: Buffer) => {
 		if (!offerProbe?.awaiting || payload?.toString() !== offerProbe.awaiting) return;
-		offerProbe.awaiting = undefined;
-		offerProbe.pongs++;
+		const probe = offerProbe;
+		const count = () => {
+			probe.awaiting = undefined;
+			probe.pongs++;
+		};
+		// an answer that arrived ahead of this pong can still be waiting in the inbound queue
+		messageProcessing.then(count, count);
 	});
 
 	const repairDeclines: Record<string, number> = {};
@@ -10573,7 +10577,11 @@ export function replicateOverWS(
 						if (!liveBlobReuseEnabled() || !Array.isArray(data) || data.length > MAX_LIVE_BLOB_OFFERS)
 							throw new Error('Invalid live blob reuse result');
 						for (const [offerId, needBody] of data as BlobOfferResult[]) {
-							if (!Number.isSafeInteger(offerId) || typeof needBody !== 'boolean' || !pendingBlobOffers.has(offerId))
+							if (
+								!Number.isSafeInteger(offerId) ||
+								typeof needBody !== 'boolean' ||
+								!pendingBlobOffers.get(offerId)?.sent
+							)
 								throw new Error('Unknown live blob offer');
 							settleBlobOffer(offerId, needBody);
 						}

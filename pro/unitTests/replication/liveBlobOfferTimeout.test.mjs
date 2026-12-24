@@ -34,7 +34,17 @@ describe('the timeout of an unanswered live blob offer', function () {
 	this.timeout(30_000);
 	let Rows, server, fileId;
 	// per test: both ends of the link, the sender's periodic sweep and its receive watchdog
-	let sender, peer, options, runSweep, runReceiveWatchdog, elapsed, offersSent, offers, answering, closed;
+	let sender,
+		peer,
+		options,
+		runSweep,
+		runReceiveWatchdog,
+		elapsed,
+		offersSent,
+		offers,
+		answering,
+		answerWithPong,
+		closed;
 
 	before(async () => {
 		setHdbBasePath(process.env.STORAGE_PATH);
@@ -117,7 +127,14 @@ describe('the timeout of an unanswered live blob offer', function () {
 		answering = true;
 		closed = undefined;
 		const accepted = once(server, 'connection');
-		peer = new WebSocket(`ws://127.0.0.1:${server.address().port}`);
+		peer = new WebSocket(`ws://127.0.0.1:${server.address().port}`, { autoPong: false });
+		answerWithPong = false;
+		peer.on('ping', (payload) => {
+			peer._socket.cork(); // one write, so the sender reads both at once
+			if (answerWithPong) answer(offers);
+			peer.pong(payload);
+			peer._socket.uncork();
+		});
 		[sender] = await accepted;
 		sender.on('close', () => (closed = true));
 		const send = sender.send;
@@ -239,6 +256,32 @@ describe('the timeout of an unanswered live blob offer', function () {
 		sweep();
 		await exchange();
 		assert.ok(isOpen(), 'the link must stay open');
+	});
+
+	it('does not count a pong while the answer ahead of it is still queued on this side', async () => {
+		answering = false;
+		await putAgain(1);
+		await until(() => offers.length === 1, 'the peer to read the offer');
+		for (let i = 0; i < 2; i++) {
+			sweep();
+			await exchange();
+		}
+		answerWithPong = true;
+		sender.once('pong', sweep); // before the answer that arrived with it is handled
+		sweep();
+		await until(() => holds() === 0, 'the answer to settle the offer');
+		assert.ok(isOpen(), 'the link must stay open');
+	});
+
+	it('refuses an answer to an offer it has not sent', async () => {
+		answering = false;
+		await holdInBackPressure();
+		const closing = once(peer, 'close');
+		answer([-offersSent - 1]);
+		peer.resume();
+		const [code, reason] = await closing;
+		assert.deepStrictEqual([code, reason.toString()], [1011, 'Error handling incoming replication message']);
+		assert.strictEqual(offers.length, offersSent, 'the unsent offer was never published');
 	});
 
 	it('does not measure link latency from the pings behind an offer', async () => {
