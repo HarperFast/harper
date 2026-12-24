@@ -15857,13 +15857,15 @@ export function makeTable(options): TableResourceClass {
 		};
 		let accepted: boolean | undefined;
 		let unstored = false;
-		const settleUnstored = () => {
+		const settleUnstored = (): Promise<void> | void => {
 			// a put the source refused is taken as not made
 			if (!accepted) return countOut();
 			// The source holds the change. Left counted when the entry cannot be invalidated: writes to the stripe
 			// then keep asking the source.
-			invalidateUnreflectedSourceWrite(id).then(
-				(invalidated) => invalidated && countOut(),
+			return invalidateUnreflectedSourceWrite(id).then(
+				(invalidated) => {
+					if (invalidated) countOut();
+				},
 				(error) => {
 					if (primaryStore.status === 'open' && !droppingTable)
 						logger.warn?.(
@@ -15883,7 +15885,7 @@ export function makeTable(options): TableResourceClass {
 			if (stored && write.stagedEntry) countOut();
 			// an abort can come while the put is on its way
 			else if (accepted === undefined) unstored = true;
-			else settleUnstored();
+			else return settleUnstored();
 		};
 		return (outcome: boolean) => {
 			accepted = outcome;
@@ -15902,11 +15904,16 @@ export function makeTable(options): TableResourceClass {
 		await undefined;
 		if (droppingTable || maintenanceClosed || primaryStore.status !== 'open') return false;
 		const entry = latestCommittedEntry(id);
-		if (!isServableToWaiter(entry)) return true;
+		// an expired entry is no base either, but stale-while-revalidate still answers reads with it
+		if (!entry?.value || entry.metadataFlags & (INVALIDATED | EVICTED)) return true;
 		// residency reads an invalidated entry from its residents, as where a commit decides on a stub
-		if (residencyPolicy || entry.residencyId || TableResource.getResidencyById) return false;
-		await trackMaintenanceCommit(Promise.resolve(TableResource.invalidate(id, {} as Context)));
-		return true;
+		if (residencyPolicy || entry.residencyId || TableResource.getResidencyById) return !isServableToWaiter(entry);
+		// the writer waits for this commit, and must not wait for peers it did not ask to confirm
+		await trackMaintenanceCommit(
+			Promise.resolve(TableResource.invalidate(id, { replicatedConfirmation: 0 } as Context))
+		);
+		// a version ahead of this node's clock outranks the invalidation
+		return latestCommittedEntry(id)?.version !== entry.version;
 	}
 	/** The committed entry as of now: an earlier read of this turn pins LMDB's shared snapshot. */
 	function latestCommittedEntry(id: Id): Entry | undefined {
