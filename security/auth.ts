@@ -8,6 +8,8 @@ import {
 	isLocalPrincipal,
 	localPrincipal,
 	trackUserRecords,
+	credentialsSinceOfName,
+	userCredentialsSince,
 	userRecordVersions,
 	type User,
 	type UserRole,
@@ -226,6 +228,7 @@ export async function authentication(request, nextHandler) {
 		let session;
 		let principalRow;
 		let principalFault;
+		let sessionRefused = false;
 		if (ENABLE_SESSIONS) {
 			// we prefix the cookie name with the origin so that we can partition/separate session/authentications
 			// host, to protect against CSRF
@@ -520,7 +523,14 @@ export async function authentication(request, nextHandler) {
 		} else if (session?.user) {
 			try {
 				// or should this be cached in the session?
-				request.user = await server.getUser(session.user, null, request);
+				const sessionUser = await server.getUser(session.user, null, request);
+				if (heldByEarlierUser(session, userCredentialsSince(sessionUser))) {
+					// an earlier user's session is no credential, so `login` can replace it, and no later write in this
+					// request carries that user forward
+					sessionRefused = true;
+					clearSessionValues(request.session);
+					if (LOG_AUTH_FAILED) authAuditLog(request, sessionId, session.user, AUTH_AUDIT_STATUS.FAILURE, 'Session');
+				} else request.user = sessionUser;
 			} catch (error) {
 				if (LOG_AUTH_FAILED) authAuditLog(request, sessionId, session.user, AUTH_AUDIT_STATUS.FAILURE, 'Session');
 				const failureResponse = settleAuthFailure(request, error, 'Session');
@@ -539,11 +549,15 @@ export async function authentication(request, nextHandler) {
 			sessionState = {
 				request,
 				headers,
-				sessionId,
+				// a refused session's id names no one again: the next write, a login included, starts a fresh one, so no
+				// other copy of the earlier user's cookie is signed in by it
+				sessionId: sessionRefused ? undefined : sessionId,
 				origin,
 				responseHeaders,
 				response: undefined,
 				providerExpiresAt: principalRow?.identityPrincipal?.authExpiresAt * 1000 || undefined,
+				storedSession: sessionRefused ? undefined : session,
+				refusedSession: sessionRefused,
 			};
 			// bound rather than closures assigned to a property: security/DESIGN.md
 			request.session.update = updateSession.bind(sessionState);
@@ -681,10 +695,37 @@ interface SessionState {
 	publishAfterWrite?: boolean;
 	/** For the next update, from a login: the user it signs in, not yet `request.user`. */
 	signingIn?: any;
+	/** The session row's user and sign-in: as loaded (none for a refused cookie), then as each write commits. */
+	storedSession?: any;
+	/** The request's cookie named a session refused as issued against another `credentials_since` than its user's. */
+	refusedSession?: boolean;
 }
 
 function updateSession(this: SessionState, updatedSession) {
-	const { request, headers, origin, pendingPrincipal, endingSession, publishAfterWrite, signingIn } = this;
+	// signing a user into a session that held no one or someone else starts a fresh one and ends the old row, so no other
+	// copy of its cookie (an earlier user's of the same name included) is signed in by this write; not where no cookie
+	// can reach the client (a WebSocket, or no response object left), which would only sign it out
+	let rotatedFrom: Pick<SessionState, 'sessionId' | 'storedSession' | 'providerExpiresAt'> | undefined;
+	if (
+		this.sessionId &&
+		updatedSession.user != null &&
+		updatedSession.user !== (this.storedSession?.user ?? null) &&
+		canSendCookie(this)
+	) {
+		rotatedFrom = {
+			sessionId: this.sessionId,
+			storedSession: this.storedSession,
+			providerExpiresAt: this.providerExpiresAt,
+		};
+		this.endingSession ??= this.sessionId;
+		this.sessionId = this.storedSession = this.providerExpiresAt = undefined;
+	}
+	const { request, headers, origin, pendingPrincipal, endingSession, signingIn } = this;
+	// a rotated session's, or a refused one's replacement's, fresh cookie is sent only once its row is stored
+	const publishAfterWrite =
+		this.publishAfterWrite ||
+		rotatedFrom !== undefined ||
+		(this.refusedSession === true && !this.sessionId && updatedSession.user != null);
 	this.pendingPrincipal = this.endingSession = this.signingIn = undefined;
 	this.publishAfterWrite = false;
 	const expires = env.get(CONFIG_PARAMS.AUTHENTICATION_COOKIE_EXPIRES);
@@ -694,6 +735,7 @@ function updateSession(this: SessionState, updatedSession) {
 		headers.host?.startsWith('127.0.0.1:') ||
 		headers.host?.startsWith('::1');
 	let cookie: string | undefined;
+	const mintsId = !this.sessionId;
 	if (!this.sessionId) {
 		this.sessionId = this.nextSessionId ?? uuid();
 		this.nextSessionId = undefined;
@@ -762,27 +804,62 @@ function updateSession(this: SessionState, updatedSession) {
 		(isLocalPrincipal(actingUser) && updatedSession.user === actingUser.username)
 	)
 		delete updatedSession.user;
-	const sessions = getSessionTable();
+	const storedUser = this.storedSession?.user ?? null;
+	const storedCredentials = storedUser === null ? undefined : this.storedSession.credentialsSince;
+	let signInChanged = false;
 	let written;
-	if (pendingPrincipal || endingSession || signsOut) {
-		// one transaction, so no failure or crash leaves an ended session signed in or a new one half stored
-		const sessionId = this.sessionId;
-		const principalExpiresAt = this.providerExpiresAt;
-		written = transaction({}, async (txn) => {
-			const inTransaction = { transaction: txn };
-			if (signsOut) await sessions.delete(PRINCIPAL_ROW_PREFIX + sessionId, inTransaction);
-			if (endingSession) {
-				if (isProviderSessionId(endingSession))
-					await sessions.delete(PRINCIPAL_ROW_PREFIX + endingSession, inTransaction);
-				await sessions.delete(endingSession, inTransaction);
+	// a synchronous throw rejects like a failed write, so the rollback below still gives back a minted id
+	try {
+		if (updatedSession.user != null)
+			updatedSession.credentialsSince = sessionCredentialsFor(
+				this.storedSession,
+				storedUser,
+				updatedSession,
+				signingIn
+			);
+		signInChanged =
+			(updatedSession.user ?? null) !== storedUser ||
+			(updatedSession.user != null && updatedSession.credentialsSince !== storedCredentials);
+		const sessions = getSessionTable();
+		if (pendingPrincipal || endingSession || signsOut) {
+			// one transaction, so no failure or crash leaves an ended session signed in or a new one half stored
+			const sessionId = this.sessionId;
+			const principalExpiresAt = this.providerExpiresAt;
+			written = transaction({}, async (txn) => {
+				const inTransaction = { transaction: txn };
+				if (signsOut) await sessions.delete(PRINCIPAL_ROW_PREFIX + sessionId, inTransaction);
+				if (endingSession) {
+					if (isProviderSessionId(endingSession))
+						await sessions.delete(PRINCIPAL_ROW_PREFIX + endingSession, inTransaction);
+					await sessions.delete(endingSession, inTransaction);
+				}
+				if (pendingPrincipal) await sessions.put(pendingPrincipal, { expiresAt: principalExpiresAt, transaction: txn });
+				await sessions.put(updatedSession, { expiresAt, transaction: txn });
+			}).then(() => {
+				if (signsOut) this.providerExpiresAt = undefined;
+			});
+		} else written = sessions.put(updatedSession, { expiresAt });
+	} catch (error) {
+		written = Promise.reject(error);
+	}
+	if (!signInChanged && !publishAfterWrite) return written;
+	const { user, credentialsSince } = updatedSession;
+	return Promise.resolve(written).then(
+		(result) => {
+			if (signInChanged) this.storedSession = { user, credentialsSince };
+			if (publishAfterWrite) publish();
+			return result;
+		},
+		(error) => {
+			// nothing was stored or ended and no cookie was sent, so the id this write minted names nothing: the request keeps
+			// the session it had, unless a later write moved it on
+			if (mintsId && publishAfterWrite && this.sessionId === updatedSession.id) {
+				if (rotatedFrom) Object.assign(this, rotatedFrom);
+				else this.sessionId = undefined;
 			}
-			if (pendingPrincipal) await sessions.put(pendingPrincipal, { expiresAt: principalExpiresAt, transaction: txn });
-			await sessions.put(updatedSession, { expiresAt, transaction: txn });
-		}).then(() => {
-			if (signsOut) this.providerExpiresAt = undefined;
-		});
-	} else written = sessions.put(updatedSession, { expiresAt });
-	return publishAfterWrite ? Promise.resolve(written).then(publish) : written;
+			throw error;
+		}
+	);
 }
 
 async function startProviderSession(this: SessionState, user: ProviderPrincipal) {
@@ -818,6 +895,39 @@ async function startProviderSession(this: SessionState, user: ProviderPrincipal)
 	return identityPrincipal;
 }
 
+/** Whether a fresh session cookie can still reach the client: not on a WebSocket, nor with no response object left. */
+function canSendCookie(state: SessionState): boolean {
+	return !state.request.isWebSocket && Boolean(state.responseHeaders || state.response?.headers?.set);
+}
+
+/**
+ * Whether a session row was signed in against another user record than the one its user's name holds now
+ * (`since`, from `userCredentialsSince`; undefined unchecked). A row from an earlier release has no
+ * `credentialsSince` and is judged by its last write.
+ */
+function heldByEarlierUser(session, since: number | undefined): boolean {
+	if (since === undefined || session == null) return false;
+	if (typeof session.credentialsSince === 'number') return session.credentialsSince !== since;
+	if (since === 0) return false;
+	const writtenAt = typeof session.getUpdatedTime === 'function' ? session.getUpdatedTime() : undefined;
+	return typeof writtenAt === 'number' && writtenAt > 0 && writtenAt < since;
+}
+
+// never a record's credentials_since, so a row stored with it stays refused
+const EARLIER_USER_ROW = -1;
+
+/**
+ * The `credentialsSince` a session write stores: a login's own, the stored row's for any other write to the same
+ * user, and the named record's for a write that signs a user in otherwise, so no write re-dates an earlier user's row.
+ */
+function sessionCredentialsFor(stored, storedUser, updated, signingIn): number {
+	if (signingIn && typeof updated.credentialsSince === 'number') return updated.credentialsSince;
+	if (storedUser !== updated.user) return credentialsSinceOfName(updated.user);
+	if (typeof stored.credentialsSince === 'number') return stored.credentialsSince;
+	const since = credentialsSinceOfName(updated.user);
+	return heldByEarlierUser(stored, since) ? EARLIER_USER_ROW : since;
+}
+
 function clearSessionValues(session) {
 	for (const key of Object.keys(session)) if (typeof session[key] !== 'function') delete session[key];
 }
@@ -848,22 +958,47 @@ async function loginWithSession(this: SessionState, username: string, password?:
 		this.providerExpiresAt = undefined;
 		this.endingSession = previousSessionId;
 	}
+	const stored: { user: unknown; credentialsSince?: number } = { user: user && (user.getId?.() ?? user.username) };
+	// a component's principal without record provenance is bound to the record its name holds
+	if (stored.user != null) stored.credentialsSince = userCredentialsSince(user) ?? credentialsSinceOfName(stored.user);
+	// a row the session branch never judged (the request authenticated another way) that an earlier user of this name
+	// signed in: the login starts a fresh session rather than signing that row's other cookies in
+	const previousRow = this.storedSession;
+	const leavesEarlierRow =
+		this.sessionId !== undefined &&
+		previousRow?.user != null &&
+		previousRow.user === stored.user &&
+		heldByEarlierUser(previousRow, stored.credentialsSince);
+	if (leavesEarlierRow) {
+		this.endingSession ??= this.sessionId;
+		this.sessionId = undefined;
+		this.storedSession = undefined;
+	}
 	this.publishAfterWrite = true;
 	this.signingIn = user;
-	const stored = { user: user && (user.getId?.() ?? user.username) };
 	try {
 		// a login whose session was not stored has not signed anyone in
 		await request.session.update(stored);
 	} catch (error) {
-		this.sessionId = previousSessionId;
-		this.providerExpiresAt = previousExpiresAt;
+		// only what the login itself cleared (a provider session or an earlier row), unless another write moved it on
+		if (this.sessionId === undefined) {
+			this.sessionId = previousSessionId;
+			this.providerExpiresAt = previousExpiresAt;
+			this.storedSession = previousRow;
+		}
 		throw error;
 	}
 	request.user = user;
 	// a later update spreads request.session, so it must carry the user this login stored, and nothing from a provider
 	// session it ended
-	if (isProviderSessionId(previousSessionId)) clearSessionValues(request.session);
+	if (
+		isProviderSessionId(previousSessionId) ||
+		leavesEarlierRow ||
+		(previousRow?.user != null && previousRow.user !== stored.user)
+	)
+		clearSessionValues(request.session);
 	request.session.user = stored.user;
+	request.session.credentialsSince = stored.credentialsSince;
 	request.session.id = this.sessionId;
 }
 

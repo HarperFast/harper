@@ -21,6 +21,9 @@ export {
 	listUsers,
 	listUsersExternal,
 	findAndValidateUser,
+	userCredentialsSince,
+	credentialsSinceOfName,
+	BOOTSTRAP_USER,
 	getUserImpl,
 	getUserWithRole,
 	providerPrincipal,
@@ -141,6 +144,7 @@ import { VERSION_REUSED } from '../resources/RecordEncoder.ts';
 import { contextStorage } from '../resources/transaction.ts';
 import { deliveryCertified } from '../resources/transactionBroadcast.ts';
 import { writeKey } from 'ordered-binary';
+import { getNextMonotonicTime } from '../utility/lmdb/commonUtility.ts';
 
 function getUserImpl(username: string, password?: string | null): Promise<User> {
 	return findAndValidateUser(username, password, password != null);
@@ -157,6 +161,8 @@ const USER_ATTRIBUTE_ALLOWLIST = {
 	password: true,
 };
 const passwordHashCache = new Map();
+/** Marks the user an install creates, which every node of a cluster creates for itself (security/DESIGN.md). */
+const BOOTSTRAP_USER = Symbol('bootstrap user');
 const promiseDelete = promisify(delete_.delete_);
 const { USER_TABLE_NAME, ROLE_TABLE_NAME } = terms.SYSTEM_TABLE_NAMES;
 
@@ -186,6 +192,9 @@ async function addUser(user: User | any): Promise<string> {
 	cleanUser.password = await password.hash(cleanUser.password, hashFunction);
 	cleanUser.hash_function = hashFunction;
 	cleanUser.role = searchRole[0].id;
+	// an operator's add_user, after a drop_user of the name included, ends every credential issued before it
+	// unique across threads, so a user dropped and added again within a millisecond still gets another value
+	if (!user[BOOTSTRAP_USER]) cleanUser.credentials_since = getNextMonotonicTime();
 
 	const insertResponse = await insert.insert({
 		operation: 'insert',
@@ -605,6 +614,8 @@ export interface UserProvenance {
 	recordless?: boolean;
 	/** An identity-provider principal: its `provider:id` name is not an hdb_user's, so only its role is checked. */
 	identityProvider?: true;
+	/** The hdb_user record's `credentials_since`: a credential issued against another value is an earlier user's. */
+	credentialsSince?: number;
 }
 
 // An own property of a user this module built, so a spread copy carries it without a WeakMap write
@@ -623,7 +634,24 @@ function provenanceOf(username: string, entries: UserEntries): UserProvenance {
 		userStamp: stampOf(entries.user),
 		roleId: entries.user?.value.role,
 		roleStamp: stampOf(entries.role),
+		credentialsSince: credentialsSinceOf(entries.user?.value),
 	};
+}
+
+function credentialsSinceOf(record: any): number | undefined {
+	const since = record?.credentials_since;
+	return typeof since === 'number' && Number.isFinite(since) && since > 0 ? since : undefined;
+}
+
+/** The `credentials_since` of the record `user` was resolved by (0 for a record without one, or none); undefined unresolved. */
+function userCredentialsSince(user: User | undefined): number | undefined {
+	const provenance = user ? recordedProvenance(user) : undefined;
+	return provenance ? (provenance.credentialsSince ?? 0) : undefined;
+}
+
+/** The `credentials_since` of the hdb_user record holding `username` now, 0 for none or one without it. */
+function credentialsSinceOfName(username: unknown): number {
+	return credentialsSinceOf(readEntry(systemStore(USER_TABLE_NAME), username)?.value) ?? 0;
 }
 
 function userView(username: string, entries: UserEntries): User {
