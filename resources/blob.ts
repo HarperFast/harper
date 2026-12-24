@@ -1973,8 +1973,8 @@ function dispatchReclamationUnlink(filePath: string, pending: PendingReclamation
 
 /**
  * Delete a blob's file without the `storage.blobRetention` wait where possible, else through
- * {@link deleteBlob}'s queue. The caller must have saved the blob in this process, and established
- * that no committed record version or retained log entry ever referenced its file.
+ * {@link deleteBlob}'s queue. The caller must have passed the blob to `saveBlob` in this process, and
+ * established that no committed record version or retained log entry ever referenced its file.
  */
 export function deleteUncommittedBlob(blob: Blob): void {
 	const storageInfo = storageInfoForBlob.get(blob);
