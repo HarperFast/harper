@@ -2,10 +2,13 @@
 
 const assert = require('node:assert');
 const { EventEmitter } = require('node:events');
+const { ITC_EVENT_TYPES } = require('#src/utility/hdbTerms');
 const path = require('node:path');
 const {
 	recycleWorker,
 	canRecycleWorker,
+	restartWorkers,
+	setRootComponentsReload,
 	recycleRefusal,
 	startReplacementWithRetry,
 	startUnexpectedReplacementFor,
@@ -159,6 +162,132 @@ describe('recycleWorker', () => {
 			restore();
 			setTerminateTimeout(timeout);
 		}
+	});
+});
+
+describe('a rolling restart that reaches a worker being recycled (harper#5189)', () => {
+	// An overlapping type, as the race needs.
+	const TYPE = 'replication';
+	let tracked = [];
+	function recyclingWorker(threadId) {
+		const worker = stalledWorker({ threadId, name: TYPE, posted: [], copies: 0 });
+		worker.postMessage = (message) => {
+			worker.posted.push(message.type);
+			if (message.type === 'shutdown') setImmediate(() => exitWorker(worker));
+		};
+		// A copy that dies before it starts, so a regression fails at once rather than at the start backstop.
+		worker.startCopy = () => {
+			worker.copies++;
+			const copy = stalledWorker({ name: TYPE });
+			setImmediate(() => copy.emit('exit'));
+			return copy;
+		};
+		workers.push(worker);
+		tracked.push(worker);
+		return worker;
+	}
+	// Its exit, then the replacement start the crash restart makes (startUnexpectedReplacementFor).
+	function crashRestart(worker, replacementStarts) {
+		exitWorker(worker);
+		const replacement = new EventEmitter();
+		startUnexpectedReplacementFor(
+			worker,
+			{},
+			0,
+			() => replacement,
+			() => false
+		);
+		setImmediate(() =>
+			replacementStarts
+				? replacement.emit('message', { type: ITC_EVENT_TYPES.CHILD_STARTED })
+				: replacement.emit('exit')
+		);
+	}
+	// Fails, rather than waiting forever, when the restart never waits on the worker.
+	async function untilMoreExitListeners(worker, count) {
+		const deadline = Date.now() + 10_000;
+		while (worker.listenerCount('exit') <= count) {
+			if (Date.now() > deadline) assert.fail('the restart never waited on the recycling worker');
+			await delay(5);
+		}
+	}
+	function exitWorker(worker) {
+		const index = workers.indexOf(worker);
+		if (index !== -1) workers.splice(index, 1);
+		worker.emit('exit');
+	}
+	before(() => setRootComponentsReload(async () => {}));
+	after(() => setRootComponentsReload(undefined));
+	afterEach(() => {
+		for (const worker of tracked) exitWorker(worker);
+		tracked = [];
+	});
+
+	it('leaves it to the crash restart its exit takes, instead of marking that exit intentional', async () => {
+		const worker = recyclingWorker(9101);
+		assert.strictEqual(recycleWorker(worker, 'test'), true);
+		const listening = worker.listenerCount('exit');
+		const restarting = restartWorkers(TYPE, 1, true);
+		// Exits only once the restart waits on it, so the case covers that wait.
+		await untilMoreExitListeners(worker, listening);
+		crashRestart(worker, true);
+		const result = await restarting;
+		assert.notStrictEqual(worker.wasShutdown, true, 'its exit must still count as unexpected');
+		assert.deepStrictEqual(worker.posted, []);
+		assert.strictEqual(worker.copies, 0, 'no replacement of the rollout’s own beside the crash restart');
+		assert.deepStrictEqual(result, { workersKeptOnOldCode: 0, replacementsNotStarted: 0 });
+	});
+
+	it('reports its slot as not replaced when the crash restart’s replacement exits before it starts', async () => {
+		const worker = recyclingWorker(9105);
+		assert.strictEqual(recycleWorker(worker, 'test'), true);
+		const listening = worker.listenerCount('exit');
+		const restarting = restartWorkers(TYPE, 1, true);
+		await untilMoreExitListeners(worker, listening);
+		crashRestart(worker, false);
+		assert.deepStrictEqual(await restarting, { workersKeptOnOldCode: 0, replacementsNotStarted: 1 });
+	});
+
+	it('reports its slot as not replaced when it has not exited by the restart’s bound', async () => {
+		const worker = recyclingWorker(9103);
+		assert.strictEqual(recycleWorker(worker, 'test'), true);
+		const timeout = getTerminateTimeout();
+		setTerminateTimeout(50);
+		try {
+			const listening = worker.listenerCount('exit');
+			const result = await restartWorkers(TYPE, 1, true);
+			assert.deepStrictEqual(result, { workersKeptOnOldCode: 0, replacementsNotStarted: 1 });
+			assert.notStrictEqual(worker.wasShutdown, true);
+			assert.strictEqual(worker.listenerCount('exit'), listening, 'no listener left on a worker that stays stuck');
+		} finally {
+			setTerminateTimeout(timeout);
+		}
+	});
+
+	it('reports a worker whose terminate rejected as kept on old code', async () => {
+		const worker = recyclingWorker(9104);
+		let rejectTerminate;
+		worker.terminate = () => new Promise((_, reject) => (rejectTerminate = reject));
+		assert.strictEqual(recycleWorker(worker, 'test'), true);
+		const timeout = getTerminateTimeout();
+		setTerminateTimeout(50);
+		try {
+			const restarting = restartWorkers(TYPE, 1, true);
+			const listening = worker.listenerCount('exit');
+			await untilMoreExitListeners(worker, listening);
+			rejectTerminate(new Error('terminate failed'));
+			assert.deepStrictEqual(await restarting, { workersKeptOnOldCode: 1, replacementsNotStarted: 0 });
+		} finally {
+			setTerminateTimeout(timeout);
+		}
+	});
+
+	it('still stops it when the restart only stops workers', async () => {
+		const worker = recyclingWorker(9102);
+		assert.strictEqual(recycleWorker(worker, 'test'), true);
+		await restartWorkers(TYPE, 1, false);
+		assert.strictEqual(worker.wasShutdown, true, 'a stopped slot is not restarted when the recycle exits');
+		assert.ok(worker.posted.includes('shutdown'));
 	});
 });
 
