@@ -1,5 +1,15 @@
 import { commitTrackedRocksTransaction, trackReadRange } from './DatabaseTransaction.ts';
-import { RocksDatabase, type RocksDatabaseOptions, constants, type Store, Transaction } from '@harperfast/rocksdb-js';
+import {
+	RocksDatabase,
+	type CountEstimate,
+	type CountEstimateOptions,
+	type CountEstimator,
+	type CountEstimatorOptions,
+	type RocksDatabaseOptions,
+	constants,
+	type Store,
+	Transaction,
+} from '@harperfast/rocksdb-js';
 
 const FRESH_VERSION_FLAG = constants.FRESH_VERSION_FLAG;
 import { LRFUExpirer, WeakLRUCache } from 'weak-lru-cache';
@@ -8,6 +18,20 @@ import { assignStoredFields, entryMap, METADATA, VERSION_REUSED, type Entry } fr
 import { get as envGet } from '../utility/environment/environmentManager.ts';
 import { CONFIG_PARAMS } from '../utility/hdbTerms.ts';
 import { resolveRecordCacheSize } from '../utility/rocksMemoryConfig.ts';
+
+// Harper follows lmdb-js reverse bounds (`exclusiveStart` on the upper bound `start`,
+// `inclusiveEnd` on the lower bound `end`), whereas rocksdb-js swaps start/end for `reverse`
+// without swapping the two flags.
+function translateReverseRangeOptions<
+	T extends { reverse?: boolean; exclusiveStart?: boolean; inclusiveEnd?: boolean },
+>(options: T | undefined): T | undefined {
+	if (!options?.reverse) return options;
+	if (options.exclusiveStart == null && options.inclusiveEnd == null) return options;
+	const exclusiveStart = !(options.inclusiveEnd ?? false);
+	const inclusiveEnd = !(options.exclusiveStart ?? false);
+	if (exclusiveStart === options.exclusiveStart && inclusiveEnd === options.inclusiveEnd) return options;
+	return { ...options, exclusiveStart, inclusiveEnd };
+}
 
 // The expirer is what holds a cache's entries strongly, so one per thread makes storage.recordCacheSize
 // a budget shared by every table in the thread. Harper owns it because weak-lru-cache's default
@@ -209,7 +233,8 @@ export class PrimaryRocksDatabase extends RocksDatabase {
 	}
 
 	getRange(options?: any): any {
-		const iterable = trackReadRange(options?.transaction, () => super.getRange(options));
+		const rangeOptions = translateReverseRangeOptions(options);
+		const iterable = trackReadRange(options?.transaction, () => super.getRange(rangeOptions));
 		if (options?.valuesForKey) return iterable.map((v: any) => v?.value);
 		if (options?.values === false || options?.onlyCount) return iterable;
 		if (!this.#enc.isRocksDB) return iterable;
@@ -226,6 +251,18 @@ export class PrimaryRocksDatabase extends RocksDatabase {
 			}
 			return entry;
 		});
+	}
+
+	getKeys(options?: any): any {
+		return super.getKeys(translateReverseRangeOptions(options));
+	}
+
+	estimateCount(options?: CountEstimateOptions): CountEstimate {
+		return super.estimateCount(translateReverseRangeOptions(options));
+	}
+
+	createCountEstimator(options?: CountEstimatorOptions): CountEstimator {
+		return super.createCountEstimator(translateReverseRangeOptions(options));
 	}
 
 	putSync(id: any, value: any, options?: any): any {
