@@ -448,6 +448,73 @@ describe('metrics listener', function () {
 			}
 		});
 
+		for (const [step, sabotage] of [
+			[
+				'before its headers are sent',
+				(response) => {
+					response.writeHead = (...args) => {
+						delete response.writeHead;
+						assert.strictEqual(args[0], 200);
+						throw new Error('forced');
+					};
+				},
+			],
+			[
+				'after its headers are sent',
+				(response) => {
+					response.writeHead = (...args) => {
+						delete response.writeHead;
+						response.writeHead(...args);
+						response.on = () => {
+							throw new Error('forced');
+						};
+					};
+				},
+			],
+		]) {
+			it(`frees the slot at once when a scrape's setup throws ${step}`, async () => {
+				const recording = recordingScrape();
+				let failing = true;
+				const returned = [];
+				const server = createMetricsListener({
+					scrape(format) {
+						if (!failing) return recording.scrape(format);
+						const iterator = { next: async () => ({ done: false, value: 'a 1\n' }) };
+						iterator.return = async () => {
+							returned.push(true);
+							throw new Error('forced on close');
+						};
+						return { [Symbol.asyncIterator]: () => iterator };
+					},
+				});
+				const thrown = [];
+				const [handle] = server.listeners('request');
+				server.off('request', handle);
+				server.on('request', (request, response) => {
+					if (failing) sabotage(response);
+					try {
+						handle(request, response);
+					} catch (error) {
+						thrown.push(error);
+						request.socket.destroy();
+					}
+				});
+				const port = await listen(server);
+				try {
+					for (let i = 0; i < MAX_CONCURRENT_SCRAPES + 1; i++) {
+						const headers = i ? { 'Accept-Encoding': 'gzip' } : {};
+						await assert.rejects(send(port, { headers }), { code: 'ECONNRESET' }, `scrape ${i}`);
+					}
+					assert.deepStrictEqual(thrown, []);
+					await waitFor(() => returned.length === MAX_CONCURRENT_SCRAPES + 1);
+					failing = false;
+					assert.strictEqual((await send(port)).status, 200);
+				} finally {
+					await close(server);
+				}
+			});
+		}
+
 		it('closes silent, slow-header and stalled connections', async () => {
 			const endless = endlessScrape();
 			const server = createMetricsListener({

@@ -67,6 +67,7 @@ interface Action {
 	values?: Float32Array;
 	count?: number;
 	callback?: ActionCallback;
+	other?: Action;
 	description?: {
 		metric: string;
 		path: string;
@@ -75,7 +76,7 @@ interface Action {
 	};
 }
 
-let activeActions = new Map<string, Action>();
+let activeActions = new Map<string | Action, Action>();
 // activeActions by recordAction's arguments as given. A tuple enters only once activeActions already holds
 // its action, so an action recorded once in a window is never indexed.
 let actionIndex = new Map<string, Map<string | undefined, Map<string | undefined, Map<string | undefined, Action>>>>();
@@ -122,7 +123,16 @@ export function setAnalyticsEnabled(enabled: boolean) {
 	analyticsGeneration++;
 }
 
-function recordExistingAction(value: Value, action: Action) {
+function recordExistingAction(
+	value: Value,
+	action: Action,
+	metric: string,
+	path?: string,
+	method?: string,
+	type?: string
+) {
+	if ((typeof value === 'number') !== (action.values !== undefined))
+		return recordOtherKind(value, action, metric, path, method, type);
 	if (typeof value === 'number') {
 		let values: any = action.values;
 		const index = values.index++;
@@ -143,7 +153,20 @@ function recordExistingAction(value: Value, action: Action) {
 	} else throw new TypeError('Invalid metric value type ' + typeof value);
 }
 
-function recordNewAction(key: string, value: Value, metric?: string, path?: string, method?: string, type?: string) {
+/** Numbers and counts recorded under one key are two actions, reported as two rows: neither can hold the other's. */
+function recordOtherKind(value: Value, action: Action, metric: string, path?: string, method?: string, type?: string) {
+	if (action.other) return recordExistingAction(value, action.other, metric, path, method, type);
+	action.other = recordNewAction(action, value, metric, path, method, type);
+}
+
+function recordNewAction(
+	key: string | Action,
+	value: Value,
+	metric?: string,
+	path?: string,
+	method?: string,
+	type?: string
+): Action {
 	const action: Action = {};
 	if (typeof value === 'number') {
 		action.total = value;
@@ -167,10 +190,22 @@ function recordNewAction(key: string, value: Value, metric?: string, path?: stri
 		type,
 	};
 	activeActions.set(key, action);
+	return action;
+}
+
+// the least number that rounds to Infinity as a float32
+const FLOAT32_OVERFLOW = 2 ** 128 - 2 ** 103;
+
+/** A number no bucket holds is refused: its row would have no histogram, and look like a count. */
+function accepts(value: Value): boolean {
+	return (
+		checkAnalyticsEnabled() && !analyticsExiting && (typeof value !== 'number' || Math.abs(value) < FLOAT32_OVERFLOW)
+	);
 }
 
 /**
- * Record an action for analytics (like an HTTP request, replication, MQTT message)
+ * Record an action for analytics (like an HTTP request, replication, MQTT message). A number that is not finite as a
+ * float32 is ignored.
  * @param value
  * @param metric
  * @param path
@@ -178,11 +213,11 @@ function recordNewAction(key: string, value: Value, metric?: string, path?: stri
  * @param type
  */
 export function recordAction(value: Value, metric: string, path?: string, method?: string, type?: string) {
-	if (!checkAnalyticsEnabled() || analyticsExiting) return;
+	if (!accepts(value)) return;
 	const actionsByPath = actionIndex.get(metric)?.get(method)?.get(type);
 	const action = actionsByPath?.get(path);
 	if (action !== undefined) {
-		recordExistingAction(value, action);
+		recordExistingAction(value, action, metric, path, method, type);
 		armFlush();
 	} else {
 		const existing = recordKeyedAction(actionKey(metric, path, method, type), value, metric, path, method, type);
@@ -214,7 +249,7 @@ function indexedActionsByPath(metric: string, method?: string, type?: string): M
 export function actionRecorder(metric: string, path?: string, method?: string, type?: string): (value: Value) => void {
 	const key = actionKey(metric, path, method, type);
 	return (value) => {
-		if (checkAnalyticsEnabled() && !analyticsExiting) recordKeyedAction(key, value, metric, path, method, type);
+		if (accepts(value)) recordKeyedAction(key, value, metric, path, method, type);
 	};
 }
 
@@ -236,7 +271,7 @@ function recordKeyedAction(
 ): Action | undefined {
 	const action = activeActions.get(key);
 	if (action) {
-		recordExistingAction(value, action);
+		recordExistingAction(value, action, metric, path, method, type);
 	} else {
 		recordNewAction(key, value, metric, path, method, type);
 	}
@@ -1245,7 +1280,7 @@ export class PeriodAggregate {
 			action.count += count;
 			// A thread's record is built from measures alone, so it has no total to add to.
 			if (total >= 0 && !byThread) {
-				action.total += total;
+				action.total = (action.total ?? 0) + total;
 				action.ratio = action.total / action.count;
 			}
 		} else {

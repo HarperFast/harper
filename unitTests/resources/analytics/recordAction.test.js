@@ -4,7 +4,9 @@ require('../../testUtils');
 const assert = require('node:assert');
 const { setupTestDBPath } = require('../../testUtils');
 const { waitFor } = require('../../waitFor.js');
+const { parse, value } = require('promtext');
 const analytics = require('#src/resources/analytics/write');
+const { Metrics } = require('#src/resources/analytics/metrics');
 const { isActionIndexedForTests: isIndexed } = analytics;
 
 const METRIC_PREFIX = 'record-action-';
@@ -33,13 +35,13 @@ describe('recordAction', () => {
 		analytics.setAnalyticsEnabled(wasEnabled);
 	});
 
-	function nextReport(metric) {
+	function nextReport(metric, shape = summary) {
 		return waitFor(
 			() => {
 				const index = reports.findIndex((metrics) => metrics.some((entry) => entry.metric === metric));
 				if (index < 0) return;
 				const [metrics] = reports.splice(index, 1);
-				return metrics.filter((entry) => entry.metric === metric).map(summary);
+				return metrics.filter((entry) => entry.metric === metric).map(shape);
 			},
 			{ timeout: 10000, message: `a report carried ${metric}` }
 		);
@@ -135,5 +137,111 @@ describe('recordAction', () => {
 		assert.deepStrictEqual(await nextReport(metric), [
 			{ path: 'Window', method: undefined, type: undefined, count: 1, mean: 100 },
 		]);
+	});
+
+	it('ignores a number a histogram cannot hold, so the valid ones that follow decide the kind on /metrics', async function () {
+		this.timeout(30000);
+		const metric = METRIC_PREFIX + 'invalid';
+		const marker = METRIC_PREFIX + 'marker';
+		const metrics = new Metrics(() => true);
+		const captured = [];
+		const stop = analytics.addAnalyticsListener((rows) => captured.push(rows.map((row) => ({ ...row }))));
+		const reportWith = (name) =>
+			waitFor(() => captured.find((rows) => rows.some((row) => row.metric === name)), { timeout: 10000 });
+		try {
+			analytics.setAnalyticsEnabled(true);
+			const recorder = analytics.actionRecorder(metric, 'keyed');
+			for (const invalid of [NaN, Infinity, -Infinity, 1e39, -1e39]) {
+				analytics.recordAction(invalid, metric, 'p');
+				recorder(invalid);
+			}
+			analytics.recordAction(true, marker);
+			const first = await reportWith(marker);
+			captured.length = 0;
+			metrics.report(1, first, () => false);
+			for (const valid of [3, NaN, 5]) {
+				analytics.recordAction(valid, metric, 'p');
+				recorder(valid);
+			}
+			const second = await reportWith(metric);
+			metrics.report(1, second, () => false);
+			let text = '';
+			for await (const chunk of metrics.scrape('openmetrics')) text += chunk;
+			const families = parse(text);
+			for (const path of ['p', 'keyed']) {
+				assert.strictEqual(value(families, 'harper_record_action_invalid_count', { path }), 2);
+				assert.strictEqual(value(families, 'harper_record_action_invalid_sum', { path }), 8);
+			}
+			assert.ok(!first.some((row) => row.metric === metric), 'a window of invalid values alone reports no row');
+			assert.deepStrictEqual(
+				second.filter((row) => row.metric === metric).map(({ count, mean }) => [count, mean]),
+				[
+					[2, 4],
+					[2, 4],
+				]
+			);
+		} finally {
+			stop();
+		}
+	});
+
+	it('reports numbers and counts recorded under one key as two rows, whichever comes first', async function () {
+		this.timeout(30000);
+		const metric = METRIC_PREFIX + 'mixed';
+		analytics.setAnalyticsEnabled(true);
+		for (const [path, values] of [
+			['number-first', [4, true, 6, false, true]],
+			['count-first', [true, 4, false, 6, true]],
+		])
+			for (const value of values) {
+				analytics.recordAction(value, metric, path);
+				analytics.recordAction(true, metric, path + '\0');
+			}
+		const rows = await nextReport(metric, (row) => row);
+		for (const path of ['number-first', 'count-first'])
+			assert.deepStrictEqual(
+				rows
+					.filter((row) => row.path === path)
+					.map(({ count, mean, total }) => [count, mean, total])
+					.sort((a, b) => a[0] - b[0]),
+				[
+					[2, 5, undefined],
+					[3, undefined, 2],
+				],
+				path
+			);
+		assert.deepStrictEqual(
+			rows.filter((row) => row.path.endsWith('\0')).map(({ count, total }) => [count, total]),
+			[
+				[5, 5],
+				[5, 5],
+			]
+		);
+	});
+
+	it('keeps the labels of a number whose key is also the key of a count under another metric', async function () {
+		this.timeout(30000);
+		const metric = METRIC_PREFIX + 'alias';
+		analytics.setAnalyticsEnabled(true);
+		for (let round = 0; round < 2; round++) {
+			analytics.recordAction(true, metric, 'orders');
+			analytics.recordAction(7, metric + '-orders');
+		}
+		const reported = [];
+		const stop = analytics.addAnalyticsListener((rows) => reported.push(...rows.map((row) => ({ ...row }))));
+		try {
+			await nextReport(metric);
+			assert.deepStrictEqual(
+				reported
+					.filter((row) => row.metric.startsWith(metric))
+					.map((row) => [row.metric, row.path, row.count, row.mean]),
+				[
+					[metric, 'orders', 2, undefined],
+					[metric + '-orders', undefined, 2, 7],
+				]
+			);
+		} finally {
+			stop();
+		}
 	});
 });

@@ -256,6 +256,81 @@ describe('analytics metric declarations', () => {
 		assert.strictEqual(value(after, 'harper_late_time_seconds_count'), 1);
 	});
 
+	it('keeps a built-in without a unit when a component records numbers under its name first', async () => {
+		const warnings = [];
+		const metrics = new Metrics(
+			live,
+			declared({}, (message) => warnings.push(message))
+		);
+		const counts = [
+			'cache-hit',
+			'connection',
+			'connections',
+			'decode-missing-structure',
+			'mqtt-backpressure',
+			'mqtt-disconnect',
+			'mqtt-refused',
+			'service-unavailable',
+			'subscription-overflow',
+			'success',
+			'tls-reused',
+		];
+		const gauges = [
+			['memory', 'heapUsed', 'harper_memory_heapUsed_bytes'],
+			['utilization', 'idle', 'harper_utilization_idle_seconds'],
+			['event-loop-delay', 'maxDelay', 'harper_event_loop_delay_maxDelay_seconds'],
+			['write-transaction-queue-depth', 'depth', 'harper_write_transaction_queue_depth_depth'],
+			['read-transaction-queue-depth', 'depth', 'harper_read_transaction_queue_depth_depth'],
+			['ws-connections', 'connections', 'harper_ws_connections_connections'],
+			['mqtt-connections', 'connections', 'harper_mqtt_connections_connections'],
+			['mqtt-subscriptions', 'subscriptions', 'harper_mqtt_subscriptions_subscriptions'],
+			['mqtt-backlog', 'queued', 'harper_mqtt_backlog_queued'],
+			['mqtt-backlog-peak', 'maxQueued', 'harper_mqtt_backlog_peak_maxQueued'],
+		];
+		const names = [...counts, ...gauges.map(([metric]) => metric)];
+		metrics.report(
+			1,
+			names.map((metric) => histogram(metric, [5])),
+			live
+		);
+		metrics.report(
+			1,
+			[
+				...counts.map((metric) => ({ metric, count: 2, total: 1 })),
+				...gauges.map(([metric, field]) => ({ metric, byThread: true, [field]: 3000 })),
+			],
+			live
+		);
+		const text = await scrape(metrics);
+		const families = parse(text);
+		for (const metric of counts)
+			assert.strictEqual(value(families, `harper_${metric.replaceAll('-', '_')}_total`), 2, metric);
+		for (const [metric, , name] of gauges)
+			assert.strictEqual(value(families, name), name.endsWith('_seconds') ? 3 : 3000, metric);
+		assert.doesNotMatch(text, /_bucket/);
+		assert.deepStrictEqual(
+			warnings.map((warning) => warning.match(/^Analytics metric '([\w-]+)'/)[1]).sort(),
+			names.sort()
+		);
+
+		const aliased = new Metrics(live, new MetricDeclarations(() => {}));
+		aliased.report(1, [histogram('cache_hit', [5]), histogram('mqtt_backlog_queued', [5])], live);
+		aliased.report(
+			1,
+			[
+				{ metric: 'cache-hit', count: 2, total: 1 },
+				{ metric: 'mqtt-backlog', byThread: true, queued: 7 },
+				{ metric: 'mqtt_backlog_sum', count: 3 },
+			],
+			live
+		);
+		const after = await scrape(aliased);
+		assert.strictEqual(value(parse(after), 'harper_cache_hit_total'), 2);
+		assert.strictEqual(value(parse(after), 'harper_mqtt_backlog_queued'), 7);
+		assert.strictEqual(value(parse(after), 'harper_mqtt_backlog_sum_total'), 3, 'a name no built-in writes stays free');
+		assert.doesNotMatch(after, /_bucket/);
+	});
+
 	it('keeps a callback gauge named sum in recorded units, and gives the connections snapshot no sum', async () => {
 		const metrics = new Metrics(live, declared({ wait: { unit: 'milliseconds' } }));
 		const ws = { path: '/ws', method: 'connect', type: 'ws' };

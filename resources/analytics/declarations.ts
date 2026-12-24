@@ -216,8 +216,29 @@ const BUILT_IN: Record<string, [AnalyticsDeclaration, Record<string, Unit>?]> = 
 	],
 };
 
+// Built-ins with nothing to declare, and the measures of those that are gauges; the others are counts.
+const UNDECLARED_BUILT_IN: Record<string, string[]> = {
+	'success': [],
+	'connections': [],
+	'mqtt-backpressure': [],
+	'decode-missing-structure': [],
+	'ws-connections': ['connections'],
+	'mqtt-connections': ['connections'],
+	'mqtt-subscriptions': ['subscriptions'],
+	'mqtt-backlog': ['unacknowledged', 'queued', 'waitingOnDrain'],
+	'mqtt-backlog-peak': ['maxUnacknowledged', 'maxQueued'],
+	[METRIC.WRITE_TRANSACTION_QUEUE_DEPTH]: ['depth', 'maxDepth'],
+	[METRIC.READ_TRANSACTION_QUEUE_DEPTH]: ['depth', 'maxDepth'],
+};
+
 /** What a built-in records under its unit: observations, rendered as a histogram, or a count and total. */
 export type BuiltInShape = 'histogram' | 'sum';
+/** `unsampled`: counts or named measures without a unit of their own, and never observations. */
+type RecordedShape = BuiltInShape | 'unsampled';
+interface Named {
+	readonly unit?: Unit;
+	readonly measures?: Readonly<Record<string, Unit | undefined>>;
+}
 
 /**
  * The process's metric declarations, which the main thread's `/metrics` renderer and `describe_metric` read. A metric
@@ -229,7 +250,7 @@ export class MetricDeclarations {
 	// built-in families' unit-suffixed sample names by the metric and field that own them, so another metric admitted
 	// first cannot take one
 	#owners = new Map<string, string>();
-	#shapes = new Map<string, BuiltInShape>();
+	#shapes = new Map<string, RecordedShape>();
 	#warned = new Set<string>();
 	#capacityWarned = false;
 	#warn: (message: string) => void;
@@ -239,6 +260,10 @@ export class MetricDeclarations {
 		for (const name of FIXED_NAMES) this.#owners.set(name, '');
 		for (const [metric, [declaration, measures]] of Object.entries(BUILT_IN))
 			this.declare(metric, normalizeDeclaration(metric, declaration, measures), undefined, 'histogram');
+		for (const [metric, fields] of Object.entries(UNDECLARED_BUILT_IN)) {
+			const measures = fields.length ? Object.fromEntries(fields.map((field) => [field, undefined])) : undefined;
+			this.#builtIn(metric, { measures }, {}, 'histogram');
+		}
 	}
 
 	/** The `metric` and `field`, joined by a NUL, whose unit-suffixed family writes the sample `name`. */
@@ -246,20 +271,17 @@ export class MetricDeclarations {
 		return this.#owners.get(name);
 	}
 
-	/** What the built-in `metric` records; `/metrics` refuses rows of the other shape. */
-	shapeOf(metric: string): BuiltInShape | undefined {
+	/** What the built-in `metric` records; `/metrics` refuses rows of another shape, only sampled ones if `unsampled`. */
+	shapeOf(metric: string): RecordedShape | undefined {
 		return this.#shapes.get(metric);
 	}
 
 	// A measure is a counter or a gauge only per row, so it reserves the counter's names, which cover the gauge's.
-	*#ownedNames(
-		metric: string,
-		{ unit, measures }: MetricDeclaration,
-		shape: BuiltInShape
-	): Iterable<[string, string][]> {
+	*#ownedNames(metric: string, { unit, measures }: Named, shape: RecordedShape): Iterable<[string, string][]> {
 		const families: [string, Unit | undefined, readonly string[]][] = [];
-		if (shape === 'sum') families.push(['', undefined, SUFFIXES.counter], ['sum', unit, SUFFIXES.counter]);
-		else if (unit || UNITLESS_HISTOGRAMS.has(metric)) families.push(['', unit, SUFFIXES.histogram]);
+		if (shape === 'histogram') families.push(['', unit, SUFFIXES.histogram]);
+		else families.push(['', undefined, SUFFIXES.counter]);
+		if (shape === 'sum' || (shape === 'unsampled' && !measures)) families.push(['sum', unit, SUFFIXES.counter]);
 		for (const field in measures) families.push([field, measures[field], SUFFIXES.counter]);
 		for (const [field, fieldUnit, suffixes] of families) {
 			const name = familyName(metric, field, fieldUnit && UNITS[fieldUnit]);
@@ -268,7 +290,7 @@ export class MetricDeclarations {
 	}
 
 	// A family another metric already writes stays theirs, so none of its names is reserved.
-	#reserve(metric: string, declared: MetricDeclaration, shape: BuiltInShape, reported?: Reported) {
+	#reserve(metric: string, declared: Named, shape: RecordedShape, reported?: Reported) {
 		for (const names of this.#ownedNames(metric, declared, shape)) {
 			if (reported && names.some(([name]) => reported.writes(name))) continue;
 			for (const [name, owner] of names) if (!this.#owners.has(name)) this.#owners.set(name, owner);
@@ -314,16 +336,11 @@ export class MetricDeclarations {
 	}
 
 	// Names /metrics already writes for an admitted metric stay as they are.
-	#builtIn(
-		metric: string,
-		effective: MetricDeclaration,
-		declared: MetricDeclaration,
-		shape: BuiltInShape,
-		reported?: Reported
-	) {
+	#builtIn(metric: string, effective: Named, declared: Named, shape: BuiltInShape, reported?: Reported) {
 		if (reported?.admitted(metric)) return;
-		if (declared.unit || UNITLESS_HISTOGRAMS.has(metric)) this.#shapes.set(metric, shape);
-		this.#reserve(metric, effective, shape, reported);
+		const recorded = declared.unit || UNITLESS_HISTOGRAMS.has(metric) ? shape : 'unsampled';
+		this.#shapes.set(metric, recorded);
+		this.#reserve(metric, effective, recorded, reported);
 	}
 
 	collided(metric: string, family: string, name: string) {
@@ -335,10 +352,12 @@ export class MetricDeclarations {
 		);
 	}
 
-	misshapen(metric: string, shape: BuiltInShape) {
+	misshapen(metric: string, shape: RecordedShape) {
 		this.#warnOnce(
 			'\0\0' + metric,
-			`Analytics metric '${metric}' is a Harper metric recorded as a ${shape}; /metrics leaves out rows of another shape`
+			shape === 'unsampled'
+				? `Analytics metric '${metric}' is a Harper metric that records no observations; /metrics leaves out numbers recorded under its name`
+				: `Analytics metric '${metric}' is a Harper metric recorded as a ${shape}; /metrics leaves out rows of another shape`
 		);
 	}
 
