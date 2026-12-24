@@ -14919,9 +14919,10 @@ export function makeTable(options): TableResourceClass {
 	}
 	/** Whether the entry is no longer a base for a write: false leaves the write counted. */
 	async function invalidateUnreflectedSourceWrite(id: Id): Promise<boolean> {
+		const stopping = () => droppingTable || maintenanceClosed || primaryStore.status !== 'open';
 		// out of the abort that reported the outcome
 		await undefined;
-		if (droppingTable || maintenanceClosed || primaryStore.status !== 'open') return false;
+		if (stopping()) return false;
 		const entry = latestCommittedEntry(id);
 		// an expired entry is no base either, but stale-while-revalidate still answers reads with it
 		if (!entry?.value || entry.metadataFlags & (INVALIDATED | EVICTED)) return true;
@@ -14932,7 +14933,7 @@ export function makeTable(options): TableResourceClass {
 			Promise.resolve(TableResource.invalidate(id, { replicatedConfirmation: 0 } as Context))
 		);
 		// a version ahead of this node's clock outranks the invalidation
-		return latestCommittedEntry(id)?.version !== entry.version;
+		return !stopping() && latestCommittedEntry(id)?.version !== entry.version;
 	}
 	/** The committed entry as of now: an earlier read of this turn pins LMDB's shared snapshot. */
 	function latestCommittedEntry(id: Id): Entry | undefined {

@@ -4086,7 +4086,7 @@ export class DatabaseTransaction implements Transaction {
 							const committedStagedTxnTime = this.getHandleStagedTxnTime(committedTransaction);
 							// now reset transactions tracking; this transaction be reused and committed again
 							const invalidations = this.clearWrites(committedTransaction);
-							if (invalidations) completions.push(...invalidations);
+							if (invalidations) completions.push(Promise.all(invalidations));
 							if (!committedImmediate) {
 								this.retries = 0;
 								if (options.doneWriting) this.endScopeOwnership();
