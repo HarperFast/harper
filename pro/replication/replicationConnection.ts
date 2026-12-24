@@ -251,7 +251,7 @@ const { forComponent, errorToString } = harperLogger;
 import { disconnectedFromNode, connectedToNode, ensureNode } from './subscriptionManager.ts';
 import { materializeOperationResponse, withRequestId } from './materializeOperationResponse.ts';
 import { deferSubscribeUntilSessionForTest, subscribeDeferralAllowedForTest } from './subscribeDeferralForTest.ts';
-import { createSkippedBlobReclaimer } from './skippedBlobReclaimer.ts';
+import { createSkippedBlobReclaimer, type SkippedBlobReclaimer } from './skippedBlobReclaimer.ts';
 import {
 	copyStartHoldDatabaseForTest,
 	holdCopyStartForTest,
@@ -7772,12 +7772,8 @@ export function replicateOverWS(
 	// Only files a repair_blob_data answer minted may go in its not-kept cleanup.
 	let sweepMintedBlobs: WeakSet<object> | undefined;
 	let sweepSaves: WeakMap<object, Promise<unknown>> | undefined;
-	const skippedBlobReclaimer = createSkippedBlobReclaimer<Blob, ReturnType<typeof blobRestoreGeneration>>(
-		deleteUncommittedBlob,
-		(blob, error) =>
-			logger.debug?.(connectionId, 'could not reclaim the blob of a fast-skipped record', getFileId(blob), error),
-		(stream, streamKey) => blobsInFlight.get(streamKey) !== stream
-	);
+	// Created by the first blob minted inside a resume window.
+	let skippedBlobReclaimer: SkippedBlobReclaimer<Blob, ReturnType<typeof blobRestoreGeneration>> | undefined;
 	// Latch a resume's leading-duplicate repair window OFF once the resumed stream has passed the
 	// re-delivered span: a run of stored-entry misses means later records are new and the per-record
 	// getEntry would be a pure miss tax.
@@ -14078,7 +14074,7 @@ export function replicateOverWS(
 							'table',
 							event.table
 						);
-						if (receivedBlobs) for (const blob of receivedBlobs) skippedBlobReclaimer.release(blob);
+						if (receivedBlobs) for (const blob of receivedBlobs) skippedBlobReclaimer?.release(blob);
 						// A skipped record does not affect txn framing: leave `beginTxn` as-is so the first record
 						// we *do* dispatch still correctly opens the transaction.
 						decoder.position = start + eventLength;
@@ -14549,7 +14545,7 @@ export function replicateOverWS(
 			);
 			logger.debug?.(connectionId, `aborted ${aborted} in-flight blob receive(s) on close for re-request`);
 		}
-		skippedBlobReclaimer.sweep();
+		skippedBlobReclaimer?.sweep();
 		if (auditSubscription) auditSubscription.emit('close');
 		// Wake queued blob senders and writer waits so they observe wsClosed instead of parking forever
 		while (blobSentCallbacks.length > 0) blobSentCallbacks.shift()?.();
@@ -15160,7 +15156,7 @@ export function replicateOverWS(
 				else if (!sweepDelivery && stream.blob) sweepMintedBlobs?.delete(stream.blob);
 				if (stream.blob) {
 					localBlob = stream.blob;
-					skippedBlobReclaimer.claim(localBlob);
+					skippedBlobReclaimer?.claim(localBlob);
 				} else {
 					// the receiver's own compression config does not apply to a stored-codec transfer (no recompress)
 					localBlob = stream.codec
@@ -15171,7 +15167,12 @@ export function replicateOverWS(
 							})
 						: createBlob(stream, remoteBlob);
 					if (LEADING_DUP_SKIP_ENABLED && originId !== undefined && leadingDupCursorByNode.has(originId))
-						skippedBlobReclaimer.track(
+						(skippedBlobReclaimer ??= createSkippedBlobReclaimer(
+							deleteUncommittedBlob,
+							(blob, error) =>
+								logger.debug?.(connectionId, 'could not reclaim a fast-skipped blob', getFileId(blob), error),
+							(stream, streamKey) => blobsInFlight.get(streamKey) !== stream
+						)).track(
 							localBlob,
 							stream,
 							streamKey,
@@ -15383,7 +15384,7 @@ export function replicateOverWS(
 					}
 					logger.debug?.(`Finished receiving blob stream ${blobId}`);
 					unregisterBlobReceiveInFlight(blobId, auditStore?.rootStore);
-					skippedBlobReclaimer.settled(localBlob);
+					skippedBlobReclaimer?.settled(localBlob);
 					if (!saveFailed) {
 						try {
 							settleBlobGapBudget(blobId, id, tableName);
@@ -16571,7 +16572,7 @@ export function replicateOverWS(
 				if (skippedAt + blobTimeout <= now) skippedBlobIds.delete(streamKey);
 			}
 			orphanedBlobs.expireReclaimed(now - blobTimeout);
-			skippedBlobReclaimer.sweep();
+			skippedBlobReclaimer?.sweep();
 			// Sweep more often than the idle threshold: with the interval coupled to blobTimeout (900s
 			// default), an orphaned stream could hold its buffered chunks for up to 2x blobTimeout.
 		},

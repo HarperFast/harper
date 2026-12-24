@@ -9,7 +9,7 @@ interface TrackedBlob<G> {
 	settled: boolean;
 }
 
-interface SkippedBlobReclaimer<B extends object, G> {
+export interface SkippedBlobReclaimer<B extends object, G> {
 	track(blob: B, stream: object, streamKey: string, generation: G): void;
 	claim(blob: B): void;
 	release(blob: B): void;

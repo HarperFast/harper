@@ -44,6 +44,7 @@ const {
 	blobRestoreGeneration,
 	blobRestoreGenerationChanged,
 	getRootBlobPathsForDB,
+	databasePaths,
 } = require('#src/resources/blob');
 const {
 	existsSync,
@@ -2294,9 +2295,11 @@ describe('Blob test', () => {
 			setDeletionDelay(5000);
 			const old = await savedStreamBlob('o', declareRoot('uncommittedblobreuse'));
 			deleteBlob(old.blob);
+			const oldState = getBlobHoldStateForTesting(old.store, getFileId(old.blob));
 			await dropDatabase('uncommittedblobreuse');
 			const fresh = await savedStreamBlob('n', declareRoot('uncommittedblobreuse'));
 			assert.strictEqual(fresh.path, old.path, 'the recreated database reuses the file id');
+			assert.strictEqual(oldState.pendingReclamation, true);
 			deleteUncommittedBlob(fresh.blob, fresh.generation);
 			await waitFor(() => !existsSync(fresh.path), { timeout: 1500 });
 		});
@@ -2320,6 +2323,7 @@ describe('Blob test', () => {
 			await waitFor(() => !failedState.pendingReclamation);
 			await delay(100);
 			for (const { path } of [saved, failed]) assert.strictEqual(readFileSync(path, 'utf8'), 'recreated bytes');
+			assert(!databasePaths.has(store), 'a closed store must not be kept for the life of the process');
 		});
 	});
 
