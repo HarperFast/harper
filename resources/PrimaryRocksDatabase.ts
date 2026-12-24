@@ -26,11 +26,11 @@ function translateReverseRangeOptions<
 	T extends { reverse?: boolean; exclusiveStart?: boolean; inclusiveEnd?: boolean },
 >(options: T | undefined): T | undefined {
 	if (!options?.reverse) return options;
-	return {
-		...options,
-		exclusiveStart: !(options.inclusiveEnd ?? false),
-		inclusiveEnd: !(options.exclusiveStart ?? false),
-	};
+	if (options.exclusiveStart == null && options.inclusiveEnd == null) return options;
+	const exclusiveStart = !(options.inclusiveEnd ?? false);
+	const inclusiveEnd = !(options.exclusiveStart ?? false);
+	if (exclusiveStart === options.exclusiveStart && inclusiveEnd === options.inclusiveEnd) return options;
+	return { ...options, exclusiveStart, inclusiveEnd };
 }
 
 // The expirer is what holds a cache's entries strongly, so one per thread makes storage.recordCacheSize
