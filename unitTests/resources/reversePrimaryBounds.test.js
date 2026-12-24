@@ -417,21 +417,27 @@ describe('reverse primary-key range bounds', function () {
 				return originalEstimateCount.call(this, options);
 			};
 			try {
-				const rangeOpts = Object.freeze({
+				// Use asymmetric flags so plain in-place negation (false/true) cannot pass for crossing (true/false).
+				const upperExcludedOnly = Object.freeze({
 					start: 'c',
 					end: 'b',
 					reverse: true,
 					exclusiveStart: true,
+				});
+				const estimate = StringTable.primaryStore.estimateCount(upperExcludedOnly);
+				assert.strictEqual(typeof estimate.count, 'number');
+				assert.deepStrictEqual(seen[0], { exclusiveStart: true, inclusiveEnd: false, reverse: true });
+
+				const lowerIncludedOnly = Object.freeze({
+					start: 'c',
+					end: 'b',
+					reverse: true,
 					inclusiveEnd: true,
 				});
-				const estimate = StringTable.primaryStore.estimateCount(rangeOpts);
-				assert.strictEqual(typeof estimate.count, 'number');
-				assert.deepStrictEqual(seen[0], { exclusiveStart: false, inclusiveEnd: false, reverse: true });
-
-				const estimator = StringTable.primaryStore.createCountEstimator(rangeOpts);
+				const estimator = StringTable.primaryStore.createCountEstimator(lowerIncludedOnly);
 				const estimatorResult = estimator.estimate();
 				assert.strictEqual(typeof estimatorResult.count, 'number');
-				assert.deepStrictEqual(seen[1], { exclusiveStart: false, inclusiveEnd: false, reverse: undefined });
+				assert.deepStrictEqual(seen[1], { exclusiveStart: false, inclusiveEnd: true, reverse: undefined });
 			} finally {
 				store.estimateCount = originalEstimateCount;
 			}
