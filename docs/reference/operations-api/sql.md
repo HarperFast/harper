@@ -69,6 +69,16 @@ Every `SET` expression reads the row as it was before the `UPDATE`, so `SET a = 
 
 `SET col = col + N` (or `col - N`) on a column that holds a number or a `BigInt` is applied as an atomic increment, so concurrent updates of the same row do not lose increments. On a value that is neither, the column gets the expression's result, as any other `SET` would: `NULL + 5` is `NULL`.
 
+<VersionBadge type="changed" version="v5.4.6" /> On the legacy engine, a `SET` expression reads a `@computed` attribute, and a super user's `SET` reads a `@relationship` attribute and can follow it (`SET label = account->name`). Before v5.4.6 the legacy engine read both as absent and stored `NULL`, or text with the value missing, with a 200 response. Under `auto` that covered every `UPDATE` the new engine hands to the legacy one: no index-driving condition, `CONCAT`, `CASE` or `->`. For any other role a relationship stays unset in a legacy `SET`, and a record that a `@computed` attribute returns holds its stored attributes only; see [Relationship Columns](#relationship-columns). A resource instance that a `@computed` attribute returns holds its stored attributes, with its unsaved changes, for every role.
+
+The legacy engine evaluates a `SET` expression synchronously. When a value the expression reads is not available at that moment, the statement fails and writes no row, where it stored `NULL` before v5.4.6:
+
+- a relationship whose related records are still loading fails with a 503 error, whether the expression reads it, a `@computed` attribute the expression reads does, or a related record assigned whole includes it; run the statement again;
+- any other value that is still loading fails with a 500 error, such as a `@computed` attribute whose resolver returns a promise;
+- an expression that reads a `@computed` attribute resolved by a `setComputedAttribute` function, directly or through another `@computed` attribute, fails with a 500 error when the thread running the statement has not loaded the application that registers it. A `@computed(from: ...)` expression is evaluated on every thread. A related record assigned whole (`SET payload = account`) is stored as it serializes on that thread, without an attribute the thread cannot resolve.
+
+These failures are the legacy engine's. Under `auto`, a statement the new engine runs still stores `NULL` for a `@computed` attribute whose resolver the thread has not loaded, and waits for one whose resolver returns a promise.
+
 ### Delete
 
 ```json
@@ -179,7 +189,7 @@ Arithmetic on a `BigInt` is `NaN`, except the `SET col = col + N` increment desc
 A `@relationship` attribute is a column whose value is the related record. Reading it reads the related table, so it follows the role's permissions on that table, as REST and the NoSQL operations do. Super users and roles that can read the related table see the whole related record.
 
 - A statement that reads a relationship whose related table the role cannot read returns HTTP 403, wherever the column appears: the select list or an alias, `WHERE`, `ORDER BY`, `GROUP BY`, an aggregate, a join, legacy SQL's `->`, or the rows an `UPDATE` or `DELETE` reads. `SELECT *` leaves that relationship out.
-- With `attribute_permissions` on the related table, the related record holds only the attributes the role may read, in every one of those uses. An `UPDATE` that copies the relationship into another attribute never stores an attribute the role cannot read.
+- With `attribute_permissions` on the related table, the related record holds only the attributes the role may read, in every one of those uses. An `UPDATE` that copies the relationship into another attribute never stores an attribute the role cannot read. On the legacy engine, only a super user's `SET` reads a relationship: for any other role `SET payload = dept` stores `NULL`.
 - Legacy SQL evaluates a relationship column's value as data: member access (`dept->name`) and functions such as `SEARCH_JSON` see the related record SQL returns for that column, never a further relationship of it, except for super users. In a `SELECT`, a related attribute the role cannot read is absent (`dept->budget` is null). An `UPDATE` or `DELETE` would pick or compute rows by that absent value, so there member access through a relationship returns HTTP 403 when its path names a table or attribute the role cannot read, or when it does not follow the relationship column directly with literal member names (`COALESCE(dept, x)->name`).
 
 ```sql

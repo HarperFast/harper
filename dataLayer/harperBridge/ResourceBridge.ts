@@ -9,6 +9,7 @@ import { threadId } from 'node:worker_threads';
 import {
 	handleHDBError,
 	ClientError,
+	ServerError,
 	DatabaseClosingError,
 	DatabaseShardingHeldError,
 	hdbErrors,
@@ -40,7 +41,8 @@ import * as signalling from '../../utility/signalling.ts';
 import { SchemaEventMsg } from '../../server/threads/itc.ts';
 import { asyncSetTimeout } from '../../utility/common_utils.ts';
 import { transaction } from '../../resources/transaction.ts';
-import { searchOpening, releaseSearchOpening } from '../../resources/Resource.ts';
+import { Resource, searchOpening, releaseSearchOpening } from '../../resources/Resource.ts';
+import { RecordObject } from '../../resources/RecordEncoder.ts';
 import type {
 	Condition,
 	Query,
@@ -51,6 +53,7 @@ import type {
 	Operator,
 } from '../../resources/ResourceInterface.ts';
 import { collapseData } from '../../resources/tracked.ts';
+import { relatedRecordData, storedFields, withUnavailableReadsRefused } from '../../resources/Table.ts';
 import { CHECKS_BUDGET, EventLoopBudget } from '../../utility/eventLoopBudget.ts';
 import { errorToString } from '../../utility/logging/harper_logger.ts';
 import { RocksDatabase } from '@harperfast/rocksdb-js';
@@ -333,6 +336,7 @@ export class ResourceBridge extends BridgeMethods {
 
 			const keys = [];
 			const skipped = [];
+			let evaluateSet;
 			for (const record of upsertObj.records) {
 				const id = record[Table.primaryKey];
 				let existingRecord = id != undefined && (await Table.get(id, context));
@@ -340,26 +344,17 @@ export class ResourceBridge extends BridgeMethods {
 					skipped.push(record[Table.primaryKey]);
 					continue;
 				}
-				if (existingRecord) existingRecord = collapseData(existingRecord);
-				let setRecord;
 				for (const key in record) {
 					if (Object.prototype.hasOwnProperty.call(record, key)) {
 						let value = record[key];
 						if (typeof value === 'function') {
-							try {
-								// a relationship getter on the stored record would read past the caller's role
-								setRecord ??=
-									existingRecord && Table.hasRelationships && !context.user?.role?.permission?.super_user
-										? withoutRelationships(existingRecord, Table)
-										: existingRecord;
-								const valueResults = value([[setRecord]]);
-								if (Array.isArray(valueResults)) {
-									value = valueResults[0].func_val;
-									record[key] = value;
-								}
-							} catch (error) {
-								error.message += 'Trying to set key ' + key + ' on object' + JSON.stringify(record);
-								throw error;
+							// not annotated on failure: a resolver may throw one shared error to every caller
+							const valueResults = existingRecord
+								? (evaluateSet ??= setExpressionEvaluator(Table, context.user))(existingRecord, value, key)
+								: value([[existingRecord]]);
+							if (Array.isArray(valueResults)) {
+								value = valueResults[0].func_val;
+								record[key] = value;
 							}
 						}
 					}
@@ -802,12 +797,149 @@ export class ResourceBridge extends BridgeMethods {
 	}
 }
 
-function withoutRelationships(record: any, Table: any) {
-	const copy = { ...record };
-	for (const name in Table.propertyResolvers)
-		if (!Table.propertyResolvers[name]?.definition?.tableClass && !Object.hasOwn(copy, name))
-			Object.defineProperty(copy, name, { get: () => record[name], enumerable: true, configurable: true });
-	return copy;
+const PENDING =
+	'a value it holds is not available synchronously (it is still loading, or comes from an asynchronous @computed resolver)';
+/**
+ * Evaluates a statement's legacy SQL SET expressions, each over the row it updates: the stored fields plus, by
+ * name, each attribute the table resolves. `sqlTranslator/DESIGN.md` (SQL column attribution) has what each
+ * caller may read and why a value the evaluator cannot have yet fails the statement.
+ */
+function setExpressionEvaluator(Table: any, user: any) {
+	type Expression = (rows: any[][]) => any;
+	let existing: any, record: any, stored: any;
+	const rowOf = (updating: any) => {
+		if (updating === existing) return;
+		existing = updating;
+		// a `getReturnMutable` table answers `get` with a resource instance
+		record = updating instanceof Table ? updating.getRecord() : updating;
+		stored = storedFields(record);
+	};
+	const resolved: Set<string> | undefined = Table.primaryStore.encoder.resolvedAttributeNames;
+	if (resolved === undefined)
+		return (updating: any, expression: Expression) => {
+			rowOf(updating);
+			return expression([[stored]]);
+		};
+	const superUser = user?.role?.permission?.super_user === true;
+	const viewed = new WeakMap<object, object>();
+	let row: any, reading: string, failed: boolean, failure: unknown, viewing: boolean, assigning: boolean;
+	const refuse = (source: string, reason: string, statusCode?: number): never => {
+		const used = assigning ? `the value of "${source}"` : `"${source}"`;
+		const refusal = new ServerError(`A legacy SQL SET cannot use ${used}: ${reason}. No row was written.`, statusCode);
+		if (statusCode === 503) (refusal as any).retryable = true;
+		throw refusal;
+	};
+	const define = (object: any, key: string, value: any) =>
+		Object.defineProperty(object, key, { value, enumerable: true, writable: true, configurable: true });
+	const walk = (value: any, source: string, live: (record: any, source: string) => any): any => {
+		if (value === null || typeof value !== 'object') return value;
+		const held = viewed.get(value) ?? value;
+		if (held instanceof RecordObject) return live(held, source);
+		if (typeof value.then === 'function') {
+			value.then(undefined, () => {});
+			return refuse(source, PENDING);
+		}
+		if (held instanceof Resource) {
+			// an instance is held as data for every caller, the stored fields under its changes: its record is live
+			// only until the instance is saved, and its own getters must stay out of reach
+			const data = collapseData(held);
+			return walk(data === held ? {} : data instanceof RecordObject ? storedFields(data) : data, source, live);
+		}
+		// copied only where a member is converted: most values an expression reads or returns hold nothing to convert
+		if (Array.isArray(value)) {
+			let copy: any[] | undefined;
+			for (let index = 0; index < value.length; index++) {
+				const element = value[index];
+				const walked = walk(element, source, live);
+				if (walked !== element) (copy ??= value.slice())[index] = walked;
+			}
+			return copy ?? value;
+		}
+		const prototype = Object.getPrototypeOf(value);
+		if (prototype !== Object.prototype && prototype !== null) return value;
+		let copy: any;
+		const keys = Object.keys(value);
+		for (let index = 0; index < keys.length; index++) {
+			const member = value[keys[index]];
+			const walked = walk(member, source, live);
+			if (copy === undefined) {
+				if (walked === member) continue;
+				copy = {};
+				for (let prior = 0; prior < index; prior++) define(copy, keys[prior], value[keys[prior]]);
+			}
+			define(copy, keys[index], walked);
+		}
+		return copy ?? value;
+	};
+	// stored fields reach no other table and hold nothing to convert
+	const recordData = (live: any, source: string): any =>
+		superUser ? asData(relatedRecordData(live), source) : storedFields(live);
+	const asData = (value: any, source: string): any => walk(value, source, recordData);
+	const view = (live: any, source: string): any => {
+		viewing = true;
+		const viewOf = new Proxy(live, {
+			get: (related, member) =>
+				typeof member !== 'string' || Object.hasOwn(related, member) ? related[member] : read(related, member, source),
+		});
+		viewed.set(viewOf, live);
+		return viewOf;
+	};
+	const read = (owner: any, name: string, source: string): any => {
+		try {
+			reading = source;
+			const value = owner[name];
+			if (value === null || typeof value !== 'object') return value;
+			return superUser ? walk(value, source, view) : asData(value, source);
+		} catch (error) {
+			// a SQL function that catches, as the geo functions do, would evaluate this read as an absent operand
+			failed = true;
+			failure = error;
+			throw error;
+		}
+	};
+	// the table calls this where the read happens: a @computed that reads another attribute can turn its promise
+	// or its missing resolver into null before any value comes back here
+	const refuseUnavailable = (name: string, pending: PromiseLike<unknown> | undefined, relationship: boolean) => {
+		try {
+			if (pending === undefined) {
+				// a record assigned whole is stored as it serializes on this thread, without what it cannot resolve
+				if (assigning) return;
+				refuse(reading, `the @computed attribute "${name}" has no resolver on the thread running the statement`);
+			}
+			pending.then(undefined, () => {});
+			// only a relationship that is still loading can be had by running the statement again
+			refuse(reading, PENDING, relationship ? 503 : 500);
+		} catch (error) {
+			failed = true;
+			failure = error;
+			throw error;
+		}
+	};
+	const convert = (value: any) => asData(value, reading);
+	const fields = {
+		get(target: any, name: string | symbol) {
+			if (typeof name !== 'string' || Object.hasOwn(target, name) || !resolved.has(name)) return target[name];
+			if (!superUser && Table.propertyResolvers[name]?.definition?.tableClass) return undefined;
+			return read(record, name, name);
+		},
+	};
+	return (updating: any, expression: Expression, target: string): any => {
+		if (updating !== existing) {
+			rowOf(updating);
+			row = new Proxy(stored, fields);
+		}
+		failed = viewing = assigning = false;
+		const results = withUnavailableReadsRefused(refuseUnavailable, expression, [[row]]);
+		if (failed) throw failure;
+		// the write takes data only, so every read a view makes happens here and not while the write serializes it
+		if (viewing && Array.isArray(results)) {
+			assigning = true;
+			reading = target;
+			results[0].func_val = withUnavailableReadsRefused(refuseUnavailable, convert, results[0].func_val);
+			if (failed) throw failure;
+		}
+		return results;
+	};
 }
 
 function throwSearchValidationError(validationError: any): never {
