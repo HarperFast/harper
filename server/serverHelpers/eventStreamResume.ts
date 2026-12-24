@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { PREPARE_DEFAULT_SUBSCRIPTION, Resource } from '../../resources/Resource.ts';
-import { isTableSubscribe, RESENDS_RELOAD_IN_BAND } from '../../resources/Table.ts';
+import { isTableSubscribe, MARKS_KEYS_AHEAD_OF_CLOCK, RESENDS_RELOAD_IN_BAND } from '../../resources/Table.ts';
 import { getDatabaseGeneration } from '../../resources/auditStore.ts';
 import { isClusterReplicatedTable, tableIncarnation } from '../../resources/databases.ts';
 import { getThisNodeName } from '../nodeName.ts';
@@ -95,6 +95,9 @@ function prepareTableSubscription(resource: any, target: any, request: any, mode
 			else target.checkRetention = true;
 		}
 	}
+	// a checkpoint stream withholds the log keys a reload marker can be below until its first token; a portable stream,
+	// which gets none, relies on the nodes' clocks agreeing instead
+	if (!portable && !cursor.holdsToken) target[MARKS_KEYS_AHEAD_OF_CLOCK] = true;
 	request[EVENT_STREAM_CURSOR] = cursor;
 }
 

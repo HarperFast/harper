@@ -70,9 +70,8 @@ export function tableEventSerializer(
 	return (message) => {
 		if (message?.type === 'checkpoint') {
 			if (message.reloadedAt !== undefined) {
-				// A log key the client holds can be past the marker, when another node's clock runs ahead of this one's,
-				// so it moves to the marker's own, which a resume refuses. A token issued before the marker certifies a
-				// floor below it, so a resume from that is refused already.
+				// The client's log key moves to the marker's own, which a resume refuses. A token issued before the marker
+				// certifies a floor below it, so a resume from that is refused already.
 				if (cursor.holdsToken || cursor.logKeyScope === undefined) return ':\n\n';
 				return serialize({ event: CHECKPOINT_EVENT, data: {}, id: message.reloadedAt + cursor.logKeyScope });
 			}
@@ -83,6 +82,7 @@ export function tableEventSerializer(
 				// Firefox and WebKit record an id only from a block that has data
 				const frame = serialize({ event: CHECKPOINT_EVENT, data: {}, id });
 				cursor.holdsToken = true;
+				subscription.keysAheadOfClock = undefined;
 				return frame;
 			}
 		}
@@ -91,6 +91,7 @@ export function tableEventSerializer(
 		if (cursor.logKeyScope === undefined) return serialize(message);
 		// a write that took its key before a reload marker and committed after it: a replay from it reads the marker
 		if (key <= subscription.unresumableThrough) return serialize(message);
+		if (subscription.keysAheadOfClock?.has(message)) return serialize(message);
 		// the event may be shared with other subscribers, so the id goes on an envelope
 		return serialize({ data: message, id: key + cursor.logKeyScope });
 	};

@@ -7,8 +7,19 @@ const { Resource } = require('#src/resources/Resource');
 const { Resources } = require('#src/resources/Resources');
 const { RequestTarget } = require('#src/resources/RequestTarget');
 const { transaction } = require('#src/resources/transaction');
+const { DatabaseTransaction } = require('#src/resources/DatabaseTransaction');
 const { persistOriginClosedFloor, raiseAuditFloor } = require('#src/resources/auditStore');
-const { certifyOriginFloor, publishOriginFloor, getOriginClosedFloor } = require('#src/resources/originClosedFloor');
+const { getIdOfRemoteNode } = require('#src/resources/nodeIdMapping');
+const {
+	certifyOriginFloor,
+	publishOriginFloor,
+	getOriginClosedFloor,
+	raiseUnresumableThrough,
+	reloadInFlight,
+	reloadPending,
+	reloadSettled,
+	unresumableThrough,
+} = require('#src/resources/originClosedFloor');
 const { setOriginCaptureIntervalForTests } = require('#src/resources/transactionBroadcast');
 const { membersDigest, writeCopyBounds, fenceUnfencedCopies } = require('#src/resources/subscriptionCheckpoint');
 const { setMainIsWorker } = require('#js/server/threads/manageThreads');
@@ -18,6 +29,7 @@ const { CONFIG_PARAMS } = require('#src/utility/hdbTerms');
 const { Headers } = require('#src/server/serverHelpers/Headers');
 const { setEventStreamCheckpointIntervalForTests } = require('#src/server/serverHelpers/eventStreamResume');
 const { IterableEventQueue } = require('#src/resources/IterableEventQueue');
+const { aheadOfClockForTests } = require('#src/resources/Table');
 const { EVENT_STREAM_CURSOR, tableEventSerializer } = require('#src/server/serverHelpers/eventStreamIds');
 require('#src/server/serverHelpers/serverUtilities');
 
@@ -440,7 +452,6 @@ describe('Table event stream resume (harper#515)', function () {
 		});
 		it('moves the log key a client holds to a reload marker, even one below it', () => {
 			const serializeEvent = tableEventSerializer({}, { holdsToken: false, logKeyScope: '@g' }, serialize);
-			// a write another node keyed ahead of this node's clock
 			const ahead = { id: 'a', localTime: 9, value: {} };
 			assert.strictEqual(serializeEvent(ahead), serialize({ data: ahead, id: '9@g' }));
 			assert.strictEqual(
@@ -451,6 +462,18 @@ describe('Table event stream resume (harper#515)', function () {
 		it('leaves a token the client holds in place at a reload, since a resume from it reads the marker', () => {
 			const serializeEvent = tableEventSerializer({}, { holdsToken: true, logKeyScope: '@g' }, serialize);
 			assert.strictEqual(serializeEvent({ type: 'checkpoint', reloadedAt: 7 }), ':\n\n');
+		});
+		it('issues no id for an event the subscription marked, and stops marking at the first token', () => {
+			const subscription = { keysAheadOfClock: new WeakSet() };
+			const cursor = { holdsToken: false, logKeyScope: '@g' };
+			const serializeEvent = tableEventSerializer(subscription, cursor, serialize);
+			const marked = { id: 'a', localTime: 9, value: {} };
+			const plain = { id: 'b', localTime: 8, value: {} };
+			subscription.keysAheadOfClock.add(marked);
+			assert.strictEqual(serializeEvent(marked), serialize(marked));
+			assert.strictEqual(serializeEvent(plain), serialize({ data: plain, id: '8@g' }));
+			serializeEvent({ type: 'checkpoint', checkpoint: { v: 1 } });
+			assert.strictEqual(subscription.keysAheadOfClock, undefined);
 		});
 		it('issues no log key where the engine has generations and this database has none to name', () => {
 			const serializeEvent = tableEventSerializer({}, { holdsToken: false, logKeyScope: undefined }, serialize);
@@ -839,6 +862,273 @@ describe('Table event stream resume (harper#515)', function () {
 			assert.strictEqual(atFloor.status, 200);
 			await waitFor(() => atFloor.frameOf('c'));
 			assert.deepStrictEqual(atFloor.values(), ['b', 'c']);
+		});
+	});
+
+	describe('a log key another node minted ahead of this clock (harper#4648)', function () {
+		// LMDB keys a replicated write by this node's clock too, so a marker appended after it is always above it
+		if (!isRocksDB) return;
+
+		function applyFromPeer(T, peer, id, lead) {
+			const logKey = Date.now() + lead;
+			const context = { source: {}, sourceApply: true, timestamp: logKey };
+			return transaction(context, async () => {
+				const resource = await T.getResource(id, context);
+				return resource._writeUpdate(id, { value: id }, true, {
+					isNotification: true,
+					nodeId: getIdOfRemoteNode(peer, T.auditStore),
+					version: logKey,
+				});
+			});
+		}
+
+		it('gives a write keyed ahead of this clock no id, so a resume reads a copy that lands after it', async () => {
+			const T = tableInOwnDatabase();
+			const url = served(T);
+			const stream = await connect(request, url);
+			await T.put('a', { value: 'a' });
+			await waitFor(() => stream.frameOf('a'));
+			const local = stream.lastEventId;
+			await applyFromPeer(T, 'skew-ahead', 'peer', 60_000);
+			await waitFor(() => stream.frameOf('peer'));
+			assert.strictEqual(stream.frameOf('peer').id, undefined, 'a marker appended now would be keyed below it');
+			assert.strictEqual(stream.lastEventId, local);
+			stream.close();
+			await copyInto(T, ['c1']);
+			await T.put('after', { value: 'after' });
+			const refused = await connect(request, url, stream.lastEventId);
+			assert.strictEqual(refused.status, 410, 'the replay from the id the client holds reads the marker');
+			assert.strictEqual(refused.frames[0].data.code, 'RESUME_HISTORY_UNAVAILABLE');
+		});
+
+		it('gives a replayed write keyed ahead of this clock no id either', async () => {
+			const T = tableInOwnDatabase();
+			const url = served(T);
+			const stream = await connect(request, url);
+			await T.put('a', { value: 'a' });
+			await waitFor(() => stream.frameOf('a'));
+			stream.close();
+			await applyFromPeer(T, 'skew-ahead-replay', 'peer', 60_000);
+			const resumed = await connect(request, url, stream.lastEventId);
+			assert.strictEqual(resumed.status, 200);
+			await waitFor(() => resumed.frameOf('peer'));
+			assert.strictEqual(resumed.frameOf('peer').id, undefined);
+			assert.strictEqual(resumed.lastEventId, stream.lastEventId);
+		});
+
+		it('gives no id to a write queued while a reload marker that reserved its key is still on its way', async () => {
+			const T = tableInOwnDatabase();
+			const url = served(T);
+			const stream = await connect(request, url);
+			await T.put('a', { value: 'a' });
+			await waitFor(() => stream.frameOf('a'));
+			const local = stream.lastEventId;
+			raiseUnresumableThrough(T.auditStore.rootStore, T.primaryStore.rootStore.getMonotonicTimestamp());
+			await T.put('b', { value: 'b' });
+			await waitFor(() => stream.frameOf('b'));
+			assert.strictEqual(stream.frameOf('b').id, undefined, 'the marker is keyed below it');
+			assert.strictEqual(stream.lastEventId, local);
+		});
+
+		it('gives no id on a stream opened while a reload marker is in flight, even after another one commits', async () => {
+			const T = tableInOwnDatabase();
+			const Other = table({
+				table: `Other${++sequence}`,
+				database: T.databaseName,
+				audit: true,
+				attributes: [{ name: 'id', isPrimaryKey: true }, { name: 'value' }],
+			});
+			const url = served(T);
+			const rootStore = T.auditStore.rootStore;
+			// T's marker has reserved its key and not committed; another table's marker, keyed above it, commits first
+			reloadPending(rootStore);
+			raiseUnresumableThrough(rootStore, T.primaryStore.rootStore.getMonotonicTimestamp());
+			let settled = false;
+			try {
+				await Other.writeReloadMarker();
+				const stream = await connect(request, url);
+				await T.put('b', { value: 'b' });
+				await waitFor(() => stream.frameOf('b'));
+				assert.strictEqual(stream.frameOf('b').id, undefined, "T's marker can still be appended below it");
+				reloadSettled(rootStore);
+				settled = true;
+				await T.put('c', { value: 'c' });
+				await waitFor(() => stream.frameOf('c'));
+				assert.strictEqual(stream.frameOf('c').id, undefined, 'the stream cannot tell when the marker reached it');
+			} finally {
+				if (!settled) reloadSettled(rootStore);
+			}
+			const later = await connect(request, url);
+			await T.put('d', { value: 'd' });
+			await waitFor(() => later.frameOf('d'));
+			assert.match(later.frameOf('d').id ?? '', SCALAR_ID, 'a stream opened once nothing is in flight issues ids');
+		});
+
+		it('counts a reload marker in flight from before its key is reserved until its transaction settles', async () => {
+			const T = tableInOwnDatabase();
+			const rootStore = T.auditStore.rootStore;
+			const before = unresumableThrough(rootStore);
+			assert.strictEqual(reloadInFlight(rootStore), false);
+			const written = T.writeReloadMarker();
+			assert.strictEqual(reloadInFlight(rootStore), true, 'a stream opening now marks every event');
+			assert.ok(unresumableThrough(rootStore) > before, 'and one already open sees the word rise');
+			await written;
+			assert.strictEqual(reloadInFlight(rootStore), false, 'the count is settled once the marker commits');
+		});
+
+		it("holds a reload marker joined to a caller's transaction in flight from the call, before that commits", async () => {
+			const T = tableInOwnDatabase();
+			const rootStore = T.auditStore.rootStore;
+			await T.put('a', { value: 'a' });
+			const before = unresumableThrough(rootStore);
+			const context = { transaction: new DatabaseTransaction() };
+			// another thread's stream can open, or an open one queue an event, between any two steps, so the marker is in
+			// flight and the word raised before save() reserves its key
+			const saves = [];
+			const save = DatabaseTransaction.prototype.save;
+			DatabaseTransaction.prototype.save = function (...args) {
+				saves.push({ inFlight: reloadInFlight(rootStore), raised: unresumableThrough(rootStore) > before });
+				return save.apply(this, args);
+			};
+			try {
+				T.writeReloadMarker(context);
+			} finally {
+				DatabaseTransaction.prototype.save = save;
+			}
+			assert.deepStrictEqual(
+				saves,
+				[{ inFlight: true, raised: true }],
+				'the key is reserved in the call, while the marker is in flight and the word is raised'
+			);
+			const returnedAt = rootStore.getMonotonicTimestamp();
+			// the caller's transaction has reserved the marker's key and not committed
+			assert.strictEqual(reloadInFlight(rootStore), true, 'a stream opening now marks every event');
+			assert.ok(unresumableThrough(rootStore) > before, 'and one already open sees the word rise');
+			const raised = unresumableThrough(rootStore);
+			await context.transaction.commit({ doneWriting: true });
+			assert.strictEqual(unresumableThrough(rootStore), raised, 'the key reserved in the call is below the sample');
+			assert.strictEqual(reloadInFlight(rootStore), true, 'until a floor passes the marker');
+			publishOriginFloor(rootStore, Math.max(returnedAt, unresumableThrough(rootStore)) + 1);
+			assert.strictEqual(reloadInFlight(rootStore), false, 'the count was settled in the call, so the floor clears it');
+		});
+
+		it("leaves nothing counted when a caller's transaction holding a reload marker aborts", async () => {
+			const T = tableInOwnDatabase();
+			const rootStore = T.auditStore.rootStore;
+			await T.put('a', { value: 'a' });
+			const context = { transaction: new DatabaseTransaction() };
+			T.writeReloadMarker(context);
+			context.transaction.abort();
+			publishOriginFloor(rootStore, rootStore.getMonotonicTimestamp() + 1);
+			assert.strictEqual(reloadInFlight(rootStore), false);
+		});
+
+		it('samples the clock about once per millisecond for a write ahead of it, not once per stream', async () => {
+			const T = tableInOwnDatabase();
+			const url = served(T);
+			const streams = [];
+			for (let i = 0; i < 20; i++) streams.push(await connect(request, url));
+			const rootStore = T.primaryStore.rootStore;
+			const mint = rootStore.getMonotonicTimestamp;
+			let minted = 0;
+			Object.defineProperty(rootStore, 'getMonotonicTimestamp', {
+				configurable: true,
+				value() {
+					minted++;
+					return mint.call(this);
+				},
+			});
+			try {
+				await applyFromPeer(T, 'skew-ahead-fan-out', 'peer', 60_000);
+				await waitFor(() => streams.every((stream) => stream.frameOf('peer')));
+			} finally {
+				delete rootStore.getMonotonicTimestamp;
+			}
+			assert.ok(streams.every((stream) => stream.frameOf('peer').id === undefined));
+			// all deliveries happen in one notify pass, so a sample per stream would mint once per stream
+			assert.ok(minted < streams.length / 2, `minted ${minted} times for ${streams.length} streams`);
+		});
+
+		it('gives every write of a local burst its log key as the id', async () => {
+			const T = tableInOwnDatabase();
+			const url = served(T);
+			const stream = await connect(request, url);
+			const ids = Array.from({ length: 50 }, (_, i) => `burst${i}`);
+			await Promise.all(ids.map((id) => T.put(id, { value: id })));
+			await waitFor(() => ids.every((id) => stream.frameOf(id)));
+			const withheld = ids.filter((id) => !SCALAR_ID.test(stream.frameOf(id).id ?? ''));
+			assert.deepStrictEqual(withheld, [], 'a key minted in the current millisecond is not ahead of the clock');
+		});
+
+		it('marks a write whose clock sample a reload marker raced past the stream', async () => {
+			const T = tableInOwnDatabase();
+			const url = served(T);
+			const stream = await connect(request, url);
+			const rootStore = T.primaryStore.rootStore;
+			const mint = rootStore.getMonotonicTimestamp;
+			const lead = 60_000;
+			let raised = false;
+			Object.defineProperty(rootStore, 'getMonotonicTimestamp', {
+				configurable: true,
+				value() {
+					if (raised || !new Error().stack.includes('aheadOfClock')) return mint.call(this);
+					// a marker raises the word between the stream's two reads, and the clock then passes the write's key
+					raised = true;
+					raiseUnresumableThrough(rootStore, mint.call(this));
+					return Date.now() + 2 * lead;
+				},
+			});
+			try {
+				await applyFromPeer(T, 'skew-ahead-raced', 'peer', lead);
+				await waitFor(() => stream.frameOf('peer'));
+			} finally {
+				delete rootStore.getMonotonicTimestamp;
+			}
+			assert.ok(raised);
+			assert.strictEqual(stream.frameOf('peer').id, undefined);
+		});
+
+		it('samples the clock once for a key less than a millisecond ahead of it, however many streams ask', () => {
+			let minted = 0;
+			let clock;
+			// a clock a quarter of a millisecond short of the key, which a sample moves by an ulp
+			const rootStore = { getMonotonicTimestamp: () => (minted++, (clock = Math.max(clock + 1e-9, base))) };
+			const base = Date.now() + 0.25;
+			clock = base;
+			const key = base + 0.25;
+			let ahead = 0;
+			for (let stream = 0; stream < 20; stream++) if (aheadOfClockForTests(rootStore, key)) ahead++;
+			assert.strictEqual(ahead, 20);
+			// a new wall-clock millisecond takes a new sample
+			assert.ok(minted <= 2, `minted ${minted} times for 20 streams`);
+		});
+
+		it('samples the clock once in a millisecond for different keys a millisecond or more ahead of it', () => {
+			const now = Date.now();
+			let minted = 0;
+			const rootStore = { getMonotonicTimestamp: () => (minted++, now + 0.5) };
+			const wallClock = Date.now;
+			Date.now = () => now;
+			let ahead = 0;
+			try {
+				for (let i = 0; i < 20; i++) if (aheadOfClockForTests(rootStore, now + 1000 + i)) ahead++;
+				assert.strictEqual(aheadOfClockForTests(rootStore, now + 0.25), false, 'a key the sample reached');
+				// past the sample but within the wall clock's millisecond: a fresh sample could reach it
+				assert.strictEqual(aheadOfClockForTests(rootStore, now + 0.75), true);
+			} finally {
+				Date.now = wallClock;
+			}
+			assert.strictEqual(ahead, 20);
+			assert.strictEqual(minted, 2);
+		});
+
+		it("gives a write from a node whose clock runs behind this one's its log key as the id", async () => {
+			const T = tableInOwnDatabase();
+			const url = served(T);
+			const stream = await connect(request, url);
+			await applyFromPeer(T, 'skew-behind', 'peer', -2000);
+			await waitFor(() => stream.frameOf('peer'));
+			assert.match(stream.frameOf('peer').id ?? '', SCALAR_ID);
 		});
 	});
 

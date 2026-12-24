@@ -101,6 +101,10 @@ import { readOnlyModeError } from './readOnlyMode.ts';
 import {
 	freshLocalKey,
 	raiseUnresumableThrough,
+	reloadInFlight,
+	reloadJoined,
+	reloadPending,
+	reloadSettled,
 	releaseLocalKey,
 	reserveLocalKey,
 	reservedAroundCallerValue,
@@ -1058,6 +1062,11 @@ const RELOAD_REFUSAL =
  * subscription issues no position after it.
  */
 export const RESENDS_RELOAD_IN_BAND = Symbol('resendsReloadInBand');
+/**
+ * Request symbol: mark in `subscription.keysAheadOfClock` (RocksDB) each event that a resume from its key could carry
+ * past a reload marker: one keyed above this node's clock, or one queued once a marker may not have reached the stream.
+ */
+export const MARKS_KEYS_AHEAD_OF_CLOCK = Symbol('marksKeysAheadOfClock');
 /** Set on a subscribe request by an in-process consumer that cannot resubscribe, so no queued event limit applies. */
 export const UNLIMITED_QUEUE = Symbol('unlimitedQueue');
 const RESEND_FAILURE = 'The current records could not be sent again after a bulk reload; resubscribe to resynchronize';
@@ -1402,6 +1411,61 @@ function selectOwnAttributes(value: any, names: readonly string[]): any {
 	}
 	return selected;
 }
+/**
+ * A reload marker can be keyed below an id an event stream issues, where a replay from the id never reads it
+ * (harper#4648): when a node whose clock runs ahead minted the key and the marker is appended after the event is
+ * queued, or when the marker reserved its key before the event was queued and reaches the stream after it. So an event
+ * is marked, for the stream to issue it no id, when it is queued above this node's clock or after a marker raised
+ * `unresumableThrough` past the stream's sample. A stream that opens while a marker is in flight cannot tell when it
+ * has reached it, so it takes no sample and marks every event: a token, or the stream's own reload, ends marking.
+ * Installed before any wrapper that copies the event, so the queued object is marked.
+ */
+function markKeysAheadOfClock(subscription: any, rootStore: any) {
+	const sendMarked = subscription.send;
+	// the word first: a marker counts itself in flight before it raises the word, so a sample of the raised word is
+	// followed by a count that shows it
+	const unresumable = unresumableThrough(rootStore);
+	const sampled = reloadInFlight(rootStore) ? -Infinity : unresumable;
+	// the word only rises, so once it has passed the sample every later event is marked too
+	let markerSince = sampled === -Infinity;
+	subscription.keysAheadOfClock = new WeakSet<object>();
+	subscription.send = function (event) {
+		const key = event?.localTime;
+		const marked = this.keysAheadOfClock;
+		if (marked && typeof key === 'number' && !event.fromScan && this.unresumableThrough !== Infinity) {
+			// the clock before the word: a key the clock has reached is below any marker that raises the word after it
+			if (markerSince || aheadOfClock(rootStore, key) || (markerSince = unresumableThrough(rootStore) > sampled))
+				marked.add(event);
+		}
+		return sendMarked.call(this, event);
+	};
+}
+
+// getMonotonicTimestamp() mints a key at or above every key it minted before, and the wall clock can step back, so
+// a key passes as below the clock only once a sample has reached it. One sample serves every subscriber of the
+// database until a key passes it: a local key minted since takes one more, a key past both the wall clock's current
+// millisecond and the sample takes at most one per millisecond.
+const clockSamples = new WeakMap<object, { sample: number; at: number; aheadKey: number }>();
+export function aheadOfClockForTests(rootStore: any, key: number): boolean {
+	return aheadOfClock(rootStore, key);
+}
+function aheadOfClock(rootStore: any, key: number): boolean {
+	const taken = clockSamples.get(rootStore);
+	if (taken && key <= taken.sample) return false;
+	const now = Date.now();
+	// a key already found ahead in this millisecond: a fresh sample would move the clock by an ulp, not past it
+	if (taken && taken.at === now && (key === taken.aheadKey || key >= Math.max(now, Math.floor(taken.sample)) + 1))
+		return true;
+	const sample = rootStore.getMonotonicTimestamp();
+	const ahead = key > sample;
+	if (taken) {
+		taken.sample = sample;
+		taken.at = now;
+		if (ahead) taken.aheadKey = key;
+	} else clockSamples.set(rootStore, { sample, at: now, aheadKey: ahead ? key : NaN });
+	return ahead;
+}
+
 // The wrapper a subscription keeps holds only these two arguments; a closure in subscribe() would hold its scope.
 function projectDeliveries(subscription: any, deliveredAttributes: readonly string[]) {
 	const sendSelected = subscription.send;
@@ -1872,6 +1936,10 @@ interface TableResourceClass {
 	 * never replicated (its LOCAL_ONLY bit makes the send path skip it without decoding the
 	 * peers-may-not-know type), and a lost marker self-heals on restart because each subscriber re-scans
 	 * the table when it (re)subscribes.
+	 *
+	 * With `context.transaction` the marker commits with the caller's transaction. Call it before that transaction
+	 * reads or writes anything else in this database: its key can be taken from a handle opened earlier, below an event
+	 * id a stream issued before the call, and a resume from that id would pass the marker.
 	 */
 	writeReloadMarker(context?: any): void;
 	/**
@@ -11623,6 +11691,8 @@ export function makeTable(options): TableResourceClass {
 			// Every delivery (live, replay, history, current record, reload re-snapshot) passes send; a path that
 			// bypassed it would deliver attributes the role cannot read. Installed before the progress hooks, which
 			// wrap whatever send is in place, so they track the event this delivers.
+			if (isRocksDB && (request as any)[MARKS_KEYS_AHEAD_OF_CLOCK] === true)
+				markKeysAheadOfClock(subscription, auditStore.rootStore);
 			if (deliveredAttributes) projectDeliveries(subscription, deliveredAttributes);
 			const isActive = () => isSubscriptionActive(subscription);
 			const send = (event: any, alreadyFiltered = false) => sendSubscriptionEvent(state, event, alreadyFiltered);
@@ -12604,33 +12674,78 @@ export function makeTable(options): TableResourceClass {
 		 * the table when it (re)subscribes.
 		 */
 		static writeReloadMarker(context?: any) {
-			return transaction(context ?? {}, (txn: any) => {
-				// Bind the fresh transaction to this table's database (claims db + timestamp) exactly as the
-				// instance write paths do; a bare transaction() has no db and would fault in save().
-				const tableTxn = txnForContext({ transaction: txn } as any);
-				tableTxn.addWrite({
-					key: null,
-					store: primaryStore,
-					requiresExclusiveCommit: Boolean(residencyPolicy) || isResidencyMapTable,
-					skipReplicationConfirmation: true,
-					commit: (txnTime: number, _existingEntry: any, _retry: any, transaction: any) => {
-						// before the marker is staged, so a subscription that registers after the append samples its key
-						if (isRocksDB) raiseUnresumableThrough(auditStore.rootStore, reservedLocalKey(transaction));
-						return updateRecord(
-							null, // recordId: null — a whole-table signal, not a per-row change
-							undefined, // no record to store: this writes the audit entry only
-							undefined,
-							txnTime,
-							0,
-							true, // audit: emit the marker to the transaction log
-							{ nodeId: getThisNodeId(auditStore) ?? 0, transaction, localOnly: true, tableToTrack: null },
-							'reload',
-							false,
-							undefined
-						);
-					},
+			// joined to a caller's transaction, it commits with that one, unseen here; a published floor answers for it
+			const joined = Boolean(context?.transaction);
+			let counted = false;
+			const settle = () => {
+				if (counted) reloadSettled(auditStore.rootStore);
+				counted = false;
+			};
+			const write = () =>
+				transaction(context ?? {}, (txn: any) => {
+					// Bind the fresh transaction to this table's database (claims db + timestamp) exactly as the
+					// instance write paths do; a bare transaction() has no db and would fault in save().
+					const tableTxn = txnForContext({ transaction: txn } as any);
+					tableTxn.addWrite({
+						key: null,
+						store: primaryStore,
+						requiresExclusiveCommit: Boolean(residencyPolicy) || isResidencyMapTable,
+						skipReplicationConfirmation: true,
+						commit: (txnTime: number, _existingEntry: any, _retry: any, transaction: any) => {
+							if (isRocksDB) {
+								const key = reservedLocalKey(transaction);
+								if (joined) reloadJoined(auditStore.rootStore, key);
+								// before the marker is staged, so a subscription that registers after the append samples its
+								// key, which can be higher on a retry
+								raiseUnresumableThrough(auditStore.rootStore, key);
+							}
+							return updateRecord(
+								null, // recordId: null — a whole-table signal, not a per-row change
+								undefined, // no record to store: this writes the audit entry only
+								undefined,
+								txnTime,
+								0,
+								true, // audit: emit the marker to the transaction log
+								{ nodeId: getThisNodeId(auditStore) ?? 0, transaction, localOnly: true, tableToTrack: null },
+								'reload',
+								false,
+								undefined
+							);
+						},
+					});
 				});
-			});
+			let written: ReturnType<typeof write>;
+			try {
+				// counted and raised before the transaction reserves the marker's key, which is above this sample
+				if (isRocksDB) {
+					counted = reloadPending(auditStore.rootStore);
+					raiseUnresumableThrough(auditStore.rootStore, auditStore.rootStore.getMonotonicTimestamp());
+				}
+				written = write();
+				if (isRocksDB && joined) {
+					// the caller's transaction reserved the key in write(), below this sample: no floor passes the sample
+					// until the marker is appended or aborted, so the latch takes over from the count before it settles
+					const reserved = auditStore.rootStore.getMonotonicTimestamp();
+					reloadJoined(auditStore.rootStore, reserved);
+					raiseUnresumableThrough(auditStore.rootStore, reserved);
+					settle();
+				}
+			} catch (error) {
+				settle();
+				throw error;
+			}
+			if (!isRocksDB || joined) return written;
+			return when(
+				written,
+				(result: any) => {
+					settle();
+					return result;
+				},
+				(error: any) => {
+					settle();
+					throw error;
+				}
+			) as typeof written;
 		}
 		/**
 		 * Write one cluster record-lock control entry (harper#483 Phase 1). Not local-only: replicating
