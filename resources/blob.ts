@@ -2623,6 +2623,11 @@ function writeBlobWithStream(
 					const replaceTarget = async () => {
 						try {
 							closeWriteStreamFile();
+							// A reclamation queued for this path before the repair (a receiver's deleted stub, or a
+							// supersession the stored record has since outlived) would unlink the published bytes.
+							// Cancelled here, under the blob lock, so a reclaimer that already holds the claim makes
+							// the publish fail instead of racing it.
+							cancelBlobReclamation(storageInfo);
 							await rename(filePath, repairTargetPath);
 							unlockWriteLocks();
 							resolve();
