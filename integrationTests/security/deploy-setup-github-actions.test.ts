@@ -17,8 +17,8 @@
  */
 import { suite, test, before, after } from 'node:test';
 import assert from 'node:assert';
-import { resolve, join, dirname } from 'node:path';
-import { mkdir, writeFile } from 'node:fs/promises';
+import { resolve, join, dirname, delimiter } from 'node:path';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import request from 'supertest';
@@ -276,6 +276,107 @@ suite('harper deploy setup=true provider=github-actions', { skip: skipSuite }, (
 		assert.match(stderr, /deploy\.yaml cannot match the trust policy: it deploys on pushes to release, not "main"/);
 		const roles = (await op({ operation: 'list_roles' })) as any[];
 		assert.ok(!roles.some((r) => r.role === 'other-ci-deploy'), 'no role should have been created');
+	});
+
+	async function setupWithDeployAction(
+		project: string,
+		target: string,
+		runsOn: string,
+		env: Record<string, string> = {}
+	): Promise<CliResult> {
+		const checkout = join(cliHome, `${project}-checkout`);
+		const strategy = runsOn.includes('matrix.os')
+			? '    strategy:\n      matrix:\n        os: [ubuntu-latest, windows-latest]\n'
+			: '';
+		await mkdir(join(checkout, '.github', 'workflows'), { recursive: true });
+		await writeFile(
+			join(checkout, '.github', 'workflows', 'deploy.yaml'),
+			'on:\n  push:\n    branches: [main]\nenv:\n  CLUSTER: ${{ vars.HARPER_CLI_TARGET }}\n' +
+				`jobs:\n  deploy:\n    runs-on: ${runsOn}\n${strategy}    environment: ${project}\n` +
+				'    permissions:\n      id-token: write\n    steps:\n' +
+				'      - uses: HarperFast/deploy-action@a4a8af4e47add946657310b546f9e483d44b5cc5\n' +
+				`        with:\n          Target: ${target}\n          app: ${project}\n`
+		);
+		return runSetup([`project=${project}`, `environment=${project}`], checkout, {
+			...adminAuth(),
+			GITHUB_REPOSITORY: REPO,
+			...env,
+		});
+	}
+
+	async function fakeGh(name: string, variable: string): Promise<{ PATH: string; log: string }> {
+		const bin = join(cliHome, `${name}-gh-bin`);
+		const log = join(cliHome, `${name}-gh.log`);
+		await mkdir(bin, { recursive: true });
+		const repository = {
+			id: 67890,
+			full_name: REPO,
+			default_branch: 'main',
+			private: true,
+			permissions: { push: true },
+		};
+		await writeFile(
+			join(bin, 'gh'),
+			`#!/bin/sh\necho "$*" >> '${log}'\ncase "$*" in\n  auth*) exit 1 ;;\n  *"-X POST"*) exit 0 ;;\n` +
+				`  *actions/variables*) ${variable} ;;\n  *) echo '${JSON.stringify(repository)}' ;;\nesac\n`,
+			{ mode: 0o755 }
+		);
+		return { PATH: `${bin}${delimiter}${dirname(process.execPath)}`, log };
+	}
+
+	test('a workflow that passes HARPER_CLI_TARGET to deploy-action goes on for a loopback target, which the action takes', async () => {
+		assert.match(audience, /^http:\/\/(?:localhost|127(?:\.\d{1,3}){3}):/, 'the suite runs against a loopback address');
+		const gh = await fakeGh('action', 'echo "gh: Not Found (HTTP 404)" >&2; exit 1');
+		const { code, stdout, stderr } = await setupWithDeployAction(
+			'action',
+			'${{ vars.HARPER_CLI_TARGET }}',
+			'ubuntu-latest',
+			{ PATH: gh.PATH }
+		);
+		assert.strictEqual(code, 0, `stdout=${stdout} stderr=${stderr}`);
+		assert.match(stdout, /Created role action-ci-deploy, user action-ci-deploy, trust policy github-actions-action/);
+		assert.match(stdout, /✓ Set the HARPER_CLI_TARGET variable on [^\n]*\n[^\n]*✓ [^\n]* can deploy action to /);
+		const posts = (await readFile(gh.log, 'utf8')).split('\n').filter((call) => call.includes('-X POST'));
+		assert.deepStrictEqual(posts, [
+			`api --hostname github.com -X POST repos/${REPO}/actions/variables -f name=HARPER_CLI_TARGET -f value=${audience}`,
+		]);
+		assert.doesNotMatch(`${stdout}\n${stderr}`, /deploy-action/);
+	});
+
+	test("notes a deploy-action target that reads the variable only where the runner's OS ignores env name case", async () => {
+		const { code, stdout, stderr } = await setupWithDeployAction('noted', '${{ env.cluster }}', '${{ matrix.os }}');
+		assert.strictEqual(code, 1, `exit 1 only for the unset variable (no gh). stderr=${stderr}`);
+		assert.match(stdout, /Created role noted-ci-deploy/);
+		assert.match(
+			stdout,
+			/Not verified from \.github\/workflows\/deploy\.yaml: whether HarperFast\/deploy-action's target there is HARPER_CLI_TARGET/
+		);
+	});
+
+	test('a variable naming this cluster in a form deploy-action refuses stops setup before it writes anything', async () => {
+		const cluster = new URL(audience);
+		const gh = await fakeGh('refused', `echo '${cluster.protocol}//deployer:secret-word@${cluster.host}/'`);
+		const { code, stdout, stderr } = await setupWithDeployAction(
+			'refused',
+			'${{ vars.HARPER_CLI_TARGET }}',
+			'ubuntu-latest',
+			{ PATH: gh.PATH }
+		);
+		assert.strictEqual(code, 1, `stdout=${stdout} stderr=${stderr}`);
+		const shown = audience.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&');
+		assert.match(
+			stderr,
+			new RegExp(
+				`The HARPER_CLI_TARGET variable on ${REPO.replace('/', '\\/')} names this cluster as ${shown}, but ` +
+					'\\.github\\/workflows\\/deploy\\.yaml passes it to HarperFast\\/deploy-action[\\s\\S]*Nothing was changed\\.'
+			)
+		);
+		assert.doesNotMatch(`${stdout}\n${stderr}`, /secret-word/);
+		const roles = (await op({ operation: 'list_roles' })) as any[];
+		assert.ok(!roles.some((role) => role.role === 'refused-ci-deploy'), 'no role should have been created');
+		const policies = (await op({ operation: 'list_oidc_trust' })).policies as any[];
+		assert.ok(!policies.some((policy) => policy.id === 'github-actions-refused'), 'no policy should have been created');
+		assert.doesNotMatch(await readFile(gh.log, 'utf8'), /-X POST/);
 	});
 
 	test("another repository's checkout is not taken as evidence about this one", async () => {
