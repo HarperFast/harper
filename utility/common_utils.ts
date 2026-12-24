@@ -585,13 +585,30 @@ export function getLimitKey() {
 }
 
 /**
+ * Every value under `root` with its path, as recursive-iterator yields them, entering a node once. The SQL parser
+ * shares one node between two fields (the argument of MEDIAN(x) is both `expression` and `args[0]`), and
+ * recursive-iterator alone throws "Circular reference" on reaching it again.
+ */
+export function* astStates(root: any): Generator<{ node: any; path: any[] }> {
+	const seen = new Set();
+	for (const state of new RecursiveIterator(root, 0, true) as Iterable<{ node: any; path: any[] }>) {
+		const node = state.node;
+		if (node !== null && typeof node === 'object') {
+			if (seen.has(node)) continue;
+			seen.add(node);
+		}
+		yield state;
+	}
+}
+
+/**
  * Automatically adds backticks "`" to all schema elements found in an AST - the reason for this is in SQL you can surround
  * a reserved word with backticks as an escape to allow a schema element which is named the same as a reserved word to be used.
  * The issue is once alasql parses the sql the backticks are removed and we need them when we execute the final SQL.
  */
 export function backtickASTSchemaItems(statement: any) {
 	try {
-		let iterator = new RecursiveIterator(statement);
+		let iterator = astStates(statement);
 		for (let { node } of iterator) {
 			if (node) {
 				if (node.columnid && typeof node.columnid !== 'string') {
