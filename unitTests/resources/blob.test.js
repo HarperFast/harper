@@ -2247,18 +2247,21 @@ describe('Blob test', () => {
 			const alreadyQueued = await savedStreamBlob('q');
 			deleteBlob(alreadyQueued.blob);
 			deleteUncommittedBlob(alreadyQueued.blob, alreadyQueued.generation);
-			assert(isQueued(failed) && isQueued(alreadyQueued));
+			const queuedOnly = await savedStreamBlob('l');
+			deleteBlob(queuedOnly.blob);
+			assert(isQueued(failed) && isQueued(alreadyQueued) && isQueued(queuedOnly));
+			const rewritten = [saved, failed, alreadyQueued, queuedOnly];
 			const { databaseName } = saved.store;
 			await blockBlobSavesForRestore(databaseName, 'restore-first');
-			for (const { path } of [saved, failed, alreadyQueued]) writeFileSync(path, 'restored bytes');
+			for (const { path } of rewritten) writeFileSync(path, 'restored bytes');
 			await blockBlobSavesForRestore(databaseName, 'restore-second');
 			resumeBlobSavesForRestore('restore-first');
 			resumeBlobSavesForRestore('restore-second', false);
-			deleteUncommittedBlob(saved.blob, saved.generation);
+			for (const { blob, generation } of [saved, queuedOnly]) deleteUncommittedBlob(blob, generation);
 			assert.strictEqual(isQueued(saved), false);
-			await waitFor(() => !isQueued(failed) && !isQueued(alreadyQueued));
+			await waitFor(() => !rewritten.some(isQueued));
 			await delay(400);
-			for (const { path } of [saved, failed, alreadyQueued]) {
+			for (const { path } of rewritten) {
 				assert.strictEqual(readFileSync(path, 'utf8'), 'restored bytes');
 				unlinkSync(path);
 			}
