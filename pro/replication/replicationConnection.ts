@@ -7755,6 +7755,7 @@ export function replicateOverWS(
 	// receive watchdog then killed the subscription, and the audit cursor advanced past the
 	// missing blob. 900000 lets in-flight transfers complete across a peer restart window.
 	const blobTimeout = env.get(CONFIG_PARAMS.REPLICATION_BLOBTIMEOUT) ?? 900000;
+	const blobSweepInterval = Math.max(Math.min(blobTimeout > 0 ? blobTimeout : 900000, 60000), 1000);
 	const blobsInFlight = new Map();
 	const blobReceiveMarkers = new WeakMap<object, () => void>();
 	function startBlobReceive(fileId: string, streamKey: string, tracked = true) {
@@ -7788,8 +7789,11 @@ export function replicateOverWS(
 	const liveBlobReceives = new WeakMap<Blob, { users: number; release: () => void }>();
 	const liveBlobSaves = new WeakMap<Blob, Promise<void>>();
 	const peerLiveBlobs = new Map<string, true>();
-	const pendingBlobOffers = new Map<number, { blob: Blob; recordId: any; deadline: number; release: () => void }>();
+	const pendingBlobOffers = new Map<number, { blob: Blob; recordId: any; sent: boolean; release: () => void }>();
 	let nextBlobOfferId = -1; // copy transfer IDs are positive
+	// The oldest offer still unanswered, and how many pings sent behind it the peer has answered.
+	let offerProbe: { offerId: number; pongs: number; awaiting?: string } | undefined;
+	let offerPingCount = 0;
 	function liveBlobReuseEnabled() {
 		return !TEST_OMIT_CAPABILITIES && peerCapabilities.liveBlobReuse === 1;
 	}
@@ -7800,7 +7804,7 @@ export function replicateOverWS(
 		const release = holdBlobFile(blob);
 		if (!release) return;
 		const offerId = nextBlobOfferId--;
-		pendingBlobOffers.set(offerId, { blob, recordId, release, deadline: Date.now() + LIVE_BLOB_OFFER_TIMEOUT });
+		pendingBlobOffers.set(offerId, { blob, recordId, release, sent: false });
 		return [offset, fileId, offerId];
 	}
 	function settleBlobOffer(offerId: number, needBody: boolean) {
@@ -7819,6 +7823,27 @@ export function replicateOverWS(
 			offer.release();
 		}
 	}
+	/**
+	 * Answers come in frame order, so the oldest sent offer stands for the rest. Only a pong shows the peer has read
+	 * that far: data it has not read can sit in kernel buffers with no back-pressure here. While a ping is unanswered
+	 * nothing counts, and the connection watchdogs own the link.
+	 */
+	function blobOfferTimedOut(): boolean {
+		const [oldest] = pendingBlobOffers;
+		if (!oldest?.[1].sent) return false;
+		if (offerProbe?.offerId !== oldest[0]) offerProbe = { offerId: oldest[0], pongs: 0 };
+		if (offerProbe.awaiting) return false;
+		// the first pong shows the offer was read; each later one, a sweep interval spent reading since
+		if (offerProbe.pongs - 1 >= LIVE_BLOB_OFFER_TIMEOUT / blobSweepInterval) return true;
+		offerProbe.awaiting = `blob-offer-${++offerPingCount}`;
+		ws.ping(offerProbe.awaiting);
+		return false;
+	}
+	ws.on('pong', (payload?: Buffer) => {
+		if (!offerProbe?.awaiting || payload?.toString() !== offerProbe.awaiting) return;
+		offerProbe.awaiting = undefined;
+		offerProbe.pongs++;
+	});
 
 	const repairDeclines: Record<string, number> = {};
 	// Blob-transfer ids whose record was skipped as an identity tie. The chunk handler drops their chunks on sight,
@@ -9644,6 +9669,15 @@ export function replicateOverWS(
 		if (wsClosed || connectionSuperseded()) return false;
 		return adoptSubscription(resolved);
 	}
+	function releaseFrameBlobs(releases: (() => void)[]) {
+		for (const release of releases.splice(0)) {
+			try {
+				release();
+			} catch (error) {
+				logger.warn?.(connectionId, 'Error settling replication blob ownership', error);
+			}
+		}
+	}
 	async function onWSMessage(body: Buffer): Promise<void> {
 		// A replication header should begin with either a transaction timestamp or messagepack message of
 		// of an array that begins with the command code
@@ -9657,17 +9691,6 @@ export function replicateOverWS(
 		let offerResults: Map<number, boolean> | undefined;
 		let frameBlobReleases: (() => void)[] | undefined;
 		let frameBlobReady: Map<string, { table: any; id: any; blob: Blob; saving?: Promise<void> }> | undefined;
-		const releaseFrameBlobs = () => {
-			const releases = frameBlobReleases;
-			frameBlobReleases = undefined;
-			for (const release of releases ?? []) {
-				try {
-					release();
-				} catch (error) {
-					logger.warn?.(connectionId, 'Error settling replication blob ownership', error);
-				}
-			}
-		};
 		let frameOwnsBlobReleases = false;
 		try {
 			if (operationRepliesOnly) {
@@ -11737,7 +11760,10 @@ export function replicateOverWS(
 											settleBlobOffer(offerId, false);
 										}
 										ws.send(body);
-									} else ws.send(wrapped);
+									} else {
+										ws.send(wrapped);
+										for (const [, , offerId] of offers) pendingBlobOffers.get(offerId).sent = true;
+									}
 								} else ws.send(body);
 								// A frame actually went out: tell the outbound connection so it can reset its reconnect
 								// backoff on genuine progress rather than on bare socket-open (harper-pro#339).
@@ -11759,6 +11785,7 @@ export function replicateOverWS(
 						auditSubscription = new EventEmitter();
 						auditSubscription.once('close', () => {
 							closed = true;
+							for (const [, , offerId] of frameBlobOffers.splice(0)) settleBlobOffer(offerId, false);
 							clearTimeout(skippedMessageSequenceUpdateTimer);
 							subscriptionResidencySender?.close();
 							subscriptionToHdbNodes?.end();
@@ -14317,7 +14344,7 @@ export function replicateOverWS(
 					}
 					return onFrameFailure(error, position);
 				},
-				onSettled: frameBlobReleases && releaseFrameBlobs,
+				onSettled: frameBlobReleases && (() => releaseFrameBlobs(frameBlobReleases)),
 				async onCommit() {
 					if (frameBlobReady && !connectionSuperseded()) {
 						for (const [fileId, candidate] of frameBlobReady) {
@@ -14501,12 +14528,16 @@ export function replicateOverWS(
 				frameOpen = false;
 				frameOwnsBlobReleases = sendWithBlobSettlement(
 					tableSubscriptionToReplicator,
-					{ type: 'abort_txn', txnStream, onSettled: frameBlobReleases && releaseFrameBlobs },
+					{
+						type: 'abort_txn',
+						txnStream,
+						onSettled: frameBlobReleases && (() => releaseFrameBlobs(frameBlobReleases)),
+					},
 					frameSettle
 				);
 			}
 			frameSettle = undefined;
-			if (!frameOwnsBlobReleases) releaseFrameBlobs();
+			if (frameBlobReleases && !frameOwnsBlobReleases) releaseFrameBlobs(frameBlobReleases);
 			if (postSeqWriteCheckDeferred) {
 				enqueuePostSeqWriteBarrier();
 			}
@@ -16637,8 +16668,7 @@ export function replicateOverWS(
 	blobsTimer = setInterval(
 		() => {
 			const now = Date.now();
-			for (const offer of pendingBlobOffers.values()) {
-				if (offer.deadline > now) continue;
+			if (blobOfferTimedOut()) {
 				// The record owns the offer at its original log position. A new socket replays
 				// that position with an empty readiness cache and ordinary blob transfers.
 				wsClosed = true;
@@ -16666,10 +16696,10 @@ export function replicateOverWS(
 				if (skippedAt + blobTimeout <= now) skippedBlobIds.delete(streamKey);
 			}
 			orphanedBlobs.expireReclaimed(now - blobTimeout);
-			// Sweep more often than the idle threshold: with the interval coupled to blobTimeout (900s
-			// default), an orphaned stream could hold its buffered chunks for up to 2x blobTimeout.
 		},
-		Math.max(Math.min(blobTimeout > 0 ? blobTimeout : 900000, 60000), 1000)
+		// Sweep more often than the idle threshold: with the interval coupled to blobTimeout (900s
+		// default), an orphaned stream could hold its buffered chunks for up to 2x blobTimeout.
+		blobSweepInterval
 	).unref();
 
 	let nextId = 1;
