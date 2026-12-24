@@ -874,6 +874,56 @@ export function passesTargetToDeployAction(content: string, name: string): boole
 	);
 }
 
+/**
+ * The build the workflow's HarperFast/deploy-action steps deploy: undefined when none names a `build_workflow`, and
+ * null for a file or artifact setup cannot tell (an expression, or steps that disagree). An artifact no step names is
+ * undefined: deploy-action's default.
+ */
+export function deployActionBuild(
+	content: string
+): { workflow: string | null; artifact: string | null | undefined } | undefined {
+	const { workflow } = parseWorkflow(content);
+	const named: { workflow: unknown; artifact: unknown }[] = [];
+	const jobs = workflow?.jobs && typeof workflow.jobs === 'object' ? Object.values(workflow.jobs) : [];
+	const neverRuns = (node: any) =>
+		node?.if === false ||
+		(typeof node?.if === 'string' && /^\s*(?:\$\{\{)?[\s(]*false[\s)]*(?:\}\})?\s*$/i.test(node.if));
+	// Actions matches input names without regard to case.
+	const input = (step: any, name: string) =>
+		step?.with && typeof step.with === 'object'
+			? Object.entries(step.with).find(([key]) => key.toLowerCase() === name)?.[1]
+			: undefined;
+	for (const job of jobs as any[]) {
+		if (neverRuns(job)) continue;
+		for (const step of Array.isArray(job?.steps) ? job.steps : []) {
+			const name = input(step, 'build_workflow');
+			if (neverRuns(step) || typeof step?.uses !== 'string' || !/^HarperFast\/deploy-action@/i.test(step.uses.trim()))
+				continue;
+			if (typeof name === 'string' && name.trim() === '') continue;
+			if (name === undefined || name === null) continue;
+			named.push({ workflow: name, artifact: input(step, 'build_artifact') });
+		}
+	}
+	if (named.length === 0) return undefined;
+	const literal = (values: unknown[], pattern: RegExp) => {
+		const distinct = new Set(values.map((value) => (typeof value === 'string' ? value.trim() : value)));
+		const [value] = distinct;
+		return distinct.size === 1 && typeof value === 'string' && pattern.test(value) ? value : null;
+	};
+	return {
+		workflow: literal(
+			named.map((entry) => entry.workflow),
+			/^[\w.-]+\.ya?ml$/
+		),
+		artifact: named.every((entry) => entry.artifact === undefined)
+			? undefined
+			: literal(
+					named.map((entry) => entry.artifact),
+					/^[\w.-]+$/
+				),
+	};
+}
+
 /** The target rules of the pinned HarperFast/deploy-action (`src/inputs.ts`), which are narrower than the CLI's. */
 function deployActionTakes(target: string): boolean {
 	try {
