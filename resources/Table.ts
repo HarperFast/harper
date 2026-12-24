@@ -3492,8 +3492,7 @@ export function makeTable(options): TableResourceClass {
 					throw new Error('Can not have multiple sources');
 				}
 				this.source = source;
-				if (options?.timeout !== undefined || !sourceTimeouts?.has(source))
-					(sourceTimeouts ??= new WeakMap()).set(source, timeoutMs);
+				if (options?.timeout !== undefined) (sourceTimeouts ??= new WeakMap()).set(source, timeoutMs);
 			}
 			hasSourceGet = hasSourceGet || (source.get && (!source.get.reliesOnPrototype || source.prototype.get));
 			sourceLoad = sourceLoad || source.load;
@@ -14745,10 +14744,13 @@ export function makeTable(options): TableResourceClass {
 				const loadingFromSource = getFromSource(source, id, entry, context, target, servesStale).then((entry) => {
 					if (entry?.value && entry?.value.getRecord?.())
 						logger.error?.('Can not assign a record that is already a resource');
+					const staleFallback = Boolean((entry as any)?.staleOnError);
+					// a request that waited falls back to a record it may have read after its transaction's clock was set
+					if (staleFallback) advanceClockPast(clockLink(context), entry.version);
 					if (context) {
 						if (entry?.version > (context.lastModified || 0)) context.lastModified = entry.version;
 						// a stale fallback keeps the cached record's own refresh time
-						if (!(entry as any)?.staleOnError) context.lastRefreshed = Date.now();
+						if (!staleFallback) context.lastRefreshed = Date.now();
 					}
 					return entry;
 				});
@@ -15591,8 +15593,7 @@ export function makeTable(options): TableResourceClass {
 			await new Promise<void>((resolve) => {
 				wake = resolve;
 				// only the fill holding the lock releases it; this thread's closed handle never hears of another
-				// thread's release, and its hasLock() throws, so a wait still settles. A wait that no fill of this thread
-				// will settle in time ends at its budget
+				// thread's release, and its hasLock() throws, so a wait still settles
 				const waitUntil =
 					waitStart !== undefined &&
 					!(heldFill?.source === source && heldFill.deadline !== undefined && heldFill.deadline <= parkedAt + budget)
@@ -15630,10 +15631,7 @@ export function makeTable(options): TableResourceClass {
 						entry?.version,
 						entry?.receivedIdentityRefs
 					);
-					if (stale) {
-						advanceClockPast(clockLink(context), stale.version);
-						return stale;
-					}
+					if (stale) return stale;
 					annotatedFailures.set(heldFill.failure as Error, performance.now());
 					throw heldFill.failure;
 				}
@@ -15645,14 +15643,10 @@ export function makeTable(options): TableResourceClass {
 					annotatedFailures.set(error, performance.now());
 					appendRecordContext(error, id);
 					const stale = staleOnError(error, context, id, entry?.value, entry?.version, entry?.receivedIdentityRefs);
-					if (stale) {
-						advanceClockPast(clockLink(context), stale.version);
-						return stale;
-					}
+					if (stale) return stale;
 					throw error;
 				}
 				// try again — entry still not valid, need to actually fetch from source
-				advanceClockPast(clockLink(context), entry?.version); // a fill it leads can fall back to this record
 				return getFromSource(source, id, entry, context, target, false, waitStart, budget);
 			} else {
 				// served from cache after waiting for another request to resolve
