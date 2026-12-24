@@ -75,6 +75,7 @@ import * as tls from 'node:tls';
 import { ServerError } from '../../utility/errors/hdbError.js';
 import { isMainThread } from 'worker_threads';
 import { getHostnamesFromCertificate } from '../../security/keys.js';
+import { getAuthenticationRejectedInPlace } from '../../security/deferredAuthentication.ts';
 import { clearThisNodeName } from '../../server/nodeName';
 
 // allow this to register operations
@@ -207,38 +208,7 @@ export async function start(options) {
 			return next(ws, request, chainCompletion);
 		}
 		ws._socket.unref(); // we don't want the socket to keep the thread alive
-		// if the http middleware below set a reject reason, close the WS with 1008 + that reason
-		// instead of stalling on a generic 'Unauthorized'
-		const authPromise = chainCompletion.then(() => {
-			const rejectReason = (request as any)?._replicationAuthRejectReason;
-			if (!request?.user && rejectReason) {
-				logger.warn(
-					`Replication WS rejected for ${request.peerCertificate?.subjectaltname ?? request.ip}: ${rejectReason}`
-				);
-				try {
-					// RFC 6455 control frames cap the payload at 125 bytes; 2 are reserved for the
-					// status code, so the UTF-8 close reason must be <= 123 bytes or ws.close() throws
-					// synchronously and we'd fall back into the stall this is meant to avoid.
-					let reason = rejectReason;
-					if (Buffer.byteLength(reason) > 123) {
-						reason = Buffer.from(reason).subarray(0, 120).toString('utf8') + '...';
-					}
-					ws.close(1008, reason);
-				} catch {
-					// close failed (e.g. malformed reason); terminate so the peer doesn't stall
-					try {
-						ws.terminate();
-					} catch {
-						// best-effort close
-					}
-				}
-				return undefined;
-			}
-			const certificatePrincipal = request?.[SHARDING_CERTIFICATE_PRINCIPAL];
-			return certificatePrincipal && request?.user
-				? { ...request.user, [SHARDING_CERTIFICATE_PRINCIPAL]: certificatePrincipal }
-				: request?.user;
-		});
+		const authPromise = chainCompletion.then(() => upgradePrincipal(ws, request));
 		replicateOverWS(ws, options, authPromise);
 		ws.on('error', (error) => {
 			if (error.code !== 'ECONNREFUSED') logger.error('Error in connection to ' + this.url, error.message);
@@ -407,6 +377,48 @@ const ISSUER_TRUST_ERROR_CODES = new Set([
 	'SELF_SIGNED_CERT_IN_CHAIN',
 	'DEPTH_ZERO_SELF_SIGNED_CERT',
 ]);
+/**
+ * The principal a replication upgrade settles with once the HTTP chain completes, or undefined after closing a peer
+ * the middleware refused. Throws on an authentication fault on this node, which replicateOverWS answers with 1011.
+ */
+export function upgradePrincipal(ws: any, request: any) {
+	// Checked first: the middleware sets a reject reason for every user-less peer with an IP, so a fault validating
+	// the credentials such a peer presented would otherwise close below as a policy refusal.
+	if (isInternalAuthenticationFault(request)) throw new Error('Authentication failed internally');
+	const rejectReason = request?._replicationAuthRejectReason;
+	// if the http middleware set a reject reason, close the WS with 1008 + that reason
+	// instead of stalling on a generic 'Unauthorized'
+	if (!request?.user && rejectReason) {
+		logger.warn(
+			`Replication WS rejected for ${request.peerCertificate?.subjectaltname ?? request.ip}: ${rejectReason}`
+		);
+		try {
+			// RFC 6455 control frames cap the payload at 125 bytes; 2 are reserved for the
+			// status code, so the UTF-8 close reason must be <= 123 bytes or ws.close() throws
+			// synchronously and we'd fall back into the stall this is meant to avoid.
+			let reason = rejectReason;
+			if (Buffer.byteLength(reason) > 123) {
+				reason = Buffer.from(reason).subarray(0, 120).toString('utf8') + '...';
+			}
+			ws.close(1008, reason);
+		} catch {
+			// close failed (e.g. malformed reason); terminate so the peer doesn't stall
+			try {
+				ws.terminate();
+			} catch {
+				// best-effort close
+			}
+		}
+		return undefined;
+	}
+	const certificatePrincipal = request?.[SHARDING_CERTIFICATE_PRINCIPAL];
+	return certificatePrincipal && request?.user
+		? { ...request.user, [SHARDING_CERTIFICATE_PRINCIPAL]: certificatePrincipal }
+		: request?.user;
+}
+export function isInternalAuthenticationFault(request: any): boolean {
+	return !request?.user && getAuthenticationRejectedInPlace(request)?.cause === 'internal';
+}
 /**
  * The close reason for a certificate refused at the TLS handshake. It must fit the 123-byte close-reason cap
  * whole, so it names no peer: the dialer knows whom it dialed, and this node's log names the certificate.
