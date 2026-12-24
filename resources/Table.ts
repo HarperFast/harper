@@ -14920,7 +14920,7 @@ export function makeTable(options): TableResourceClass {
 	/** Whether the entry is no longer a base for a write: false leaves the write counted. */
 	async function invalidateUnreflectedSourceWrite(id: Id): Promise<boolean> {
 		const stopping = () => droppingTable || maintenanceClosed || primaryStore.status !== 'open';
-		// out of the abort that reported the outcome
+		// out of the commit or abort that reported the outcome
 		await undefined;
 		if (stopping()) return false;
 		const entry = latestCommittedEntry(id);
