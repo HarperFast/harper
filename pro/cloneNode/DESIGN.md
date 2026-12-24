@@ -86,7 +86,23 @@ replicates, the database is not sharded and does not exist here, and no route or
 replicates (`routesRestrictReplication`). The restored database keeps the leader's
 node ids and takes a new one for this node (`stampSnapshotJoin`), so this node resumes from the leader below
 the leader's origin-closed floor instead of copying. The stamp writes a plain position and no certification
-mark; a route earns those by receiving. A refusal under 500 leaves the database to the base copy, except 401, which stops setup, and 408 and 429; anything else
+mark; a route earns those by receiving. The route from the leader earns its start on the socket whose first request
+still asks from that untouched position (`snapshotJoinRoute` in `replication/replicationConnection.ts`): the
+leader's own level-2 certificate, naming the snapshot's generation over every table with a floor above the start,
+carries the start into the sequence-row write that stores its floor (`PendingOriginFloors.takeForCommit`, core
+`updateRecordedSequenceId`). A mark sent ahead of the certificate names a generation the row does not hold yet and
+core drops it; one sent after can land without the floor, which a blob can hold back. A later request that
+asks from past the start, a copy, a covering copy bound, a revocation, a certificate that is bare, partial or of
+another generation, or the socket closing ends the claim; a later request that asks from the start again keeps it.
+A socket that finds the row moved resumes as any route does and is certified at its next floor-only resume, never
+from the join floor. A request on that floorless row that asks from past the join start also queues a clear of
+`certifiedFrom` that names no generation (`clearSnapshotJoinStart`), so the row records it and core refuses a start
+arriving afterwards: an earlier request's start can still be committing when the row is read, and the later start
+leaves a gap behind it. Core reads the row and commits from that read
+with no lock across workers (`replication/DESIGN.md` item 33, row ownership), so a write another worker began before
+it lost the route can land over the clear and restore the start: the socket clears again when a certificate finds
+the start stored. Until then, or if the socket is replaced first, the start stands. Closing that needs core to read
+the row inside the transaction that writes it. A refusal under 500 leaves the database to the base copy, except 401, which stops setup, and 408 and 429; anything else
 (a source still receiving a base copy, a fault, a lost connection) takes a later snapshot until
 `SNAPSHOT_WAIT_LIMIT_MS`, then stops setup (`snapshotRestoreRetries`). A failure that leaves the destination
 reserved (`SnapshotJoinBlocked`) also stops setup before `setNode`, so the next start finishes that restore.
@@ -147,9 +163,9 @@ it under open sessions.
 **Where.** `snapshotClone.ts` (`snapshotCloneRefusal`, `snapshotJoinIdentity`), `cloneNode.ts`
 `cloneSnapshots`, `cloneAttempt.ts` (`cloneHoldsNewDatabases`); core `restoreJoinSnapshot` and
 `stampSnapshotJoin`, which no operation reaches, and `copyReservations`. Tests: `unitTests/cloneNode/snapshotClone.test.mjs`,
-`integrationTests/cloneNode/cloneSnapshot.test.mjs`; core
+`integrationTests/cloneNode/cloneSnapshot.test.mjs`, `integrationTests/cloneNode/cloneSnapshotCheckpoint.test.mjs`; core
 `unitTests/resources/snapshotJoin.test.js`, `unitTests/dataLayer/restoreJoinSnapshot.test.js`;
-`unitTests/replication/logAnswer.test.mjs`.
+`unitTests/replication/logAnswer.test.mjs`, `unitTests/replication/snapshotJoinRoute.test.mjs`.
 
 ## The clone status record is a report, never an input
 

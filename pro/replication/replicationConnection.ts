@@ -124,6 +124,7 @@ import {
 	readCopyBounds,
 	readCopyFence,
 	readOriginStateEpoch,
+	wholeByCopyCurrent,
 	writeCopyBounds,
 } from '../../resources/subscriptionCheckpoint.ts';
 import { RocksDatabase } from '@harperfast/rocksdb-js';
@@ -3999,6 +4000,51 @@ export function checkpointGradeRow(node: any): boolean {
 	);
 }
 
+type SnapshotJoinRoute = {
+	/** Just below the join floor, under which the snapshot holds the source's log whole. */
+	start: number;
+	generation: string;
+	moved: boolean;
+};
+
+/** The route to the source of this node's snapshot join, while its row still holds no floor state. */
+export function snapshotJoinRoute(
+	joined: SnapshotJoin | undefined,
+	thisNodeName: string,
+	sourceName: string,
+	sourceId: number,
+	row: { seqId?: number; nodes?: any[] } | undefined
+): SnapshotJoinRoute | undefined {
+	if (joined?.node !== thisNodeName || joined.source !== sourceName || joined.sourceId !== sourceId) return;
+	if (typeof joined.sourceGeneration !== 'string' || !isValidFloor(joined.floor)) return;
+	if (typeof row?.seqId !== 'number' || !Array.isArray(row.nodes)) return;
+	const entries = row.nodes.filter((node) => node?.id === sourceId);
+	if (entries.length !== 1) return;
+	const [node] = entries;
+	if (wholeByCopyCurrent(node.wholeByCopy, row.seqId) !== joined.sourceGeneration) return;
+	for (const field of [
+		'closedFloor',
+		'originGeneration',
+		'lastGeneration',
+		'replacedGenerations',
+		'fullCoverage',
+		'certifiedFrom',
+		'partialHistory',
+		'hole',
+		'floorRevoked',
+	])
+		if (node[field] != null) return;
+	const start = positionBefore(joined.floor);
+	return { start, generation: joined.sourceGeneration, moved: row.seqId !== start };
+}
+
+export function certifiesSnapshotJoin(
+	candidate: { start: number; generation: string },
+	floor: ReceivedOriginFloor
+): boolean {
+	return floor[3] === candidate.generation && floor[4] === true && floor[1] > candidate.start;
+}
+
 /** Route state core merges into the seq row (`originRouteStates`); core ignores a mark whose generation is no longer the row's. */
 type OriginRouteState = [
 	id: number,
@@ -4566,6 +4612,8 @@ export class PendingRouteState {
 
 /** Keeps the floors a sequence update carried until the blob rule lets them be persisted. */
 type ReceivedOriginFloor = [number, number, boolean, string?, boolean?];
+/** As core's updater takes it: a floor with the start its own request proved (`updateRecordedSequenceId`). */
+type CertifiedOriginFloor = [number, number, boolean, string | undefined, boolean | undefined, number];
 export class PendingOriginFloors {
 	private pending: Map<number, ReceivedOriginFloor> | undefined;
 	private generations = new Map<number, string>();
@@ -4605,11 +4653,25 @@ export class PendingOriginFloors {
 		this.pending.clear();
 		return floors;
 	}
-	takeForCommit(event: any, blocked: boolean): void {
+	/**
+	 * `certifiedStart` gives the start the request for `startOrigin` proved. It rides only the copy this event takes:
+	 * what is held, merged or restored after a failed commit carries none, so a retried take asks again.
+	 */
+	takeForCommit(
+		event: any,
+		blocked: boolean,
+		startOrigin?: number,
+		certifiedStart?: (floor: ReceivedOriginFloor) => number | undefined
+	): void {
 		if (!this.pending?.size || blocked) return;
 		const batch = new Map(this.pending);
 		this.pending.clear();
-		event.originFloors = [...batch.values()];
+		const floors: (ReceivedOriginFloor | CertifiedOriginFloor)[] = [...batch.values()];
+		const floor = startOrigin === undefined ? undefined : batch.get(startOrigin);
+		const start = floor && certifiedStart?.(floor);
+		if (floor && start !== undefined)
+			floors[floors.indexOf(floor)] = [floor[0], floor[1], floor[2], floor[3], floor[4], start];
+		event.originFloors = floors;
 		const prevOnFailure = event.onFailure;
 		event.onFailure = (error: unknown, position: number, afterCommit?: boolean) => {
 			this.restore(batch);
@@ -7482,7 +7544,12 @@ export function replicateOverWS(
 					if (hasFloors) {
 						pendingOriginFloors.note(originFloors);
 						dropHoledFloors();
-						pendingOriginFloors.takeForCommit(event, cursorBlockedByBlob());
+						pendingOriginFloors.takeForCommit(
+							event,
+							cursorBlockedByBlob(),
+							snapshotJoinCandidate?.originId,
+							snapshotJoinStartFor
+						);
 					}
 					if (releasePending) queueCommitConfirmation(seqId);
 				},
@@ -7515,7 +7582,12 @@ export function replicateOverWS(
 			onCommit() {
 				pendingOriginFloors.note(originFloors);
 				dropHoledFloors();
-				pendingOriginFloors.takeForCommit(event, cursorBlockedByBlob());
+				pendingOriginFloors.takeForCommit(
+					event,
+					cursorBlockedByBlob(),
+					snapshotJoinCandidate?.originId,
+					snapshotJoinStartFor
+				);
 				if (releasePending) queueCommitConfirmation(seqId);
 			},
 		};
@@ -8561,6 +8633,67 @@ export function replicateOverWS(
 	let revokedOrigins = new Map<number, string | undefined>();
 	/** Origins optimistically marked certifiedFrom by the latest subscription request before knowing if the peer copies. */
 	const optimisticCertifiedOrigins = new Map<number, { start: number; generation?: string }>();
+	/**
+	 * The start this socket's first request asked the source of this database's snapshot join from. Its row names no
+	 * generation to hold a mark under, so the start is written with the source's own certificate (`snapshotJoinStartFor`)
+	 * and is kept out of `optimisticCertifiedOrigins`, whose generations scope a copy's partial-history marks.
+	 */
+	let snapshotJoinCandidate: { originId: number; start: number; generation: string } | undefined;
+	function snapshotJoinStartFor(floor: ReceivedOriginFloor): number | undefined {
+		const candidate = snapshotJoinCandidate;
+		if (
+			!candidate ||
+			floor[0] !== candidate.originId ||
+			// a replacement may already have asked from a later position, which this socket's certificate does not cover
+			connectionSuperseded() ||
+			!certifiesSnapshotJoin(candidate, floor) ||
+			!certifiesCheckpointFloors() ||
+			restrictedOrigins ||
+			!options.connection?.exclusionOrigins?.includes(remoteNodeName) ||
+			partialMarked.has(candidate.originId) ||
+			holedOrigins.has(candidate.originId) ||
+			pendingRouteState.hasPendingPartialHistory(candidate.originId) ||
+			pendingRouteState.hasPendingRevocation(candidate.originId)
+		)
+			return undefined;
+		return candidate.start;
+	}
+	function directSnapshotJoinRoute(sourceName: string, sourceId: number, row: DbisCursor | undefined) {
+		if (sourceName !== remoteNodeName || !supportsCheckpointFloors()) return undefined;
+		const node = row?.nodes?.find((entry: any) => entry?.id === sourceId);
+		if (node?.wholeByCopy === undefined || node.closedFloor != null || node.originGeneration != null) return undefined;
+		let joined: SnapshotJoin | undefined;
+		try {
+			joined = auditStore && readSnapshotJoin(auditStore);
+		} catch {
+			// an unreadable stamp proves no join, so the route resumes as any other
+		}
+		return snapshotJoinRoute(joined, getThisNodeName(), sourceName, sourceId, row);
+	}
+	function mayCertifySnapshotJoin(sourceId: number, start: number): boolean {
+		return (
+			certifiesCheckpointFloors() &&
+			options.connection?.routeFullCoverage === true &&
+			!partialMarked.has(sourceId) &&
+			!holedOrigins.has(sourceId) &&
+			!pendingRouteState.hasPendingPartialHistory(sourceId) &&
+			!pendingRouteState.hasPendingRevocation(sourceId) &&
+			// a copy wrote rows of the source at or above the start with no log entry
+			!(maxCopiedVersionByOrigin.get(sourceId)! >= start)
+		);
+	}
+	/**
+	 * A request that asks from past the join start leaves a gap behind a start an earlier request earned, whose row
+	 * write may still be committing. The marks name no generation, so the floorless row records them
+	 * (`cloneNode/DESIGN.md`).
+	 */
+	let voidedSnapshotJoin: { originId: number; start: number } | undefined;
+	function clearSnapshotJoinStart(originId: number, holed = false): void {
+		if (partialMarked.has(originId) || pendingRouteState.hasPendingPartialHistory(originId)) return;
+		pendingRouteState.partialHistory(originId, true);
+		pendingRouteState.partialHistory(originId, false);
+		if (holed || holedOrigins.has(originId)) pendingRouteState.hole(originId);
+	}
 	let boundSharedRouteSafety: SharedRouteSafetyState | undefined;
 	function bindSharedRouteSafety(): void {
 		// a closed or replaced socket must not take the route's state from the socket that replaced it
@@ -9042,6 +9175,8 @@ export function replicateOverWS(
 		}
 	}
 	function clearCopyBoundedCertification(originId: number, bound: number, state?: any, generation?: string): void {
+		if (snapshotJoinCandidate?.originId === originId && snapshotJoinCandidate.start <= bound)
+			snapshotJoinCandidate = undefined;
 		const optimistic = optimisticCertifiedOrigins.get(originId);
 		const storedInvalid = typeof state?.certifiedFrom === 'number' && state.certifiedFrom <= bound;
 		const optimisticInvalid = optimistic !== undefined && optimistic.start <= bound;
@@ -9164,6 +9299,7 @@ export function replicateOverWS(
 					clearCopyBoundedCertification(id, copyBound, state, certificate.generation);
 				}
 				if (certificate.revoked) {
+					if (snapshotJoinCandidate?.originId === id) snapshotJoinCandidate = undefined;
 					pendingOriginFloors.drop(id);
 					const gen = typeof state?.originGeneration === 'string' ? state.originGeneration : undefined;
 					if (checkpointGrade && typeof gen === 'string') {
@@ -9175,7 +9311,10 @@ export function replicateOverWS(
 					}
 					continue;
 				}
-				if (!floorsAccepted || pendingRouteState.hasPendingRevocation(id)) continue;
+				if (!floorsAccepted || pendingRouteState.hasPendingRevocation(id)) {
+					if (snapshotJoinCandidate?.originId === id) snapshotJoinCandidate = undefined;
+					continue;
+				}
 				const entry: ReceivedOriginFloor = [id, certificate.floor!, directFullCoverage.includes(name)];
 				if (checkpointGrade && typeof certificate.generation === 'string') {
 					entry[3] = certificate.generation;
@@ -9234,6 +9373,18 @@ export function replicateOverWS(
 						}
 					}
 				}
+				if (
+					snapshotJoinCandidate?.originId === id &&
+					(typeof state?.certifiedFrom === 'number' ||
+						!(certificate.fullCoverage === true && certifiesSnapshotJoin(snapshotJoinCandidate, entry)))
+				)
+					snapshotJoinCandidate = undefined;
+				if (
+					voidedSnapshotJoin?.originId === id &&
+					state?.certifiedFrom <= voidedSnapshotJoin.start &&
+					!connectionSuperseded()
+				)
+					clearSnapshotJoinStart(id, state.hole === true);
 				(entries ??= []).push(entry);
 			}
 		} catch (error) {
@@ -10034,6 +10185,7 @@ export function replicateOverWS(
 						(getSharedStatus().buffer as any).notify();
 						break;
 					case COPY_START: {
+						snapshotJoinCandidate = undefined;
 						shardingAdmissionDirty = true;
 						refreshShardingAdmission();
 						projectionCopy = message[4]?.shardingProjection === true;
@@ -14121,7 +14273,12 @@ export function replicateOverWS(
 					endTxnEvent.originCursors = takeDurableOriginCursors();
 					if (!projectionCopy) {
 						dropHoledFloors();
-						pendingOriginFloors.takeForCommit(endTxnEvent, cursorBlockedByBlob());
+						pendingOriginFloors.takeForCommit(
+							endTxnEvent,
+							cursorBlockedByBlob(),
+							snapshotJoinCandidate?.originId,
+							snapshotJoinStartFor
+						);
 					}
 					// When this end_txn advances the durable seq to copyStartTime, the copyApply snapshot rows
 					// (frameTxnLogKey < copyStartTime, WAL-off, no transaction-log entry) must be flushed to SST BEFORE
@@ -14340,6 +14497,7 @@ export function replicateOverWS(
 		if (instanceRetired) return;
 		instanceRetired = true;
 		wsClosed = true;
+		snapshotJoinCandidate = undefined;
 		endCopyPassHold(copyPassHold);
 		retiredQueueSessionChecks.delete(closeIfBoundTo);
 		stopShardingConfigurationWatch();
@@ -15339,9 +15497,13 @@ export function replicateOverWS(
 		logAnswerAskedOf = undefined;
 		copyWasResumed = false;
 		copyResumedWithWidening = false;
+		const priorJoinCandidate = snapshotJoinCandidate;
+		snapshotJoinCandidate = undefined;
+		let directJoinRoute: { originId: number; start: number; continues: boolean } | undefined;
 		let directFloorOnlyNodeId: number | undefined;
 		let directFloorOnlyStart: number | undefined;
 		let directFloorOnlyGeneration: string | undefined;
+		let directFloorOnlyFromJoin = false;
 		// settlement retains these exact versions; an update during an unsettled pass must not erase them
 		if (copyPassToken === '' || settledPass === copyPassToken) copiedVersionByOrigin.clear();
 		const nodeSubscriptions = options.connection?.nodeSubscriptions
@@ -15435,6 +15597,7 @@ export function replicateOverWS(
 				const hasPersistedResumeCursor = (sequenceEntry?.seqId ?? 0) > 1;
 				let floorOnlyStart: number | undefined;
 				let floorOnlyGeneration: string | undefined;
+				let floorOnlyFromJoin = false;
 				let floorBoundedStart = false;
 				let ownLogResumeAfter: number | undefined;
 				if (copyCursor) requestIsCopy = true;
@@ -15568,11 +15731,30 @@ export function replicateOverWS(
 						}
 					}
 				}
+				const joinRoute =
+					nodeId !== undefined && connectedNode === node
+						? directSnapshotJoinRoute(node.name, nodeId, sequenceEntry)
+						: undefined;
 				// A floor the peer certified is a proven start, used only while the peer still certifies: a
 				// downgraded peer may write below a floor it saved.
 				if (!forceFullCopyOnWidening && hasPersistedResumeCursor && connectedNode === node && certifiesOriginFloors()) {
 					const ownState = allNodes.find((state: any) => state?.id === nodeId);
 					if (
+						joinRoute &&
+						!joinRoute.moved &&
+						!copyCursor &&
+						!restrictedOrigins &&
+						startCutoff === undefined &&
+						(!subscriptionRequestSent ||
+							(priorJoinCandidate?.originId === nodeId && priorJoinCandidate.start === joinRoute.start)) &&
+						mayCertifySnapshotJoin(nodeId, joinRoute.start)
+					) {
+						// still below a floor of the source's own, so never raised by a relayed transaction time
+						startTime = joinRoute.start;
+						floorOnlyStart = startTime;
+						floorOnlyGeneration = joinRoute.generation;
+						floorOnlyFromJoin = true;
+					} else if (
 						nodeId !== undefined &&
 						!copyCursor &&
 						// a sharded route certifies no coverage, and its completed-projection resume picks its own start
@@ -15684,6 +15866,7 @@ export function replicateOverWS(
 					directFloorOnlyNodeId = nodeId;
 					directFloorOnlyStart = startTime;
 					directFloorOnlyGeneration = floorOnlyGeneration;
+					directFloorOnlyFromJoin = floorOnlyFromJoin;
 				}
 				let cursorless = false;
 				if (forceFullCopyOnWidening) {
@@ -15832,6 +16015,8 @@ export function replicateOverWS(
 					certifiesOriginFloors() &&
 					peerSupportsLogAnswer(peerCapabilities);
 				if (asksLogAnswer && node.name === remoteNodeName) logAnswerAskedOf = nodeId;
+				if (joinRoute)
+					directJoinRoute = { originId: nodeId, start: joinRoute.start, continues: startTime === joinRoute.start };
 				return {
 					name: node.name,
 					replicateByDefault,
@@ -15858,18 +16043,29 @@ export function replicateOverWS(
 				};
 			});
 		if (
-			!subscriptionRequestSent &&
 			!requestIsCopy &&
 			directFloorOnlyNodeId !== undefined &&
 			directFloorOnlyStart !== undefined &&
 			!partialMarked.has(directFloorOnlyNodeId) &&
 			!pendingRouteState.hasPendingPartialHistory(directFloorOnlyNodeId)
 		) {
-			pendingRouteState.certifiedFrom(directFloorOnlyNodeId, directFloorOnlyStart, directFloorOnlyGeneration);
-			optimisticCertifiedOrigins.set(directFloorOnlyNodeId, {
-				start: directFloorOnlyStart,
-				generation: directFloorOnlyGeneration,
-			});
+			if (directFloorOnlyFromJoin) {
+				snapshotJoinCandidate = {
+					originId: directFloorOnlyNodeId,
+					start: directFloorOnlyStart,
+					generation: directFloorOnlyGeneration!,
+				};
+			} else if (!subscriptionRequestSent) {
+				pendingRouteState.certifiedFrom(directFloorOnlyNodeId, directFloorOnlyStart, directFloorOnlyGeneration);
+				optimisticCertifiedOrigins.set(directFloorOnlyNodeId, {
+					start: directFloorOnlyStart,
+					generation: directFloorOnlyGeneration,
+				});
+			}
+		}
+		if (directJoinRoute && !directJoinRoute.continues) {
+			voidedSnapshotJoin = directJoinRoute;
+			clearSnapshotJoinStart(directJoinRoute.originId);
 		}
 		let requestedOwnOrigin: number | undefined;
 		if (
