@@ -200,7 +200,8 @@ describe('blobs a record claims (harper-pro#659)', function () {
 	before(async () => {
 		setHdbBasePath(process.env.STORAGE_PATH);
 		await loadGQLSchema(
-			`type OrphanClaimRows @table(database: "${DATABASE}") { id: ID @primaryKey body: String payload: Blob }`
+			`type OrphanClaimRows @table(database: "${DATABASE}") { id: ID @primaryKey body: String payload: Blob }
+			type OrphanExcludedRows @table(database: "${DATABASE}") { id: ID @primaryKey body: String payload: Blob }`
 		);
 		Rows = databases[DATABASE].OrphanClaimRows;
 		setReplicator(DATABASE, Rows, {});
@@ -223,7 +224,7 @@ describe('blobs a record claims (harper-pro#659)', function () {
 		socket.emit('message', encode([NODE_NAME_TO_ID_MAP, { [PEER]: 0 }, [PEER]]));
 		announceTable(TABLE_ID);
 	}
-	function announceTable(tableId) {
+	function announceTable(tableId, tableName = Rows.tableName) {
 		const encoder = Rows.primaryStore.encoder;
 		socket.emit(
 			'message',
@@ -236,7 +237,7 @@ describe('blobs a record claims (harper-pro#659)', function () {
 					schemaDefined: true,
 				},
 				tableId,
-				Rows.tableName,
+				tableName,
 			])
 		);
 	}
@@ -440,6 +441,30 @@ describe('blobs a record claims (harper-pro#659)', function () {
 		sendBlob(fileId, -1, received);
 		const offered = await applied('offered');
 		assert.equal(await offered.payload.text(), received);
+		assert.deepEqual(socket.closes, []);
+	});
+
+	it('keeps every chunk of a transfer whose file was offered for a skipped record before', async () => {
+		const connection = new EventEmitter();
+		const receivesFrom = [{ source: PEER, excludeTables: ['OrphanExcludedRows'] }];
+		connection.nodeSubscriptions = [{ name: PEER, replicateByDefault: true, routeReplicates: { receivesFrom } }];
+		await connect(connection);
+		announceTable(TABLE_ID + 1, 'OrphanExcludedRows');
+		const announced = [];
+		const record = { encodedRecord: donorRecord((blob) => announced.push(blob)), extendedType: HAS_BLOBS };
+		const fileId = getFileId(announced[0]);
+		const skipped = recordFrame(Rows, 'skipped', (lastVersion += 10), { tableId: TABLE_ID + 1, ...record });
+		socket.emit('message', encode([LIVE_BLOB_REUSE_FRAME, skipped, [[8, fileId, -1]]]));
+		await until(() => socket.sent.some((frame) => frame[0] === LIVE_BLOB_REUSE_RESULT), 'the offer to be declined');
+
+		const received = PAYLOAD.toUpperCase();
+		const chunk = (from, to, info) =>
+			socket.emit('message', encode([BLOB_CHUNK, { fileId, ...info }, Buffer.from(received.slice(from, to))]));
+		chunk(0, 4, { size: received.length, finished: false });
+		send('after-skip', (lastVersion += 10), record);
+		chunk(4, received.length, { finished: true });
+		assert.equal(await (await applied('after-skip')).payload.text(), received);
+		assert.equal(databases[DATABASE].OrphanExcludedRows.primaryStore.getEntry('skipped'), undefined);
 		assert.deepEqual(socket.closes, []);
 	});
 

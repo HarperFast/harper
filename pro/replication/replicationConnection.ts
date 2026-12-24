@@ -9519,10 +9519,16 @@ export function replicateOverWS(
 
 	// Blobs are announced ahead of their record, so a skipped record's are already buffered; without this they
 	// would sit until the blobsTimer sweep a blobTimeout later (900s default).
-	function discardRecordBlobs(auditRecord: AuditRecord, tableDecoder: { decoder: any }) {
+	function discardRecordBlobs(
+		auditRecord: AuditRecord,
+		tableDecoder: { decoder: any },
+		recordOffers?: Map<string, number>
+	) {
 		try {
-			for (const blob of collectAuditRecordBlobsFromBinary(auditRecord, tableDecoder, auditStore?.rootStore))
-				discardIncomingBlobStream(blob);
+			for (const blob of collectAuditRecordBlobsFromBinary(auditRecord, tableDecoder, auditStore?.rootStore)) {
+				// no body follows a declined offer, so dropping by file id would eat a later record's transfer of the file
+				if (!recordOffers?.has(getFileId(blob))) discardIncomingBlobStream(blob);
+			}
 		} catch (error) {
 			logger.trace?.(connectionId, 'could not enumerate the blobs of a skipped record', auditRecord.recordId, error);
 		}
@@ -13726,7 +13732,7 @@ export function replicateOverWS(
 						'skipping record of a dropped table generation',
 						databaseName + '.' + tableDecoder.name
 					);
-					if (auditRecord.extendedType & HAS_BLOBS) discardRecordBlobs(auditRecord, tableDecoder);
+					if (auditRecord.extendedType & HAS_BLOBS) discardRecordBlobs(auditRecord, tableDecoder, recordOffers);
 					decoder.position = start + eventLength;
 					continue;
 				}
@@ -13758,7 +13764,7 @@ export function replicateOverWS(
 						remoteNodeName,
 						dropReason
 					);
-					if (auditRecord.extendedType & HAS_BLOBS) discardRecordBlobs(auditRecord, tableDecoder);
+					if (auditRecord.extendedType & HAS_BLOBS) discardRecordBlobs(auditRecord, tableDecoder, recordOffers);
 					const originId = remoteShortIdToLocalId.get(auditRecord.nodeId);
 					if (
 						!(requestsLeftOut(tableDecoder.name) || auditRecord.extendedType & LOCAL_ONLY
@@ -16678,7 +16684,7 @@ export function replicateOverWS(
 	blobsTimer = setInterval(
 		() => {
 			const now = Date.now();
-			if (blobOfferTimedOut()) {
+			if (!wsClosed && blobOfferTimedOut()) {
 				// The record owns the offer at its original log position. A new socket replays
 				// that position with an empty readiness cache and ordinary blob transfers.
 				logger.warn?.(
