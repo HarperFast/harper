@@ -163,7 +163,7 @@ Synchronous spawn/adoption probes under a filesystem bakery lock (UUID choosing/
 
 ## Resource attribute permissions
 
-`getTablePermissions` adds unlisted keys' `implicitPrimaryKeyPermission`; operations translation drops listed undeclared properties. Explicit key denials, timestamps, and sealed membership apply; `updatedAttributes` resets the permission memo.
+`getTablePermissions` adds unlisted keys' `implicitPrimaryKeyPermission`; operations translation drops listed undeclared properties. Explicit key denials, timestamps, and sealed membership apply; `updatedAttributes` and `_setSealed` reset the permission memo.
 
 `allowUpdate` retains `allowTableUpdate`'s map through puts/locks until its next call. Payloads omit protected values. `restrictedReplacement` patches full puts: omitted writable keys stay own `undefined` properties (visible to JS/MessagePack, omitted by JSON), avoiding stale protected bases. Restricted source writes use implemented `patch` or materialized `put`. PATCH limits: delete/retry can create partial rows, put-only sources with cold/stale caches can lose protected values, and `__op__` values are operations. Invalid full roots are refused. Trusted direct PATCH/create thenables check resolved keys while storing original fields. Dispatch resolves bodies; helpers reject failed promises without override re-entry (`unitTests/resources/permissions.test.js`, `unitTests/server/preconditions.test.js`, `integrationTests/security/resource-attribute-permissions.test.ts`; gaps: commit-time retry, crash replay, replication apply).
 
