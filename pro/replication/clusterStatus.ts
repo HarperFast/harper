@@ -63,6 +63,8 @@ export async function clusterStatus() {
 			const databaseName = socket.database;
 			const lastClose = socket.lastClose;
 			delete socket.lastClose;
+			const awaitingOwnReport = socket.awaitingOwnReport;
+			delete socket.awaitingOwnReport;
 			let auditStore;
 			for (let table of Object.values(databases[databaseName] || {})) {
 				auditStore = table.auditStore;
@@ -80,10 +82,10 @@ export async function clusterStatus() {
 			// wedge that never delivered a disconnect (#289/#233). Also surface the last disconnect (#214).
 			const truth = readConnectionTruth(auditStore, databaseName, remoteNodeName);
 			if (truth) {
-				socket.connected = truth.connected;
+				socket.connected = reportedConnected(truth.connected, awaitingOwnReport);
 				// Capabilities belong to the live socket. Nothing clears the stored value on disconnect —
 				// that would be a second racing message to fence — so a down link omits it here instead.
-				if (!truth.connected) {
+				if (!socket.connected) {
 					socket.peerCapabilities = undefined;
 					socket.path = undefined;
 				}
@@ -138,6 +140,16 @@ export function describeLastConnectionError(
 	if (lastClose?.reason && lastClose.code === truth.errorCode) error.reason = redactUrlCredentials(lastClose.reason);
 	return error;
 }
+/**
+ * The `connected` cluster_status reports from the shared-buffer truth. An entry that replaced a still-live
+ * owner reads down until its own assignment reports a connect (`awaitingOwnReport`, harper#5328 item 1): the
+ * buffer records no owner, so until then a `CONNECTED` there can be the retired owner's queued pong or
+ * handshake rather than a connection the replacement opened.
+ */
+export function reportedConnected(truthConnected: boolean, awaitingOwnReport: boolean | undefined): boolean {
+	return truthConnected && awaitingOwnReport !== true;
+}
+
 export function applySharedStatus(socket, replicationSharedStatus: Float64Array) {
 	socket.lastCommitConfirmed = asDate(replicationSharedStatus[CONFIRMATION_STATUS_POSITION]);
 	socket.lastReceivedRemoteTime = asDate(replicationSharedStatus[RECEIVED_VERSION_POSITION]);

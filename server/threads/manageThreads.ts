@@ -84,6 +84,8 @@ function getRequireModules() {
 const isBun = typeof globalThis.Bun !== 'undefined';
 const MB = 1024 * 1024;
 const workers: any = []; // these are our child workers that we are managing
+// Bumped whenever `workers` gains or loses a member, so a reader can cache what it derives from the list.
+let workerMembershipChanges = 0;
 let processShuttingDown = false;
 const connectedPorts: any = []; // these are all known connected worker ports (siblings, children, parents)
 const MAX_UNEXPECTED_RESTARTS = 50;
@@ -232,6 +234,7 @@ export {
 	setMonitorListener,
 	sampleWorkerELU,
 	sinceLastWorkerReport,
+	workerMembershipGeneration,
 	onMessageFromWorkers,
 	setIsolatedWorkerReconciler,
 	setRunningIsolatedApplicationsGetter,
@@ -1714,6 +1717,7 @@ function startWorker(path?: any, options: any = {}, startOptions: any = {}) {
 	});
 	try {
 		worker.startedAt = Date.now();
+		worker.startedAtMonotonic = performance.now();
 		worker.on('error', (error) => {
 			// log errors, and it also important that we catch errors so we can recover if a thread dies (in a recoverable
 			// way)
@@ -1756,6 +1760,7 @@ function startWorker(path?: any, options: any = {}, startOptions: any = {}) {
 		worker.on('exit', (_code) => {
 			const index = workers.indexOf(worker);
 			if (index !== -1) workers.splice(index, 1);
+			workerMembershipChanges++;
 			// Its native handles are closed by now, so the origin-floor bounds it published are stale; every
 			// thread retires them for the databases it has open, since this one need not have them all.
 			const { ORIGIN_FLOOR_RETIRE, retireOriginFloorSlots } = loadRuntimeModule('resources/originClosedFloor');
@@ -1793,6 +1798,7 @@ function startWorker(path?: any, options: any = {}, startOptions: any = {}) {
 		worker.name = options.name;
 		worker.workerIndex = options.workerIndex;
 		worker.application = options.application; // the isolated application this worker is dedicated to, if any
+		workerMembershipChanges++; // once it carries the name and application a reader filters on
 		if (certify) holdStart(worker, gated, startOptions);
 		else if (options.name === hdbTerms.THREAD_TYPES.HTTP) admitOnReport(worker, startOptions);
 		return worker;
@@ -1802,6 +1808,7 @@ function startWorker(path?: any, options: any = {}, startOptions: any = {}) {
 		// Out of placement now, not at its exit, which a thread blocked in native code may never reach.
 		const index = workers.indexOf(worker);
 		if (index !== -1) workers.splice(index, 1);
+		workerMembershipChanges++;
 		const threadId = worker.threadId;
 		watchForExit(worker, `Worker thread ${threadId} failed to finish starting and has not exited`);
 		try {
@@ -2976,16 +2983,26 @@ function recordResourceReport(worker?: any, message?: any) {
 	worker.resources = message;
 	// we want to record when this happens so we know if it has reported recently
 	worker.resources.updated = Date.now();
+	worker.resources.receivedAtMonotonic = performance.now();
 }
 
 /**
  * Milliseconds since `worker` last turned its event loop over, measured by its 1 s resource report: a
  * loop that has stopped yielding cannot post one. Before the first report, the time since the worker was
  * started; undefined only for a worker object this thread did not start.
+ *
+ * Monotonic (`performance.now()` on this thread), so a wall-clock step in either direction moves no age;
+ * `startedAt` and `resources.updated` stay wall-clock for diagnostics. Stamped when this thread receives the
+ * report, so a stall of this thread longer than the reader's threshold still makes every worker read silent
+ * at once: a reader acting on silence must discard readings taken right after such a lag.
  */
-function sinceLastWorkerReport(worker?: any, now = Date.now()): number | undefined {
-	const since = worker?.resources?.updated ?? worker?.startedAt;
+function sinceLastWorkerReport(worker?: any, now = performance.now()): number | undefined {
+	const since = worker?.resources?.receivedAtMonotonic ?? worker?.startedAtMonotonic;
 	return since > 0 ? now - since : undefined;
+}
+
+function workerMembershipGeneration(): number {
+	return workerMembershipChanges;
 }
 
 function setMonitorListener(listener?: any) {
