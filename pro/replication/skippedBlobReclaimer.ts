@@ -1,6 +1,7 @@
 // Why a skipped record's minted blob is reclaimed by claim count: replication/DESIGN.md, non-obvious behavior 8.
 
-interface TrackedBlob {
+interface TrackedBlob<G> {
+	generation: G;
 	stream: object;
 	streamKey: string;
 	claims: number;
@@ -8,22 +9,22 @@ interface TrackedBlob {
 	settled: boolean;
 }
 
-interface SkippedBlobReclaimer<B extends object> {
-	track(blob: B, stream: object, streamKey: string): void;
+interface SkippedBlobReclaimer<B extends object, G> {
+	track(blob: B, stream: object, streamKey: string, generation: G): void;
 	claim(blob: B): void;
 	release(blob: B): void;
 	settled(blob: B): void;
 	sweep(): void;
 }
 
-export function createSkippedBlobReclaimer<B extends object>(
-	reclaim: (blob: B) => void,
+export function createSkippedBlobReclaimer<B extends object, G>(
+	reclaim: (blob: B, generation: G) => void,
 	onReclaimError: (blob: B, error: unknown) => void,
 	transferRetired: (stream: object, streamKey: string) => boolean
-): SkippedBlobReclaimer<B> {
-	const tracked = new WeakMap<B, TrackedBlob>();
+): SkippedBlobReclaimer<B, G> {
+	const tracked = new WeakMap<B, TrackedBlob<G>>();
 	const awaitingRetirement = new Set<B>();
-	function reclaimIfUnheld(blob: B, state: TrackedBlob) {
+	function reclaimIfUnheld(blob: B, state: TrackedBlob<G>) {
 		if (!state.settled || state.releases < state.claims) {
 			awaitingRetirement.delete(blob);
 			return;
@@ -35,14 +36,14 @@ export function createSkippedBlobReclaimer<B extends object>(
 		awaitingRetirement.delete(blob);
 		tracked.delete(blob);
 		try {
-			reclaim(blob);
+			reclaim(blob, state.generation);
 		} catch (error) {
 			onReclaimError(blob, error);
 		}
 	}
 	return {
-		track(blob, stream, streamKey) {
-			tracked.set(blob, { stream, streamKey, claims: 1, releases: 0, settled: false });
+		track(blob, stream, streamKey, generation) {
+			tracked.set(blob, { generation, stream, streamKey, claims: 1, releases: 0, settled: false });
 		},
 		claim(blob) {
 			const state = tracked.get(blob);

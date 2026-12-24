@@ -287,6 +287,7 @@ import {
 	decodeFromDatabase,
 	decodeWithBlobCallback,
 	collectRetainedFileIds,
+	blobRestoreGeneration,
 	deleteBlob,
 	deleteUncommittedBlob,
 	saveBlob,
@@ -7648,7 +7649,7 @@ export function replicateOverWS(
 	// Blobs whose file was (or is being) repaired IN PLACE (#699): these are files a committed
 	// record already references, so they must never enter a decode-failure/relocation cleanup list.
 	const inPlaceRepairedBlobs = new WeakSet();
-	const skippedBlobReclaimer = createSkippedBlobReclaimer<Blob>(
+	const skippedBlobReclaimer = createSkippedBlobReclaimer<Blob, ReturnType<typeof blobRestoreGeneration>>(
 		deleteUncommittedBlob,
 		(blob, error) =>
 			logger.debug?.(connectionId, 'could not reclaim the blob of a fast-skipped record', getFileId(blob), error),
@@ -14832,7 +14833,12 @@ export function replicateOverWS(
 							})
 						: createBlob(stream, remoteBlob);
 					if (LEADING_DUP_SKIP_ENABLED && originId !== undefined && leadingDupCursorByNode.has(originId))
-						skippedBlobReclaimer.track(localBlob, stream, streamKey);
+						skippedBlobReclaimer.track(
+							localBlob,
+							stream,
+							streamKey,
+							blobRestoreGeneration(tableSubscriptionToReplicator.auditStore?.rootStore)
+						);
 				}
 				// start the save immediately. TODO: If we could add support for blobs to directly pass on a stream to the consumer
 				// we would skip this

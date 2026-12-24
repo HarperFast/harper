@@ -77,7 +77,6 @@ type StorageInfo = {
 	end?: number;
 	saving?: Promise<void>;
 	saved?: boolean; // saving settled successfully; distinguishes durable from still-streaming when fileId is already assigned
-	restoreEpoch?: number;
 	asString?: string;
 	deleteOnFailure?: boolean;
 	// Slices share this state with their source, so condemning either instance invalidates every view
@@ -1973,18 +1972,17 @@ function dispatchReclamationUnlink(filePath: string, pending: PendingReclamation
 
 /**
  * Delete a blob's file without the `storage.blobRetention` wait where possible, else through
- * {@link deleteBlob}'s queue. The caller must have passed the blob to `saveBlob` in this process, and
- * established that no committed record version or retained log entry ever referenced its file.
+ * {@link deleteBlob}'s queue. The caller must have established that no committed record version or
+ * retained log entry ever referenced the file, and pass the {@link blobRestoreGeneration} it read before
+ * saving the blob: a restore since then may own the path, so the file is left to `cleanupOrphans`.
  */
-export function deleteUncommittedBlob(blob: Blob): void {
-	const storageInfo = storageInfoForBlob.get(blob);
+export function deleteUncommittedBlob(blob: Blob, savedAt: { database?: string; epoch: number }): void {
 	const filePath = getFilePathForBlob(blob as any);
-	if (!filePath) return;
-	const store = storageInfo.store;
-	if (blobRootsReplacedSince(store, storageInfo.restoreEpoch)) return;
+	if (!filePath || blobRestoreGenerationChanged(savedAt)) return;
+	const storageInfo = storageInfoForBlob.get(blob);
 	// A failed save can settle with its stub write still pending (a source that is gone, or a PENDING
 	// marker that timed out), and that write would recreate a file unlinked now.
-	if (!storageInfo.saved || pendingReclamation.has(filePath) || isBlobRestoreFenced(store)) {
+	if (!storageInfo.saved || pendingReclamation.has(filePath)) {
 		queueBlobReclamation(blob);
 		return;
 	}
@@ -2002,7 +2000,7 @@ export function deleteUncommittedBlob(blob: Blob): void {
 	const pending: PendingReclamation = {
 		blobs: [new WeakRef(blob)],
 		seenBlobs: new WeakSet<Blob>([blob]),
-		fileInfo: { store, fileId: storageInfo.fileId },
+		fileInfo: { store: storageInfo.store, fileId: storageInfo.fileId },
 		watch: undefined,
 		references: undefined,
 		deadline: now,
@@ -2168,9 +2166,6 @@ const blobRestoreFences = new Map<string, string>();
 // entire restore happen while it awaits an unlink, and then keep deleting on a verdict reached
 // against the generation that restore replaced. Long-running work captures this instead.
 const blobRestoreEpochs = new Map<string, number>();
-// The restore epoch at which a database's blob roots were last replaced, which an aborted restore
-// does not move.
-const blobRootReplacementEpochs = new Map<string, number>();
 const inFlightBlobSaves = new Map<string, Set<Promise<void>>>();
 // Count of blob-root unlinks dispatched per database, with the waiters a fence parks on until that
 // count reaches zero. A counter rather than a set of promises: this sits on the deletion path for
@@ -2239,24 +2234,10 @@ function liftBlobRestoreFences(databaseNames: string[], generationReplaced: bool
 	// reclamations still condemn the files they were queued against. Discarding those would strand
 	// every superseded blob the database had pending at the moment an admission check happened to fail.
 	if (!generationReplaced) return;
-	for (const databaseName of databaseNames)
-		blobRootReplacementEpochs.set(databaseName, blobRestoreEpochs.get(databaseName) ?? 0);
 	// Every queued reclamation for this database belongs to the generation the restore just replaced:
 	// its file paths were condemned against records that no longer exist. Draining them now would
 	// unlink restored bytes at the same paths, so they are dropped rather than resumed.
 	discardReclamationForDatabases(new Set(databaseNames));
-}
-
-function blobRestoreEpoch(store: any): number {
-	if (blobRestoreEpochs.size === 0) return 0;
-	const databaseName = blobSaveDatabaseName(store);
-	return databaseName ? (blobRestoreEpochs.get(databaseName) ?? 0) : 0;
-}
-
-function blobRootsReplacedSince(store: any, savedAtEpoch: number | undefined): boolean {
-	const databaseName = blobSaveDatabaseName(store);
-	if (!databaseName || savedAtEpoch === undefined) return false;
-	return (blobRootReplacementEpochs.get(databaseName) ?? 0) > savedAtEpoch;
 }
 
 function isBlobRestoreFenced(store: any): boolean {
@@ -2350,7 +2331,6 @@ export function saveBlob(blob: FileBackedBlob, deleteOnFailure = false) {
 		if (resolveBlobCompression(blob.type, size)) storageInfo.compress = true;
 	}
 	generateFilePath(storageInfo);
-	storageInfo.restoreEpoch = blobRestoreEpoch(storageInfo.store);
 	if (storageInfo.source) writeBlobWithStream(blob as any, storageInfo.source, storageInfo);
 	else if (storageInfo.contentBuffer) writeBlobWithBuffer(blob as any, storageInfo);
 	else {

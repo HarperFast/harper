@@ -3,23 +3,28 @@ import { createSkippedBlobReclaimer } from '#src/pro/replication/skippedBlobRecl
 
 function setup(reclaim) {
 	const reclaimed = [];
+	const generations = [];
 	const errors = [];
 	const blobsInFlight = new Map();
 	const reclaimer = createSkippedBlobReclaimer(
-		reclaim ?? ((blob) => reclaimed.push(blob)),
+		reclaim ??
+			((blob, generation) => {
+				reclaimed.push(blob);
+				generations.push(generation);
+			}),
 		(blob, error) => errors.push({ blob, error }),
 		(stream, streamKey) => blobsInFlight.get(streamKey) !== stream
 	);
 	let nextKey = 0;
-	function mint({ registered = false } = {}) {
+	function mint({ registered = false, generation } = {}) {
 		const blob = { name: 'minted' };
 		const stream = { blob };
 		const streamKey = 'file:' + nextKey++;
 		if (registered) blobsInFlight.set(streamKey, stream);
-		reclaimer.track(blob, stream, streamKey);
+		reclaimer.track(blob, stream, streamKey, generation);
 		return { blob, stream, retire: () => blobsInFlight.delete(streamKey) };
 	}
-	return { reclaimer, reclaimed, errors, mint };
+	return { reclaimer, reclaimed, generations, errors, mint };
 }
 
 describe('skipped-record blob reclaimer', function () {
@@ -30,6 +35,18 @@ describe('skipped-record blob reclaimer', function () {
 		assert.deepStrictEqual(reclaimed, [], 'must not unlink a file its save is still writing');
 		reclaimer.settled(blob);
 		assert.deepStrictEqual(reclaimed, [blob]);
+	});
+
+	it('hands each blob back with the restore generation read when it was minted', function () {
+		const { reclaimer, reclaimed, generations, mint } = setup();
+		const first = mint({ generation: { epoch: 1 } });
+		const second = mint({ generation: { epoch: 2 } });
+		for (const { blob } of [second, first]) {
+			reclaimer.release(blob);
+			reclaimer.settled(blob);
+		}
+		assert.deepStrictEqual(reclaimed, [second.blob, first.blob]);
+		assert.deepStrictEqual(generations, [{ epoch: 2 }, { epoch: 1 }]);
 	});
 
 	it('reclaims at the skip when the save already settled', function () {
