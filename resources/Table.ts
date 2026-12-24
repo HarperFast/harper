@@ -15831,6 +15831,8 @@ export function makeTable(options): TableResourceClass {
 		if (!transaction.poisonedMidCommit) {
 			if (transaction.timedOut) throw transactionOpenTooLongError();
 			if (transaction.disconnected || (context as any)?.signal?.aborted) throw requestAbortedError();
+			if (databaseCommitsSuspended(tableRootStore, true))
+				throw new DatabaseClosingError(databaseName, !transaction.root && !transaction.snapshotFree);
 		}
 		if (droppingTable) throw new ServerError(`Table ${tableName} is being dropped`, 503);
 		if (transaction.open === TRANSACTION_STATE.CLOSED && transaction.writes?.length === 0)
@@ -15888,7 +15890,7 @@ export function makeTable(options): TableResourceClass {
 			const pending = own.get(stripe) - 1;
 			if (pending > 0) own.set(stripe, pending);
 			else own.delete(stripe);
-			// a commit that kept a newer row logged this write and stored nothing for it
+			// a commit can keep a newer row, or a newer write's value for one of the fields
 			if (stored && write.stagedEntry && !write.stagedEntry.lacksSourceValue) countOut();
 			// an abort can come while the put is on its way
 			else if (accepted === undefined) unstored = true;
@@ -15905,11 +15907,12 @@ export function makeTable(options): TableResourceClass {
 		const own = ownPendingSourceWrites.get(transaction)?.get(stripe) ?? 0;
 		return Atomics.load(pendingSourceWriteCounts(), stripe) > own;
 	}
-	/** Whether an update resequenced behind newer writes lost a field to a different value of theirs. */
+	/** Whether an update resequenced behind newer writes leaves a field with another value than it gave. */
 	function keepsOtherValue(update: any, applied: any, record: any): boolean {
-		for (const name in update)
-			if (!Object.hasOwn(applied, name) && name !== updatedTimeProperty?.name && record?.[name] !== update[name])
-				return true;
+		for (const name in update) {
+			const kept = Object.hasOwn(applied, name) ? applied[name] : record?.[name];
+			if (kept !== update[name] && name !== updatedTimeProperty?.name) return true;
+		}
 		return false;
 	}
 	/** Whether the entry is no longer a base for a write: false leaves the write counted. */

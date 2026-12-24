@@ -11,7 +11,11 @@ const { createBlob } = require('#src/resources/blob');
 const { setMainIsWorker } = require('#src/server/threads/manageThreads');
 const { transaction } = require('#src/resources/transaction');
 const { getIdOfRemoteNode } = require('#src/resources/nodeIdMapping');
-const { replicationConfirmation, setReplicationConfirmationDefaults } = require('#src/resources/DatabaseTransaction');
+const {
+	replicationConfirmation,
+	setReplicationConfirmationDefaults,
+	suspendDatabaseCommits,
+} = require('#src/resources/DatabaseTransaction');
 const { RequestTarget } = require('#src/resources/RequestTarget');
 const { logger } = require('#src/utility/logging/logger');
 const { REPLICATION_APPLY } = require('#src/resources/databaseLiveGuard');
@@ -653,6 +657,24 @@ describe('Incremental writes through a caching table to its source', function ()
 				await assertOrigin(origin, 'kept', {});
 			});
 
+			it('sends nothing to the source once the database stopped taking commits', async function () {
+				seed(origin, 'closing');
+				const answer = gate(origin);
+				const patching = Promise.resolve(Table.patch('closing', { title: 'patched' }));
+				patching.catch(() => {});
+				await waitFor(() => origin.gets === 1);
+				const suspension = suspendDatabaseCommits([Table.primaryStore.rootStore]);
+				try {
+					answer();
+					await assert.rejects(patching, (error) => error.statusCode === 503);
+				} finally {
+					suspension.release();
+				}
+				assert.strictEqual(origin.puts.length, 0);
+				await Table.patch('closing', { title: 'patched' });
+				await assertOrigin(origin, 'closing', { title: 'patched' });
+			});
+
 			it('makes a read wait for the put, so it does not cache what the source held before', async function () {
 				seed(origin, 'raced');
 				const land = gate(origin, origin.putGates);
@@ -1168,6 +1190,16 @@ describe('Incremental writes through a caching table to its source', function ()
 					assert.deepStrictEqual(records.get('partial'), { id: 'partial', title: 'patched', price: 20 });
 					assert.strictEqual(isStub(Table, 'partial'), true);
 					assert.strictEqual((await Table.get('partial')).title, 'patched');
+				});
+
+				it('invalidates a record in which a newer add changed what the write set', async function () {
+					await Table.put('added', { id: 'added', title: 'original', price: 10 });
+					const { version } = Table.primaryStore.getEntry('added');
+					await Table.patch('added', { price: { __op__: 'add', value: 5 } });
+					const newer = Table.primaryStore.getEntry('added').version;
+					await Table.patch('added', { price: 20 }, { timestamp: (version + newer) / 2 });
+					assert.strictEqual(records.get('added').price, 20);
+					assert.strictEqual((await Table.get('added')).price, 20);
 				});
 
 				it('keeps a record that took every field of the write it was resequenced behind', async function () {
