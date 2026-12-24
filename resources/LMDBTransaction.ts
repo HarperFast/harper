@@ -432,7 +432,7 @@ export class LMDBTransaction extends DatabaseTransaction {
 					}
 					// now reset transactions tracking; this transaction be reused and committed again
 					const invalidations = this.clearWrites();
-					if (invalidations) completions.push(...invalidations);
+					if (invalidations) completions.push(Promise.all(invalidations));
 					this.timestamp = 0;
 					while (this.next) this.detachNext();
 					const completed =

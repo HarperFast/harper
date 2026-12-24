@@ -380,7 +380,6 @@ describe('Incremental writes through a caching table to its source', function ()
 				const { primaryStore } = Table;
 				const getEntry = primaryStore.getEntry;
 				let thrown = 0;
-				// a record whose `headers` attribute has a resolver that throws
 				primaryStore.getEntry = function (...args) {
 					const entry = getEntry.apply(this, args);
 					if (!primaryStore.hasLock('unreadable')) return entry;
@@ -1120,7 +1119,11 @@ describe('Incremental writes through a caching table to its source', function ()
 				});
 				function holdInvalidations() {
 					Table.invalidate = (id, context) =>
-						new Promise((resolve) => held.set(id, () => resolve(invalidate.call(Table, id, context))));
+						new Promise((resolve) =>
+							held.set(id, () => {
+								if (held.delete(id)) resolve(invalidate.call(Table, id, context));
+							})
+						);
 				}
 				// the context of a write that is older than the cached records, which its commit then keeps
 				async function outrun(...ids) {
@@ -1138,7 +1141,6 @@ describe('Incremental writes through a caching table to its source', function ()
 					await waitFor(() => held.size === 2);
 					held.get('first')();
 					await waitFor(() => isStub(Table, 'first'));
-					// a later write starts and commits meanwhile
 					await Table.put('unrelated', { id: 'unrelated', title: 'later' });
 					assert.strictEqual(answered, false);
 					assert.strictEqual(isStub(Table, 'second'), false);
@@ -1172,7 +1174,6 @@ describe('Incremental writes through a caching table to its source', function ()
 					stale = true;
 					await Table.put('expired', { id: 'expired', title: 'original', price: 10 }, { expiresAt: Date.now() + 20 });
 					const { version, expiresAt } = Table.primaryStore.getEntry('expired');
-					// models elapsed time: the entry has to pass its own deadline
 					await waitFor(() => expiresAt < Date.now());
 					await Table.patch('expired', { title: 'patched' }, { timestamp: version - 1 });
 					assert.strictEqual(isStub(Table, 'expired'), true);
