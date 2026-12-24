@@ -5,10 +5,10 @@
  * counts as 0 or 1, a string is read as a number and refused when it is not one, and any other value is refused.
  *
  * Two results differ from mathjs, both where mathjs was wrong:
- * - MEDIAN and MAD sort the values. mathjs selected the middle value around a random pivot, and it compared two
- *   values as equal when they were within 1e-12 of each other in proportion, or within 2.2e-16. MAD of the same
- *   values could differ in its last digits from one call to the next, and MEDIAN of values closer together than
- *   2.2e-16 could be a value that was not the middle one.
+ * - MEDIAN and MAD compare values exactly. mathjs selected the middle value around a random pivot, as this does,
+ *   but it compared two values as equal when they were within 1e-12 of each other in proportion, or within
+ *   2.2e-16. MAD of the same values could differ in its last digits from one call to the next, and MEDIAN of values
+ *   closer together than 2.2e-16 could be a value that was not the middle one.
  * - MODE counts a string that is also the name of an Object.prototype member, such as "toString".
  */
 
@@ -49,15 +49,57 @@ function toNumber(value: unknown, name: Aggregate): number {
 	throw unexpectedType(value, name);
 }
 
-function toNumbers(values: unknown[], name: Aggregate): number[] {
-	return flatten(values, name).map((value) => toNumber(value, name));
+/** The values as numbers, in an array this module owns and may reorder. */
+function toNumbers(values: unknown[], name: Aggregate): Float64Array {
+	const flat = flatten(values, name);
+	const numbers = new Float64Array(flat.length);
+	for (let i = 0; i < flat.length; i++) numbers[i] = toNumber(flat[i], name);
+	return numbers;
 }
 
-function medianOf(numbers: number[]): number {
-	if (numbers.some(Number.isNaN)) return NaN;
-	const sorted = numbers.slice().sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
-	const middle = sorted.length >> 1;
-	return sorted.length % 2 === 0 ? (sorted[middle - 1] + sorted[middle]) / 2 : sorted[middle];
+/**
+ * Reorders the numbers so that the one of rank k, counted from 0 in ascending order, is at index k, with nothing
+ * greater before it and nothing smaller after it. The numbers must not include NaN.
+ *
+ * Each pass splits the range in three around a pivot taken at random: smaller, equal and greater. The time is linear
+ * in expectation whatever the order of the values, and repeated values end a pass early. The result does not depend
+ * on the pivots, because the comparisons are exact.
+ */
+function selectRank(numbers: Float64Array, k: number): void {
+	let low = 0;
+	let high = numbers.length - 1;
+	while (low < high) {
+		const pivot = numbers[low + Math.floor(Math.random() * (high - low + 1))];
+		let smaller = low;
+		let greater = high;
+		let i = low;
+		while (i <= greater) {
+			const number = numbers[i];
+			if (number < pivot) {
+				numbers[i++] = numbers[smaller];
+				numbers[smaller++] = number;
+			} else if (number > pivot) {
+				numbers[i] = numbers[greater];
+				numbers[greater--] = number;
+			} else i++;
+		}
+		if (k < smaller) high = smaller - 1;
+		else if (k > greater) low = greater + 1;
+		else return;
+	}
+}
+
+/** The median. Reorders the numbers. */
+function medianOf(numbers: Float64Array): number {
+	const length = numbers.length;
+	for (let i = 0; i < length; i++) if (Number.isNaN(numbers[i])) return NaN;
+	const middle = length >> 1;
+	selectRank(numbers, middle);
+	if (length % 2 === 1) return numbers[middle];
+	// the rank below the middle is the greatest of the numbers selectRank left before it
+	let below = numbers[0];
+	for (let i = 1; i < middle; i++) if (numbers[i] > below) below = numbers[i];
+	return (below + numbers[middle]) / 2;
 }
 
 export function mean(values: unknown[]): number {
@@ -75,7 +117,8 @@ export function median(values: unknown[]): number {
 export function mad(values: unknown[]): number {
 	const numbers = toNumbers(values, 'mad');
 	const middle = medianOf(numbers);
-	return medianOf(numbers.map((number) => Math.abs(number - middle)));
+	for (let i = 0; i < numbers.length; i++) numbers[i] = Math.abs(numbers[i] - middle);
+	return medianOf(numbers);
 }
 
 /** The product. A single value is returned as it is, except that a string is read as a number. */
