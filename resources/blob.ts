@@ -1611,7 +1611,8 @@ export function getBlobHoldStateForTesting(store: any, fileId: string) {
  * thread that does the unlinking.
  *
  * Returns null when the file is already being reclaimed — the bytes may be gone, and no hold can
- * bring them back.
+ * bring them back. An unlink that took no claim (past the age cap, or `deleteUncommittedBlob`) is not
+ * seen here, and its file goes despite the hold.
  */
 export function holdBlobFile(blob: Blob): (() => void) | null {
 	const storageInfo = storageInfoForBlob.get(blob);
@@ -1946,8 +1947,7 @@ function dispatchReclamationUnlink(filePath: string, pending: PendingReclamation
 	// Keep the entry until the unlink lands so a concurrent re-reference can tell that the file is
 	// already going away instead of silently adopting a doomed path.
 	pending.unlinking = true;
-	// Once reclamation has claimed this file, a later write must not preserve its soon-to-be-deleted
-	// fileId. The retention window above still permits legitimate re-references before this point.
+	// Once the unlink is decided, a later write must not preserve the soon-to-be-deleted fileId.
 	for (const blobRef of pending.blobs) {
 		const blob = blobRef.deref();
 		if (!blob) continue;
@@ -1957,7 +1957,7 @@ function dispatchReclamationUnlink(filePath: string, pending: PendingReclamation
 	const unlinkDone = beginBlobUnlink(blobSaveDatabaseName(storageInfo?.store));
 	unlink(filePath, (error) => {
 		unlinkDone();
-		// An unclaimed age-cap unlink can be overtaken by a new entry for the same path.
+		// An unclaimed unlink can be overtaken by a new entry for the same path.
 		if (pendingReclamation.get(filePath) === pending) pendingReclamation.delete(filePath);
 		endReclamationWatch(pending);
 		if (pendingReclamation.size === 0) queueTailDeadline = 0;
@@ -2248,6 +2248,7 @@ function liftBlobRestoreFences(databaseNames: string[], generationReplaced: bool
 }
 
 function blobRestoreEpoch(store: any): number {
+	if (blobRestoreEpochs.size === 0) return 0;
 	const databaseName = blobSaveDatabaseName(store);
 	return databaseName ? (blobRestoreEpochs.get(databaseName) ?? 0) : 0;
 }
