@@ -118,7 +118,7 @@ The commit encodes the shared record after the fill resolves, so **copy a resolv
 
 ## getFromSource() waiters share a fill that stored nothing
 
-Same-thread waiters reuse only a committed, kept, plain-data fill (`isSharableRecord`); a source's `noCacheStore` never shares, a request's only with `noCacheStore` waiters; a thrown 404/410 is shared as the one error (`isNotFoundFailure`); other failures and other threads never share (`sourceFillCoalescing.test.js`).
+Same-thread waiters reuse only a committed, kept, plain-data fill (`isSharableRecord`); a source's `noCacheStore` never shares, a request's only with `noCacheStore` waiters. A source's native Errors share (`staleOnError` per waiter), except under source or preset `noCacheStore`, an aborted request chain (`isRequestAborted`), or a rethrown unshared error (`unsharedFailures`); a timeout's 504 always does; other threads never share (`sourceFillCoalescing.test.js`). `cleanup` sets terminal `unavailableResource` on drop/unload (waiters 404, unwarned).
 
 ## getFromSource() keeps source versions separate from fill ordering
 
@@ -126,7 +126,7 @@ Same-thread waiters reuse only a committed, kept, plain-data fill (`isSharableRe
 
 ## getFromSource() record locks outlive neither their handle nor a close
 
-Closing the owning handle releases the fill's lock (`releaseRecordLock` ignores closed stores); otherwise `releaseFill` frees it once, at commit or `LOCK_TIMEOUT`. Waiters never unlock; they recheck on timeout, as a close notifies no other thread (`cacheFillClose.test.js`, `sourceFillLockTenure.test.js`).
+Closing the handle frees the lock (`releaseRecordLock` ignores closed stores); else `releaseFill` does, at commit or `timeout` (`LOCK_TIMEOUT` if 0). By clock, a fill unpublished at its deadline publishes a 504 before release, even after resolving, and nothing later (`expireFill`, `sourceFillTimeout.test.js`). Cross-thread waits cap at `timeout` (`waitingSince`); a fill then led or joined keeps a full one (`parkedAt`). Waiters never unlock; they recheck (`cacheFillClose.test.js`, `sourceFillLockTenure.test.js`).
 
 ## Blob orphan cleanup: pre-saved files outlive cancelled commits
 
