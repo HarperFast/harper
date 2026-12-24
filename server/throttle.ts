@@ -1,5 +1,6 @@
 import { logger } from '../utility/logging/logger.ts';
 import { Session, url as inspectorURL } from 'node:inspector';
+import { AsyncResource } from 'node:async_hooks';
 const MAX_EVENT_DELAY_TIME = 3000;
 const DEFAULT_MAX_QUEUE_TIME = 20_000; // 20 seconds
 let lastWarning = 0;
@@ -39,14 +40,15 @@ export function throttle(
 			return new Promise((resolve, reject) => {
 				queuedCalls.push({
 					args,
-					fn() {
+					// in its caller's async context, not that of the call whose turn runs it
+					fn: AsyncResource.bind(() => {
 						try {
 							const result = fn(...args);
 							resolve(result);
 						} catch (e) {
 							reject(e);
 						}
-					},
+					}),
 				});
 			});
 		}
