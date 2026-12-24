@@ -106,6 +106,26 @@ export function checkASTPermissions(jsonMessage: any, parsedSqlObject: any, apiO
 	return null;
 }
 
+function statementVariant(statement: unknown, trimmedSql: string): string {
+	// EXPLAIN wraps a Select/Insert/Update/Delete AST node; keep it out of the executable variants so
+	// legacy/auto cannot execute an EXPLAIN DELETE/UPDATE/INSERT as a real statement.
+	if (statement && (statement as { explain?: boolean }).explain) return 'explain';
+	if (statement instanceof sqlAst.Select) {
+		// `VALUE OF SELECT` and its siblings return a scalar or object, not rows: keep their first-word variant
+		// (`value`...), which export admission and evaluation refuse, rather than admitting them as a `select`.
+		const firstWord = (
+			trimmedSql.replace(/^(?:\s+|--[^\r\n]*|\/\*[\s\S]*?\*\/|\()+/, '').match(/^[A-Za-z_]+/)?.[0] ?? ''
+		).toLowerCase();
+		if ((statement as { modifier?: string }).modifier && firstWord !== terms.VALID_SQL_OPS_ENUM.SELECT)
+			return firstWord;
+		return terms.VALID_SQL_OPS_ENUM.SELECT;
+	}
+	if (statement instanceof sqlAst.Insert) return terms.VALID_SQL_OPS_ENUM.INSERT;
+	if (statement instanceof sqlAst.Update) return terms.VALID_SQL_OPS_ENUM.UPDATE;
+	if (statement instanceof sqlAst.Delete) return terms.VALID_SQL_OPS_ENUM.DELETE;
+	return trimmedSql.split(/\s+/)[0].toLowerCase();
+}
+
 export function convertSQLToAST(sql: string) {
 	let astResponse = new ParsedSQLObject();
 	if (!sql) {
@@ -118,7 +138,7 @@ export function convertSQLToAST(sql: string) {
 	try {
 		let trimmedSql = sql.trim();
 		let ast = parse(trimmedSql);
-		let variant = trimmedSql.split(' ')[0].toLowerCase();
+		let variant = statementVariant(ast.statements[0], trimmedSql);
 		astResponse.ast = ast;
 		astResponse.variant = variant;
 	} catch (e) {

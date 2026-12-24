@@ -729,7 +729,7 @@ class SQLSearch {
 				if (isHash) {
 					try {
 						searchObject.hash_values = Array.from(this.exact_search_values[objectPath].values);
-						const attributeValues = await harperBridge.getDataByHash(searchObject);
+						const attributeValues = await harperBridge.getDataByHash(searchObject, true);
 
 						for (const hashVal of searchObject.hash_values) {
 							const pause = this.budget.pause();
@@ -1265,7 +1265,7 @@ class SQLSearch {
 					hdb_user: this.hdb_user,
 				};
 
-				const searchResult = await harperBridge.getDataByHash(searchObject);
+				const searchResult = await harperBridge.getDataByHash(searchObject, true);
 				const tableColsLength = table.columns.length;
 				const relationshipColumns = this.data[schemaTable].__relationshipColumns;
 				const asData = relationshipColumns && table.columns.map((column) => relationshipColumns.has(column));
@@ -1275,8 +1275,7 @@ class SQLSearch {
 					if (pause) await pause;
 					const theId = mergedHashKeys[i];
 					const theRow = searchResult.get(theId);
-					// get() hides a row that expired after the first pass's scan read it, and a row can be deleted between
-					// passes. It can be dropped only while the page is not cut yet: nothing refills a cut page.
+					// nothing refills a cut page
 					if (theRow == null) {
 						if (limitsFirstPass) throw new ServerError('A row on the first pass page was removed before it was read');
 						delete this.data[schemaTable].__mergedData[theId];
