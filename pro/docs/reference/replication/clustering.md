@@ -244,6 +244,23 @@ A socket that has failed at least once also carries `lastConnectionError`: the `
 
 A peer can refuse a connection as a matter of policy rather than because of a fault: it has no `hdb_nodes` entry for this node, it does not trust this node's certificate, the name it announces is not the one this node has for it, or one of its routes denies the subscription. A rejection (a close with code 1008 and one of those reasons, or a certificate this node itself refuses) is retried on the usual 500 ms to 30 s schedule for its first 30 seconds, since a peer that has not registered this node yet rejects it the same way while the registration lands. From v5.5.0 a rejection that persists past that is retried on its own schedule, 30 seconds doubling to 10 minutes, and each of those attempts logs the peer's refusal and sets a [`get_status`](../operations-api/operations.md#set_status--get_status--clear_status) entry `replication.connection.<peer>/<database>` at level `error`, with the number of rejected attempts, the peer's reason and the next retry. The entry resolves once the peer serves the subscription again (data arrives, or a session stays open for 60 seconds) or this node is told to stop subscribing, and expires on its own if this node stops retrying. After an operator fixes the cause, the link recovers on its next attempt, so up to 10 minutes later. `lastConnectionError.reason` shows the same reason per socket, and a peer that refuses a certificate during the TLS handshake (an untrusted issuer, or a certificate outside its validity dates) now says so (`certificate not accepted (…)`) instead of answering `Unauthorized`. A certificate refused by revocation or OCSP/CRL verification is still answered `Unauthorized`, which is classified and paced the same way.
 
+### Skipped Records
+
+<VersionBadge version="v5.5.0" />
+
+A `database_sockets` entry has a `skippedRecords` object once this node has skipped records it sends that peer on that database, counted by reason. The field is absent while nothing has been skipped. The sending node reports it, so run `cluster_status` on the node the data comes from. A skipped record still advances the peer's resume point the same way a sent one does, which is why the peer's `lastReceivedRemoteTime` stays current. If the peer is current but missing data while the sender's counts grow, the sender is skipping records for it:
+
+| Reason                | Records skipped                                                                                                       |
+| --------------------- | --------------------------------------------------------------------------------------------------------------------- |
+| `local-only`          | Records that stay on this node by design                                                                              |
+| `capability`          | Control entries the peer has not said it supports                                                                     |
+| `table`               | Records of a table that does not replicate, or that the peer's subscription does not include                          |
+| `origin`              | Records that originated on another node the peer receives directly, or that fall outside its subscription's range     |
+| `residency`           | Records of a sharded table that the peer does not hold                                                                |
+| `uncovered-own-write` | Writes made on this node that the peer's subscription does not cover. This node also logs a warning; check node names |
+
+Counts reset when the node restarts or the peer is removed from the cluster.
+
 ### Stuck Copies
 
 <VersionBadge version="v5.3.6" />
