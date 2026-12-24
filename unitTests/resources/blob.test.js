@@ -1,7 +1,7 @@
 require('../testUtils');
 const assert = require('assert');
 const { setupTestDBPath } = require('../testUtils');
-const { table, getDatabases } = require('#src/resources/databases');
+const { table, getDatabases, dropDatabase } = require('#src/resources/databases');
 const { removeEntry } = require('#src/resources/RecordEncoder');
 const { Readable, PassThrough } = require('node:stream');
 const { EventEmitter } = require('node:events');
@@ -15,6 +15,7 @@ const {
 	getFilePathForBlob,
 	deleteBlob,
 	deleteBlobAndWait,
+	deleteUncommittedBlob,
 	captureBlobReclamation,
 	setDeletionDelay,
 	holdBlobFile,
@@ -43,9 +44,11 @@ const {
 	blobRestoreGeneration,
 	blobRestoreGenerationChanged,
 	getRootBlobPathsForDB,
+	databasePaths,
 } = require('#src/resources/blob');
 const {
 	existsSync,
+	mkdirSync,
 	unlinkSync,
 	openSync,
 	writeSync,
@@ -2145,6 +2148,184 @@ describe('Blob test', () => {
 			resumeBlobSavesForRestore('restore-orphan-cleanup');
 			for (const path of paths) if (existsSync(path)) unlinkSync(path);
 		}
+	});
+
+	describe('deleteUncommittedBlob', () => {
+		const savedStreamBlob = async (fill, store = BlobTest.primaryStore.rootStore) => {
+			const generation = blobRestoreGeneration(store);
+			const blob = createBlob(Readable.from([Buffer.alloc(20000, fill)]));
+			await decodeFromDatabase(() => saveBlob(blob).saving, store);
+			return { blob, store, generation, path: getFilePathForBlob(blob) };
+		};
+		const failedStreamBlob = async (store = BlobTest.primaryStore.rootStore) => {
+			const generation = blobRestoreGeneration(store);
+			const source = new PassThrough();
+			const blob = createBlob(source);
+			const saving = decodeFromDatabase(() => saveBlob(blob).saving, store);
+			source.write(Buffer.alloc(20000, 'f'));
+			source.destroy(new Error('source dropped'));
+			await assert.rejects(saving, /source dropped/);
+			const path = getFilePathForBlob(blob);
+			await waitFor(() => existsSync(path) && statSync(path).size > 0, { message: 'the failed save writes its stub' });
+			return { blob, store, generation, path };
+		};
+		const isQueued = ({ blob, store }) => getBlobHoldStateForTesting(store, getFileId(blob)).pendingReclamation;
+		afterEach(() => setDeletionDelay(500));
+
+		it('unlinks a completed save without waiting out the retention window', async () => {
+			setDeletionDelay(3000);
+			const uncommitted = await savedStreamBlob('u');
+			const superseded = await savedStreamBlob('s');
+			deleteBlob(superseded.blob);
+			deleteUncommittedBlob(uncommitted.blob, uncommitted.generation);
+			await waitFor(() => !existsSync(uncommitted.path), {
+				timeout: 1500,
+				message: 'a never-committed blob file must not wait for storage.blobRetention',
+			});
+			assert(existsSync(superseded.path), 'deleteBlob still retains its file for the window');
+			await assert.rejects(async () => BlobTest.put({ id: 320, blob: uncommitted.blob }), /discarded/);
+			await deleteBlobAndWait(superseded.blob);
+		});
+
+		it('leaves a failed save to the retention queue', async () => {
+			setDeletionDelay(1000);
+			const failed = await failedStreamBlob();
+			deleteUncommittedBlob(failed.blob, failed.generation);
+			const state = getBlobHoldStateForTesting(failed.store, getFileId(failed.blob));
+			assert.strictEqual(state.pendingReclamation, true);
+			assert.strictEqual(Atomics.load(state.table, state.slot), 0, 'queued, not claimed for an unlink');
+			await delay(200);
+			assert(existsSync(failed.path), 'a failed save waits out the retention window');
+			await waitFor(() => !existsSync(failed.path), { timeout: 8000, message: 'reclaimed after the window' });
+		});
+
+		it('unlinks whatever other files do with the hold slot it shares, and leaves the slot as it was', async () => {
+			for (const slotValue of [0, 1, -1 << 20]) {
+				const uncommitted = await savedStreamBlob('h');
+				const { table, slot } = getBlobHoldStateForTesting(uncommitted.store, getFileId(uncommitted.blob));
+				Atomics.store(table, slot, slotValue);
+				try {
+					deleteUncommittedBlob(uncommitted.blob, uncommitted.generation);
+					assert.strictEqual(
+						Atomics.load(table, slot),
+						slotValue,
+						'a write in this slot must not be refused meanwhile'
+					);
+					await waitFor(() => !isQueued(uncommitted) && !existsSync(uncommitted.path));
+					assert.strictEqual(Atomics.load(table, slot), slotValue);
+				} finally {
+					Atomics.store(table, slot, 0);
+				}
+			}
+		});
+
+		it('leaves a path alone while a restore fences its database and after any restore', async () => {
+			setDeletionDelay(0);
+			for (const generationReplaced of [true, false]) {
+				const fenced = await savedStreamBlob('r');
+				const stale = await savedStreamBlob('t');
+				try {
+					await blockBlobSavesForRestore(fenced.store.databaseName, 'restore-uncommitted');
+					deleteUncommittedBlob(fenced.blob, fenced.generation);
+					assert.strictEqual(isQueued(fenced), false);
+				} finally {
+					resumeBlobSavesForRestore('restore-uncommitted', generationReplaced);
+				}
+				deleteUncommittedBlob(stale.blob, stale.generation);
+				assert.strictEqual(isQueued(stale), false);
+				await delay(50);
+				assert(existsSync(fenced.path) && existsSync(stale.path), 'the restored data may own both paths');
+				unlinkSync(fenced.path);
+				unlinkSync(stale.path);
+			}
+		});
+
+		it('leaves restored bytes alone when a later restore took the fence first and then aborted', async () => {
+			setDeletionDelay(300);
+			const saved = await savedStreamBlob('a');
+			const failed = await failedStreamBlob();
+			deleteUncommittedBlob(failed.blob, failed.generation);
+			const alreadyQueued = await savedStreamBlob('q');
+			deleteBlob(alreadyQueued.blob);
+			deleteUncommittedBlob(alreadyQueued.blob, alreadyQueued.generation);
+			const queuedOnly = await savedStreamBlob('l');
+			deleteBlob(queuedOnly.blob);
+			assert(isQueued(failed) && isQueued(alreadyQueued) && isQueued(queuedOnly));
+			const rewritten = [saved, failed, alreadyQueued, queuedOnly];
+			const { databaseName } = saved.store;
+			await blockBlobSavesForRestore(databaseName, 'restore-first');
+			for (const { path } of rewritten) writeFileSync(path, 'restored bytes');
+			await blockBlobSavesForRestore(databaseName, 'restore-second');
+			resumeBlobSavesForRestore('restore-first');
+			resumeBlobSavesForRestore('restore-second', false);
+			for (const { blob, generation } of [saved, queuedOnly]) deleteUncommittedBlob(blob, generation);
+			assert.strictEqual(isQueued(saved), false);
+			await waitFor(() => !rewritten.some(isQueued));
+			await delay(400);
+			for (const { path } of rewritten) {
+				assert.strictEqual(readFileSync(path, 'utf8'), 'restored bytes');
+				unlinkSync(path);
+			}
+		});
+
+		it('does not queue a failed save whose path a restore has since rewritten', async () => {
+			setDeletionDelay(0);
+			const failed = await failedStreamBlob();
+			await blockBlobSavesForRestore(failed.store.databaseName, 'restore-failed-save');
+			writeFileSync(failed.path, 'restored bytes');
+			resumeBlobSavesForRestore('restore-failed-save');
+			deleteUncommittedBlob(failed.blob, failed.generation);
+			assert.strictEqual(isQueued(failed), false);
+			await delay(50);
+			assert.strictEqual(readFileSync(failed.path, 'utf8'), 'restored bytes');
+			unlinkSync(failed.path);
+		});
+
+		const declareRoot = (database) =>
+			table({
+				table: 'DroppedBlob',
+				database,
+				attributes: [
+					{ name: 'id', isPrimaryKey: true },
+					{ name: 'blob', type: 'Blob' },
+				],
+			}).primaryStore.rootStore;
+
+		it('unlinks at once a file whose path a dropped database still has queued', async () => {
+			const retention = 5000;
+			setDeletionDelay(retention);
+			const old = await savedStreamBlob('o', declareRoot('uncommittedblobreuse'));
+			const queuedAt = Date.now();
+			deleteBlob(old.blob);
+			await dropDatabase('uncommittedblobreuse');
+			const fresh = await savedStreamBlob('n', declareRoot('uncommittedblobreuse'));
+			assert.strictEqual(fresh.path, old.path, 'the recreated database reuses the file id');
+			assert(Date.now() - queuedAt < retention, 'the old entry must not have come due');
+			deleteUncommittedBlob(fresh.blob, fresh.generation);
+			await waitFor(() => !existsSync(fresh.path), { timeout: 1500 });
+		});
+
+		it('leaves the files of a recreated database alone', async () => {
+			setDeletionDelay(300);
+			const store = declareRoot('uncommittedblobdrop');
+			const saved = await savedStreamBlob('a', store);
+			const failed = await failedStreamBlob(store);
+			deleteUncommittedBlob(failed.blob, failed.generation);
+			const failedState = getBlobHoldStateForTesting(store, getFileId(failed.blob));
+			assert.strictEqual(failedState.pendingReclamation, true);
+			await dropDatabase('uncommittedblobdrop');
+			assert(!existsSync(saved.path) && !existsSync(failed.path), 'the drop removes the blob roots');
+			declareRoot('uncommittedblobdrop');
+			for (const { path } of [saved, failed]) {
+				mkdirSync(dirname(path), { recursive: true });
+				writeFileSync(path, 'recreated bytes');
+			}
+			deleteUncommittedBlob(saved.blob, saved.generation);
+			await waitFor(() => !failedState.pendingReclamation);
+			await delay(100);
+			for (const { path } of [saved, failed]) assert.strictEqual(readFileSync(path, 'utf8'), 'recreated bytes');
+			assert(!databasePaths.has(store), 'a closed store must not be kept for the life of the process');
+		});
 	});
 
 	it('blocks new blob saves during restore and drains saves that already started', async () => {

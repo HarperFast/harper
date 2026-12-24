@@ -135,6 +135,7 @@ Closing the owning handle releases the fill's lock (`releaseRecordLock` ignores 
 - A deleted file tombstones its `Blob`, so `saveBlob` throws (#2062). `cleanupOrphans` scans every retained audit value: history owns its files.
 - `evict()` unlinks only from its own commit (`evictionBlobs.test.js`); an unavailable source blob never aborts a replicated apply (`blob.test.js`).
 - Only an encode of the same file cancels its reclaim, replica captures too: `watchBlobFile` publishes count, then cell (`blobReclamationCrossWorker.test.js`).
+- `deleteUncommittedBlob` skips `storage.blobRetention`: only for a file nothing ever committed or logged (`blob.test.js`).
 
 ## Blob compression: policy at `saveBlob`, completeness from the writer lock
 

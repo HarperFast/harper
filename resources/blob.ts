@@ -1266,8 +1266,14 @@ interface PendingReclamation {
 	deadline: number;
 	enqueuedAt: number;
 	supersededAt: number;
+	// Only for a file nothing ever committed: the `blobRestoreGeneration` its path was minted under
+	savedAt?: BlobRestoreGeneration;
 	unlinking?: boolean;
 	waiters?: Array<{ resolve: () => void; reject: (error: Error) => void }>;
+}
+interface BlobRestoreGeneration {
+	database?: string;
+	epoch: number;
 }
 // Keyed by file path, which is unique per store — a fileId is a per-store counter, so two databases
 // can hold the same one.
@@ -1610,7 +1616,8 @@ export function getBlobHoldStateForTesting(store: any, fileId: string) {
  * thread that does the unlinking.
  *
  * Returns null when the file is already being reclaimed — the bytes may be gone, and no hold can
- * bring them back.
+ * bring them back. An unlink that took no claim (past the age cap, or `deleteUncommittedBlob`) is not
+ * seen here, and its file goes despite the hold.
  */
 export function holdBlobFile(blob: Blob): (() => void) | null {
 	const storageInfo = storageInfoForBlob.get(blob);
@@ -1868,6 +1875,10 @@ function runReclamation(): void {
 	let earliest = Infinity;
 	for (const [filePath, pending] of pendingReclamation) {
 		if (pending.unlinking) continue;
+		if (pending.savedAt && !ownsUncommittedPath(pending.fileInfo.store, pending.savedAt)) {
+			dropReclamation(filePath, pending);
+			continue;
+		}
 		// Unlinking during a restore would delete bytes it just wrote at this path.
 		if (isBlobRestoreFenced(pending.fileInfo?.store)) continue;
 		if (pending.deadline > now) {
@@ -1935,34 +1946,84 @@ function runReclamation(): void {
 					`still held, but has reached the blob retention age cap`
 			);
 		}
-		// Keep the entry until the unlink lands so a concurrent re-reference can tell that the file is
-		// already going away instead of silently adopting a doomed path.
-		pending.unlinking = true;
-		// Once reclamation has claimed this file, a later write must not preserve its soon-to-be-deleted
-		// fileId. The retention window above still permits legitimate re-references before this point.
-		for (const blobRef of pending.blobs) {
-			const blob = blobRef.deref();
-			if (!blob) continue;
-			const instanceStorageInfo = storageInfoForBlob.get(blob);
-			if (instanceStorageInfo) discardStorage(instanceStorageInfo);
-		}
-		const unlinkDone = beginBlobUnlink(blobSaveDatabaseName(storageInfo?.store));
-		unlink(filePath, (error) => {
-			unlinkDone();
-			// An unclaimed age-cap unlink can be overtaken by a new entry for the same path.
-			if (pendingReclamation.get(filePath) === pending) pendingReclamation.delete(filePath);
-			endReclamationWatch(pending);
-			if (pendingReclamation.size === 0) queueTailDeadline = 0;
-			// Hand the slot back: it is shared by hash, so leaving it claimed would make every later
-			// hold on a colliding fileId report the file as already reclaimed.
-			releaseReclaimClaim(storageInfo);
-			if (error && (error as NodeJS.ErrnoException).code !== 'ENOENT') {
-				logger.debug?.('Error trying to remove blob file', error);
-				settleReclamationWaiters(pending, error);
-			} else settleReclamationWaiters(pending);
-		});
+		dispatchReclamationUnlink(filePath, pending, !expired);
 	}
 	if (earliest !== Infinity) scheduleReclamation(earliest);
+}
+
+function dispatchReclamationUnlink(filePath: string, pending: PendingReclamation, claimed: boolean): void {
+	const storageInfo = pending.fileInfo;
+	// Keep the entry until the unlink lands so a concurrent re-reference can tell that the file is
+	// already going away instead of silently adopting a doomed path.
+	pending.unlinking = true;
+	// Once the unlink is decided, a later write must not preserve the soon-to-be-deleted fileId.
+	for (const blobRef of pending.blobs) {
+		const blob = blobRef.deref();
+		if (!blob) continue;
+		const instanceStorageInfo = storageInfoForBlob.get(blob);
+		if (instanceStorageInfo) discardStorage(instanceStorageInfo);
+	}
+	const unlinkDone = beginBlobUnlink(blobSaveDatabaseName(storageInfo?.store));
+	unlink(filePath, (error) => {
+		unlinkDone();
+		// An unclaimed unlink can be overtaken by a new entry for the same path.
+		if (pendingReclamation.get(filePath) === pending) pendingReclamation.delete(filePath);
+		endReclamationWatch(pending);
+		if (pendingReclamation.size === 0) queueTailDeadline = 0;
+		// Hand the slot back: it is shared by hash, so leaving it claimed would make every later
+		// hold on a colliding fileId report the file as already reclaimed.
+		if (claimed) releaseReclaimClaim(storageInfo);
+		if (error && (error as NodeJS.ErrnoException).code !== 'ENOENT') {
+			logger.debug?.('Error trying to remove blob file', error);
+			settleReclamationWaiters(pending, error);
+		} else settleReclamationWaiters(pending);
+	});
+}
+
+/** False once a restore, or a drop and recreate, may have given a never-committed file's path to other data. */
+function ownsUncommittedPath(store: any, savedAt: BlobRestoreGeneration): boolean {
+	return store?.status !== 'closed' && !blobRestoreGenerationChanged(savedAt);
+}
+
+/**
+ * Delete the file of a blob that no committed record version or retained log entry ever referenced, and
+ * that no reader holds. A completed save skips the `storage.blobRetention` wait. `savedAt` is the
+ * {@link blobRestoreGeneration} read before the save; a file whose database was restored or closed since
+ * is left to `cleanupOrphans`.
+ */
+export function deleteUncommittedBlob(blob: Blob, savedAt: BlobRestoreGeneration): void {
+	const filePath = getFilePathForBlob(blob as any);
+	if (!filePath) return;
+	const storageInfo = storageInfoForBlob.get(blob);
+	const queued = pendingReclamation.get(filePath);
+	if (queued?.fileInfo.store === storageInfo.store) {
+		queued.savedAt = savedAt;
+		return;
+	}
+	if (!ownsUncommittedPath(storageInfo.store, savedAt)) return;
+	// Left by a dropped database whose path this file reuses.
+	if (queued) dropReclamation(filePath, queued);
+	// A failed save can settle with its stub write still pending (a source that is gone, or a PENDING
+	// marker that timed out), and that write would recreate a file unlinked now.
+	if (!storageInfo.saved) {
+		queueBlobReclamation(blob);
+		pendingReclamation.get(filePath)!.savedAt = savedAt;
+		return;
+	}
+	// The hold slot is neither read nor claimed: only another file with the same hash can be using it.
+	const now = Date.now();
+	const pending: PendingReclamation = {
+		blobs: [new WeakRef(blob)],
+		seenBlobs: new WeakSet<Blob>([blob]),
+		fileInfo: { store: storageInfo.store, fileId: storageInfo.fileId },
+		watch: undefined,
+		references: undefined,
+		deadline: now,
+		enqueuedAt: now,
+		supersededAt: now,
+	};
+	pendingReclamation.set(filePath, pending);
+	dispatchReclamationUnlink(filePath, pending, false);
 }
 
 /**
@@ -2203,7 +2264,7 @@ function isBlobRestoreFenced(store: any): boolean {
  * A token for work that outlives a single check -- an orphan sweep, say -- so it can tell whether any
  * restore has touched this database since it started, not merely whether one is running right now.
  */
-export function blobRestoreGeneration(store: any): { database?: string; epoch: number; fenced: boolean } {
+export function blobRestoreGeneration(store: any): BlobRestoreGeneration & { fenced: boolean } {
 	const database = blobSaveDatabaseName(store);
 	return {
 		database,
@@ -2213,7 +2274,7 @@ export function blobRestoreGeneration(store: any): { database?: string; epoch: n
 }
 
 /** True once a restore has fenced this database since `since` was taken, or is fencing it now. */
-export function blobRestoreGenerationChanged(since: { database?: string; epoch: number }): boolean {
+export function blobRestoreGenerationChanged(since: BlobRestoreGeneration): boolean {
 	if (!since.database) return false;
 	if (blobRestoreFences.has(since.database)) return true;
 	return (blobRestoreEpochs.get(since.database) ?? 0) !== since.epoch;
@@ -3072,7 +3133,8 @@ export function getRootBlobPathsForDB(store: RootDatabase) {
 			return [];
 		}
 		paths = getBlobPathsForDatabaseName((store as any).databaseName);
-		databasePaths.set(store, paths);
+		// A closed store was removed when it closed, and nothing would remove it again.
+		if ((store as any).status !== 'closed') databasePaths.set(store, paths);
 	}
 	return paths;
 }
