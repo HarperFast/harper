@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798096703897,
+  "lastUpdate": 1798100674734,
   "repoUrl": "https://github.com/HarperFast/harper",
   "entries": {
     "YCSB Throughput (single-node)": [
@@ -45643,6 +45643,58 @@ window.BENCHMARK_DATA = {
           {
             "name": "workload E — Short ranges (95% scan / 5% insert)",
             "value": 3945.26,
+            "unit": "ops/sec"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Kris Zyp",
+            "username": "kriszyp",
+            "email": "kriszyp@gmail.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "423f692b1eadca780f8b141bcc66a28dbbadb5a3",
+          "message": "Stop a write that references one blob file from cancelling another replaced file's removal (#5367)\n\n* Reclaim a replaced blob file even when a write references another file in its hold-table slot\n\nA record encode signalled \"this file is referenced again\" by bumping a counter\nshared by every file in one of 4096 hash slots. A pending reclamation whose slot\ncounter moved was dropped and never retried, so a write that referenced any\nother file in the slot inside the retention window left the replaced file on\ndisk until a manual cleanup_orphan_blobs. The replica release path had the same\nfault between capture and release.\n\nThe reclaimer now publishes the file's id in a shared watch registry, and an\nencoder marks only cells that hold its own file's id. The hold table's second\nword counts the watches in a slot and only gates that lookup.\n\nFixes #5309\n\nDispatch-Task: harper-5309-blob-hold-slot-collision\nCo-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>\n\n* Keep a capture's reference count across its hand-off to the queue, and tighten the watch registry\n\nA release compared its count and then queued, and the queue read the shared cell\nagain: a mark landing between the two was absorbed into the new entry's baseline,\nso a file a record on another thread had just referenced could be unlinked. The\nrelease now hands its count to the queue, and a cell a call has just published is\nnot harvested for its first baseline.\n\nAlso: skip registry segments that hold no cell, refuse negative file ids (they\nencode as the free and referenced cell values), report an unwatchable file to an\nawaiting caller as kept instead of reclaimed, and stop an overtaken unlink\ncallback from removing a newer queue entry for the same path.\n\nDispatch-Task: harper-5309-blob-hold-slot-collision\nCo-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>\n\n* Never unlink a blob file that could not be watched\n\nAn entry whose store could not be read when it was queued used to wait out the\nage cap and then unlink. Nothing can show such a file is unreferenced, so it is\nnow kept and reported to an awaiting caller.\n\nDispatch-Task: harper-5309-blob-hold-slot-collision\nCo-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>\n\n* Decide a replica capture once, and withdraw a worker's blob watches when it exits\n\nA capture told to retain a file kept its shared watch until garbage collection,\nbecause the release could be called a second time by an audit walk that was still\nrunning. The walk now makes that one release itself, so every release decides all\nof its files and ends their watches at once. A worker that exits on its own\nwithdraws the cells it still holds.\n\nDispatch-Task: harper-5309-blob-hold-slot-collision\nCo-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>\n\n* End every capture's watch even when its release throws\n\nDispatch-Task: harper-5309-blob-hold-slot-collision\nCo-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>\n\n* Parse a watched file id without allocating, and probe a full bucket before counting it\n\nDispatch-Task: harper-5309-blob-hold-slot-collision\nCo-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>\n\n* Arm a queued file's watch before the rest of the queue bookkeeping\n\nDispatch-Task: harper-5309-blob-hold-slot-collision\nCo-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>\n\n* Drop two comments that restate the code beside them\n\nDispatch-Task: harper-5309-blob-hold-slot-collision\nCo-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>\n\n* Install the exit handler before a watch is published, spread spills across segments, and add the release note\n\nDispatch-Task: harper-5309-blob-hold-slot-collision\nCo-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>\n\n* Capture a file once per record, and document the kept-file case\n\nA record holding one file in two blob fields captured it twice, and the second\ncapture took its baseline after a mark the first still had to see.\n\nDispatch-Task: harper-5309-blob-hold-slot-collision\nCo-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>\n\n* Track every instance of a captured file, in one pass\n\nDispatch-Task: harper-5309-blob-hold-slot-collision\nCo-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>\n\n* Tidy the reclamation tests\n\nDispatch-Task: harper-5309-blob-hold-slot-collision\nCo-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>\n\n* Allocate the capture's file map only for a second file, and qualify the release note\n\nA capture of a record with no blob or one blob no longer allocates a Map.\nThe release note now says a file Harper cannot track is left for\ncleanup_orphan_blobs, as the storage reference does. Two test comments that\nrepeated one in another file are removed.\n\nDispatch-Task: harper-5309-blob-hold-slot-collision\nCo-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>\n\n---------\n\nCo-authored-by: Claude Fable 5.2 <noreply@anthropic.com>",
+          "timestamp": "2026-12-24T00:25:01Z",
+          "url": "https://github.com/HarperFast/harper/commit/423f692b1eadca780f8b141bcc66a28dbbadb5a3"
+        },
+        "date": 1798100667518,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "load — bulk insert",
+            "value": 4872.78,
+            "unit": "records/sec"
+          },
+          {
+            "name": "workload C — Read only (100% read)",
+            "value": 20437.9,
+            "unit": "ops/sec"
+          },
+          {
+            "name": "workload B — Read mostly (95% read / 5% update)",
+            "value": 13971.28,
+            "unit": "ops/sec"
+          },
+          {
+            "name": "workload A — Update heavy (50% read / 50% update)",
+            "value": 6012.26,
+            "unit": "ops/sec"
+          },
+          {
+            "name": "workload F — Read-modify-write (50% read / 50% read-modify-write)",
+            "value": 3816.52,
+            "unit": "ops/sec"
+          },
+          {
+            "name": "workload E — Short ranges (95% scan / 5% insert)",
+            "value": 3918.36,
             "unit": "ops/sec"
           }
         ]
