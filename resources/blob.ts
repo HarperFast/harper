@@ -1993,9 +1993,18 @@ function ownsUncommittedPath(store: any, savedAt: BlobRestoreGeneration): boolea
  */
 export function deleteUncommittedBlob(blob: Blob, savedAt: BlobRestoreGeneration): void {
 	const filePath = getFilePathForBlob(blob as any);
-	if (!filePath || pendingReclamation.has(filePath)) return;
+	if (!filePath) return;
 	const storageInfo = storageInfoForBlob.get(blob);
 	if (!ownsUncommittedPath(storageInfo.store, savedAt)) return;
+	const queued = pendingReclamation.get(filePath);
+	if (queued) {
+		if (queued.fileInfo.store === storageInfo.store) {
+			queued.savedAt = savedAt;
+			return;
+		}
+		// Left by a dropped database whose path this file reuses.
+		dropReclamation(filePath, queued);
+	}
 	// A failed save can settle with its stub write still pending (a source that is gone, or a PENDING
 	// marker that timed out), and that write would recreate a file unlinked now.
 	if (!storageInfo.saved) {

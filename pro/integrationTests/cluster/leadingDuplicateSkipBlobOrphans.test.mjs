@@ -206,7 +206,7 @@ async function waitForBlobFileCount(node, expected) {
 
 suite('leading-duplicate fast-skip leaves no orphan blob files', { timeout: 600000 }, (ctx) => {
 	const seededIds = Array.from({ length: RECORD_COUNT }, (_, id) => id);
-	// Grows as cases seed, so each case runs alone and still counts every file, an earlier case's orphan included.
+	// Shared by the cases, so a later one also counts an earlier one's orphans.
 	const heldIds = new Set();
 	const seed = async (ids) => {
 		for (const id of ids) {
@@ -255,7 +255,7 @@ suite('leading-duplicate fast-skip leaves no orphan blob files', { timeout: 6000
 	});
 
 	test('a follower restart that fast-skips blob records, then applies their live re-puts, keeps one file per record', async () => {
-		// Fresh ids, so the resume tail holds exactly one version of each: a tie the skip drops.
+		// Fresh ids, so the resume tail re-sends each seeded version, a tie the skip drops, before its re-put.
 		const freshIds = Array.from({ length: RECORD_COUNT }, (_, i) => 100 + i);
 		await seed(freshIds);
 		await waitForBlobFileCount(ctx.follower, heldIds.size);
