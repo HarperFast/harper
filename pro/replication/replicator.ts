@@ -1009,6 +1009,12 @@ export function forceReconnectToNode({ url, nodes, database }) {
 	if (connection) connection.forceReconnect();
 }
 
+export function nudgeReconnectToNode({ url, nodes, database }) {
+	const connectionKey = getSubscriptionConnectionKey(url, nodes?.[0]?.url);
+	const connection = connections.get(connectionKey)?.get(database);
+	if (connection?.nudgeReconnect()) logger.debug?.(`${url} connected in; redialing it now for ${database}`);
+}
+
 (server as any).replication = {
 	exportIdMapping,
 	getIdOfRemoteNode,

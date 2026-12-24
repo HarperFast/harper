@@ -42,6 +42,7 @@ import {
 	forEachReplicatedDatabase,
 	unsubscribeFromNode,
 	forceReconnectToNode,
+	nudgeReconnectToNode,
 	getSubscriptionConnectionKey,
 	updateExclusionOrigins,
 } from './replicator.ts';
@@ -1410,6 +1411,7 @@ export function removeRestoredNodeFromFailoverEntry(
 }
 export let disconnectedFromNode; // this is set by thread to handle when a node is disconnected (or notify main thread so it can handle)
 export let connectedToNode; // this is set by thread to handle when a node is connected (or notify main thread so it can handle)
+export let peerArrived: ((arrival: { name: string; database: string }) => void) | undefined;
 const nodeMap = new Map(); // this is a map of all nodes that are available to connect to
 const selfCatchupOfDatabase = new Map<string, number>(); // this is a map of databases that need to catch up to themselves, and the time of the last audit entry (to start from)
 const routes: Route[] = [];
@@ -2389,6 +2391,16 @@ export async function startOnMainThread(options) {
 			}
 		}
 	};
+	peerArrived = function ({ name, database }) {
+		const node = nodeMap.get(name);
+		if (!node || !database) return;
+		const url = getNodeURL(node);
+		const entry = connectionReplicationMap.get(url)?.get(database);
+		if (!entry || entry.connected === true || entry.unsubscribed || !entry.nodes?.[0]) return;
+		const request = { type: 'nudge-reconnect-node', url, database, nodes: [{ url: entry.nodes[0].url }] };
+		if (entry.worker) entry.worker.postMessage(request);
+		else nudgeReconnectToNode(request);
+	};
 	function connectToNextWorker(node: any, database: string, connectingNode = node) {
 		// The worker keys the connection by nodes[0].url, and so does the owner record.
 		node.url ??= getNodeURL(node);
@@ -2982,6 +2994,7 @@ export async function startOnMainThread(options) {
 	setInterval(reconcileWorkers, RECONCILE_INTERVAL_MS).unref();
 	onMessageByType('disconnected-from-node', disconnectedFromNode);
 	onMessageByType('connected-to-node', connectedToNode);
+	onMessageByType('peer-arrived', peerArrived);
 	onMessageByType('request-cluster-status', requestClusterStatus);
 }
 
@@ -3152,6 +3165,9 @@ if (parentPort) {
 	connectedToNode = (connection) => {
 		parentPort.postMessage({ type: 'connected-to-node', ...connection });
 	};
+	peerArrived = (arrival) => {
+		parentPort.postMessage({ type: 'peer-arrived', ...arrival });
+	};
 	onMessageByType('subscribe-to-node', (message) => {
 		// Defer until this worker has finished loading components (databases/tables + persisted hdb_nodes
 		// rows). subscribeToNode re-checks shouldReplicateFromNode, which reads that thread-local state; if
@@ -3178,6 +3194,7 @@ if (parentPort) {
 		// than through the component-load gate; if the connection isn't found it is a no-op.
 		forceReconnectToNode(message);
 	});
+	onMessageByType('nudge-reconnect-node', nudgeReconnectToNode);
 }
 
 export async function ensureNode(name: string, node, options?: { localOnly?: boolean }) {

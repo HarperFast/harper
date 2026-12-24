@@ -248,7 +248,7 @@ import { WebSocket } from 'ws';
 import { threadId, workerData } from 'node:worker_threads';
 import harperLogger from '../../utility/logging/harper_logger.js';
 const { forComponent, errorToString } = harperLogger;
-import { disconnectedFromNode, connectedToNode, ensureNode } from './subscriptionManager.ts';
+import { disconnectedFromNode, connectedToNode, peerArrived, ensureNode } from './subscriptionManager.ts';
 import { materializeOperationResponse, withRequestId } from './materializeOperationResponse.ts';
 import { deferSubscribeUntilSessionForTest, subscribeDeferralAllowedForTest } from './subscribeDeferralForTest.ts';
 import {
@@ -5683,6 +5683,11 @@ export async function createWebSocket(
 
 const INITIAL_RETRY_TIME = 500;
 const MAX_RETRY_TIME = 30_000;
+const TEST_RECONNECT_RANDOM = process.env.HARPER_TEST_RECONNECT_RANDOM?.trim()
+	? Number(process.env.HARPER_TEST_RECONNECT_RANDOM)
+	: NaN;
+const reconnectRandom =
+	TEST_RECONNECT_RANDOM >= 0 && TEST_RECONNECT_RANDOM < 1 ? () => TEST_RECONNECT_RANDOM : Math.random;
 const AUTH_REJECTION_PERSISTENCE_MS = 30_000;
 const AUTH_RETRY_INITIAL_MS = 30_000;
 export const AUTH_RETRY_MAX_MS = 600_000;
@@ -5753,7 +5758,10 @@ export class NodeReplicationConnection extends EventEmitter implements PrivatePa
 	retryBackoff?: Backoff;
 	authBackoff?: Backoff;
 	authRejection?: AuthRejection;
-	pendingReconnect?: { cancel: () => void };
+	pendingReconnect?: { cancel: () => void; dueAt: number; held: boolean };
+	nudgeSpent = false;
+	nudgeFallbackDueAt?: number;
+	socketOpenedAt?: number;
 	acceptanceTimer?: ReturnType<typeof setTimeout>;
 	// past the peer's own authorization re-probe budget, which starts after the subscription request
 	acceptanceDelayMs = AUTH_REJECTION_PERSISTENCE_MS + SEND_AUTH_REPROBE_BUDGET_MS;
@@ -5765,7 +5773,7 @@ export class NodeReplicationConnection extends EventEmitter implements PrivatePa
 	sendFailed = false;
 	progressWhileSendFailed = false;
 
-	random = Math.random;
+	random = reconnectRandom;
 	setReconnectTimer = setTimeout;
 	retries = 0;
 	isConnected = true; // we start out assuming we will be connected
@@ -5907,6 +5915,7 @@ export class NodeReplicationConnection extends EventEmitter implements PrivatePa
 		logger.debug?.(`Connecting to ${this.url}, db: ${this.databaseName}, process ${process.pid}`);
 		this.socket.on('open', () => {
 			this.socket._socket.unref();
+			if (this.socket === socket) this.noteSocketOpened();
 			// in normal startup, just use info, but adjust log level to warn if we were previously disconnected, because there was a warn message on the disconnect and we want to keep symmetry
 			const connected = `Connected to ${this.url}${dial.path === PATH_PRIVATE ? ` at its private address ${dial.url}` : ''}, db: ${this.databaseName}`;
 			if (this.authRejection?.reported)
@@ -6012,6 +6021,7 @@ export class NodeReplicationConnection extends EventEmitter implements PrivatePa
 			// finally propagated its close. Acting on it would wrongly tear down the live connection (mark it
 			// disconnected, drop its subscription listener, reset its session). See harper-pro#420.
 			if (this.socket !== socket) return;
+			this.noteSocketClosed();
 			this.noteUnidentifiedSocketEnded(socket, socketError ?? (reasonBuffer?.toString() || `code ${code}`));
 			// This socket's own close listener (retireInstance) has already torn the instance down.
 			if (this.liveSession === session) this.liveSession = undefined;
@@ -6069,8 +6079,13 @@ export class NodeReplicationConnection extends EventEmitter implements PrivatePa
 		});
 		const rejection = this.persistentRejection(this.closeRejected);
 		this.closeRejected = false;
-		const delay = rejection ? this.nextAuthRetryDelay() : this.retryBackoff.nextDelay();
+		let delay = rejection ? this.nextAuthRetryDelay() : this.retryBackoff.nextDelay();
+		const fallbackDueAt = this.nudgeFallbackDueAt;
+		this.nudgeFallbackDueAt = undefined;
 		if (delay === undefined) return;
+		// before the copy-hold max, and skipped for an auth floor, so both still win
+		if (fallbackDueAt !== undefined && !rejection)
+			delay = Math.min(delay, Math.max(INITIAL_RETRY_TIME, fallbackDueAt - this.now()));
 		const { holdMs, transition } = this.copyStall.noteClosed();
 		const wait = Math.max(delay, holdMs);
 		this.armReconnect(wait, holdMs, rejection ? delay : 0);
@@ -6112,7 +6127,7 @@ export class NodeReplicationConnection extends EventEmitter implements PrivatePa
 					if (database !== this.databaseName) return;
 					clearTimeout(timer);
 					const remaining = armedAt + floorMs - this.now();
-					if (remaining > 0) this.armReconnect(remaining);
+					if (remaining > 0) this.armReconnect(remaining, 0, remaining);
 					else reconnect();
 				})
 			: undefined;
@@ -6122,7 +6137,33 @@ export class NodeReplicationConnection extends EventEmitter implements PrivatePa
 				stopWakeWatch?.();
 				this.pendingReconnect = undefined;
 			},
+			dueAt: armedAt + delayMs,
+			held: holdMs > 0 || floorMs > 0,
 		};
+	}
+	// once per failure episode: two peers whose legs both fail after identifying would otherwise keep nudging each other
+	nudgeReconnect(): boolean {
+		const pending = this.pendingReconnect;
+		if (!pending || pending.held || this.nudgeSpent || this.intentionallyUnsubscribed || this.isFinished) return false;
+		const delay = INITIAL_RETRY_TIME + Math.floor(this.random() * INITIAL_RETRY_TIME);
+		if (pending.dueAt - this.now() <= delay) return false;
+		this.nudgeSpent = true;
+		this.nudgeFallbackDueAt = pending.dueAt;
+		this.armReconnect(delay);
+		return true;
+	}
+	// An idle leg makes no progress, so a socket that stayed up this long also ends the episode.
+	// the cap covers a nudged dial that never connected, not a later drop
+	noteSocketOpened() {
+		this.socketOpenedAt = this.now();
+		this.nudgeFallbackDueAt = undefined;
+	}
+	noteSocketClosed() {
+		if (this.socketOpenedAt !== undefined && this.now() - this.socketOpenedAt >= MAX_RETRY_TIME) {
+			this.nudgeSpent = false;
+			this.nudgeFallbackDueAt = undefined;
+		}
+		this.socketOpenedAt = undefined;
 	}
 	// A rejection returning within the slow cap of an acceptance continues that episode: the peer's authorization
 	// watch can refuse after its setup ack, and a fresh episode would restart the 30 s grace every time.
@@ -6215,7 +6256,10 @@ export class NodeReplicationConnection extends EventEmitter implements PrivatePa
 		this.quietSessionTimer.unref?.();
 	}
 	resetRetryBackoff() {
+		// nudgeSpent implies attempts > 0, so it needs no term of its own on this per-frame path
 		if (this.retries !== 0 || this.retryBackoff?.attempts) {
+			this.nudgeSpent = false;
+			this.nudgeFallbackDueAt = undefined;
 			this.retries = 0;
 			this.retryBackoff?.reset();
 		}
@@ -6358,6 +6402,7 @@ export class NodeReplicationConnection extends EventEmitter implements PrivatePa
 	// connect. See harper-pro#420.
 	forceReconnect() {
 		if (this.intentionallyUnsubscribed || this.isFinished || this.reconnectScheduled) return;
+		this.noteSocketClosed();
 		this.reportDisconnected(false);
 		// Drop this connection's stale subscription listener before reconnecting. The close handler
 		// normally does this (removeAllListeners), but its socket-identity guard early-returns for a
@@ -9628,6 +9673,8 @@ export function replicateOverWS(
 							// connected-to-node message does.
 							if (databaseName) refreshShardingAdmission();
 							postConnectionMetadata();
+							if (!options.connection && (options.port || options.securePort))
+								peerArrived?.({ name: remoteNodeName, database: announcedDatabase });
 							// Mark the link connected as soon as the handshake identifies the peer, so the main thread's
 							// connection truth (W1 / #431) reflects an established-but-idle link immediately rather than
 							// waiting for the first post-handshake pong up to a ping interval later — otherwise a
