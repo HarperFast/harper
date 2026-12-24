@@ -63,11 +63,11 @@ describe('legacy SQL statistics', function () {
 		let seed = 7;
 		const random = () => (seed = (seed * 1664525 + 1013904223) >>> 0) / 4294967296;
 		const shapes = {
-			shuffled: () => random() * 1000 - 500,
+			'shuffled': () => random() * 1000 - 500,
 			'few distinct': () => Math.floor(random() * 3),
 			'all equal': () => 4.5,
-			ascending: (i) => i,
-			descending: (i) => -i,
+			'ascending': (i) => i,
+			'descending': (i) => -i,
 			'organ pipe': (i, length) => Math.min(i, length - 1 - i),
 			'close together': () => 1 + Math.floor(random() * 4) * 2.220446049250313e-16,
 			'with infinities': (i) => (i === 0 ? Infinity : i === 1 ? -Infinity : random()),
