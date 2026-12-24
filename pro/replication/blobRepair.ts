@@ -10,7 +10,7 @@ import { createBackoff, type Backoff } from './backoff.ts';
 import { isMainThread, parentPort } from 'node:worker_threads';
 import { onMessageByType } from '../../server/threads/manageThreads.js';
 import { subscriptionOwnersOfDatabase } from './subscriptionManager.ts';
-import { getNodeNameForId } from '../../resources/nodeIdMapping.ts';
+import { getNodeNameForId, getThisNodeId } from '../../resources/nodeIdMapping.ts';
 import { ClientError } from '../../utility/errors/hdbError.js';
 
 const logger = harperLogger.forComponent('blob-repair').conditional as Logger;
@@ -111,8 +111,14 @@ export async function repairBlobs(
 		try {
 			stored = await table.primaryStore.getEntry(recordId);
 			// Names, not ids: the peer numbers nodes its own way, and names its own writes `server.hostname`.
-			repairOrigin =
-				stored && (stored.nodeId ? getNodeNameForId(table.auditStore, stored.nodeId, true) : server.hostname);
+			// This node's own id need not be 0 (#5204), and 0 may then name another node.
+			if (stored) {
+				const nodeId = stored.nodeId ?? 0;
+				repairOrigin =
+					nodeId === getThisNodeId(table.auditStore)
+						? server.hostname
+						: getNodeNameForId(table.auditStore, nodeId, true);
+			}
 		} catch (error) {
 			await noteFailure('Could not read record', recordId, 'in', tableName, 'for blob repair', error);
 			continue;

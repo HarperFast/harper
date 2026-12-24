@@ -5,6 +5,10 @@ import { decode, encode } from 'msgpackr';
 import { setHdbBasePath } from '#src/utility/environment/environmentManager';
 import { repairBlobs } from '#src/pro/replication/blobRepair';
 import { table } from '#src/resources/databases';
+import { commitAuditMetadata } from '#src/resources/auditStore';
+import { invalidateNodeNames } from '#src/resources/nodeIdMapping';
+import { transaction } from '#src/resources/transaction';
+import { server } from '#src/server/Server';
 import {
 	createBlob,
 	deleteBlob,
@@ -659,6 +663,61 @@ describe('repair_blob_data sweep deliveries on a live replication link', functio
 		} finally {
 			healthy.close();
 		}
+	});
+
+	it("names a row's origin by this node's own id, which a copy need not number 0", async () => {
+		const database = 'sweepOwnNodeId';
+		const Docs = table({
+			database,
+			table: 'Docs',
+			attributes: [
+				{ name: 'id', isPrimaryKey: true },
+				{ name: 'image', type: 'Blob' },
+			],
+			audit: true,
+		});
+		// as on a node activated from a copy: the source keeps id 0 and this node holds 7 (#5204)
+		commitAuditMetadata(
+			Docs.auditStore,
+			() => [
+				[
+					Symbol.for('remote-ids'),
+					encode({ remoteNameToId: { 'source-node': 0, [server.hostname]: 7 }, ownNodeId: 7 }),
+				],
+			],
+			'node id mapping'
+		);
+		invalidateNodeNames(Docs.auditStore);
+		await Docs.put({ id: 'own', image: createBlob(Buffer.alloc(BLOB_SIZE, 3)) });
+		const context = { source: {}, sourceApply: true, timestamp: Date.now() };
+		await transaction(context, async () => {
+			const resource = await Docs.getResource('copied', context);
+			return resource._writeUpdate('copied', { id: 'copied', image: createBlob(Buffer.alloc(BLOB_SIZE, 4)) }, true, {
+				isNotification: true,
+				nodeId: 0,
+				version: context.timestamp,
+			});
+		});
+		for (const id of ['own', 'copied']) {
+			let blob;
+			findBlobsInObject((await Docs.primaryStore.getEntry(id)).value, (found) => (blob = found));
+			await until(() => isBlobComplete(blob), `the ${id} blob to be saved`);
+			unlinkSync(getFilePathForBlob(blob));
+		}
+		const origins = {};
+		await repairBlobs(database, {
+			connections: () => [
+				{
+					getRecord: async (request) => {
+						origins[request.id] = request.repairOrigin;
+						return undefined;
+					},
+				},
+			],
+			sleep: async () => {},
+		});
+		assert.equal(origins.own, server.hostname);
+		assert.equal(origins.copied, 'source-node', "a row the source wrote under id 0 was named as this node's");
 	});
 
 	it('paces and samples a row it cannot repair in place like any other unrepaired row', async () => {
