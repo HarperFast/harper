@@ -15943,16 +15943,18 @@ export function makeTable(options): TableResourceClass {
 		if (!earlierRecordWrite(write) && !context?.noCache && primaryStore.tryLock(id)) {
 			lockHeld = true;
 			let local: Entry | undefined;
+			let servable: boolean;
 			try {
 				// the count is read first: a write counts itself out after its commit, which the read below then sees
 				if (!sourceWritePending(id, write, transaction)) local = latestCommittedEntry(id);
+				// an attribute's resolver can throw from the second check
+				servable = isServableToWaiter(local) && !isStoredResponse(local.value);
 			} catch (error) {
 				releaseRecordLock(id);
 				throw error;
 			}
 			// not the instance's record: one held across other writes, or loaded stale, can be older
-			if (isServableToWaiter(local) && !isStoredResponse(local.value))
-				return { value: local.value, releaseWriteBase: heldRecordLock(id) };
+			if (servable) return { value: local.value, releaseWriteBase: heldRecordLock(id) };
 		}
 		if (context?.onlyIfCached) {
 			if (lockHeld) releaseRecordLock(id);
@@ -17278,8 +17280,10 @@ export function makeTable(options): TableResourceClass {
 				let updatedRecord, createdTimeToAssign, sourceVersion, uncappedAtPin: number;
 				let reusedCachedRecord = false;
 				let hasChanges, invalidated;
+				let answeredRecord = false;
 				try {
 					updatedRecord = await throttledCallToSource(source, id, sourceContext, existingEntry);
+					answeredRecord = writeBase && !(NOT_FOUND_STATUSES.has(updatedRecord?.status) && updatedRecord.headers);
 					// the call sets the context's source only once the source agreed to be asked
 					if (writeBase && sourceContext.source !== source)
 						throw new ServerError(
@@ -17371,7 +17375,7 @@ export function makeTable(options): TableResourceClass {
 								}
 								if (writeBase) {
 									// a put replaces the record, which is the body and not the response stored for it
-									if (!data || typeof data !== 'object' || Array.isArray(data))
+									if (!data || typeof data !== 'object' || Array.isArray(data) || ArrayBuffer.isView(data))
 										throw new ServerError(
 											`The source answered a read of record ${id} of ${tableName} with a body that is not a record`,
 											502
@@ -17493,7 +17497,7 @@ export function makeTable(options): TableResourceClass {
 					// has to end in resolve() or reject().
 					try {
 						appendErrorContext(error, ` while resolving record ${id} for ${tableName}`);
-						if (writeBase && sourceContext.source === source && isNotFoundFailure(error)) {
+						if (writeBase && sourceContext.source === source && !answeredRecord && isNotFoundFailure(error)) {
 							// the source was asked and holds no record: the write creates it
 							if (lockReleased) reject(sourceReadOutlivedLock(id));
 							else resolve(handToWrite({ key: id, value: undefined }));
