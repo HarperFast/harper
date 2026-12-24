@@ -26,6 +26,7 @@ import { createBackoff } from './backoff.ts';
 import { countSendingTo } from './residencyTopology.ts';
 import { RECORD_LOCKS_CONFIGURED } from './recordLockConfig.ts';
 import { PING_TIMEOUT } from './replicationConnection.ts';
+import { decodeStrictly, METADATA } from '../../resources/RecordEncoder.ts';
 
 type MaybePromise<T> = T | Promise<T>;
 
@@ -336,7 +337,8 @@ export function isValidNodeRecord(record: unknown): boolean {
  * name]` — never reads. Not the proximate trigger here, tracked separately.)
  *
  * Returns a valid node record, or `undefined` when the hostname is genuinely unknown (not range-
- * visible and no route). `isValidNodeRecord` is retained as defense-in-depth at the call sites.
+ * visible and no route) or its row is a `remove_node` tombstone (harper#4859). `isValidNodeRecord`
+ * is retained as defense-in-depth at the call sites.
  */
 export function readNodeForAuth(name: string, routeRecord?: any): any {
 	return resolveNodeForAuth(getHDBNodeTable().primaryStore, name, routeRecord);
@@ -348,21 +350,14 @@ export function readNodeForAuth(name: string, routeRecord?: any): any {
  * for the full root-cause rationale (harper-pro#352).
  */
 export function resolveNodeForAuth(store: any, name: string, routeRecord?: any): any {
-	let record: any;
-	try {
-		// Synchronous point read. RocksDB get() is a MaybePromise (a Promise on a block-cache miss);
-		// an un-awaited get() would return a pending Promise that isValidNodeRecord rejects, stranding
-		// the peer. getSync forces the inline read. See selfNodeReplicates.
-		record = store.getSync(name);
-	} catch {
-		// Defensive: a read error here falls through to the range-visibility check rather than
-		// treating the peer as unknown.
-		record = undefined;
-	}
+	const { outcome, record } = probeNodeRow(store, name);
 	if (isValidNodeRecord(record)) return record;
 	// A static-route record (from replication.routes config) is already a valid descriptor and
 	// carries fields the reconstructed minimal record cannot (e.g. revoked_certificates) — prefer it.
 	if (isValidNodeRecord(routeRecord)) return routeRecord;
+	// A tombstone's key stays range-visible, so only a present-but-undecodable row may fall through
+	// to the key reconstruction below; a removed peer must not (harper#4859).
+	if (outcome === 'deleted' || outcome === 'unreadable') return undefined;
 	// The point lookup yielded no valid record. If the key is RANGE-VISIBLE (the scan path reliably
 	// lists v5-era rows even while the point decode transiently misreads — harper-pro#352), this is
 	// a known peer: reconstruct its identity from the key so a cryptographically-validated peer is
@@ -536,27 +531,28 @@ function publishKnownNodes(event?: any): Map<string, any> {
 	return rows;
 }
 
+export type NodeRowProbe = { outcome: 'deleted' | 'decode-failure' | 'unreadable'; record?: any };
+
 /**
- * Distinguish a genuine `remove_node` tombstone from a transient decode failure for a range-visible
- * hdb_nodes row whose scan value was nullish (harper-pro#460 review). A deleted node leaves a row
- * whose POINT lookup returns `null` cleanly (the startup path in subscriptionManager already keys off
- * `primaryStore.get(name) === null` to mean "previously deleted, do not recreate"). A decode failure
- * instead THROWS from the point lookup (missing shared structure — the #352/#1163 misread) or yields
- * a present-but-invalid value. So: a clean `null` ⇒ `'deleted'` (skip, must NOT revive a removed
- * peer); a throw or any non-null point result ⇒ `'decode-failure'` (reconstruct so outbound
- * replication survives). Returns the point-looked-up record too, so a point lookup that succeeds
- * where the range value was null can be used directly.
+ * Distinguish a `remove_node` tombstone from a range-visible hdb_nodes row that will not decode
+ * (harper-pro#460, #352/#1163). The read is strict because the encoder otherwise turns a missing shared
+ * structure into `null`, which is what a tombstone reads as. `'unreadable'` (the row could not be read
+ * at all) is refused only by the inbound auth gate; the other callers keep the peer.
  */
-export function probeNodeRow(store: any, key: unknown): { outcome: 'deleted' | 'decode-failure'; record?: any } {
+export function probeNodeRow(store: any, key: unknown): NodeRowProbe {
+	// Synchronous read: RocksDB get() is a MaybePromise. An un-awaited get() returns Promise<null>
+	// for a tombstone on a cache miss, so `record == null` would be false and a removed node would
+	// be misclassified as a decode-failure and revived. getSync forces the inline read. See #470.
+	const read = () => decodeStrictly(() => store.getSync(key));
 	let record: any;
 	try {
-		// Synchronous read: RocksDB get() is a MaybePromise. An un-awaited get() returns Promise<null>
-		// for a tombstone on a cache miss, so `record == null` would be false and a removed node would
-		// be misclassified as a decode-failure and revived. getSync forces the inline read. See #470.
-		record = store.getSync(key);
+		record = read();
 	} catch {
-		// present-but-undecodable row → decode failure, reconstruct.
-		return { outcome: 'decode-failure' };
+		try {
+			record = read();
+		} catch (error) {
+			return probeRawRow(store, key, error);
+		}
 	}
 	// A clean null is a genuine tombstone (removed node); undefined means physically absent. Either
 	// way there is no live peer here — do not reconstruct.
@@ -571,6 +567,48 @@ export function probeNodeRow(store: any, key: unknown): { outcome: 'deleted' | '
  * authorization decision — the watcher must leave the connection alone rather than tear it down.
  */
 export const SEND_AUTH_UNCHANGED = Symbol('send-auth-unchanged');
+
+/**
+ * A tombstone keeps its stored bytes, so only a strict decode of them that throws marks the row as
+ * undecodable. A raw read that fails or finds nothing is `'unreadable'`, never a reason to re-admit.
+ */
+function probeRawRow(store: any, key: unknown, readError: unknown): NodeRowProbe {
+	const rawRead =
+		typeof store.getBinarySync === 'function'
+			? () => store.getBinarySync(key)
+			: typeof store.getBinary === 'function'
+				? () => store.getBinary(key)
+				: undefined;
+	if (!rawRead || typeof store.encoder?.decode !== 'function') {
+		logger.warn?.('hdb_nodes row for', key, 'failed to read and the store cannot check its raw bytes:', readError);
+		return { outcome: 'unreadable' };
+	}
+	let raw: any;
+	try {
+		raw = rawRead();
+	} catch (error) {
+		logger.warn?.('hdb_nodes row for', key, 'could not be read:', readError, 'raw read:', error);
+		return { outcome: 'unreadable' };
+	}
+	if (typeof raw?.then === 'function') {
+		// only a synchronous raw read can decide; a pending one would otherwise reject unobserved
+		raw.then(undefined, () => {});
+		logger.warn?.('hdb_nodes row for', key, 'failed to read and its raw read is asynchronous:', readError);
+		return { outcome: 'unreadable' };
+	}
+	if (raw == null) {
+		logger.warn?.('hdb_nodes row for', key, 'could not be read and its raw read found nothing:', readError);
+		return { outcome: 'unreadable' };
+	}
+	let decoded: any;
+	try {
+		decoded = decodeStrictly(() => store.encoder.decode(raw));
+	} catch {
+		return { outcome: 'decode-failure' };
+	}
+	if (decoded?.[METADATA] !== undefined) decoded = decoded.value;
+	return decoded == null ? { outcome: 'deleted' } : { outcome: 'decode-failure', record: decoded };
+}
 
 /**
  * Resolve the hdb_nodes record that the dynamic send-authorization watch (replicationConnection's
@@ -602,8 +640,7 @@ export const SEND_AUTH_UNCHANGED = Symbol('send-auth-unchanged');
  */
 export function resolveNodeForSendAuth(
 	name: string,
-	probe: (key: unknown) => { outcome: 'deleted' | 'decode-failure'; record?: any } = (key) =>
-		probeNodeRow(getHDBNodeTable().primaryStore, key)
+	probe: (key: unknown) => NodeRowProbe = (key) => probeNodeRow(getHDBNodeTable().primaryStore, key)
 ): any | typeof SEND_AUTH_UNCHANGED {
 	const { outcome, record } = probe(name);
 	if (outcome === 'deleted') return undefined;
@@ -620,11 +657,7 @@ export function resolveNodeForSendAuth(
  * `probe` is injected so this stays unit-testable without a live store; scanNodesForSubscription
  * supplies the store-backed {@link probeNodeRow}.
  */
-export function resolveScannedNode(
-	value: any,
-	key: unknown,
-	probe?: (key: unknown) => { outcome: 'deleted' | 'decode-failure'; record?: any }
-): any {
+export function resolveScannedNode(value: any, key: unknown, probe?: (key: unknown) => NodeRowProbe): any {
 	if (value) return value;
 	// No probe (legacy/pure call): preserve the original reconstruct-on-null behavior.
 	if (!probe) return reconstructNodeFromKey(key);
