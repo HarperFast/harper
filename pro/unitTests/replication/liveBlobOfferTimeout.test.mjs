@@ -36,7 +36,6 @@ describe('the timeout of an unanswered live blob offer', function () {
 	// per test: both ends of the link, the sender's periodic sweep and its receive watchdog
 	let sender,
 		peer,
-		options,
 		runSweep,
 		runReceiveWatchdog,
 		elapsed,
@@ -44,6 +43,7 @@ describe('the timeout of an unanswered live blob offer', function () {
 		offers,
 		answering,
 		answerWithPong,
+		pongsPerPing,
 		closed;
 
 	before(async () => {
@@ -120,7 +120,6 @@ describe('the timeout of an unanswered live blob offer', function () {
 		const startTime = Date.now();
 		await new Promise((resolve) => setTimeout(resolve, 5));
 
-		options = {};
 		elapsed = 0;
 		offersSent = 0;
 		offers = [];
@@ -129,10 +128,11 @@ describe('the timeout of an unanswered live blob offer', function () {
 		const accepted = once(server, 'connection');
 		peer = new WebSocket(`ws://127.0.0.1:${server.address().port}`, { autoPong: false });
 		answerWithPong = false;
+		pongsPerPing = 1;
 		peer.on('ping', (payload) => {
 			peer._socket.cork(); // one write, so the sender reads both at once
 			if (answerWithPong) answer(offers);
-			peer.pong(payload);
+			for (let i = 0; i < pongsPerPing; i++) peer.pong(payload);
 			peer._socket.uncork();
 		});
 		[sender] = await accepted;
@@ -164,7 +164,7 @@ describe('the timeout of an unanswered live blob offer', function () {
 			return realSetTimeout(callback, delay, ...args);
 		};
 		try {
-			replicateOverWS(sender, options, { name: PEER, replicates: true });
+			replicateOverWS(sender, {}, { name: PEER, replicates: true });
 		} finally {
 			globalThis.setInterval = realSetInterval;
 			globalThis.setTimeout = realSetTimeout;
@@ -267,9 +267,14 @@ describe('the timeout of an unanswered live blob offer', function () {
 			await exchange();
 		}
 		answerWithPong = true;
-		sender.once('pong', sweep); // before the answer that arrived with it is handled
+		let heldAtPong;
+		sender.once('pong', () => {
+			heldAtPong = holds();
+			sweep();
+		});
 		sweep();
 		await until(() => holds() === 0, 'the answer to settle the offer');
+		assert.strictEqual(heldAtPong, 1, 'the answer must still be queued when its pong arrives');
 		assert.ok(isOpen(), 'the link must stay open');
 	});
 
@@ -284,16 +289,16 @@ describe('the timeout of an unanswered live blob offer', function () {
 		assert.strictEqual(offers.length, offersSent, 'the unsent offer was never published');
 	});
 
-	it('does not measure link latency from the pings behind an offer', async () => {
+	it('counts a repeated pong once', async () => {
 		answering = false;
+		pongsPerPing = 3;
 		await putAgain(1);
 		await until(() => offers.length === 1, 'the peer to read the offer');
-		options.connection = { latency: 12 };
-		const answered = once(sender, 'pong');
-		sweep();
-		await answered;
-		assert.strictEqual(options.connection.latency, 12);
-		delete options.connection;
+		for (let i = 0; i < 3; i++) {
+			sweep();
+			await exchange();
+			assert.ok(isOpen(), `closed after ${i + 1} sweeps`);
+		}
 	});
 
 	it('leaves a peer that stops reading and sending to the receive watchdog, which releases the file', async () => {

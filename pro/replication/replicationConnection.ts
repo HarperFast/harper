@@ -7839,9 +7839,11 @@ export function replicateOverWS(
 		return false;
 	}
 	ws.on('pong', (payload?: Buffer) => {
-		if (!offerProbe?.awaiting || payload?.toString() !== offerProbe.awaiting) return;
 		const probe = offerProbe;
+		const token = payload?.toString();
+		if (!token || token !== probe?.awaiting) return;
 		const count = () => {
+			if (probe.awaiting !== token) return; // the peer repeated its pong
 			probe.awaiting = undefined;
 			probe.pongs++;
 		};
@@ -14562,8 +14564,7 @@ export function replicateOverWS(
 			}
 		});
 	ws.on('pong', resetPingTimer);
-	ws.on('pong', (payload?: Buffer) => {
-		if (payload?.length) return; // answers a blob offer's ping, which lastPingTime does not time
+	ws.on('pong', () => {
 		if (options.connection) {
 			// every pong we can use to update our connection information (and latency)
 			const latency = performance.now() - lastPingTime;
@@ -16680,6 +16681,10 @@ export function replicateOverWS(
 			if (blobOfferTimedOut()) {
 				// The record owns the offer at its original log position. A new socket replays
 				// that position with an empty readiness cache and ordinary blob transfers.
+				logger.warn?.(
+					connectionId,
+					`Closing the replication link to ${remoteNodeName} (db: "${databaseName}"): it answers pings but not ${pendingBlobOffers.size} pending blob offer(s)`
+				);
 				wsClosed = true;
 				close(1011, 'Live blob offer timed out');
 				return;
