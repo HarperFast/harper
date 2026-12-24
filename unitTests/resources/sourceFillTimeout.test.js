@@ -301,6 +301,32 @@ describe('Source fill timeout', function () {
 		});
 	});
 
+	it('reports a background refresh whose source answered but whose cache write stalls', async function () {
+		const StaleAllowed = class extends TimeoutTable {
+			allowStaleWhileRevalidate() {
+				return true;
+			}
+		};
+		await TimeoutTable.put('refresh-stalled', { id: 'refresh-stalled', name: 'stale' }, { expiresAt: 1 });
+		const { embedAttributes, userEmbedders } = TimeoutTable;
+		let finishEmbedding;
+		const embedding = new Promise((resolve) => (finishEmbedding = resolve));
+		TimeoutTable.embedAttributes = [{ name: 'vector', embed: { source: 'name' } }];
+		TimeoutTable.userEmbedders = { vector: () => embedding };
+		try {
+			answer = (id) => ({ id, name: 'answered' });
+			assert.equal((await read('refresh-stalled', undefined, StaleAllowed)).name, 'stale');
+			await waitFor(() => warnings.some((warning) => timedOutMessage('refresh-stalled').test(warning)), {
+				message: 'the stalled refresh was not reported',
+			});
+			assert.equal(warnings.length, 1);
+		} finally {
+			finishEmbedding(null);
+			TimeoutTable.embedAttributes = embedAttributes;
+			TimeoutTable.userEmbedders = userEmbedders;
+		}
+	});
+
 	it('releases the record at once when the fill fails to start, so a queued read fetches for itself', async function () {
 		answer = (id) => ({ id, name: 'fetched by the waiter' });
 		const failing = {
@@ -476,26 +502,40 @@ describe('Source fill timeout', function () {
 	});
 
 	it('does not call the source for a call still queued when its fill times out', async function () {
-		// each blocking call holds the event loop while the call to the source queues behind it,
-		// one dispatch per event loop turn, until long after the queued fill's timeout
 		const called = [];
 		answer = (id) => {
 			called.push(id);
-			if (id.startsWith('blocking')) {
-				const until = performance.now() + 120;
-				while (performance.now() < until);
-			}
 			return new Promise((resolve, reject) => pendingCalls.push({ resolve, reject }));
 		};
-		const blocking = Array.from({ length: 5 }, (_, index) => settled(read('blocking-' + index)));
-		const { reason } = await settled(read('queued'));
-		await Promise.all(blocking);
-		assert.equal(reason?.statusCode, 504);
-		// the queue is first in, first out: once a later call reaches the source, the queued one has had its turn
-		read('after-the-queue').catch(() => {});
-		await waitFor(() => called.includes('after-the-queue'));
-		assert.ok(called.includes('blocking-0'));
-		assert.ok(!called.includes('queued'), 'the queued call was dropped');
+		const { primaryStore } = TimeoutTable;
+		const tryLock = primaryStore.tryLock;
+		let queuedId;
+		primaryStore.tryLock = function (key, onUnlocked) {
+			const acquired = tryLock.call(this, key, onUnlocked);
+			if (acquired && key.startsWith('queued-'))
+				// after the fill starts and before the queue's next turn, hold the event loop past the timeout
+				process.nextTick(() => {
+					if (called.includes(key)) return; // the queue was empty, so the source was called at once
+					queuedId = key;
+					const until = performance.now() + TIMEOUT + 20;
+					while (performance.now() < until);
+				});
+			return acquired;
+		};
+		try {
+			for (let attempt = 0; !queuedId; attempt++) {
+				assert.ok(attempt < 10, 'no call was queued');
+				for (let index = 0; index < 5; index++) read(`ahead-${attempt}-${index}`).catch(() => {});
+				const { reason } = await settled(read('queued-' + attempt));
+				assert.equal(reason?.statusCode, 504);
+			}
+			// the queue is first in, first out: once a later call reaches the source, the queued one has had its turn
+			read('after-the-queue').catch(() => {});
+			await waitFor(() => called.includes('after-the-queue'));
+			assert.ok(!called.includes(queuedId), 'the queued call was dropped');
+		} finally {
+			primaryStore.tryLock = tryLock;
+		}
 	});
 
 	describe('the timeout option', function () {
