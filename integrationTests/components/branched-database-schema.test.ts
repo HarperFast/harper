@@ -13,7 +13,7 @@
 import { suite, test, before, after } from 'node:test';
 import { ok, rejects, strictEqual } from 'node:assert';
 import { resolve, join, basename } from 'node:path';
-import { cp, mkdtemp } from 'node:fs/promises';
+import { cp, mkdir, mkdtemp, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 
 import {
@@ -120,5 +120,97 @@ suite('a branched application declaring a table in schema.graphql', (ctx: Contex
 			get_attributes: ['*'],
 		});
 		strictEqual(throughBase.length, 0, 'the base never sees the application’s write');
+	});
+});
+
+suite('two non-isolated apps exporting the same table from base and branch stores', (ctx: ContextWithHarper) => {
+	let authorization: string;
+
+	before(async () => {
+		const dataRootDir = await mkdtemp(
+			join(process.env.HARPER_INTEGRATION_TEST_INSTALL_PARENT_DIR || tmpdir(), 'harper-integration-test-')
+		);
+		ctx.harper = { dataRootDir } as any;
+		const sharedConfig = {
+			config: {
+				'threads': { count: 2 },
+				'app-preview': { branchedDatabases: ['data'], urlPath: '/preview' },
+			},
+		};
+		await startHarper(ctx, sharedConfig);
+		await sendOperation(ctx.harper, { operation: 'create_database', database: 'data' });
+		await sendOperation(ctx.harper, {
+			operation: 'create_table',
+			database: 'data',
+			table: 'SharedItem',
+			primary_key: 'id',
+		});
+		await killHarper(ctx);
+
+		const appConfig = 'rest: true\n\ngraphqlSchema:\n  files: "*.graphql"\n\njsResource:\n  files: resources.js\n';
+		const appSchema = 'type SharedItem @table(database: "data") @export {\n\tid: ID @primaryKey\n\tnote: String\n}\n';
+		const baseResource =
+			"import { databases } from 'harper';\n" +
+			'export class ParamItem extends databases.data.SharedItem {\n' +
+			"\tstatic path = '/pitems/:id';\n" +
+			'}\n';
+		const previewResource =
+			"import { databases, server } from 'harper';\n" +
+			'export class ParamItem extends databases.data.SharedItem {\n' +
+			"\tstatic path = '/pitems/:id';\n" +
+			'}\n' +
+			'server.registerOperation({\n' +
+			"\tname: 'preview_probe',\n" +
+			'\texecute: async (op) => ({ found: (await databases.data.SharedItem.get(op.id)) != null }),\n' +
+			'});\n';
+		for (const [appName, appResource] of [
+			['app-base', baseResource],
+			['app-preview', previewResource],
+		]) {
+			const appDir = join(dataRootDir, 'components', appName);
+			await mkdir(appDir, { recursive: true });
+			await writeFile(join(appDir, 'config.yaml'), appConfig);
+			await writeFile(join(appDir, 'schema.graphql'), appSchema);
+			await writeFile(join(appDir, 'resources.js'), appResource);
+		}
+
+		await startHarper(ctx, sharedConfig);
+		authorization = `Basic ${Buffer.from(`${ctx.harper.admin.username}:${ctx.harper.admin.password}`).toString('base64')}`;
+	});
+
+	after(async () => {
+		await teardownHarper(ctx);
+	});
+
+	test('fails closed with 500 on both mounts instead of routing writes to the wrong store', async () => {
+		for (const url of [`${ctx.harper.httpURL}/SharedItem/k1`, `${ctx.harper.httpURL}/preview/SharedItem/k1`]) {
+			const res = await fetch(url, {
+				method: 'PUT',
+				headers: { 'Content-Type': 'application/json', authorization },
+				body: JSON.stringify({ note: 'must not land' }),
+			});
+			const body = await res.text();
+			strictEqual(res.status, 500, `expected 500 conflict for ${url}, got ${res.status}: ${body}`);
+			ok(body.includes('Conflicting paths for SharedItem'), `expected conflict message for ${url}, got: ${body}`);
+		}
+
+		const baseRows = await sendOperation(ctx.harper, {
+			operation: 'search_by_id',
+			database: 'data',
+			table: 'SharedItem',
+			ids: ['k1'],
+			get_attributes: ['*'],
+		});
+		strictEqual(baseRows.length, 0, 'conflicting PUT must not write to the base store');
+
+		const branchRow = await sendOperation(ctx.harper, { operation: 'preview_probe', id: 'k1' });
+		strictEqual(branchRow.found, false, 'conflicting PUT must not write to the branch store');
+	});
+
+	test('fails closed with 500 on a conflicting parameterised table route', async () => {
+		const res = await fetch(`${ctx.harper.httpURL}/pitems/k1`, { headers: { authorization } });
+		const body = await res.text();
+		strictEqual(res.status, 500, `expected 500 conflict for /pitems/k1, got ${res.status}: ${body}`);
+		ok(body.includes('Conflicting paths for pitems/:id'), `expected param conflict message, got: ${body}`);
 	});
 });
