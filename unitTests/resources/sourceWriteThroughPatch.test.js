@@ -626,6 +626,7 @@ describe('Incremental writes through a caching table to its source', function ()
 			it('sends nothing more to the source once another write failed its transaction', async function () {
 				const Refusing = cachingTable(classSource(makeOrigin(), []));
 				seed(origin, 'kept');
+				const answer = gate(origin);
 				const context = {};
 				const committing = transaction(context, async () => {
 					const patching = Table.patch('kept', { title: 'patched' }, context);
@@ -641,6 +642,7 @@ describe('Incremental writes through a caching table to its source', function ()
 					await Refusing.put('refused', { title: 'replacement' }, context);
 				});
 				await assert.rejects(committing, (error) => error.statusCode === 405);
+				answer();
 				// asserts a non-event: the put and the queued delete would follow the read within a few turns
 				for (let turn = 0; turn < 5; turn++) await new Promise(setImmediate);
 				assert.strictEqual(origin.puts.length, 0);
