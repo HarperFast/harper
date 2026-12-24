@@ -1,10 +1,10 @@
 // Test-only component: makes a DETERMINISTIC subset of blob files on the SOURCE read back as core's
 // PENDING placeholder forever — the origin state behind the circular-503 wedge in harper-pro#432.
-// Every source read of such a blob rejects with `BlobReadError('Blob pending replication …', 503)`;
-// `sendBlobs` retries it in place (BLOB_SEND_RETRY_BACKOFF), then forwards `errorStatus: 503`,
-// which the receiver classifies as TRANSIENT and holds. Each reconnect re-streams the same record
-// and gets the same 503, so without an escalation budget the receiver's resume cursor is pinned
-// indefinitely.
+// Every source read of such a blob rejects with `BlobReadError('Blob pending replication …', 503)`.
+// With HARPER_TEST_BLOB_PENDING_IN_FLIGHT=1 (below), `sendBlobs` retries it in place
+// (BLOB_SEND_RETRY_BACKOFF), then forwards `errorStatus: 503`, which the receiver classifies as
+// TRANSIENT and holds. Each reconnect re-streams the same record and gets the same 503, so without an
+// escalation budget the receiver's resume cursor is pinned indefinitely.
 //
 // Mechanism: let each blob write complete normally. Core opens the file with `autoClose: false` and
 // finalizes the 8-byte header (type + size) with a positioned `fs.write` AFTER the stream's `finish`,
@@ -18,11 +18,17 @@
 // half of a repairability check. Install on the SOURCE node. Toggle on with
 // HARPER_TEST_BLOB_PENDING_MODULUS=<positive int>: a blob is stamped when
 // parseInt(fileId, 16) % modulus === 0, for at most HARPER_TEST_BLOB_PENDING_COUNT files (0 = all).
+//
+// A placeholder no receive on the node is completing is reported to peers as never received, not as a
+// 503 (harper#5527). HARPER_TEST_BLOB_PENDING_IN_FLIGHT=1 holds core's receive-in-flight registration
+// on each stamped file until it is healed, standing in for a receive that never ends: the 503-forever
+// source.
 import { createRequire } from 'node:module';
 
 const modulus = Number.parseInt(process.env.HARPER_TEST_BLOB_PENDING_MODULUS || '0', 10);
 const maxStamped = Number.parseInt(process.env.HARPER_TEST_BLOB_PENDING_COUNT || '0', 10);
 const healFile = process.env.HARPER_TEST_BLOB_PENDING_HEAL_FILE;
+const inFlight = process.env.HARPER_TEST_BLOB_PENDING_IN_FLIGHT === '1';
 const HEADER_SIZE = 8;
 const PENDING_HEADER_TYPE = Buffer.from([0x00, 0xfe]);
 const FINALIZE_POLL_MS = 10;
@@ -60,6 +66,15 @@ if (Number.isFinite(modulus) && modulus > 0) {
 			fs.closeSync(fd);
 		}
 	};
+	// The lock registerBlobReceiveInFlight takes for replication's localBlobReceiveKey. The fixture only
+	// stamps ids short enough that the file name is the whole file id.
+	const setInFlight = (p, held) => {
+		const database = path.basename(path.resolve(p, '../../..'));
+		const store = Object.values(databases[database] ?? {})[0]?.primaryStore;
+		const key = 'local:' + database + ':' + path.basename(p) + ':blob:receive';
+		const done = held ? store?.tryLock(key) : store?.unlock(key);
+		console.log('[blob-pending-source] ' + (held ? 'in flight ' : 'ended ') + p + ': ' + done);
+	};
 	const stampWhenFinalized = (p, attempt) => {
 		if (healed) return;
 		try {
@@ -71,6 +86,7 @@ if (Number.isFinite(modulus) && modulus > 0) {
 			}
 			rewriteHeaderType(p, PENDING_HEADER_TYPE);
 			stamped.set(p, header.subarray(0, 2));
+			if (inFlight) setInFlight(p, true);
 			console.log('[blob-pending-source] stamped ' + p + ' as PENDING #' + stamped.size);
 		} catch (err) {
 			console.log('[blob-pending-source] stamp skipped for ' + p + ': ' + err.message);
@@ -93,6 +109,7 @@ if (Number.isFinite(modulus) && modulus > 0) {
 			for (const [p, original] of stamped) {
 				try {
 					rewriteHeaderType(p, original);
+					if (inFlight) setInFlight(p, false);
 					restored++;
 				} catch (err) {
 					console.log('[blob-pending-source] heal skipped for ' + p + ': ' + err.message);

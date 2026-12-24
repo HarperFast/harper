@@ -99,7 +99,7 @@ const ERROR_TYPE = 0xff;
 // A write that aborted on a re-streamable external source (replication receive / origin fetch) stamps the
 // file with this type so a downstream read returns 503 (retry) rather than 500 (confidently incomplete).
 // The re-stream builds a fresh blob and takes a NEW file id (harper-pro's `createBlob` → `saveBlob`), so
-// this stub is orphaned rather than overwritten; a terminal give-up unlinks it (→ 404). No path rewrites
+// this stub is orphaned rather than overwritten; a terminal give-up unlinks a freshly minted one (→ 404). No path rewrites
 // a published blob file in place: `repairBlobFile` is the only same-id writer and it publishes via a
 // `.repair` temp + rename. Distinct from ERROR_TYPE (a permanent corrupt/error stub, replicated as-is).
 // See harper-pro#481.
@@ -141,8 +141,9 @@ export function unregisterBlobReceiveInFlight(fileId: string | null | undefined,
 		state.count--;
 		return;
 	}
-	if (state.hasLock) store.unlock(key);
+	// before the unlock: were it to throw, this thread would report the file in flight until it exits
 	receiveInFlight.delete(key);
+	if (state.hasLock) store.unlock(key);
 }
 
 export function isBlobReceiveInFlight(fileId: string | null | undefined, store: any): boolean {
@@ -155,6 +156,47 @@ export function isBlobReceiveInFlight(fileId: string | null | undefined, store: 
 		return false;
 	}
 	return true;
+}
+
+function pendingPlaceholderError(filePath: string): BlobReadError {
+	const error = new BlobReadError('Blob pending replication for ' + filePath, BLOB_UNAVAILABLE_STATUS);
+	error.pendingPlaceholder = true;
+	return error;
+}
+
+/** A direct read answers a PENDING placeholder with 503 whoever wrote it: an aborted receive, a backup capture. */
+export function isPendingPlaceholderError(error: unknown): boolean {
+	return (error as { pendingPlaceholder?: boolean } | null)?.pendingPlaceholder === true;
+}
+
+/**
+ * Whether the blob's file is a PENDING placeholder that nothing is writing: looked at under the writer
+ * lock, which a repair holds from its start until it has published, so the answer cannot straddle one.
+ * `undefined` when a writer holds the lock; false when the file could not be shown to be a placeholder.
+ */
+export function isIdlePendingPlaceholder(blob: Blob): boolean | undefined {
+	const storageInfo = storageInfoForBlob.get(blob);
+	const store = storageInfo?.store;
+	if (!storageInfo?.fileId || !store) return false;
+	const lockKey = storageInfo.fileId + ':blob';
+	let locked = false;
+	let fd: number | undefined;
+	try {
+		if (!(locked = store.tryLock(lockKey))) return undefined;
+		fd = openSync(getFilePath(storageInfo), 'r');
+		const header = Buffer.allocUnsafe(HEADER_SIZE);
+		return readSync(fd, header, 0, HEADER_SIZE, 0) === HEADER_SIZE && header.readUInt16BE(0) === PENDING_TYPE;
+	} catch (error) {
+		if ((error as { code?: string })?.code !== 'ENOENT')
+			logger.debug?.('Unable to inspect a pending blob placeholder', storageInfo.fileId, error);
+		return false;
+	} finally {
+		try {
+			if (fd !== undefined) closeSync(fd);
+		} finally {
+			if (locked) store.unlock(lockKey);
+		}
+	}
 }
 let currentBlobCallback: (blob: Blob) => Blob | void;
 export const Blob = global.Blob || polyfillBlob(); // use the global Blob class if it exists (it doesn't on Node v16)
@@ -308,6 +350,8 @@ class BlobReclamationBusyError extends Error {
 class BlobReadError extends Error {
 	statusCode: number;
 	code?: string;
+	/** The file is a PENDING placeholder: see `isPendingPlaceholderError`. */
+	pendingPlaceholder?: true;
 	constructor(message: string, statusCode: number) {
 		super(message);
 		this.name = 'BlobReadError';
@@ -456,7 +500,7 @@ class FileBackedBlob extends (Blob as unknown as { new (): Blob }) implements Bl
 					}
 					if (Number(headerValue >> 48n) === PENDING_TYPE) {
 						// half-replicated blob whose source stream aborted; the bytes are still expected — retry (harper-pro#481)
-						throw new BlobReadError('Blob pending replication for ' + filePath, BLOB_UNAVAILABLE_STATUS);
+						throw pendingPlaceholderError(filePath);
 					}
 
 					size = Number(headerValue & 0xffffffffffffn);
@@ -773,7 +817,7 @@ class FileBackedBlob extends (Blob as unknown as { new (): Blob }) implements Bl
 				);
 				throw type === ERROR_TYPE
 					? new BlobReadError('Error in blob: ' + message.subarray(0, messageBytes), BLOB_CORRUPT_STATUS)
-					: new BlobReadError('Blob pending replication for ' + filePath, BLOB_UNAVAILABLE_STATUS);
+					: pendingPlaceholderError(filePath);
 			}
 			const declaredSize = Number(headerValue & 0xffffffffffffn);
 			if (type === UNCOMPRESSED_TYPE) {
@@ -998,7 +1042,7 @@ class FileBackedBlob extends (Blob as unknown as { new (): Blob }) implements Bl
 							}
 							if (Number(headerValue >> 48n) === PENDING_TYPE) {
 								// half-replicated blob whose source stream aborted; the bytes are still expected — retry (harper-pro#481)
-								return onError(new BlobReadError('Blob pending replication for ' + filePath, BLOB_UNAVAILABLE_STATUS));
+								return onError(pendingPlaceholderError(filePath));
 							}
 							if (buffer[1] === DEFLATE_TYPE) {
 								// a deflate body cannot be length-checked or offset-seeked: this and every later
@@ -2464,9 +2508,17 @@ function writeBlobWithStream(
 		let armIdleTimer: (() => void) | undefined;
 		let idleTimeoutMs = 0;
 		let compressedStream: any;
+		// Never throws: every caller settles the repair next, and a store closed mid-repair refuses the
+		// unlock. A repair that never settled would keep its receive registration for good (harper#5527).
 		function unlockWriteLocks() {
-			if (repairTempLockKey) store.unlock(repairTempLockKey);
-			store.unlock(lockKey);
+			for (const key of [repairTempLockKey, lockKey]) {
+				if (!key) continue;
+				try {
+					store.unlock(key);
+				} catch (error) {
+					logger.debug?.('Could not release blob repair lock', key, error);
+				}
+			}
 		}
 		function closeWriteStreamFile() {
 			const fd = (writeStream as any)?.fd;
