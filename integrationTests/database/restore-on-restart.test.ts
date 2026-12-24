@@ -7,9 +7,12 @@
  */
 import { suite, test, before, after } from 'node:test';
 import { deepStrictEqual, ok, strictEqual } from 'node:assert';
-import { resolve } from 'node:path';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import {
+	killHarper,
 	setupHarperWithFixture,
 	startHarper,
 	teardownHarper,
@@ -19,9 +22,11 @@ import {
 const FIXTURE_PATH = resolve(import.meta.dirname, 'restore-on-restart');
 const DATABASE = 'restore_on_restart';
 const OPTIONS = {
-	config: { threads: { count: 2 }, logging: { console: true, level: 'error' } },
+	config: { threads: { count: 2 }, logging: { console: true, level: 'warn' } },
 	env: { HARPER_EXIT_ON_RESTART: '1' },
 };
+const RESTORE_SAFE_MODE_LOG = 'has not published, so this boot starts in safe mode and loads no component';
+const READ_ONLY_SKIP_LOG = 'Read-only mode: skipping startup restore recovery for';
 const JOB_TIMEOUT_MS = 120_000;
 const RESTART_EXIT_TIMEOUT_MS = 60_000;
 const skipSuite = process.env.HARPER_RUNTIME === 'bun' || process.platform === 'win32';
@@ -154,5 +159,146 @@ suite('restore_backup on_restart restores a component-held database', { skip: sk
 			listed.body.some((entry: any) => entry.backup_id === preRestoreId),
 			`the pre-restore backup is listed: ${listed.text}`
 		);
+	});
+
+	test('skips a pending on_restart restore on read-only boot (HARPER_READONLY, storage.readOnly and STORAGE_READONLY), leaves disk byte-identical without entering safe mode, and runs it on the next writable boot', async () => {
+		function treeSnapshot(paths: string[]): Record<string, string> {
+			const out: Record<string, string> = {};
+			function walk(target: string): void {
+				if (!existsSync(target)) {
+					out[target] = '<absent>';
+					return;
+				}
+				const stat = statSync(target);
+				if (!stat.isDirectory()) {
+					out[target] = createHash('sha256').update(readFileSync(target)).digest('hex');
+					return;
+				}
+				const entries = readdirSync(target).sort();
+				if (entries.length === 0) out[target] = '<empty-dir>';
+				for (const name of entries) walk(join(target, name));
+			}
+			for (const p of paths) walk(p);
+			return out;
+		}
+
+		const logDirs = new Set<string>();
+		function logText(): string {
+			if (ctx.harper.logDir) logDirs.add(ctx.harper.logDir);
+			const files = [...logDirs].map((dir) => join(dir, 'hdb.log'));
+			files.push(join(ctx.harper.dataRootDir, 'log', 'hdb.log'));
+			return [...new Set(files)]
+				.filter((file) => existsSync(file))
+				.map((file) => readFileSync(file, 'utf8'))
+				.join('\n');
+		}
+
+		await blobs({ action: 'put', id: 'ro-a', label: 'ro-backed-up', seed: 'ro-a-backed-up' });
+		const backedUp = await blobs({ action: 'snapshot' });
+		const backup = await settledJob(startJob(await op({ operation: 'create_backup', database: DATABASE })));
+		strictEqual(backup.status, 'COMPLETE', `create_backup failed: ${JSON.stringify(backup)}`);
+		const backupId = backup.result?.backup_id;
+		ok(Number.isInteger(backupId), `no backup_id in ${JSON.stringify(backup)}`);
+
+		await blobs({ action: 'put', id: 'ro-a', label: 'ro-live', seed: 'ro-a-live' });
+		await blobs({ action: 'put', id: 'ro-only-live', label: 'ro-live' });
+		const live = await blobs({ action: 'snapshot' });
+		ok(live['ro-a'].sha256 !== backedUp['ro-a'].sha256 && live['ro-only-live'], 'precondition: live differs');
+
+		const proc = ctx.harper.process;
+		const exited = new Promise<void>((resolveExit) => {
+			if (proc.exitCode !== null || proc.signalCode !== null) resolveExit();
+			else proc.once('exit', () => resolveExit());
+		});
+		const jobId = startJob(
+			await op({
+				operation: 'restore_backup',
+				database: DATABASE,
+				backup_id: backupId,
+				on_restart: true,
+				retain_previous: false,
+			})
+		);
+		let exitTimer: NodeJS.Timeout | undefined;
+		await Promise.race([
+			exited,
+			new Promise((_, reject) => {
+				exitTimer = setTimeout(
+					() => reject(new Error('Harper did not restart for the pending restore')),
+					RESTART_EXIT_TIMEOUT_MS
+				);
+			}),
+		]).finally(() => clearTimeout(exitTimer));
+
+		const dataRoot = ctx.harper.dataRootDir;
+		const metaDir = join(dataRoot, 'database', '`restore`');
+		const stagedArea = join(metaDir, 'readonly-test.staged', 'dead-incarnation-1');
+		mkdirSync(stagedArea, { recursive: true });
+		writeFileSync(join(stagedArea, 'part.bin'), 'staged-bytes');
+		const lockFile = join(dataRoot, '.restore-extraction.lock');
+		writeFileSync(
+			lockFile,
+			JSON.stringify({
+				incarnation: 'dead-incarnation',
+				thread_id: 1,
+				pid: 999999999,
+				staging_id: 'stale-stage',
+				areas: [stagedArea],
+			})
+		);
+
+		const watchedPaths = [
+			join(dataRoot, 'database', DATABASE),
+			join(dataRoot, 'blobs'),
+			join(dataRoot, 'backup', DATABASE),
+			metaDir,
+			lockFile,
+		];
+		const before = treeSnapshot(watchedPaths);
+		const matchingSkipWarnings = () =>
+			logText()
+				.split('\n')
+				.filter((line) => line.includes(READ_ONLY_SKIP_LOG) && line.includes(`'${DATABASE}' (on_restart, pending)`))
+				.length;
+		const readOnlyBoots = [
+			{ name: 'HARPER_READONLY=1', options: { ...OPTIONS, env: { ...OPTIONS.env, HARPER_READONLY: '1' } } },
+			{
+				name: 'storage.readOnly=true',
+				options: { ...OPTIONS, config: { ...OPTIONS.config, storage: { readOnly: true } } },
+			},
+			{ name: 'STORAGE_READONLY=true', options: { ...OPTIONS, env: { ...OPTIONS.env, STORAGE_READONLY: 'true' } } },
+		];
+		for (const { name, options } of readOnlyBoots) {
+			const warningsBefore = matchingSkipWarnings();
+			await startHarper(ctx, options);
+			const job = await op({ operation: 'get_job', id: jobId });
+			const row = Array.isArray(job.body) ? job.body[0] : job.body;
+			strictEqual(row?.status, 'IN_PROGRESS', `pending job must stay IN_PROGRESS (${name}): ${job.text}`);
+			strictEqual(row?.deferred_to, 'restore-intent');
+			await until(`read-only skip warning in hdb.log (${name})`, 15_000, async () =>
+				matchingSkipWarnings() >= warningsBefore + 1 ? true : undefined
+			);
+			await killHarper(ctx);
+			deepStrictEqual(
+				treeSnapshot(watchedPaths),
+				before,
+				`${name} boot must leave live DB, blobs, backup repo, receipts, markers, staging and extraction lock byte-identical`
+			);
+			strictEqual(logText().includes(RESTORE_SAFE_MODE_LOG), false, `${name} boot must not enter safe mode`);
+		}
+
+		// the STORAGE_READONLY boot saved its setting to the config file
+		await startHarper(ctx, { ...OPTIONS, env: { ...OPTIONS.env, STORAGE_READONLY: 'false' } });
+		const restored = await settledJob(jobId);
+		strictEqual(restored.status, 'COMPLETE', `restore_backup failed on writable boot: ${JSON.stringify(restored)}`);
+		strictEqual(restored.result?.backup_id, backupId);
+		strictEqual(existsSync(stagedArea), false, 'writable boot sweeps orphaned staging dir');
+		strictEqual(existsSync(lockFile), false, 'writable boot clears stale extraction lock');
+
+		const after = await until('the component route after writable boot', JOB_TIMEOUT_MS, async () => {
+			const r = await post(`${ctx.harper.httpURL}/RestoreRestartBlobs/`, { action: 'snapshot' });
+			return r.status === 200 ? r.body : undefined;
+		});
+		deepStrictEqual(after, backedUp, 'following writable boot restores exact records and blob bytes');
 	});
 });

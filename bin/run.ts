@@ -98,12 +98,6 @@ async function initialize(calledByInstall = false, calledByMain = false) {
 	// Check to see if HDB is installed, if it isn't we call install.
 	console.log(chalk.magenta(`Starting ${PRODUCT_NAME}...`));
 
-	// Display read-only mode warning early, before database initialization
-	if (isReadOnlyMode()) {
-		console.log(chalk.yellow('\n*** RUNNING IN READ-ONLY MODE ***'));
-		console.log(chalk.yellow('Database writes are disabled. Analytics collection is disabled.\n'));
-	}
-
 	addUnhandleRejectionListener();
 
 	hdbLogger.suppressLogging?.(() => {
@@ -113,6 +107,8 @@ async function initialize(calledByInstall = false, calledByMain = false) {
 	let installedDuringInit = false;
 	if (installation.isHdbInstalled(env, hdbLogger) === false) {
 		console.log(HDB_NOT_FOUND_MSG);
+		// caches the mode now: the install applies storage.readOnly, but has to create the system database
+		isReadOnlyMode();
 		try {
 			await install();
 			installedDuringInit = true;
@@ -135,8 +131,21 @@ async function initialize(calledByInstall = false, calledByMain = false) {
 		parsedArgs = filterArgsAgainstRuntimeConfig(parsedArgs);
 
 		if (!hdbUtils.isEmpty(parsedArgs) && !hdbUtils.isEmptyOrZeroLength(Object.keys(parsedArgs))) {
+			// The update reloads the file, which lacks an env config layer that a full volume refused to save, so
+			// cache read-only mode first unless an argument sets it
+			if (
+				env.get(CONFIG_PARAMS.STORAGE_READONLY) &&
+				parsedArgs[CONFIG_PARAMS.STORAGE_READONLY.toLowerCase()] === undefined
+			)
+				isReadOnlyMode();
 			configUtils.updateConfigValue(undefined, undefined, parsedArgs, true, true);
 		}
+	}
+
+	// Follows the config update, which can set storage.readOnly
+	if (isReadOnlyMode()) {
+		console.log(chalk.yellow('\n*** RUNNING IN READ-ONLY MODE ***'));
+		console.log(chalk.yellow('Database writes are disabled. Analytics collection is disabled.\n'));
 	}
 
 	// if this process is Harper restarting, the parent could still be compacting RocksDB on exit,

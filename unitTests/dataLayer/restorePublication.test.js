@@ -4,7 +4,7 @@ const testUtils = require('../testUtils');
 testUtils.preTestPrep();
 
 const assert = require('node:assert');
-const { randomBytes, randomUUID } = require('node:crypto');
+const { createHash, randomBytes, randomUUID } = require('node:crypto');
 const {
 	existsSync,
 	lstatSync,
@@ -14,6 +14,7 @@ const {
 	readFileSync,
 	renameSync,
 	rmSync,
+	statSync,
 	symlinkSync,
 	unlinkSync,
 	writeFileSync,
@@ -22,8 +23,10 @@ const { tmpdir } = require('node:os');
 const { join, resolve } = require('node:path');
 const { writeUnsupportedTableFormat } = require('./fixtures/backupFiles.js');
 const env = require('#src/utility/environment/environmentManager');
+const logger = require('#src/utility/logging/harper_logger');
 const { CONFIG_PARAMS, JOB_STATUS_ENUM, SYSTEM_TABLE_NAMES } = require('#src/utility/hdbTerms');
 const {
+	__setReadOnlyModeForTest,
 	closeDatabase,
 	databaseRoots,
 	getDatabases,
@@ -34,6 +37,7 @@ const {
 const { createBlob, getBlobPathsForDatabaseName } = require('#src/resources/blob');
 const { setAnalyticsEnabled } = require('#src/resources/analytics/write');
 const { setMainIsWorker } = require('#src/server/threads/manageThreads');
+const { extractionLockPath } = require('#src/dataLayer/archiveExtractionLock');
 const {
 	backupDirForDatabase,
 	createBackup,
@@ -56,11 +60,13 @@ const {
 	readRestoringMarkerSource,
 	releaseRestoreLock,
 	restoreMarkerPresent,
+	restoreMetaDir,
+	restoreMetaKey,
 	restoreSourceId,
 	restoringMarkerPath,
 } = require('#src/dataLayer/restoreMarker');
 const restoreReceiptModule = require('#js/dataLayer/restoreReceipt');
-const { readRestoreReceipt, restoreReceiptPath, writeRestoreReceipt } = restoreReceiptModule;
+const { newRestoreReceipt, readRestoreReceipt, restoreReceiptPath, writeRestoreReceipt } = restoreReceiptModule;
 const {
 	finishCommittedRestoresBeforeStartup,
 	finishOutstandingRestore,
@@ -68,6 +74,7 @@ const {
 	releaseReceiptPins,
 	resetStartupRecoveryForTesting,
 	scanRestoreReceipts,
+	unpublishedRestoreBlocksComponents,
 } = require('#src/dataLayer/restorePublication');
 const restoreChildRunnerModule = require('#js/dataLayer/restoreChildRunner');
 const backupRepositoryModule = require('#js/dataLayer/backupRepository');
@@ -84,6 +91,47 @@ function replaceExport(module, name, replacement) {
 	return () => {
 		module[name] = original;
 	};
+}
+
+function treeSnapshot(paths) {
+	const out = {};
+	function walk(target) {
+		if (!existsSync(target)) {
+			out[target] = '<absent>';
+			return;
+		}
+		const stat = statSync(target);
+		if (!stat.isDirectory()) {
+			out[target] = createHash('sha256').update(readFileSync(target)).digest('hex');
+			return;
+		}
+		const entries = readdirSync(target).sort();
+		if (entries.length === 0) out[target] = '<empty-dir>';
+		for (const name of entries) walk(join(target, name));
+	}
+	for (const p of paths) walk(p);
+	return out;
+}
+
+async function captureLog(level, fn, target = logger) {
+	const lines = [];
+	const original = target[level];
+	const foreign = `foreign-${level}-${randomUUID()}`;
+	target[level] = (...args) => {
+		lines.push(args.map(String).join(' '));
+		return original.apply(target, args);
+	};
+	try {
+		target[level](foreign);
+		const result = await fn();
+		return { result, lines, foreign };
+	} finally {
+		target[level] = original;
+	}
+}
+
+function captureWarnings(fn) {
+	return captureLog('warn', fn);
 }
 
 const SU = { hdb_user: { username: 'admin', role: { permission: { super_user: true } } } };
@@ -1193,6 +1241,543 @@ describeUnlessLmdb('restore publication', function () {
 			assert.strictEqual(readRestoreReceipt(blocked.dir).kind, 'absent');
 			assert.strictEqual(restoreMarkerPresent(blocked.dir), false);
 		});
+	});
+
+	describe('read-only boot skips restore publication and recovery', function () {
+		afterEach(function () {
+			__setReadOnlyModeForTest(undefined);
+			resetStartupRecoveryForTesting();
+		});
+
+		for (const retainPrevious of [true, false]) {
+			it(`leaves a pending on_restart restore (retain_previous=${retainPrevious}) byte-identical in read-only mode, logs one warning without entering safe mode, and runs it on the next writable boot`, async function () {
+				const fixture = await seededDatabase();
+				const { jobId } = await requestRestore(fixture.name, {
+					backup_id: fixture.backupId,
+					on_restart: true,
+					retain_previous: retainPrevious,
+				});
+				await closeDatabase(fixture.name);
+
+				const stagedArea = join(
+					restoreMetaDir(fixture.dir),
+					`${restoreMetaKey(fixture.dir)}.staged`,
+					`dead-incarnation-${randomUUID()}`
+				);
+				mkdirSync(stagedArea, { recursive: true });
+				writeFileSync(join(stagedArea, 'staged.bin'), 'staged-bytes');
+				const lockFile = extractionLockPath();
+				writeFileSync(
+					lockFile,
+					JSON.stringify({
+						incarnation: 'dead-incarnation',
+						thread_id: 1,
+						pid: 999999999,
+						staging_id: 'stale-stage',
+						areas: [stagedArea],
+					})
+				);
+
+				const watchedPaths = [
+					fixture.dir,
+					...getBlobPathsForDatabaseName(fixture.name),
+					fixture.backupDir,
+					restoreMetaDir(fixture.dir),
+					lockFile,
+				];
+				const before = treeSnapshot(watchedPaths);
+				__setReadOnlyModeForTest(true);
+				try {
+					const {
+						result: owned,
+						lines,
+						foreign,
+					} = await captureWarnings(async () => {
+						await finishCommittedRestoresBeforeStartup();
+						resetStartupRecoveryForTesting();
+						const first = await recoverRestoresAtStartup();
+						const second = await recoverRestoresAtStartup();
+						assert.strictEqual(second, first);
+						return first;
+					});
+
+					assert.deepStrictEqual(
+						treeSnapshot(watchedPaths),
+						before,
+						'read-only boot must leave all files byte-identical'
+					);
+					assert.strictEqual(restoreMarkerPresent(fixture.dir), false, 'no .restoring marker created');
+					assert.strictEqual(
+						unpublishedRestoreBlocksComponents(),
+						undefined,
+						'read-only boot must not enter restore safe mode'
+					);
+					assert.ok(owned.has(jobId), 'pending on_restart job remains owned by its receipt');
+					assert.ok(lines.includes(foreign), 'positive control: foreign warning captured');
+					const matching = lines.filter((line) => line.includes(fixture.name));
+					assert.strictEqual(
+						matching.length,
+						1,
+						`expected exactly one warning naming ${fixture.name}; matched=${JSON.stringify(matching)} all=${JSON.stringify(lines)}`
+					);
+					assert.match(matching[0], /read-only/i);
+					assert.match(matching[0], /next writable boot/i);
+				} finally {
+					__setReadOnlyModeForTest(undefined);
+				}
+
+				resetStartupRecoveryForTesting();
+				await recoverRestoresAtStartup();
+				assert.strictEqual(readRestoreReceipt(fixture.dir).kind, 'absent');
+				assert.strictEqual(restoreMarkerPresent(fixture.dir), false);
+				assert.deepStrictEqual(pinsOf(fixture), []);
+				assert.strictEqual(existsSync(stagedArea), false, 'writable boot sweeps orphaned staging dir');
+				assert.strictEqual(existsSync(lockFile), false, 'writable boot clears stale extraction lock');
+				const settled = await job(jobId);
+				assert.strictEqual(settled.status, JOB_STATUS_ENUM.COMPLETE);
+				assert.strictEqual(settled.result.backup_id, fixture.backupId);
+				if (retainPrevious) assert.ok(Number.isInteger(settled.result.pre_restore_backup_id));
+				assert.deepStrictEqual(await snapshot(loadedItems(fixture.name)), fixture.backedUp);
+			});
+		}
+
+		it('skips committed and abandoned applying receipts in both startup hooks during read-only mode', async function () {
+			const committed = await seededDatabase();
+			const abandoned = await seededDatabase();
+			await plantCommittedRestore(committed);
+			await abandonClaim(abandoned, 'offline');
+			await closeDatabase(abandoned.name);
+
+			const watchedPaths = [
+				committed.dir,
+				committed.backupDir,
+				abandoned.dir,
+				abandoned.backupDir,
+				restoreMetaDir(committed.dir),
+			];
+			const before = treeSnapshot(watchedPaths);
+			__setReadOnlyModeForTest(true);
+			try {
+				const { lines, foreign } = await captureWarnings(async () => {
+					await finishCommittedRestoresBeforeStartup();
+					resetStartupRecoveryForTesting();
+					await recoverRestoresAtStartup();
+				});
+
+				const hookErrors = await captureLog('error', () => finishCommittedRestoresBeforeStartup());
+				assert.ok(hookErrors.lines.includes(hookErrors.foreign), 'positive control: foreign error captured');
+				const abandonedErrors = hookErrors.lines.filter((line) => line.includes(abandoned.name));
+				assert.strictEqual(abandonedErrors.length, 1, `all=${JSON.stringify(hookErrors.lines)}`);
+				assert.match(abandonedErrors[0], /a writable boot is required/);
+
+				assert.deepStrictEqual(treeSnapshot(watchedPaths), before);
+				assert.strictEqual(receiptOf(committed.dir).state, 'committed');
+				assert.strictEqual(restoreMarkerPresent(committed.dir), true);
+				assert.strictEqual(receiptOf(abandoned.dir).state, 'applying');
+				assert.ok(lines.includes(foreign), 'positive control: foreign warning captured');
+				const matching = lines.filter((line) => line.includes(committed.name) || line.includes(abandoned.name));
+				assert.strictEqual(
+					matching.length,
+					1,
+					`expected one combined warning naming both restores; matched=${JSON.stringify(matching)} all=${JSON.stringify(lines)}`
+				);
+				assert.ok(matching[0].includes(committed.name) && matching[0].includes(abandoned.name));
+
+				const scanErrors = await captureLog(
+					'error',
+					() => {
+						assert.strictEqual(loadedItems(committed.name), undefined);
+					},
+					logger.forComponent('storage')
+				);
+				assert.ok(scanErrors.lines.includes(scanErrors.foreign), 'positive control: foreign error captured');
+				const committedErrors = scanErrors.lines.filter((line) => line.includes(committed.name));
+				assert.strictEqual(committedErrors.length, 1, `expected one scan error for ${committed.name}`);
+				assert.match(committedErrors[0], /start Harper writable to finish publishing it/);
+				assert.doesNotMatch(committedErrors[0], /rerun the restore/);
+			} finally {
+				__setReadOnlyModeForTest(undefined);
+			}
+
+			await finishCommittedRestoresBeforeStartup();
+			assert.strictEqual(readRestoreReceipt(committed.dir).kind, 'absent');
+			assert.strictEqual(restoreMarkerPresent(committed.dir), false);
+			assert.strictEqual(readRestoreReceipt(abandoned.dir).kind, 'absent');
+			assert.deepStrictEqual(pinsOf(committed), []);
+			assert.deepStrictEqual(pinsOf(abandoned), []);
+		});
+	});
+});
+
+describe('read-only startup restore hooks (engine-independent)', function () {
+	const databasesModule = require('#js/resources/databases');
+	let tempRoot;
+	let originalDatabaseRoots;
+	let lockFile;
+
+	beforeEach(function () {
+		tempRoot = mkdtempSync(join(tmpdir(), 'harper-ro-restore-'));
+		originalDatabaseRoots = databasesModule.databaseRoots;
+		databasesModule.databaseRoots = () => [tempRoot];
+		lockFile = extractionLockPath();
+		rmSync(lockFile, { force: true });
+	});
+
+	afterEach(function () {
+		__setReadOnlyModeForTest(undefined);
+		resetStartupRecoveryForTesting();
+		if (originalDatabaseRoots) databasesModule.databaseRoots = originalDatabaseRoots;
+		if (lockFile) rmSync(lockFile, { force: true });
+		if (tempRoot) rmSync(tempRoot, { recursive: true, force: true });
+	});
+
+	it('leaves receipts, markers, backup pins, live dirs, staging dirs and extraction locks byte-identical regardless of storage engine', async function () {
+		const pendingDb = `ro_pending_${process.pid}_${Date.now()}`;
+		const committedDb = `ro_committed_${process.pid}_${Date.now()}`;
+		const abandonedDb = `ro_abandoned_${process.pid}_${Date.now()}`;
+		const pendingDir = join(tempRoot, pendingDb);
+		const committedDir = join(tempRoot, committedDb);
+		const abandonedDir = join(tempRoot, abandonedDb);
+		const backupDir = join(tempRoot, 'backups');
+		const blobDir = join(tempRoot, 'blobs');
+		mkdirSync(pendingDir, { recursive: true });
+		mkdirSync(committedDir, { recursive: true });
+		mkdirSync(abandonedDir, { recursive: true });
+		mkdirSync(join(backupDir, 'pins'), { recursive: true });
+		mkdirSync(blobDir, { recursive: true });
+		writeFileSync(join(pendingDir, 'data.bin'), 'live-db-bytes');
+		writeFileSync(join(blobDir, 'blob.bin'), 'live-blob-bytes');
+		writeFileSync(join(backupDir, 'pins', 'pin-1.json'), JSON.stringify({ pin_id: 'pin-1', backup_id: 1 }));
+
+		const pendingJobId = randomUUID();
+		for (const [dir, receipt, withMarker] of [
+			[
+				pendingDir,
+				newRestoreReceipt({
+					route: 'on_restart',
+					state: 'pending',
+					database: pendingDb,
+					database_path: pendingDir,
+					source_database: pendingDb,
+					backup_dir: backupDir,
+					backup_id: 1,
+					job_id: pendingJobId,
+					source_pin_id: 'pin-1',
+					retain_previous: false,
+					options: {},
+				}),
+				false,
+			],
+			[
+				committedDir,
+				newRestoreReceipt({
+					route: 'offline',
+					state: 'committed',
+					database: committedDb,
+					database_path: committedDir,
+					source_database: committedDb,
+					backup_dir: backupDir,
+					backup_id: 2,
+					source_pin_id: 'pin-1',
+					options: {},
+				}),
+				true,
+			],
+			[
+				abandonedDir,
+				newRestoreReceipt({
+					route: 'offline',
+					state: 'applying',
+					database: abandonedDb,
+					database_path: abandonedDir,
+					source_database: abandonedDb,
+					backup_dir: backupDir,
+					backup_id: 3,
+					source_pin_id: 'pin-1',
+					options: {},
+				}),
+				false,
+			],
+		]) {
+			const lock = acquireRestoreLock(dir);
+			try {
+				writeRestoreReceipt(lock, receipt);
+				if (withMarker) markRestoreDestructive(lock);
+			} finally {
+				releaseRestoreLock(lock);
+			}
+		}
+
+		const stagedArea = join(
+			restoreMetaDir(pendingDir),
+			`${restoreMetaKey(pendingDir)}.staged`,
+			`dead-incarnation-${randomUUID()}`
+		);
+		mkdirSync(stagedArea, { recursive: true });
+		writeFileSync(join(stagedArea, 'part.bin'), 'staged-part');
+		writeFileSync(
+			lockFile,
+			JSON.stringify({
+				incarnation: 'dead-incarnation',
+				thread_id: 1,
+				pid: 999999999,
+				staging_id: 'stale-stage',
+				areas: [stagedArea],
+			})
+		);
+
+		const watched = [tempRoot, lockFile];
+		const before = treeSnapshot(watched);
+
+		__setReadOnlyModeForTest(true);
+		const {
+			result: owned,
+			lines,
+			foreign,
+		} = await captureWarnings(async () => {
+			await finishCommittedRestoresBeforeStartup([tempRoot]);
+			resetStartupRecoveryForTesting();
+			return recoverRestoresAtStartup();
+		});
+
+		assert.deepStrictEqual(treeSnapshot(watched), before);
+		assert.strictEqual(unpublishedRestoreBlocksComponents(), undefined);
+		assert.ok(owned.has(pendingJobId));
+		assert.ok(lines.includes(foreign), 'positive control: foreign warning captured');
+		const matching = lines.filter(
+			(line) => line.includes(pendingDb) || line.includes(committedDb) || line.includes(abandonedDb)
+		);
+		assert.strictEqual(
+			matching.length,
+			1,
+			`expected one warning naming all pending restores; matched=${JSON.stringify(matching)} all=${JSON.stringify(lines)}`
+		);
+		assert.ok(
+			matching[0].includes(pendingDb) && matching[0].includes(committedDb) && matching[0].includes(abandonedDb),
+			`warning must name all pending databases: ${matching[0]}`
+		);
+	});
+
+	it('logs no warning when read-only boot finds no receipts, while still leaving staging and extraction lock untouched', async function () {
+		const stagedArea = join(tempRoot, '`restore`', 'deadbeef.staged', `dead-incarnation-${randomUUID()}`);
+		mkdirSync(stagedArea, { recursive: true });
+		writeFileSync(join(stagedArea, 'part.bin'), 'staged-part');
+		writeFileSync(
+			lockFile,
+			JSON.stringify({
+				incarnation: 'dead-incarnation',
+				thread_id: 1,
+				pid: 999999999,
+				staging_id: 'stale-stage',
+				areas: [stagedArea],
+			})
+		);
+		const before = treeSnapshot([tempRoot, lockFile]);
+
+		__setReadOnlyModeForTest(true);
+		const {
+			result: owned,
+			lines,
+			foreign,
+		} = await captureWarnings(async () => {
+			await finishCommittedRestoresBeforeStartup([tempRoot]);
+			resetStartupRecoveryForTesting();
+			return recoverRestoresAtStartup();
+		});
+
+		assert.deepStrictEqual(treeSnapshot([tempRoot, lockFile]), before);
+		assert.strictEqual(owned.size, 0);
+		assert.ok(lines.includes(foreign), 'positive control: foreign warning captured');
+		const matching = lines.filter((line) => /skipping startup restore recovery/i.test(line));
+		assert.deepStrictEqual(matching, []);
+	});
+
+	it('logs an error in finishCommittedRestoresBeforeStartup when a committed system receipt needs a writable boot', async function () {
+		const systemDir = join(tempRoot, 'system');
+		const backupDir = join(tempRoot, 'backups');
+		mkdirSync(systemDir, { recursive: true });
+		mkdirSync(join(backupDir, 'pins'), { recursive: true });
+		const lock = acquireRestoreLock(systemDir);
+		try {
+			writeRestoreReceipt(
+				lock,
+				newRestoreReceipt({
+					route: 'offline',
+					state: 'committed',
+					database: 'system',
+					database_path: systemDir,
+					source_database: 'system',
+					backup_dir: backupDir,
+					backup_id: 1,
+					options: {},
+				})
+			);
+			markRestoreDestructive(lock);
+		} finally {
+			releaseRestoreLock(lock);
+		}
+		const before = treeSnapshot([tempRoot]);
+
+		__setReadOnlyModeForTest(true);
+		const { lines, foreign } = await captureLog('error', () => finishCommittedRestoresBeforeStartup([tempRoot]));
+
+		assert.deepStrictEqual(treeSnapshot([tempRoot]), before);
+		assert.ok(lines.includes(foreign), 'positive control: foreign error captured');
+		const matching = lines.filter((line) => /skipping pre-startup restore settlement for 'system'/i.test(line));
+		assert.strictEqual(matching.length, 1, `expected one system error; all=${JSON.stringify(lines)}`);
+		assert.match(matching[0], /writable boot is required/i);
+	});
+
+	it('logs no error for a committed system receipt whose marker is already cleared, since system loads', async function () {
+		const systemDir = join(tempRoot, 'system');
+		mkdirSync(systemDir, { recursive: true });
+		const lock = acquireRestoreLock(systemDir);
+		try {
+			writeRestoreReceipt(
+				lock,
+				newRestoreReceipt({
+					route: 'offline',
+					state: 'committed',
+					database: 'system',
+					database_path: systemDir,
+					source_database: 'system',
+					backup_dir: join(tempRoot, 'backups'),
+					backup_id: 1,
+					options: {},
+				})
+			);
+		} finally {
+			releaseRestoreLock(lock);
+		}
+		const before = treeSnapshot([tempRoot]);
+
+		__setReadOnlyModeForTest(true);
+		const { lines, foreign } = await captureLog('error', () => finishCommittedRestoresBeforeStartup([tempRoot]));
+
+		assert.deepStrictEqual(treeSnapshot([tempRoot]), before);
+		assert.ok(lines.includes(foreign), 'positive control: foreign error captured');
+		assert.deepStrictEqual(
+			lines.filter((line) => /skipping pre-startup restore settlement/i.test(line)),
+			[]
+		);
+	});
+
+	for (const copied of [false, true]) {
+		it(`offers cancel=true only for a stopped restore that had not begun replacing its database${copied ? ', in a copied data root' : ''}`, async function () {
+			const originalRoot = join(tempRoot, 'original');
+			const names = { withdrawable: `ro_stopped_${process.pid}`, replacing: `ro_replacing_${process.pid}` };
+			for (const [kind, name] of Object.entries(names)) {
+				const directory = join(originalRoot, name);
+				mkdirSync(directory, { recursive: true });
+				const lock = acquireRestoreLock(directory);
+				try {
+					writeRestoreReceipt(
+						lock,
+						newRestoreReceipt({
+							route: 'on_restart',
+							state: 'terminal',
+							database: name,
+							database_path: directory,
+							source_database: name,
+							backup_dir: join(tempRoot, 'backups'),
+							backup_id: 1,
+							options: {},
+						})
+					);
+					if (kind === 'replacing') markRestoreDestructive(lock);
+				} finally {
+					releaseRestoreLock(lock);
+				}
+			}
+
+			const root = copied ? join(tempRoot, 'copy') : originalRoot;
+			if (copied) renameSync(originalRoot, root);
+			databasesModule.databaseRoots = () => [root];
+
+			__setReadOnlyModeForTest(true);
+			const { lines } = await captureWarnings(() => recoverRestoresAtStartup());
+
+			const warning = lines.find((line) => line.includes(names.replacing)) ?? '';
+			assert.ok(
+				warning.includes(`'${names.withdrawable}' (on_restart, terminal, so it needs another restore or cancel=true)`),
+				warning
+			);
+			assert.ok(warning.includes(`'${names.replacing}' (on_restart, terminal, so it needs another restore)`), warning);
+		});
+	}
+
+	it('reads the markers of a copied data root, not of the root its receipts name', async function () {
+		const originalRoot = join(tempRoot, 'original');
+		const copiedRoot = join(tempRoot, 'copy');
+		const replacing = `ro_copied_${process.pid}`;
+		for (const [name, state] of [
+			['system', 'committed'],
+			[replacing, 'applying'],
+		]) {
+			const directory = join(originalRoot, name);
+			mkdirSync(directory, { recursive: true });
+			const lock = acquireRestoreLock(directory);
+			try {
+				writeRestoreReceipt(
+					lock,
+					newRestoreReceipt({
+						route: 'offline',
+						state,
+						database: name,
+						database_path: directory,
+						source_database: name,
+						backup_dir: join(tempRoot, 'backups'),
+						backup_id: 1,
+						options: {},
+					})
+				);
+				markRestoreDestructive(lock);
+			} finally {
+				releaseRestoreLock(lock);
+			}
+		}
+		renameSync(originalRoot, copiedRoot);
+
+		__setReadOnlyModeForTest(true);
+		const { lines } = await captureLog('error', () => finishCommittedRestoresBeforeStartup([copiedRoot]));
+
+		const settlement = lines.filter((line) => line.includes('skipping pre-startup restore settlement'));
+		assert.strictEqual(settlement.length, 1, JSON.stringify(settlement));
+		assert.ok(settlement[0].includes("for 'system'"), settlement[0]);
+	});
+
+	it('still reports restore safe mode for a pending on_restart receipt whose earlier attempt already started', async function () {
+		const dbName = `ro_started_${process.pid}_${Date.now()}`;
+		const dbDir = join(tempRoot, dbName);
+		const backupDir = join(tempRoot, 'backups');
+		mkdirSync(dbDir, { recursive: true });
+		mkdirSync(backupDir, { recursive: true });
+		const lock = acquireRestoreLock(dbDir);
+		try {
+			writeRestoreReceipt(
+				lock,
+				newRestoreReceipt({
+					route: 'on_restart',
+					state: 'pending',
+					database: dbName,
+					database_path: dbDir,
+					source_database: dbName,
+					backup_dir: backupDir,
+					backup_id: 1,
+					pre_restore_started_at: Date.now(),
+					options: {},
+				})
+			);
+		} finally {
+			releaseRestoreLock(lock);
+		}
+		const before = treeSnapshot([tempRoot]);
+
+		__setReadOnlyModeForTest(true);
+		await recoverRestoresAtStartup();
+
+		assert.deepStrictEqual(treeSnapshot([tempRoot]), before);
+		assert.strictEqual(unpublishedRestoreBlocksComponents(), dbName);
 	});
 });
 

@@ -1871,6 +1871,13 @@ function reportRelationshipError(key: string, message: string): void {
 	logger.error(message);
 }
 
+function incompleteRestoreAdvice(databaseName: string): string {
+	if (!isReadOnlyMode()) return 'rerun the restore to recover';
+	// an unloaded system database stops a writable start too
+	if (databaseName === 'system') return 'finish or rerun the restore with Harper stopped';
+	return 'start Harper writable, then finish or rerun the restore if it is still blocked';
+}
+
 /**
  * Scan a databases directory's entries for restore lock/marker files and return the names of
  * databases that must not be loaded: a held restore lock means a restore is in progress in some
@@ -1885,9 +1892,16 @@ function databasesBlockedByRestore(databasePath: string): Set<string> {
 			logger.warn(`A restore of database '${dbName}' is in progress; not loading it`);
 			blocked.add(dbName);
 		} else if (state === 'incomplete') {
-			logger.error(
-				`Incomplete restore of database '${dbName}' detected (a restore started but did not finish); not loading it — rerun the restore to recover`
-			);
+			const receipt = isReadOnlyMode() ? readRestoreReceipt(join(databasePath, dbName)) : undefined;
+			if (receipt?.kind === 'valid' && receipt.receipt.state === 'committed') {
+				logger.error(
+					`Restore of database '${dbName}' committed before a crash and was left unpublished in read-only mode; not loading it — start Harper writable to finish publishing it`
+				);
+			} else {
+				logger.error(
+					`Incomplete restore of database '${dbName}' detected (a restore started but did not finish); not loading it — ${incompleteRestoreAdvice(dbName)}`
+				);
+			}
 			blocked.add(dbName);
 		} else if (state === 'pending') {
 			// A reservation stops new opens, not a handle this thread holds: on_restart reserves a database every
@@ -3447,7 +3461,7 @@ function openUnlessBlocked(rootPath: string, dbName: string, load: () => void): 
 		(state) => {
 			// a drop holds this lock exclusively too, so 'in-progress' cannot be attributed to a restore
 			logger.warn(
-				`Not loading database '${dbName}': ${state === 'in-progress' ? 'a restore or drop is in progress' : state === 'pending' ? 'a restore has reserved it' : 'an incomplete restore must be rerun'}`
+				`Not loading database '${dbName}': ${state === 'in-progress' ? 'a restore or drop is in progress' : state === 'pending' ? 'a restore has reserved it' : `a restore did not finish; ${incompleteRestoreAdvice(dbName)}`}`
 			);
 			return undefined;
 		}
@@ -3466,7 +3480,9 @@ function throwBlockedByRestore(databaseName: string, restoreState: BlockedRestor
 			? `Database '${databaseName}' is being restored or dropped; retry when that completes`
 			: restoreState === 'pending'
 				? `Database '${databaseName}' is reserved by a restore that has not finished; it loads once that restore completes or is cancelled`
-				: `Database '${databaseName}' has an incomplete restore; rerun restore_backup to recover it`
+				: isReadOnlyMode()
+					? `Database '${databaseName}' has an unfinished restore; ${incompleteRestoreAdvice(databaseName)}`
+					: `Database '${databaseName}' has an incomplete restore; rerun restore_backup to recover it`
 	);
 	error.statusCode = 409;
 	throw error;
