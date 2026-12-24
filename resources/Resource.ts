@@ -1048,7 +1048,7 @@ function transactional(
 			const isSubscribeAction = options.method === 'subscribe' || options.method === 'connect';
 			// read before allowRead, which may write a select of its own
 			const selectedByCaller = isSubscribeAction && query?.select != null;
-			const runAction = (data: any) => {
+			const runAction = (data: any, admittedUser: any) => {
 				// Capture the complete target after the initial allowRead has narrowed it, but before
 				// subscribe/connect implementations can mutate it. Every later recheck gets a fresh clone.
 				const admittedTarget = isSubscribeAction ? cloneRequestTarget(query) : undefined;
@@ -1059,7 +1059,15 @@ function transactional(
 				const result = action(resource, query, context, data);
 				if (!isSubscribeAction) return result;
 				return when(result, (subscription: any) =>
-					registerLiveSubscriptionForContext(subscription, resource, admittedTarget, selectedByCaller, context)
+					registerLiveSubscriptionForContext(
+						subscription,
+						resource,
+						admittedTarget,
+						selectedByCaller,
+						context,
+						// a handler may authenticate a request that arrived with no user; no sibling can have advanced that one
+						admittedUser ?? context?.user
+					)
 				);
 			};
 			let checkPermission = false;
@@ -1075,6 +1083,9 @@ function transactional(
 			}
 			return resolveBody(data, collectForms, authorizeResolvedBody);
 			function authorizeResolvedBody(data: any) {
+				// Snapshot the principal allowRead admits against before an async allowRead or subscribe yields and a
+				// sibling subscription on a shared context advances context.user.
+				const admittedUser = isSubscribeAction ? context?.user : undefined;
 				if (checkPermission) {
 					if (loadAsInstance !== false) {
 						// do permission checks, with allow methods
@@ -1101,7 +1112,7 @@ function transactional(
 									if (!allowed) {
 										throw new AccessViolation(context.user);
 									}
-									return runAction(data);
+									return runAction(data, admittedUser);
 								},
 								() => {
 									// async allow* rejected — fail closed
@@ -1115,7 +1126,7 @@ function transactional(
 						}
 					}
 				}
-				return runAction(data);
+				return runAction(data, admittedUser);
 			}
 		}
 	}
@@ -1215,6 +1226,7 @@ function isLatched(admission: object | undefined, context: any): boolean {
 
 const resolveUser = (_scope: unknown, username: string) =>
 	securityUser!.findAndValidateUser(username, undefined, false);
+const UNWATCHED_ATTRIBUTES = Symbol('unwatchedAttributes');
 
 /** Returns `subscription`, or a promise of it once a principal stale at admission has been rechecked. */
 function registerLiveSubscriptionForContext(
@@ -1222,9 +1234,9 @@ function registerLiveSubscriptionForContext(
 	resource: any,
 	admittedTarget: any,
 	selectedByCaller: boolean,
-	context: Context
+	context: Context,
+	user: any
 ) {
-	const user: any = context?.user;
 	const username = user?.username;
 	securityUser ??= userRuntimeModule;
 	// Internal watchers and replication have no user principal, and no record backs the local
@@ -1265,6 +1277,13 @@ function registerLiveSubscriptionForContext(
 	const evaluate = sharedDecision
 		? readEvaluator(resource.allowRead, undefined, admittedTarget, context)
 		: readEvaluator(resource.allowRead, resource, admittedTarget, context);
+	// allowRead narrows rather than denies an attribute the role lost, so the recheck compares the role's readable sets
+	const admittedAttributes: ReadonlySet<string> | null | undefined | typeof UNWATCHED_ATTRIBUTES =
+		typeof resourceClass._readableAttributes === 'function'
+			? resourceClass._readableAttributes(user)
+			: UNWATCHED_ATTRIBUTES;
+	// the last current set found to hold every admitted attribute; the sets are shared and never mutated
+	let verifiedAttributes = admittedAttributes;
 	const handle = registerLiveSubscription({
 		subscription,
 		username,
@@ -1315,7 +1334,15 @@ function registerLiveSubscriptionForContext(
 				if (context) (context as any).user = viewer;
 			}
 			// Re-run the same operation-level allowRead that granted the subscription.
-			return !!(await (sharedDecision ? pass.memo(fresh, resourceClass, evaluate) : evaluate(viewer)));
+			if (!(await (sharedDecision ? pass.memo(fresh, resourceClass, evaluate) : evaluate(viewer)))) return false;
+			if (admittedAttributes === UNWATCHED_ATTRIBUTES) return true;
+			const current: ReadonlySet<string> | null | undefined = resourceClass._readableAttributes(fresh);
+			if (current !== verifiedAttributes) {
+				// the subscriptions of one role share both sets, so a pass compares each pair once
+				if (!pass.memo(current, admittedAttributes, readsEveryAttribute)) return false;
+				verifiedAttributes = current;
+			}
+			return true;
 		},
 	});
 	let stale: boolean;
@@ -1347,6 +1374,19 @@ function readEvaluator(allowRead: Function, resource: any, admittedTarget: any, 
 	};
 }
 
+/**
+ * undefined is every attribute. null, a role with no read on the table, reads none now, while a subscription it
+ * admitted may carry any: an allowRead override admitted it, and decided what it delivers.
+ */
+function readsEveryAttribute(
+	current: ReadonlySet<string> | null | undefined,
+	admitted: ReadonlySet<string> | null | undefined
+): boolean {
+	if (current === undefined || current === admitted) return true;
+	if (!admitted || !current) return false;
+	for (const name of admitted) if (!current.has(name)) return false;
+	return true;
+}
 const KNOWN_METHODS = ['get', 'head', 'put', 'post', 'delete', 'patch', 'query', 'move', 'copy'];
 type ClientErrorWithMethods = ClientError & { allow: string[]; method: string };
 export function missingMethod(resource: any, method: string) {

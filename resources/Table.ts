@@ -1499,6 +1499,7 @@ interface TableResourceClass {
 	_authorizeRelatedSelection(property: any, user: User, checkPermission: any, context: Context): any;
 	_authorizeSelectedRelationships(select: any[], user: User): any[];
 	_referencesRelationship(target: RequestTarget): boolean;
+	_readableAttributes(user: User): ReadonlySet<string> | null | undefined;
 	_readableInFull(user: User, target?: RequestTarget): boolean;
 	_inReadAdmission<T>(authorize: () => T): T;
 	_proveReadableInFull(): any;
@@ -2570,6 +2571,7 @@ export function makeTable(options): TableResourceClass {
 	let hasRelationships = false;
 	// a stored table permission (stable per role record version) -> that permission with the primary key's implicit grant
 	let primaryKeyGranted = new WeakMap<object, any>();
+	let readableAttributeSets = new WeakMap<object, ReadonlySet<string>>();
 	let declaredAttributeNames: Set<string>;
 	let deferComputedIndexRepair = false;
 	// The resolver each declared function `from` installed, with its source hash (databases.ts); an attribute,
@@ -3264,6 +3266,33 @@ export function makeTable(options): TableResourceClass {
 		}
 		static _referencesRelationship(target: RequestTarget): boolean {
 			return hasRelationships && someRelationshipPath(target, undefined, false);
+		}
+		/**
+		 * The stored attributes the role may read here: undefined when attribute permissions do not narrow its read, null
+		 * when it has no read on the table.
+		 */
+		static _readableAttributes(user: User): ReadonlySet<string> | null | undefined {
+			const tablePermission = user?.role?.permission ? getTablePermissions(user) : undefined;
+			if (!tablePermission?.read) return null;
+			if (!(tablePermission.attribute_permissions?.length > 0)) return undefined;
+			let readable = readableAttributeSets.get(tablePermission);
+			if (!readable) {
+				// what a delivery can carry: a custom-indexed (HNSW) attribute is stored, though it has a property resolver
+				// and the default select omits it; a resolved attribute is a prototype getter, a full-text field query-only,
+				// and a sealed table stores no undeclared one
+				const resolved = primaryStore.encoder.resolvedAttributeNames;
+				const stored = new Set<string>();
+				for (const { attribute_name: name, read } of tablePermission.attribute_permissions)
+					if (
+						read &&
+						!resolved?.has(name) &&
+						!fullTextFieldNames?.has(name) &&
+						(!sealed || declaredAttributeNames.has(name))
+					)
+						stored.add(name);
+				readableAttributeSets.set(tablePermission, (readable = stored));
+			}
+			return readable;
 		}
 		static _authorizeRelatedSelection(property: any, user: User, checkPermission: any, context: Context): any {
 			const relatedTable = propertyResolvers[property?.name || property]?.definition?.tableClass;
@@ -12453,6 +12482,7 @@ export function makeTable(options): TableResourceClass {
 			// class-construction snapshot would otherwise go stale.
 			declaredAttributeNames = new Set((this.attributes as any[]).map((attribute) => attribute.name));
 			primaryKeyGranted = new WeakMap();
+			readableAttributeSets = new WeakMap();
 			// Declarations are refused before they are saved; here a descriptor an earlier build
 			// accepted must still load, so a violation is logged and the table keeps working.
 			try {
