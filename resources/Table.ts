@@ -7540,6 +7540,7 @@ export function makeTable(options): TableResourceClass {
 					this.#changes = undefined; // once we are committing to write this update, we no longer should track the changes, and want to avoid double application (of any CRDTs)
 					this.#version = txnTime;
 					let incrementalUpdateToApply: any;
+					let lacksSourceValue = false;
 					let applyAsReplacement = fullUpdate;
 
 					this.#savingOperation = null;
@@ -8443,6 +8444,11 @@ export function makeTable(options): TableResourceClass {
 							if (existingEntry.additionalAuditRefs) additionalAuditRefs.push(...existingEntry.additionalAuditRefs);
 						}
 						logger.trace?.('Rebuilt record to save:', incrementalUpdateToApply, ' is full update:', fullUpdate);
+						lacksSourceValue =
+							!fullUpdate &&
+							hasSourceGet &&
+							incrementalUpdateToApply &&
+							keepsOtherValue(recordUpdate, incrementalUpdateToApply, existingRecord);
 					}
 					if (!audit) {
 						receivedIdentityRefs = (priorStaged ?? existingEntry)?.receivedIdentityRefs;
@@ -8804,7 +8810,7 @@ export function makeTable(options): TableResourceClass {
 								Boolean(isCopyApply ? false : audit) && (type !== 'invalidate' || !write.loggedStub);
 							// an id-based omission stores no row, so the stored or earlier staged one stays the basis
 							if (recordToStore !== undefined) {
-								const staged: Partial<Entry> = { value: recordToStore };
+								const staged: Partial<Entry> & { lacksSourceValue?: boolean } = { value: recordToStore };
 								const stagedFlags =
 									(keepWriterReplica ? REPLICA : omitLocalRecord ? INVALIDATED : 0) |
 									(options?.localOnly ? LOCAL_ONLY : 0);
@@ -8814,6 +8820,7 @@ export function makeTable(options): TableResourceClass {
 								if (expiresAt >= 0) staged.expiresAt = expiresAt;
 								if (residencySlot !== undefined) staged.residencySlot = residencySlot;
 								if (!audit && receivedIdentityRefs) staged.receivedIdentityRefs = receivedIdentityRefs;
+								if (lacksSourceValue) staged.lacksSourceValue = true;
 								write.stagedEntry = staged;
 								// any record an earlier write in this transaction stored is now replaced, so mark those
 								// writes for the superseded-blob cleanup; only the nearest staged prior needs marking:
@@ -14901,7 +14908,7 @@ export function makeTable(options): TableResourceClass {
 			if (pending > 0) own.set(stripe, pending);
 			else own.delete(stripe);
 			// a commit that kept a newer row logged this write and stored nothing for it
-			if (stored && write.stagedEntry) countOut();
+			if (stored && write.stagedEntry && !write.stagedEntry.lacksSourceValue) countOut();
 			// an abort can come while the put is on its way
 			else if (accepted === undefined) unstored = true;
 			else return settleUnstored();
@@ -14917,6 +14924,13 @@ export function makeTable(options): TableResourceClass {
 		const own = ownPendingSourceWrites.get(transaction)?.get(stripe) ?? 0;
 		return Atomics.load(pendingSourceWriteCounts(), stripe) > own;
 	}
+	/** Whether an update resequenced behind newer writes lost a field to a different value of theirs. */
+	function keepsOtherValue(update: any, applied: any, record: any): boolean {
+		for (const name in update)
+			if (!Object.hasOwn(applied, name) && name !== updatedTimeProperty?.name && record?.[name] !== update[name])
+				return true;
+		return false;
+	}
 	/** Whether the entry is no longer a base for a write: false leaves the write counted. */
 	async function invalidateUnreflectedSourceWrite(id: Id): Promise<boolean> {
 		const stopping = () => droppingTable || maintenanceClosed || primaryStore.status !== 'open';
@@ -14930,7 +14944,7 @@ export function makeTable(options): TableResourceClass {
 		if (residencyPolicy || entry.residencyId || TableResource.getResidencyById) return !isServableToWaiter(entry);
 		// the writer waits for this commit, and must not wait for peers it did not ask to confirm
 		await trackMaintenanceCommit(
-			Promise.resolve(TableResource.invalidate(id, { replicatedConfirmation: 0 } as Context))
+			Promise.resolve(TableResource.invalidate({ id } as any, { replicatedConfirmation: 0 } as Context))
 		);
 		// a version ahead of this node's clock outranks the invalidation
 		return !stopping() && latestCommittedEntry(id)?.version !== entry.version;
@@ -16027,14 +16041,9 @@ export function makeTable(options): TableResourceClass {
 							const status = updatedRecord.status;
 							if (writeBase && NOT_FOUND_STATUSES.has(status))
 								throw new ServerError(`The source holds no record ${id} of ${tableName}`, status);
-							// not the whole record: a 304 here names no cached one, a 206 is part of one, and any other
-							// status a read would cache is an answer about the record
-							if (
-								writeBase &&
-								status !== 200 &&
-								status !== 203 &&
-								(status === 304 || CACHEABLE_STATUS_CODES.has(status))
-							)
+							// not the whole record: a 304 here names no cached one, a 206 is part of one, any other status a
+							// read would cache is an answer about the record, and one below 400 would report the write as made
+							if (writeBase && status !== 200 && status !== 203 && (status < 400 || CACHEABLE_STATUS_CODES.has(status)))
 								throw new ServerError(
 									`The source answered ${status} to a read of the whole record ${id} of ${tableName}`,
 									502
