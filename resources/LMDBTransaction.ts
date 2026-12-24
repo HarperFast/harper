@@ -253,6 +253,8 @@ export class LMDBTransaction extends DatabaseTransaction {
 								const before = write[phase === 0 ? 'before' : 'beforeIntermediate'];
 								if (before) {
 									const nextCompletion = before();
+									// a later hook can throw before the await below observes this one
+									(nextCompletion as Promise<void> | undefined)?.then?.(undefined, () => {});
 									if (completion) {
 										if (completion.push) completion.push(nextCompletion);
 										else completion = [completion, nextCompletion];
@@ -429,7 +431,8 @@ export class LMDBTransaction extends DatabaseTransaction {
 							cleanupUnusedBlobs(write.savedBlobs, collectRetainedFileIds(write.store.getEntry(write.key)?.value));
 					}
 					// now reset transactions tracking; this transaction be reused and committed again
-					this.clearWrites();
+					const invalidations = this.clearWrites();
+					if (invalidations) completions.push(Promise.all(invalidations));
 					this.timestamp = 0;
 					while (this.next) this.detachNext();
 					const completed =
@@ -561,6 +564,8 @@ export class LMDBTransaction extends DatabaseTransaction {
 			try {
 				this.open = TRANSACTION_STATE.CLOSED;
 				this.endScopeOwnership();
+				// staging marks a write saved here, and an abort stores none of them
+				for (const write of this.writes) write?.sourceWriteSettled?.(false);
 				this.clearWrites();
 				this.releaseContext(!this.timedOut && !this.disconnected);
 				if (!this.root) this.releaseRequestAbortListener();
