@@ -18,6 +18,7 @@
  */
 import { STATUS_CODES, validateHeaderName, validateHeaderValue } from 'node:http';
 import { EventEmitter } from 'node:events';
+import { isUint8Array } from 'node:util/types';
 import { workerData } from 'node:worker_threads';
 import { UwsRequest, UwsRequestBody } from './Request.ts';
 import { Headers } from './Headers.ts';
@@ -1158,6 +1159,26 @@ class UwsSocketShim extends EventEmitter {
 	}
 }
 
+const MAX_CLOSE_REASON_BYTES = 123;
+const CLOSED_UWS_WEBSOCKET_CODE = 'ERR_UWS_WEBSOCKET_CLOSED';
+const CLOSED_UWS_WEBSOCKET_MESSAGE = 'Invalid access of closed uWS.WebSocket/SSLWebSocket.';
+
+function isValidCloseCode(code: number): boolean {
+	return (
+		Number.isInteger(code) &&
+		((code >= 1000 && code <= 1014 && code !== 1004 && code !== 1005 && code !== 1006) ||
+			(code >= 3000 && code <= 4999))
+	);
+}
+
+function isClosedUwsSocketError(error: unknown): boolean {
+	return (
+		error instanceof Error &&
+		((error as NodeJS.ErrnoException).code === CLOSED_UWS_WEBSOCKET_CODE ||
+			error.message === CLOSED_UWS_WEBSOCKET_MESSAGE)
+	);
+}
+
 /**
  * Adapts a uWS WebSocket to the subset of the `ws` library's WebSocket interface that Harper's WS
  * consumers use (MQTT-over-WS in server/mqtt.ts, subscriptions in server/REST.ts): send/close/
@@ -1223,15 +1244,26 @@ export class UwsWebSocket extends EventEmitter {
 			/* already closed by the peer */
 		}
 	};
-	close(code?: number, reason?: string): void {
+	close(code?: number, reason?: string | Uint8Array): void {
 		if (!this.#open) return;
+		if (code !== undefined) {
+			if (typeof code !== 'number' || !isValidCloseCode(code)) {
+				throw new TypeError('First argument must be a valid error code number');
+			}
+			if (reason !== undefined) {
+				if (typeof reason !== 'string' && !isUint8Array(reason)) {
+					throw new TypeError('Second argument must be a string or a Uint8Array');
+				}
+				if (Buffer.byteLength(reason) > MAX_CLOSE_REASON_BYTES) {
+					throw new RangeError('The message must not be greater than 123 bytes');
+				}
+			}
+		}
 		try {
-			if (code != null) this.#raw.end(code, reason);
+			if (code !== undefined) this.#raw.end(code, reason);
 			else this.#raw.end();
 		} catch (error) {
-			// an invalid code or reason leaves the socket open, and the caller sees it, as with `ws`
-			if (error instanceof RangeError || error instanceof TypeError) throw error;
-			/* already closed by the peer */
+			if (!isClosedUwsSocketError(error)) throw error;
 		}
 		this.#open = false;
 	}

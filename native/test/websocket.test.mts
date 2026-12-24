@@ -32,6 +32,7 @@ describe('WebSocket', () => {
 		upgrades: number;
 		reopened?: boolean;
 		pings?: string[];
+		badReasons?: string[];
 	} = { badContextErrors: [], getterReads: {}, upgrades: 0 };
 
 	app.ws<SocketData>('/ws', {
@@ -53,7 +54,7 @@ describe('WebSocket', () => {
 		message: (ws, message, isBinary) => {
 			const text = Buffer.from(message).toString();
 			if (text === 'bad-codes') {
-				for (const code of [Number.NaN, -1, 65536, 1000.5]) {
+				for (const code of [Number.NaN, -1, 0, 999, 1004, 1005, 1006, 1015, 1016, 2999, 5000, 65536, 1000.5]) {
 					try {
 						ws.end(code);
 					} catch (error) {
@@ -67,6 +68,19 @@ describe('WebSocket', () => {
 						seen.forged = [...(seen.forged ?? []), (error as Error).message];
 					}
 				}
+			} else if (text === 'bad-reasons') {
+				seen.badReasons = [];
+				for (const reason of [Buffer.alloc(124, 0x61), 'a'.repeat(124), 'é'.repeat(62)]) {
+					try {
+						ws.end(1000, reason);
+						seen.badReasons.push('ended');
+					} catch (error) {
+						seen.badReasons.push((error as Error).name);
+					}
+				}
+				ws.send('reasons-checked');
+			} else if (text === 'end-max-reason') {
+				ws.end(1000, `${'é'.repeat(61)}a`);
 			} else if (text === 'pings') {
 				seen.pings = [];
 				// 125 bytes, 126 bytes, and 63 characters that are 126 bytes in UTF-8
@@ -237,8 +251,30 @@ describe('WebSocket', () => {
 		assert.match(seen.openAddress!, /7f000001$/);
 		assert.deepStrictEqual(seen.close, [4001, 'done']);
 		assert.strictEqual(seen.sendAfterClose, 'threw');
-		assert.deepStrictEqual(seen.badCodes, ['RangeError', 'RangeError', 'RangeError', 'RangeError']);
+		assert.deepStrictEqual(seen.badCodes, Array(13).fill('RangeError'));
 		assert.deepStrictEqual(seen.forged, Array(2).fill('Invalid access of closed uWS.WebSocket/SSLWebSocket.'));
+	});
+
+	it('refuses a close reason over 123 bytes, keeps the connection usable, and accepts 123 bytes', async () => {
+		const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`);
+		const received: string[] = [];
+		const closed = new Promise<[number, string]>((resolve) => {
+			ws.onclose = (event) => resolve([event.code, event.reason]);
+		});
+		await new Promise((resolve, reject) => {
+			ws.onopen = resolve;
+			ws.onerror = reject;
+		});
+		ws.onmessage = (event) => received.push(event.data);
+		ws.send('bad-reasons');
+		ws.send('after');
+		await waitFor(() => received.length === 2);
+		assert.deepStrictEqual(received, ['reasons-checked', 'echo:after']);
+		assert.deepStrictEqual(seen.badReasons, ['RangeError', 'RangeError', 'RangeError']);
+		ws.send('end-max-reason');
+		const [code, reason] = await closed;
+		assert.strictEqual(code, 1000);
+		assert.strictEqual(reason, `${'é'.repeat(61)}a`);
 	});
 
 	it('refuses a ping over 125 bytes and keeps the connection usable', async () => {
