@@ -29,6 +29,7 @@ Declarations compile to `fullTextIndexes`, never `attributes` (no stored value).
 - **A record's version never moves back**: older messages keep it; only audited RocksDB tables reference them for history. Unaudited late publishes keep existing locators and receipts, without late-message replay (`isLateEntry`, `latePublishVersionRegression.test.js`).
 - `FULL_WRITE_HEAD`: the head replaced the record and is unchanged since; any other write clears it (`fullWriteHead.test.js`).
 - `NULL_RECORD`: the stored record is null, in the metadata word for fixed-offset readers (a compaction filter). Only the encode hook sets or clears it and decode hides it; it does not mean removable, and older rows lack it (`nullRecordFlag.test.js`).
+- **Compaction removes a row only when removing its key is the whole cleanup.** Only databases stamped `RECORD_HEADERS_KEY` (all primary values headered) have filters, with the cleanup scan's horizons (`applyRecordFilterRules`). Only that scan turns expiration on; an index, derived index or source stops it one-way, even for a thread's older definition. A running compaction may still remove rows it saw expired; `runIndexing` rewrites them first (`recordFilterRules.test.js`, [native](../native/README.md)).
 - Named-log misses never fall back to `local`; `local` reads filter by `nodeId` (`auditLog.test.js`).
 - Equal versions tie only within an origin, else node name orders (`precedesAudited`, `equalVersionOriginOrder.test.js`).
 - Replay transactions end at `endTxn` or a log/key change, never key alone (`replayCommitBoundaries.test.js`).

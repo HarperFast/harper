@@ -1,5 +1,6 @@
 const assert = require('assert');
 const { setupTestDBPath } = require('../testUtils');
+const { expectHeaderlessValues } = require('../recordHeaderCheck');
 const { table } = require('#src/resources/databases');
 const { setMainIsWorker } = require('#src/server/threads/manageThreads');
 const { LOCAL_ONLY } = require('#src/resources/auditStore');
@@ -214,7 +215,10 @@ describe('a replay that crosses a reload marker', () => {
 	}
 
 	/** A row stored without an audit entry, as a copyApply snapshot leaves it. */
-	const backfill = (T, id, value) => T.primaryStore.put(id, { id, value });
+	const backfill = (T, id, value) => {
+		expectHeaderlessValues(T);
+		return T.primaryStore.put(id, { id, value });
+	};
 
 	const pathId = (group, name) => `${group}/${name}`;
 	async function reloadedAfterPosition(database, id = pathId) {

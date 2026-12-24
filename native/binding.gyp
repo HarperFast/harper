@@ -32,6 +32,8 @@
 			'target_name': 'harper',
 			'sources': [
 				'src/addon.cpp',
+				'src/compaction/binding.cpp',
+				'src/compaction/record_filter.cpp',
 				'src/uws/binding.cpp',
 				'src/uws/sockets.c',
 				'deps/uWebSockets/uSockets/src/bsd.c',
