@@ -217,6 +217,24 @@ describe('Read permission admission for nested selections and scalar properties'
 		}
 	}
 
+	for (const attributeKey of ['attribute', 'search_attribute']) {
+		it(`operations checks related-table read for a path in ${attributeKey}`, () => {
+			const user = plain(restricted);
+			delete user.role.permission[DATABASE].tables.Dept;
+			// a role of its own: permissions are cached by role id and update time
+			Object.assign(user.role, { id: 'no-dept-reader', role: 'no-dept-reader' });
+			const leaf = { [attributeKey]: ['dept', 'name'], comparator: 'equals', value: 'Eng' };
+			for (const conditions of [[leaf], [{ operator: 'or', conditions: [{ attribute: 'id', value: 'e1' }, leaf] }]]) {
+				const response = verifyPerms(
+					{ schema: DATABASE, table: 'Emp', hdb_user: user, get_attributes: ['id'], conditions },
+					'searchByConditions'
+				);
+				// refused, with Dept concealed as a table that does not exist
+				assert.ok(JSON.stringify(response ?? null).includes('Dept'), JSON.stringify(response));
+			}
+		});
+	}
+
 	it('operations ignores numeric metadata when the executed attribute is readable', () => {
 		const response = verifyPerms(
 			{
