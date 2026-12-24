@@ -3,6 +3,7 @@ import {
 	TransactionLogUntilUnreachedError,
 	RocksDatabase,
 	type TransactionEntry,
+	type TransactionLogPosition,
 } from '@harperfast/rocksdb-js';
 import { isReservedForLocalAppend } from './originClosedFloor.ts';
 import { ExtendedIterable } from '@harperfast/extended-iterable';
@@ -32,8 +33,14 @@ type TransactionLogIterator = Iterator<TransactionEntry | number> & {
 	removeLog(logName: string);
 	sourceOf(log: TransactionLog): IterableIterator<TransactionEntry> | undefined;
 	openTransactionFloor(): number | undefined;
+	openTransactions(): OpenTransaction[];
 	hasUnreturnedEntry(): boolean;
+	nextKeyOf(logName: string): number | undefined;
+	lowestUnreturnedKey(): number | undefined;
+	lastReturned: { logName: string | undefined };
 };
+/** A transaction whose entries an `until` range returned only in part: its log and its key. */
+export type OpenTransaction = { logName: string; key: number };
 /** A log that stopped short of the range it reads `until`: not done, and not failed. */
 type LogResult = IteratorResult<TransactionEntry> & { unreached?: TransactionLogUntilUnreachedError };
 
@@ -65,11 +72,27 @@ export type TransactionLogIterable = Iterable<AuditRecord> & {
 	 * its log stopped at the bound inside it.
 	 */
 	openTransactionFloor?(): number | undefined;
+	/** On an `until` range: each transaction whose entries it returned only in part, by log. */
+	openTransactions?(): OpenTransaction[];
 	/** On a `peekAhead` range: whether any log has an entry this range has not returned yet, as of now. */
 	hasUnreturnedEntry?(): boolean;
+	/** On a `peekAhead` range: the key of the first entry of the named log this range has not returned, as of now. */
+	nextKeyOf?(logName: string): number | undefined;
+	/**
+	 * On a `peekAhead` range: the lowest key of an entry any log holds that this range has not returned, as of now,
+	 * committed or still in flight, or `-Infinity` once it has read `limit` of them or a log's read ended before the
+	 * end that log had when the read finished. Throws when a log's unread entries cannot be read.
+	 */
+	lowestUnreturnedKey?(limit?: number): number | undefined;
+	/** On a range over every log with `includeLogName: 'range'`: the log of the entry it returned last. */
+	lastReturned?: { logName: string | undefined };
 };
 
 const reportCorruptFrame = createCorruptFrameReporter(harperLogger);
+
+function positionPrecedes(a: TransactionLogPosition, b: TransactionLogPosition): boolean {
+	return a.sequence < b.sequence || (a.sequence === b.sequence && a.offset < b.offset);
+}
 
 /**
  * Represents a transaction log store backed by RocksDB.
@@ -360,8 +383,11 @@ export class RocksTransactionLogStore extends EventEmitter {
 		startByLog?: Map<string, number>;
 		startFromLastFlushed?: boolean;
 		readUncommitted?: boolean;
-		/** Include the source transaction-log name on each returned audit record. */
-		includeLogName?: boolean;
+		/**
+		 * `true` names each entry's log on the entry. `'range'`, on a range over every log, names the log of the entry
+		 * it returned last on its `lastReturned`, so the entries keep one layout; read each turn, so it can change.
+		 */
+		includeLogName?: boolean | 'range';
 		/** Validate and consume one complete exact-start transaction per entry in `startByLog`. */
 		resumeAfterExactStart?: boolean;
 		/**
@@ -488,8 +514,9 @@ export class RocksTransactionLogStore extends EventEmitter {
 			const queryIterator = trackCorruptFrames(log, queryOptions);
 			singleLogIterator = queryIterator;
 			let exactStartObserved = !resumeAfterExactStart;
+			const logName = options.includeLogName === true ? log.name : undefined;
 			iterable.iterate =
-				options.includeLogName || resumeAfterExactStart
+				logName !== undefined || resumeAfterExactStart
 					? () => ({
 							next: () => {
 								let result = safeNext(queryIterator, log);
@@ -497,7 +524,7 @@ export class RocksTransactionLogStore extends EventEmitter {
 									exactStartObserved = true;
 									if (resumeAfterExactStart) result = resumePastExactStart(result, queryIterator, log, options.start);
 								}
-								if (!result.done && options.includeLogName) (result.value as NamedTransactionEntry).logName = log.name;
+								if (!result.done && logName !== undefined) (result.value as NamedTransactionEntry).logName = logName;
 								return result;
 							},
 							[Symbol.iterator]() {
@@ -517,12 +544,24 @@ export class RocksTransactionLogStore extends EventEmitter {
 		} else {
 			const onlyKeys = options.onlyKeys;
 			let logs: TransactionLog[] = [];
+			// parallel to logs: a log's name is a native accessor, too slow to read for every entry
+			const logNames: string[] = [];
+			// what a log removed inside a transaction left open: its rest is no longer read
+			const removedOpen: OpenTransaction[] = [];
+			const removeAt = (i: number) => {
+				if (iterators[i].lastEndTxn === false)
+					removedOpen.push({ logName: logNames[i], key: iterators[i].lastVersion });
+				logs.splice(i, 1);
+				logNames.splice(i, 1);
+				iterators.splice(i, 1);
+			};
 			// holds the queue of next entries from each iterator
 			let nextEntries: any[];
 			let latestUpdates: number;
 			let excludeLogsChanged = false;
 			let midTransaction = false;
 			const iterators: TrackedIterator[] = [];
+			const lastReturned: { logName: string | undefined } = { logName: undefined };
 			const expectedExactStarts: Array<number | undefined> = [];
 			const observedExactStarts = new Set<string>();
 			const syncLogs = () => {
@@ -533,7 +572,6 @@ export class RocksTransactionLogStore extends EventEmitter {
 					);
 					for (let log of latestLogs) {
 						if (!logs.includes(log)) {
-							logs.push(log);
 							let queryOptions = options;
 							let expectedExactStart: number | undefined;
 							if (options.startByLog) {
@@ -556,7 +594,13 @@ export class RocksTransactionLogStore extends EventEmitter {
 							if (options.until) {
 								queryOptions = { ...queryOptions, until: options.until.sourceOf(log) } as any;
 							}
-							iterators.push(trackCorruptFrames(log, queryOptions));
+							// named and opened before any of the parallel arrays grows, so a log that fails either is retried
+							// rather than left at an index whose iterator is another log's
+							const name = log.name;
+							const iterator = trackCorruptFrames(log, queryOptions);
+							logs.push(log);
+							logNames.push(name);
+							iterators.push(iterator);
 							expectedExactStarts.push(expectedExactStart);
 						}
 					}
@@ -565,10 +609,9 @@ export class RocksTransactionLogStore extends EventEmitter {
 						for (let i = 0; i < logs.length; i++) {
 							let log = logs[i];
 							if (!latestLogs.includes(log)) {
-								logs.splice(i, 1);
-								iterators.splice(i, 1);
+								observedExactStarts.delete(logNames[i]);
+								removeAt(i);
 								nextEntries?.splice(i, 1);
-								observedExactStarts.delete(log.name);
 								expectedExactStarts.splice(i--, 1);
 							}
 						}
@@ -658,7 +701,6 @@ export class RocksTransactionLogStore extends EventEmitter {
 							}
 						}
 						if (earliestIndex >= 0) {
-							if (options.includeLogName) (earliest as NamedTransactionEntry).logName = logs[earliestIndex].name;
 							if (trackLastEntry) {
 								// before the refill, which is where a break surfaces and needs this entry's version
 								iterators[earliestIndex].lastVersion = earliest.timestamp;
@@ -670,6 +712,12 @@ export class RocksTransactionLogStore extends EventEmitter {
 							}
 							nextEntries[earliestIndex] = read(iterators[earliestIndex], logs[earliestIndex]);
 							midTransaction = !earliest.endTxn;
+							// once nothing before the return can throw
+							const includeLogName = options.includeLogName;
+							if (includeLogName) {
+								if (includeLogName === 'range') lastReturned.logName = logNames[earliestIndex];
+								else (earliest as NamedTransactionEntry).logName = logNames[earliestIndex];
+							}
 							return {
 								value: onlyKeys ? earliest.timestamp : earliest,
 								done: false,
@@ -693,8 +741,7 @@ export class RocksTransactionLogStore extends EventEmitter {
 
 					const index = logs.findIndex((l) => l === log);
 					if (index >= 0) {
-						logs.splice(index, 1);
-						iterators.splice(index, 1);
+						removeAt(index);
 						expectedExactStarts.splice(index, 1);
 						nextEntries.splice(index, 1);
 						observedExactStarts.delete(logName);
@@ -705,6 +752,7 @@ export class RocksTransactionLogStore extends EventEmitter {
 					syncLogs();
 					return iterators[logs.indexOf(log)]?.source;
 				},
+				lastReturned,
 				openTransactionFloor() {
 					let floor: number | undefined;
 					for (const iterator of iterators) {
@@ -712,10 +760,50 @@ export class RocksTransactionLogStore extends EventEmitter {
 					}
 					return floor;
 				},
+				openTransactions() {
+					const open: OpenTransaction[] = [...removedOpen];
+					for (let i = 0; i < iterators.length; i++) {
+						if (iterators[i].lastEndTxn === false) open.push({ logName: logNames[i], key: iterators[i].lastVersion });
+					}
+					return open;
+				},
 				// a peeked entry stays unread, so this leaves every log's position, and any range read `until` it, in place
 				hasUnreturnedEntry: () => {
 					syncLogs();
 					return iterators.some((iterator, i) => !safePeek(iterator, logs[i]).done);
+				},
+				nextKeyOf: (logName: string) => {
+					syncLogs();
+					const i = logNames.indexOf(logName);
+					if (i < 0) return;
+					const result = safePeek(iterators[i], logs[i]);
+					return result.done ? undefined : result.value.timestamp;
+				},
+				lowestUnreturnedKey: (limit = Infinity) => {
+					syncLogs();
+					let lowest: number | undefined;
+					let read = 0;
+					for (let i = 0; i < iterators.length; i++) {
+						if (failedIterators.has(iterators[i])) continue;
+						// every unread entry, not the first: a log is in append order, so a lower key can follow it; and past
+						// the committed-read watermark, where a commit behind one still in flight waits unseen
+						const unread = logs[i].query({
+							startPosition: (iterators[i].source as any).position,
+							readUncommitted: true,
+						} as any);
+						try {
+							for (const entry of unread) {
+								if (++read > limit) return -Infinity;
+								if (!(lowest <= entry.timestamp)) lowest = entry.timestamp;
+							}
+							// a successor segment the read could not map ends it as quietly as the log's end does; the end is read
+							// after the scan, so an append made during it counts as unread
+							if (positionPrecedes(unread.position, logs[i].getStats().nextLogPosition)) return -Infinity;
+						} finally {
+							(unread as any).close?.();
+						}
+					}
+					return lowest;
 				},
 			};
 			if (closeSources) aggregateIterator.return = closeSources;
@@ -754,7 +842,7 @@ export class RocksTransactionLogStore extends EventEmitter {
 					position += 8;
 				}
 				const auditRecord = readAuditEntry(data, position, undefined);
-				if (options.includeLogName) auditRecord.logName = logName;
+				if (options.includeLogName === true) auditRecord.logName = logName;
 				auditRecord.txnLogKey = timestamp;
 				auditRecord.endTxn = endTxn;
 				auditRecord.previousResidencyId = previousResidencyId;
@@ -770,7 +858,7 @@ export class RocksTransactionLogStore extends EventEmitter {
 					// the log key is all this entry still yields; its record version is undecodable
 					version: timestamp,
 					txnLogKey: timestamp,
-					logName: options.includeLogName ? logName : undefined,
+					logName: options.includeLogName === true ? logName : undefined,
 					endTxn,
 					type: undefined,
 					tableId: undefined,
@@ -787,7 +875,11 @@ export class RocksTransactionLogStore extends EventEmitter {
 			mappedAggregateIterable.removeLog = aggregateIterator.removeLog;
 			mappedAggregateIterable.sourceOf = aggregateIterator.sourceOf;
 			mappedAggregateIterable.openTransactionFloor = aggregateIterator.openTransactionFloor;
+			mappedAggregateIterable.openTransactions = aggregateIterator.openTransactions;
 			mappedAggregateIterable.hasUnreturnedEntry = aggregateIterator.hasUnreturnedEntry;
+			mappedAggregateIterable.nextKeyOf = aggregateIterator.nextKeyOf;
+			mappedAggregateIterable.lowestUnreturnedKey = aggregateIterator.lowestUnreturnedKey;
+			mappedAggregateIterable.lastReturned = aggregateIterator.lastReturned;
 		}
 		mappedAggregateIterable.corruptFrameStop = corruptFrameStop;
 		mappedAggregateIterable.failedLogs = failedLogs;

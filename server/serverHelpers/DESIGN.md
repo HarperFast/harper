@@ -109,8 +109,9 @@ on a code-point boundary (harper#2703).
 
 The `ClassName: message` in a close reason is deliberate and not something to sanitize: the class name is
 Harper's error code, and `errorToString` is the correct renderer for client-visible error text — see
-AGENTS.md, "An error's class name is its error code". Only an internal fault's _message_ is replaced, by
-`AUTHENTICATION_ERROR_MSGS.GENERIC_AUTH_FAIL`. The three terminal HTTP handlers (Node and Bun in
+AGENTS.md, "An error's class name is its error code". Only an internal fault's _message_ is replaced: by
+`AUTHENTICATION_ERROR_MSGS.GENERIC_AUTH_FAIL`, and in REST's failure closes by its status text unless it is a
+`ClientError` or sets `expose` (`closeReasonForError`, the rule of `errorBeforeHeaders`), since a blob error names a path. The three terminal HTTP handlers (Node and Bun in
 `server/http.ts`, uWS in `server/serverHelpers/uwsServer.ts`) must agree on that rendering; uWS rendered
 the bare message until harper#2703, so the same error carried an error code on two runtimes and not the third.
 

@@ -1,5 +1,9 @@
+import { STATUS_CODES } from 'node:http';
+import { ClientError } from '../../utility/errors/hdbError.ts';
+import { errorToString } from '../../utility/logging/harper_logger.ts';
+
 // A close frame's payload is at most 125 bytes, two of which are the status code, and `ws` throws a
-// RangeError past that (node_modules/ws/lib/sender.js). Both close sites below are reached from a
+// RangeError past that (node_modules/ws/lib/sender.js). The close sites are reached from a
 // rejection handler, where such a throw would surface as an unhandled rejection rather than a failed
 // close, so a message Harper does not control — a `server.getUser` override's, for instance — must be
 // bounded before it gets there.
@@ -23,4 +27,27 @@ export function toCloseReason(text: unknown): string {
 		end += character.length;
 	}
 	return reason.slice(0, end);
+}
+
+/**
+ * The close reason a failed connection's client gets, by the rule `errorBeforeHeaders` (`server/http.ts`) applies to
+ * an HTTP error body: the class name, which is its public error code, then the message of an error written for the
+ * client (a `ClientError`, or one setting `expose: true`), else its HTTP status's text, since other errors' messages
+ * (a blob or filesystem error) can name a server path.
+ */
+export function closeReasonForError(error: any): string {
+	let exposed = false;
+	let status = 500;
+	let name = 'Error';
+	try {
+		exposed = Boolean(error?.expose ?? error instanceof ClientError);
+		const declared = Number(error?.statusCode ?? error?.status);
+		if (Number.isInteger(declared) && declared >= 400 && declared <= 599) status = declared;
+		const constructorName = typeof error === 'object' ? error?.constructor?.name : undefined;
+		if (typeof constructorName === 'string' && constructorName) name = constructorName;
+	} catch {
+		exposed = false;
+	}
+	if (exposed) return toCloseReason(errorToString(error));
+	return toCloseReason(`${name}: ${STATUS_CODES[status] ?? STATUS_CODES[500]}`);
 }

@@ -37,7 +37,7 @@ import {
 	assertNoDeferredCredentialRejection,
 	settleDeferredCredentialRejection,
 } from '../security/deferredAuthentication.ts';
-import { toCloseReason } from './serverHelpers/webSocketCloseReason.ts';
+import { closeReasonForError, toCloseReason } from './serverHelpers/webSocketCloseReason.ts';
 import {
 	PRE_VERDICT_LIMIT_REASON,
 	PRE_VERDICT_MAX_BYTES,
@@ -52,6 +52,7 @@ import {
 } from './serverHelpers/webSocketAdmission.ts';
 import { completeMultipartBody, cancelMultipartBody } from './serverHelpers/multipartForm.ts';
 import { registeredProtocolTokens } from './serverHelpers/webSocketProtocol.ts';
+import { registerWebSocketSubProtocols } from './http.ts';
 import {
 	EVENT_STREAM_RESUME_MODES,
 	resumeTableEventStream,
@@ -973,7 +974,8 @@ async function http(request: Request, nextHandler, resources: Resources, httpOpt
 // One registration per distinct route mount, not one per process. Two applications that both
 // enable `rest` under different root-config mounts each need their own chain — a single global
 // `started` flag registered only the first, silently 404ing the other application's REST API.
-const startedMounts = new Set<string>();
+// keyed by mount: the options of the registration that serves it, or false when it serves no WebSockets
+const startedMounts = new Map<string, any>();
 // The route's handler serves every application's tables, but registers with the first one's options, so the
 // resume mode is the route's: whichever application sets it, read when a stream opens.
 const mountResumeModes = new Map<string, { mode: EventStreamResume; application: string }>();
@@ -1020,7 +1022,15 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 		if (eventStreamResume !== undefined && !routeMode)
 			mountResumeModes.set(mountKey, { mode: eventStreamResume, application: scope.appName });
 	};
-	if (startedMounts.has(mountKey)) return declareResumeMode();
+	const serving = startedMounts.get(mountKey);
+	if (serving !== undefined) {
+		if ((httpOptions as any).webSocket !== false) {
+			const subProtocol = (httpOptions as any).subProtocol;
+			if (serving) registerWebSocketSubProtocols(serving, subProtocol);
+			else registeredProtocolTokens(subProtocol);
+		}
+		return declareResumeMode();
+	}
 	// so an invalid token cannot leave the route marked started without its WebSocket handler
 	if ((httpOptions as any).webSocket !== false) registeredProtocolTokens((httpOptions as any).subProtocol);
 	scope.server.http(
@@ -1028,8 +1038,9 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 			request.isWebSocket ? undefined : http(request, nextHandler, resources, httpOptions, mountKey),
 		{ after: 'authentication', ...(httpOptions as any) }
 	);
-	// after a failed registration, the next application on the route registers it
-	startedMounts.add(mountKey);
+	// set after http() so a failed registration leaves the route to the next application, and to false until ws()
+	// returns so a failed ws() leaves no ports for a later application's tokens
+	startedMounts.set(mountKey, false);
 	declareResumeMode();
 	if ((httpOptions as any).webSocket === false) return;
 	scope.server.ws(
@@ -1091,7 +1102,7 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 					// runs inside the transport's callback, where a throw is uncaught
 					harperLogger.error(errorForLog(error));
 					// a listener may already have closed it for an overflow, which keeps its slow reader
-					if (!refused && !closed) refuse(1011, toCloseReason(errorToString(error)));
+					if (!refused && !closed) refuse(1011, closeReasonForError(error));
 					return false;
 				}
 				return true;
@@ -1208,11 +1219,19 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 						releaseResponse();
 						return;
 					}
-					// this loop can be waiting on 'drain' when the subscription overflows, and would not read it again
+					// the error a subscription closed with, which fails the connection
+					const sourceFailure = () => {
+						const closedWith = responseStream instanceof IterableEventQueue ? responseStream.closedWith : undefined;
+						return closedWith instanceof Error && !(closedWith instanceof SubscriptionOverflowError)
+							? closedWith
+							: undefined;
+					};
+					// this loop can be waiting on 'drain' when the subscription overflows or fails, and would not read it again
 					if (responseStream instanceof IterableEventQueue) {
 						const onSourceClose = () => {
-							if (responseStream.closedWith instanceof SubscriptionOverflowError)
-								closeForOverflow(responseStream.closedWith);
+							const { closedWith } = responseStream;
+							if (closedWith instanceof SubscriptionOverflowError) closeForOverflow(closedWith);
+							else if (closedWith instanceof Error) onDrain();
 						};
 						if (responseStream.closed) onSourceClose();
 						// ahead of the resource's own listeners, so one that throws cannot skip it
@@ -1222,9 +1241,13 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 					while (!closed && !refused) {
 						const result = await iterator.next();
 						if (result.done || closed || refused) break;
-						if (result.value instanceof SubscriptionOverflowError) {
-							closeForOverflow(result.value);
-							break;
+						if (result.value instanceof Error) {
+							if (result.value instanceof SubscriptionOverflowError) {
+								closeForOverflow(result.value);
+								break;
+							}
+							// a closed queue's error is its last value; an Error a resource yields is a message
+							if (result.value === sourceFailure()) throw result.value;
 						}
 						const messageBinary = await serializeMessage(result.value, request);
 						if (closed || refused) break;
@@ -1232,31 +1255,44 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 						// a send the transport dropped closed the connection, whenever its 'close' is emitted
 						if (closed || socket?.closed) break;
 						recordAction(messageBinary.length, 'bytes-sent', request.handlerPath, 'message', 'ws');
-						if (socket?.writableNeedDrain && !closed && !refused) {
+						// a failure during the send woke no waiter, so none is installed for it
+						if (socket?.writableNeedDrain && !closed && !refused && !sourceFailure()) {
 							await new Promise<void>((resolve) => {
 								resolveDrain = resolve;
 								socket.once('drain', onDrain);
 							});
 						}
 					}
+					// a data listener beside this loop can have taken the queue's error as its last value
+					const failure = sourceFailure();
+					if (failure && !closed && !refused) throw failure;
 				}
 			} catch (error) {
-				if (error instanceof SubscriptionOverflowError) closeForOverflow(error);
-				else if (error.statusCode) {
-					if (error.statusCode === 500) harperLogger.warn(errorForLog(error));
+				let overflow = false;
+				let statusCode = 0;
+				try {
+					overflow = error instanceof SubscriptionOverflowError;
+					statusCode = Number(error?.statusCode) || 0;
+				} catch {
+					// a resource can throw any object, and one whose reads throw is failed as an internal error
+				}
+				if (overflow) closeForOverflow(error);
+				else if (statusCode) {
+					if (statusCode === 500) harperLogger.warn(errorForLog(error));
 					else harperLogger.info(errorForLog(error));
 				} else harperLogger.error(errorForLog(error));
 				if (!refused && !closed)
 					refuse(
-						HTTP_TO_WEBSOCKET_CLOSE_CODES[error.statusCode] || // try to return a helpful code
+						HTTP_TO_WEBSOCKET_CLOSE_CODES[statusCode] || // try to return a helpful code
 							1011, // otherwise generic internal error
-						toCloseReason(errorToString(error))
+						closeReasonForError(error)
 					);
 			}
 			if (!refused && !closed) refuse();
 		},
 		{ after: 'authentication', ...(httpOptions as any) }
 	);
+	startedMounts.set(mountKey, httpOptions);
 }
 const WS_TRY_AGAIN_LATER = 1013;
 const HTTP_TO_WEBSOCKET_CLOSE_CODES = {
