@@ -50,6 +50,39 @@ describe('legacy SQL statistics', function () {
 		}
 	});
 
+	it('gives the MEDIAN and MAD that sorting gives, whatever the order and however many values repeat', function () {
+		const sortedMedian = (numbers) => {
+			const sorted = numbers.slice().sort((a, b) => a - b);
+			const middle = sorted.length >> 1;
+			return sorted.length % 2 === 0 ? (sorted[middle - 1] + sorted[middle]) / 2 : sorted[middle];
+		};
+		const sortedMad = (numbers) => {
+			const middle = sortedMedian(numbers);
+			return sortedMedian(numbers.map((number) => Math.abs(number - middle)));
+		};
+		let seed = 7;
+		const random = () => (seed = (seed * 1664525 + 1013904223) >>> 0) / 4294967296;
+		const shapes = {
+			shuffled: () => random() * 1000 - 500,
+			'few distinct': () => Math.floor(random() * 3),
+			'all equal': () => 4.5,
+			ascending: (i) => i,
+			descending: (i) => -i,
+			'organ pipe': (i, length) => Math.min(i, length - 1 - i),
+			'close together': () => 1 + Math.floor(random() * 4) * 2.220446049250313e-16,
+			'with infinities': (i) => (i === 0 ? Infinity : i === 1 ? -Infinity : random()),
+		};
+		for (const [shape, make] of Object.entries(shapes)) {
+			for (const length of [1, 2, 3, 4, 5, 8, 9, 100, 101, 1000, 1001]) {
+				const values = Array.from({ length }, (_, i) => make(i, length));
+				const given = values.slice();
+				assert.strictEqual(median(values), sortedMedian(values), `median, ${shape}, ${length} values`);
+				assert.strictEqual(mad(values), sortedMad(values), `mad, ${shape}, ${length} values`);
+				assert.deepStrictEqual(values, given, `${shape}, ${length} values`);
+			}
+		}
+	});
+
 	it('reads a boolean as 0 or 1 and a string as a number', function () {
 		assert.strictEqual(mean(['1', '2', '4']), 2.3333333333333335);
 		assert.strictEqual(mean(['', ' 3 ']), 1.5);
