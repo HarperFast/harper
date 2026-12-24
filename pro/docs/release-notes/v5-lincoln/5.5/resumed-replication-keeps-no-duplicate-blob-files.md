@@ -6,4 +6,4 @@ section: 'Replication'
 
 When replication resumed after a restart or reconnect, the receiving node saved the blobs of records it already had to new files, then skipped those records and left the files on disk. Each resume added one unused file per blob in the re-sent records. The receiving node now removes those files as soon as it has skipped the records ([harper#5397](https://github.com/HarperFast/harper/pull/5397)).
 
-Files left behind by earlier releases are not removed by upgrading. On each replicating node, run `cleanup_orphan_blobs` once for each replicated database, passing its name as `database`, to reclaim them. A node that stops while it is still receiving or removing such files can also leave some for that operation.
+Files left behind by earlier releases are not removed by upgrading. To reclaim them, send `{ "operation": "cleanup_orphan_blobs", "database": "data" }` to each replicating node, once for each replicated database. A node that stops while it is still receiving or removing such files can also leave some for that operation.
