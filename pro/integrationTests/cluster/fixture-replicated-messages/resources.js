@@ -38,3 +38,15 @@ export class LoggedMessages extends Resource {
 		return counts;
 	}
 }
+
+export class Publish extends Resource {
+	static loadAsInstance = false;
+	async post(target, data) {
+		for (const n of data.ns) {
+			const message = { n };
+			if (data.blob) message.payload = createBlob(Buffer.alloc(64 * 1024, n % 256));
+			await databases.data.Message.publish(data.topic, message);
+		}
+		return { published: data.ns };
+	}
+}

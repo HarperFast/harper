@@ -5,6 +5,8 @@
 import assert from 'node:assert';
 import { createRequire } from 'node:module';
 import { setTimeout as delay } from 'node:timers/promises';
+import { HAS_BLOBS } from '#src/resources/auditStore';
+import { getFileId } from '#src/resources/blob';
 import { table } from '#src/resources/databases';
 import { transaction } from '#src/resources/transaction';
 import {
@@ -265,6 +267,119 @@ describe('a returned own message', () => {
 		assert.strictEqual(isHeldOwnMessage(atKey, Other.tableId, 'first', first.version), true);
 		assert.strictEqual(isHeldOwnMessage(atKey, Topics.tableId, ['room', 8], first.version), false);
 		assert.strictEqual(isHeldOwnMessage(atKey, Topics.tableId, 'stored', first.version), false, 'a record write');
+	});
+
+	describe('that carries a blob', () => {
+		let Media;
+		const storeFor = () => Media.primaryStore;
+		const loggedMessage = (id) =>
+			logged().findLast(
+				(logEntry) => logEntry.type === 'message' && logEntry.tableId === Media.tableId && logEntry.recordId === id
+			);
+		before(() => {
+			Media = table({
+				database,
+				table: 'Media',
+				audit: true,
+				attributes: [...attributes, { name: 'payload', type: 'Blob' }],
+			});
+		});
+
+		it('is held at its key when its entry holds the blob, like any other message', async () => {
+			await Media.publish('clip', { payload: await createBlob(Buffer.alloc(64 * 1024, 7)) });
+			const entry = loggedMessage('clip');
+			assert.ok(entry, 'the blob message is in the own log');
+			const atKey = ownMessagesLoggedAt(auditStore, entry.txnLogKey, storeFor);
+			assert.strictEqual(isHeldOwnMessage(atKey, Media.tableId, 'clip', entry.version), true);
+			assert.strictEqual(
+				isHeldOwnMessage(
+					ownMessagesLoggedAt(auditStore, entry.txnLogKey + 0.25, storeFor),
+					Media.tableId,
+					'clip',
+					entry.version
+				),
+				false,
+				'not at a key the own log lacks'
+			);
+			assert.strictEqual(
+				isHeldOwnMessage(
+					ownMessagesLoggedAt(auditStore, entry.txnLogKey, () => {}),
+					Media.tableId,
+					'clip',
+					entry.version
+				),
+				false,
+				'not when its table is unknown'
+			);
+		});
+
+		it('is not held when it reuses a stored blob, whose file the log does not hold', async () => {
+			await Media.put('reused', { payload: await createBlob(Buffer.alloc(64 * 1024, 9)) });
+			await Media.publish('reused', { payload: (await Media.get('reused')).payload });
+			const entry = loggedMessage('reused');
+			assert.ok(getFileId(entry.getValue(Media.primaryStore).payload) != null, 'premise: the entry references a file');
+			const atKey = ownMessagesLoggedAt(auditStore, entry.txnLogKey, storeFor);
+			assert.strictEqual(isHeldOwnMessage(atKey, Media.tableId, 'reused', entry.version), false);
+		});
+
+		it('is not held beside an inline blob when it also reuses a stored blob in a collection', async () => {
+			await Media.put('mixed', { payload: await createBlob(Buffer.alloc(64 * 1024, 3)) });
+			const reused = (await Media.get('mixed')).payload;
+			await Media.publish('mixed', { payload: await createBlob(Buffer.alloc(64 * 1024, 4)), extra: new Set([reused]) });
+			const entry = loggedMessage('mixed');
+			const { payload, extra } = entry.getValue(Media.primaryStore);
+			assert.ok(getFileId(payload) == null && [...extra].some((blob) => getFileId(blob) != null), 'premise');
+			const atKey = ownMessagesLoggedAt(auditStore, entry.txnLogKey, storeFor);
+			assert.strictEqual(isHeldOwnMessage(atKey, Media.tableId, 'mixed', entry.version), false);
+		});
+
+		it('is not held when a publish to the same topic in its transaction reuses a stored blob', async () => {
+			await Media.put('pair', { payload: await createBlob(Buffer.alloc(64 * 1024, 5)) });
+			const reused = (await Media.get('pair')).payload;
+			const inline = await createBlob(Buffer.alloc(64 * 1024, 6));
+			await transaction({}, async () => {
+				await Media.publish('pair', { payload: inline });
+				await Media.publish('pair', { payload: reused });
+			});
+			const pair = logged().filter(
+				(logEntry) => logEntry.type === 'message' && logEntry.tableId === Media.tableId && logEntry.recordId === 'pair'
+			);
+			const [first, second] = pair.slice(-2);
+			assert.ok(
+				first.txnLogKey === second.txnLogKey && first.version === second.version,
+				'premise: both publishes share a key and an identity'
+			);
+			const atKey = ownMessagesLoggedAt(auditStore, first.txnLogKey, storeFor);
+			assert.strictEqual(isHeldOwnMessage(atKey, Media.tableId, 'pair', first.version), false);
+		});
+
+		it('is not held when the record decoder cannot read its entry', () => {
+			const flagged = {
+				txnLogKey: 5,
+				type: 'message',
+				tableId: Media.tableId,
+				recordId: 'malformed',
+				version: 5,
+				extendedType: HAS_BLOBS,
+				endTxn: true,
+				// a truncated string, which the record decoder would otherwise read as null
+				getBinaryValue: () => Buffer.from([0xd9, 0x40]),
+			};
+			const atKey = ownMessagesLoggedAt({ getRange: () => [flagged] }, 5, storeFor);
+			assert.strictEqual(isHeldOwnMessage(atKey, Media.tableId, 'malformed', 5), false);
+		});
+
+		it('is not held when its entry cannot be decoded, while a message beside it without blobs still is', () => {
+			const message = { txnLogKey: 5, type: 'message', tableId: 3, version: 5 };
+			const flagged = { ...message, recordId: 'unreadable', extendedType: HAS_BLOBS };
+			const plain = { ...message, recordId: 'plain', endTxn: true };
+			const atKey = ownMessagesLoggedAt({ getRange: () => [flagged, plain] }, 5, () => ({}));
+			assert.strictEqual(isHeldOwnMessage(atKey, 3, 'unreadable', 5), false);
+			assert.strictEqual(isHeldOwnMessage(atKey, 3, 'plain', 5), true);
+			const noLookup = ownMessagesLoggedAt({ getRange: () => [flagged, plain] }, 5);
+			assert.strictEqual(isHeldOwnMessage(noLookup, 3, 'unreadable', 5), false, 'nor with no store lookup');
+			assert.strictEqual(isHeldOwnMessage(noLookup, 3, 'plain', 5), true);
+		});
 	});
 
 	it('is not held at a key the own log lacks, so a lost message is applied', async () => {
