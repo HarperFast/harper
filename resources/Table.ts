@@ -449,9 +449,9 @@ const DROPPED_SOURCE_CALL = Symbol('droppedSourceCall');
 const callFunction = Function.prototype.call;
 // when an opted-out fill failed with each error: a fill running then (its source read that table) keeps it unshared
 const unsharedFailures = new WeakMap<object, number>();
-// when, and for which table, each failure got its record context; an outer fill (another table's, or one running then)
-// adds none, since every request holding the error would show it
-const annotatedFailures = new WeakMap<object, { at: number; table: unknown }>();
+// when each failure last got its record context or reached a waiter; an outer fill running then adds none, since every
+// request holding the error would show it
+const annotatedFailures = new WeakMap<object, number>();
 const STALE_IF_ERROR_STATUSES = new Set([500, 502, 503, 504]);
 // Cap on eviction-batch commits in flight at once, so commit I/O overlaps scan/staging without
 // letting an unbounded number of open transactions (and their snapshots) accumulate.
@@ -2523,7 +2523,7 @@ export function makeTable(options): TableResourceClass {
 	let hasSourceGet: any;
 	let sourceFills: Map<unknown, SourceFill> | undefined;
 	// keyed by source object, as fills are: classes registering one object share its fills, so they share its timeout
-	const sourceTimeouts = new WeakMap<object, number>();
+	let sourceTimeouts: WeakMap<object, number> | undefined;
 	let primaryKeyAttribute: Attribute | undefined;
 	let lastEvictionCompletion: Promise<void> = Promise.resolve();
 	let recordExpirationCompletion: Promise<void> = Promise.resolve();
@@ -3486,13 +3486,14 @@ export function makeTable(options): TableResourceClass {
 				if (this.source) {
 					if (this.source.name === source.name) {
 						// if we are adding a source that is already set, we don't add it again
-						if (options?.timeout !== undefined) sourceTimeouts.set(this.source, timeoutMs);
+						if (options?.timeout !== undefined) (sourceTimeouts ??= new WeakMap()).set(this.source, timeoutMs);
 						return;
 					}
 					throw new Error('Can not have multiple sources');
 				}
 				this.source = source;
-				if (options?.timeout !== undefined || !sourceTimeouts.has(source)) sourceTimeouts.set(source, timeoutMs);
+				if (options?.timeout !== undefined || !sourceTimeouts?.has(source))
+					(sourceTimeouts ??= new WeakMap()).set(source, timeoutMs);
 			}
 			hasSourceGet = hasSourceGet || (source.get && (!source.get.reliesOnPrototype || source.prototype.get));
 			sourceLoad = sourceLoad || source.load;
@@ -14746,7 +14747,7 @@ export function makeTable(options): TableResourceClass {
 						logger.error?.('Can not assign a record that is already a resource');
 					if (context) {
 						if (entry?.version > (context.lastModified || 0)) context.lastModified = entry.version;
-						// localTime is probably not available yet
+						// a stale fallback keeps the cached record's own refresh time
 						if (!(entry as any)?.staleOnError) context.lastRefreshed = Date.now();
 					}
 					return entry;
@@ -15581,7 +15582,7 @@ export function makeTable(options): TableResourceClass {
 		const lockAcquired = lockHeld || primaryStore.tryLock(id, () => wake());
 
 		if (!lockAcquired) {
-			const budget = waitBudget ?? sourceTimeouts.get(source) ?? DEFAULT_SOURCE_TIMEOUT;
+			const budget = waitBudget ?? sourceTimeouts?.get(source) ?? DEFAULT_SOURCE_TIMEOUT;
 			const waitStart = budget ? (waitingSince ?? performance.now()) : undefined;
 			// a fill led or joined after a wait gets a full budget, since every request on it shares its deadline
 			const parkedAt = waitStart !== undefined && waitingSince !== undefined ? performance.now() : waitStart;
@@ -15590,8 +15591,8 @@ export function makeTable(options): TableResourceClass {
 			await new Promise<void>((resolve) => {
 				wake = resolve;
 				// only the fill holding the lock releases it; this thread's closed handle never hears of another
-				// thread's release, and its hasLock() throws, so a wait still settles; one no fill here settles in time
-				// ends at its budget
+				// thread's release, and its hasLock() throws, so a wait still settles. A wait that no fill of this thread
+				// will settle in time ends at its budget
 				const waitUntil =
 					waitStart !== undefined &&
 					!(heldFill?.source === source && heldFill.deadline !== undefined && heldFill.deadline <= parkedAt + budget)
@@ -15633,6 +15634,7 @@ export function makeTable(options): TableResourceClass {
 						advanceClockPast(clockLink(context), stale.version);
 						return stale;
 					}
+					annotatedFailures.set(heldFill.failure as Error, performance.now());
 					throw heldFill.failure;
 				}
 				if (waitStart !== undefined && performance.now() - waitStart >= budget) {
@@ -15640,7 +15642,7 @@ export function makeTable(options): TableResourceClass {
 						`Timed out after ${budget / 1000} seconds waiting for the record from its source`,
 						504
 					);
-					annotatedFailures.set(error, { at: performance.now(), table: TableResource });
+					annotatedFailures.set(error, performance.now());
 					appendRecordContext(error, id);
 					const stale = staleOnError(error, context, id, entry?.value, entry?.version, entry?.receivedIdentityRefs);
 					if (stale) {
@@ -15650,7 +15652,8 @@ export function makeTable(options): TableResourceClass {
 					throw error;
 				}
 				// try again — entry still not valid, need to actually fetch from source
-				return getFromSource(source, id, primaryStore.getEntry(id), context, target, false, waitStart, budget);
+				advanceClockPast(clockLink(context), entry?.version); // a fill it leads can fall back to this record
+				return getFromSource(source, id, entry, context, target, false, waitStart, budget);
 			} else {
 				// served from cache after waiting for another request to resolve
 				advanceClockPast(clockLink(context), entry.version);
@@ -15658,7 +15661,7 @@ export function makeTable(options): TableResourceClass {
 			}
 		}
 		// lock acquired — this request will actually load from source
-		const deadline = sourceTimeouts.get(source) ?? DEFAULT_SOURCE_TIMEOUT;
+		const deadline = sourceTimeouts?.get(source) ?? DEFAULT_SOURCE_TIMEOUT;
 		const start = performance.now();
 		const fill: SourceFill = { source, deadline: deadline ? start + deadline : undefined };
 		(sourceFills ??= new Map()).set(fillKey, fill);
@@ -15706,7 +15709,7 @@ export function makeTable(options): TableResourceClass {
 								else reject(error);
 							}
 							if (TableResource.getResource !== unavailableResource) fill.failure = error;
-							annotatedFailures.set(error, { at: performance.now(), table: TableResource });
+							annotatedFailures.set(error, performance.now());
 							appendRecordContext(error, id);
 							// a refresh whose promise already resolved has no other report
 							if (lockHeld && !leaderWaiting) logger.warn?.(error);
@@ -15957,8 +15960,7 @@ export function makeTable(options): TableResourceClass {
 					// AbortSignal.timeout). Leaving this promise unsettled hangs the caller forever,
 					// so every path here has to end in resolve() or reject().
 					try {
-						const annotatedBy = annotatedFailures.get(error);
-						const annotate = !(annotatedBy && (annotatedBy.table !== TableResource || annotatedBy.at >= start));
+						const annotate = !(annotatedFailures.get(error) >= start);
 						// Not a thrown Response: REST serves it as the response, reading its body once and merging into its headers.
 						if (utilTypes.isNativeError(error)) {
 							if (presetNoCacheStore || sourceContext.noCacheStore || isRequestAborted(context))
@@ -15968,8 +15970,7 @@ export function makeTable(options): TableResourceClass {
 							}
 						}
 						if (annotate) {
-							if (typeof error === 'object' && error !== null)
-								annotatedFailures.set(error, { at: performance.now(), table: TableResource });
+							if (typeof error === 'object' && error !== null) annotatedFailures.set(error, performance.now());
 							appendRecordContext(error, id);
 						}
 						const stale = staleOnError(error, context, id, existingRecord, existingVersion, existingIdentityRefs);
