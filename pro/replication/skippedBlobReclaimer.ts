@@ -28,7 +28,6 @@ export function createSkippedBlobReclaimer<B extends object>(
 			awaitingRetirement.delete(blob);
 			return;
 		}
-		// A stream still registered can hand this blob to a later record.
 		if (!transferRetired(state.stream, state.streamKey)) {
 			awaitingRetirement.add(blob);
 			return;

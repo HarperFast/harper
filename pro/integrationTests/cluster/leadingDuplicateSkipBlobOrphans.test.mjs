@@ -61,7 +61,6 @@ function blobStoreFiles(dataRootDir, db = 'data') {
 }
 
 const DEFAULT_BLOB_RETENTION_MS = 2000;
-// Outlasts the suite.
 const HELD_BLOB_RETENTION_MS = 3600000;
 const sharedConfig = (host, blobRetention = DEFAULT_BLOB_RETENTION_MS) => ({
 	analytics: { aggregatePeriod: -1 },
@@ -165,18 +164,21 @@ async function blobFailures(node, ids) {
 	return failures;
 }
 
-async function waitForBlobSkips(node, mark) {
-	return waitForCondition(
+async function waitForBlobSkips(node, mark, tailIds) {
+	let skipped = [];
+	await waitForCondition(
 		async () => {
-			const ids = [...(await readLogSince(node, mark)).matchAll(SKIP_LINE)].map((match) => Number(match[1]));
-			return ids.length > 0 && ids;
+			skipped = [...(await readLogSince(node, mark)).matchAll(SKIP_LINE)].map((match) => Number(match[1]));
+			return skipped.some((id) => tailIds.includes(id));
 		},
 		{
 			timeoutMs: CONVERGENCE_TIMEOUT_MS,
 			pollMs: 500,
-			description: `${node.hostname} to fast-skip a re-streamed blob record (precondition: the resume tail must reach the skip)`,
+			description: () =>
+				`${node.hostname} to fast-skip one of records ${tailIds.join(',')} (precondition; it skipped ${skipped.join(',') || 'none'})`,
 		}
 	);
+	console.log(`[fast-skip blob orphans] B fast-skipped ${skipped.length} blob records: ${skipped.join(',')}`);
 }
 
 async function waitForBlobFileCount(node, expected) {
@@ -204,7 +206,15 @@ async function waitForBlobFileCount(node, expected) {
 
 suite('leading-duplicate fast-skip leaves no orphan blob files', { timeout: 600000 }, (ctx) => {
 	const seededIds = Array.from({ length: RECORD_COUNT }, (_, id) => id);
-	const freshIds = Array.from({ length: RECORD_COUNT }, (_, i) => 100 + i);
+	// Grows as cases seed, so each case runs alone and still counts every file, an earlier case's orphan included.
+	const heldIds = new Set();
+	const seed = async (ids) => {
+		for (const id of ids) {
+			await callUntilAccepted(ctx.source, '/SeedBlobCopyRecord/' + id);
+			heldIds.add(id);
+		}
+		await waitForRecords(ctx.follower, ids, (id) => 'blob-copy-' + id);
+	};
 	const restart = async (node, blobRetention) =>
 		(await startHarper({ name: ctx.name, harper: node }, { config: sharedConfig(node.hostname, blobRetention) }))
 			.harper;
@@ -228,9 +238,8 @@ suite('leading-duplicate fast-skip leaves no orphan blob files', { timeout: 6000
 			authorization: ctx.source.admin,
 			sendsTo: [{ database: 'data' }],
 		});
-		for (const id of seededIds) await callUntilAccepted(ctx.source, '/SeedBlobCopyRecord/' + id);
-		await waitForRecords(ctx.follower, seededIds, (id) => 'blob-copy-' + id);
-		await waitForBlobFileCount(ctx.follower, RECORD_COUNT);
+		await seed(seededIds);
+		await waitForBlobFileCount(ctx.follower, heldIds.size);
 	});
 
 	after(() => stopAndTeardownNodes([ctx.source, ctx.follower]));
@@ -238,22 +247,18 @@ suite('leading-duplicate fast-skip leaves no orphan blob files', { timeout: 6000
 	test('a resume that fast-skips blob records reclaims the files decode minted for them', async () => {
 		const mark = await logMark(ctx.follower);
 		await restartNode(ctx.source);
-		const newId = RECORD_COUNT;
-		await callUntilAccepted(ctx.source, '/SeedBlobCopyRecord/' + newId);
-		await waitForRecords(ctx.follower, [newId], (id) => 'blob-copy-' + id);
-		const skipped = await waitForBlobSkips(ctx.follower, mark);
-		console.log(`[fast-skip blob orphans] B fast-skipped ${skipped.length} blob records: ${skipped.join(',')}`);
+		await seed([RECORD_COUNT]);
+		await waitForBlobSkips(ctx.follower, mark, seededIds);
 
-		await waitForBlobFileCount(ctx.follower, RECORD_COUNT + 1);
-		assert.deepStrictEqual(await blobFailures(ctx.follower, [...seededIds, newId]), []);
+		await waitForBlobFileCount(ctx.follower, heldIds.size);
+		assert.deepStrictEqual(await blobFailures(ctx.follower, heldIds), []);
 	});
 
 	test('a follower restart that fast-skips blob records, then applies their live re-puts, keeps one file per record', async () => {
 		// Fresh ids, so the resume tail holds exactly one version of each: a tie the skip drops.
-		for (const id of freshIds) await callUntilAccepted(ctx.source, '/SeedBlobCopyRecord/' + id);
-		await waitForRecords(ctx.follower, freshIds, (id) => 'blob-copy-' + id);
-		const allIds = [...seededIds, RECORD_COUNT, ...freshIds];
-		await waitForBlobFileCount(ctx.follower, allIds.length);
+		const freshIds = Array.from({ length: RECORD_COUNT }, (_, i) => 100 + i);
+		await seed(freshIds);
+		await waitForBlobFileCount(ctx.follower, heldIds.size);
 
 		const followerMark = await logMark(ctx.follower);
 		await killHarper({ harper: ctx.follower });
@@ -261,45 +266,31 @@ suite('leading-duplicate fast-skip leaves no orphan blob files', { timeout: 6000
 		for (const id of freshIds) await callUntilAccepted(ctx.source, `/TouchBlobCopyRecord/${id}?name=${touched(id)}`);
 		ctx.follower = await restart(ctx.follower);
 		await waitForRecords(ctx.follower, freshIds, touched);
-		const skipped = await waitForBlobSkips(ctx.follower, followerMark);
-		console.log(`[fast-skip blob orphans] B fast-skipped ${skipped.length} blob records: ${skipped.join(',')}`);
-		assert.ok(
-			freshIds.some((id) => skipped.includes(id)),
-			`precondition: B fast-skipped none of the re-put records' tail versions (skipped ${skipped.join(',')})`
-		);
+		await waitForBlobSkips(ctx.follower, followerMark, freshIds);
 
-		await waitForBlobFileCount(ctx.follower, allIds.length);
-		assert.deepStrictEqual(await blobFailures(ctx.follower, allIds), []);
+		await waitForBlobFileCount(ctx.follower, heldIds.size);
+		assert.deepStrictEqual(await blobFailures(ctx.follower, heldIds), []);
 	});
 
 	test('a follower that stops inside the blob retention window keeps no file of a record it fast-skipped', async () => {
 		const tailIds = Array.from({ length: RECORD_COUNT }, (_, i) => 200 + i);
-		const liveId = 300;
-		const allIds = [...seededIds, RECORD_COUNT, ...freshIds, ...tailIds, liveId];
-		for (const id of tailIds) await callUntilAccepted(ctx.source, '/SeedBlobCopyRecord/' + id);
-		await waitForRecords(ctx.follower, tailIds, (id) => 'blob-copy-' + id);
-		await waitForBlobFileCount(ctx.follower, allIds.length - 1);
+		await seed(tailIds);
+		await waitForBlobFileCount(ctx.follower, heldIds.size);
 
 		const mark = await logMark(ctx.follower);
 		await killHarper({ harper: ctx.follower });
 		ctx.follower = await restart(ctx.follower, HELD_BLOB_RETENTION_MS);
-		await callUntilAccepted(ctx.source, '/SeedBlobCopyRecord/' + liveId);
-		await waitForRecords(ctx.follower, [liveId], (id) => 'blob-copy-' + id);
-		const skipped = await waitForBlobSkips(ctx.follower, mark);
-		console.log(`[fast-skip blob orphans] B fast-skipped ${skipped.length} blob records: ${skipped.join(',')}`);
-		assert.ok(
-			tailIds.some((id) => skipped.includes(id)),
-			`precondition: B fast-skipped none of the records seeded just before it stopped (skipped ${skipped.join(',')})`
-		);
+		await seed([300]);
+		await waitForBlobSkips(ctx.follower, mark, tailIds);
 
-		await waitForBlobFileCount(ctx.follower, allIds.length);
+		await waitForBlobFileCount(ctx.follower, heldIds.size);
 		await killHarper({ harper: ctx.follower });
-		assert.strictEqual(blobStoreFiles(ctx.follower.dataRootDir).length, allIds.length);
+		assert.strictEqual(blobStoreFiles(ctx.follower.dataRootDir).length, heldIds.size);
 
 		// The source stays down while the follower serves every blob, so a re-stream cannot stand in for a deleted file.
 		await killHarper({ harper: ctx.source });
 		ctx.follower = await restart(ctx.follower);
-		assert.deepStrictEqual(await blobFailures(ctx.follower, allIds), []);
+		assert.deepStrictEqual(await blobFailures(ctx.follower, heldIds), []);
 		ctx.source = await restart(ctx.source);
 	});
 });
