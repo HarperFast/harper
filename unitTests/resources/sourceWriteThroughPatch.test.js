@@ -11,6 +11,8 @@ const { createBlob } = require('#src/resources/blob');
 const { setMainIsWorker } = require('#src/server/threads/manageThreads');
 const { transaction } = require('#src/resources/transaction');
 const { getIdOfRemoteNode } = require('#src/resources/nodeIdMapping');
+const { replicationConfirmation, setReplicationConfirmationDefaults } = require('#src/resources/DatabaseTransaction');
+const { logger } = require('#src/utility/logging/logger');
 const { REPLICATION_APPLY } = require('#src/resources/databaseLiveGuard');
 
 const isLMDB = process.env.HARPER_STORAGE_ENGINE === 'lmdb';
@@ -132,12 +134,12 @@ describe('Incremental writes through a caching table to its source', function ()
 			};
 		return Source;
 	}
-	function cachingTable(source, attributes = ATTRIBUTES) {
+	function cachingTable(source, attributes = ATTRIBUTES, audit = true) {
 		const Table = table({
 			database: 'source_write_through_patch',
 			table: 'Cache' + ++tableCount,
 			attributes,
-			audit: true,
+			audit,
 		});
 		Table.sourcedFrom(source);
 		return Table;
@@ -1077,6 +1079,160 @@ describe('Incremental writes through a caching table to its source', function ()
 			});
 		});
 	}
+
+	for (const audited of [true, false])
+		for (const put of ['a synchronous', 'an asynchronous']) {
+			describe(`a commit that keeps a newer cached record than ${put} put it made, ${audited ? '' : 'not '}audited`, function () {
+				let Table, records, refused, gets, stale, invalidate, held, warnings, warn;
+				before(function () {
+					records = new Map();
+					Table = cachingTable(
+						{
+							get(id) {
+								gets++;
+								return { ...records.get(id) };
+							},
+							put(id, record) {
+								if (refused === id) throw new Error('origin refused');
+								const store = () => void records.set(id, { ...record });
+								return put === 'a synchronous' ? store() : new Promise(setImmediate).then(store);
+							},
+							allowStaleWhileRevalidate: () => stale,
+						},
+						[{ name: 'id', isPrimaryKey: true }, { name: 'title' }, { name: 'price' }],
+						audited
+					);
+					invalidate = Table.invalidate;
+				});
+				beforeEach(function () {
+					refused = undefined;
+					stale = false;
+					gets = 0;
+					held = new Map();
+					warnings = [];
+					warn = logger.warn;
+					logger.warn = (...args) => warnings.push(args);
+				});
+				afterEach(function () {
+					logger.warn = warn;
+					Table.invalidate = invalidate;
+					for (const release of held.values()) release();
+				});
+				function holdInvalidations() {
+					Table.invalidate = (id, context) =>
+						new Promise((resolve) => held.set(id, () => resolve(invalidate.call(Table, id, context))));
+				}
+				// the context of a write that is older than the cached records, which its commit then keeps
+				async function outrun(...ids) {
+					for (const id of ids) await Table.put(id, { id, title: 'original', price: 10 });
+					return { timestamp: Math.min(...ids.map((id) => Table.primaryStore.getEntry(id).version)) - 1 };
+				}
+
+				it('answers the writer once every such record is invalidated', async function () {
+					const context = await outrun('first', 'second');
+					holdInvalidations();
+					let answered = false;
+					const writing = transaction(context, () =>
+						Promise.all(['first', 'second'].map((id) => Table.patch(id, { title: 'patched' }, context)))
+					).then(() => (answered = true));
+					await waitFor(() => held.size === 2);
+					held.get('first')();
+					await waitFor(() => isStub(Table, 'first'));
+					// a later write starts and commits meanwhile
+					await Table.put('unrelated', { id: 'unrelated', title: 'later' });
+					assert.strictEqual(answered, false);
+					assert.strictEqual(isStub(Table, 'second'), false);
+					held.get('second')();
+					await writing;
+					for (const id of ['first', 'second']) {
+						assert.strictEqual(isStub(Table, id), true);
+						const { title, price } = await Table.get(id);
+						assert.deepStrictEqual({ title, price }, { title: 'patched', price: 10 });
+					}
+				});
+
+				it('answers the writer when the record cannot be invalidated, and asks the source for the next write', async function () {
+					const context = await outrun('kept');
+					Table.invalidate = async () => {
+						throw new Error('invalidation refused');
+					};
+					await Table.patch('kept', { title: 'patched' }, context);
+					const logged = warnings.filter(
+						([message]) => message.includes('Could not invalidate record') && message.includes('kept')
+					);
+					assert.strictEqual(logged.length, 1);
+					assert.strictEqual(logged[0][1].message, 'invalidation refused');
+					assert.ok(!isStub(Table, 'kept'));
+					await Table.patch('kept', { price: 20 });
+					assert.strictEqual(gets, 1);
+					assert.deepStrictEqual(records.get('kept'), { id: 'kept', title: 'patched', price: 20 });
+				});
+
+				it('invalidates an expired record, which stale-while-revalidate would still serve', async function () {
+					stale = true;
+					await Table.put('expired', { id: 'expired', title: 'original', price: 10 }, { expiresAt: Date.now() + 20 });
+					const { version, expiresAt } = Table.primaryStore.getEntry('expired');
+					// models elapsed time: the entry has to pass its own deadline
+					await waitFor(() => expiresAt < Date.now());
+					await Table.patch('expired', { title: 'patched' }, { timestamp: version - 1 });
+					assert.strictEqual(isStub(Table, 'expired'), true);
+					assert.strictEqual((await Table.get('expired')).title, 'patched');
+				});
+
+				it('does not wait for peers to confirm the invalidation', async function () {
+					const context = await outrun('unconfirmed');
+					const confirmed = [];
+					replicationConfirmation((database) => void confirmed.push(database));
+					setReplicationConfirmationDefaults({ writes: 1 });
+					try {
+						await Table.patch('unconfirmed', { title: 'patched' }, { ...context, replicatedConfirmation: 0 });
+					} finally {
+						setReplicationConfirmationDefaults({});
+						replicationConfirmation(undefined);
+					}
+					assert.strictEqual(isStub(Table, 'unconfirmed'), true);
+					assert.deepStrictEqual(confirmed, []);
+				});
+
+				it('fails an aborted transaction without waiting for the invalidation', async function () {
+					await outrun('aborted', 'refused');
+					holdInvalidations();
+					refused = 'refused';
+					const context = {};
+					let failure;
+					(async () =>
+						transaction(context, async () => {
+							await Table.patch('aborted', { title: 'patched' }, context);
+							await Table.patch('refused', { title: 'refused' }, context);
+						}))().catch((error) => (failure = error));
+					await waitFor(() => failure && held.has('aborted'));
+					assert.match(failure.message, /origin refused/);
+					assert.ok(!isStub(Table, 'aborted'));
+					held.get('aborted')();
+					await waitFor(() => isStub(Table, 'aborted'));
+				});
+
+				it('keeps asking the source while a record from a faster clock outranks the invalidation', async function () {
+					await outrun('ahead');
+					const version = Date.now() + 60_000;
+					const nodeId = getIdOfRemoteNode('source-write-through-peer', Table.auditStore);
+					const context = { source: {}, sourceApply: true, timestamp: version, [REPLICATION_APPLY]: true };
+					await transaction(context, async () => {
+						const resource = await Table.getResource('ahead', context);
+						const record = { id: 'ahead', title: 'original', price: 10 };
+						return resource._writeUpdate('ahead', record, true, { isNotification: true, nodeId, version });
+					});
+					let finished = false;
+					Table.invalidate = (...args) => invalidate.apply(Table, args).finally(() => (finished = true));
+					await Table.patch('ahead', { title: 'patched' }, { timestamp: Date.now() });
+					await waitFor(() => finished);
+					assert.strictEqual(Table.primaryStore.getEntry('ahead').version, version);
+					await Table.patch('ahead', { price: 20 });
+					assert.strictEqual(gets, 1);
+					assert.deepStrictEqual(records.get('ahead'), { id: 'ahead', title: 'patched', price: 20 });
+				});
+			});
+		}
 
 	describe('many cached records patched in one transaction', function () {
 		it('are merged from the cache, whatever they share with each other', async function () {

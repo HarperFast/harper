@@ -867,8 +867,9 @@ export type TransactionWrite = {
 	// The audit entry logged for this write is an invalidation: it was stored as a stub, and the entry holds no delta.
 	loggedStub?: boolean;
 	// Set once the `before` hook has issued a put to the table's source; called once when the write leaves its
-	// transaction, with whether a commit stored it.
-	sourceWriteSettled?: (stored: boolean) => void;
+	// transaction, with whether a commit stored it. Returns the invalidation of an entry that lacks a change the
+	// source took; it never rejects.
+	sourceWriteSettled?: (stored: boolean) => Promise<void> | void;
 	// The record lock covering this write's key, whichever instance staged it; DatabaseTransaction.save()
 	// applies the lock's stamps, floor and liveness checks through it.
 	lockHandle?: RecordLockHandle;
@@ -2384,9 +2385,15 @@ export class DatabaseTransaction implements Transaction {
 	 * Discard the staged write set (committed or aborted); the per-key chain must go with it so a
 	 * reused transaction never bases a write on a previous batch's staged state. When concurrent
 	 * commits share one DatabaseTransaction, only the writes staged on `committedTransaction` are
-	 * removed while another native commit is still in flight.
+	 * removed while another native commit is still in flight. Returns the invalidations a successful commit must
+	 * wait for (see `sourceWriteSettled`), if any.
 	 */
-	clearWrites(committedTransaction?: RocksTransaction, fromAbort = false, stored = !fromAbort): void {
+	clearWrites(
+		committedTransaction?: RocksTransaction,
+		fromAbort = false,
+		stored = !fromAbort
+	): Promise<void>[] | undefined {
+		let invalidations: Promise<void>[] | undefined;
 		if (committedTransaction) this.releaseActiveCommitHandle(committedTransaction);
 		const isImmediateCommit = Boolean((committedTransaction as RocksTransactionWithRetry | undefined)?.immediateCommit);
 		const hasSiblingInFlight = this.hasSiblingCommitInFlight(committedTransaction);
@@ -2400,7 +2407,8 @@ export class DatabaseTransaction implements Transaction {
 				if (!write || this.isWriteOwnedByActiveCommit(write, committedTransaction, hasSiblingInFlight, fromAbort))
 					continue;
 				write.releaseResidencyMapFence?.();
-				write.sourceWriteSettled?.(stored && Boolean(write.saved) && !write.skipped);
+				const invalidation = write.sourceWriteSettled?.(stored && Boolean(write.saved) && !write.skipped);
+				if (invalidation) (invalidations ??= []).push(invalidation);
 				if (fromAbort && !write.saved) write.dropped = true;
 				this.detachWrite(write);
 			}
@@ -2409,7 +2417,7 @@ export class DatabaseTransaction implements Transaction {
 			if (this.hasLeaseProtectedWrite && !this.writes.some((write) => write?.lockHandle)) {
 				this.hasLeaseProtectedWrite = false;
 			}
-			return;
+			return invalidations;
 		}
 		this.clearActiveCommitHandles();
 		// A deferred write's `stagedIn` must not outlive this transaction's ability to commit it: save() can
@@ -2419,7 +2427,8 @@ export class DatabaseTransaction implements Transaction {
 		for (const write of this.writes) {
 			if (!write) continue;
 			write.releaseResidencyMapFence?.();
-			write.sourceWriteSettled?.(stored && Boolean(write.saved) && !write.skipped);
+			const invalidation = write.sourceWriteSettled?.(stored && Boolean(write.saved) && !write.skipped);
+			if (invalidation) (invalidations ??= []).push(invalidation);
 			// a hold instance still pointing at it restages its changes at its next save()
 			if (fromAbort && !write.saved) write.dropped = true;
 			if (write.stagedIn === this) write.stagedIn = undefined;
@@ -2435,6 +2444,7 @@ export class DatabaseTransaction implements Transaction {
 		// only when it was set, so an ordinary transaction never gains the property at all.
 		if (this.hasLeaseProtectedWrite) this.hasLeaseProtectedWrite = false;
 		if (this.unlockedWriteScan) this.unlockedWriteScan = undefined;
+		return invalidations;
 	}
 
 	/**
@@ -4075,7 +4085,8 @@ export class DatabaseTransaction implements Transaction {
 							}
 							const committedStagedTxnTime = this.getHandleStagedTxnTime(committedTransaction);
 							// now reset transactions tracking; this transaction be reused and committed again
-							this.clearWrites(committedTransaction);
+							const invalidations = this.clearWrites(committedTransaction);
+							if (invalidations) completions.push(...invalidations);
 							if (!committedImmediate) {
 								this.retries = 0;
 								if (options.doneWriting) this.endScopeOwnership();
@@ -4284,6 +4295,7 @@ export class DatabaseTransaction implements Transaction {
 				}
 				if (this.recordLocks || this.hasLeaseProtectedWrite) this.noteCommittedLockVersions(transaction);
 				const committedStagedTxnTime = this.getHandleStagedTxnTime(transaction);
+				// no invalidation to wait for: a write that reached its source is saved, so it was submitted above
 				this.clearWrites(transaction);
 				if (
 					isImmediateCommit

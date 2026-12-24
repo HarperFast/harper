@@ -426,7 +426,8 @@ export class LMDBTransaction extends DatabaseTransaction {
 							cleanupUnusedBlobs(write.savedBlobs, collectRetainedFileIds(write.store.getEntry(write.key)?.value));
 					}
 					// now reset transactions tracking; this transaction be reused and committed again
-					this.clearWrites();
+					const invalidations = this.clearWrites();
+					if (invalidations) completions.push(...invalidations);
 					this.timestamp = 0;
 					while (this.next) this.detachNext();
 					const completed =
