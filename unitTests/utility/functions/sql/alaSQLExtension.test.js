@@ -2,7 +2,6 @@
 
 const alasql_extension = require('#js/utility/functions/sql/alaSQLExtension');
 const assert = require('assert');
-const { execFileSync } = require('node:child_process');
 
 const LIBRARY_JSON = {
 	library: {
@@ -199,7 +198,7 @@ describe('test alaSQLExtension module', () => {
 		});
 	});
 
-	describe('test mathjs aggregates', () => {
+	describe('test statistics aggregates', () => {
 		// stage 3 is the final pass: the aggregate is computed over the collected values
 		const run = (name, values) => alasql_extension[name](null, values, 3);
 
@@ -216,21 +215,6 @@ describe('test alaSQLExtension module', () => {
 				assert.strictEqual(run(name, []), null);
 				assert.strictEqual(run(name, null), null);
 			}
-		});
-
-		// a fresh process, because another test in this one may have loaded mathjs already
-		it('loads mathjs on the first aggregate, not with the module', () => {
-			const modulePath = require.resolve('#js/utility/functions/sql/alaSQLExtension');
-			const script = `
-				const loaded = () => Object.keys(require.cache).some((file) => /[\\\\/]node_modules[\\\\/]mathjs[\\\\/]/.test(file));
-				const extension = require(${JSON.stringify(modulePath)});
-				const before = loaded();
-				const median = extension.median(null, [1, 2, 9], 3);
-				process.stdout.write('\\nRESULT ' + JSON.stringify({ before, median, after: loaded() }));
-			`;
-			const output = execFileSync(process.execPath, ['-e', script], { encoding: 'utf8' });
-			const result = JSON.parse(output.slice(output.lastIndexOf('RESULT ') + 7));
-			assert.deepStrictEqual(result, { before: false, median: 2, after: true });
 		});
 	});
 });
