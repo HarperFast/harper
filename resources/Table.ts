@@ -127,10 +127,24 @@ import {
 	certifiedFloors,
 	certifiedThrough,
 	completedReplayThrough,
+	dispatchingPositionBefore,
+	dispatchingPlaceBefore,
+	dispatchingTransactionEnd,
+	dispatchingLog,
+	watchForGaps,
+	logStopped,
+	missedSinceRegistered,
+	POSITION_GAP_REFUSAL,
 	isDispatching,
+	logPositions,
 } from './transactionBroadcast.ts';
 import { keyArrayToString } from './Resources.ts';
+import { NOT_ROCKSDB, committedEnds, logHeads, planLogRead, type LogEvent, type LogVector } from './logPositions.ts';
 import {
+	ARRIVED_AFTER_SAVE,
+	LOG_BEFORE,
+	LOG_CURSORS,
+	LOG_NAME,
 	ORIGIN_ID,
 	admitCheckpoint,
 	bumpOriginStateEpoch,
@@ -145,6 +159,13 @@ import {
 	withReplacedGeneration,
 	type CertifiedFloors,
 	type MemberBoundary,
+	loadPosition,
+	savePosition,
+	positionUsable,
+	usableCursor,
+	type LogCursor,
+	type LogPosition,
+	type SavedPosition,
 	type ResumePlan,
 	type SubscriptionCheckpoint,
 } from './subscriptionCheckpoint.ts';
@@ -1065,6 +1086,8 @@ const PORTABLE_HISTORY_REFUSAL =
 	'This node holds no complete history of the table after this resume position; resubscribe to resynchronize';
 const UNREADABLE_LOG_REFUSAL =
 	'Part of the transaction log after this resume position could not be read; resubscribe to resynchronize';
+/** The record actions the broadcast delivers to a table's subscribers (`notifyFromTransactionData`). */
+const LIVE_ACTIONS = new Set(['put', 'patch', 'delete', 'message', 'invalidate']);
 const ID_ALLOCATION_KEY = Symbol.for('id_allocation');
 const STRIP_BATCH_SIZE = 100;
 const STRIP_MAX_ATTEMPTS = 20;
@@ -1863,6 +1886,19 @@ interface TableResourceClass {
 	 * Subscribe on one thread unless this is a per-thread subscription
 	 */
 	subscribeOnThisThread(workerIndex: any, options: any): boolean;
+	/** The committed head of every transaction log of the table's database (RocksDB). */
+	getLogHeads(): LogVector;
+	/**
+	 * The table's events after transaction-log positions, up to `through` (RocksDB). Log entries carry no checksum:
+	 * an entry damaged so that it still decodes is returned as what it decodes to.
+	 */
+	readLogEvents(request: {
+		from: LogVector;
+		through?: LogVector;
+		id?: Id;
+		isCollection?: boolean;
+		onlyChildren?: boolean;
+	}): Iterable<LogEvent> & { through: LogVector };
 	/**
 	 * Write a single table-reload marker for this table (harper-pro#489): a LOCAL_ONLY audit entry of
 	 * type 'reload' with no record, committed in its own transaction. Subscribers driven off the audit
@@ -2449,6 +2485,12 @@ type SubscriberState = {
 	 * uses dropDuringReplay instead — its snapshot:false cursor picks up the live tail directly.
 	 */
 	pendingRealTimeQueue: any[] | null;
+	/** Its events carry their transaction log and that log's position before them (`LOG_CURSORS`). */
+	keepsCursors: boolean;
+	/** Its live events carry `logName` and the position of their own transaction, `logPosition` (`logPositions`). */
+	logPositions: boolean;
+	/** With `logPositions`, by log name: where its committed transactions ended when the subscription registered. */
+	committedAtRegistration?: Map<string, { sequence: number; offset: number }>;
 	/**
 	 * Set during the startTime audit-log replay. The cursor iterates the audit log forward with
 	 * snapshot:false, which catches any commits that land during yield points; dropping in the
@@ -2491,6 +2533,10 @@ type ProgressState = {
 	floor: number | undefined;
 	/** A resumed replay left committed entries to live delivery, so its floor stays at the requested start. */
 	replayLeftEntriesToLive: boolean;
+	/** The log positions a subscription that replays nothing registered at, which it reports until it is live. */
+	registeredCursors: Map<string, LogPosition | undefined> | undefined;
+	/** A checkpoint replay ended at or before where the broadcast is, so the broadcast's log positions are its own. */
+	broadcastPassedReplay?: boolean;
 	/**
 	 * [ordinal, key] pairs in send order, for events sent below a key sent before them: one can wait in the
 	 * queue behind deliveries of higher keys. A sliding-window minimum: an entry a later, lower one follows is
@@ -2594,11 +2640,73 @@ function subscriptionEventFilter(
 	};
 }
 
+function holdsReadSnapshotOf(context: any, path: string): boolean {
+	for (let transaction = context?.transaction; transaction; transaction = transaction.next) {
+		if (transaction.db?.path === path && transaction.transaction && !transaction.transaction.snapshotDisabled)
+			return true;
+	}
+	return false;
+}
+
+/**
+ * A position names a whole transaction, and a read from it skips the rest of that transaction, so an event carries
+ * the position after its transaction only when `passes` (at the transaction's last entry in the log), and the one
+ * before it otherwise. Undefined when the one before is not known.
+ */
+function logPositionOf(
+	passes: boolean,
+	key: number,
+	place: { sequence: number; offset: number },
+	before: LogPosition | undefined
+): SavedPosition | undefined {
+	if (passes) return [place.sequence, place.offset, key];
+	if (before) return savePosition(before);
+}
+
 // the log store ends a failed or corrupt log's iteration quietly and records it on the range
 function unreadableLogRefusal(range: any): Error | undefined {
 	if (range.failedLogs?.size || range.corruptFrameStop?.breaks) {
 		return new ResumeHistoryUnavailableError(UNREADABLE_LOG_REFUSAL);
 	}
+}
+
+/**
+ * The saved log positions a resume reads from, by log name: only logs this node holds, and only when the request
+ * carries a usable vector. A log the vector does not name was created since and is read from its start, so a vector
+ * that leaves out this node's own log is not one to trust.
+ */
+function resumableCursors(
+	request: any,
+	auditStore: any
+): { takenThrough: number; logs: Map<string, LogCursor | undefined>; sentThrough: Map<string, any> } | undefined {
+	const saved = request[LOG_CURSORS];
+	if (!(saved?.logs instanceof Map) || !Number.isFinite(saved.takenThrough)) return;
+	auditStore.loadLogs?.();
+	if (!saved.logs.has('local') || !auditStore.logByName) return;
+	const here = { node: getThisNodeName(), generation: getDatabaseGeneration(auditStore)?.id };
+	if (!positionUsable(saved.savedBy, here)) return;
+	const logs = new Map<string, LogCursor | undefined>();
+	// by log name, the place its saved `readThrough` ends at, where the log still holds that transaction and it is
+	// past the cursor: what the log holds up to there was sent before the save
+	const sentThrough = new Map<string, any>();
+	for (const [logName, position] of saved.logs) {
+		const log = auditStore.logByName.get(logName);
+		if (!log) continue;
+		if (!position || !isLogPosition(position.cursor) || !isLogPosition(position.readThrough)) return;
+		const usable = usableCursor(position, saved.savedBy, here, (through) => {
+			const end = auditStore.positionAfter(log, through);
+			if (end) sentThrough.set(logName, end);
+			return end !== undefined;
+		});
+		logs.set(logName, usable);
+	}
+	return { takenThrough: saved.takenThrough, logs, sentThrough };
+}
+
+function isLogPosition(position: any): boolean {
+	return (
+		position === undefined || loadPosition([position?.sequence, position?.offset, position?.timestamp]) !== undefined
+	);
 }
 
 function resumeRefusal(auditStore: any, generationId: string | undefined, cursor: number): Error | undefined {
@@ -11465,6 +11573,27 @@ export function makeTable(options): TableResourceClass {
 				throw new ClientError(
 					'portablePositions is not supported on an application branch or a table not replicated whole to every node'
 				);
+			if (request.logPositions) {
+				assertLogPositionsReadable();
+				// positions bound to no generation could never be read from
+				if (getDatabaseGeneration(auditStore)?.id === undefined)
+					throw new ServerError('The database generation is not known, so log positions can not be issued', 503);
+				if (
+					request.startTime !== undefined ||
+					request.previousCount != null ||
+					request.resume !== undefined ||
+					request.databaseGeneration !== undefined ||
+					request.checkRetention ||
+					portable
+				) {
+					throw new ClientError(
+						'logPositions can not be combined with startTime, previousCount, resume, databaseGeneration, checkRetention or portablePositions; read from positions with readLogEvents'
+					);
+				}
+				if ((request as any).crossThreads === false) throw new ClientError('logPositions requires crossThreads');
+				request.reportProgress = true;
+				(request as any)[LOG_CURSORS] ??= true;
+			}
 			const checkpointToken = request.resume === undefined ? undefined : validateCheckpoint(request.resume);
 			let plan: ResumePlan | undefined;
 			let admittedEpoch = 0;
@@ -11577,6 +11706,8 @@ export function makeTable(options): TableResourceClass {
 				includeSuperseded: request.includeSuperseded ?? request.rawEvents ?? false,
 				allowsEvent: null,
 				pendingRealTimeQueue: [],
+				keepsCursors: false,
+				logPositions: false,
 				dropDuringReplay: false,
 				reloadResnapshotRunning: false,
 				reloadResnapshotPending: false,
@@ -11619,6 +11750,21 @@ export function makeTable(options): TableResourceClass {
 				request
 			));
 			subscription.state = state;
+			state.keepsCursors = subscription.keepsCursors === true;
+			state.logPositions = state.keepsCursors && request.logPositions === true;
+			if (state.logPositions) {
+				try {
+					state.committedAtRegistration = committedEnds(auditStore);
+				} catch (error) {
+					subscription.end();
+					throw error;
+				}
+				watchForGaps(subscription);
+			}
+			if (request.logPositions && (!state.logPositions || logStopped(subscription))) {
+				subscription.end();
+				throw new ResumeHistoryUnavailableError(POSITION_GAP_REFUSAL);
+			}
 			if (plan) subscription.ungated = true;
 			// Every delivery (live, replay, history, current record, reload re-snapshot) passes send; a path that
 			// bypassed it would deliver attributes the role cannot read. Installed before the progress hooks, which
@@ -11687,17 +11833,7 @@ export function makeTable(options): TableResourceClass {
 				if (plan) {
 					state.pendingRealTimeQueue = null;
 					state.dropDuringReplay = true;
-					const targetKey = isCollection ? undefined : keyArrayToString(thisId);
-					const prefix = thisId == null ? '' : String(keyArrayToString(thisId)).replace(/\/$/, '') + '/';
-					const inScope = (id: Id): boolean => {
-						if (!isCollection) return keyArrayToString(id) === targetKey;
-						if (thisId != null && !isDescendantId(thisId, id)) return false;
-						if (!request.onlyChildren) return true;
-						// a direct child, as live routing's ancestor depth decides it
-						const path = String(keyArrayToString(id));
-						const rest = (path.startsWith(prefix) ? path.slice(prefix.length) : path).replace(/\/$/, '');
-						return !rest.includes('/');
-					};
+					const inScope = replayScope(thisId, isCollection, request.onlyChildren);
 					const refuse = (refusal: Error): false => {
 						logger.debug?.(`Refused resuming a subscription to ${tableName} from a checkpoint: ${refusal.message}`);
 						try {
@@ -11776,6 +11912,8 @@ export function makeTable(options): TableResourceClass {
 								replayReader
 							);
 							if (!event) continue;
+							// no log position: this replay reads past the broadcast, so one of its deliveries can be later in a
+							// log than a broadcast delivery queued after it, and a consumer takes the first held as the earliest
 							event[ORIGIN_ID] = auditRecord.nodeId ?? 0;
 							if (!send(event)) return;
 							if (subscription.queue?.length > EVENT_HIGH_WATER_MARK) {
@@ -11806,13 +11944,56 @@ export function makeTable(options): TableResourceClass {
 							await rest();
 							if (!isActive()) return;
 						}
-						const replayRange = auditStore.getRange({
-							start: startTime,
-							exclusiveStart: true,
-							snapshot: false, // no need for a snapshot, audits don't change
-							until: liveRange,
-						});
+						// Saved log positions resume each log where the subscription had read it, in the order it was
+						// appended, so an entry that arrived since with a key below the start is replayed too.
+						// they are read whether or not the broadcast can track positions from here on
+						const savedCursors = resuming && liveRange ? resumableCursors(request, auditStore) : undefined;
+						let cursorRefusal: Error | undefined;
+						// A late delivery not yet taken can have a key older than the retained history while its entry is
+						// recent, so retention is checked on the start, and this key only where a log is read by it.
+						const keyStart = savedCursors && Math.min(savedCursors.takenThrough, startTime);
+						let readByKey: Set<string> | undefined;
+						let replayRange: any;
+						if (savedCursors) {
+							const startPositions = new Map<string, LogPosition | undefined>();
+							// a log whose position cannot be used here is named without one, and read as one whose position was purged
+							for (const [logName, usable] of savedCursors.logs) startPositions.set(logName, usable?.cursor);
+							replayRange = auditStore.getRange({
+								startPositions,
+								trackPositions: true,
+								snapshot: false,
+								until: liveRange,
+								// no usable position, or its file was purged: that log is read as a resume without positions reads it
+								positionFallback: (logName: string) => {
+									// by key the read is complete only from a key the retained history still reaches
+									const unretained =
+										keyStart! < startTime ? resumeRefusal(auditStore, resumeGeneration, keyStart!) : undefined;
+									if (unretained) {
+										cursorRefusal = unretained;
+										return;
+									}
+									(readByKey ??= new Set()).add(logName);
+									logger.warn?.(
+										`Subscription replay on ${tableName} reads transaction log ${logName} by key: its saved position cannot be read from`
+									);
+									return keyStart!;
+								},
+							});
+						} else {
+							replayRange = auditStore.getRange({
+								start: startTime,
+								exclusiveStart: true,
+								snapshot: false, // no need for a snapshot, audits don't change
+								until: liveRange,
+								trackPositions: state.keepsCursors && Boolean(liveRange),
+							});
+						}
+						const inScope = request.onlyChildren ? replayScope(thisId, true, true) : undefined;
+						// A log read from its saved position is read in arrival order, so a key bounds what was read only once
+						// every log is read to the handoff: then it is the highest key read.
+						let highestReplayed: number | undefined;
 						const recordCursor = (key: number) => {
+							if (savedCursors && !replayEnded) return;
 							// live delivery finishes a transaction the bound split, so a resume must start below it
 							const open = replayRange.openTransactionFloor?.();
 							subscription.replayedThrough = open <= key ? positionBefore(open) : key;
@@ -11846,6 +12027,7 @@ export function makeTable(options): TableResourceClass {
 									replayIterator = replayRange[Symbol.iterator]();
 									continue;
 								}
+								if (cursorRefusal) return void refuseReplay(subscription, tableName, cursorRefusal);
 								if (next.done) {
 									replayEnded = true;
 									break;
@@ -11858,13 +12040,28 @@ export function makeTable(options): TableResourceClass {
 									if (checkResume) {
 										if (!checkResume(unreadableLogRefusal(replayRange))) return;
 										// every key below the record in hand has been read
-										resumeCheckedThrough = auditRecord.txnLogKey;
+										if (!savedCursors) resumeCheckedThrough = auditRecord.txnLogKey;
 									}
 								}
 								// an entry that failed to decode names no table, so a checked replay cannot rule it out
 								if (checkResume && auditRecord.type === undefined) {
 									checkResume(new ResumeHistoryUnavailableError(UNREADABLE_LOG_REFUSAL));
 									return;
+								}
+								let arrivedAfterSave: boolean | undefined;
+								if (savedCursors) {
+									if (!(highestReplayed >= auditRecord.txnLogKey)) highestReplayed = auditRecord.txnLogKey;
+									const logName = replayRange.lastLogName();
+									if (!readByKey?.has(logName)) {
+										// a log created since the save was never read, and so was one past its cursor with none here
+										const sent = savedCursors.sentThrough.get(logName);
+										const place = sent && replayRange.lastPlaceBefore();
+										// a place that could not be found counts as never sent: sent again rather than lost
+										arrivedAfterSave =
+											!sent || !place || (place.sequence - sent.sequence || place.offset - sent.offset) >= 0;
+										// sent before the save with a key below every held delivery's: it was taken
+										if (!arrivedAfterSave && auditRecord.txnLogKey <= savedCursors.takenThrough) continue;
+									}
 								}
 								if (auditRecord.tableId !== tableId || auditRecord.type === 'evict') continue;
 								if (isLockControlType(auditRecord.type)) continue;
@@ -11895,7 +12092,7 @@ export function makeTable(options): TableResourceClass {
 									state.reloadPending = true;
 									fenceReload(state, auditRecord.txnLogKey);
 									if (!isActive()) return;
-								} else if (thisId == null || isReload || isDescendantId(thisId, id)) {
+								} else if (isReload || (inScope ? inScope(id) : thisId == null || isDescendantId(thisId, id))) {
 									// as live delivery converts it: a live entry dropped during the replay is delivered only here
 									const event = eventFromAudit(
 										state,
@@ -11908,12 +12105,17 @@ export function makeTable(options): TableResourceClass {
 									);
 									if (event) {
 										if (state.reportingProgress) event[ORIGIN_ID] = auditRecord.nodeId ?? 0;
+										if (state.keepsCursors && liveRange) {
+											event[LOG_NAME] = replayRange.lastLogName();
+											event[LOG_BEFORE] = replayRange.lastPositionBefore();
+										}
+										if (arrivedAfterSave !== undefined) event[ARRIVED_AFTER_SAVE] = arrivedAfterSave;
 										if (!send(event)) return;
 										if (subscription.queue?.length > EVENT_HIGH_WATER_MARK) {
 											// a prune while the consumer drains may reach what was read before the wait
 											if (checkResume) {
 												if (!checkResume(unreadableLogRefusal(replayRange))) return;
-												resumeCheckedThrough = auditRecord.txnLogKey;
+												if (!savedCursors) resumeCheckedThrough = auditRecord.txnLogKey;
 											}
 											if ((await subscription.waitForDrain()) === false) return;
 										}
@@ -11945,8 +12147,13 @@ export function makeTable(options): TableResourceClass {
 									state.pendingRealTimeQueue.length = kept;
 								}
 							}
+							// a late entry's key can be below the start, and what the replay reports never goes under it
+							if (savedCursors) handledTxnLogKey = highestReplayed! < startTime ? startTime : highestReplayed;
 							if (handledTxnLogKey !== undefined) recordCursor(handledTxnLogKey);
-							if (checkResume && !checkResume(unreadableLogRefusal(replayRange))) return;
+							// a log read by key from below the start is complete only while that key is still retained
+							const keyRefusal =
+								readByKey && keyStart! < startTime ? resumeRefusal(auditStore, resumeGeneration, keyStart!) : undefined;
+							if (checkResume && !checkResume(unreadableLogRefusal(replayRange) ?? keyRefusal)) return;
 						} finally {
 							// replay is done, we can start sending real-time messages again
 							state.dropDuringReplay = false;
@@ -12357,6 +12564,123 @@ export function makeTable(options): TableResourceClass {
 				result.then(settleUnverified, settleUnverified);
 			}
 			return subscription;
+		}
+
+		/**
+		 * The committed head of every transaction log of this table's database, as positions bound to this node and
+		 * database generation. A read of current state started after this call sees every transaction at or below the
+		 * heads, so it is refused once the calling context already holds a read snapshot of this database: that
+		 * snapshot can be older than the heads. RocksDB only.
+		 */
+		static getLogHeads(): LogVector {
+			assertLogPositionsReadable();
+			if (auditStore.rootStore.status !== 'open') throw new ServerError(`Database ${databaseName} is not open`, 503);
+			if (holdsReadSnapshotOf(contextStorage.getStore(), primaryStore.path))
+				throw new ClientError(
+					`getLogHeads() must be called before this context reads database ${databaseName}: its read snapshot can be older than the heads`,
+					409
+				);
+			return logHeads(auditStore);
+		}
+
+		/**
+		 * This table's events (or one record's, or its children's) after the positions in `from`, up to `through`
+		 * (default: the heads at the call), as subscribe delivers them, each with `logName` and `logPosition`. Reads only
+		 * the logs `from` names, each in its commit order; the order between logs is unspecified. Every position is
+		 * checked before anything is read: one that cannot be read from here throws `LogPositionUnusableError`. A log that
+		 * fails while it is read throws `ResumeHistoryUnavailableError` from the iterator. Does not authorize. RocksDB only.
+		 */
+		static readLogEvents(request: {
+			from: LogVector;
+			through?: LogVector;
+			id?: Id;
+			isCollection?: boolean;
+			onlyChildren?: boolean;
+		}): Iterable<LogEvent> & { through: LogVector } {
+			assertLogPositionsReadable();
+			if (auditStore.rootStore.status !== 'open') throw new ServerError(`Database ${databaseName} is not open`, 503);
+			const { plans, through } = planLogRead(auditStore, request?.from, request?.through);
+			const thisId = request.id ?? null;
+			const inScope = replayScope(thisId, request.isCollection ?? thisId == null, request.onlyChildren);
+			const state = { getFullRecord: true, includeSuperseded: false } as SubscriberState;
+			const logEventFor = (auditRecord: any, range: any): any => {
+				// an entry whose action failed to decode can not be ruled out
+				if (auditRecord.type === undefined) throw new ResumeHistoryUnavailableError(UNREADABLE_LOG_REFUSAL);
+				// the log store names no place after a transaction that lost its end, whichever table follows it
+				const place = range.lastPlaceBefore();
+				if (!place) throw new ResumeHistoryUnavailableError(UNREADABLE_LOG_REFUSAL);
+				if (auditRecord.tableId !== tableId) return;
+				// rows a reload copied have no history a read could deliver
+				if (auditRecord.type === 'reload') throw new ResumeHistoryUnavailableError(RELOAD_REFUSAL);
+				// what live delivery passes over (`relocate`, `evict`, lock control) a read passes over too
+				if (!LIVE_ACTIONS.has(auditRecord.type)) return;
+				const id = auditRecord.recordId;
+				// a record whose id failed to decode, or decoded to null, can not be ruled out of the scope either
+				if (id === undefined || (id === null && auditRecord.type !== 'message'))
+					throw new ResumeHistoryUnavailableError(UNREADABLE_LOG_REFUSAL);
+				if (!inScope(id)) return;
+				let event: any;
+				try {
+					event = eventFromAudit(state, id, auditRecord, auditRecord.txnLogKey, undefined, true);
+				} catch (error) {
+					logger.debug?.('Could not read a change from a transaction log', error);
+					throw new ResumeHistoryUnavailableError(UNREADABLE_LOG_REFUSAL);
+				}
+				if (!event) return;
+				event.logPosition = logPositionOf(auditRecord.endTxn, auditRecord.txnLogKey, place, range.lastPositionBefore());
+				if (!event.logPosition) throw new ResumeHistoryUnavailableError(UNREADABLE_LOG_REFUSAL);
+				return event;
+			};
+			function* readLogs() {
+				for (const { logName, log, start, bound, retainedFrom } of plans) {
+					let until: any;
+					let range: any;
+					try {
+						try {
+							if (auditStore.rootStore.status !== 'open') throw new Error('The database is closed');
+							until = log.query({ startPosition: bound } as any);
+							range = auditStore.getRange({
+								startPositions: new Map([[logName, start]]),
+								onlyNamedLogs: true,
+								trackPositions: true,
+								snapshot: false,
+								until: { sourceOf: (source: any) => (source === log ? until : undefined) },
+							} as any);
+						} catch (error) {
+							logger.debug?.(`Could not open transaction log ${logName} to read from a position`, error);
+							throw new ResumeHistoryUnavailableError(UNREADABLE_LOG_REFUSAL);
+						}
+						// a purge since the plan, before the read reached the oldest file, would skip what that file held
+						if (retainedFrom !== undefined && auditStore.filePurged(log, retainedFrom))
+							throw new ResumeHistoryUnavailableError(UNREADABLE_LOG_REFUSAL);
+						for (const auditRecord of range) {
+							const event = logEventFor(auditRecord, range);
+							if (!event) continue;
+							event.logName = logName;
+							yield event;
+							// the caller can come back after the database closed, and the range has read ahead on its handle
+							if (auditStore.rootStore.status !== 'open')
+								throw new ResumeHistoryUnavailableError(UNREADABLE_LOG_REFUSAL);
+						}
+						const refusal = unreadableLogRefusal(range);
+						if (refusal) throw refusal;
+						// a purge during the read removed a file of a log read from its oldest retained one
+						if (retainedFrom !== undefined && auditStore.filePurged(log, retainedFrom))
+							throw new ResumeHistoryUnavailableError(UNREADABLE_LOG_REFUSAL);
+					} catch (error) {
+						if (error instanceof TransactionLogUntilUnreachedError)
+							throw new ResumeHistoryUnavailableError(UNREADABLE_LOG_REFUSAL);
+						throw error;
+					} finally {
+						try {
+							range?.close();
+						} finally {
+							until?.close();
+						}
+					}
+				}
+			}
+			return { through, [Symbol.iterator]: readLogs };
 		}
 
 		/**
@@ -14196,9 +14520,11 @@ export function makeTable(options): TableResourceClass {
 				if (state.pendingRealTimeQueue) return void (state.reloadPending = true);
 				return scheduleReloadResnapshot(state);
 			}
-			const event = this.sharesLiveEvents
-				? sharedLiveEvent(state, id, auditRecord, txnLogKey, beginTxn)
-				: liveEventFor(state, id, auditRecord, txnLogKey, beginTxn);
+			// a positioned subscription's events depend on its own registration
+			const event =
+				this.sharesLiveEvents && !state.logPositions
+					? sharedLiveEvent(state, id, auditRecord, txnLogKey, beginTxn)
+					: liveEventFor(state, id, auditRecord, txnLogKey, beginTxn);
 			if (!event) return;
 			if (rulesMoved(state, event)) {
 				if (!this.closed) this.close();
@@ -14269,9 +14595,14 @@ export function makeTable(options): TableResourceClass {
 			lateHead: 0,
 			highestSent: -Infinity,
 			queueSend: subscription.send,
+			// before any await: the broadcast has dispatched nothing to it yet. A replay reads from below where it registered.
+			registeredCursors: resuming || plan || request.startTime ? undefined : logPositions(subscription),
 		};
 		subscription.progressState = progress;
 		subscription.unresumableThrough = progress.unresumableThrough;
+		if (subscription.keepsCursors) {
+			subscription.logCursors = () => subscriptionLogCursors(subscription);
+		}
 		subscription.sentCount = 0;
 		subscription.send = sendTrackingLate;
 		subscription.lowestLateUnconsumed = (consumed: number) => lowestLateUnconsumed(subscription, consumed);
@@ -14349,6 +14680,26 @@ export function makeTable(options): TableResourceClass {
 		const progress: ProgressState = subscription.progressState;
 		pruneLate(progress, consumed);
 		return progress.lateHead < progress.lateSends.length ? progress.lateSends[progress.lateHead + 1] : undefined;
+	}
+	/**
+	 * By transaction-log name, the position just after the last transaction the subscription has read whole from the
+	 * log: a read from it returns what the subscription has not been sent. Undefined when that is not known
+	 * now (a resumed replay still running, a pass dispatching, a log that could not be read); a log's own value is
+	 * undefined when the transaction before its place could not be found.
+	 */
+	function subscriptionLogCursors(subscription: any): Map<string, LogPosition | undefined> | undefined {
+		if (!isSubscriptionActive(subscription)) return;
+		const progress: ProgressState = subscription.progressState;
+		// events held back until it is live are in no queue a consumer can see, so its position stays where it registered
+		if (!progress.live) return progress.registeredCursors;
+		// a checkpoint replay reads to each log's end, which can be past the broadcast: its events' positions are
+		// behind the broadcast's only once the broadcast has returned every entry
+		if (progress.plan && !progress.broadcastPassedReplay) {
+			if (isDispatching(subscription) || broadcastRange(subscription)?.hasUnreturnedEntry() !== false) return;
+			progress.broadcastPassedReplay = true;
+		}
+		// read after the peek, so a peek that failed withholds them
+		return logPositions(subscription);
 	}
 	function beforeLive(subscription: any): number | undefined {
 		const progress: ProgressState = subscription.progressState;
@@ -14469,7 +14820,39 @@ export function makeTable(options): TableResourceClass {
 	}
 	function liveEventFor(state: SubscriberState, id: Id, auditRecord: any, localTime: number, beginTxn: any) {
 		const event = eventFromAudit(state, id, auditRecord, localTime, beginTxn, true);
-		if (event && state.reportingProgress) event[ORIGIN_ID] = auditRecord.nodeId ?? 0;
+		if (event && state.reportingProgress) {
+			event[ORIGIN_ID] = auditRecord.nodeId ?? 0;
+			if (state.keepsCursors) {
+				event[LOG_NAME] = dispatchingLog();
+				event[LOG_BEFORE] = dispatchingPositionBefore();
+				if (state.logPositions) {
+					// an event that follows one it never got would carry a position past that one
+					if (missedSinceRegistered(state.subscription)) throw new ResumeHistoryUnavailableError(POSITION_GAP_REFUSAL);
+					// rows a reload copied have no history a position could resume through
+					if (auditRecord.type === 'reload') throw new ResumeHistoryUnavailableError(RELOAD_REFUSAL);
+					// a transaction delimiter is no log entry
+					if (auditRecord.txnLogKey !== undefined) {
+						// a damaged key can decode to null, which names no record
+						if (id == null && auditRecord.type !== 'message')
+							throw new ResumeHistoryUnavailableError(POSITION_GAP_REFUSAL);
+						const place = dispatchingPlaceBefore();
+						if (!place) throw new ResumeHistoryUnavailableError(POSITION_GAP_REFUSAL);
+						const committed = state.committedAtRegistration!.get(event[LOG_NAME]);
+						let passes = auditRecord.endTxn;
+						if (passes && committed) {
+							// one committed before the subscription registered can have been delivered only in part; heads read
+							// after subscribing pass it. Both places are where the log's bytes end, aborted ones included.
+							const end = dispatchingTransactionEnd();
+							passes = end !== undefined && (end.sequence - committed.sequence || end.offset - committed.offset) > 0;
+						}
+						const position = logPositionOf(passes, auditRecord.txnLogKey, place, event[LOG_BEFORE]);
+						if (!position) throw new ResumeHistoryUnavailableError(POSITION_GAP_REFUSAL);
+						(event as any).logName = event[LOG_NAME];
+						(event as any).logPosition = position;
+					}
+				}
+			}
+		}
 		return event;
 	}
 	/**
@@ -14487,7 +14870,8 @@ export function makeTable(options): TableResourceClass {
 			(state.getFullRecord ? 1 : 0) |
 			(state.includeSuperseded ? 2 : 0) |
 			(state.reportingProgress ? 4 : 0) |
-			(beginTxn ? 8 : 0);
+			(beginTxn ? 8 : 0) |
+			(state.keepsCursors ? 16 : 0);
 		const first: SharedLiveEvent | undefined = auditRecord[SHARED_LIVE_EVENTS];
 		for (let shared = first; shared; shared = shared.next) {
 			if (
@@ -14501,6 +14885,29 @@ export function makeTable(options): TableResourceClass {
 		const event = liveEventFor(state, id, auditRecord, localTime, beginTxn);
 		auditRecord[SHARED_LIVE_EVENTS] = { store: primaryStore, id, localTime, variant, event, next: first };
 		return event;
+	}
+	/** An unaudited table's writes leave nothing in the transaction log, so a position read could not see them. */
+	function assertLogPositionsReadable() {
+		if (!isRocksDB) throw new ClientError(NOT_ROCKSDB);
+		if (!audit) throw new ClientError(`Transaction log positions require auditing on table ${tableName}`);
+	}
+	/** Whether a replayed entry's id is in the subscription's scope, as live routing decides it. */
+	function replayScope(thisId: Id, isCollection: boolean, onlyChildren: boolean | undefined): (id: Id) => boolean {
+		const subscribedKey = keyArrayToString(thisId);
+		if (!isCollection) return (id: Id): boolean => keyArrayToString(id) === subscribedKey;
+		if (subscribedKey == null && !onlyChildren) return () => true;
+		return (id: Id): boolean => {
+			let key = keyArrayToString(id);
+			let ancestorLevel = 0;
+			for (;;) {
+				if (key === subscribedKey) return ancestorLevel === 0 || (isCollection && !(onlyChildren && ancestorLevel > 1));
+				if (key == null) return false;
+				const lastSlash = key.lastIndexOf?.('/', key.length - 2);
+				if (lastSlash !== key.length - 1) ancestorLevel++;
+				const parentKey = lastSlash > -1 ? key.slice(0, lastSlash + 1) : null;
+				key = parentKey === key ? null : parentKey;
+			}
+		};
 	}
 	function eventFromAudit(
 		state: SubscriberState,
