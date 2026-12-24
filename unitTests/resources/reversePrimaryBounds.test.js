@@ -61,9 +61,9 @@ describe('reverse primary-key range bounds', function () {
 		for (const id of INT_ROWS) await IntTable.put({ id, label: `v-${id}` });
 	});
 
-	after(function () {
-		StringTable?.dropTable();
-		IntTable?.dropTable();
+	after(async function () {
+		await StringTable?.dropTable();
+		await IntTable?.dropTable();
 	});
 
 	describe('String primary key comparators (rows equal to bounds and prefix successor)', function () {
@@ -325,9 +325,9 @@ describe('reverse primary-key range bounds', function () {
 			});
 		});
 
-		after(function () {
-			DeleteStringTable?.dropTable();
-			DeleteIntTable?.dropTable();
+		after(async function () {
+			await DeleteStringTable?.dropTable();
+			await DeleteIntTable?.dropTable();
 		});
 
 		async function reseed(targetTable, rows) {
