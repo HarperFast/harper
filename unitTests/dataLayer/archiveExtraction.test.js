@@ -172,9 +172,11 @@ describe('archive extraction from a stream', function () {
 		]);
 		assert.deepStrictEqual(listTree(blobRoot()), ['0/', '0/000/', '0/000/001']);
 		assert.strictEqual(readFileSync(join(blobRoot(), '0/000/001'), 'utf8'), 'blob body');
-		// owner-only, whatever mode the tar header carried
-		assert.strictEqual(require('node:fs').statSync(join(engine(), 'CURRENT')).mode & 0o777, 0o600);
-		assert.strictEqual(require('node:fs').statSync(join(engine(), 'transaction_logs')).mode & 0o777, 0o700);
+		// owner-only, whatever mode the tar header carried; Windows has no POSIX mode bits to check
+		if (process.platform !== 'win32') {
+			assert.strictEqual(require('node:fs').statSync(join(engine(), 'CURRENT')).mode & 0o777, 0o600);
+			assert.strictEqual(require('node:fs').statSync(join(engine(), 'transaction_logs')).mode & 0o777, 0o700);
+		}
 	});
 
 	describe('refuses an entry that could reach outside its part or merge with another', function () {
