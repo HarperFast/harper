@@ -626,8 +626,8 @@ describe('a removal reclaims a blob file only while no later write references it
 		it(`${removal.name} keeps the file of a write encoded before it reclaims and committed after`, async function () {
 			const { Table, blob, bytes } = await seeded(removal);
 			await removeUnderUncommittedReuse(Table, blob, removal);
-			await waitFor(() => !fileState(Table, blob).pendingReclamation, {
-				message: 'a queued reclamation must finish or be cancelled',
+			await waitFor(() => fileState(Table, blob).watches === 0, {
+				message: 'a queued reclamation must finish or be cancelled, and the removal must stop watching the file',
 			});
 			const record = Table.primaryStore.getEntry('row')?.value;
 			assert.equal(record?.tag, 'reused');
@@ -641,6 +641,7 @@ describe('a removal reclaims a blob file only while no later write references it
 			assert.ok(filePath, 'precondition: the blob is file-backed');
 			assert.equal(Table.primaryStore.getEntry('row')?.value?.blob, undefined);
 			await waitFor(() => !existsSync(filePath), { message: 'the removal must reclaim the file' });
+			await waitFor(() => fileState(Table, blob).watches === 0, { message: 'the removal must stop watching the file' });
 		});
 	}
 
