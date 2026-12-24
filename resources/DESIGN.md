@@ -193,6 +193,8 @@ The native estimator can undercount (`getRecordCountCallerImpact.test.js`); only
 
 `Table.sourcedFrom` keeps one transaction per `txnStream` token (#1162). Each origin has its own log, keeping keys unique for exact resume. `onFailure` returning true holds the stream; `originFloors` merge only from streams passing it (`sourceTxnStreams.test.js`).
 
+A source table's writer can be a thread that loads no application (main, a job, a replication pool worker), so a table source is subscribed across threads, on the application's worker 0 (`subscribesToTableLog`). Nothing is applied while that worker is replaced, and a publish still hides the write before it. A dropped first row passes its `beginTxn` on (`owesBeginTxn`). **Any other source keeps `crossThreads: false`** (`sourcedFromOtherThread.test.js`).
+
 ## Repeat writes to the same key in one transaction carry their state forward
 
 No engine refreshes a staged base from a read, so `addWrite` chains same-key writes (`linkWrite`), each taking the prior `stagedEntry`, or indexes keep intermediate values (#1968). The chain key is the store encoding (`writeKeyId`). **Staging order must equal execution order** (#2211); gap: `_writeRelocate` saves eagerly. Publish leaves the record unchanged but still dedups (`publishRecordState.test.js`).

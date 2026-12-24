@@ -1,0 +1,10 @@
+type Origin @table(audit: true) @export {
+	id: ID @primaryKey
+	name: String
+}
+
+# not replicated: a row reaches a node's Mirror only through that node's own subscription to Origin
+type Mirror @table(audit: true, replicate: false) @export {
+	id: ID @primaryKey
+	name: String
+}
