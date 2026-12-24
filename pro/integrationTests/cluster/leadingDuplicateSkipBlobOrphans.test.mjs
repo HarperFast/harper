@@ -26,8 +26,8 @@ process.env.HARPER_INTEGRATION_TEST_INSTALL_SCRIPT = join(
 const RECORD_COUNT = 12;
 const CONVERGENCE_TIMEOUT_MS = 120000;
 const OP_TIMEOUT_MS = 20000;
-// How long the blob file count must hold at the expected value. Longer than the 2 s default `storage.blobRetention`,
-// so a count that only matches while a queued unlink is pending does not pass.
+// Longer than the 2 s default `storage.blobRetention`, so a count that only matches while a queued unlink is pending
+// does not pass.
 const RETENTION_SETTLE_MS = 6000;
 const FIXTURE_PATH = join(import.meta.dirname, 'fixture-qa692-blob-authoritative');
 const PROJECT = 'qa692-blob-authoritative';

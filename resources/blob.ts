@@ -3133,7 +3133,8 @@ export function getRootBlobPathsForDB(store: RootDatabase) {
 			return [];
 		}
 		paths = getBlobPathsForDatabaseName((store as any).databaseName);
-		databasePaths.set(store, paths);
+		// A closed store was removed when it closed, and nothing would remove it again.
+		if ((store as any).status !== 'closed') databasePaths.set(store, paths);
 	}
 	return paths;
 }
