@@ -75,10 +75,10 @@ export function readBound(value: unknown, attribute: ReadAttribute | undefined, 
 }
 
 /**
- * The seeks for a range of one or two bounds (BETWEEN is `ge` and `le`). `floors`: unquoted lower bounds AND-ed with it,
- * whose own seeks select every string.
+ * The seeks for a range (BETWEEN is `ge` and `le`). `floors`: unquoted lower bounds AND-ed with it, whose own seeks
+ * select every string.
  */
-export function readRange(bounds: Bound[], attribute: ReadAttribute | undefined, floors: Bound[] = []): BoundReading {
+export function readRange(bounds: Bound[], attribute: ReadAttribute | undefined, floors?: Bound[]): BoundReading {
 	const type = typeOf(attribute);
 	if (type === 'Boolean') return booleanSeeks(bounds) ?? [{ comparator: 'gt', value: true }];
 	if ((type === undefined || type === 'Any') && bounds.some(([value]) => typeof value === 'string'))
@@ -152,7 +152,7 @@ export function isAmbiguousKey(text: string, n: number): boolean {
  * sorts after an unquoted bound, unless a quoted one closes the range: then it is also read by its number (`'-5'` in
  * `v BETWEEN 0 AND '20'`). ISO date text bounds numbers and Dates by its epoch, and no real time selects none of them.
  */
-function readMixedRange(bounds: Bound[], floors: Bound[]): BoundReading {
+function readMixedRange(bounds: Bound[], floors?: Bound[]): BoundReading {
 	if (bounds.some(([value]) => typeof value === 'string' && isAmbiguousKey(value, stringToNumber(value))))
 		return WITHHELD;
 	const seeks = booleanSeeks(bounds) ?? [];
@@ -163,7 +163,8 @@ function readMixedRange(bounds: Bound[], floors: Bound[]): BoundReading {
 	let textHigh: End | undefined;
 	let texts = true;
 	let floor: End | undefined;
-	for (const [value, comparator] of floors) floor = tightest(floor, { value, inclusive: comparator === 'ge' });
+	if (floors)
+		for (const [value, comparator] of floors) floor = tightest(floor, { value, inclusive: comparator === 'ge' });
 	for (const [value, comparator] of bounds) {
 		const lower = comparator === 'gt' || comparator === 'ge';
 		const inclusive = comparator === 'ge' || comparator === 'le';

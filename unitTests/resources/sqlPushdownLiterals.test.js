@@ -564,6 +564,7 @@ describe('SQL v2 reads a pushed literal as SQL, not as URL text', function () {
 					`vi >= '${low}' AND vi <= '${high}' AND w = 1`,
 					`vi >= '${low}' AND w = 1 AND vi <= '${high}'`,
 					`w = 1 AND vi >= '${low}' AND vi <= '${high}'`,
+					`vi >= '${low}' AND vi <= '${high}' AND vi >= '0' AND w = 1`,
 				])
 					for (const whole of [where, `(${where} OR id = 999)`])
 						assert.deepStrictEqual(
@@ -610,6 +611,8 @@ describe('SQL v2 reads a pushed literal as SQL, not as URL text', function () {
 			await tables.Mixed.put({ id: 53, grp: 'joined', vi: 5, w: 1 });
 			for (const [where, expected] of [
 				[`vi >= 0 AND vi <= '20.0'`, [53]],
+				[`vi >= '0' AND vi <= '20.0'`, [52, 53]],
+				[`vi >= 0 AND vi <= '20' AND vi <= '9'`, [53]],
 				[`vi >= 0 AND vi <= '9007199254740993'`, [53]],
 				[`(vi >= 0 AND vi <= '20' AND w = 1 OR id = 999)`, [53]],
 				// alone, `vi >= 0` selects every string

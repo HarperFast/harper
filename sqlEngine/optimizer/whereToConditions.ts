@@ -466,7 +466,7 @@ function floorsBeside(
 	});
 }
 
-// a quoted range leaf on an indexed untyped attribute, whose two bounds `readRange` reads together
+// a quoted range leaf on an indexed untyped attribute, whose bounds `readRange` reads together
 function quotedRange(
 	e: ExprNode,
 	attributes: IndexedAttribute[] | undefined
@@ -476,32 +476,26 @@ function quotedRange(
 	return attribute?.indexed && isUntyped(attribute) ? (range as RangeLeaf & { value: string }) : undefined;
 }
 
-// `v >= 'a' AND v <= 'b'` on an untyped attribute is one split range, as `v BETWEEN 'a' AND 'b'` is
+// `v >= 'a' AND v <= 'b'` on an untyped attribute is one split range, as `v BETWEEN 'a' AND 'b'` is. A bound the index
+// cannot read stays out of it, and the rest still drives the scan.
 function fuseQuotedRanges(conjuncts: ExprNode[], attributes: IndexedAttribute[] | undefined): ExprNode[] {
 	if (conjuncts.length < 2) return conjuncts;
-	let sides: Map<string, { lower: ExprNode[]; upper: ExprNode[] }> | undefined;
+	const groups = new Map<string, ExprNode[]>();
 	for (const e of conjuncts) {
 		const range = quotedRange(e, attributes);
-		if (!range) continue;
-		sides ??= new Map();
-		const entry = sides.get(range.column) ?? { lower: [], upper: [] };
-		entry[LOWER_COMPARATORS[range.comparator] ? 'lower' : 'upper'].push(e);
-		sides.set(range.column, entry);
+		if (!range || isAmbiguousKey(range.value, stringToNumber(range.value))) continue;
+		const group = groups.get(range.column);
+		if (group) group.push(e);
+		else groups.set(range.column, [e]);
 	}
-	if (!sides) return conjuncts;
-	const fused = new Map<ExprNode, ExprNode | undefined>();
-	for (const { lower, upper } of sides.values()) {
-		if (lower.length !== 1 || upper.length !== 1) continue;
-		fused.set(lower[0], { kind: 'logical', op: 'and', args: [lower[0], upper[0]] });
-		fused.set(upper[0], undefined);
-	}
+	const fused = new Map<ExprNode, ExprNode[]>();
+	for (const group of groups.values()) if (group.length > 1) for (const e of group) fused.set(e, group);
 	if (fused.size === 0) return conjuncts;
-	const out: ExprNode[] = [];
-	for (const e of conjuncts) {
-		if (!fused.has(e)) out.push(e);
-		else if (fused.get(e)) out.push(fused.get(e)!);
-	}
-	return out;
+	return conjuncts.flatMap((e) => {
+		const group = fused.get(e);
+		if (!group) return e;
+		return group[0] === e ? andAll(group) : [];
+	});
 }
 
 <<<<<<< HEAD
@@ -1006,6 +1000,7 @@ function convertLeaf(
 <<<<<<< HEAD
 <<<<<<< HEAD
 <<<<<<< HEAD
+<<<<<<< HEAD
 			const sub: ConditionNode[] = [];
 			for (const a of expr.args) {
 <<<<<<< HEAD
@@ -1048,6 +1043,14 @@ function convertLeaf(
 						[high.value, high.comparator],
 					];
 					return convertRange(expr, low.column, bounds, attributes, joined);
+=======
+			if (expr.op === 'and') {
+				const ranges = expr.args.map((arg) => quotedRange(arg, attributes));
+				const column = ranges[0]?.column;
+				if (column !== undefined && ranges.every((range) => range?.column === column)) {
+					const bounds = ranges.map((range): Bound => [range!.value, range!.comparator]);
+					return convertRange(expr, column, bounds, attributes, joined);
+>>>>>>> afe5ab6f8 (Read every quoted bound one AND puts on a column as one range)
 				}
 >>>>>>> a919fe852 (Leave the number its own condition, and scope the date reading to one AND)
 			}

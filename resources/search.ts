@@ -1404,7 +1404,6 @@ export function searchByIndex(
 		filter = filter ?? filterByType(searchCondition, Table, null, filtered, isPrimaryKey);
 	}
 	if (stringPrefix && index && !needFullScan) end = getStringPrefixUpperBound(start);
-	// the seek already holds its bounds
 	const keyCheck = filter ? undefined : searchCondition[STRING_CHECK];
 	if (keyCheck) filter = filterByType(searchCondition, Table, null, filtered, isPrimaryKey);
 	if (reverse) {
