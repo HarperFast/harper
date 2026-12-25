@@ -143,6 +143,33 @@ export function compileExpr(expr: ExprNode, qualified = false): CompiledExpr {
 				type: 'boolean',
 			};
 		}
+		case 'dateBound': {
+			const e = compileExpr(expr.expr, qualified);
+			const { op, text, epoch } = expr;
+			const readValue = textReader();
+			const readBound = textReader();
+			return {
+				eval: (row) => {
+					const v = e.eval(row);
+					const timed = typeof v === 'number' || typeof v === 'bigint' || v instanceof Date;
+					return applyBinaryOp(op, v, timed ? epoch : text, readValue, readBound);
+				},
+				type: 'boolean',
+			};
+		}
+		case 'stringBound': {
+			const e = compileExpr(expr.expr, qualified);
+			const { op, value } = expr;
+			const readValue = textReader();
+			const readBound = textReader();
+			return {
+				eval: (row) => {
+					const v = e.eval(row);
+					return typeof v !== 'string' || applyBinaryOp(op, v, value, readValue, readBound);
+				},
+				type: 'boolean',
+			};
+		}
 		case 'like': {
 			const e = compileExpr(expr.expr, qualified);
 			const { escape, negated } = expr;

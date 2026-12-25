@@ -7,8 +7,7 @@
  * Indexes and `filterByType` order values by `compareKeys`: null < false < true < numbers < strings.
  */
 
-import { compareValues, isBigintSpelling, stringToNumber } from '../expressions/values.ts';
-import { ISO_DATE } from '../../utility/common_utils.ts';
+import { compareValues, dateTextEpoch, isBigintSpelling, stringToNumber } from '../expressions/values.ts';
 
 export type Comparator = 'equals' | 'ne' | 'lt' | 'le' | 'gt' | 'ge';
 type RangeComparator = 'lt' | 'le' | 'gt' | 'ge';
@@ -134,12 +133,6 @@ interface End {
 	inclusive: boolean;
 }
 
-/**
- * A range with a quoted bound on an untyped attribute. The residual reads each stored kind its own way: a boolean
- * by 0 or 1, a number by number, a string as text against a quoted bound; so each kind gets its own seek. A string
- * against an unquoted bound is read as the index orders it (after every number), not by its number. ISO date text
- * bounds numbers (and Dates) by its epoch, as `autoCast` read it, where the residual orders every number below it.
- */
 // Beyond 2^53 a double is the key of several integers, and a stored bigint near it can sort on either side of it,
 // so the index cannot select what the residual's exact comparison does.
 // so is the double a decimal or exponent spelling rounds to an integer, and text read as an infinity
@@ -149,6 +142,13 @@ export function isAmbiguousKey(text: string, n: number): boolean {
 	return Number.isInteger(n) && (!Number.isSafeInteger(n) || /[.eE]/.test(text));
 }
 
+/**
+ * A range with a quoted bound on an untyped attribute. The residual reads each stored kind its own way: a boolean
+ * by 0 or 1, a number by number, a string as text against a quoted bound; so each kind gets its own seek. A string
+ * against an unquoted bound is read as the index orders it (after every number), not by its number, so
+ * `whereToConditions` rechecks it below a quoted one. ISO date text bounds numbers and Dates by its epoch, and
+ * selects none of them when it names no real time.
+ */
 function readMixedRange(bounds: Bound[]): BoundReading {
 	if (bounds.some(([value]) => typeof value === 'string' && isAmbiguousKey(value, stringToNumber(value))))
 		return WITHHELD;
@@ -162,14 +162,12 @@ function readMixedRange(bounds: Bound[]): BoundReading {
 	for (const [value, comparator] of bounds) {
 		const lower = comparator === 'gt' || comparator === 'ge';
 		const inclusive = comparator === 'ge' || comparator === 'le';
-		const n =
-			typeof value === 'string' && isDateText(value, bounds) ? new Date(value).getTime() : numericReading(value);
-		// text shaped like a date that is none (month 13) would leave the numbers unbounded
-		if (n !== n && typeof value === 'string' && isDateText(value, bounds)) return WITHHELD;
+		const epoch = typeof value === 'string' ? dateTextEpoch(value) : undefined;
+		const n = epoch ?? numericReading(value);
 		if (n === n) {
 			if (lower) numberLow = tighter(numberLow, { value: n, inclusive }, 1);
 			else numberHigh = tighter(numberHigh, { value: n, inclusive }, -1);
-		} else if (lower) numbers = false; // no number sorts after text with no numeric reading
+		} else if (lower || epoch !== undefined) numbers = false; // none sorts after text, or on a side of a date that is none
 		if (typeof value === 'string') {
 			if (lower) textLow = tighter(textLow, { value, inclusive }, 1);
 			else textHigh = textHigh ? tighter(textHigh, { value, inclusive }, -1) : { value, inclusive };
@@ -180,14 +178,6 @@ function readMixedRange(bounds: Bound[]): BoundReading {
 	else if (texts && isInterval(textLow, textHigh)) seeks.push(interval(textLow, textHigh));
 	// no key sorts between false and true
 	return seeks.length > 0 ? seeks : [{ comparator: 'gtlt', value: [false, true] }];
-}
-
-const DATE_ONLY = /^\d{4}-[01]\d-[0-3]\d$/;
-
-// ISO date text, or a date-only bound beside one (BETWEEN '2024-01-01T00:00:00Z' AND '2024-06-01')
-function isDateText(value: string, bounds: Bound[]): boolean {
-	if (ISO_DATE.test(value)) return true;
-	return DATE_ONLY.test(value) && bounds.some(([other]) => typeof other === 'string' && ISO_DATE.test(other));
 }
 
 // the end that admits fewer values: for a lower end (`direction` 1) the greater one
