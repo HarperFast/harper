@@ -15,7 +15,8 @@ process.env.HARPER_INTEGRATION_TEST_INSTALL_SCRIPT = join(import.meta.dirname, '
 
 const RECORDS = 24;
 const CUT = [3, 7, 8, 14, 19];
-const BLOB_BYTES = 600 * 1024; // three chunks on the wire
+// three chunks on the wire, or one, on either side of the size above which a peer reports a blob for reuse
+const blobBytes = (id) => (id % 2 ? 200 : 600) * 1024;
 const ids = Array.from({ length: RECORDS }, (_, id) => id);
 const nodes = [];
 const roots = [];
@@ -50,7 +51,7 @@ before(async () => {
 			import { createHash } from 'node:crypto';
 			export class LinkCut extends Resource {
 				async post({ id, cut }) {
-					const body = Buffer.alloc(${BLOB_BYTES}, 'record ' + id + ' ');
+					const body = Buffer.alloc((${blobBytes})(id), 'record ' + id + ' ');
 					if (cut) body.write('lost in transit');
 					await tables.LinkCutRecord.put({ id, payload: createBlob(body, { type: 'application/octet-stream' }) });
 					return id;
