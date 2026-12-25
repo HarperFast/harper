@@ -102,8 +102,10 @@ export function whereToConditions(predicate: ExprNode | undefined, attributes?: 
 	const conjuncts = quoted ? fuseQuotedRanges(joined, attributes) : joined;
 	const conditions: ConditionNode[] = [];
 	const residuals: ExprNode[] = [];
+	const floors = quoted ? floorsAmong(joined) : [];
+	const reread = new Set<ExprNode>();
 	for (const e of conjuncts) {
-		const cond = convertLeaf(e, attributes, joined);
+		const cond = convertLeaf(e, attributes, floors);
 		if (cond && attributes) markWholeNull(cond, attributes);
 		// Only push a conjunct into the Resource API condition tree when every
 		// attribute it references is indexed: Table.search runs searchByIndex on
@@ -130,8 +132,10 @@ export function whereToConditions(predicate: ExprNode | undefined, attributes?: 
 		}
 		residuals.push(e);
 		// `v >= 0` selects '-5' through the index, so the row filter that answers `v <= '20.0'` reads both
-		if (cond === undefined && quoted) residuals.push(...floorsBeside(quotedCeiling(e), joined, attributes));
+		if (cond === undefined && quoted)
+			for (const floor of floorsBeside(quotedCeiling(e), floors, attributes)) reread.add(floor);
 	}
+	residuals.push(...reread);
 	const result: ConvertResult = { conditions: fuseRangeBounds(conditions, attributes), operator: 'and' };
 	if (residuals.length > 0) {
 		const read = quoted && joined.some(holdsPartialDate) ? readDateBounds(residuals, joined, attributes) : residuals;
@@ -474,17 +478,21 @@ function quotedCeiling(expr: ExprNode): string | undefined {
 	return rangesOf(expr).find((range) => typeof range.value === 'string' && UPPER_COMPARATORS[range.comparator])?.column;
 }
 
+function floorsAmong(joined: ExprNode[]): ExprNode[] {
+	return joined.filter((expr) => {
+		const range = rangeLeaf(expr);
+		return range && typeof range.value !== 'string' && LOWER_COMPARATORS[range.comparator];
+	});
+}
+
 function floorsBeside(
 	column: string | undefined,
-	joined: ExprNode[],
+	floors: ExprNode[],
 	attributes: IndexedAttribute[] | undefined
 ): ExprNode[] {
 	const attribute = column === undefined ? undefined : findAttribute(column, attributes);
 	if (!attribute?.indexed || !isUntyped(attribute)) return [];
-	return joined.filter((expr) => {
-		const range = rangeLeaf(expr);
-		return range?.column === column && typeof range.value !== 'string' && LOWER_COMPARATORS[range.comparator];
-	});
+	return floors.filter((floor) => rangeLeaf(floor)!.column === column);
 }
 
 // a quoted range leaf on an indexed untyped attribute, whose two bounds `readRange` reads together
@@ -495,6 +503,16 @@ function quotedRange(
 	const range = e.kind === 'binop' && holdsQuotedRange(e) ? rangeLeaf(e) : undefined;
 	const attribute = range && findAttribute(range.column, attributes);
 	return attribute?.indexed && isUntyped(attribute) ? (range as RangeLeaf & { value: string }) : undefined;
+}
+
+// the ends of an AND of one lower and one upper quoted bound on one attribute
+function quotedPair(expr: ExprNode, attributes: IndexedAttribute[] | undefined): RangeLeaf[] | undefined {
+	if (expr.kind !== 'logical' || expr.op !== 'and' || expr.args.length !== 2) return undefined;
+	const low = quotedRange(expr.args[0], attributes);
+	const high = low && quotedRange(expr.args[1], attributes);
+	if (!high || low.column !== high.column) return undefined;
+	const sameSide = Boolean(LOWER_COMPARATORS[low.comparator]) === Boolean(LOWER_COMPARATORS[high.comparator]);
+	return sameSide ? undefined : [low, high];
 }
 
 // `v >= 'a' AND v <= 'b'` on an untyped attribute is one split range, as `v BETWEEN 'a' AND 'b'` is
@@ -525,10 +543,10 @@ function fuseQuotedRanges(conjuncts: ExprNode[], attributes: IndexedAttribute[] 
 	return out;
 }
 
-function flattenAnd(expr: ExprNode): ExprNode[] {
-	if (expr.kind === 'logical' && expr.op === 'and') {
+function flattenAnd(expr: ExprNode, keeps?: (and: ExprNode) => boolean): ExprNode[] {
+	if (expr.kind === 'logical' && expr.op === 'and' && !keeps?.(expr)) {
 		const out: ExprNode[] = [];
-		for (const a of expr.args) out.push(...flattenAnd(a));
+		for (const a of expr.args) out.push(...flattenAnd(a, keeps));
 		return out;
 	}
 	return [expr];
@@ -710,24 +728,21 @@ function convertRange(
 	column: string,
 	bounds: Bound[],
 	attributes: IndexedAttribute[] | undefined,
-	joined: ExprNode[] | undefined
+	floors: ExprNode[] | undefined
 ): ConditionNode | undefined {
-	const ceiling = joined && joined.length > 1 ? quotedCeiling(expr) : undefined;
-	const floors =
-		ceiling === undefined
-			? undefined
-			: floorsBeside(ceiling, joined!, attributes).map((floor): Bound => {
-					const { value, comparator } = rangeLeaf(floor)!;
-					return [value, comparator];
-				});
-	const seeks = seeksOf(readRange(bounds, findAttribute(column, attributes), floors));
+	const beside = floors?.length ? floorsBeside(quotedCeiling(expr), floors, attributes) : undefined;
+	const read = beside?.map((floor): Bound => {
+		const { value, comparator } = rangeLeaf(floor)!;
+		return [value, comparator];
+	});
+	const seeks = seeksOf(readRange(bounds, findAttribute(column, attributes), read));
 	return seeks && splitRange(column, seeks);
 }
 
 function convertLeaf(
 	expr: ExprNode,
 	attributes: IndexedAttribute[] | undefined,
-	joined?: ExprNode[]
+	floors?: ExprNode[]
 ): ConditionNode | undefined {
 	switch (expr.kind) {
 		case 'binop': {
@@ -741,7 +756,7 @@ function convertLeaf(
 			if (colLit.value == null) return undefined;
 			const attribute = colLit.column;
 			if (comparator !== 'equals' && comparator !== 'ne')
-				return convertRange(expr, attribute, [[colLit.value, comparator]], attributes, joined);
+				return convertRange(expr, attribute, [[colLit.value, comparator]], attributes, floors);
 			const seeks = seeksOf(readBound(colLit.value, findAttribute(attribute, attributes), comparator));
 			if (!seeks) return undefined;
 			// `=` matches either form (OR); `!=` must NOT match either form, and (SQL
@@ -803,7 +818,7 @@ function convertLeaf(
 				[expr.low.value, 'ge'],
 				[expr.high.value, 'le'],
 			];
-			return convertRange(expr, expr.expr.name, bounds, attributes, joined);
+			return convertRange(expr, expr.expr.name, bounds, attributes, floors);
 		}
 		case 'like': {
 			if (expr.expr.kind !== 'column') return undefined;
@@ -840,26 +855,25 @@ function convertLeaf(
 		}
 		case 'logical': {
 			if (expr.op !== 'or' && expr.op !== 'and') return undefined;
-			if (expr.op === 'and' && expr.args.length === 2) {
-				const [low, high] = expr.args.map((arg) => quotedRange(arg, attributes));
-				if (
-					low &&
-					high &&
-					low.column === high.column &&
-					Boolean(LOWER_COMPARATORS[low.comparator]) !== Boolean(LOWER_COMPARATORS[high.comparator])
-				) {
-					const bounds: Bound[] = [
-						[low.value, low.comparator],
-						[high.value, high.comparator],
-					];
-					return convertRange(expr, low.column, bounds, attributes, joined);
+			const pair = quotedPair(expr, attributes);
+			if (pair) {
+				const bounds = pair.map(({ value, comparator }): Bound => [value, comparator]);
+				return convertRange(expr, pair[0].column, bounds, attributes, floors);
+			}
+			let args = expr.args;
+			let beside: ExprNode[] | undefined;
+			if (expr.op === 'and') {
+				beside = floors ?? [];
+				if (!floors && holdsQuotedRange(expr)) {
+					beside = floorsAmong(flattenAnd(expr));
+					args = fuseQuotedRanges(
+						flattenAnd(expr, (part) => quotedPair(part, attributes) !== undefined),
+						attributes
+					);
 				}
 			}
-			const parts = expr.op === 'and' && !joined && holdsQuotedRange(expr) ? flattenAnd(expr) : undefined;
-			const fused = parts && fuseQuotedRanges(parts, attributes);
-			const beside = parts ?? (expr.op === 'and' ? [] : undefined);
 			const sub: ConditionNode[] = [];
-			for (const a of fused && fused !== parts ? fused : expr.args) {
+			for (const a of args) {
 				const c = convertLeaf(a, attributes, beside);
 				if (!c) return undefined;
 				sub.push(c);
