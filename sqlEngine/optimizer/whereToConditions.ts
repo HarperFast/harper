@@ -22,9 +22,9 @@ import { SCALAR_TYPES, STRING_CHECK, WHOLE_NULL } from '../../resources/search.t
 import { dateTextEpoch, stringToNumber } from '../expressions/values.ts';
 import { ISO_DATE } from '../../utility/common_utils.ts';
 import {
-	aboveNumber,
 	isAmbiguousKey,
 	readBound,
+	readCheckedFloor,
 	readRange,
 	REFUSED,
 	WITHHELD,
@@ -101,7 +101,7 @@ export function whereToConditions(predicate: ExprNode | undefined, attributes?: 
 	const conditions: ConditionNode[] = [];
 	const residuals: ExprNode[] = [];
 	for (const e of conjuncts) {
-		const cond = convertLeaf(e, attributes, predicate);
+		const cond = convertLeaf(e, attributes, conjuncts);
 		if (cond && attributes) markWholeNull(cond, attributes);
 		// Only push a conjunct into the Resource API condition tree when every
 		// attribute it references is indexed: Table.search runs searchByIndex on
@@ -131,9 +131,8 @@ export function whereToConditions(predicate: ExprNode | undefined, attributes?: 
 	const result: ConvertResult = { conditions: fuseRangeBounds(conditions, attributes), operator: 'and' };
 	if (residuals.length > 0) {
 		const residual: ExprNode = residuals.length === 1 ? residuals[0] : { kind: 'logical', op: 'and', args: residuals };
-		const columns = new Set<string>();
-		if (attributes) collectTimedColumns(predicate, attributes, columns);
-		result.residual = columns.size > 0 ? readDateBounds(residual, columns) : residual;
+		const columns = attributes && collectTimedColumns(predicate, attributes);
+		result.residual = columns ? readDateBounds(residual, columns) : residual;
 	}
 	return result;
 }
@@ -143,18 +142,23 @@ export function whereToConditions(predicate: ExprNode | undefined, attributes?: 
  * a date without a time or a zone, or a date that does not exist. A full ISO date alone keeps the text order, which
  * puts every number below it; beside such a bound it is read by time too, or the range would be open on its side.
  */
-function collectTimedColumns(expr: ExprNode, attributes: IndexedAttribute[], columns: Set<string>): void {
+function collectTimedColumns(
+	expr: ExprNode,
+	attributes: IndexedAttribute[],
+	columns?: Set<string>
+): Set<string> | undefined {
 	if (expr.kind === 'logical') {
-		for (const arg of expr.args) collectTimedColumns(arg, attributes, columns);
-		return;
+		for (const arg of expr.args) columns = collectTimedColumns(arg, attributes, columns);
+		return columns;
 	}
 	for (const end of expr.kind === 'between' ? splitBetween(expr) : [expr]) {
 		const range = rangeLeaf(end);
-		if (typeof range?.value !== 'string' || columns.has(range.column)) continue;
+		if (typeof range?.value !== 'string' || columns?.has(range.column)) continue;
 		const epoch = dateTextEpoch(range.value);
 		if (epoch === undefined || (epoch === epoch && ISO_DATE.test(range.value))) continue;
-		if (isUntyped(findAttribute(range.column, attributes))) columns.add(range.column);
+		if (isUntyped(findAttribute(range.column, attributes))) (columns ??= new Set()).add(range.column);
 	}
+	return columns;
 }
 
 function readDateBounds(expr: ExprNode, columns: Set<string>): ExprNode {
@@ -180,7 +184,6 @@ function splitBetween(expr: Extract<ExprNode, { kind: 'between' }>): ExprNode[] 
 	];
 }
 
-/** Whether `expr` bounds `column` above by a quoted value anywhere. */
 function hasQuotedCeiling(expr: ExprNode, column: string): boolean {
 	if (expr.kind === 'logical') return expr.args.some((arg) => hasQuotedCeiling(arg, column));
 	const range = rangeLeaf(expr.kind === 'between' ? splitBetween(expr)[1] : expr);
@@ -620,10 +623,11 @@ function seekLeaves(attribute: string, seeks: Seek[]): DirectCondition[] {
 	);
 }
 
+// `joined` holds the expressions AND-ed with `expr`, which can be one of them
 function convertLeaf(
 	expr: ExprNode,
 	attributes: IndexedAttribute[] | undefined,
-	predicate: ExprNode
+	joined: ExprNode[]
 ): ConditionNode | undefined {
 	switch (expr.kind) {
 		case 'binop': {
@@ -652,11 +656,14 @@ function convertLeaf(
 				const branches = equalityBranches(attribute, colLit.value, seeks);
 				return branches.length > 1 ? { conditions: branches, operator: 'or' } : branches[0];
 			}
-			// the index orders every string after the number, so beside a quoted upper bound it would select '-5' for 0
-			if (typeof colLit.value !== 'string' && LOWER_COMPARATORS[comparator]) {
-				const range = untypedIndexedRange(expr, attributes);
-				if (range && hasQuotedCeiling(predicate, attribute)) seeks[0].check = aboveNumber(colLit.value, comparator);
-			}
+			const lower = LOWER_COMPARATORS[comparator];
+			if (
+				lower &&
+				typeof colLit.value !== 'string' &&
+				joined.some((other) => other !== expr && hasQuotedCeiling(other, attribute)) &&
+				untypedIndexedRange(expr, attributes)
+			)
+				return splitRange(attribute, readCheckedFloor(colLit.value, lower));
 			return splitRange(attribute, seeks);
 		}
 		case 'in': {
@@ -769,9 +776,10 @@ function convertLeaf(
 					return seeks && splitRange(low.column, seeks);
 				}
 			}
+			const beside = expr.op === 'and' ? [...joined, ...expr.args] : joined.filter((other) => other !== expr);
 			const sub: ConditionNode[] = [];
 			for (const a of expr.args) {
-				const c = convertLeaf(a, attributes, predicate);
+				const c = convertLeaf(a, attributes, beside);
 				if (!c) return undefined;
 				sub.push(c);
 			}

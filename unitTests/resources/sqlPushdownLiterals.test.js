@@ -7,7 +7,7 @@ const assert = require('node:assert');
 const { setupTestDBPath } = require('../testUtils');
 const { table, databases } = require('#src/resources/databases');
 const { loadGQLSchema } = require('#src/resources/graphql');
-const { SQL_VALUE } = require('#src/resources/search');
+const { SQL_VALUE, STRING_CHECK } = require('#src/resources/search');
 const { setMainIsWorker } = require('#src/server/threads/manageThreads');
 const { evaluateSQL } = require('#src/sqlTranslator/index');
 const { runWithOperationAuthorizationBypass } = require('#src/server/serverHelpers/operationAuthorizationState');
@@ -329,7 +329,6 @@ describe('SQL v2 reads a pushed literal as SQL, not as URL text', function () {
 			true,
 			null,
 		];
-		// a string meets a bound as text and a boolean sorts below all text; a number or Date meets it by time
 		const orderTo = (value, text) => {
 			if (typeof value === 'string') return value < text ? -1 : value > text ? 1 : 0;
 			if (typeof value === 'boolean') return -1;
@@ -573,6 +572,38 @@ describe('SQL v2 reads a pushed literal as SQL, not as URL text', function () {
 		it('holds when the quoted bound stands in an OR of its own', async () => {
 			for (const ceiling of [`(vi <= '20' OR vi <= '30')`, `(vi <= '20' OR id = 99)`])
 				assert.deepStrictEqual(await mixed(`vi >= 0 AND ${ceiling} AND grp = 'or'`), [], ceiling);
+			assert.deepStrictEqual(await mixed(`(vi >= 0 OR id = 99) AND vi <= '20' AND grp = 'or'`), []);
+		});
+
+		it('leaves the number alone when the quoted bound is its alternative', async () => {
+			const open = await mixed(`vi >= 0 AND grp = 'or'`);
+			assert.ok(open.includes(30));
+			assert.deepStrictEqual(await mixed(`(vi >= 0 OR vi < '!') AND grp = 'or'`), open);
+		});
+
+		it('reads a string longer than an index key in the snapshot of its scan', async function () {
+			if (process.env.HARPER_STORAGE_ENGINE === 'lmdb') this.skip();
+			const long = (number) => ' '.repeat(300) + number;
+			for (const [id, number] of [
+				[40, 10],
+				[41, 11],
+				[42, -5],
+			])
+				await tables.Mixed.put({ id, vi: long(number) });
+			const scan = tables.Mixed.search({
+				conditions: [
+					{ attribute: 'vi', comparator: 'between', value: ['', '!'], [STRING_CHECK]: (text) => Number(text) >= 0 },
+				],
+				select: ['id', 'v'],
+				[SQL_VALUE]: true,
+			})[Symbol.asyncIterator]();
+			const found = [(await scan.next()).value.id];
+			await tables.Mixed.put({ id: 41, vi: -5 });
+			for (let step = await scan.next(); !step.done; step = await scan.next()) found.push(step.value.id);
+			assert.deepStrictEqual(
+				found.filter((id) => id >= 40),
+				[40, 41]
+			);
 		});
 	});
 
