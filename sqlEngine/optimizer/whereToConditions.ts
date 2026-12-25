@@ -108,8 +108,8 @@ export function whereToConditions(predicate: ExprNode | undefined, attributes?: 
 <<<<<<< HEAD
 <<<<<<< HEAD
 	const residuals: ExprNode[] = [];
-	const floors = quoted ? floorsAmong(joined) : [];
-	const reread = new Set<ExprNode>();
+	const floors = quoted ? floorsAmong(joined) : undefined;
+	let reread: Set<ExprNode> | undefined;
 	for (const e of conjuncts) {
 <<<<<<< HEAD
 <<<<<<< HEAD
@@ -168,10 +168,10 @@ export function whereToConditions(predicate: ExprNode | undefined, attributes?: 
 		}
 		residuals.push(e);
 		// `v >= 0` selects '-5' through the index, so the row filter that answers `v <= '20.0'` reads both
-		if (cond === undefined && quoted)
-			for (const floor of floorsBeside(quotedCeiling(e), floors, attributes)) reread.add(floor);
+		if (cond === undefined && floors?.length)
+			for (const floor of floorsBeside(quotedCeiling(e), floors, attributes)) (reread ??= new Set()).add(floor);
 	}
-	residuals.push(...reread);
+	if (reread) residuals.push(...reread);
 	const result: ConvertResult = { conditions: fuseRangeBounds(conditions, attributes), operator: 'and' };
 	if (residuals.length > 0) {
 		const read = quoted && joined.some(holdsPartialDate) ? readDateBounds(residuals, joined, attributes) : residuals;
