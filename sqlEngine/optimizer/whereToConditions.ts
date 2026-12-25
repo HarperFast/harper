@@ -683,9 +683,9 @@ function convertRange(
 	column: string,
 	bounds: Bound[],
 	attributes: IndexedAttribute[] | undefined,
-	joined: ExprNode[]
+	joined: ExprNode[] | undefined
 ): ConditionNode | undefined {
-	const floors = joined.length > 1 ? floorsBeside(quotedCeiling(expr), joined, attributes) : [];
+	const floors = joined && joined.length > 1 ? floorsBeside(quotedCeiling(expr), joined, attributes) : [];
 	const beside = floors.map((floor): Bound => {
 		const { value, comparator } = rangeLeaf(floor)!;
 		return [value, comparator];
@@ -697,7 +697,7 @@ function convertRange(
 function convertLeaf(
 	expr: ExprNode,
 	attributes: IndexedAttribute[] | undefined,
-	joined: ExprNode[] = []
+	joined?: ExprNode[]
 ): ConditionNode | undefined {
 	switch (expr.kind) {
 		case 'binop': {
@@ -825,10 +825,10 @@ function convertLeaf(
 					return convertRange(expr, low.column, bounds, attributes, joined);
 				}
 			}
-			const parts = expr.op === 'and' && holdsQuotedRange(expr) ? flattenAnd(expr) : undefined;
+			const beside = expr.op === 'and' ? (joined ?? (holdsQuotedRange(expr) ? flattenAnd(expr) : [])) : undefined;
 			const sub: ConditionNode[] = [];
-			for (const a of parts ? fuseQuotedRanges(parts, attributes) : expr.args) {
-				const c = convertLeaf(a, attributes, parts);
+			for (const a of expr.args) {
+				const c = convertLeaf(a, attributes, beside);
 				if (!c) return undefined;
 				sub.push(c);
 			}
