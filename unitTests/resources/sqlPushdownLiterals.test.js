@@ -570,9 +570,16 @@ describe('SQL v2 reads a pushed literal as SQL, not as URL text', function () {
 		});
 
 		it('holds when the quoted bound stands in an OR of its own', async () => {
-			for (const ceiling of [`(vi <= '20' OR vi <= '30')`, `(vi <= '20' OR id = 99)`])
-				assert.deepStrictEqual(await mixed(`vi >= 0 AND ${ceiling} AND grp = 'or'`), [], ceiling);
-			assert.deepStrictEqual(await mixed(`(vi >= 0 OR id = 99) AND vi <= '20' AND grp = 'or'`), []);
+			for (const [where, expected] of [
+				[`vi >= 0 AND (vi <= '20' OR vi <= '30')`, []],
+				[`vi >= 0 AND (vi <= '20' OR id = 32)`, [32]],
+				[`vi >= 0 AND (vi <= '20' OR LENGTH(w) = 3)`, [30]],
+				[`(vi >= 0 OR id = 32) AND vi <= '20'`, [32]],
+				[`vi >= 0 AND vi <= '9007199254740993'`, []],
+				[`vi >= 0 AND vi NOT BETWEEN 'a' AND 'z'`, [30, 32, 33, 34]],
+			])
+				for (const engine of ['new', 'auto'])
+					assert.deepStrictEqual(await mixed(`${where} AND grp = 'or'`, engine), expected, `${engine} ${where}`);
 		});
 
 		it('leaves the number alone when the quoted bound is its alternative', async () => {

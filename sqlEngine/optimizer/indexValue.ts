@@ -74,7 +74,7 @@ export function readBound(value: unknown, attribute: ReadAttribute | undefined, 
 	return [{ comparator, value }];
 }
 
-/** The seeks for a range of one or two bounds (BETWEEN is `ge` and `le`). */
+/** The seeks for a range (BETWEEN is `ge` and `le`), of more than two bounds only with a quoted one on an untyped attribute. */
 export function readRange(bounds: Bound[], attribute: ReadAttribute | undefined): BoundReading {
 	const type = typeOf(attribute);
 	if (type === 'Boolean') return booleanSeeks(bounds) ?? [{ comparator: 'gt', value: true }];
@@ -161,7 +161,7 @@ function readMixedRange(bounds: Bound[]): BoundReading {
 	let textLow: End = { value: '', inclusive: true };
 	let textHigh: End | undefined;
 	let texts = true;
-	let check: Seek['check'];
+	const floors: Bound[] = [];
 	for (const [value, comparator] of bounds) {
 		const lower = comparator === 'gt' || comparator === 'ge';
 		const inclusive = comparator === 'ge' || comparator === 'le';
@@ -176,28 +176,18 @@ function readMixedRange(bounds: Bound[]): BoundReading {
 			else textHigh = textHigh ? tighter(textHigh, { value, inclusive }, -1) : { value, inclusive };
 		} else if (!lower)
 			texts = false; // every string sorts after a number
-		else check = aboveNumber(value, comparator);
+		else floors.push([value, comparator]);
 	}
 	if (numbers && isInterval(numberLow, numberHigh)) seeks.push(interval(numberLow, numberHigh));
 	if (texts && !textHigh) seeks.push({ comparator: textLow.inclusive ? 'ge' : 'gt', value: textLow.value });
-	else if (texts && isInterval(textLow, textHigh)) seeks.push({ ...interval(textLow, textHigh), check });
+	else if (texts && isInterval(textLow, textHigh)) {
+		const seek = interval(textLow, textHigh);
+		if (floors.length > 0)
+			seek.check = (text) => floors.every(([value, comparator]) => holds(compareValues(text, value), comparator));
+		seeks.push(seek);
+	}
 	// no key sorts between false and true
 	return seeks.length > 0 ? seeks : [{ comparator: 'gtlt', value: [false, true] }];
-}
-
-function aboveNumber(bound: unknown, comparator: RangeComparator): (text: string) => boolean {
-	return (text) => holds(compareValues(text, bound), comparator);
-}
-
-/**
- * An unquoted lower bound on an untyped attribute beside a separate quoted upper one, with `readMixedRange`'s check on
- * strings. They get their own seek, so an entry with any other key is not tested.
- */
-export function readCheckedFloor(value: unknown, comparator: 'gt' | 'ge'): Seek[] {
-	return [
-		{ comparator: comparator + 'lt', value: [value, ''] },
-		{ comparator: 'ge', value: '', check: aboveNumber(value, comparator) },
-	];
 }
 
 // the end that admits fewer values: for a lower end (`direction` 1) the greater one
