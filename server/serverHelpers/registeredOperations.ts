@@ -32,6 +32,7 @@ import * as terms from '../../utility/hdbTerms.ts';
 import * as env from '../../utility/environment/environmentManager.ts';
 import harperLogger from '../../utility/logging/harper_logger.ts';
 import { ClientError, ServerError } from '../../utility/errors/hdbError.ts';
+import { lockdownFinished } from '../../security/intrinsicsLockdown.ts';
 import PermissionResponseObject from '../../security/data_objects/PermissionResponseObject.ts';
 import { sendItcEvent } from '../threads/itc.ts';
 import {
@@ -120,13 +121,18 @@ function recordMainThreadOperation(name: string, grantable: boolean) {
 export function announceRegisteredOperation(name: string, grantable = false) {
 	if (isMainThread) recordMainThreadOperation(name, grantable);
 	// Job workers are left out of ordinary gossip, but a job already running may call the operation.
-	sendItcEvent(
-		{
-			type: terms.ITC_EVENT_TYPES.OPERATION_REGISTERED,
-			message: { name, grantable },
-		},
-		isMainThread
-	).catch((error) => operationLog.error(`Failed to announce registered operation '${name}'`, error));
+	const announce = () =>
+		sendItcEvent(
+			{
+				type: terms.ITC_EVENT_TYPES.OPERATION_REGISTERED,
+				message: { name, grantable },
+			},
+			isMainThread
+		);
+	// main serves the operations API while workers load, and forwards to a worker as soon as it hears of the name
+	(isMainThread ? announce() : lockdownFinished.then(announce)).catch((error) =>
+		operationLog.error(`Failed to announce registered operation '${name}'`, error)
+	);
 }
 
 export function operationRegisteredHandler(event: {

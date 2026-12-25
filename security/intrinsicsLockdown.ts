@@ -29,6 +29,8 @@ const currentIntrinsics = () => INTRINSIC_NAMES.map((name) => globalThis[name]);
 const realmIntrinsics = [Function, ...currentIntrinsics()];
 const { seal } = Object;
 
+export const { promise: lockdownFinished, resolve: markLockdownFinished } = Promise.withResolvers<void>();
+
 /** An unrecognized mode freezes eagerly: config values are not validated, so a typo fails closed. */
 export function lockDownIntrinsics(
 	mode: Exclude<Lockdown, 'none' | 'ses'>,
@@ -60,21 +62,31 @@ function sealIntrinsics() {
 }
 
 function freezeIntrinsics() {
-	overridableProperty(Object.prototype, 'toString');
-	overridableProperty(Object.prototype, 'valueOf');
-	overridableProperty(Object.prototype, 'hasOwnProperty');
-	overridableProperty(Object.prototype, 'constructor');
-	overridableProperty(Promise.prototype, 'then');
-	overridableProperty(Date, 'now');
-	for (const name of ['get', 'set', 'has', 'delete', 'clear', 'forEach', 'entries', 'keys', 'values']) {
-		overridableProperty(Map.prototype, name);
+	// one that throws, as a component's getter may, is reported after the others are frozen
+	const failures: unknown[] = [];
+	const attempt = (step: () => void) => {
+		try {
+			step();
+		} catch (error) {
+			failures.push(error);
+		}
+	};
+	const overridable: [() => object, string[]][] = [
+		[() => Object.prototype, ['toString', 'valueOf', 'hasOwnProperty', 'constructor']],
+		[() => Promise.prototype, ['then']],
+		[() => Date, ['now']],
+		[() => Map.prototype, ['get', 'set', 'has', 'delete', 'clear', 'forEach', 'entries', 'keys', 'values']],
+	];
+	for (const [target, names] of overridable) {
+		for (const name of names) attempt(() => overridableProperty(target(), name));
 	}
 	// current globals only: freezing a replaced original would skip the overridable accessors above
-	for (const intrinsic of currentIntrinsics()) {
-		Object.freeze(intrinsic);
-		Object.freeze((intrinsic as any)?.prototype);
+	for (const name of INTRINSIC_NAMES) {
+		attempt(() => Object.freeze(globalThis[name]));
+		attempt(() => Object.freeze(globalThis[name]?.prototype));
 	}
-	Object.freeze(Function);
+	attempt(() => Object.freeze(Function));
+	if (failures.length > 0) throw failures[0];
 }
 
 /**
@@ -85,6 +97,8 @@ function freezeIntrinsics() {
  * @param value
  */
 function overridableProperty(target, name, value = target[name]) {
+	// a component that froze this target itself must not stop the rest from being frozen
+	if (!Object.getOwnPropertyDescriptor(target, name)?.configurable) return;
 	Object.defineProperty(target, name, {
 		get() {
 			return value;
