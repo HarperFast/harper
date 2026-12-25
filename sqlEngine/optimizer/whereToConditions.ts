@@ -821,9 +821,9 @@ function convertRange(
 	column: string,
 	bounds: Bound[],
 	attributes: IndexedAttribute[] | undefined,
-	joined: ExprNode[]
+	joined: ExprNode[] | undefined
 ): ConditionNode | undefined {
-	const floors = joined.length > 1 ? floorsBeside(quotedCeiling(expr), joined, attributes) : [];
+	const floors = joined && joined.length > 1 ? floorsBeside(quotedCeiling(expr), joined, attributes) : [];
 	const beside = floors.map((floor): Bound => {
 		const { value, comparator } = rangeLeaf(floor)!;
 		return [value, comparator];
@@ -835,7 +835,7 @@ function convertRange(
 function convertLeaf(
 	expr: ExprNode,
 	attributes: IndexedAttribute[] | undefined,
-	joined: ExprNode[] = []
+	joined?: ExprNode[]
 ): ConditionNode | undefined {
 >>>>>>> a919fe852 (Leave the number its own condition, and scope the date reading to one AND)
 	switch (expr.kind) {
@@ -1035,8 +1035,9 @@ function convertLeaf(
 				}
 >>>>>>> a919fe852 (Leave the number its own condition, and scope the date reading to one AND)
 			}
-			const parts = expr.op === 'and' && holdsQuotedRange(expr) ? flattenAnd(expr) : undefined;
+			const beside = expr.op === 'and' ? (joined ?? (holdsQuotedRange(expr) ? flattenAnd(expr) : [])) : undefined;
 			const sub: ConditionNode[] = [];
+<<<<<<< HEAD
 <<<<<<< HEAD
 <<<<<<< HEAD
 			for (const a of expr.args) {
@@ -1054,6 +1055,10 @@ function convertLeaf(
 			for (const a of parts ? fuseQuotedRanges(parts, attributes) : expr.args) {
 				const c = convertLeaf(a, attributes, parts);
 >>>>>>> 4167bc2ce (Keep a quoted pair one range inside an OR arm, and check string keys directly)
+=======
+			for (const a of expr.args) {
+				const c = convertLeaf(a, attributes, beside);
+>>>>>>> 80b3e2dd5 (Leave a condition inside an OR arm the tree main builds)
 				if (!c) return undefined;
 				sub.push(c);
 			}
