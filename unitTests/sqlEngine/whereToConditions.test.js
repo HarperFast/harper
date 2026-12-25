@@ -304,6 +304,31 @@ describe('sqlEngine whereToConditions: date text in the row filter', () => {
 		assert.strictEqual(compilePredicate(split)({ at: MIDNIGHT + 1 }), false);
 	});
 
+	it('reads a full ISO date by time only where such a bound has to hold with it', () => {
+		const and = (...args) => ({ kind: 'logical', op: 'and', args });
+		const or = (...args) => ({ kind: 'logical', op: 'or', args });
+		const ISO = '2025-01-01T00:00:00Z';
+		const later = { at: MIDNIGHT + 1, count: 1 };
+		const count = binop('=', 'count', 1);
+		for (const [predicate, selected] of [
+			// another branch leaves it the text order, which puts every number below it
+			[or(and(binop('>=', 'at', ISO), count), binop('<', 'at', '2020-01-01')), false],
+			[or(and(binop('<', 'at', ISO), count), binop('<', 'at', '2020-01-01')), true],
+			[and(binop('>=', 'at', ISO), or(binop('<', 'at', '2020-01-01'), count)), false],
+			// both have to hold, so neither side is open
+			[and(binop('<', 'at', ISO), or(binop('>=', 'at', '2024-06-01'), binop('=', 'count', 2))), false],
+			[
+				and(
+					or(binop('<', 'at', ISO), binop('=', 'count', 2)),
+					or(binop('>=', 'at', '2024-06-01'), binop('=', 'count', 2))
+				),
+				false,
+			],
+			[and(binop('>=', 'at', '2024-06-01'), or(and(binop('<', 'at', ISO), count), binop('=', 'count', 2))), false],
+		])
+			assert.strictEqual(compilePredicate(residual(predicate))(later), selected, JSON.stringify(predicate));
+	});
+
 	it('selects no number by a date that does not exist, with a zone or without', () => {
 		for (const text of ['2025-02-31', '2025-02-31T00:00:00Z'])
 			for (const op of ['<', '>='])
@@ -339,28 +364,31 @@ describe('sqlEngine whereToConditions: an unquoted number below a quoted bound',
 			condition.conditions ? checks(condition) : condition[STRING_CHECK] ? [condition] : []
 		);
 
-	it('has its seek check each string by number, wherever the two bounds stand', () => {
+	const paired = logical('and', binop('>=', 'v', 0), binop('<=', 'v', '20'));
+
+	it('has the quoted bound check each string by the number AND-ed with it', () => {
 		for (const predicate of [
 			between('v', 0, '20'),
-			logical('and', binop('>=', 'v', 0), binop('<=', 'v', '20')),
-			logical('and', binop('>=', 'v', 0), logical('or', binop('<=', 'v', '20'), binop('<=', 'v', '30'))),
-			logical('and', logical('or', binop('>=', 'v', 0), binop('=', 'w', 1)), binop('<=', 'v', '20')),
-			logical('or', binop('=', 'w', 1), logical('and', binop('>=', 'v', 0), binop('<=', 'v', '20'))),
-			logical('or', between('v', 0, '20'), binop('=', 'w', '123')),
+			paired,
+			logical('and', binop('>=', 'v', '1'), binop('<=', 'v', '20'), binop('>', 'v', 0)),
+			logical('or', paired, binop('=', 'w', '123')),
+			logical(
+				'or',
+				binop('=', 'w', 1),
+				logical('and', logical('and', binop('>=', 'v', 0), binop('=', 'w', 2)), binop('<=', 'v', '20'))
+			),
 		]) {
 			const converted = convert(predicate);
 			assert.strictEqual(converted.residual, undefined, 'LIMIT still pushes');
-			const found = checks(converted);
-			assert.ok(found.length > 0, JSON.stringify(predicate));
-			for (const condition of found) {
-				assert.strictEqual(condition.value[0], '', 'only strings reach the check');
-				for (const text of ['0', '15', '', 'abc']) assert.strictEqual(condition[STRING_CHECK](text), true, text);
-				for (const text of ['-5', ' -5']) assert.strictEqual(condition[STRING_CHECK](text), false, text);
-			}
+			const [condition, ...others] = checks(converted);
+			assert.strictEqual(others.length, 0);
+			assert.strictEqual(typeof condition.value[0], 'string', 'only strings reach the check');
+			for (const text of ['1', '15', '', 'abc']) assert.strictEqual(condition[STRING_CHECK](text), true, text);
+			for (const text of ['-5', ' -5']) assert.strictEqual(condition[STRING_CHECK](text), false, text);
 		}
 	});
 
-	it('checks a string by every number AND-ed with the quoted bound', () => {
+	it('checks a string by every such number', () => {
 		const [condition] = checks(convert(logical('and', between('v', 1, '20'), binop('>', 'v', 5), binop('>=', 'v', 3))));
 		for (const [text, passes] of [
 			['3', false],
@@ -370,18 +398,12 @@ describe('sqlEngine whereToConditions: an unquoted number below a quoted bound',
 			assert.strictEqual(condition[STRING_CHECK](text), passes, text);
 	});
 
-	it('reads the pair in the row filter where no index answers the quoted bound', () => {
-		for (const [predicate, kept] of [
-			[logical('and', binop('>=', 'v', 0), logical('or', binop('<=', 'v', '20'), binop('=', 'u', 1))), true],
-			[logical('and', binop('>=', 'v', 0), binop('<=', 'v', '9007199254740993')), false],
-		]) {
-			const { conditions, residual } = convert(predicate);
-			assert.deepStrictEqual(conditions, [{ attribute: 'v', comparator: 'ge', value: 0 }]);
-			const passes = compilePredicate(residual);
-			assert.strictEqual(passes({ v: '-5', u: 0 }), false);
-			assert.strictEqual(passes({ v: '-5', u: 1 }), kept);
-			assert.strictEqual(passes({ v: 15, u: 0 }), true);
-		}
+	it('leaves the number a condition of its own, which drives the scan when the row filter answers the quoted bound', () => {
+		assert.deepStrictEqual(convert(paired).conditions[0], { attribute: 'v', comparator: 'ge', value: 0 });
+		const { conditions, residual } = convert(logical('and', binop('>=', 'v', 0), binop('<=', 'v', '20.0')));
+		assert.deepStrictEqual(conditions, [{ attribute: 'v', comparator: 'ge', value: 0 }]);
+		assert.strictEqual(compilePredicate(residual)({ v: '-5' }), false);
+		assert.strictEqual(compilePredicate(residual)({ v: 15 }), true);
 	});
 
 	it('adds no check where key order selects no string too many', () => {
@@ -393,6 +415,8 @@ describe('sqlEngine whereToConditions: an unquoted number below a quoted bound',
 			binop('>=', 'v', 0),
 			logical('and', binop('>=', 'v', 0), binop('<=', 'w', '20')),
 			logical('or', binop('>=', 'v', 0), binop('<', 'v', '20')),
+			logical('and', binop('>=', 'v', 0), logical('or', binop('<=', 'v', '20'), binop('=', 'w', 1))),
+			logical('and', logical('or', binop('>=', 'v', 0), binop('=', 'w', 1)), binop('<=', 'v', '20')),
 			logical('and', logical('or', binop('>=', 'v', 0), binop('<', 'v', '20')), binop('=', 'w', 1)),
 			logical(
 				'or',
