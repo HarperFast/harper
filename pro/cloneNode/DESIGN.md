@@ -118,11 +118,13 @@ has ended (`awaitNoLiveCopyPass`), because a copy walked during one misses the r
 ends at the source's last entry and the clone keeps the higher position, so behind a source idle since the snapshot the
 row stays on the join start: the clone records that a copy from the source finished (`[baseCopyComplete, id]`, written
 before the copy cursor is removed) and presents nothing from then on. A stamp the clone cannot read presents a mark
-that matches nothing, until that record exists. Not covered: a pass that begins after the clone has received on the
-route, or during the copy (harper#5173, harper#5032), and a delete the source made between the snapshot and the copy,
-which a base copy does not carry (harper#4860), and a source on a build before the mark, which ignores it and replays
-(harper#5650), and a clone put back to an earlier state of its database outside Harper after it copied rows to the
-source: its own passes are left out of its mark, so the source replays (a restore refuses a node that has peers).
+that matches nothing, until that record exists. The copy stands in for the replay of the source's deletes too: a row
+the source deleted after the snapshot, itself or by the copy it received, goes as a `delete` from its tombstone
+(harper-pro#1331), so the clone drops it. Not covered: a pass that begins after the clone has received on the route, or
+during the copy (harper#5173, harper#5032); a delete whose tombstone the source has already removed, once it is older
+than `logging.auditRetention` (harper#4860); a source on a build before the mark (5.5.0-beta.1), which ignores it and
+replays (harper#5650); and a clone put back to an earlier state of its database outside Harper after it copied rows to
+the source: its own passes are left out of its mark, so the source replays (a restore refuses a node that has peers).
 
 A node that joined this way owes no base copy to a requester holding no position for it
 (`logAnswerRefusal` in `replication/replicationConnection.ts`): it resumes that requester from just below the
