@@ -16,6 +16,7 @@ const {
 	conditionUsesIndex,
 	conditionIsPushable,
 } = require('#src/sqlEngine/optimizer/whereToConditions');
+const { compilePredicate } = require('#src/sqlEngine/expressions/compile');
 const { STRING_CHECK, WHOLE_NULL } = require('#src/resources/search');
 
 const col = (name) => ({ kind: 'column', name });
@@ -252,7 +253,6 @@ describe('sqlEngine whereToConditions: literal-on-the-left comparisons', () => {
 });
 
 describe('sqlEngine whereToConditions: date text in the row filter', () => {
-	const { compilePredicate } = require('#src/sqlEngine/expressions/compile');
 	const MIDNIGHT = Date.UTC(2025, 0, 1);
 	const COLUMNS = [
 		{ name: 'at', indexed: false },
@@ -350,10 +350,37 @@ describe('sqlEngine whereToConditions: an unquoted number below a quoted bound',
 		]) {
 			const converted = convert(predicate);
 			assert.strictEqual(converted.residual, undefined, 'LIMIT still pushes');
-			const [condition, ...others] = checks(converted);
-			assert.strictEqual(others.length, 0);
-			for (const text of ['0', '15', '', 'abc']) assert.strictEqual(condition[STRING_CHECK](text), true, text);
-			for (const text of ['-5', ' -5']) assert.strictEqual(condition[STRING_CHECK](text), false, text);
+			const found = checks(converted);
+			assert.ok(found.length > 0, JSON.stringify(predicate));
+			for (const condition of found) {
+				assert.strictEqual(condition.value[0], '', 'only strings reach the check');
+				for (const text of ['0', '15', '', 'abc']) assert.strictEqual(condition[STRING_CHECK](text), true, text);
+				for (const text of ['-5', ' -5']) assert.strictEqual(condition[STRING_CHECK](text), false, text);
+			}
+		}
+	});
+
+	it('checks a string by every number AND-ed with the quoted bound', () => {
+		const [condition] = checks(convert(logical('and', between('v', 1, '20'), binop('>', 'v', 5), binop('>=', 'v', 3))));
+		for (const [text, passes] of [
+			['3', false],
+			['5', false],
+			['15', true],
+		])
+			assert.strictEqual(condition[STRING_CHECK](text), passes, text);
+	});
+
+	it('reads the pair in the row filter where no index answers the quoted bound', () => {
+		for (const [predicate, kept] of [
+			[logical('and', binop('>=', 'v', 0), logical('or', binop('<=', 'v', '20'), binop('=', 'u', 1))), true],
+			[logical('and', binop('>=', 'v', 0), binop('<=', 'v', '9007199254740993')), false],
+		]) {
+			const { conditions, residual } = convert(predicate);
+			assert.deepStrictEqual(conditions, [{ attribute: 'v', comparator: 'ge', value: 0 }]);
+			const passes = compilePredicate(residual);
+			assert.strictEqual(passes({ v: '-5', u: 0 }), false);
+			assert.strictEqual(passes({ v: '-5', u: 1 }), kept);
+			assert.strictEqual(passes({ v: 15, u: 0 }), true);
 		}
 	});
 
@@ -367,6 +394,16 @@ describe('sqlEngine whereToConditions: an unquoted number below a quoted bound',
 			logical('and', binop('>=', 'v', 0), binop('<=', 'w', '20')),
 			logical('or', binop('>=', 'v', 0), binop('<', 'v', '20')),
 			logical('and', logical('or', binop('>=', 'v', 0), binop('<', 'v', '20')), binop('=', 'w', 1)),
+			logical(
+				'or',
+				binop('=', 'w', 1),
+				logical(
+					'and',
+					logical('and', binop('=', 'w', 2), logical('or', binop('>=', 'v', 0), binop('<', 'v', '20'))),
+					binop('=', 'n', 3)
+				)
+			),
+			logical('and', binop('>=', 'v', 0), { ...between('v', 'a', 'z'), negated: true }),
 		])
 			assert.deepStrictEqual(checks(convert(predicate)), [], JSON.stringify(predicate));
 	});
