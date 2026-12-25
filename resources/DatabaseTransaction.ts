@@ -817,6 +817,8 @@ export type TransactionWrite = {
 	savedBlobs?: Blob[];
 	// LMDB only: every blob in the record this write brings, saved by it or not (holdReferencedBlobs)
 	recordBlobs?: Blob[];
+	// a publish to a record's key, which stores the record again beside the message
+	keepsRow?: boolean;
 	// this round staged neither a record nor an audit entry. An earlier durable audit entry may
 	// still own savedBlobs. Reset at the top of each commit-handler invocation.
 	skipped?: boolean;

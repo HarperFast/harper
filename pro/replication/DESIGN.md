@@ -66,6 +66,8 @@ The protocol decoder. Reads incoming binary commands — each is a top-level nam
 | `OWN_ORIGIN_SENT`                          | 151       | Sender → receiver: the receiver's own-origin recovery range was sent in full; see invariant 39 (harper-pro#1364) |
 | `CONFIRMATION_MARKER` / `_ACK`             | 152 / 153 | `replicatedConfirmation` delivery proof; see "Removing a live node"; to `confirmationMarkers` peers only         |
 | `LOG_ANSWER`                               | 154       | Snapshot-born sender → `logAnswer` peer: answers a `noCursor` request from its log; see cloneNode/DESIGN.md      |
+| `LIVE_BLOB_REUSE_FRAME` / `_RESULT`        | 156 / 157 | Offers of files in place of blob bodies, and the answers; to `liveBlobReuse` peers only                          |
+| `LIVE_BLOB_REUSE_READY`                    | 158       | Receiver → sender: it saved a file above `LIVE_BLOB_REUSE_ABOVE`, so a repeat can be offered                     |
 
 Replication sessions count unknown codes in `default:` and warn through a worker-wide throttle. They keep processing so a reconnect does not replay the same frame in a loop. The durable cursor can advance past an unknown frame, so senders gate codes by peer capability (below).
 
@@ -90,6 +92,7 @@ Each socket resolves the peer's bag once per `NODE_NAME` into a frozen object wi
 | `residencyStubCopy`         | level        | `0` (unsupported) | `min(local, peer)`; a peer at ≥1 keeps a full resident record on an equal-version invalidation (harper#3322), so the base copy may send it a stored stub as `invalidate`                                                                                                                               |
 | `residencyNotResident`      | level        | `0` (unsupported) | `min(local, peer)`; a peer at ≥1 distinguishes a GET_RECORD not-resident answer (`false`) from an empty absence answer                                                                                                                                                                                 |
 | `logAnswer`                 | level        | `0` (unsupported) | `min(local, peer)`; advertised as `1` only by a RocksDB build. A snapshot-born sender sends `LOG_ANSWER` in place of a base copy only at ≥1 (harper#5119)                                                                                                                                              |
+| `liveBlobReuse`             | level        | `0` (unsupported) | only `1`, which a peer advertises to be offered repeated live blobs and to report the files it saved (harper#5460)                                                                                                                                                                                     |
 
 The kinds are not cosmetic. A **level** coerces (`Number(value)`), because the behavior being preserved is `capabilities?.subscriptionSetupAck >= 1`, a coercing comparison that a peer sending `true` or `'1'` passes today. A **parameter** does not coerce, because its predecessor was `Number.isFinite(raw) && raw > 0`, which already rejects `'300'`. A parameter is also never min-clamped: a millisecond budget is not a feature level.
 

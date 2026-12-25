@@ -324,8 +324,12 @@ export class LMDBTransaction extends DatabaseTransaction {
 				? undefined
 				: holdReferencedBlobs(
 						this.writes,
-						(write) => (loadEntry ? loadEntry(write) : write.entry)?.value,
-						(write) => write.fullUpdate === false && Boolean(write.entry?.metadataFlags & HAS_BLOBS)
+						(write) => {
+							if (write.fullUpdate !== false && !write.keepsRow) return;
+							const entry = loadEntry ? loadEntry(write) : write.entry;
+							if (entry?.metadataFlags & HAS_BLOBS) return entry.value;
+						},
+						(write) => write.store.getEntry(write.key)?.value
 					);
 			try {
 				for (const write of this.writes) {
@@ -417,13 +421,14 @@ export class LMDBTransaction extends DatabaseTransaction {
 				if (resolution) {
 					const notifications = this.postCommitNotifications;
 					this.postCommitNotifications = undefined;
-					for (const notify of notifications ?? []) {
-						try {
-							notify();
-						} catch (error) {
-							harperLogger.warn?.('Post-commit notification failed', error);
+					if (notifications)
+						for (const notify of notifications) {
+							try {
+								notify();
+							} catch (error) {
+								harperLogger.warn?.('Post-commit notification failed', error);
+							}
 						}
-					}
 					if (this.next) {
 						completions.push(this.next.commit({ ...options, continuation: true }));
 					}

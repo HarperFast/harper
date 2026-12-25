@@ -1,7 +1,7 @@
 /** Drives replicateOverWS over a fake socket: an unclaimed blob is released after two settled record frames (#659). */
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { existsSync, readdirSync } from 'node:fs';
+import { existsSync, readdirSync, unlinkSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { decode, encode } from 'msgpackr';
 import { get as getEnv, setHdbBasePath, setProperty } from '#src/utility/environment/environmentManager';
@@ -442,6 +442,44 @@ describe('blobs a record claims (harper-pro#659)', function () {
 		sendBlob(fileId, -1, received);
 		const offered = await applied('offered');
 		assert.equal(await offered.payload.text(), received);
+		assert.deepEqual(socket.closes, []);
+	});
+
+	it('repairs a missing file in place when its record is replayed ahead of the last chunk', async () => {
+		const connection = new EventEmitter();
+		connection.nodeSubscriptions = [{ name: PEER, replicateByDefault: true }];
+		async function subscribe() {
+			await connect(connection);
+			await until(
+				() => socket.sent.some((frame) => frame[0] === SUBSCRIPTION_REQUEST) || socket.closes.length,
+				'the subscription request'
+			);
+		}
+		const announced = [];
+		const record = { encodedRecord: donorRecord((blob) => announced.push(blob)), extendedType: HAS_BLOBS };
+		const fileId = getFileId(announced[0]);
+		const chunk = (from, to, info) =>
+			socket.emit('message', encode([BLOB_CHUNK, { fileId, ...info }, Buffer.from(PAYLOAD.slice(from, to))]));
+
+		await subscribe();
+		const version = (lastVersion += 10);
+		sendBlob(fileId);
+		send('repaired', version, record);
+		const filePath = getFilePathForBlob((await applied('repaired')).payload);
+		await until(() => !isBlobReceiveInFlight(fileId), 'the first save to settle');
+		send('after-repaired', version + 1);
+		await applied('after-repaired');
+		unlinkSync(filePath);
+
+		await subscribe();
+		chunk(0, 100, { size: PAYLOAD.length, finished: false });
+		send('repaired', version, record);
+		send('replay-applied', version + 2);
+		await applied('replay-applied');
+		assert.equal(existsSync(filePath), false, 'premise: the record was applied while its file was incomplete');
+		chunk(100, PAYLOAD.length, { finished: true });
+		await until(() => existsSync(filePath), 'the file to be repaired');
+		assert.equal(await (await Rows.get('repaired')).payload.text(), PAYLOAD);
 		assert.deepEqual(socket.closes, []);
 	});
 
