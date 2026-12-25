@@ -125,9 +125,10 @@ deleted after the snapshot, itself or by the copy it received, goes as a `delete
 so the clone drops it. Not covered: a pass that begins after the source has answered, or during the copy (harper#5173,
 harper#5032); a clone whose join a 5.5.0-beta.1 build stamped, with no mark, once a relay has moved it: asking until the
 source answered would copy to every such clone; a delete whose tombstone the source has already removed, once it is
-older than `logging.auditRetention` (harper#4860); a source on a build before the mark (5.5.0-beta.1), which ignores it
-and replays (harper#5650); and a clone put back to an earlier state of its database outside Harper after it copied rows
-to the source: its own passes are left out of its mark, so the source replays (a restore refuses a node that has peers).
+older than `logging.auditRetention` (harper#4860); a source on a build before the mark (5.5.0-beta.1), which records no
+pass and ignores the mark, so it replays (harper#5650); and a clone put back to an earlier state of its database after
+it copied rows to the source, outside Harper or by a restore once its peers were removed: its own passes are left out of
+its mark, so the source replays. Clone such a node again.
 
 A node that joined this way owes no base copy to a requester holding no position for it
 (`logAnswerRefusal` in `replication/replicationConnection.ts`): it resumes that requester from just below the

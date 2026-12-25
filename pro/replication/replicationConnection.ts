@@ -8942,10 +8942,11 @@ export function replicateOverWS(
 	let snapshotMarkAsked: { sourceId: number; from: number } | undefined;
 	/** The source compares the mark before it sends anything, so one that moves the route outside a copy owed none. */
 	function noteSnapshotCompared(position: number): void {
-		if (!snapshotMarkAsked || inCopyMode || !(position > snapshotMarkAsked.from)) return;
+		const asked = snapshotMarkAsked;
+		if (!asked || inCopyMode || !(position > asked.from)) return;
+		snapshotMarkAsked = undefined;
 		try {
-			(getDatabaseStores().dbisDB as any)?.putSync([SNAPSHOT_COMPARED, snapshotMarkAsked.sourceId], true);
-			snapshotMarkAsked = undefined;
+			(getDatabaseStores().dbisDB as any)?.putSync([SNAPSHOT_COMPARED, asked.sourceId], true);
 		} catch (error) {
 			logger.warn?.(
 				connectionId,
@@ -12680,6 +12681,8 @@ export function replicateOverWS(
 														),
 														request: (operation) => sendOperation(operation, 30_000),
 														isClosed: sendingEnded,
+													}).catch((error) => {
+														if (!sendingEnded()) throw error;
 													});
 													if (sendingEnded()) return;
 												}
