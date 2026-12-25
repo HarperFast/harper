@@ -475,6 +475,10 @@ describe('SQL v2 reads a pushed literal as SQL, not as URL text', function () {
 		const VALUES = [-5, 0, 5, 20, 25, '-5', ' -5', '15', '5', '100', 'abc', '', null, true, false];
 		const mixed = async (where, engine) =>
 			ids(await sql(`SELECT id FROM test.SqlPushdownLiteralMixed WHERE ${where}`, engine));
+		const seed = async () => {
+			for (const [index, value] of VALUES.entries())
+				await tables.Mixed.put({ id: index + 1, grp: 'g', v: value, vi: value });
+		};
 
 		before(async () => {
 			tables.Mixed = table({
@@ -488,8 +492,11 @@ describe('SQL v2 reads a pushed literal as SQL, not as URL text', function () {
 					{ name: 'w', indexed: true },
 				],
 			});
-			for (const [index, value] of VALUES.entries())
-				await tables.Mixed.put({ id: index + 1, grp: 'g', v: value, vi: value });
+			await seed();
+		});
+		afterEach(async () => {
+			await sql(`DELETE FROM test.SqlPushdownLiteralMixed WHERE id > ${VALUES.length}`);
+			await seed();
 		});
 
 		for (const range of [
@@ -548,8 +555,22 @@ describe('SQL v2 reads a pushed literal as SQL, not as URL text', function () {
 			for (const where of [`grp = 'list' AND vi BETWEEN 2 AND '20'`, `vi BETWEEN 2 AND '20' AND grp = 'list'`])
 				assert.deepStrictEqual([...new Set(await mixed(where))], [20, 22, 23], where);
 			await tables.Mixed.put({ id: 24, grp: 'spread', vi: ['10', '30'], w: 1 });
-			for (const where of [`vi >= '15' AND vi <= '25' AND w = 1`, `(vi >= '15' AND vi <= '25' AND w = 1 OR id = 999)`])
-				assert.deepStrictEqual(await mixed(`${where} AND grp = 'spread'`), [], `${where}: no element is in the range`);
+			await tables.Mixed.put({ id: 25, grp: 'spread', vi: [Date.UTC(2025, 0, 1), Date.UTC(2025, 11, 1)], w: 1 });
+			for (const [low, high] of [
+				['15', '25'],
+				['2025-03-01', '2025-06-01'],
+			])
+				for (const where of [
+					`vi >= '${low}' AND vi <= '${high}' AND w = 1`,
+					`vi >= '${low}' AND w = 1 AND vi <= '${high}'`,
+					`w = 1 AND vi >= '${low}' AND vi <= '${high}'`,
+				])
+					for (const whole of [where, `(${where} OR id = 999)`])
+						assert.deepStrictEqual(
+							await mixed(`${whole} AND id = ${low === '15' ? 24 : 25}`),
+							[],
+							`${whole}: no element is in the range`
+						);
 		});
 
 		it('is exact in each branch of an OR whose other branch the index reads its own way', async () => {

@@ -242,6 +242,36 @@ describe('sqlEngine whereToConditions: date text in the row filter', () => {
 			assert.strictEqual(compilePredicate(residual(predicate))(later), selected, JSON.stringify(predicate));
 	});
 
+	it('reads both ends of a full ISO window the same way beside a lower date in another branch', () => {
+		const window = {
+			kind: 'between',
+			expr: col('at'),
+			low: lit('2024-06-01T00:00:00Z'),
+			high: lit('2025-01-01T00:00:00Z'),
+		};
+		const floor = {
+			kind: 'logical',
+			op: 'or',
+			args: [binop('>=', 'at', '2024-01-01'), binop('=', 'count', 2)],
+		};
+		for (const negated of [false, true]) {
+			const predicate = { kind: 'logical', op: 'and', args: [{ ...window, negated }, floor] };
+			assert.strictEqual(compilePredicate(residual(predicate))({ at: MIDNIGHT - 1 }), !negated, `inside, ${negated}`);
+			assert.strictEqual(compilePredicate(residual(predicate))({ at: MIDNIGHT + 1 }), negated, `after, ${negated}`);
+		}
+	});
+
+	it('reads a date BETWEEN tests against a column', () => {
+		const predicate = { kind: 'between', expr: lit('2025-01-01'), low: col('at'), high: lit('2025-12-31') };
+		assert.strictEqual(compilePredicate(residual(predicate))({ at: MIDNIGHT }), true);
+		assert.strictEqual(compilePredicate(residual(predicate))({ at: MIDNIGHT + 1 }), false);
+	});
+
+	it('selects no invalid Date', () => {
+		for (const op of ['<', '>='])
+			assert.strictEqual(compilePredicate(residual(binop(op, 'at', '2025-01-01')))({ at: new Date(NaN) }), false, op);
+	});
+
 	it('selects no number by a date that does not exist, with a zone or without', () => {
 		for (const text of ['2025-02-31', '2025-02-31T00:00:00Z'])
 			for (const op of ['<', '>='])

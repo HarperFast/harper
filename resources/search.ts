@@ -1404,7 +1404,7 @@ export function searchByIndex(
 		filter = filter ?? filterByType(searchCondition, Table, null, filtered, isPrimaryKey);
 	}
 	if (stringPrefix && index && !needFullScan) end = getStringPrefixUpperBound(start);
-	// the seek holds its bounds already, so only the check is left for a string key
+	// the seek already holds its bounds
 	const keyCheck = filter ? undefined : searchCondition[STRING_CHECK];
 	if (keyCheck) filter = filterByType(searchCondition, Table, null, filtered, isPrimaryKey);
 	if (reverse) {
@@ -1628,8 +1628,11 @@ export function searchByIndex(
 <<<<<<< HEAD
 =======
 		let budget: EventLoopBudget;
+<<<<<<< HEAD
 		const checkActive = filter && getReadTransactionGuard(transaction);
 >>>>>>> 4167bc2ce (Keep a quoted pair one range inside an OR arm, and check string keys directly)
+=======
+>>>>>>> 972a46a84 (Read a quoted pair in an OR arm as one range, and both ends of a window alike)
 		const admit = coverEntries && (filter !== undefined || dedupe);
 		const scanned = coverEntries
 			? admit
@@ -1644,6 +1647,7 @@ export function searchByIndex(
 			: index.getRange(rangeOptions).map(
 					filter
 						? function ({ key, value }) {
+<<<<<<< HEAD
 <<<<<<< HEAD
 								let recordMatcher: any;
 								if (typeof key === 'string' && key.length > MAX_SEARCH_KEY_LENGTH) {
@@ -1675,6 +1679,12 @@ export function searchByIndex(
 									return admitKey(key, value);
 								});
 >>>>>>> 4167bc2ce (Keep a quoted pair one range inside an OR arm, and check string keys directly)
+=======
+								// before any pause, which the scan's read transaction may not outlive
+								const admitted = admitKey(key, value);
+								const pause = this.isSync ? undefined : (budget ??= new EventLoopBudget()).pause();
+								return pause ? pause.then(() => admitted) : admitted;
+>>>>>>> 972a46a84 (Read a quoted pair in an OR arm as one range, and both ends of a window alike)
 							}
 						: ({ value }) => value
 				);
