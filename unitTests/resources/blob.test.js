@@ -561,7 +561,7 @@ describe('Blob test', () => {
 		unlinkSync(filePath);
 		setDeletionDelay(500); // restore the default
 	});
-	it('refuses an encode after another worker has claimed the file for reclamation', async () => {
+	it('refuses a write after another worker has claimed the file for reclamation', async () => {
 		const blob = await createBlob(randomBytes(20000));
 		await BlobTest.put({ id: 311, blob });
 		const before = BlobTest.primaryStore.getEntry(311);
@@ -572,7 +572,8 @@ describe('Blob test', () => {
 		try {
 			await assert.rejects(async () => BlobTest.put({ id: 311, blob }), /being reclaimed/);
 			assert.equal(BlobTest.primaryStore.getEntry(311).version, before.version);
-			assert.equal(reclaimer.referenced(), true, 'the refused encode still left its mark for the reclaimer');
+			// LMDB refuses the commit before it encodes anything, so there is no reference to mark
+			assert.equal(reclaimer.referenced(), process.env.HARPER_STORAGE_ENGINE !== 'lmdb');
 		} finally {
 			Atomics.store(table, slot, 0);
 			reclaimer.release();
