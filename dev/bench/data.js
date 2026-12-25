@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798186753886,
+  "lastUpdate": 1798189619330,
   "repoUrl": "https://github.com/HarperFast/harper",
   "entries": {
     "YCSB Throughput (single-node)": [
@@ -36597,6 +36597,58 @@ window.BENCHMARK_DATA = {
           {
             "name": "concurrent-rw write ops",
             "value": 7907,
+            "unit": "ops"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Kris Zyp",
+            "username": "kriszyp",
+            "email": "kriszyp@gmail.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "876df88d7fd2eeef6aad5ed3ba915da43354c7a1",
+          "message": "Let peers added after an online restore replicate without a restart (#5366)\n\n* Let peers added after an online restore replicate without a restart\n\nAn online restore_backup / restore_backup_archive (or a failed one, which\nreloads the unmodified files) closes the database on every thread and reloads\nit under new stores, with no dropDatabase event. Replication kept the\npre-restore subscription registered: Replicator.subscribe() reused it because\nits closed audit store was still truthy, and every socket for the database\nread that store and closed 1011 with \"Database not open\" after add_node.\n\nRetire a registered subscription whose audit store has closed: from the\nrestore's ITC close phase (a schemaHandler listener sweeping by store status,\nbefore the ack), and as a fallback wherever one is registered or looked up.\nThe reload then registers a fresh queue and tableById, or none when nothing\nthere replicates.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nDispatch-Task: harper-restore-backup-replication-stale-subscription\n\n* Close a replication session whose queue was retired, and check cached subscriptions at setup\n\nA session still open when its database's subscription is retired reconnects\ninstead of rebinding to the replacement queue with the closed generation's\npositions. Connection setup retires a cached subscription whose stores have\nclosed, the sweep runs after every schema event, and a dropped database's\nsubscription is retired rather than only unregistered. The release note\nmoves to 5.5, and the cluster test declares the database on the peer, since\na database connection cannot create one.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nDispatch-Task: harper-restore-backup-replication-stale-subscription\n\n* Recheck a retired queue after each wait, and re-derive a settled placeholder on reconnect\n\nThe live-session check now sits inside the existing `retired` branch on the\nreceive path, so a healthy frame pays nothing new. Sender setup and the\nreceive wait recheck after their awaits, and a check that finds a closed\nstore retires the queue for every session on it. A connection built with a\nplaceholder re-derives from the registry on reconnect once the registry no\nlonger holds that placeholder, instead of resolving it to a retired queue on\nevery retry. setDatabase authorizes before touching the registry.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nDispatch-Task: harper-restore-backup-replication-stale-subscription\n\n* Treat a closed dbis store as closed, and close a retired session once\n\nA database close shuts dbisDB before the root, so a subscription counts as\nclosed when either is. A session closes once for a retired queue however\nmany queued frames reach the check, a refused end of frame closes it, and\nthe construction-time placeholder callback re-derives instead of adopting a\nretired queue. The schema-event sweep holds its registries weakly.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nDispatch-Task: harper-restore-backup-replication-stale-subscription\n\n* Adopt a re-derived placeholder once it resolves, and only while the session is open\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nDispatch-Task: harper-restore-backup-replication-stale-subscription\n\n* Close, never rebind, a session whose first subscription resolves to a closed queue\n\nThe construction-time placeholder callback closes the session when the queue\nit resolves to has been retired or its stores have closed, as the receive\nwait and sender setup do, so the session's positions never move to the\nreplacement. A refused sequence update or confirmation marker closes a\nretired session too.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nDispatch-Task: harper-restore-backup-replication-stale-subscription\n\n* Close every session bound to a subscription when it is retired\n\nRetiring a registered subscription now closes each live replication session\nbound to it, latching inbound off first, so a queued frame, an idle sender or\na timer stops at the retirement rather than at the next site that polls for\nit. The per-send refusal checks this replaces are removed; the checks that\nremain sit where a session binds a queue.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nDispatch-Task: harper-restore-backup-replication-stale-subscription\n\n* Guard the remaining placeholder and sequence-update resumptions, and leave dropDatabase's delete alone\n\nA sequence update that resumes after its session closed stops there, and the\nreplacement-placeholder callback in afterRefusedSend binds only an open\nsession and closes it if the queue it resolves to was retired. dropDatabase\nkeeps its plain delete: its outbound connections are already unsubscribed\nthere, and closing their sessions for the retired queue would reconnect them.\nA cached reference to the dropped queue is retired at its next setup.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nDispatch-Task: harper-restore-backup-replication-stale-subscription\n\n* Sweep closed subscriptions on restore messages only, and trim test comments\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nDispatch-Task: harper-restore-backup-replication-stale-subscription\n\n* Say a closed queue refuses an event in afterRefusedSend's comment\n\nCo-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>\nDispatch-Task: pr-maint-3e82a33b6bb63fc976f2d432d755e4eb\n\n* Sweep on a restore's close only, and stop a closed session acting after its subscription wait\n\nCo-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>\nDispatch-Task: pr-maint-3e82a33b6bb63fc976f2d432d755e4eb\n\n* Keep a timed-out wait's placeholder expiry, and guard the retired queue's close\n\nCo-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>\nDispatch-Task: pr-maint-3e82a33b6bb63fc976f2d432d755e4eb\n\n* Assert the retirement order outside the close callback, and cover a throwing close\n\nCo-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>\nDispatch-Task: pr-maint-3e82a33b6bb63fc976f2d432d755e4eb\n\n* Stop inbound frames when the subscription wait times out\n\nThe timeout closed the session without setting wsClosed, so a frame already\nqueued behind the abandoned one could re-derive a placeholder, resolve before\nthe socket finished closing, and move the resume cursor past the lost frame.\n\nAlso check close-phase retirement between the two restore phases, and that a\npeer added after a restore holds no rolled-back row.\n\nCo-Authored-By: Claude Sonnet 5.6 <noreply@anthropic.com>\nDispatch-Task: pr-maint-3e82a33b6bb63fc976f2d432d755e4eb\n\n* Refresh a session's tables when it adopts a queue that resolved after a wait\n\nA session that shook hands while a restore was closing the database kept the\ntables it bound then, so after waiting for the reloaded queue it read closed\nhandles and skipped tables only the restore brought back.\n\nAlso check that no rolled-back row follows the later writes to the new peer,\nand tear down the timed-out session in its unit test.\n\nCo-Authored-By: Claude Sonnet 5.6 <noreply@anthropic.com>\nDispatch-Task: pr-maint-3e82a33b6bb63fc976f2d432d755e4eb\n\n* Reconnect a session that takes a newer queue while holding closed stores\n\nA session that shook hands before a restore's reload, and had no queue bound\nyet, kept that generation's tables and audit store. Every place that takes a\nqueue after the handshake now goes through one check, and such a session\ncloses and reconnects instead of mixing the two generations.\n\nAlso move the timeout test's try above its handshake.\n\nCo-Authored-By: Claude Sonnet 5.6 <noreply@anthropic.com>\nDispatch-Task: pr-maint-3e82a33b6bb63fc976f2d432d755e4eb\n\n* Keep binding the audit store when an adopted queue is a session's first\n\nThe previous commit dropped the `??=`, so a session that held no stores threw\non its next sequence update and reconnected.\n\nCo-Authored-By: Claude Sonnet 5.6 <noreply@anthropic.com>\nDispatch-Task: pr-maint-3e82a33b6bb63fc976f2d432d755e4eb\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-24T15:46:45Z",
+          "url": "https://github.com/HarperFast/harper/commit/876df88d7fd2eeef6aad5ed3ba915da43354c7a1"
+        },
+        "date": 1798189612164,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "indexed-write baseline",
+            "value": 14592,
+            "unit": "ops/sec"
+          },
+          {
+            "name": "indexed-write indexed3",
+            "value": 10277,
+            "unit": "ops/sec"
+          },
+          {
+            "name": "indexed-write indexed5",
+            "value": 9107,
+            "unit": "ops/sec"
+          },
+          {
+            "name": "ttl-churn total inserts",
+            "value": 15272320,
+            "unit": "records"
+          },
+          {
+            "name": "concurrent-rw read ops",
+            "value": 3013,
+            "unit": "ops"
+          },
+          {
+            "name": "concurrent-rw write ops",
+            "value": 626771,
             "unit": "ops"
           }
         ]
