@@ -149,3 +149,83 @@ describe('sqlEngine whereToConditions: literal-on-the-left comparisons', () => {
 		}
 	});
 });
+
+describe('sqlEngine whereToConditions: date text in the row filter', () => {
+	const { compilePredicate } = require('#src/sqlEngine/expressions/compile');
+	const MIDNIGHT = Date.UTC(2025, 0, 1);
+	const COLUMNS = [
+		{ name: 'at', indexed: false },
+		{ name: 'any', type: 'Any', indexed: false },
+		{ name: 'count', type: 'Int', indexed: false },
+		{ name: 'day', type: 'String', indexed: false },
+		{ name: 'made', type: 'Date', indexed: false },
+		{ name: 'tags', type: 'array', elementType: 'Any', indexed: false },
+	];
+	const residual = (predicate, attributes = COLUMNS) => whereToConditions(predicate, attributes).residual;
+
+	it('reads a stored number, bigint or Date by time and a string as text on an untyped column', () => {
+		for (const name of ['at', 'any', 'undeclared']) {
+			const passes = compilePredicate(residual(binop('<', name, '2025-01-01')));
+			for (const value of [MIDNIGHT - 1, BigInt(MIDNIGHT - 1), new Date(MIDNIGHT - 1), '2024-12-31', true])
+				assert.strictEqual(passes({ [name]: value }), true, `${name} ${value}`);
+			for (const value of [MIDNIGHT, BigInt(MIDNIGHT), new Date(MIDNIGHT), '2025-01-01', NaN, null, undefined])
+				assert.strictEqual(passes({ [name]: value }), false, `${name} ${value}`);
+		}
+	});
+
+	it('reaches a bound under NOT, OR and BETWEEN, and one with the literal on the left', () => {
+		const later = { at: MIDNIGHT + 1 };
+		const flipped = { kind: 'binop', op: '>', left: lit('2025-01-01'), right: col('at') };
+		const range = (negated) => ({ kind: 'between', expr: col('at'), low: lit(5), high: lit('2025-01-01'), negated });
+		const not = (arg) => ({ kind: 'logical', op: 'not', args: [arg] });
+		const either = { kind: 'logical', op: 'or', args: [flipped, binop('=', 'count', 1)] };
+		for (const [predicate, expected] of [
+			[flipped, false],
+			[not(flipped), true],
+			[either, false],
+			[range(false), false],
+			[range(true), true],
+		])
+			assert.strictEqual(compilePredicate(residual(predicate))(later), expected, JSON.stringify(predicate));
+	});
+
+	it('leaves a typed or list column, a full ISO date, other text and an unknown schema as they were', () => {
+		for (const name of ['count', 'day', 'made', 'tags']) {
+			const predicate = binop('<', name, '2025-01-01');
+			assert.strictEqual(residual(predicate), predicate, name);
+		}
+		for (const text of ['2025-01-01T00:00:00Z', '2025-01', 'abc', '20']) {
+			const predicate = binop('<', 'at', text);
+			assert.strictEqual(residual(predicate), predicate, text);
+		}
+		const predicate = binop('=', 'at', '2025-01-01');
+		assert.strictEqual(residual(predicate), predicate);
+		assert.strictEqual(whereToConditions(binop('<', 'at', '2025-01-01')).residual, undefined);
+	});
+});
+
+describe('sqlEngine whereToConditions: an unquoted number below a quoted bound', () => {
+	const UNTYPED = [
+		{ name: 'v', indexed: true },
+		{ name: 'n', type: 'Int', indexed: true },
+	];
+	const between = (name, low, high) => ({ kind: 'between', expr: col(name), low: lit(low), high: lit(high) });
+	const convert = (predicate) => whereToConditions(predicate, UNTYPED);
+
+	it('is checked on stored strings again, and the range still drives the index', () => {
+		const { conditions, residual } = convert(between('v', 0, '20'));
+		assert.ok(conditions.some((condition) => conditionUsesIndex(condition, UNTYPED)));
+		assert.deepStrictEqual(residual, { kind: 'stringBound', expr: col('v'), op: '>=', value: 0 });
+	});
+
+	it('adds no check where no string can be over-selected', () => {
+		for (const predicate of [
+			between('v', '0', '20'),
+			between('v', 0, 20),
+			between('v', '0', 20),
+			between('n', 0, '20'),
+			binop('>=', 'v', 0),
+		])
+			assert.strictEqual(convert(predicate).residual, undefined, JSON.stringify(predicate));
+	});
+});

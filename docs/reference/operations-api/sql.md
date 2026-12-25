@@ -124,11 +124,54 @@ A bare value used as a condition, such as `WHERE active` or `ON a.id = b.id AND 
 On the new engine, comparisons and arithmetic operators do not read an empty or whitespace-only string as a number:
 
 - It is not equal to any number: `qty = 0` and `qty IN (0)` do not match it, and `qty <> 0` and `qty NOT IN (0)` do. Before v5.4.0, the new engine read it as `0`.
-- In `<`, `<=`, `>`, `>=` and `BETWEEN` against a number, a string that is not a number sorts after every number, as indexes and REST conditions order it, whether or not the column is indexed: `qty > 0` matches `''` and `'x'`, and `qty <= 0` matches neither.
+- In `<`, `<=`, `>`, `>=` and `BETWEEN` against a number, a string that is not a number sorts after every number, as indexes and REST conditions order it, whether or not the column is indexed: `qty > 0` matches `''` and `'x'`, and `qty <= 0` matches neither. A quoted ISO date compared with a column with no declared type is a date, not such a string: see [Quoted Values on Indexed Columns](#quoted-values-on-indexed-columns).
 - Arithmetic on it is `NaN`, as it is for any other string that is not a number, so `SET total = qty * 2` and `SET qty = qty + 1` store `NaN` for `qty = ''` (returned as `null` in JSON). Functions such as `ABS` and `ROUND`, and aggregates such as `SUM` and `AVG`, still read it as `0`.
 
 `NaN` has no order: on a column without an index, `<`, `<=`, `>`, `>=`, `BETWEEN` and `NOT BETWEEN` with a `NaN` value are `NULL` and match no row. An index sorts a stored `NaN` above every number, so a range the index answers, such as `score > 0` on an indexed `score`, still matches it. A `NaN` join key matches nothing. With a `NULL` bound, `NOT BETWEEN` now matches a value the other bound already excludes (`5 NOT BETWEEN NULL AND 1`), as `NOT (v >= NULL AND v <= 1)` does.
 
+<<<<<<< HEAD
+=======
+### Quoted Values on Indexed Columns
+
+<VersionBadge type="changed" version="v5.5.0" />
+
+On the new engine, a condition on an indexed column with a quoted value selects the rows the same condition selects on an unindexed column, except in the cases listed below. Before v5.5.0, the index read a quoted value as a REST URL value, so `UPDATE` and `DELETE` could change the wrong rows:
+
+- `''` and `'null'` matched the rows with no value on a typed column: `count = 'null'` on an indexed `Int` matched `NULL`. They match nothing now, and `count < ''` matches every number, since a string that is not a number sorts after every number.
+- `'$a'`, the REST shorthand for a base-36 number, matched `10` on an `Int` column. It matches nothing now.
+- On a column with no declared type, `tag = '123'` matched only the string, and `<`, `<=`, `>`, `>=`, `<>` and `NOT IN` read `'123'` as the number, `'null'` as `NULL` and `'true'` as `true`. Now `tag = '123'` still matches only the string, `tag <> '123'` and `tag NOT IN ('123')` exclude both `123` and `'123'`, `tag IN ('123')` matches both, and a range compares a quoted number with stored numbers by number, with stored strings as text and with booleans as 0 or 1. `'null'` and `'true'` are strings, except that `= 'true'` and `<> 'true'` still also match the boolean.
+- A quoted value that is not a number, such as `count < 'zz'` or `amount = '$a'`, was a 400 error on an indexed `Int`, `Float` or `Date` column, or ran on the legacy engine under `auto`. It runs on the new engine now.
+- On an indexed `Date` column, a range against text that is no date, such as `created < 'null'`, is a 400 error under `auto` and `new` when it is a condition on that table alone (not in a join's `ON`, an `OR` across a join or the `WHERE` of a `LEFT JOIN`'s right side). Equality with such text matches nothing.
+- A comparison with `NULL`, such as `count <> NULL`, matches no row.
+- On a column with no declared type, a quoted integer beyond 2^53, or a quoted decimal that reads as an integer, is compared row by row: one double is the key of several integers. Such a condition does not drive the statement, and alone it is a 400 error.
+- On a column with no declared type, such as `__createdtime__` in a table `create_table` made without attributes, a quoted ISO date in `<`, `<=`, `>`, `>=` or `BETWEEN` compares stored numbers and dates by time, and stored strings as text. The date can stand alone (`'2025-01-01'`, midnight UTC) or have a time after a `T` or a space, and it is UTC unless it names a zone. Before v5.5.0, only `<`, `<=`, `>` and `>=` with a time and a zone read stored numbers this way: `DELETE FROM data.t WHERE __createdtime__ < '2025-01-01'` deleted every row, later ones included, and `BETWEEN` with quoted dates matched no number.
+- On a column with no declared type, a quoted date or time that does not exist, such as `'2025-02-31'`, matches no stored number or date in a range, and stored strings as text. Any other spelling, such as `'2025-01'` or `'01/01/2025'`, is not read as a date: every number sorts before it, so `__createdtime__ < '01/01/2025'` matches every timestamp.
+
+These cases still differ between an indexed and an unindexed column. A `Date` column's index equates a date with a matching quoted date or epoch number, which an unindexed `Date` column does not ([#4151](https://github.com/HarperFast/harper/issues/4151)); on a column with no declared type, a quoted ISO date with a time and a zone compares stored numbers and dates by time only through an index (without one, every number sorts before it), while a date alone, or with a time and no zone, does so in any `WHERE` condition on that table alone (not in a join's `ON`, an `OR` across a join or the `WHERE` of a `LEFT JOIN`'s right side); and in `<>`, `IN` and ranges a quoted epoch such as `'123'` also matches a stored date. On an indexed column with no declared type, `tag = '123'` matches only the string, as the legacy engine's `=` does, where an unindexed one also matches `123`. An indexed list matches when one element does. `= 'true'` and `= 'false'` also match the boolean on an indexed column. An unquoted number compared with a column with no declared type, an `ID` column or a `String` column (or, in `=` and ranges, a quoted number compared with an `ID` column or a list with no element type, which is sought only as text), does not match a stored string that reads as that number (`v = 5` and `'05'`), and `>` and `>=` with it match every stored string, unless a quoted upper bound on the same column with no declared type closes the range: `v BETWEEN 0 AND '20'` does not match `'-5'`.
+
+A join on an indexed column pairs the rows a join on an unindexed column pairs, except that on a column with no declared type a `BigInt` key and a number of the same value can fail to pair when another indexed condition on the joined table is more selective, and that an array, object or binary key can be refused (below). `''`, `'null'` and `'$a'` no longer match `NULL` or `10`, a quoted number no longer matches a number (a `String` key joined to an indexed `Int` key matches only when both hold the same type, as on an unindexed column), and `-5.5` joined to an indexed `Int` column matches nothing instead of failing. A join key that is an array, an object or a binary value is a 400 error when the joined column has a secondary index; a join to a primary key looks up an array of scalars or a binary key as one value.
+
+### BigInt Values
+
+<VersionBadge type="changed" version="v5.4.4" />
+
+On the new engine, a `BigInt` value is compared, ordered and grouped as the number of the same value, at full precision:
+
+- `=`, `<>`, `<`, `<=`, `>`, `>=`, `IN` and `BETWEEN` compare a `BigInt` with a number, another `BigInt` or a numeric string by value: `balance < 50` matches `9n` and not `100n`, and `balance = 100` and `balance = '100'` both match `100n`.
+- `ORDER BY`, `MIN` and `MAX` order `BigInt` values numerically, and tell `9007199254740993n` from `9007199254740992n`.
+- `DISTINCT`, `GROUP BY`, `MODE` and `DISTINCT_ARRAY` treat a `BigInt` and a number of the same value as one value. A `BigInt` and a string stay two values there, as a number and a string do. `NULLIF(balance, 100)` is `NULL` for `100n`; `NULLIF` does not read a string as a number, so `NULLIF(balance, '100')` returns `100n`.
+
+Before v5.4.4, a condition on a `BigInt` that no index answered compared it as text. With only `category` indexed, `WHERE category = 'a' AND balance < 50` selected `100n` and `-100n` and skipped `9n`, in `SELECT`, `UPDATE` and `DELETE`; `=` and `IN` matched no `BigInt`. `ORDER BY` on an unindexed `BigInt` column sorted as text, `MIN` and `MAX` could return either of two values that differ only beyond 2^53, and `DISTINCT`, `GROUP BY` and `MODE` over `BigInt` values, and a join on an unindexed `BigInt` column, failed with an error.
+
+A numeric literal is read as a double, so an unquoted integer beyond 2^53 is rounded before it is compared: `balance = 9007199254740993` matches `9007199254740992n`. Quote it to compare it exactly: `balance = '9007199254740993'`. A quoted number is compared with a `BigInt` exactly in any form (`'9007199254740993.0'`, `'9.007199254740993e15'`, `'100.5'`), not as the double it would round to.
+
+An index on a `BigInt` column answers a condition whose bound is an integer, written as a number or as a quoted integer. Any other bound (a fraction, an exponent form, a blank string, a boolean) is compared row by row, with the result it has on an unindexed column: `balance < 9.5` matches `9n`, `balance = '1e2'` matches `100n`, and a blank string or a boolean equals no `BigInt`. Such a condition does not drive the statement: when nothing else does (and `sql.allowFullScan` is off), the statement is rejected with a 400 error under `auto` and `new` alike, rather than run on the legacy engine, which reads such a bound differently. Before v5.4.4, a fraction or an exponent form on an indexed `BigInt` column was rejected with a 400 error, a string of spaces matched `0n`, an empty string matched the rows with no value, `IN` with an unquoted integer beyond 2^53 also matched the integer the rounded value prints as, and an `IN` list of one string on an indexed column failed with an error.
+
+A join matches a `BigInt` with a number of the same value (`100n` joins `100`), whether or not the joined column is indexed. One case differs: on an indexed column with no declared type, a join that also filters the joined table by another indexed condition can miss a row that stores the value as the other of the two types. Before v5.4.4, a `BigInt` joined to an indexed `Int`, `Long` or `Float` column, and a number with a fraction joined to an indexed `BigInt` column, were rejected with a 400 error, and a string or boolean joined to an indexed `BigInt` column was read as a number.
+
+Arithmetic on a `BigInt` is `NaN`, except the `SET col = col + N` increment described under [UPDATE](#update), and `SUM`, `AVG` and the other numeric aggregates read a `BigInt` as a double.
+
+>>>>>>> 5078fb01a (Compare a date-only SQL bound with stored timestamps by time on untyped columns)
 ### Relationship Columns
 
 <VersionBadge type="changed" version="v5.4.0" />
