@@ -1631,7 +1631,7 @@ export function holdBlobFile(blob: Blob): (() => void) | null {
 	return () => {
 		if (released) return;
 		released = true;
-		if (Atomics.sub(table, slot + HOLDS, 1) === 1) scheduleReclamation(Date.now());
+		Atomics.sub(table, slot + HOLDS, 1);
 	};
 }
 
@@ -1764,6 +1764,14 @@ function resetDrainedQueue(): void {
  */
 export function deleteBlob(blob: Blob): void {
 	queueBlobReclamation(blob);
+}
+
+/**
+ * Delete a received blob's file if no write stored it. Only the received instance can bring a new file its first
+ * reference, so a file it was never encoded with has none.
+ */
+export function deleteUnstoredBlob(blob: Blob): void {
+	if (storageInfoForBlob.get(blob)?.recordId === undefined) deleteBlob(blob);
 }
 
 export function deleteBlobAndWait(blob: Blob): Promise<void> {
@@ -1919,9 +1927,8 @@ function runReclamation(): void {
 			held = false;
 		}
 		if (held && !expired) {
-			// A release on this thread reschedules directly; this poll is the backstop for a release on
-			// another thread, and is bounded below because a 0ms delay would spin the timer. Re-queuing
-			// also guarantees the age cap gets a wakeup if the holder never releases.
+			// A release only drops the count, so this poll finds it. Bounded below because a 0ms delay would
+			// spin the timer. Re-queuing also guarantees the age cap gets a wakeup if the holder never releases.
 			const recheck = Math.min(
 				now + Math.max(getReclamationDelay(), HELD_RECHECK_INTERVAL),
 				pending.enqueuedAt + ageCap

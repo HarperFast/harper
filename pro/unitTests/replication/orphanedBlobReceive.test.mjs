@@ -1,7 +1,7 @@
 /** Drives replicateOverWS over a fake socket: an unclaimed blob is released after two settled record frames (#659). */
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { existsSync } from 'node:fs';
+import { existsSync, readdirSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { decode, encode } from 'msgpackr';
 import { get as getEnv, setHdbBasePath, setProperty } from '#src/utility/environment/environmentManager';
@@ -11,6 +11,7 @@ import { HAS_BLOBS, createAuditEntry } from '#src/resources/auditStore';
 import {
 	blockBlobSavesForRestore,
 	getBlobHoldStateForTesting,
+	getBlobPathsForDatabaseName,
 	getFileId,
 	getFilePathForBlob,
 	isBlobReceiveInFlight,
@@ -466,6 +467,45 @@ describe('blobs a record claims (harper-pro#659)', function () {
 		assert.equal(await (await applied('after-skip')).payload.text(), received);
 		assert.equal(databases[DATABASE].OrphanExcludedRows.primaryStore.getEntry('skipped'), undefined);
 		assert.deepEqual(socket.closes, []);
+	});
+
+	it('deletes the received file of a write that lost to a newer one, and keeps the file of a write that was stored', async () => {
+		const files = () =>
+			getBlobPathsForDatabaseName(DATABASE).flatMap((path) =>
+				readdirSync(path, { recursive: true, withFileTypes: true })
+					.filter((entry) => entry.isFile())
+					.map((entry) => entry.name)
+			);
+		const announced = [];
+		const record = { encodedRecord: donorRecord((blob) => announced.push(blob)), extendedType: HAS_BLOBS };
+		const fileId = getFileId(announced[0]);
+		setDeletionDelay(0);
+		try {
+			const version = (lastVersion += 10);
+			sendBlob(fileId);
+			send('stored', version, record);
+			const { payload } = await applied('stored');
+			await until(() => !isBlobReceiveInFlight(fileId), 'the first save to settle');
+			send('contested', version + 2);
+			await applied('contested');
+			const before = files();
+
+			socket.emit(
+				'message',
+				encode([BLOB_CHUNK, { fileId, size: PAYLOAD.length, finished: false }, Buffer.from(PAYLOAD.slice(0, 100))])
+			);
+			send('contested', version + 1, record);
+			await until(() => files().length > before.length, 'the losing write to start its file');
+			socket.emit('message', encode([BLOB_CHUNK, { fileId, finished: true }, Buffer.from(PAYLOAD.slice(100))]));
+			await until(() => !isBlobReceiveInFlight(fileId), 'the second save to settle');
+			await until(() => files().length <= before.length, 'the file of the losing write to be deleted');
+			assert.deepEqual(files(), before);
+			assert.equal(await payload.text(), PAYLOAD);
+			assert.equal((await Rows.get('contested')).payload, undefined);
+			assert.deepEqual(socket.closes, []);
+		} finally {
+			setDeletionDelay(undefined);
+		}
 	});
 
 	describe('discarding the blobs of a fetched record that was not kept', () => {
