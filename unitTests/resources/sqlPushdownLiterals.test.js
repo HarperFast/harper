@@ -605,6 +605,22 @@ describe('SQL v2 reads a pushed literal as SQL, not as URL text', function () {
 			);
 		});
 
+		it('tests the element behind a key too long for the index, not another one', async () => {
+			await tables.Mixed.put({ id: 70, grp: 'long', vi: [' '.repeat(300) + '-5', '15'] });
+			await tables.Mixed.put({ id: 71, grp: 'long', vi: ' '.repeat(300) + '-5' });
+			const found = [];
+			for await (const { id } of tables.Mixed.search({
+				conditions: [
+					{ attribute: 'vi', comparator: 'between', value: ['', '20'], [STRING_CHECK]: (text) => Number(text) >= 0 },
+				],
+				select: ['id', 'v'],
+				[SQL_VALUE]: true,
+			}))
+				found.push(id);
+			assert.ok(!found.includes(71));
+			assert.strictEqual(found.filter((id) => id === 70).length, 1, 'only for its other element');
+		});
+
 		it('reads a string longer than an index key in the snapshot of its scan', async function () {
 			if (process.env.HARPER_STORAGE_ENGINE === 'lmdb') this.skip();
 			const long = (number) => ' '.repeat(300) + number;
