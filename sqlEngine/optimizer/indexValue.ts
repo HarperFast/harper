@@ -75,8 +75,8 @@ export function readBound(value: unknown, attribute: ReadAttribute | undefined, 
 }
 
 /**
- * The seeks for a range of one or two bounds (BETWEEN is `ge` and `le`). `floors` are unquoted lower bounds on the same
- * untyped attribute that stay conditions of their own, which select strings below their number.
+ * The seeks for a range of one or two bounds (BETWEEN is `ge` and `le`). `floors`: unquoted lower bounds AND-ed with it,
+ * whose own seeks select every string.
  */
 export function readRange(bounds: Bound[], attribute: ReadAttribute | undefined, floors: Bound[] = []): BoundReading {
 	const type = typeOf(attribute);
@@ -149,10 +149,8 @@ export function isAmbiguousKey(text: string, n: number): boolean {
 /**
  * A range with a quoted bound on an untyped attribute. The residual reads each stored kind its own way: a boolean
  * by 0 or 1, a number by number, a string as text against a quoted bound; so each kind gets its own seek. A string
- * against an unquoted bound is read as the index orders it (after every number), unless a quoted one closes the range:
- * then its seek starts at the first string, so each string is also read by its number (`'-5'` in
- * `v BETWEEN 0 AND '20'`). ISO date text bounds numbers and Dates by its epoch, and selects none of them when it names
- * no real time.
+ * sorts after an unquoted bound, unless a quoted one closes the range: then it is also read by its number (`'-5'` in
+ * `v BETWEEN 0 AND '20'`). ISO date text bounds numbers and Dates by its epoch, and no real time selects none of them.
  */
 function readMixedRange(bounds: Bound[], floors: Bound[]): BoundReading {
 	if (bounds.some(([value]) => typeof value === 'string' && isAmbiguousKey(value, stringToNumber(value))))
@@ -164,7 +162,8 @@ function readMixedRange(bounds: Bound[], floors: Bound[]): BoundReading {
 	let textLow: End = { value: '', inclusive: true };
 	let textHigh: End | undefined;
 	let texts = true;
-	const checks = [...floors];
+	let floor: End | undefined;
+	for (const [value, comparator] of floors) floor = tightest(floor, { value, inclusive: comparator === 'ge' });
 	for (const [value, comparator] of bounds) {
 		const lower = comparator === 'gt' || comparator === 'ge';
 		const inclusive = comparator === 'ge' || comparator === 'le';
@@ -179,19 +178,23 @@ function readMixedRange(bounds: Bound[], floors: Bound[]): BoundReading {
 			else textHigh = textHigh ? tighter(textHigh, { value, inclusive }, -1) : { value, inclusive };
 		} else if (!lower)
 			texts = false; // every string sorts after a number
-		else checks.push([value, comparator]);
+		else floor = tightest(floor, { value, inclusive });
 	}
 	if (numbers && isInterval(numberLow, numberHigh)) seeks.push(interval(numberLow, numberHigh));
 	if (texts && !textHigh) seeks.push({ comparator: textLow.inclusive ? 'ge' : 'gt', value: textLow.value });
 	else if (texts && isInterval(textLow, textHigh)) {
 		const seek = interval(textLow, textHigh);
-		if (checks.length > 0)
-			seek.check = (text) => checks.every(([value, comparator]) => holds(compareValues(text, value), comparator));
+		if (floor) {
+			const { value, inclusive } = floor;
+			seek.check = (text) => holds(compareValues(text, value), inclusive ? 'ge' : 'gt');
+		}
 		seeks.push(seek);
 	}
 	// no key sorts between false and true
 	return seeks.length > 0 ? seeks : [{ comparator: 'gtlt', value: [false, true] }];
 }
+
+const tightest = (floor: End | undefined, next: End) => (floor ? tighter(floor, next, 1) : next);
 
 // the end that admits fewer values: for a lower end (`direction` 1) the greater one
 function tighter(current: End, next: End, direction: 1 | -1): End {

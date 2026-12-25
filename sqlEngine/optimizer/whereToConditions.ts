@@ -101,12 +101,15 @@ export function whereToConditions(predicate: ExprNode | undefined, attributes?: 
 	if (!predicate) {
 		return { conditions: [], operator: 'and' };
 	}
-	const conjuncts = fuseQuotedRanges(flattenAnd(predicate), attributes);
+	const joined = flattenAnd(predicate);
+	const quoted = attributes !== undefined && holdsQuotedRange(predicate);
+	const conjuncts = quoted ? fuseQuotedRanges(joined, attributes) : joined;
 	const conditions: ConditionNode[] = [];
 <<<<<<< HEAD
 <<<<<<< HEAD
 	const residuals: ExprNode[] = [];
 	for (const e of conjuncts) {
+<<<<<<< HEAD
 <<<<<<< HEAD
 <<<<<<< HEAD
 		const cond = leafToCondition(e, attributes);
@@ -129,6 +132,9 @@ export function whereToConditions(predicate: ExprNode | undefined, attributes?: 
 =======
 		const cond = convertLeaf(e, attributes, conjuncts);
 >>>>>>> a919fe852 (Leave the number its own condition, and scope the date reading to one AND)
+=======
+		const cond = convertLeaf(e, attributes, joined);
+>>>>>>> 4167bc2ce (Keep a quoted pair one range inside an OR arm, and check string keys directly)
 		if (cond && attributes) markWholeNull(cond, attributes);
 >>>>>>> 5078fb01a (Compare a date-only SQL bound with stored timestamps by time on untyped columns)
 		// Only push a conjunct into the Resource API condition tree when every
@@ -156,11 +162,11 @@ export function whereToConditions(predicate: ExprNode | undefined, attributes?: 
 		}
 		residuals.push(e);
 		// `v >= 0` selects '-5' through the index, so the row filter that answers `v <= '20.0'` reads both
-		if (cond === undefined && attributes) residuals.push(...floorsBeside(quotedCeiling(e), conjuncts, attributes));
+		if (cond === undefined && quoted) residuals.push(...floorsBeside(quotedCeiling(e), joined, attributes));
 	}
 	const result: ConvertResult = { conditions: fuseRangeBounds(conditions, attributes), operator: 'and' };
 	if (residuals.length > 0) {
-		const read = readDateBounds(residuals, flattenAnd(predicate), attributes);
+		const read = quoted ? readDateBounds(residuals, joined, attributes) : residuals;
 		result.residual = read.length === 1 ? read[0] : { kind: 'logical', op: 'and', args: read };
 	}
 	return result;
@@ -172,8 +178,8 @@ export function whereToConditions(predicate: ExprNode | undefined, attributes?: 
  * text order, which puts every number below it, unless one of those bounds its column by a partial date: with one side
  * read by time and the other as text, the range would be open.
  */
-function readDateBounds(exprs: ExprNode[], joined: ExprNode[], attributes: IndexedAttribute[] | undefined): ExprNode[] {
-	if (!attributes || !exprs.some(holdsQuotedRange)) return exprs;
+function readDateBounds(exprs: ExprNode[], joined: ExprNode[], attributes: IndexedAttribute[]): ExprNode[] {
+	if (!exprs.some(holdsQuotedRange)) return exprs;
 	return mapChanged(exprs, (expr) => {
 		if (expr.kind === 'logical') {
 			const others = joined.filter((other) => other !== expr);
@@ -209,16 +215,25 @@ function isPartialDate(value: unknown): boolean {
 
 /** Whether a partial date bounds `column` in `expr`: on either side if it has to hold, and from below in any branch. */
 function boundsByPartialDate(expr: ExprNode, column: string, anyBranch: boolean): boolean {
-	if (expr.kind === 'logical' && expr.op !== 'and')
-		return anyBranch && expr.args.some((arg) => holdsPartialFloor(arg, column));
+	if (branchesOf(expr)) return anyBranch && holdsPartialFloor(expr, column);
 	return rangesOf(expr).some((range) => range.column === column && isPartialDate(range.value));
 }
 
 function holdsPartialFloor(expr: ExprNode, column: string): boolean {
-	if (expr.kind === 'logical') return expr.args.some((arg) => holdsPartialFloor(arg, column));
+	const parts = branchesOf(expr) ?? (expr.kind === 'logical' ? expr.args : undefined);
+	if (parts) return parts.some((part) => holdsPartialFloor(part, column));
 	return rangesOf(expr).some(
 		(range) => range.column === column && LOWER_COMPARATORS[range.comparator] && isPartialDate(range.value)
 	);
+}
+
+function branchesOf(expr: ExprNode): ExprNode[] | undefined {
+	if (expr.kind === 'logical' && expr.op !== 'and') return expr.args;
+	if (expr.kind !== 'between' || !expr.negated) return undefined;
+	return [
+		{ kind: 'binop', op: '<', left: expr.expr, right: expr.low },
+		{ kind: 'binop', op: '>', left: expr.expr, right: expr.high },
+	];
 }
 
 const isText = (expr: ExprNode) => expr.kind === 'literal' && typeof expr.value === 'string';
@@ -408,7 +423,6 @@ function splitBetween(expr: Extract<ExprNode, { kind: 'between' }>): ExprNode[] 
 	];
 }
 
-/** The bounds a comparison or a BETWEEN puts on columns, or an AND of them. */
 function rangesOf(expr: ExprNode): RangeLeaf[] {
 	if (expr.kind === 'between') return expr.negated ? [] : splitBetween(expr).flatMap(rangesOf);
 	if (expr.kind === 'logical') return expr.op === 'and' ? expr.args.flatMap(rangesOf) : [];
@@ -421,13 +435,11 @@ function isUntyped(attribute: IndexedAttribute | undefined): boolean {
 	return attribute?.type === undefined || attribute.type === 'Any';
 }
 
-/** The untyped indexed column `expr` bounds above by a quoted value. */
 function quotedCeiling(expr: ExprNode): string | undefined {
 	if (!holdsQuotedRange(expr)) return undefined;
 	return rangesOf(expr).find((range) => typeof range.value === 'string' && UPPER_COMPARATORS[range.comparator])?.column;
 }
 
-/** The unquoted lower bounds AND-ed with a quoted upper one on `column`, among `joined`. */
 function floorsBeside(
 	column: string | undefined,
 	joined: ExprNode[],
@@ -446,7 +458,7 @@ function quotedRange(
 	e: ExprNode,
 	attributes: IndexedAttribute[] | undefined
 ): (RangeLeaf & { value: string }) | undefined {
-	const range = holdsQuotedRange(e) ? rangeLeaf(e) : undefined;
+	const range = e.kind === 'binop' && holdsQuotedRange(e) ? rangeLeaf(e) : undefined;
 	const attribute = range && findAttribute(range.column, attributes);
 	return attribute?.indexed && isUntyped(attribute) ? (range as RangeLeaf & { value: string }) : undefined;
 }
@@ -820,7 +832,6 @@ function convertRange(
 	return seeks && splitRange(column, seeks);
 }
 
-// `joined` is the AND that holds `expr`, if one does
 function convertLeaf(
 	expr: ExprNode,
 	attributes: IndexedAttribute[] | undefined,
@@ -1024,8 +1035,9 @@ function convertLeaf(
 				}
 >>>>>>> a919fe852 (Leave the number its own condition, and scope the date reading to one AND)
 			}
-			const beside = expr.op === 'and' ? flattenAnd(expr) : undefined;
+			const parts = expr.op === 'and' && holdsQuotedRange(expr) ? flattenAnd(expr) : undefined;
 			const sub: ConditionNode[] = [];
+<<<<<<< HEAD
 <<<<<<< HEAD
 			for (const a of expr.args) {
 <<<<<<< HEAD
@@ -1038,6 +1050,10 @@ function convertLeaf(
 			for (const a of beside ?? expr.args) {
 				const c = convertLeaf(a, attributes, beside);
 >>>>>>> a919fe852 (Leave the number its own condition, and scope the date reading to one AND)
+=======
+			for (const a of parts ? fuseQuotedRanges(parts, attributes) : expr.args) {
+				const c = convertLeaf(a, attributes, parts);
+>>>>>>> 4167bc2ce (Keep a quoted pair one range inside an OR arm, and check string keys directly)
 				if (!c) return undefined;
 				sub.push(c);
 			}
