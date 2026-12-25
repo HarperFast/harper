@@ -12279,6 +12279,13 @@ export function replicateOverWS(
 												ownSubscription !== undefined &&
 												floorFromAnotherGeneration(auditStore, ownSubscription.floorGeneration);
 											let legacyCopyProbe: Promise<boolean> | undefined;
+											// a socket in its close handshake drops the frames of a copy started on it
+											const sendingEnded = () =>
+												closed ||
+												wsClosed ||
+												connectionSuperseded() ||
+												ws.readyState === WebSocket.CLOSING ||
+												ws.readyState === WebSocket.CLOSED;
 											const probeLegacyCopy = () =>
 												(legacyCopyProbe ??= requiresLegacyCopyVerification(
 													peerCapabilities.safeCopyAudit,
@@ -12365,7 +12372,7 @@ export function replicateOverWS(
 													coversRetained(oldestRetainedTime, purgeBounds, trackedFrom)
 												) {
 													const legacyPeer = await probeLegacyCopy();
-													if (closed || wsClosed) return;
+													if (sendingEnded()) return;
 													const boundsAfterProbe = getLogPurgeBounds(auditStore, purgeScope);
 													retainedForLegacyCopy =
 														legacyPeer &&
@@ -12460,13 +12467,6 @@ export function replicateOverWS(
 											// a projection goes only to a receiver that asked for it, so it is accepted too
 											if (currentSequenceId > 0 || sendingProjection) subscriptionResidencySender?.replaying();
 											const passRoot = auditStore.rootStore;
-											// a socket in its close handshake drops the frames of a copy started on it
-											const sendingEnded = () =>
-												closed ||
-												wsClosed ||
-												connectionSuperseded() ||
-												ws.readyState === WebSocket.CLOSING ||
-												ws.readyState === WebSocket.CLOSED;
 											if (
 												currentSequenceId === 0 &&
 												presentedCopies !== undefined &&
@@ -12679,7 +12679,7 @@ export function replicateOverWS(
 															)
 														),
 														request: (operation) => sendOperation(operation, 30_000),
-														isClosed: () => closed || wsClosed,
+														isClosed: sendingEnded,
 													});
 													if (sendingEnded()) return;
 												}

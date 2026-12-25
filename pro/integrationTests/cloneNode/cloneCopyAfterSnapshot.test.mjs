@@ -141,7 +141,7 @@ async function startHeldJoiner(ctx, leader, started, holdMs) {
 
 /** A joiner restarted at `debug` logs its requests: this one still held only its snapshot, and presented the mark. */
 const waitForMarkPresented = (joiner) =>
-	waitForLogLine(joiner, 'snapshotCopies', `${joiner.hostname} to present the mark of its snapshot`, 60_000);
+	waitForLogLine(joiner, "snapshotCopies: '-'", `${joiner.hostname} to present the mark of its snapshot`, 60_000);
 
 const copyReason = (joiner) =>
 	`Peer ${joiner.hostname} requested replication of database ${DATABASE} from its snapshot join`;

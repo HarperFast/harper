@@ -186,7 +186,7 @@ export interface CopyBoundChange {
 	fence?: number;
 	/**
 	 * The pass this change begins, recorded as the latest this database received (`receivedCopiesMark`, which leaves
-	 * it out of the mark it gives the pass's sender).
+	 * it out of the mark it gives the sender recorded with it).
 	 */
 	begins?: string;
 	/** The sender of that pass, by node name, since ids differ between nodes. A pass begun without it counts against every node. */

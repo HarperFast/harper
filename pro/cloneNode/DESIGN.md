@@ -112,20 +112,22 @@ the row as it stood, and `stampSnapshotJoin` keeps its mark in the join record (
 passes rewrite the row. The row also names the pass's sender and the latest pass before it from any other node, and
 the mark a node is given leaves out the passes that node sent: it holds every row it copied to the source, and a clone
 that sends its source a copy would otherwise be copied back to. The clone presents that mark (`snapshotCopiesToPresent`)
-until the source itself has moved it past its join start outside a copy, which it records (`[snapshotCompared, id]`).
-The position alone cannot show that: with `replication.failover`, a relay standing in for an unreachable source moves it, and compares nothing. The source sends a base copy instead of a
-replay when the mark differs from its own or cannot be read (`snapshotCopyGap`), after any pass it is still receiving
-has ended (`awaitNoLiveCopyPass`), because a copy walked during one misses the rows applied behind the walk. A copy
-ends at the source's last entry and the clone keeps the higher position, so behind a source idle since the snapshot the
-row stays on the join start: the clone records that a copy from the source finished (`[baseCopyComplete, id]`, written
-before the copy cursor is removed) and presents nothing from then on. A stamp the clone cannot read presents a mark
-that matches nothing, until that record exists. The copy stands in for the replay of the source's deletes too: a row
-the source deleted after the snapshot, itself or by the copy it received, goes as a `delete` from its tombstone
-(harper-pro#1331), so the clone drops it. Not covered: a pass that begins after the source has moved the clone on, or
-during the copy (harper#5173, harper#5032); a delete whose tombstone the source has already removed, once it is older
-than `logging.auditRetention` (harper#4860); a source on a build before the mark (5.5.0-beta.1), which ignores it and
-replays (harper#5650); and a clone put back to an earlier state of its database outside Harper after it copied rows to
-the source: its own passes are left out of its mark, so the source replays (a restore refuses a node that has peers).
+until the source itself has answered with entries past its join start, outside a copy, which it records
+(`[snapshotCompared, id]`). The position alone cannot show that: with `replication.failover`, a relay standing in for an
+unreachable source moves it, and compares nothing. The source sends a base copy instead of a replay when the mark
+differs from its own or cannot be read (`snapshotCopyGap`), after any pass it is still receiving has ended
+(`awaitNoLiveCopyPass`), because a copy walked during one misses the rows applied behind the walk. A copy ends at the
+source's last entry and the clone keeps the higher position, so behind a source idle since the snapshot the row stays on
+the join start: the clone records that a copy from the source finished (`[baseCopyComplete, id]`, written before the
+copy cursor is removed) and presents nothing from then on. A stamp the clone cannot read presents a mark that matches
+nothing, until that record exists. The copy stands in for the replay of the source's deletes too: a row the source
+deleted after the snapshot, itself or by the copy it received, goes as a `delete` from its tombstone (harper-pro#1331),
+so the clone drops it. Not covered: a pass that begins after the source has answered, or during the copy (harper#5173,
+harper#5032); a clone whose join a 5.5.0-beta.1 build stamped, with no mark, once a relay has moved it: asking until the
+source answered would copy to every such clone; a delete whose tombstone the source has already removed, once it is
+older than `logging.auditRetention` (harper#4860); a source on a build before the mark (5.5.0-beta.1), which ignores it
+and replays (harper#5650); and a clone put back to an earlier state of its database outside Harper after it copied rows
+to the source: its own passes are left out of its mark, so the source replays (a restore refuses a node that has peers).
 
 A node that joined this way owes no base copy to a requester holding no position for it
 (`logAnswerRefusal` in `replication/replicationConnection.ts`): it resumes that requester from just below the
