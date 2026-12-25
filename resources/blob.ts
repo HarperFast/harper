@@ -85,6 +85,8 @@ type StorageInfo = {
 	// A replication transfer can supply more than one apply transaction. Its files are
 	// owned by the receive path until apply; an individual skipped write cannot discard one.
 	replicationReceive?: boolean;
+	// Stands in for a body the peer was told not to send, so the row's own file cannot be missing
+	acceptedOffer?: boolean;
 	// The file `blobFileMissingOrIncompleteAsync` last found damaged, for the locked recheck to recognize
 	probedDamage?: { fileSize: number; header: Buffer };
 };
@@ -1662,13 +1664,16 @@ function snapshotStillSees(storageInfo: BlobFileInfo | undefined, supersededAt: 
 	return oldestSnapshotSeconds * 1000 <= supersededAt + 1000;
 }
 
-/** Undo a reclaimer's claim once its unlink has landed, leaving the slot usable again. */
+/**
+ * Undo a reclaimer's claim once its unlink has landed, leaving the slot usable again. Subtracted, because a hold that
+ * the claim refuses adds its count before it takes it back.
+ */
 function releaseReclaimClaim(storageInfo: BlobFileInfo | undefined): void {
 	const store = storageInfo?.store;
 	const fileId = storageInfo?.fileId;
 	if (!store || !fileId) return;
 	const state = blobHoldState(store, fileId);
-	if (state) Atomics.compareExchange(state.table, state.slot + HOLDS, RECLAIMING, 0);
+	if (state) Atomics.sub(state.table, state.slot + HOLDS, RECLAIMING);
 }
 
 /**
@@ -1965,7 +1970,7 @@ function runReclamation(): void {
 			if (pendingReclamation.size === 0) queueTailDeadline = 0;
 			// Hand the slot back: it is shared by hash, so leaving it claimed would make every later
 			// hold on a colliding fileId report the file as already reclaimed.
-			releaseReclaimClaim(storageInfo);
+			if (!expired) releaseReclaimClaim(storageInfo);
 			if (error && (error as NodeJS.ErrnoException).code !== 'ENOENT') {
 				logger.debug?.('Error trying to remove blob file', error);
 				settleReclamationWaiters(pending, error);
@@ -2778,6 +2783,7 @@ export function useReplicatedBlobFile(descriptor: Blob, localBlob: Blob): Blob {
 		store: local.store,
 		storedCodec: local.storedCodec,
 		replicationReceive: true,
+		acceptedOffer: true,
 	});
 	return descriptor;
 }
@@ -3811,17 +3817,26 @@ function referencesSavedFile(storageInfo: StorageInfo): boolean {
 	return !storageInfo.saving || (storageInfo.saved === true && storageInfo.recordId !== undefined);
 }
 
+/** Whether the file is known to be gone. One that cannot be checked does not stop a write that keeps it. */
+function isFileGone(storageInfo: StorageInfo): boolean {
+	try {
+		return !statSync(getFilePath(storageInfo), { throwIfNoEntry: false });
+	} catch {
+		return false;
+	}
+}
+
 /**
  * Hold the files that a commit's writes reference, so that none can be claimed before its encode marks it, and refuse
  * the commit if one is already gone. Call before the commit queues anything: LMDB keeps what was queued ahead of a
  * throw. Release the holds once every write is encoded.
- * @param storedRecord the record that a write is conditioned on
- * @param mergesStoredBlobs whether a write encodes that record's blobs again
+ * @param keptRecord the stored record whose blobs a write encodes again
+ * @param storedRecord the record stored now, as a write's version can name another one than it read
  */
 export function holdReferencedBlobs<W extends { recordBlobs?: Blob[] }>(
 	writes: W[],
-	storedRecord: (write: W) => any,
-	mergesStoredBlobs: (write: W) => boolean
+	keptRecord: (write: W) => any,
+	storedRecord: (write: W) => any
 ): (() => void) | undefined {
 	let holds: Map<string, () => void> | undefined;
 	const releaseHolds = () => {
@@ -3841,19 +3856,18 @@ export function holdReferencedBlobs<W extends { recordBlobs?: Blob[] }>(
 				const storageInfo = storageInfoForBlob.get(blob);
 				if (!storageInfo?.fileId || isStoredInRecord(blob, storageInfo)) continue;
 				hold(blob);
-				if (!referencesSavedFile(storageInfo)) continue;
 				if (!storageInfo.fileState?.discarded) {
-					if (statSync(getFilePath(storageInfo), { throwIfNoEntry: false })) continue;
-					// A row whose file never arrived has to stay writable. A replicated row does not need that: its
+					if (!referencesSavedFile(storageInfo) || !isFileGone(storageInfo)) continue;
+					// A row whose file never arrived has to stay writable. An offer being applied does not need that: its
 					// frame is delivered again, with the body.
-					const acceptedOffer = storageInfo.replicationReceive && !storageInfo.saving;
-					if (!acceptedOffer && collectRetainedFileIds(storedRecord(write))?.has(storageInfo.fileId)) continue;
+					const applyingOffer = storageInfo.acceptedOffer && storageInfo.recordId === undefined;
+					if (!applyingOffer && collectRetainedFileIds(storedRecord(write))?.has(storageInfo.fileId)) continue;
 				}
 				throw new BlobReclamationBusyError(
 					'A blob in this write was discarded and its file deleted; reload the record or supply the data again before retrying the write'
 				);
 			}
-			if (mergesStoredBlobs(write)) findBlobsInObject(storedRecord(write), hold);
+			findBlobsInObject(keptRecord(write), hold);
 		}
 	} catch (error) {
 		releaseHolds();

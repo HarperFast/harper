@@ -12445,6 +12445,7 @@ export function makeTable(options): TableResourceClass {
 				entry: keyed ? entryBeforeWrite(this.#entry, id, transaction, true) : this.#entry,
 				baseReadTxn: keyed ? this.#commitBaseTxn(id) : undefined,
 				chainsStagedState: keyed,
+				keepsRow: keyed,
 				reloadCommitBase: keyed,
 				nodeName: (context as any)?.nodeName,
 				recordVersion: options?.version,

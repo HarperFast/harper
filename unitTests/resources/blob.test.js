@@ -581,6 +581,28 @@ describe('Blob test', () => {
 		await BlobTest.delete(311);
 		await deleteBlobAndWait(blob);
 	});
+	it('frees the slot of a reclaimed file when a refused hold overlaps the end of its claim', async () => {
+		const fs = require('node:fs');
+		const { unlink } = fs;
+		const blob = await createBlob(randomBytes(20000));
+		await BlobTest.put({ id: 314, blob });
+		await BlobTest.delete(314);
+		const { table, slot } = getBlobHoldStateForTesting(BlobTest.primaryStore.rootStore, getFileId(blob));
+		let claimed;
+		fs.unlink = (path, callback) =>
+			unlink(path, (error) => {
+				claimed = Atomics.add(table, slot, 1) < 0;
+				callback(error);
+				Atomics.sub(table, slot, 1);
+			});
+		try {
+			await deleteBlobAndWait(blob);
+		} finally {
+			fs.unlink = unlink;
+		}
+		assert.equal(claimed, true, 'premise: the hold met the claim');
+		assert.equal(Atomics.load(table, slot), 0);
+	});
 	it('a reference to another file in the same hold slot does not cancel a queued reclamation (#5309)', async () => {
 		setDeletionDelay(0);
 		const store = BlobTest.primaryStore.rootStore;
@@ -1081,32 +1103,35 @@ describe('Blob test', () => {
 		const original = createBlob(Buffer.alloc(20000, 11));
 		const failedReplacement = createBlob(Buffer.alloc(20000, 22));
 		const committedReplacement = createBlob(Buffer.alloc(20000, 55));
-		const discarded = createBlob(Buffer.alloc(20000, 33));
 		const sentinel = createBlob(Buffer.alloc(20000, 44));
 		try {
 			await BlobTest.put({ id: 722, blob: original });
 			const originalPath = getFilePathForBlob((await BlobTest.get(722)).blob);
 			assert.ok(originalPath && existsSync(originalPath));
-			await decodeFromDatabase(() => saveBlob(discarded).saving, store.rootStore);
 			await decodeFromDatabase(() => saveBlob(sentinel).saving, store.rootStore);
-			await deleteBlobAndWait(discarded);
 
 			let failedDbTxn;
 			const failedContext = {};
 			await assert.rejects(
 				transaction(failedContext, async (txn) => {
 					await BlobTest.put({ id: 722, blob: failedReplacement }, failedContext);
-					await BlobTest.put({ id: 723, blob: discarded }, failedContext);
 					let current = txn;
 					while (current && current.db?.path !== store.path) current = current.next;
 					failedDbTxn = current;
 					assert.ok(failedDbTxn, 'expected database transaction for BlobTest');
 					failedDbTxn.hasExclusiveWrites = true;
+					failedDbTxn.addWrite({
+						key: null,
+						store,
+						commit() {
+							throw new Error('a later write failed');
+						},
+					});
 				}),
-				/Blob was discarded/
+				/a later write failed/
 			);
 
-			// Drains the reclamation queue so any erroneously scheduled unlink lands before we read c1.
+			// Drains the reclamation queue so any erroneously scheduled unlink lands before the row is read.
 			await deleteBlobAndWait(sentinel);
 			assert.ok(existsSync(originalPath), 'original blob file must survive aborted childTransaction');
 			const afterAbort = await BlobTest.get(722);
