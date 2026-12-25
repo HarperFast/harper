@@ -1,7 +1,6 @@
 /**
- * A quoted date or zoneless datetime as the only bound of a range on an untyped indexed column selects the rows on its
- * side of that time, in SELECT, UPDATE and DELETE. `create_table` without attributes declares `__createdtime__` and
- * `__updatedtime__` that way, and every column an insert adds.
+ * `create_table` without attributes declares `__createdtime__` and `__updatedtime__` untyped and indexed, as is every
+ * column an insert adds.
  */
 
 import { suite, test, before, beforeEach, after } from 'node:test';
