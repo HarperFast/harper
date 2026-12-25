@@ -1623,6 +1623,7 @@ export function searchByIndex(
 			: index.getRange(rangeOptions).map(
 					filter
 						? function ({ key, value }) {
+<<<<<<< HEAD
 								let recordMatcher: any;
 								if (typeof key === 'string' && key.length > MAX_SEARCH_KEY_LENGTH) {
 									// if it is an overflow string, need to get the actual value from the database
@@ -1640,6 +1641,11 @@ export function searchByIndex(
 										}
 									})
 								);
+=======
+								if (this.isSync) return admitKey(key, value);
+								const pause = (budget ??= new EventLoopBudget()).pause();
+								return pause ? pause.then(() => admitKey(key, value)) : admitKey(key, value);
+>>>>>>> d6ab8da75 (Admit an over-long index key by the element it stands for)
 							}
 						: ({ value }) => value
 				);
@@ -1674,6 +1680,13 @@ export function searchByIndex(
 					})
 				);
 			});
+	}
+	function admitKey(key, primaryKey) {
+		if (typeof key !== 'string' || key.length <= MAX_SEARCH_KEY_LENGTH)
+			return filter({ [attribute_name]: key }) ? primaryKey : SKIP;
+		// the key holds only the start of the value, and no other element of a list may answer for it
+		const stored = Table.primaryStore.getSync(primaryKey, { transaction })?.[attribute_name];
+		return overflowedValue(stored, key, attribute_name, filter) === undefined ? SKIP : primaryKey;
 	}
 	function recordRead(entry) {
 		if ((Table.databaseName !== 'system' || Table.name === 'hdb_analytics') && entry?.value) {
