@@ -39,7 +39,8 @@ suite(`SQL date-only bounds on untyped columns [storage=${ENGINE}]`, (ctx: Conte
 		return response.body;
 	};
 	const sql = (statement: string) => operation({ operation: 'sql', sql: statement });
-	const ids = (rows: { id: number }[]) => rows.map(({ id }) => id).sort((a, b) => a - b);
+	const sorted = (hashes: number[]) => hashes.sort((a, b) => a - b);
+	const ids = (rows: { id: number }[]) => sorted(rows.map(({ id }) => id));
 	const select = async (where: string) => ids(await sql(`SELECT id FROM data.events WHERE ${where}`));
 	const stored = async () =>
 		ids(
@@ -59,6 +60,7 @@ suite(`SQL date-only bounds on untyped columns [storage=${ENGINE}]`, (ctx: Conte
 		await operation({ operation: 'create_table', schema: 'data', table: 'events', hash_attribute: 'id' });
 	});
 	beforeEach(async () => {
+		await sql('DELETE FROM data.events WHERE id > 0');
 		await operation({
 			operation: 'upsert',
 			schema: 'data',
@@ -87,7 +89,7 @@ suite(`SQL date-only bounds on untyped columns [storage=${ENGINE}]`, (ctx: Conte
 				test(`SELECT and DELETE WHERE ${column} ${predicate}`, async () => {
 					deepStrictEqual(await select(`${column} ${predicate}`), expected);
 					const { deleted_hashes } = await sql(`DELETE FROM data.events WHERE ${column} ${predicate}`);
-					deepStrictEqual(deleted_hashes.sort(), expected);
+					deepStrictEqual(sorted(deleted_hashes), expected);
 					deepStrictEqual(
 						await stored(),
 						ALL.filter((id) => !expected.includes(id))
@@ -106,10 +108,10 @@ suite(`SQL date-only bounds on untyped columns [storage=${ENGINE}]`, (ctx: Conte
 			test(`SELECT, UPDATE and DELETE WHERE at ${predicate}`, async () => {
 				deepStrictEqual(await select(`at ${predicate}`), expected);
 				const { update_hashes } = await sql(`UPDATE data.events SET mark = 'hit' WHERE at ${predicate}`);
-				deepStrictEqual(update_hashes.sort(), expected);
+				deepStrictEqual(sorted(update_hashes), expected);
 				deepStrictEqual(await select(`mark = 'hit'`), expected);
 				const { deleted_hashes } = await sql(`DELETE FROM data.events WHERE at ${predicate}`);
-				deepStrictEqual(deleted_hashes.sort(), expected);
+				deepStrictEqual(sorted(deleted_hashes), expected);
 				deepStrictEqual(
 					await stored(),
 					ALL.filter((id) => !expected.includes(id))
@@ -122,7 +124,7 @@ suite(`SQL date-only bounds on untyped columns [storage=${ENGINE}]`, (ctx: Conte
 		const { deleted_hashes } = await sql(
 			`DELETE FROM data.events WHERE mark = 'seed' AND (at < '2025-01-01' OR LENGTH(mark) > 9)`
 		);
-		deepStrictEqual(deleted_hashes.sort(), [1, 2, 6, 8]);
+		deepStrictEqual(sorted(deleted_hashes), [1, 2, 6, 8]);
 	});
 
 	test('a column of date strings keeps its text order', async () => {
@@ -147,6 +149,6 @@ suite(`SQL date-only bounds on untyped columns [storage=${ENGINE}]`, (ctx: Conte
 		deepStrictEqual(await select(`score BETWEEN 0 AND '20'`), [202, 205]);
 		deepStrictEqual(await select(`score >= 0 AND score <= '20'`), [202, 205]);
 		const { deleted_hashes } = await sql(`DELETE FROM data.events WHERE score BETWEEN 0 AND '20'`);
-		deepStrictEqual(deleted_hashes.sort(), [202, 205]);
+		deepStrictEqual(sorted(deleted_hashes), [202, 205]);
 	});
 });

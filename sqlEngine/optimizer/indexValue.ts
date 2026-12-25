@@ -16,6 +16,8 @@ type Bound = [value: unknown, comparator: RangeComparator];
 export interface Seek {
 	comparator: string;
 	value: unknown;
+	/** `STRING_CHECK` */
+	check?: (text: string) => boolean;
 }
 
 /** No index condition selects the residual's rows: the conjunct stays a residual. */
@@ -145,9 +147,10 @@ export function isAmbiguousKey(text: string, n: number): boolean {
 /**
  * A range with a quoted bound on an untyped attribute. The residual reads each stored kind its own way: a boolean
  * by 0 or 1, a number by number, a string as text against a quoted bound; so each kind gets its own seek. A string
- * against an unquoted bound is read as the index orders it (after every number), not by its number, so
- * `whereToConditions` rechecks it below a quoted one. ISO date text bounds numbers and Dates by its epoch, and
- * selects none of them when it names no real time.
+ * against an unquoted bound is read as the index orders it (after every number), unless a quoted one closes the range:
+ * then its seek starts at the first string, so each string is also read by its number (`'-5'` in
+ * `v BETWEEN 0 AND '20'`). ISO date text bounds numbers and Dates by its epoch, and selects none of them when it names
+ * no real time.
  */
 function readMixedRange(bounds: Bound[]): BoundReading {
 	if (bounds.some(([value]) => typeof value === 'string' && isAmbiguousKey(value, stringToNumber(value))))
@@ -159,6 +162,7 @@ function readMixedRange(bounds: Bound[]): BoundReading {
 	let textLow: End = { value: '', inclusive: true };
 	let textHigh: End | undefined;
 	let texts = true;
+	let check: Seek['check'];
 	for (const [value, comparator] of bounds) {
 		const lower = comparator === 'gt' || comparator === 'ge';
 		const inclusive = comparator === 'ge' || comparator === 'le';
@@ -171,13 +175,20 @@ function readMixedRange(bounds: Bound[]): BoundReading {
 		if (typeof value === 'string') {
 			if (lower) textLow = tighter(textLow, { value, inclusive }, 1);
 			else textHigh = textHigh ? tighter(textHigh, { value, inclusive }, -1) : { value, inclusive };
-		} else if (!lower) texts = false; // every string sorts after a number
+		} else if (!lower)
+			texts = false; // every string sorts after a number
+		else check = aboveNumber(value, comparator);
 	}
 	if (numbers && isInterval(numberLow, numberHigh)) seeks.push(interval(numberLow, numberHigh));
 	if (texts && !textHigh) seeks.push({ comparator: textLow.inclusive ? 'ge' : 'gt', value: textLow.value });
-	else if (texts && isInterval(textLow, textHigh)) seeks.push(interval(textLow, textHigh));
+	else if (texts && isInterval(textLow, textHigh)) seeks.push({ ...interval(textLow, textHigh), check });
 	// no key sorts between false and true
 	return seeks.length > 0 ? seeks : [{ comparator: 'gtlt', value: [false, true] }];
+}
+
+/** Whether a stored string is above an unquoted lower bound, by its number when it has one. */
+export function aboveNumber(bound: unknown, comparator: Comparator): (text: string) => boolean {
+	return (text) => holds(compareValues(text, bound), comparator as RangeComparator);
 }
 
 // the end that admits fewer values: for a lower end (`direction` 1) the greater one

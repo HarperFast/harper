@@ -344,7 +344,6 @@ describe('SQL v2 reads a pushed literal as SQL, not as URL text', function () {
 		const all = VALUES.map((_value, index) => index + 1);
 		const dated = async (where, engine) =>
 			ids(await sql(`SELECT id FROM test.SqlPushdownLiteralDates WHERE ${where}`, engine));
-		// as the only condition, beside another, in an OR the index answers, and read by the row filter
 		const everyWay = async (predicate, expected) => {
 			for (const engine of ['new', 'auto'])
 				for (const where of [
@@ -482,6 +481,7 @@ describe('SQL v2 reads a pushed literal as SQL, not as URL text', function () {
 					{ name: 'grp', indexed: true },
 					{ name: 'v' },
 					{ name: 'vi', indexed: true },
+					{ name: 'w', indexed: true },
 				],
 			});
 			for (const [index, value] of VALUES.entries())
@@ -504,7 +504,6 @@ describe('SQL v2 reads a pushed literal as SQL, not as URL text', function () {
 				for (const engine of ['new', 'auto']) {
 					assert.deepStrictEqual(await mixed(range('vi'), engine), expected, engine);
 					assert.deepStrictEqual(await mixed(`grp = 'g' AND ${range('vi')}`, engine), expected, engine);
-					// beside a leg that selects a string the range leaves out
 					assert.deepStrictEqual(
 						await mixed(`((${range('vi')}) OR id = 6)`, engine),
 						[...new Set([...expected, 6])].sort((a, b) => a - b),
@@ -532,9 +531,48 @@ describe('SQL v2 reads a pushed literal as SQL, not as URL text', function () {
 			assert.deepStrictEqual(await mixed('id > 0'), [1, 5, 6, 7, 9, 11, 13]);
 		});
 
-		it('still matches a list by its elements', async () => {
-			await tables.Mixed.put({ id: 20, grp: 'list', vi: [10] });
-			assert.deepStrictEqual(await mixed(`grp = 'list' AND vi BETWEEN 2 AND '20'`), [20]);
+		it('checks a list element by element', async () => {
+			for (const [id, vi] of [
+				[20, [10]],
+				[21, ['-5']],
+				[22, ['-5', 10]],
+				[23, ['-5', '15']],
+			])
+				await tables.Mixed.put({ id, grp: 'list', vi });
+			for (const where of [`grp = 'list' AND vi BETWEEN 2 AND '20'`, `vi BETWEEN 2 AND '20' AND id >= 20`])
+				assert.deepStrictEqual([...new Set(await mixed(where))], [20, 22, 23], where);
+		});
+
+		it('is exact in each branch of an OR whose other branch the index reads its own way', async () => {
+			const created = Date.parse('2026-01-01T00:00:00Z');
+			for (const [id, w] of [
+				[30, 123],
+				[31, '123'],
+				[32, true],
+				[33, created],
+				[34, 5],
+			])
+				await tables.Mixed.put({ id, grp: 'or', vi: '-5', w });
+			for (const [branch, expected] of [
+				[`w = '123'`, [31]],
+				[`w = 'true'`, [32]],
+				[`w > '2025-01-01T00:00:00Z'`, [33]],
+				[`w < '2025-01-01T00:00:00Z'`, [30, 31, 32, 34]],
+			])
+				for (const where of [
+					`(vi BETWEEN 0 AND '20' OR ${branch})`,
+					`((vi >= 0 AND vi <= '20') OR ${branch})`,
+					`(${branch} OR vi BETWEEN 0 AND '20')`,
+				])
+					for (const engine of ['new', 'auto'])
+						assert.deepStrictEqual(await mixed(`${where} AND id >= 30`, engine), expected, `${engine} ${where}`);
+			await sql(`DELETE FROM test.SqlPushdownLiteralMixed WHERE (vi BETWEEN 0 AND '20' OR w = '123') AND id >= 30`);
+			assert.deepStrictEqual(await mixed('id >= 30'), [30, 32, 33, 34]);
+		});
+
+		it('holds when the quoted bound stands in an OR of its own', async () => {
+			for (const ceiling of [`(vi <= '20' OR vi <= '30')`, `(vi <= '20' OR id = 99)`])
+				assert.deepStrictEqual(await mixed(`vi >= 0 AND ${ceiling} AND grp = 'or'`), [], ceiling);
 		});
 	});
 

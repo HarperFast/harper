@@ -19,11 +19,16 @@
 import type { ExprNode, RangeOp } from '../parser/ast.ts';
 import { tokenizeLike } from '../expressions/like.ts';
 <<<<<<< HEAD
+<<<<<<< HEAD
 =======
 import { SCALAR_TYPES, WHOLE_NULL } from '../../resources/search.ts';
+=======
+import { SCALAR_TYPES, STRING_CHECK, WHOLE_NULL } from '../../resources/search.ts';
+>>>>>>> 634b56163 (Check a mixed range's strings on the index seek, and close mixed date ranges)
 import { dateTextEpoch, stringToNumber } from '../expressions/values.ts';
 import { ISO_DATE } from '../../utility/common_utils.ts';
 import {
+	aboveNumber,
 	isAmbiguousKey,
 	readBound,
 	readRange,
@@ -40,6 +45,12 @@ export interface DirectCondition {
 	value?: unknown;
 	comparator?: string;
 	negated?: boolean;
+<<<<<<< HEAD
+=======
+	descending?: boolean;
+	[WHOLE_NULL]?: boolean;
+	[STRING_CHECK]?: (text: string) => boolean;
+>>>>>>> 634b56163 (Check a mixed range's strings on the index seek, and close mixed date ranges)
 }
 
 export interface CompoundCondition {
@@ -90,8 +101,9 @@ export function whereToConditions(predicate: ExprNode | undefined, attributes?: 
 	if (!predicate) {
 		return { conditions: [], operator: 'and' };
 	}
-	const conjuncts = flattenAnd(predicate);
+	const conjuncts = fuseQuotedRanges(flattenAnd(predicate), attributes);
 	const conditions: ConditionNode[] = [];
+<<<<<<< HEAD
 <<<<<<< HEAD
 	const residuals: ExprNode[] = [];
 	for (const e of conjuncts) {
@@ -100,6 +112,11 @@ export function whereToConditions(predicate: ExprNode | undefined, attributes?: 
 	const residuals: ExprNode[] = unquotedFloors(conjuncts, attributes);
 	for (const e of fuseQuotedRanges(conjuncts, attributes)) {
 		const cond = convertLeaf(e, attributes);
+=======
+	const residuals: ExprNode[] = [];
+	for (const e of conjuncts) {
+		const cond = convertLeaf(e, attributes, predicate);
+>>>>>>> 634b56163 (Check a mixed range's strings on the index seek, and close mixed date ranges)
 		if (cond && attributes) markWholeNull(cond, attributes);
 >>>>>>> 5078fb01a (Compare a date-only SQL bound with stored timestamps by time on untyped columns)
 		// Only push a conjunct into the Resource API condition tree when every
@@ -112,8 +129,6 @@ export function whereToConditions(predicate: ExprNode | undefined, attributes?: 
 		// representable condition.
 		if (cond && (attributes === undefined || conditionIsPushable(cond, attributes))) {
 			conditions.push(cond);
-			const floors = floorsInOr(e, attributes);
-			if (floors.length > 0) residuals.push({ kind: 'logical', op: 'or', args: [allOf(floors), e] });
 			continue;
 		}
 		// A `!=`/NOT IN conjunct whose only unpushable leg is its not-null guard
@@ -130,41 +145,48 @@ export function whereToConditions(predicate: ExprNode | undefined, attributes?: 
 		residuals.push(e);
 	}
 	const result: ConvertResult = { conditions: fuseRangeBounds(conditions, attributes), operator: 'and' };
-	if (residuals.length > 0) result.residual = readDateBounds(allOf(residuals), attributes);
+	if (residuals.length > 0) {
+		const residual: ExprNode = residuals.length === 1 ? residuals[0] : { kind: 'logical', op: 'and', args: residuals };
+		const columns = new Set<string>();
+		if (attributes) collectTimedColumns(predicate, attributes, columns);
+		result.residual = columns.size > 0 ? readDateBounds(residual, columns) : residual;
+	}
 	return result;
 }
 
-function allOf(args: ExprNode[]): ExprNode {
-	return args.length === 1 ? args[0] : { kind: 'logical', op: 'and', args };
-}
-
 /**
- * The range bounds of `expr` that are date text on an untyped column, read by time as `readMixedRange` reads them. A
- * full ISO date keeps the text order here, where only an index reads it by time.
+ * The untyped columns whose date text bounds the row filter reads by time, as `readMixedRange` does: those `expr` gives
+ * a date without a time or a zone, or a date that does not exist. A full ISO date alone keeps the text order, which
+ * puts every number below it; beside such a bound it is read by time too, or the range would be open on its side.
  */
-function readDateBounds(expr: ExprNode, attributes: IndexedAttribute[] | undefined): ExprNode {
-	if (attributes === undefined) return expr;
+function collectTimedColumns(expr: ExprNode, attributes: IndexedAttribute[], columns: Set<string>): void {
 	if (expr.kind === 'logical') {
-		const args = expr.args.map((arg) => readDateBounds(arg, attributes));
-		return args.some((arg, index) => arg !== expr.args[index]) ? { ...expr, args } : expr;
+		for (const arg of expr.args) collectTimedColumns(arg, attributes, columns);
+		return;
 	}
-	if (expr.kind === 'binop') return dateBound(expr, attributes) ?? expr;
-	if (expr.kind !== 'between') return expr;
-	const ends = splitBetween(expr);
-	const bounds = ends.map((end) => dateBound(end, attributes));
-	if (bounds.every((bound) => bound === undefined)) return expr;
-	const range = allOf(bounds.map((bound, index) => bound ?? ends[index]));
-	return expr.negated ? { kind: 'logical', op: 'not', args: [range] } : range;
+	for (const end of expr.kind === 'between' ? splitBetween(expr) : [expr]) {
+		const range = rangeLeaf(end);
+		if (typeof range?.value !== 'string' || columns.has(range.column)) continue;
+		const epoch = dateTextEpoch(range.value);
+		if (epoch === undefined || (epoch === epoch && ISO_DATE.test(range.value))) continue;
+		if (isUntyped(findAttribute(range.column, attributes))) columns.add(range.column);
+	}
 }
 
-function dateBound(expr: ExprNode, attributes: IndexedAttribute[]): ExprNode | undefined {
+function readDateBounds(expr: ExprNode, columns: Set<string>): ExprNode {
+	if (expr.kind === 'logical') return { ...expr, args: expr.args.map((arg) => readDateBounds(arg, columns)) };
+	if (expr.kind === 'between') {
+		const args = splitBetween(expr);
+		if (!args.some((end) => columns.has(rangeLeaf(end)?.column as string))) return expr;
+		const range: ExprNode = { kind: 'logical', op: 'and', args: args.map((end) => readDateBounds(end, columns)) };
+		return expr.negated ? { kind: 'logical', op: 'not', args: [range] } : range;
+	}
 	const range = rangeLeaf(expr);
-	if (!range || typeof range.value !== 'string' || ISO_DATE.test(range.value)) return undefined;
-	if (!isUntyped(findAttribute(range.column, attributes))) return undefined;
-	const epoch = dateTextEpoch(range.value);
-	if (epoch === undefined) return undefined;
-	const { op, value: text } = range;
-	return { kind: 'dateBound', expr: { kind: 'column', name: range.column }, op, text, epoch };
+	const text = range?.value;
+	if (typeof text !== 'string' || !columns.has(range!.column)) return expr;
+	const epoch = dateTextEpoch(text);
+	if (epoch === undefined) return expr;
+	return { kind: 'dateBound', expr: { kind: 'column', name: range!.column }, op: range!.op, text, epoch };
 }
 
 function splitBetween(expr: Extract<ExprNode, { kind: 'between' }>): ExprNode[] {
@@ -174,30 +196,11 @@ function splitBetween(expr: Extract<ExprNode, { kind: 'between' }>): ExprNode[] 
 	];
 }
 
-/**
- * The unquoted lower bounds of untyped columns that `conjuncts` also bound above by a quoted value, for their stored
- * strings: the index holds every string after every number, so for `v BETWEEN 0 AND '20'` it also selects `'-5'`.
- */
-function unquotedFloors(conjuncts: ExprNode[], attributes: IndexedAttribute[] | undefined): ExprNode[] {
-	const floors: RangeLeaf[] = [];
-	const ceilings = new Set<string>();
-	for (const e of conjuncts.flatMap((e) => (e.kind === 'between' && !e.negated ? splitBetween(e) : e))) {
-		const range = untypedIndexedRange(e, attributes);
-		if (!range) continue;
-		const quoted = typeof range.value === 'string';
-		if (quoted && UPPER_COMPARATORS[range.comparator]) ceilings.add(range.column);
-		else if (!quoted && LOWER_COMPARATORS[range.comparator]) floors.push(range);
-	}
-	return floors
-		.filter(({ column }) => ceilings.has(column))
-		.map(({ column, op, value }) => ({ kind: 'stringBound', expr: { kind: 'column', name: column }, op, value }));
-}
-
-function floorsInOr(expr: ExprNode, attributes: IndexedAttribute[] | undefined): ExprNode[] {
-	if (expr.kind !== 'logical' || expr.op === 'not') return [];
-	const nested = expr.args.flatMap((arg) => floorsInOr(arg, attributes));
-	if (expr.op === 'and') return nested;
-	return [...nested, ...expr.args.flatMap((arg) => unquotedFloors(flattenAnd(arg), attributes))];
+/** Whether `expr` bounds `column` above by a quoted value anywhere. */
+function hasQuotedCeiling(expr: ExprNode, column: string): boolean {
+	if (expr.kind === 'logical') return expr.args.some((arg) => hasQuotedCeiling(arg, column));
+	const range = rangeLeaf(expr.kind === 'between' ? splitBetween(expr)[1] : expr);
+	return range?.column === column && typeof range.value === 'string' && UPPER_COMPARATORS[range.comparator] != null;
 }
 
 /**
@@ -359,10 +362,10 @@ const RANGE_OPS = { lt: '<', le: '<=', gt: '>', ge: '>=' } as const;
 function rangeLeaf(e: ExprNode): RangeLeaf | undefined {
 	if (e.kind !== 'binop') return undefined;
 	const base = BINARY_TO_COMPARATOR[e.op];
-	const colLit = base && pickColumnAndLiteral(e.left, e.right);
+	if (!base || base === 'equals' || base === 'ne') return undefined;
+	const colLit = pickColumnAndLiteral(e.left, e.right);
 	if (!colLit || colLit.value == null) return undefined;
-	const comparator = colLit.reversed ? (REVERSED_COMPARATOR[base] ?? base) : base;
-	if (comparator === 'equals' || comparator === 'ne') return undefined;
+	const comparator = (colLit.reversed ? REVERSED_COMPARATOR[base] : base) as RangeLeaf['comparator'];
 	return { column: colLit.column, value: colLit.value, comparator, op: RANGE_OPS[comparator] };
 }
 
@@ -489,7 +492,126 @@ function fuseRangeBounds(conditions: ConditionNode[], attributes?: IndexedAttrib
 	return fused;
 }
 
+<<<<<<< HEAD
 function leafToCondition(expr: ExprNode, attributes: IndexedAttribute[] | undefined): ConditionNode | undefined {
+=======
+function markWholeNull(condition: ConditionNode, attributes: IndexedAttribute[]): void {
+	if ('conditions' in condition) {
+		for (const child of condition.conditions) markWholeNull(child, attributes);
+	} else if (condition.comparator === 'ne') {
+		const attribute = attributes.find((x) => x.name === condition.attribute);
+		// a list is typed 'array'; search compares a primary key as one value
+		if (attribute && !attribute.isPrimaryKey && !SCALAR_TYPES.has(attribute.type as string))
+			condition[WHOLE_NULL] = true;
+	}
+}
+
+// the indexed attribute whose withheld bound (sqlEngine/DESIGN.md) would have let an index drive a scan
+export function findWithheldBound(
+	predicate: ExprNode | undefined,
+	attributes: IndexedAttribute[] | undefined
+): string | undefined {
+	return findBound(predicate, attributes, WITHHELD, false);
+}
+
+// an indexed attribute compared with a bound neither its index nor the residual reads (a Date against text)
+export function findRefusedBound(
+	predicate: ExprNode | undefined,
+	attributes: IndexedAttribute[] | undefined
+): string | undefined {
+	return findBound(predicate, attributes, REFUSED, true);
+}
+
+function findBound(
+	predicate: ExprNode | undefined,
+	attributes: IndexedAttribute[] | undefined,
+	outcome: typeof WITHHELD | typeof REFUSED,
+	underNot: boolean
+): string | undefined {
+	if (!predicate) return undefined;
+	if (predicate.kind === 'logical') {
+		if (predicate.op === 'not' && !underNot) return undefined;
+		for (const arg of predicate.args) {
+			const found = findBound(arg, attributes, outcome, underNot);
+			if (found !== undefined) return found;
+		}
+		return undefined;
+	}
+	const bound = boundOutcome(predicate, attributes);
+	return bound?.outcome === outcome && findAttribute(bound.name, attributes)?.indexed ? bound.name : undefined;
+}
+
+// a leaf with a literal bound `readBound` withholds or refuses
+function boundOutcome(
+	expr: ExprNode,
+	attributes: IndexedAttribute[] | undefined
+): { name: string; outcome: typeof WITHHELD | typeof REFUSED } | undefined {
+	let name: string;
+	let bounds: [unknown, Comparator][];
+	if (expr.kind === 'binop') {
+		const comparator = BINARY_TO_COMPARATOR[expr.op];
+		const colLit = comparator && pickColumnAndLiteral(expr.left, expr.right);
+		if (!colLit) return undefined;
+		name = colLit.column;
+		bounds = [[colLit.value, colLit.reversed ? (REVERSED_COMPARATOR[comparator] ?? comparator) : comparator]];
+	} else if (expr.kind === 'in') {
+		if (expr.expr.kind !== 'column' || !Array.isArray(expr.list)) return undefined;
+		name = expr.expr.name;
+		bounds = [];
+		const comparator = expr.negated ? 'ne' : 'equals';
+		const attribute = findAttribute(name, attributes);
+		for (const item of expr.list) {
+			if (item.kind !== 'literal') return undefined;
+			if (item.value == null && typeOfAttribute(name, attributes) === 'BigInt') return { name, outcome: WITHHELD };
+			const variants = item.value == null ? [item.value] : inVariants(item.value, attribute);
+			if (variants === WITHHELD) return { name, outcome: WITHHELD };
+			for (const variant of variants) bounds.push([variant, comparator]);
+		}
+	} else if (expr.kind === 'between') {
+		if (expr.expr.kind !== 'column' || expr.low.kind !== 'literal' || expr.high.kind !== 'literal') return undefined;
+		if (expr.low.value == null || expr.high.value == null) return undefined;
+		const reading = readRange(
+			[
+				[expr.low.value, 'ge'],
+				[expr.high.value, 'le'],
+			],
+			findAttribute(expr.expr.name, attributes)
+		);
+		return reading === WITHHELD || reading === REFUSED ? { name: expr.expr.name, outcome: reading } : undefined;
+	} else return undefined;
+	const attribute = findAttribute(name, attributes);
+	for (const [value, comparator] of bounds) {
+		const reading = readBound(value, attribute, comparator);
+		if (reading === WITHHELD || reading === REFUSED) return { name, outcome: reading };
+	}
+	return undefined;
+}
+
+function findAttribute(name: string, attributes: IndexedAttribute[] | undefined): IndexedAttribute | undefined {
+	return attributes?.find((attribute) => attribute.name === name);
+}
+
+function seeksOf(reading: BoundReading): Seek[] | undefined {
+	return reading === WITHHELD || reading === REFUSED ? undefined : reading;
+}
+
+function splitRange(attribute: string, seeks: Seek[]): ConditionNode {
+	const leaves = seekLeaves(attribute, seeks);
+	return leaves.length === 1 ? leaves[0] : { conditions: leaves, operator: 'or', [SPLIT_RANGE]: true };
+}
+
+function seekLeaves(attribute: string, seeks: Seek[]): DirectCondition[] {
+	return seeks.map(({ comparator, value, check }) =>
+		check ? { attribute, comparator, value, [STRING_CHECK]: check } : { attribute, comparator, value }
+	);
+}
+
+function convertLeaf(
+	expr: ExprNode,
+	attributes: IndexedAttribute[] | undefined,
+	predicate: ExprNode
+): ConditionNode | undefined {
+>>>>>>> 634b56163 (Check a mixed range's strings on the index seek, and close mixed date ranges)
 	switch (expr.kind) {
 		case 'binop': {
 			const baseComparator = BINARY_TO_COMPARATOR[expr.op];
@@ -515,7 +637,16 @@ function leafToCondition(expr: ExprNode, attributes: IndexedAttribute[] | undefi
 				const branches = equalityBranches(attribute, colLit.value, 'equals');
 				if (branches.length > 1) return { conditions: branches, operator: 'or' };
 			}
+<<<<<<< HEAD
 			return { attribute, comparator, value: colLit.value };
+=======
+			// the index orders every string after the number, so beside a quoted upper bound it would select '-5' for 0
+			if (typeof colLit.value !== 'string' && LOWER_COMPARATORS[comparator]) {
+				const range = untypedIndexedRange(expr, attributes);
+				if (range && hasQuotedCeiling(predicate, attribute)) seeks[0].check = aboveNumber(colLit.value, comparator);
+			}
+			return splitRange(attribute, seeks);
+>>>>>>> 634b56163 (Check a mixed range's strings on the index seek, and close mixed date ranges)
 		}
 		case 'in': {
 			if (expr.expr.kind !== 'column') return undefined;
@@ -598,7 +729,11 @@ function leafToCondition(expr: ExprNode, attributes: IndexedAttribute[] | undefi
 			if (expr.op !== 'or' && expr.op !== 'and') return undefined;
 			const sub: ConditionNode[] = [];
 			for (const a of expr.args) {
+<<<<<<< HEAD
 				const c = leafToCondition(a, attributes);
+=======
+				const c = convertLeaf(a, attributes, predicate);
+>>>>>>> 634b56163 (Check a mixed range's strings on the index seek, and close mixed date ranges)
 				if (!c) return undefined;
 				sub.push(c);
 			}

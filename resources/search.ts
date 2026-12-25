@@ -1389,6 +1389,7 @@ export function searchByIndex(
 		filter = filter ?? filterByType(searchCondition, Table, null, filtered, isPrimaryKey);
 	}
 	if (stringPrefix && index && !needFullScan) end = getStringPrefixUpperBound(start);
+	if (searchCondition[STRING_CHECK]) filter ??= filterByType(searchCondition, Table, null, filtered, isPrimaryKey);
 	if (reverse) {
 		let newEnd = start;
 		start = end;
@@ -2583,6 +2584,11 @@ export function filterByType(searchCondition, Table, context, filtered, isPrimar
 		allowObjectMatching?: boolean
 	) {
 		let thresholdRemainingMisses: number;
+		const stringCheck = searchCondition[STRING_CHECK];
+		if (stringCheck) {
+			const compares = filter;
+			filter = (value) => compares(value) && (typeof value !== 'string' || stringCheck(value));
+		}
 		allowObjectMatching ||= isPrimaryKey;
 		canUseIndex =
 			canUseIndex && // is it a comparator that makes sense to use index
@@ -2841,6 +2847,43 @@ function relationshipScanRuns(table, path: any[], offset: number, comparator, va
 	return group.operator === 'or' ? group.conditions.every(drives) : group.conditions.some(drives);
 }
 
+<<<<<<< HEAD
+=======
+// SQL's reading of `ne`: an array or object is a value, so it is not NULL, and an empty array equals no value
+export const WHOLE_NULL = Symbol('wholeNull');
+
+// a test the strings a SQL range selects also have to pass, where key order alone selects too many
+export const STRING_CHECK = Symbol('stringCheck');
+
+// a condition value SQL already read as a typed literal, which `_prepareQueryConditions` must not re-read as URL text
+export const SQL_VALUE = Symbol('sqlValue');
+
+// declared types `validate` holds to one value on validated writes: `ID` admits an array of strings
+export const SCALAR_TYPES = new Set(['String', 'Int', 'Long', 'Float', 'Boolean', 'Date', 'BigInt']);
+
+function isObjectValue(value): boolean {
+	return (
+		typeof value === 'object' &&
+		value !== null &&
+		!Array.isArray(value) &&
+		!(value instanceof Date) &&
+		!ArrayBuffer.isView(value)
+	);
+}
+
+/**
+ * Whether the `ne null` range of a secondary index is the condition's answer, each record once. An object or an empty
+ * array has no entry, and an array outside a declared list has one per element, which only a list's range collapses.
+ */
+function nullRangeAnswers(table, attributeName, condition): boolean {
+	return !condition[WHOLE_NULL] && holdsIndexedValues(table, attributeName);
+}
+function holdsIndexedValues(table, attributeName): boolean {
+	const attribute = findAttribute(table.attributes, attributeName);
+	return SCALAR_TYPES.has(attribute?.elements ? attribute.elements.type : attribute?.type);
+}
+
+>>>>>>> 634b56163 (Check a mixed range's strings on the index seek, and close mixed date ranges)
 /**
  * Conditions searchByIndex answers from the primary store even on an indexed attribute: their record predicate
  * admits values no secondary-index range reaches, a null below its open start or an omitted one with no entry.
