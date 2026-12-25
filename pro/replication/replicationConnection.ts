@@ -718,8 +718,14 @@ export function holdFailedFrame(
 	error?: unknown,
 	requiresCompleteHistory = false
 ): boolean {
-	// Placement can recover without changing the frame; skipping it would permanently lose a valid write.
-	if (requiresCompleteHistory || error instanceof ResidencyPlacementError || error instanceof DatabaseShardingHeldError)
+	// Placement can recover without changing the frame, and a frame refused over a blob file is delivered again with
+	// the blob's body; skipping either would permanently lose a valid write.
+	if (
+		requiresCompleteHistory ||
+		error instanceof ResidencyPlacementError ||
+		error instanceof DatabaseShardingHeldError ||
+		(error as { code?: string })?.code === 'BLOB_RECLAMATION_BUSY'
+	)
 		return true;
 	const prior = attemptsByPeer.get(peerKey);
 	const attempts = prior && prior.position === position ? prior.attempts + 1 : 1;

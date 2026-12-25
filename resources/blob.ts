@@ -303,8 +303,8 @@ class BlobReclamationBusyError extends Error {
 	statusCode = 503;
 	code = 'BLOB_RECLAMATION_BUSY';
 	retryable = true;
-	constructor() {
-		super('Blob storage is being reclaimed; reload the record before retrying the write');
+	constructor(message = 'Blob storage is being reclaimed; reload the record before retrying the write') {
+		super(message);
 		this.name = 'BlobReclamationBusyError';
 	}
 }
@@ -3788,6 +3788,73 @@ export function captureUnusedBlobs(
 	return captured;
 }
 
+/** Whether a record holds the blob's bytes itself. Such a blob can still have been given a file id. */
+function isStoredInRecord(blob: Blob, storageInfo: StorageInfo): boolean {
+	return (
+		storageInfo.contentBuffer &&
+		(storageInfo.contentBuffer.length < FILE_STORAGE_THRESHOLD || (blob as FileBackedBlob).saveInRecord)
+	);
+}
+
+/**
+ * Whether storing this blob only adds a reference to a file saved earlier. Until a blob's own save has settled and a
+ * record has been encoded with it, the file belongs to the write bringing it, and a failed receive never had one.
+ */
+function referencesSavedFile(storageInfo: StorageInfo): boolean {
+	return !storageInfo.saving || (storageInfo.saved === true && storageInfo.recordId !== undefined);
+}
+
+/**
+ * Hold the files that a commit's writes reference, so that none can be claimed before its encode marks it, and refuse
+ * the commit if one is already gone. Call before the commit queues anything: LMDB keeps what was queued ahead of a
+ * throw. Release the holds once every write is encoded.
+ * @param storedRecord the record that a write is conditioned on
+ * @param mergesStoredBlobs whether a write encodes that record's blobs again
+ */
+export function holdReferencedBlobs<W extends { recordBlobs?: Blob[] }>(
+	writes: W[],
+	storedRecord: (write: W) => any,
+	mergesStoredBlobs: (write: W) => boolean
+): (() => void) | undefined {
+	let holds: Map<string, () => void> | undefined;
+	const releaseHolds = () => {
+		for (const release of holds?.values() ?? []) release();
+	};
+	const hold = (blob: Blob) => {
+		const storageInfo = storageInfoForBlob.get(blob);
+		const fileId = storageInfo?.fileId;
+		if (!fileId || isStoredInRecord(blob, storageInfo) || holds?.has(fileId)) return;
+		const release = holdBlobFile(blob);
+		if (!release) throw new BlobReclamationBusyError();
+		(holds ??= new Map()).set(fileId, release);
+	};
+	try {
+		for (const write of writes) {
+			for (const blob of write.recordBlobs ?? []) {
+				const storageInfo = storageInfoForBlob.get(blob);
+				if (!storageInfo?.fileId || isStoredInRecord(blob, storageInfo)) continue;
+				hold(blob);
+				if (!referencesSavedFile(storageInfo)) continue;
+				if (!storageInfo.fileState?.discarded) {
+					if (statSync(getFilePath(storageInfo), { throwIfNoEntry: false })) continue;
+					// A row whose file never arrived has to stay writable. A replicated row does not need that: its
+					// frame is delivered again, with the body.
+					const acceptedOffer = storageInfo.replicationReceive && !storageInfo.saving;
+					if (!acceptedOffer && collectRetainedFileIds(storedRecord(write))?.has(storageInfo.fileId)) continue;
+				}
+				throw new BlobReclamationBusyError(
+					'A blob in this write was discarded and its file deleted; reload the record or supply the data again before retrying the write'
+				);
+			}
+			if (mergesStoredBlobs(write)) findBlobsInObject(storedRecord(write), hold);
+		}
+	} catch (error) {
+		releaseHolds();
+		throw error;
+	}
+	return holds && releaseHolds;
+}
+
 export function endUnusedBlobCapture(captured: Map<Blob, CapturedBlob> | undefined): void {
 	if (!captured) return;
 	for (const candidate of captured.values()) endCapture(candidate);
@@ -3924,10 +3991,7 @@ addExtension({
 			if (size !== undefined) options.size = blob.size = size;
 		}
 		if (storageInfo) {
-			if (
-				storageInfo.contentBuffer &&
-				(storageInfo.contentBuffer?.length < FILE_STORAGE_THRESHOLD || blob.saveInRecord)
-			) {
+			if (isStoredInRecord(blob, storageInfo)) {
 				options.size = storageInfo.contentBuffer.length;
 				return blobPackr.pack([options, storageInfo.contentBuffer]);
 			}

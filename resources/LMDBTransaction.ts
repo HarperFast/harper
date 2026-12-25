@@ -19,7 +19,14 @@ import {
 	type TransactionWrite,
 	type CommitResolution,
 } from './DatabaseTransaction.ts';
-import { captureUnusedBlobs, cleanupUnusedBlobs, collectRetainedFileIds, endUnusedBlobCapture } from './blob.ts';
+import {
+	captureUnusedBlobs,
+	cleanupUnusedBlobs,
+	collectRetainedFileIds,
+	endUnusedBlobCapture,
+	holdReferencedBlobs,
+} from './blob.ts';
+import { HAS_BLOBS } from './auditStore.ts';
 import {
 	ServerError,
 	DatabaseClosingError,
@@ -29,6 +36,7 @@ import {
 import { getNextMonotonicTime } from '../utility/lmdb/commonUtility.ts';
 import * as harperLogger from '../utility/logging/harper_logger.ts';
 import type { Context } from './ResourceInterface.ts';
+import type { Entry } from './RecordEncoder.ts';
 import { Transaction as RocksTransaction } from '@harperfast/rocksdb-js';
 import type { RootDatabaseKind } from './databases.ts';
 
@@ -311,6 +319,25 @@ export class LMDBTransaction extends DatabaseTransaction {
 				(commitCompletions ??= []).push(completion);
 			}
 		};
+		const doWrites = (loadEntry?: (write: TransactionWrite) => Partial<Entry>) => {
+			const releaseBlobs = this.isReplay
+				? undefined
+				: holdReferencedBlobs(
+						this.writes,
+						(write) => (loadEntry ? loadEntry(write) : write.entry)?.value,
+						(write) => write.fullUpdate === false && Boolean(write.entry?.metadataFlags & HAS_BLOBS)
+					);
+			try {
+				for (const write of this.writes) {
+					if (loadEntry) write.entry = loadEntry(write);
+					doWrite(write);
+				}
+			} finally {
+				releaseBlobs?.();
+			}
+			unusedBlobs = captureUnusedBlobs(this.writes);
+			this.refuseUnconfirmable();
+		};
 		// this uses optimistic locking to submit a transaction, conditioning each write on the expected version
 		const nextCondition = () => {
 			const write = this.writes[writeIndex++];
@@ -332,11 +359,7 @@ export class LMDBTransaction extends DatabaseTransaction {
 					nextCondition();
 				}
 			} else {
-				for (const write of this.writes) {
-					doWrite(write);
-				}
-				unusedBlobs = captureUnusedBlobs(this.writes);
-				this.refuseUnconfirmable();
+				doWrites();
 			}
 		};
 
@@ -373,13 +396,8 @@ export class LMDBTransaction extends DatabaseTransaction {
 				const transactionResolution = runTransaction.call(store, () => {
 					const auditStore = store.rootStore.auditStore;
 					const beforePosition = requiresAbortableCommit ? latestAuditPosition(auditStore) : undefined;
-					for (const write of this.writes) {
-						// we load latest data while in the transaction
-						write.entry = write.store.getEntry(write.key);
-						doWrite(write);
-					}
-					unusedBlobs = captureUnusedBlobs(this.writes);
-					this.refuseUnconfirmable();
+					// we load latest data while in the transaction
+					doWrites((write) => write.store.getEntry(write.key));
 					if (this.confirmationCount) {
 						const afterPosition = latestAuditPosition(auditStore);
 						// This child holds the writer lock: a new audit key belongs to this batch, even

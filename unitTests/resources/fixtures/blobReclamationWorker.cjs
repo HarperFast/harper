@@ -42,6 +42,14 @@ async function handle({ command, table, key, fromKey, fileId, fileIds, deletionD
 		case 'copy':
 			await Records.put({ id: key, blob: (await Records.get(fromKey)).blob });
 			return {};
+		case 'evict': {
+			const entry = Records.primaryStore.getEntry(key);
+			await Records.evict(key, entry.value, entry.version);
+			return {};
+		}
+		case 'delete':
+			await Records.delete(key);
+			return {};
 		// the call a worker's own shutdown ends with (threadServer.ts)
 		case 'exit':
 			setImmediate(() => realExit(0));

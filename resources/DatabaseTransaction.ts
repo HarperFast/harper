@@ -815,6 +815,8 @@ export type TransactionWrite = {
 	result?: any;
 	// blobs that were pre-saved as part of this write; used to clean up files if the commit is skipped or aborted
 	savedBlobs?: Blob[];
+	// LMDB only: every blob in the record this write brings, saved by it or not (holdReferencedBlobs)
+	recordBlobs?: Blob[];
 	// this round staged neither a record nor an audit entry. An earlier durable audit entry may
 	// still own savedBlobs. Reset at the top of each commit-handler invocation.
 	skipped?: boolean;

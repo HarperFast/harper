@@ -18744,6 +18744,12 @@ export function makeTable(options): TableResourceClass {
 		saveInRecord?: boolean,
 		trackPersistedBlobs?: boolean
 	): any {
+		if (!isRocksDB) {
+			write.recordBlobs = undefined;
+			findBlobsInObject(record, (blob) => {
+				(write.recordBlobs ??= []).push(blob);
+			});
+		}
 		const preCommit = startPreCommitBlobsForRecord(record, primaryStore.rootStore, saveInRecord, trackPersistedBlobs);
 		if (preCommit) {
 			// track the blobs on the write so abort/skip paths can clean up the files if the commit doesn't reference them
