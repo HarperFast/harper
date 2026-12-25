@@ -40,7 +40,7 @@ import {
 } from './originClosedFloor.ts';
 import { isReadOnlyMode, nonReplicatingCatalogTables, openCatalogStore, openRocksDatabase } from './databases.ts';
 import { mappedIds, mappedNames, mappingForJoiningNode, mintedIdOf } from './nodeIdMapping.ts';
-import { positionBefore } from './subscriptionCheckpoint.ts';
+import { positionBefore, receivedCopiesMark } from './subscriptionCheckpoint.ts';
 
 /**
  * This module is responsible for the binary representation of audit records in an efficient form.
@@ -2033,6 +2033,8 @@ export interface SnapshotJoin {
 	sourceGeneration?: string;
 	/** The copy held no log of the source's own: a backup leaves out a log never written to. */
 	emptySourceLog?: true;
+	/** The source's `receivedCopiesMark` in the copy: the base copy passes whose rows the copy holds. */
+	sourceCopies?: string;
 }
 
 /**
@@ -2158,6 +2160,12 @@ export async function stampSnapshotJoin(path: string, identity: SnapshotJoinIden
 					if (mintedId !== undefined && key[1] === mintedId)
 						throw new SnapshotJoinRefused(`The copy holds what the source received from ${nodeName}`);
 				}
+				let sourceCopies: string;
+				try {
+					sourceCopies = receivedCopiesMark(catalogue, nodeName);
+				} catch {
+					throw new SnapshotJoinRefused('The copy holds an unreadable record of the base copies the source received');
+				}
 				commitAuditMetadata(
 					root,
 					(read) => {
@@ -2177,6 +2185,7 @@ export async function stampSnapshotJoin(path: string, identity: SnapshotJoinIden
 							ownNodeId: assigned.ownNodeId,
 							floor,
 							sourceGeneration: decodeGeneration(read(DATABASE_GENERATION_KEY))?.id,
+							sourceCopies,
 						};
 						if (emptySourceLog) joined.emptySourceLog = true;
 						const writes: Array<[symbol, Uint8Array]> = [

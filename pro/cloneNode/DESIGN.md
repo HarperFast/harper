@@ -104,6 +104,32 @@ bound, and refuses one not listed as a pass that began during the snapshot (retr
 only after its rows commit, so with the list a cursor belongs to a dead pass: the join keeps it, and this node
 resumes that copy as the source would. Without the list a reservation or cursor refuses, as the copy may be live.
 
+Those guards end with the snapshot. A node replays its log from a position only if the log holds every row it
+gained after that position, and a pass the source begins receiving afterwards writes rows its log never holds. A start
+earned by receiving cannot show which passes the requester holds; a snapshot can. Each pass writes its token as the
+database's latest (`[copyPass]`, read as `receivedCopiesMark`) in the commit that reserves it, so the snapshot holds
+the row as it stood, and `stampSnapshotJoin` keeps its mark in the join record (`sourceCopies`), since this node's own
+passes rewrite the row. The row also names the pass's sender and the latest pass before it from any other node, and
+the mark a node is given leaves out the passes that node sent: it holds every row it copied to the source, and a clone
+that sends its source a copy would otherwise be copied back to. The clone presents that mark (`snapshotCopiesToPresent`)
+until the source itself has answered with entries past its join start, outside a copy, which it records
+(`[snapshotCompared, id]`). The position alone cannot show that: with `replication.failover`, a relay standing in for an
+unreachable source moves it, and compares nothing. The source sends a base copy instead of a replay when the mark
+differs from its own or cannot be read (`snapshotCopyGap`), after any pass it is still receiving has ended
+(`awaitNoLiveCopyPass`), because a copy walked during one misses the rows applied behind the walk. A copy ends at the
+source's last entry and the clone keeps the higher position, so behind a source idle since the snapshot the row stays on
+the join start: the clone records that a copy from the source finished (`[baseCopyComplete, id]`, written before the
+copy cursor is removed) and presents nothing from then on. A stamp the clone cannot read presents a mark that matches
+nothing, until that record exists. The copy stands in for the replay of the source's deletes too: a row the source
+deleted after the snapshot, itself or by the copy it received, goes as a `delete` from its tombstone (harper-pro#1331),
+so the clone drops it. Not covered: a pass that begins after the source has answered, or during the copy (harper#5173,
+harper#5032); a clone whose join a 5.5.0-beta.1 build stamped, with no mark, once a relay has moved it: asking until the
+source answered would copy to every such clone; a delete whose tombstone the source has already removed, once it is
+older than `logging.auditRetention` (harper#4860); a source on a build before the mark (5.5.0-beta.1), which records no
+pass and ignores the mark, so it replays (harper#5650); and a clone put back to an earlier state of its database after
+it copied rows to the source, outside Harper or by a restore once its peers were removed: its own passes are left out of
+its mark, so the source replays. Clone such a node again.
+
 A node that joined this way owes no base copy to a requester holding no position for it
 (`logAnswerRefusal` in `replication/replicationConnection.ts`): it resumes that requester from just below the
 join floor. That holds only while its own log is its whole history, which three things establish. The stamp
@@ -146,10 +172,11 @@ it under open sessions.
 
 **Where.** `snapshotClone.ts` (`snapshotCloneRefusal`, `snapshotJoinIdentity`), `cloneNode.ts`
 `cloneSnapshots`, `cloneAttempt.ts` (`cloneHoldsNewDatabases`); core `restoreJoinSnapshot` and
-`stampSnapshotJoin`, which no operation reaches, and `copyReservations`. Tests: `unitTests/cloneNode/snapshotClone.test.mjs`,
-`integrationTests/cloneNode/cloneSnapshot.test.mjs`; core
-`unitTests/resources/snapshotJoin.test.js`, `unitTests/dataLayer/restoreJoinSnapshot.test.js`;
-`unitTests/replication/logAnswer.test.mjs`.
+`stampSnapshotJoin`, which no operation reaches, `copyReservations` and `receivedCopiesMark`. Tests:
+`unitTests/cloneNode/snapshotClone.test.mjs`, `integrationTests/cloneNode/cloneSnapshot.test.mjs` and
+`cloneCopyAfterSnapshot.test.mjs`; core `unitTests/resources/snapshotJoin.test.js`,
+`unitTests/dataLayer/restoreJoinSnapshot.test.js`; `unitTests/replication/logAnswer.test.mjs` and
+`snapshotCopyGap.test.mjs`.
 
 ## The clone status record is a report, never an input
 

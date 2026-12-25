@@ -16,6 +16,7 @@ const {
 	positionBefore,
 	readCopyBounds,
 	readOriginStateEpoch,
+	receivedCopiesMark,
 	resolveMembership,
 	sameCertifiedFloors,
 	validateCheckpoint,
@@ -1013,6 +1014,122 @@ describe('Per-origin subscription checkpoints (harper-pro#922 items 3–4)', fun
 			await writeCopyBounds(rootStore, 9, { release: [[]] });
 			assert.strictEqual(row(9), undefined);
 			assert.strictEqual(await writeCopyBounds(rootStore, 7, { raise: new Map([[6, 1]]) }), true);
+		});
+
+		it('records a pass as the latest received in the commit that reserves it, and keeps it once the pass settles', async () => {
+			const T = tableInOwnDatabase();
+			const rootStore = T.primaryStore.rootStore;
+			const mark = () => receivedCopiesMark(T.dbisDB);
+			const none = mark();
+			assert.ok(typeof none === 'string' && none.length > 0, 'a database that received nothing has a mark of its own');
+			const reserve = (peer, pass, begins = pass) =>
+				writeCopyBounds(rootStore, peer, { raise: new Map([[3, 500]]), at: ['reserved', pass], fence: 400, begins });
+			assert.strictEqual(await reserve(7, 'pass-1'), true);
+			const first = mark();
+			assert.notStrictEqual(first, none);
+			assert.strictEqual(await reserve(7, 'pass-1'), false);
+			await writeCopyBounds(rootStore, 7, { raise: new Map([[3, 900]]), at: ['reserved', 'pass-1'] });
+			assert.strictEqual(mark(), first);
+			// settled bounds and the fence stay as they were when a later pass brings older rows
+			await writeCopyBounds(rootStore, 7, { raise: new Map([[3, 500]]), release: [['reserved', 'pass-1']] });
+			assert.strictEqual(mark(), first, 'settling a pass keeps its mark');
+			const bounds = readCopyBounds(T.dbisDB);
+			assert.strictEqual(await reserve(7, 'pass-2'), true);
+			await writeCopyBounds(rootStore, 7, { raise: new Map([[3, 100]]), release: [['reserved', 'pass-2']] });
+			assert.deepStrictEqual(readCopyBounds(T.dbisDB), bounds, 'precondition: the bounds cannot tell the passes apart');
+			const second = mark();
+			assert.ok(second !== first && second !== none);
+			assert.deepStrictEqual(await Promise.all([reserve(8, 'pass-3'), reserve(9, 'pass-4')]), [true, true]);
+			assert.ok(![none, first, second].includes(mark()));
+			const beforeRefusals = mark();
+			for (const invalid of ['', 5, null])
+				await assert.rejects(reserve(7, 'pass-5', invalid), /Invalid copy pass/, String(invalid));
+			const suspension = suspendDatabaseCommits([rootStore]);
+			try {
+				await assert.rejects(reserve(7, 'pass-6'));
+			} finally {
+				suspension.release();
+			}
+			assert.strictEqual(mark(), beforeRefusals);
+			T.dbisDB.putSync([Symbol.for('copyPass')], { pass: 7 });
+			assert.throws(mark, (error) => error.statusCode === 410);
+		});
+
+		it('waits for its own sync before rows may apply, and holds up no other pass while it does', async function () {
+			if (!isRocksDB) return this.skip();
+			const T = tableInOwnDatabase();
+			const rootStore = T.primaryStore.rootStore;
+			const { syncWal } = rootStore;
+			const syncs = [];
+			rootStore.syncWal = () => new Promise((resolve, reject) => syncs.push({ resolve, reject }));
+			try {
+				const begin = (peer, pass) =>
+					writeCopyBounds(rootStore, peer, { at: ['reserved', pass], fence: 400, begins: pass });
+				let applied = false;
+				const first = begin(7, 'pass-1').then(() => (applied = true));
+				await waitFor(() => syncs.length === 1);
+				const afterFirst = receivedCopiesMark(T.dbisDB);
+				const second = begin(8, 'pass-2');
+				await waitFor(() => syncs.length === 2);
+				assert.notStrictEqual(receivedCopiesMark(T.dbisDB), afterFirst, 'the second pass is recorded');
+				assert.strictEqual(applied, false, 'the first pass still waits for its sync');
+				syncs[0].resolve();
+				await first;
+				syncs[1].reject(new Error('sync failed'));
+				await assert.rejects(second, /sync failed/);
+			} finally {
+				rootStore.syncWal = syncWal;
+			}
+		});
+
+		it('leaves a pass out of the mark it gives the node that sent it', async () => {
+			const T = tableInOwnDatabase();
+			const rootStore = T.primaryStore.rootStore;
+			const mark = (except) => receivedCopiesMark(T.dbisDB, except);
+			const none = mark();
+			const begin = (peer, pass, beginsFrom) =>
+				writeCopyBounds(rootStore, peer, { at: ['reserved', pass], fence: 400, begins: pass, beginsFrom });
+			await begin(7, 'from-a-1', 'node-a');
+			assert.strictEqual(mark('node-a'), none, 'the only pass came from the node asking');
+			const afterA = mark('node-b');
+			assert.ok(afterA !== none && afterA === mark());
+			// a resumed pass has a new token and the same sender
+			await begin(7, 'from-a-2', 'node-a');
+			assert.strictEqual(mark('node-a'), none);
+			assert.notStrictEqual(mark('node-b'), afterA);
+			await begin(8, 'from-b-1', 'node-b');
+			const afterB = mark('node-a');
+			assert.ok(afterB !== none, "another node's pass shows to the first");
+			assert.strictEqual(mark('node-b'), '+from-a-2', "the second is given the first's latest pass");
+			await begin(7, 'from-a-3', 'node-a');
+			assert.strictEqual(mark('node-a'), afterB, "a node's own later pass leaves its mark where it was");
+			assert.strictEqual(mark('node-b'), '+from-a-3');
+			// a pass whose sender is not named counts against every node
+			await begin(9, 'unnamed');
+			assert.strictEqual(mark('node-a'), '+unnamed');
+			assert.strictEqual(mark('node-b'), '+unnamed');
+			await begin(7, 'from-a-4', 'node-a');
+			assert.strictEqual(mark('node-a'), '+unnamed');
+			await assert.rejects(begin(7, 'from-a-5', ''), /Invalid copy pass sender/);
+			await assert.rejects(
+				writeCopyBounds(rootStore, 7, { fence: 400, beginsFrom: 'node-a' }),
+				/Invalid copy pass sender/
+			);
+			for (const malformed of [
+				{ pass: 'p', from: 5 },
+				{ pass: 'p', from: 'node-a', before: 5 },
+				{ pass: 'p', from: 'node-a', before: '' },
+			]) {
+				T.dbisDB.putSync([Symbol.for('copyPass')], malformed);
+				assert.throws(
+					() => mark('node-a'),
+					(error) => error.statusCode === 410,
+					JSON.stringify(malformed)
+				);
+			}
+			// what a malformed row named is unknown, so the pass that replaces it counts against its sender too
+			await begin(7, 'from-a-6', 'node-a');
+			assert.strictEqual(mark('node-a'), '+from-a-6');
 		});
 
 		describe('an origin two routes certify under different generations', () => {

@@ -15,6 +15,8 @@ const LEADER_OWN_KEYS = [
 	'ownOriginDurableFloor',
 	'ownOriginLogVouch',
 	'cloneCopyComplete',
+	'baseCopyComplete',
+	'snapshotCompared',
 	'lockEverRecloned',
 ];
 

@@ -28,6 +28,8 @@ export const ORIGIN_ID = Symbol.for('subscription-origin');
 const SEQ_KEY = Symbol.for('seq');
 export const COPY_BOUND_KEY = Symbol.for('copyBound');
 const COPY_FENCE_KEY = Symbol.for('copyFence');
+const COPY_PASS_KEY = Symbol.for('copyPass');
+const NO_COPIES_RECEIVED = '-';
 const EPOCH_BUFFER = 'origin-state-epoch';
 const epochWords = new WeakMap<object, Int32Array>();
 
@@ -182,6 +184,41 @@ export interface CopyBoundChange {
 	 * holds no complete log. Settling a pass never lowers it.
 	 */
 	fence?: number;
+	/**
+	 * The pass this change begins, recorded as the latest this database received (`receivedCopiesMark`, which leaves
+	 * it out of the mark it gives the sender recorded with it).
+	 */
+	begins?: string;
+	/** The sender of that pass, by node name, since ids differ between nodes. A pass begun without it counts against every node. */
+	beginsFrom?: string;
+}
+
+export function isReceivedCopiesMark(value: unknown): value is string {
+	return value === NO_COPIES_RECEIVED || (typeof value === 'string' && value.length > 1 && value[0] === '+');
+}
+
+/**
+ * Names the base copy passes this database has begun receiving from nodes other than `except`, by the token of the
+ * latest. A snapshot of it that holds another mark lacks rows no replay of this node's log delivers, since a pass's
+ * rows carry no log entry. A pass recorded as sent by `except` is left out: that node holds every row it copied here. A malformed
+ * row throws: read as absent, it would equal the mark of a database that received nothing.
+ */
+export function receivedCopiesMark(dbisDb: any, except?: string): string {
+	const row = dbisDb.getSync([COPY_PASS_KEY]);
+	if (row === undefined) return NO_COPIES_RECEIVED;
+	if (!isCopyPassRow(row)) throw unreadableCopyBound();
+	if (except === undefined || row.from !== except) return '+' + row.pass;
+	return row.before === undefined ? NO_COPIES_RECEIVED : '+' + row.before;
+}
+
+/** `[copyPass]`: the latest pass, its sender when named, and the latest pass before it from any other sender. */
+type CopyPassRow = { pass: string; from?: string; before?: string };
+
+function isCopyPassRow(row: any): row is CopyPassRow {
+	const token = (value: unknown) => typeof value === 'string' && value.length > 0;
+	return (
+		token(row?.pass) && (row.from === undefined || token(row.from)) && (row.before === undefined || token(row.before))
+	);
 }
 
 /**
@@ -193,7 +230,7 @@ export interface CopyBoundChange {
 export async function writeCopyBounds(
 	rootStore: any,
 	peerId: number,
-	{ raise, at = [], release = [], fence }: CopyBoundChange
+	{ raise, at = [], release = [], fence, begins, beginsFrom }: CopyBoundChange
 ): Promise<boolean> {
 	const epoch = epochWord(rootStore);
 	if (!epoch) {
@@ -216,9 +253,14 @@ export async function writeCopyBounds(
 		}
 	}
 	if (fence !== undefined && !isCopyBound(fence)) throw new Error(`Invalid copy fence: ${fence}`);
+	if (begins !== undefined && !(typeof begins === 'string' && begins.length > 0))
+		throw new Error(`Invalid copy pass: ${begins}`);
+	if (beginsFrom !== undefined && !(typeof beginsFrom === 'string' && beginsFrom.length > 0 && begins !== undefined))
+		throw new Error(`Invalid copy pass sender: ${beginsFrom}`);
 	const dbisDb = rootStore.dbisDb;
 	const rowKey = [COPY_BOUND_KEY, peerId, ...at];
 	const fenceKey = [COPY_FENCE_KEY, peerId];
+	const passKey = [COPY_PASS_KEY];
 	const plan = () => {
 		let row: { [originId: number]: number } | undefined;
 		if (raise && raise.size > 0) {
@@ -244,19 +286,35 @@ export async function writeCopyBounds(
 			if (existing !== undefined && !isCopyBound(existing?.fence)) throw unreadableCopyBound();
 			if (!(existing?.fence >= fence)) fenceRow = { fence };
 		}
-		return { row, removals, fenceRow };
+		let passRow: CopyPassRow | undefined;
+		if (begins !== undefined) {
+			const latest = dbisDb.getSync(passKey);
+			if (latest === undefined)
+				passRow = beginsFrom === undefined ? { pass: begins } : { pass: begins, from: beginsFrom };
+			// what a malformed row named is unknown, so the pass replacing it is left out of no node's mark
+			else if (!isCopyPassRow(latest)) passRow = { pass: begins };
+			else if (latest.pass !== begins) {
+				const before = beginsFrom !== undefined && latest.from === beginsFrom ? latest.before : latest.pass;
+				passRow = { pass: begins };
+				if (beginsFrom !== undefined) passRow.from = beginsFrom;
+				if (before !== undefined) passRow.before = before;
+			}
+		}
+		return { row, removals, fenceRow, passRow };
 	};
 	let changed = false;
 	if (rootStore instanceof RocksDatabase) {
 		let committed = false;
-		try {
-			await dbisDb.withLock([COPY_BOUND_KEY, peerId], async () => {
-				const { row, removals, fenceRow } = plan();
-				if (row || removals.length > 0 || fenceRow) {
+		// the pass row is one for the database, so passes beginning from two peers write it in turn
+		const write = () =>
+			dbisDb.withLock([COPY_BOUND_KEY, peerId], async () => {
+				const { row, removals, fenceRow, passRow } = plan();
+				if (row || removals.length > 0 || fenceRow || passRow) {
 					const transaction = new RocksTransaction(dbisDb.store);
 					try {
 						if (row) dbisDb.putSync(rowKey, row, { transaction });
 						if (fenceRow) dbisDb.putSync(fenceKey, fenceRow, { transaction });
+						if (passRow) dbisDb.putSync(passKey, passRow, { transaction });
 						for (const key of removals) dbisDb.removeSync(key, { transaction });
 						await commitTrackedRocksTransaction(transaction, dbisDb, rootStore);
 						committed = true;
@@ -269,10 +327,14 @@ export async function writeCopyBounds(
 					}
 					changed = true;
 				}
-				// copied rows are applied once this resolves and must not outlast the fence that refuses their gap; a
-				// fence an earlier write committed and failed to sync is synced here
-				if (fence !== undefined && typeof rootStore.syncWal === 'function') await rootStore.syncWal();
 			});
+		try {
+			await (begins === undefined ? write() : dbisDb.withLock(passKey, write));
+			// copied rows are applied once this resolves and must not outlast the fence that refuses their gap, or the
+			// pass row that tells a snapshot taken before them apart; one an earlier write committed and failed to
+			// sync is synced here, past the locks, so no peer's pass waits on another's sync
+			if ((fence !== undefined || begins !== undefined) && typeof rootStore.syncWal === 'function')
+				await rootStore.syncWal();
 		} catch (error) {
 			// a commit whose sync then failed is still visible, so its readers recheck
 			if (committed) Atomics.add(epoch, 0, 1);
@@ -286,11 +348,12 @@ export async function writeCopyBounds(
 		if (rootStore.env?.writeTxn)
 			throw new Error('A copy bound commits in a transaction of its own, never inside another');
 		changed = await rootStore.transactionAsync(() => {
-			const { row, removals, fenceRow } = plan();
+			const { row, removals, fenceRow, passRow } = plan();
 			if (row) dbisDb.putSync(rowKey, row);
 			if (fenceRow) dbisDb.putSync(fenceKey, fenceRow);
+			if (passRow) dbisDb.putSync(passKey, passRow);
 			for (const key of removals) dbisDb.removeSync(key);
-			return Boolean(row) || Boolean(fenceRow) || removals.length > 0;
+			return Boolean(row) || Boolean(fenceRow) || Boolean(passRow) || removals.length > 0;
 		});
 	}
 	Atomics.add(epoch, 0, 1);
