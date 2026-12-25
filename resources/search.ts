@@ -1626,7 +1626,7 @@ export function searchByIndex(
 								let recordMatcher: any;
 								if (typeof key === 'string' && key.length > MAX_SEARCH_KEY_LENGTH) {
 									// if it is an overflow string, need to get the actual value from the database
-									recordMatcher = Table.primaryStore.getSync(value);
+									recordMatcher = Table.primaryStore.getSync(value, { transaction });
 								} else recordMatcher = { [attribute_name]: key };
 								if (this.isSync) return filter(recordMatcher) ? value : SKIP;
 								// for filter operations, we intentionally yield the event turn so that scanning queries

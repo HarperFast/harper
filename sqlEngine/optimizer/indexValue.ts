@@ -16,7 +16,6 @@ type Bound = [value: unknown, comparator: RangeComparator];
 export interface Seek {
 	comparator: string;
 	value: unknown;
-	/** `STRING_CHECK` */
 	check?: (text: string) => boolean;
 }
 
@@ -186,9 +185,19 @@ function readMixedRange(bounds: Bound[]): BoundReading {
 	return seeks.length > 0 ? seeks : [{ comparator: 'gtlt', value: [false, true] }];
 }
 
-/** Whether a stored string is above an unquoted lower bound, by its number when it has one. */
-export function aboveNumber(bound: unknown, comparator: Comparator): (text: string) => boolean {
-	return (text) => holds(compareValues(text, bound), comparator as RangeComparator);
+function aboveNumber(bound: unknown, comparator: RangeComparator): (text: string) => boolean {
+	return (text) => holds(compareValues(text, bound), comparator);
+}
+
+/**
+ * An unquoted lower bound on an untyped attribute beside a separate quoted upper one, with `readMixedRange`'s check on
+ * strings. They get their own seek, so an entry with any other key is not tested.
+ */
+export function readCheckedFloor(value: unknown, comparator: 'gt' | 'ge'): Seek[] {
+	return [
+		{ comparator: comparator + 'lt', value: [value, ''] },
+		{ comparator: 'ge', value: '', check: aboveNumber(value, comparator) },
+	];
 }
 
 // the end that admits fewer values: for a lower end (`direction` 1) the greater one

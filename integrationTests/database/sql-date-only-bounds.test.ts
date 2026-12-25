@@ -39,7 +39,7 @@ suite(`SQL date-only bounds on untyped columns [storage=${ENGINE}]`, (ctx: Conte
 		return response.body;
 	};
 	const sql = (statement: string) => operation({ operation: 'sql', sql: statement });
-	const sorted = (hashes: number[]) => hashes.sort((a, b) => a - b);
+	const sorted = (hashes: number[]) => [...hashes].sort((a, b) => a - b);
 	const ids = (rows: { id: number }[]) => sorted(rows.map(({ id }) => id));
 	const select = async (where: string) => ids(await sql(`SELECT id FROM data.events WHERE ${where}`));
 	const stored = async () =>

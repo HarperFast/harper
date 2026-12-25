@@ -28,9 +28,9 @@ import { SCALAR_TYPES, STRING_CHECK, WHOLE_NULL } from '../../resources/search.t
 import { dateTextEpoch, stringToNumber } from '../expressions/values.ts';
 import { ISO_DATE } from '../../utility/common_utils.ts';
 import {
-	aboveNumber,
 	isAmbiguousKey,
 	readBound,
+	readCheckedFloor,
 	readRange,
 	REFUSED,
 	WITHHELD,
@@ -115,8 +115,12 @@ export function whereToConditions(predicate: ExprNode | undefined, attributes?: 
 =======
 	const residuals: ExprNode[] = [];
 	for (const e of conjuncts) {
+<<<<<<< HEAD
 		const cond = convertLeaf(e, attributes, predicate);
 >>>>>>> 634b56163 (Check a mixed range's strings on the index seek, and close mixed date ranges)
+=======
+		const cond = convertLeaf(e, attributes, conjuncts);
+>>>>>>> 5356f5b59 (Check strings only for a quoted bound AND-ed with the number)
 		if (cond && attributes) markWholeNull(cond, attributes);
 >>>>>>> 5078fb01a (Compare a date-only SQL bound with stored timestamps by time on untyped columns)
 		// Only push a conjunct into the Resource API condition tree when every
@@ -147,9 +151,8 @@ export function whereToConditions(predicate: ExprNode | undefined, attributes?: 
 	const result: ConvertResult = { conditions: fuseRangeBounds(conditions, attributes), operator: 'and' };
 	if (residuals.length > 0) {
 		const residual: ExprNode = residuals.length === 1 ? residuals[0] : { kind: 'logical', op: 'and', args: residuals };
-		const columns = new Set<string>();
-		if (attributes) collectTimedColumns(predicate, attributes, columns);
-		result.residual = columns.size > 0 ? readDateBounds(residual, columns) : residual;
+		const columns = attributes && collectTimedColumns(predicate, attributes);
+		result.residual = columns ? readDateBounds(residual, columns) : residual;
 	}
 	return result;
 }
@@ -159,18 +162,23 @@ export function whereToConditions(predicate: ExprNode | undefined, attributes?: 
  * a date without a time or a zone, or a date that does not exist. A full ISO date alone keeps the text order, which
  * puts every number below it; beside such a bound it is read by time too, or the range would be open on its side.
  */
-function collectTimedColumns(expr: ExprNode, attributes: IndexedAttribute[], columns: Set<string>): void {
+function collectTimedColumns(
+	expr: ExprNode,
+	attributes: IndexedAttribute[],
+	columns?: Set<string>
+): Set<string> | undefined {
 	if (expr.kind === 'logical') {
-		for (const arg of expr.args) collectTimedColumns(arg, attributes, columns);
-		return;
+		for (const arg of expr.args) columns = collectTimedColumns(arg, attributes, columns);
+		return columns;
 	}
 	for (const end of expr.kind === 'between' ? splitBetween(expr) : [expr]) {
 		const range = rangeLeaf(end);
-		if (typeof range?.value !== 'string' || columns.has(range.column)) continue;
+		if (typeof range?.value !== 'string' || columns?.has(range.column)) continue;
 		const epoch = dateTextEpoch(range.value);
 		if (epoch === undefined || (epoch === epoch && ISO_DATE.test(range.value))) continue;
-		if (isUntyped(findAttribute(range.column, attributes))) columns.add(range.column);
+		if (isUntyped(findAttribute(range.column, attributes))) (columns ??= new Set()).add(range.column);
 	}
+	return columns;
 }
 
 function readDateBounds(expr: ExprNode, columns: Set<string>): ExprNode {
@@ -196,7 +204,6 @@ function splitBetween(expr: Extract<ExprNode, { kind: 'between' }>): ExprNode[] 
 	];
 }
 
-/** Whether `expr` bounds `column` above by a quoted value anywhere. */
 function hasQuotedCeiling(expr: ExprNode, column: string): boolean {
 	if (expr.kind === 'logical') return expr.args.some((arg) => hasQuotedCeiling(arg, column));
 	const range = rangeLeaf(expr.kind === 'between' ? splitBetween(expr)[1] : expr);
@@ -606,10 +613,11 @@ function seekLeaves(attribute: string, seeks: Seek[]): DirectCondition[] {
 	);
 }
 
+// `joined` holds the expressions AND-ed with `expr`, which can be one of them
 function convertLeaf(
 	expr: ExprNode,
 	attributes: IndexedAttribute[] | undefined,
-	predicate: ExprNode
+	joined: ExprNode[]
 ): ConditionNode | undefined {
 >>>>>>> 634b56163 (Check a mixed range's strings on the index seek, and close mixed date ranges)
 	switch (expr.kind) {
@@ -638,6 +646,7 @@ function convertLeaf(
 				if (branches.length > 1) return { conditions: branches, operator: 'or' };
 			}
 <<<<<<< HEAD
+<<<<<<< HEAD
 			return { attribute, comparator, value: colLit.value };
 =======
 			// the index orders every string after the number, so beside a quoted upper bound it would select '-5' for 0
@@ -645,6 +654,16 @@ function convertLeaf(
 				const range = untypedIndexedRange(expr, attributes);
 				if (range && hasQuotedCeiling(predicate, attribute)) seeks[0].check = aboveNumber(colLit.value, comparator);
 			}
+=======
+			const lower = LOWER_COMPARATORS[comparator];
+			if (
+				lower &&
+				typeof colLit.value !== 'string' &&
+				joined.some((other) => other !== expr && hasQuotedCeiling(other, attribute)) &&
+				untypedIndexedRange(expr, attributes)
+			)
+				return splitRange(attribute, readCheckedFloor(colLit.value, lower));
+>>>>>>> 5356f5b59 (Check strings only for a quoted bound AND-ed with the number)
 			return splitRange(attribute, seeks);
 >>>>>>> 634b56163 (Check a mixed range's strings on the index seek, and close mixed date ranges)
 		}
@@ -727,6 +746,7 @@ function convertLeaf(
 		}
 		case 'logical': {
 			if (expr.op !== 'or' && expr.op !== 'and') return undefined;
+<<<<<<< HEAD
 			const sub: ConditionNode[] = [];
 			for (const a of expr.args) {
 <<<<<<< HEAD
@@ -734,6 +754,32 @@ function convertLeaf(
 =======
 				const c = convertLeaf(a, attributes, predicate);
 >>>>>>> 634b56163 (Check a mixed range's strings on the index seek, and close mixed date ranges)
+=======
+			if (expr.op === 'and' && expr.args.length === 2) {
+				const [low, high] = expr.args.map((arg) => quotedRange(arg, attributes));
+				if (
+					low &&
+					high &&
+					low.column === high.column &&
+					Boolean(LOWER_COMPARATORS[low.comparator]) !== Boolean(LOWER_COMPARATORS[high.comparator])
+				) {
+					const seeks = seeksOf(
+						readRange(
+							[
+								[low.value, low.comparator],
+								[high.value, high.comparator],
+							],
+							findAttribute(low.column, attributes)
+						)
+					);
+					return seeks && splitRange(low.column, seeks);
+				}
+			}
+			const beside = expr.op === 'and' ? [...joined, ...expr.args] : joined.filter((other) => other !== expr);
+			const sub: ConditionNode[] = [];
+			for (const a of expr.args) {
+				const c = convertLeaf(a, attributes, beside);
+>>>>>>> 5356f5b59 (Check strings only for a quoted bound AND-ed with the number)
 				if (!c) return undefined;
 				sub.push(c);
 			}

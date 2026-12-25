@@ -247,6 +247,8 @@ describe('sqlEngine whereToConditions: an unquoted number below a quoted bound',
 			between('v', 0, '20'),
 			logical('and', binop('>=', 'v', 0), binop('<=', 'v', '20')),
 			logical('and', binop('>=', 'v', 0), logical('or', binop('<=', 'v', '20'), binop('<=', 'v', '30'))),
+			logical('and', logical('or', binop('>=', 'v', 0), binop('=', 'w', 1)), binop('<=', 'v', '20')),
+			logical('or', binop('=', 'w', 1), logical('and', binop('>=', 'v', 0), binop('<=', 'v', '20'))),
 			logical('or', between('v', 0, '20'), binop('=', 'w', '123')),
 		]) {
 			const converted = convert(predicate);
@@ -266,6 +268,8 @@ describe('sqlEngine whereToConditions: an unquoted number below a quoted bound',
 			between('n', 0, '20'),
 			binop('>=', 'v', 0),
 			logical('and', binop('>=', 'v', 0), binop('<=', 'w', '20')),
+			logical('or', binop('>=', 'v', 0), binop('<', 'v', '20')),
+			logical('and', logical('or', binop('>=', 'v', 0), binop('<', 'v', '20')), binop('=', 'w', 1)),
 		])
 			assert.deepStrictEqual(checks(convert(predicate)), [], JSON.stringify(predicate));
 	});

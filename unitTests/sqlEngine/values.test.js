@@ -651,7 +651,6 @@ describe('sqlEngine value comparison and keys', () => {
 		it('by its own zone when it names one', () => {
 			assert.strictEqual(dateTextEpoch('2025-01-01T00:00:00Z'), midnight);
 			assert.strictEqual(dateTextEpoch('2025-01-01 05:30:00+05:30'), midnight);
-			// a leap day whose UTC day is the next one
 			assert.strictEqual(dateTextEpoch('2024-02-29T23:00:00-05:00'), Date.UTC(2024, 2, 1, 4));
 		});
 
