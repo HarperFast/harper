@@ -571,11 +571,12 @@ describe('SQL v2 reads a pushed literal as SQL, not as URL text', function () {
 							[],
 							`${whole}: no element is in the range`
 						);
-			assert.deepStrictEqual(
-				await mixed(`(vi >= '15' AND vi <= '25' AND vi >= '0' OR id = 999) AND grp = 'spread'`),
-				[],
-				'a third bound takes no pair apart'
-			);
+			for (const more of [`vi >= '0'`, `vi >= '0' AND (w >= '1' AND w <= '9')`])
+				assert.deepStrictEqual(
+					await mixed(`(vi >= '15' AND vi <= '25' AND ${more} OR id = 999) AND grp = 'spread'`),
+					[],
+					`${more} takes no pair apart`
+				);
 		});
 
 		it('is exact in each branch of an OR whose other branch the index reads its own way', async () => {
@@ -613,6 +614,7 @@ describe('SQL v2 reads a pushed literal as SQL, not as URL text', function () {
 			])
 				await tables.Mixed.put({ id, grp: 'joined', vi: id === 52 ? true : '-5', w });
 			await tables.Mixed.put({ id: 53, grp: 'joined', vi: 5, w: 1 });
+			await tables.Mixed.put({ id: 54, grp: 'joined', vi: '-5', w: 1 });
 			for (const [where, expected] of [
 				[`vi >= 0 AND vi <= '20.0'`, [53]],
 				[`vi >= '0' AND vi <= '20.0'`, [52, 53]],
@@ -620,20 +622,21 @@ describe('SQL v2 reads a pushed literal as SQL, not as URL text', function () {
 				[`vi >= 0 AND vi <= '20' AND vi <= '9'`, [53]],
 				[`vi >= 0 AND vi <= '9007199254740993'`, [53]],
 				[`(vi >= 0 AND vi <= '20' AND w = 1 OR id = 999)`, [53]],
+				[`(w = 1 AND (vi >= 0 AND vi <= '20') OR id = 999)`, [53]],
 				// alone, `vi >= 0` selects every string
-				[`vi >= 0`, [50, 51, 53]],
-				[`vi >= 0 AND (vi <= '20' OR id = 999)`, [50, 51, 53]],
-				[`vi >= 0 AND (vi <= '20' OR LENGTH(w) = 99)`, [50, 51, 53]],
-				[`(vi >= 0 OR id = 999) AND vi <= '9007199254740993'`, [50, 51, 53]],
+				[`vi >= 0`, [50, 51, 53, 54]],
+				[`vi >= 0 AND (vi <= '20' OR id = 999)`, [50, 51, 53, 54]],
+				[`vi >= 0 AND (vi <= '20' OR LENGTH(w) = 99)`, [50, 51, 53, 54]],
+				[`(vi >= 0 OR id = 999) AND vi <= '9007199254740993'`, [50, 51, 53, 54]],
 				[`vi >= 0 AND (vi < '!' OR id = 50)`, [50, 53]],
-				[`vi >= 0 AND vi NOT BETWEEN 'a' AND 'z'`, [50, 51, 53]],
+				[`vi >= 0 AND vi NOT BETWEEN 'a' AND 'z'`, [50, 51, 53, 54]],
 				[`((vi >= 0 AND vi >= '0') OR id = 999)`, [53]],
 			])
 				for (const engine of ['new', 'auto'])
 					assert.deepStrictEqual(await mixed(`${where} AND grp = 'joined'`, engine), expected, `${engine} ${where}`);
 			assert.deepStrictEqual(
-				await mixed(`(vi >= 0 OR id = 999) AND vi <= '9007199254740993' AND id > 49 AND id < 54`),
-				[50, 51, 53]
+				await mixed(`(vi >= 0 OR id = 999) AND vi <= '9007199254740993' AND id > 49 AND id < 55`),
+				[50, 51, 53, 54]
 			);
 		});
 
