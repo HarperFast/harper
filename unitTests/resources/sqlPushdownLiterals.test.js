@@ -564,7 +564,6 @@ describe('SQL v2 reads a pushed literal as SQL, not as URL text', function () {
 					`vi >= '${low}' AND vi <= '${high}' AND w = 1`,
 					`vi >= '${low}' AND w = 1 AND vi <= '${high}'`,
 					`w = 1 AND vi >= '${low}' AND vi <= '${high}'`,
-					`vi >= '${low}' AND vi <= '${high}' AND vi >= '0' AND w = 1`,
 				])
 					for (const whole of [where, `(${where} OR id = 999)`])
 						assert.deepStrictEqual(
@@ -572,6 +571,11 @@ describe('SQL v2 reads a pushed literal as SQL, not as URL text', function () {
 							[],
 							`${whole}: no element is in the range`
 						);
+			assert.deepStrictEqual(
+				await mixed(`(vi >= '15' AND vi <= '25' AND vi >= '0' OR id = 999) AND grp = 'spread'`),
+				[],
+				'a third bound takes no pair apart'
+			);
 		});
 
 		it('is exact in each branch of an OR whose other branch the index reads its own way', async () => {
