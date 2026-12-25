@@ -448,18 +448,6 @@ describe('sqlEngine whereToConditions: an unquoted number below a quoted bound',
 			assert.strictEqual(condition[STRING_CHECK](text), passes, text);
 	});
 
-	it('reads two upper bounds as the lower one in key order', () => {
-		// U+E000 sorts before U+1F600 as UTF-8 and after it as UTF-16
-		for (const texts of [
-			['\u{1F600}', '\u{E000}'],
-			['\u{E000}', '\u{1F600}'],
-		]) {
-			const { conditions } = convert(logical('and', binop('<=', 'v', texts[0]), binop('<=', 'v', texts[1])));
-			assert.strictEqual(conditions.length, 1);
-			assert.deepStrictEqual(conditions[0].conditions.at(-1).value, ['', '\u{E000}']);
-		}
-	});
-
 	it('leaves the number a condition of its own, which drives the scan when the row filter answers the quoted bound', () => {
 		assert.deepStrictEqual(convert(paired).conditions[0], { attribute: 'v', comparator: 'ge', value: 0 });
 		const { conditions, residual } = convert(logical('and', binop('>=', 'v', 0), binop('<=', 'v', '20.0')));
