@@ -150,8 +150,9 @@ export function compileExpr(expr: ExprNode, qualified = false): CompiledExpr {
 			const readBound = textReader();
 			return {
 				eval: (row) => {
-					const v = e.eval(row);
-					const timed = typeof v === 'number' || typeof v === 'bigint' || v instanceof Date;
+					const value = e.eval(row);
+					const v = value instanceof Date ? value.getTime() : value;
+					const timed = typeof v === 'number' || typeof v === 'bigint';
 					return applyBinaryOp(op, v, timed ? epoch : text, readValue, readBound);
 				},
 				type: 'boolean',

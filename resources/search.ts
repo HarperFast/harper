@@ -1386,7 +1386,7 @@ export function searchByIndex(
 		filter = filter ?? filterByType(searchCondition, Table, null, filtered, isPrimaryKey);
 	}
 	if (stringPrefix && index && !needFullScan) end = getStringPrefixUpperBound(start);
-	// the seek holds its bounds already, so only the check is left for a string key
+	// the seek already holds its bounds
 	const keyCheck = filter ? undefined : searchCondition[STRING_CHECK];
 	if (keyCheck) filter = filterByType(searchCondition, Table, null, filtered, isPrimaryKey);
 	if (reverse) {
@@ -1607,7 +1607,6 @@ export function searchByIndex(
 		const resolveOverflow =
 			coverEntries && overflowResolver(Table, searchCondition, attribute_name, filter, filtered, transaction);
 		let budget: EventLoopBudget;
-		const checkActive = filter && getReadTransactionGuard(transaction);
 		const admit = coverEntries && (filter !== undefined || dedupe);
 		const scanned = coverEntries
 			? admit
@@ -1622,13 +1621,10 @@ export function searchByIndex(
 			: index.getRange(rangeOptions).map(
 					filter
 						? function ({ key, value }) {
-								if (this.isSync) return admitKey(key, value);
-								const pause = (budget ??= new EventLoopBudget()).pause();
-								if (!pause) return admitKey(key, value);
-								return pause.then(() => {
-									checkActive?.();
-									return admitKey(key, value);
-								});
+								// before any pause, which the scan's read transaction may not outlive
+								const admitted = admitKey(key, value);
+								const pause = this.isSync ? undefined : (budget ??= new EventLoopBudget()).pause();
+								return pause ? pause.then(() => admitted) : admitted;
 							}
 						: ({ value }) => value
 				);

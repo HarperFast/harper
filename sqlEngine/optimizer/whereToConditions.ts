@@ -159,20 +159,33 @@ function readDateBounds(exprs: ExprNode[], joined: ExprNode[], attributes: Index
 			return args === expr.args ? expr : { ...expr, args };
 		}
 		if (expr.kind === 'between') {
-			const ends = splitBetween(expr);
-			const read = readDateBounds(ends, [...joined, ...ends], attributes);
-			if (read === ends) return expr;
-			return expr.negated ? { kind: 'logical', op: 'not', args: [andAll(read)] } : andAll(read);
+			const ends = branchesOf(expr) ?? splitBetween(expr);
+			const beside = [...joined, ...ends];
+			if (!ends.some((end) => boundsByTime(end, beside, attributes))) return expr;
+			return {
+				kind: 'logical',
+				op: expr.negated ? 'or' : 'and',
+				args: ends.map((end) => dateBoundOf(end, attributes) ?? end),
+			};
 		}
-		const range = rangeLeaf(expr);
-		if (typeof range?.value !== 'string') return expr;
-		const { column, op, comparator, value: text } = range;
-		const epoch = dateTextEpoch(text);
-		if (epoch === undefined || !isUntyped(findAttribute(column, attributes))) return expr;
-		const anyBranch = UPPER_COMPARATORS[comparator] !== undefined;
-		if (!isPartialDate(text) && !joined.some((other) => boundsByPartialDate(other, column, anyBranch))) return expr;
-		return { kind: 'dateBound', expr: { kind: 'column', name: column }, op, text, epoch };
+		return boundsByTime(expr, joined, attributes) ? dateBoundOf(expr, attributes)! : expr;
 	});
+}
+
+function boundsByTime(expr: ExprNode, joined: ExprNode[], attributes: IndexedAttribute[]): boolean {
+	const range = dateBoundOf(expr, attributes) && rangeLeaf(expr);
+	if (!range) return false;
+	const anyBranch = UPPER_COMPARATORS[range.comparator] !== undefined;
+	return isPartialDate(range.value) || joined.some((other) => boundsByPartialDate(other, range.column, anyBranch));
+}
+
+function dateBoundOf(expr: ExprNode, attributes: IndexedAttribute[]): ExprNode | undefined {
+	const range = rangeLeaf(expr);
+	if (typeof range?.value !== 'string') return undefined;
+	const { column, op, value: text } = range;
+	const epoch = dateTextEpoch(text);
+	if (epoch === undefined || !isUntyped(findAttribute(column, attributes))) return undefined;
+	return { kind: 'dateBound', expr: { kind: 'column', name: column }, op, text, epoch };
 }
 
 /** Whether `value` is date text other than a full ISO date: without a time or a zone, or naming no real time. */
@@ -207,7 +220,7 @@ function branchesOf(expr: ExprNode): ExprNode[] | undefined {
 const isText = (expr: ExprNode) => expr.kind === 'literal' && typeof expr.value === 'string';
 function holdsQuotedRange(expr: ExprNode): boolean {
 	if (expr.kind === 'logical') return expr.args.some(holdsQuotedRange);
-	if (expr.kind === 'between') return isText(expr.low) || isText(expr.high);
+	if (expr.kind === 'between') return isText(expr.expr) || isText(expr.low) || isText(expr.high);
 	return expr.kind === 'binop' && expr.op in RANGE_COMPARATORS && (isText(expr.left) || isText(expr.right));
 }
 
@@ -685,12 +698,15 @@ function convertRange(
 	attributes: IndexedAttribute[] | undefined,
 	joined: ExprNode[] | undefined
 ): ConditionNode | undefined {
-	const floors = joined && joined.length > 1 ? floorsBeside(quotedCeiling(expr), joined, attributes) : [];
-	const beside = floors.map((floor): Bound => {
-		const { value, comparator } = rangeLeaf(floor)!;
-		return [value, comparator];
-	});
-	const seeks = seeksOf(readRange(bounds, findAttribute(column, attributes), beside));
+	const ceiling = joined && joined.length > 1 ? quotedCeiling(expr) : undefined;
+	const floors =
+		ceiling === undefined
+			? undefined
+			: floorsBeside(ceiling, joined!, attributes).map((floor): Bound => {
+					const { value, comparator } = rangeLeaf(floor)!;
+					return [value, comparator];
+				});
+	const seeks = seeksOf(readRange(bounds, findAttribute(column, attributes), floors));
 	return seeks && splitRange(column, seeks);
 }
 
@@ -825,9 +841,10 @@ function convertLeaf(
 					return convertRange(expr, low.column, bounds, attributes, joined);
 				}
 			}
-			const beside = expr.op === 'and' ? (joined ?? (holdsQuotedRange(expr) ? flattenAnd(expr) : [])) : undefined;
+			const parts = expr.op === 'and' && !joined && holdsQuotedRange(expr) ? flattenAnd(expr) : undefined;
+			const beside = parts ?? (expr.op === 'and' ? [] : undefined);
 			const sub: ConditionNode[] = [];
-			for (const a of expr.args) {
+			for (const a of parts ? fuseQuotedRanges(parts, attributes) : expr.args) {
 				const c = convertLeaf(a, attributes, beside);
 				if (!c) return undefined;
 				sub.push(c);
