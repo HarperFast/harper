@@ -189,7 +189,7 @@ export interface CopyBoundChange {
 	 * it out of the mark it gives the pass's sender).
 	 */
 	begins?: string;
-	/** The sender of that pass, by node name: the mark is compared on another node, where ids differ. */
+	/** The sender of that pass, by node name, since ids differ between nodes. A pass begun without it counts against every node. */
 	beginsFrom?: string;
 }
 
@@ -200,7 +200,7 @@ export function isReceivedCopiesMark(value: unknown): value is string {
 /**
  * Names the base copy passes this database has begun receiving from nodes other than `except`, by the token of the
  * latest. A snapshot of it that holds another mark lacks rows no replay of this node's log delivers, since a pass's
- * rows carry no log entry. A pass `except` sent is left out: that node holds every row it copied here. A malformed
+ * rows carry no log entry. A pass recorded as sent by `except` is left out: that node holds every row it copied here. A malformed
  * row throws: read as absent, it would equal the mark of a database that received nothing.
  */
 export function receivedCopiesMark(dbisDb: any, except?: string): string {

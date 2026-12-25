@@ -124,7 +124,7 @@ async function startLeaderBehindItsMember(
 		});
 		ok(!left.some(({ name }) => name === hostname), JSON.stringify(left));
 	};
-	return { leader, copyIntoLeader, removeMember };
+	return { leaderCtx, leader, copyIntoLeader, removeMember };
 }
 
 async function startHeldJoiner(ctx, leader, started, holdMs) {
@@ -138,6 +138,10 @@ async function startHeldJoiner(ctx, leader, started, holdMs) {
 	await waitForLogLine(joinerCtx.harper, RESTORED, undefined, 60_000);
 	return { joinerCtx, restoredAt: lineTime(await readLog(joinerCtx.harper), RESTORED) };
 }
+
+/** A joiner restarted at `debug` logs its requests: this one still held only its snapshot, and presented the mark. */
+const waitForMarkPresented = (joiner) =>
+	waitForLogLine(joiner, 'snapshotCopies', `${joiner.hostname} to present the mark of its snapshot`, 60_000);
 
 const copyReason = (joiner) =>
 	`Peer ${joiner.hostname} requested replication of database ${DATABASE} from its snapshot join`;
@@ -311,6 +315,83 @@ suite(
 );
 
 suite(
+	'Clone Node - a joiner that reached its leader through a relay first is still owed the copy (harper#5204)',
+	{ timeout: 900_000 },
+	(ctx) => {
+		const expected = new Map();
+		const started = [];
+
+		after(() => teardownStarted(started));
+
+		test('a joiner whose first news since its snapshot came through a relay is copied to once the leader is back', async () => {
+			const { leaderCtx, leader, copyIntoLeader, removeMember } = await startLeaderBehindItsMember(
+				ctx,
+				expected,
+				started
+			);
+			const relayCtx = await startCloneContext(ctx, leader);
+			started.push(relayCtx);
+			await waitForAvailable(relayCtx.harper);
+			await put(leader, [{ id: 'before-join', value: 'from-leader' }]);
+			await waitForCondition(async () => (await rows(relayCtx.harper)).has('before-join'), {
+				timeoutMs: 60_000,
+				description: 'the relay to follow the leader',
+			});
+			expected.set('before-join', 'from-leader');
+			const joinerCtx = await startCloneContext(ctx, leader);
+			started.push(joinerCtx);
+			await waitForAvailable(joinerCtx.harper);
+			await assertRestoredFromSnapshot(joinerCtx.harper, leader);
+
+			// the idle leader has moved the joiner nowhere, and neither node may meet the member, whose rows must reach
+			// the joiner through the leader alone
+			await killHarper(joinerCtx);
+			await killHarper(relayCtx);
+			await copyIntoLeader();
+			await removeMember();
+
+			await startHarper(relayCtx, {
+				config: nodeConfig(relayCtx.harper.hostname),
+				env: { HARPER_NO_FLUSH_ON_EXIT: true },
+			});
+			await waitForAvailable(relayCtx.harper);
+			await put(leader, [{ id: 'through-relay', value: 'from-leader' }]);
+			expected.set('through-relay', 'from-leader');
+			await waitForCondition(async () => (await rows(relayCtx.harper)).has('through-relay'), {
+				timeoutMs: 60_000,
+				description: 'the relay to follow the leader again',
+			});
+			ok(!(await readLog(leader)).includes(copyStartLine(joinerCtx.harper)), 'no copy was owed at the join');
+
+			const { hostname } = leader;
+			await killHarper(leaderCtx);
+			const joinerConfig = nodeConfig(joinerCtx.harper.hostname, 'debug');
+			// without this the joiner waits for its leader rather than ask the relay
+			joinerConfig.replication.failover = true;
+			await startHarper(joinerCtx, { config: joinerConfig, env: { HARPER_NO_FLUSH_ON_EXIT: true } });
+			const joiner = joinerCtx.harper;
+			await waitForMarkPresented(joiner);
+			await waitForCondition(async () => (await rows(joiner)).has('through-relay'), {
+				timeoutMs: 120_000,
+				description: "the leader's write to reach the joiner through the relay",
+			});
+			ok(!(await rows(joiner)).has('member-new-0'), 'the relay had none of the rows the leader received by copy');
+
+			await startHarper(leaderCtx, { config: nodeConfig(hostname), env: { HARPER_NO_FLUSH_ON_EXIT: true } });
+			const restarted = withAdminAuthorization(leaderCtx.harper);
+			await waitForSameRows([restarted, joiner], expected, 'the joiner to hold what the leader holds');
+			const leaderLog = await readLog(restarted);
+			ok(
+				leaderLog.includes(`${copyReason(joiner)}, and this node began receiving a base copy`),
+				leaderLog.slice(-4000)
+			);
+			ok(leaderLog.includes(copyStartLine(joiner)), 'the leader sent the joiner a base copy');
+			await assertLiveWritesReach(restarted, joiner, expected);
+		});
+	}
+);
+
+suite(
 	'Clone Node - a joiner that sends the leader a base copy is not copied back to (harper#5204)',
 	{ timeout: 900_000 },
 	(ctx) => {
@@ -354,11 +435,12 @@ suite(
 			const margin = heldAt + PASS_MS - Date.now();
 			ok(margin > 30_000, `the joiner must stop while the leader still holds its copy, with ${margin}ms left`);
 			await startHarper(joinerCtx, {
-				config: nodeConfig(joinerCtx.harper.hostname),
+				config: nodeConfig(joinerCtx.harper.hostname, 'debug'),
 				env: { HARPER_NO_FLUSH_ON_EXIT: true },
 			});
 			const joiner = joinerCtx.harper;
 			await waitForAvailable(joiner);
+			await waitForMarkPresented(joiner);
 			await assertLiveWritesReach(leader, joiner, expected);
 			const leaderLog = await readLogSince(leader, mark);
 			ok(!leaderLog.includes(copyReason(joiner)), leaderLog.slice(-4000));

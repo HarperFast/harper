@@ -16,6 +16,7 @@ const LEADER_OWN_KEYS = [
 	'ownOriginLogVouch',
 	'cloneCopyComplete',
 	'baseCopyComplete',
+	'snapshotCompared',
 	'lockEverRecloned',
 ];
 

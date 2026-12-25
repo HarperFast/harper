@@ -27,12 +27,21 @@ describe('A node that joined from a snapshot, asking the source it was taken fro
 	const onJoinStart = { seqId: positionBefore(FLOOR) };
 	const present = (overrides = {}) => {
 		const state = { joined, node: 'clone', source: 'leader', sourceId: 0, row: onJoinStart, cursor: undefined };
-		Object.assign(state, { copied: false }, overrides);
-		const { node, source, sourceId, row, cursor, copied } = state;
-		return snapshotCopiesToPresent(state.joined, node, source, sourceId, row, cursor, () => copied);
+		Object.assign(state, { copied: false, compared: false }, overrides);
+		const { node, source, sourceId, row, cursor, copied, compared } = state;
+		return snapshotCopiesToPresent(
+			state.joined,
+			node,
+			source,
+			sourceId,
+			row,
+			cursor,
+			() => copied,
+			() => compared
+		);
 	};
 
-	it('presents the mark of its snapshot while nothing has arrived on that route', () => {
+	it('presents the mark of its snapshot from the join start', () => {
 		assert.strictEqual(present(), '+pass-1');
 	});
 	it('presents a mark that matches nothing when its join was stamped without one', () => {
@@ -54,18 +63,32 @@ describe('A node that joined from a snapshot, asking the source it was taken fro
 		// a copy ends at the source's last entry, and behind an idle source that is below the join start
 		assert.strictEqual(present({ copied: true }), undefined);
 	});
-	it('reads whether a copy finished only for a route still on the join start', () => {
-		const unread = () => assert.fail('read the completed-copy record');
-		const args = [joined, 'clone', 'leader', 0];
-		assert.strictEqual(snapshotCopiesToPresent(...args, { seqId: FLOOR + 5 }, undefined, unread), undefined);
+	it('still presents its mark once the route has moved, until the source is known to have compared it', () => {
+		const moved = { row: { seqId: FLOOR + 5 } };
+		assert.strictEqual(present(moved), '+pass-1', 'a relay moves the route and compares nothing');
+		assert.strictEqual(present({ ...moved, copied: true }), undefined);
+		assert.strictEqual(present({ compared: true }), '+pass-1', 'nothing received: a pass since would go unseen');
+	});
+	it('reads what the source answered only where that decides the mark', () => {
+		const unread = () => assert.fail('read a record of the source’s answer');
+		const { sourceCopies: _dropped, ...unmarked } = joined;
+		const moved = { seqId: FLOOR + 5 };
+		const ask = (stamp, row, cursor, compared = unread) =>
+			snapshotCopiesToPresent(stamp, 'clone', 'leader', 0, row, cursor, unread, compared);
+		assert.strictEqual(ask(unmarked, moved), undefined);
 		assert.strictEqual(
-			snapshotCopiesToPresent(undefined, 'clone', 'leader', 0, onJoinStart, undefined, unread),
+			ask(joined, moved, undefined, () => true),
 			undefined
 		);
-		assert.strictEqual(snapshotCopiesToPresent(...args, onJoinStart, { currentTable: 'Item' }, unread), undefined);
+		assert.strictEqual(ask(undefined, onJoinStart), undefined);
+		assert.strictEqual(ask(joined, onJoinStart, { currentTable: 'Item' }), undefined);
 	});
 	for (const [label, overrides] of [
-		['once anything has arrived on the route', { row: { seqId: FLOOR + 5 } }],
+		['once the source compared it and the route has moved', { row: { seqId: FLOOR + 5 }, compared: true }],
+		[
+			'for a join stamped without a mark once the route has moved',
+			{ joined: { ...joined, sourceCopies: undefined }, row: { seqId: FLOOR + 5 } },
+		],
 		['with no position for the source', { row: undefined }],
 		['while a copy from the source is being resumed', { cursor: { copyStartTime: 1, currentTable: 'Item' } }],
 		['to a node other than the source', { source: 'member', sourceId: 2 }],
