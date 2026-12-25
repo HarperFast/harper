@@ -74,7 +74,7 @@ export function readBound(value: unknown, attribute: ReadAttribute | undefined, 
 	return [{ comparator, value }];
 }
 
-/** The seeks for a range (BETWEEN is `ge` and `le`), of more than two bounds only with a quoted one on an untyped attribute. */
+/** The seeks for a range; more than two bounds are read only with a quoted one on an untyped attribute. */
 export function readRange(bounds: Bound[], attribute: ReadAttribute | undefined): BoundReading {
 	const type = typeOf(attribute);
 	if (type === 'Boolean') return booleanSeeks(bounds) ?? [{ comparator: 'gt', value: true }];
@@ -161,7 +161,7 @@ function readMixedRange(bounds: Bound[]): BoundReading {
 	let textLow: End = { value: '', inclusive: true };
 	let textHigh: End | undefined;
 	let texts = true;
-	const floors: Bound[] = [];
+	let floor: End | undefined;
 	for (const [value, comparator] of bounds) {
 		const lower = comparator === 'gt' || comparator === 'ge';
 		const inclusive = comparator === 'ge' || comparator === 'le';
@@ -176,14 +176,16 @@ function readMixedRange(bounds: Bound[]): BoundReading {
 			else textHigh = textHigh ? tighter(textHigh, { value, inclusive }, -1) : { value, inclusive };
 		} else if (!lower)
 			texts = false; // every string sorts after a number
-		else floors.push([value, comparator]);
+		else floor = floor ? tighter(floor, { value, inclusive }, 1) : { value, inclusive };
 	}
 	if (numbers && isInterval(numberLow, numberHigh)) seeks.push(interval(numberLow, numberHigh));
 	if (texts && !textHigh) seeks.push({ comparator: textLow.inclusive ? 'ge' : 'gt', value: textLow.value });
 	else if (texts && isInterval(textLow, textHigh)) {
 		const seek = interval(textLow, textHigh);
-		if (floors.length > 0)
-			seek.check = (text) => floors.every(([value, comparator]) => holds(compareValues(text, value), comparator));
+		if (floor) {
+			const { value, inclusive } = floor;
+			seek.check = (text) => holds(compareValues(text, value), inclusive ? 'ge' : 'gt');
+		}
 		seeks.push(seek);
 	}
 	// no key sorts between false and true
