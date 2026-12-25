@@ -16,7 +16,7 @@ const {
 	conditionUsesIndex,
 	conditionIsPushable,
 } = require('#src/sqlEngine/optimizer/whereToConditions');
-const { WHOLE_NULL } = require('#src/resources/search');
+const { STRING_CHECK, WHOLE_NULL } = require('#src/resources/search');
 
 const col = (name) => ({ kind: 'column', name });
 const lit = (value) => ({ kind: 'literal', value });
@@ -290,7 +290,27 @@ describe('sqlEngine whereToConditions: date text in the row filter', () => {
 			assert.strictEqual(compilePredicate(residual(predicate))(later), expected, JSON.stringify(predicate));
 	});
 
-	it('leaves a typed or list column, a full ISO date, other text and an unknown schema as they were', () => {
+	it('reads a full ISO date by time beside such a bound, wherever the index takes one of them', () => {
+		const zoned = '2025-01-01T00:00:00Z';
+		const and = (...args) => ({ kind: 'logical', op: 'and', args });
+		const range = { kind: 'between', expr: col('at'), low: lit('2024-06-01'), high: lit(zoned) };
+		const unpushable = { kind: 'logical', op: 'or', args: [binop('<', 'at', zoned), binop('=', 'count', 1)] };
+		const indexed = COLUMNS.map((column) => (column.name === 'at' ? { ...column, indexed: true } : column));
+		for (const predicate of [range, and(binop('>=', 'at', '2024-06-01'), binop('<', 'at', zoned))]) {
+			assert.strictEqual(compilePredicate(residual(predicate))({ at: MIDNIGHT + 1 }), false);
+			assert.strictEqual(compilePredicate(residual(predicate))({ at: MIDNIGHT - 1 }), true);
+		}
+		const split = residual(and(binop('>=', 'at', '2024-06-01'), unpushable), indexed);
+		assert.strictEqual(compilePredicate(split)({ at: MIDNIGHT + 1 }), false);
+	});
+
+	it('selects no number by a date that does not exist, with a zone or without', () => {
+		for (const text of ['2025-02-31', '2025-02-31T00:00:00Z'])
+			for (const op of ['<', '>='])
+				assert.strictEqual(compilePredicate(residual(binop(op, 'at', text)))({ at: MIDNIGHT }), false, `${op} ${text}`);
+	});
+
+	it('leaves a typed or list column, a full ISO date alone, other text and an unknown schema as they were', () => {
 		for (const name of ['count', 'day', 'made', 'tags']) {
 			const predicate = binop('<', name, '2025-01-01');
 			assert.strictEqual(residual(predicate), predicate, name);
@@ -308,25 +328,42 @@ describe('sqlEngine whereToConditions: date text in the row filter', () => {
 describe('sqlEngine whereToConditions: an unquoted number below a quoted bound', () => {
 	const UNTYPED = [
 		{ name: 'v', indexed: true },
+		{ name: 'w', indexed: true },
 		{ name: 'n', type: 'Int', indexed: true },
 	];
 	const between = (name, low, high) => ({ kind: 'between', expr: col(name), low: lit(low), high: lit(high) });
+	const logical = (op, ...args) => ({ kind: 'logical', op, args });
 	const convert = (predicate) => whereToConditions(predicate, UNTYPED);
+	const checks = ({ conditions }) =>
+		conditions.flatMap((condition) =>
+			condition.conditions ? checks(condition) : condition[STRING_CHECK] ? [condition] : []
+		);
 
-	it('is checked on stored strings again, and the range still drives the index', () => {
-		const { conditions, residual } = convert(between('v', 0, '20'));
-		assert.ok(conditions.some((condition) => conditionUsesIndex(condition, UNTYPED)));
-		assert.deepStrictEqual(residual, { kind: 'stringBound', expr: col('v'), op: '>=', value: 0 });
+	it('has its seek check each string by number, wherever the two bounds stand', () => {
+		for (const predicate of [
+			between('v', 0, '20'),
+			logical('and', binop('>=', 'v', 0), binop('<=', 'v', '20')),
+			logical('and', binop('>=', 'v', 0), logical('or', binop('<=', 'v', '20'), binop('<=', 'v', '30'))),
+			logical('or', between('v', 0, '20'), binop('=', 'w', '123')),
+		]) {
+			const converted = convert(predicate);
+			assert.strictEqual(converted.residual, undefined, 'LIMIT still pushes');
+			const [condition, ...others] = checks(converted);
+			assert.strictEqual(others.length, 0);
+			for (const text of ['0', '15', '', 'abc']) assert.strictEqual(condition[STRING_CHECK](text), true, text);
+			for (const text of ['-5', ' -5']) assert.strictEqual(condition[STRING_CHECK](text), false, text);
+		}
 	});
 
-	it('adds no check where no string can be over-selected', () => {
+	it('adds no check where key order selects no string too many', () => {
 		for (const predicate of [
 			between('v', '0', '20'),
 			between('v', 0, 20),
 			between('v', '0', 20),
 			between('n', 0, '20'),
 			binop('>=', 'v', 0),
+			logical('and', binop('>=', 'v', 0), binop('<=', 'w', '20')),
 		])
-			assert.strictEqual(convert(predicate).residual, undefined, JSON.stringify(predicate));
+			assert.deepStrictEqual(checks(convert(predicate)), [], JSON.stringify(predicate));
 	});
 });

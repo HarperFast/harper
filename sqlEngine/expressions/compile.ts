@@ -157,19 +157,6 @@ export function compileExpr(expr: ExprNode, qualified = false): CompiledExpr {
 				type: 'boolean',
 			};
 		}
-		case 'stringBound': {
-			const e = compileExpr(expr.expr, qualified);
-			const { op, value } = expr;
-			const readValue = textReader();
-			const readBound = textReader();
-			return {
-				eval: (row) => {
-					const v = e.eval(row);
-					return typeof v !== 'string' || applyBinaryOp(op, v, value, readValue, readBound);
-				},
-				type: 'boolean',
-			};
-		}
 		case 'like': {
 			const e = compileExpr(expr.expr, qualified);
 			const { escape, negated } = expr;

@@ -1387,6 +1387,7 @@ export function searchByIndex(
 		filter = filter ?? filterByType(searchCondition, Table, null, filtered, isPrimaryKey);
 	}
 	if (stringPrefix && index && !needFullScan) end = getStringPrefixUpperBound(start);
+	if (searchCondition[STRING_CHECK]) filter ??= filterByType(searchCondition, Table, null, filtered, isPrimaryKey);
 	if (reverse) {
 		let newEnd = start;
 		start = end;
@@ -2578,6 +2579,11 @@ export function filterByType(searchCondition, Table, context, filtered, isPrimar
 		allowObjectMatching?: boolean
 	) {
 		let thresholdRemainingMisses: number;
+		const stringCheck = searchCondition[STRING_CHECK];
+		if (stringCheck) {
+			const compares = filter;
+			filter = (value) => compares(value) && (typeof value !== 'string' || stringCheck(value));
+		}
 		allowObjectMatching ||= isPrimaryKey;
 		canUseIndex =
 			canUseIndex && // is it a comparator that makes sense to use index
@@ -2838,6 +2844,9 @@ function relationshipScanRuns(table, path: any[], offset: number, comparator, va
 
 // SQL's reading of `ne`: an array or object is a value, so it is not NULL, and an empty array equals no value
 export const WHOLE_NULL = Symbol('wholeNull');
+
+// a test the strings a SQL range selects also have to pass, where key order alone selects too many
+export const STRING_CHECK = Symbol('stringCheck');
 
 // a condition value SQL already read as a typed literal, which `_prepareQueryConditions` must not re-read as URL text
 export const SQL_VALUE = Symbol('sqlValue');

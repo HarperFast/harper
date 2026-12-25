@@ -94,7 +94,5 @@ export type ExprNode =
 	| { kind: 'cast'; expr: ExprNode; targetType: SqlType }
 	| { kind: 'star'; table?: string }
 	| { kind: 'subquery'; query: SelectNode; correlated: boolean }
-	/** Made for the row filter: a bound that reads a stored number or Date by `epoch` and any other value by `text`. */
-	| { kind: 'dateBound'; expr: ExprNode; op: RangeOp; text: string; epoch: number }
-	/** Made for the row filter: a bound that only a stored string has to meet. */
-	| { kind: 'stringBound'; expr: ExprNode; op: RangeOp; value: unknown };
+	// made by the optimizer, never parsed
+	| { kind: 'dateBound'; expr: ExprNode; op: RangeOp; text: string; epoch: number };
