@@ -53,7 +53,12 @@ function lineTime(log, text) {
  * written nothing before, so the leader holds no position for it, and on its next start the member, whose restart
  * lost the proof that its log is its whole history, sends the leader a base copy.
  */
-async function startLeaderBehindItsMember(ctx, expected, started, { leaderEnv = {}, copyTimeoutMs = 60_000 } = {}) {
+async function startLeaderBehindItsMember(
+	ctx,
+	expected,
+	started,
+	{ leaderEnv = {}, copyTimeoutMs = 60_000, removedByMember = [] } = {}
+) {
 	const leaderCtx = { name: ctx.name, harper: await startSeededLeader(ctx, expected) };
 	started.push(leaderCtx);
 	await sleep(FIRST_FLOOR_MS);
@@ -70,7 +75,8 @@ async function startLeaderBehindItsMember(ctx, expected, started, { leaderEnv = 
 	const updated = Array.from({ length: 100 }, (_, i) => ({ id: `seed-${i * 10}`, value: `member-updated-${i}` }));
 	await put(memberCtx.harper, added);
 	await put(memberCtx.harper, updated);
-	// the copy sends the end of the member's log again, which the leader logs: the updates must not be that entry
+	if (removedByMember.length) await remove(memberCtx.harper, removedByMember);
+	// the copy sends the end of the member's log again, which the leader logs: no write above may be that entry
 	const last = [{ id: 'member-last', value: 'member-last' }];
 	await put(memberCtx.harper, last);
 	await sleep(FIRST_FLOOR_MS / 2);
@@ -83,6 +89,7 @@ async function startLeaderBehindItsMember(ctx, expected, started, { leaderEnv = 
 	const leader = withAdminAuthorization(leaderCtx.harper);
 	deepStrictEqual(await rows(leader), expected, 'the leader restarted with only the seed');
 	for (const { id, value } of [...added, ...updated, ...last]) expected.set(id, value);
+	for (const id of removedByMember) expected.delete(id);
 	await sleep(FIRST_FLOOR_MS);
 
 	const copyIntoLeader = async () => {
@@ -136,6 +143,35 @@ const copyReason = (joiner) =>
 	`Peer ${joiner.hostname} requested replication of database ${DATABASE} from its snapshot join`;
 const count = (text, part) => text.split(part).length - 1;
 
+/**
+ * A joiner restores the leader's snapshot and is held there while the leader receives the member's copy, loses the
+ * member and takes `beforeJoin`. It then joins, and must end with the leader's rows by way of a base copy.
+ */
+async function joinAfterCopyIntoLeader(ctx, expected, started, { beforeJoin, ...options } = {}) {
+	const { leader, copyIntoLeader, removeMember } = await startLeaderBehindItsMember(ctx, expected, started, options);
+	const { joinerCtx, restoredAt } = await startHeldJoiner(ctx, leader, started, HOLD_MS);
+	const joiner = joinerCtx.harper;
+	ok(!(await rows(leader)).has('member-new-0'), "the leader lacked the member's rows at the snapshot");
+
+	const mark = await logMark(leader);
+	const copyBeganAt = await copyIntoLeader();
+	await removeMember();
+	await beforeJoin?.(leader);
+	ok(copyBeganAt > restoredAt, 'the copy into the leader began after the joiner restored the snapshot');
+	const margin = restoredAt + HOLD_MS - Date.now();
+	ok(margin > 2_000, `the copy must settle before the joiner joins the leader, with ${margin}ms left`);
+
+	await waitForAvailable(joiner, 240_000);
+	await waitForSameRows([leader, joiner], expected, 'the joiner to hold what the leader holds', 60_000);
+	const leaderLog = await readLogSince(leader, mark);
+	ok(
+		leaderLog.includes(`${copyReason(joiner)}, and this node began receiving a base copy after that snapshot`),
+		`the leader did not say why it copied to the joiner: ${leaderLog.slice(-4000)}`
+	);
+	ok(leaderLog.includes(copyStartLine(joiner)), 'the leader sent the joiner a base copy');
+	return { leader, joinerCtx, mark };
+}
+
 /** Writes made on the leader after the join reach the joiner, so the route is live and only history could be missing. */
 async function assertLiveWritesReach(leader, joiner, expected) {
 	await put(leader, [{ id: 'after-join', value: 'from-leader' }]);
@@ -155,26 +191,8 @@ suite(
 		after(() => teardownStarted(started));
 
 		test('a joiner whose snapshot predates the copy is copied to, and holds what the leader holds', async () => {
-			const { leader, copyIntoLeader, removeMember } = await startLeaderBehindItsMember(ctx, expected, started);
-			const { joinerCtx, restoredAt } = await startHeldJoiner(ctx, leader, started, HOLD_MS);
+			const { leader, joinerCtx, mark } = await joinAfterCopyIntoLeader(ctx, expected, started);
 			const joiner = joinerCtx.harper;
-			ok(!(await rows(leader)).has('member-new-0'), "the leader lacked the member's rows at the snapshot");
-
-			const mark = await logMark(leader);
-			const copyBeganAt = await copyIntoLeader();
-			await removeMember();
-			ok(copyBeganAt > restoredAt, 'the copy into the leader began after the joiner restored the snapshot');
-			const margin = restoredAt + HOLD_MS - Date.now();
-			ok(margin > 2_000, `the copy must settle before the joiner joins the leader, with ${margin}ms left`);
-
-			await waitForAvailable(joiner, 240_000);
-			await waitForSameRows([leader, joiner], expected, 'the joiner to hold what the leader holds', 60_000);
-			const leaderLog = await readLogSince(leader, mark);
-			ok(
-				leaderLog.includes(`${copyReason(joiner)}, and this node began receiving a base copy after that snapshot`),
-				`the leader did not say why it copied to the joiner: ${leaderLog.slice(-4000)}`
-			);
-			ok(leaderLog.includes(copyStartLine(joiner)), 'the leader sent the joiner a base copy');
 			await killHarper(joinerCtx);
 			await startHarper(joinerCtx, {
 				config: nodeConfig(joiner.hostname),
@@ -183,6 +201,32 @@ suite(
 			await waitForAvailable(joinerCtx.harper);
 			await assertLiveWritesReach(leader, joinerCtx.harper, expected);
 			deepStrictEqual(count(await readLogSince(leader, mark), copyStartLine(joiner)), 1, 'one base copy to the joiner');
+		});
+	}
+);
+
+suite(
+	'Clone Node - the copy a joiner is owed carries deletes its snapshot predates (harper#5204)',
+	{ timeout: 900_000 },
+	(ctx) => {
+		const expected = new Map();
+		const started = [];
+
+		after(() => teardownStarted(started));
+
+		test('a joiner drops the snapshot rows the leader has since deleted, itself or by copy', async () => {
+			const { leader, joinerCtx } = await joinAfterCopyIntoLeader(ctx, expected, started, {
+				removedByMember: ['seed-13'],
+				beforeJoin: async (leader) => {
+					ok((await rows(leader)).has('seed-7'), 'the leader still held the row at the snapshot');
+					await remove(leader, ['seed-7']);
+					expected.delete('seed-7');
+					// a copy may send the end of the leader's log again: the delete must not be that entry
+					await put(leader, [{ id: 'leader-last', value: 'leader-last' }]);
+					expected.set('leader-last', 'leader-last');
+				},
+			});
+			await assertLiveWritesReach(leader, joinerCtx.harper, expected);
 		});
 	}
 );
