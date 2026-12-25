@@ -1055,6 +1055,33 @@ describe('Per-origin subscription checkpoints (harper-pro#922 items 3–4)', fun
 			assert.throws(mark, (error) => error.statusCode === 410);
 		});
 
+		it('waits for its own sync before rows may apply, and holds up no other pass while it does', async function () {
+			if (!isRocksDB) return this.skip();
+			const T = tableInOwnDatabase();
+			const rootStore = T.primaryStore.rootStore;
+			const { syncWal } = rootStore;
+			const syncs = [];
+			rootStore.syncWal = () => new Promise((resolve, reject) => syncs.push({ resolve, reject }));
+			try {
+				const begin = (peer, pass) =>
+					writeCopyBounds(rootStore, peer, { at: ['reserved', pass], fence: 400, begins: pass });
+				let applied = false;
+				const first = begin(7, 'pass-1').then(() => (applied = true));
+				await waitFor(() => syncs.length === 1);
+				const afterFirst = receivedCopiesMark(T.dbisDB);
+				const second = begin(8, 'pass-2');
+				await waitFor(() => syncs.length === 2);
+				assert.notStrictEqual(receivedCopiesMark(T.dbisDB), afterFirst, 'the second pass is recorded');
+				assert.strictEqual(applied, false, 'the first pass still waits for its sync');
+				syncs[0].resolve();
+				await first;
+				syncs[1].reject(new Error('sync failed'));
+				await assert.rejects(second, /sync failed/);
+			} finally {
+				rootStore.syncWal = syncWal;
+			}
+		});
+
 		it('leaves a pass out of the mark it gives the node that sent it', async () => {
 			const T = tableInOwnDatabase();
 			const rootStore = T.primaryStore.rootStore;

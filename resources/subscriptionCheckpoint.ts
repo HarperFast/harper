@@ -327,14 +327,14 @@ export async function writeCopyBounds(
 					}
 					changed = true;
 				}
-				// copied rows are applied once this resolves and must not outlast the fence that refuses their gap, or the
-				// pass row that tells a snapshot taken before them apart; one an earlier write committed and failed to
-				// sync is synced here
-				if ((fence !== undefined || begins !== undefined) && typeof rootStore.syncWal === 'function')
-					await rootStore.syncWal();
 			});
 		try {
 			await (begins === undefined ? write() : dbisDb.withLock(passKey, write));
+			// copied rows are applied once this resolves and must not outlast the fence that refuses their gap, or the
+			// pass row that tells a snapshot taken before them apart; one an earlier write committed and failed to
+			// sync is synced here, past the locks, so no peer's pass waits on another's sync
+			if ((fence !== undefined || begins !== undefined) && typeof rootStore.syncWal === 'function')
+				await rootStore.syncWal();
 		} catch (error) {
 			// a commit whose sync then failed is still visible, so its readers recheck
 			if (committed) Atomics.add(epoch, 0, 1);

@@ -1029,17 +1029,18 @@ const SNAPSHOT_COMPARED = Symbol.for('snapshotCompared');
 
 const snapshotJoins = new WeakMap<object, SnapshotJoin | undefined>();
 const unreadableJoins = new WeakSet<object>();
-const unreadableSnapshotAnswers = new Set<string>();
+const unreadableSnapshotAnswers = new WeakMap<object, Set<string>>();
 /** Whether a row recording that the source answered exists; one that cannot be read counts as absent, which costs a copy at most. */
 function snapshotAnswerRecorded(dbisDB: any, key: symbol, node: string, nodeId: number, databaseName: string): boolean {
-	const route = `${databaseName}\0${node}\0${key.description}`;
+	const route = `${node}\0${key.description}`;
 	try {
 		const recorded = dbisDB?.getSync([key, nodeId]) !== undefined;
-		unreadableSnapshotAnswers.delete(route);
+		unreadableSnapshotAnswers.get(dbisDB)?.delete(route);
 		return recorded;
 	} catch (error) {
-		if (!unreadableSnapshotAnswers.has(route)) {
-			unreadableSnapshotAnswers.add(route);
+		const unreadable = unreadableSnapshotAnswers.get(dbisDB) ?? new Set();
+		if (!unreadable.has(route)) {
+			unreadableSnapshotAnswers.set(dbisDB, unreadable.add(route));
 			logger.warn?.(
 				`Could not read how ${node} answered this node's snapshot of ${databaseName}; asking it as a node still on its snapshot`,
 				error
