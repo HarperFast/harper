@@ -534,7 +534,7 @@ describe('SQL v2 reads a pushed literal as SQL, not as URL text', function () {
 				);
 			}
 			await sql(`DELETE FROM test.SqlPushdownLiteralMixed WHERE vi BETWEEN 0 AND '20'`);
-			assert.deepStrictEqual(await mixed('id > 0'), [1, 5, 6, 7, 9, 11, 13]);
+			assert.deepStrictEqual(await mixed(`grp = 'g'`), [1, 5, 6, 7, 9, 11, 13]);
 		});
 
 		it('checks a list element by element', async () => {
@@ -545,8 +545,11 @@ describe('SQL v2 reads a pushed literal as SQL, not as URL text', function () {
 				[23, ['-5', '15']],
 			])
 				await tables.Mixed.put({ id, grp: 'list', vi });
-			for (const where of [`grp = 'list' AND vi BETWEEN 2 AND '20'`, `vi BETWEEN 2 AND '20' AND id >= 20`])
+			for (const where of [`grp = 'list' AND vi BETWEEN 2 AND '20'`, `vi BETWEEN 2 AND '20' AND grp = 'list'`])
 				assert.deepStrictEqual([...new Set(await mixed(where))], [20, 22, 23], where);
+			await tables.Mixed.put({ id: 24, grp: 'spread', vi: ['10', '30'], w: 1 });
+			for (const where of [`vi >= '15' AND vi <= '25' AND w = 1`, `(vi >= '15' AND vi <= '25' AND w = 1 OR id = 999)`])
+				assert.deepStrictEqual(await mixed(`${where} AND grp = 'spread'`), [], `${where}: no element is in the range`);
 		});
 
 		it('is exact in each branch of an OR whose other branch the index reads its own way', async () => {
@@ -600,7 +603,7 @@ describe('SQL v2 reads a pushed literal as SQL, not as URL text', function () {
 				for (const engine of ['new', 'auto'])
 					assert.deepStrictEqual(await mixed(`${where} AND grp = 'joined'`, engine), expected, `${engine} ${where}`);
 			assert.deepStrictEqual(
-				await mixed(`(vi >= 0 OR id = 999) AND vi <= '9007199254740993' AND id > 49`),
+				await mixed(`(vi >= 0 OR id = 999) AND vi <= '9007199254740993' AND id > 49 AND id < 54`),
 				[50, 51, 53]
 			);
 		});
@@ -622,6 +625,7 @@ describe('SQL v2 reads a pushed literal as SQL, not as URL text', function () {
 		});
 
 		it('reads a string longer than an index key in the snapshot of its scan', async function () {
+			// LMDB keeps no read snapshot across a commit in the same thread
 			if (process.env.HARPER_STORAGE_ENGINE === 'lmdb') this.skip();
 			const long = (number) => ' '.repeat(300) + number;
 			for (const [id, number] of [

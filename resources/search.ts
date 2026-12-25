@@ -998,29 +998,28 @@ function overflowResolver(
 // overflow entry's value) is settled before distinctRecords collapses a record onto one entry
 function admitCoveredEntries(
 	range: any,
-	attributeName: string,
 	coverAttribute: boolean,
-	filter: ((record: any) => boolean) | undefined,
+	admitsKey: ((key: any) => boolean) | undefined,
 	sorting: boolean,
 	resolveOverflow: (sync: boolean, entry: any) => any
 ) {
 	let budget: EventLoopBudget;
-	const admit = (entry) => (filter({ [attributeName]: entry.key }) ? entry : SKIP);
+	const admit = (entry) => (admitsKey(entry.key) ? entry : SKIP);
 	const admitted = range.map(function (entry) {
 		const { key, value: primaryKey } = entry;
 		if (negativeZeroShape(key, primaryKey)) entry.uncovered = true;
 		else if (
 			typeof key === 'string' &&
 			key.length > MAX_SEARCH_KEY_LENGTH &&
-			(coverAttribute || (filter !== undefined && !sorting))
+			(coverAttribute || (admitsKey !== undefined && !sorting))
 		)
 			return resolveOverflow(this?.isSync, entry);
-		if (!filter) return entry;
+		if (!admitsKey) return entry;
 		if (this?.isSync) return admit(entry);
 		const pause = (budget ??= new EventLoopBudget()).pause();
 		return pause ? pause.then(() => admit(entry)) : admit(entry);
 	});
-	if (filter) admitted[CHECKS_BUDGET] = true;
+	if (admitsKey) admitted[CHECKS_BUDGET] = true;
 	return admitted;
 }
 
@@ -1387,7 +1386,9 @@ export function searchByIndex(
 		filter = filter ?? filterByType(searchCondition, Table, null, filtered, isPrimaryKey);
 	}
 	if (stringPrefix && index && !needFullScan) end = getStringPrefixUpperBound(start);
-	if (searchCondition[STRING_CHECK]) filter ??= filterByType(searchCondition, Table, null, filtered, isPrimaryKey);
+	// the seek holds its bounds already, so only the check is left for a string key
+	const keyCheck = filter ? undefined : searchCondition[STRING_CHECK];
+	if (keyCheck) filter = filterByType(searchCondition, Table, null, filtered, isPrimaryKey);
 	if (reverse) {
 		let newEnd = start;
 		start = end;
@@ -1606,14 +1607,14 @@ export function searchByIndex(
 		const resolveOverflow =
 			coverEntries && overflowResolver(Table, searchCondition, attribute_name, filter, filtered, transaction);
 		let budget: EventLoopBudget;
+		const checkActive = filter && getReadTransactionGuard(transaction);
 		const admit = coverEntries && (filter !== undefined || dedupe);
 		const scanned = coverEntries
 			? admit
 				? admitCoveredEntries(
 						index.getRange(rangeOptions),
-						attribute_name,
 						coverAttribute,
-						filter,
+						filter && admitsKey,
 						resolvedComparator === 'sort',
 						resolveOverflow
 					)
@@ -1623,7 +1624,11 @@ export function searchByIndex(
 						? function ({ key, value }) {
 								if (this.isSync) return admitKey(key, value);
 								const pause = (budget ??= new EventLoopBudget()).pause();
-								return pause ? pause.then(() => admitKey(key, value)) : admitKey(key, value);
+								if (!pause) return admitKey(key, value);
+								return pause.then(() => {
+									checkActive?.();
+									return admitKey(key, value);
+								});
 							}
 						: ({ value }) => value
 				);
@@ -1653,9 +1658,11 @@ export function searchByIndex(
 		scanned[CHECKS_BUDGET] = true;
 		return scanned;
 	}
+	function admitsKey(key) {
+		return keyCheck ? typeof key !== 'string' || keyCheck(key) : filter({ [attribute_name]: key });
+	}
 	function admitKey(key, primaryKey) {
-		if (typeof key !== 'string' || key.length <= MAX_SEARCH_KEY_LENGTH)
-			return filter({ [attribute_name]: key }) ? primaryKey : SKIP;
+		if (typeof key !== 'string' || key.length <= MAX_SEARCH_KEY_LENGTH) return admitsKey(key) ? primaryKey : SKIP;
 		// the key holds only the start of the value, and no other element of a list may answer for it
 		const stored = Table.primaryStore.getSync(primaryKey, { transaction })?.[attribute_name];
 		return overflowedValue(stored, key, attribute_name, filter) === undefined ? SKIP : primaryKey;
@@ -2846,7 +2853,7 @@ function relationshipScanRuns(table, path: any[], offset: number, comparator, va
 // SQL's reading of `ne`: an array or object is a value, so it is not NULL, and an empty array equals no value
 export const WHOLE_NULL = Symbol('wholeNull');
 
-// a test the strings a SQL range selects also have to pass, where key order alone selects too many
+// what a string selected by a SQL range also has to pass, where key order alone selects too many
 export const STRING_CHECK = Symbol('stringCheck');
 
 // a condition value SQL already read as a typed literal, which `_prepareQueryConditions` must not re-read as URL text

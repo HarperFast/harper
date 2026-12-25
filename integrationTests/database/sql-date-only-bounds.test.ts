@@ -126,6 +126,13 @@ suite(`SQL date-only bounds on untyped columns [storage=${ENGINE}]`, (ctx: Conte
 		deepStrictEqual(sorted(deleted_hashes), [1, 2, 6, 8]);
 	});
 
+	test('a date that does not exist selects no timestamp', async () => {
+		deepStrictEqual(await select(`__createdtime__ < '2099-02-31'`), []);
+		deepStrictEqual(await select(`at < '2025-02-31'`), [6, 7, 8, 9]);
+		const { deleted_hashes } = await sql(`DELETE FROM data.events WHERE at >= '2020-02-31'`);
+		deepStrictEqual(sorted(deleted_hashes), [6, 7, 8, 9]);
+	});
+
 	test('a column of date strings keeps its text order', async () => {
 		await operation({
 			operation: 'upsert',
