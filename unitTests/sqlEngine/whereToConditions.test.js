@@ -323,6 +323,19 @@ describe('sqlEngine whereToConditions: date text in the row filter', () => {
 				),
 				false,
 			],
+			[
+				and(
+					{
+						kind: 'between',
+						expr: col('at'),
+						low: lit('2024-06-01'),
+						high: lit('2024-12-01T00:00:00Z'),
+						negated: true,
+					},
+					binop('<=', 'at', ISO)
+				),
+				false,
+			],
 			[and(binop('<', 'at', ISO), or(binop('>=', 'at', '2024-06-01'), binop('=', 'count', 2))), false],
 			[
 				and(
@@ -433,6 +446,18 @@ describe('sqlEngine whereToConditions: an unquoted number below a quoted bound',
 			['15', true],
 		])
 			assert.strictEqual(condition[STRING_CHECK](text), passes, text);
+	});
+
+	it('reads two upper bounds as the lower one in key order', () => {
+		// U+E000 sorts before U+1F600 as UTF-8 and after it as UTF-16
+		for (const texts of [
+			['\u{1F600}', '\u{E000}'],
+			['\u{E000}', '\u{1F600}'],
+		]) {
+			const { conditions } = convert(logical('and', binop('<=', 'v', texts[0]), binop('<=', 'v', texts[1])));
+			assert.strictEqual(conditions.length, 1);
+			assert.deepStrictEqual(conditions[0].conditions.at(-1).value, ['', '\u{E000}']);
+		}
 	});
 
 	it('leaves the number a condition of its own, which drives the scan when the row filter answers the quoted bound', () => {

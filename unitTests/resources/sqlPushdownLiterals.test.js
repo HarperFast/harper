@@ -374,6 +374,7 @@ describe('SQL v2 reads a pushed literal as SQL, not as URL text', function () {
 			});
 			await seedDates();
 		});
+		afterEach(seedDates);
 
 		for (const text of ['2025-01-01', '2025-01-01T00:00:00', '2025-01-01 00:00:00', '2025-01-01T00:00']) {
 			for (const op of Object.keys(HOLDS)) {
@@ -392,7 +393,6 @@ describe('SQL v2 reads a pushed literal as SQL, not as URL text', function () {
 						all.filter((id) => !expected.includes(id)),
 						'DELETE'
 					);
-					await seedDates();
 				});
 			}
 		}
@@ -612,6 +612,7 @@ describe('SQL v2 reads a pushed literal as SQL, not as URL text', function () {
 			for (const [where, expected] of [
 				[`vi >= 0 AND vi <= '20.0'`, [53]],
 				[`vi >= '0' AND vi <= '20.0'`, [52, 53]],
+				[`vi >= '0' AND vi <= '20' AND vi <= '20.0'`, [52, 53]],
 				[`vi >= 0 AND vi <= '20' AND vi <= '9'`, [53]],
 				[`vi >= 0 AND vi <= '9007199254740993'`, [53]],
 				[`(vi >= 0 AND vi <= '20' AND w = 1 OR id = 999)`, [53]],

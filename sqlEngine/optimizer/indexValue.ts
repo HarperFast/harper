@@ -199,11 +199,15 @@ const tightest = (floor: End | undefined, next: End) => (floor ? tighter(floor, 
 
 // the end that admits fewer values: for a lower end (`direction` 1) the greater one
 function tighter(current: End, next: End, direction: 1 | -1): End {
-	const order = compareValues(next.value, current.value) * direction;
+	const order = keyOrder(next.value, current.value) * direction;
 	if (order > 0) return next;
 	if (order < 0) return current;
 	return current.inclusive ? next : current;
 }
+
+// an index orders strings by their UTF-8 bytes, which differs from UTF-16 order past U+FFFF
+const keyOrder = (a: unknown, b: unknown) =>
+	typeof a === 'string' && typeof b === 'string' ? Buffer.compare(Buffer.from(a), Buffer.from(b)) : compareValues(a, b);
 
 function isInterval(low: End, high: End): boolean {
 	const order = compareValues(low.value, high.value);
