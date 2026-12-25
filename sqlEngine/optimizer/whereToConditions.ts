@@ -193,37 +193,38 @@ function readDateBounds(exprs: ExprNode[], joined: ExprNode[], attributes: Index
 		if (expr.kind === 'between') {
 			const ends = branchesOf(expr) ?? splitBetween(expr);
 			const beside = [...joined, ...ends];
-			if (!ends.some((end) => boundsByTime(end, beside, attributes))) return expr;
-			return {
-				kind: 'logical',
-				op: expr.negated ? 'or' : 'and',
-				args: ends.map((end) => dateBoundOf(end, attributes) ?? end),
-			};
+			const read = ends.map((end) => dateBoundOf(end, attributes));
+			if (!read.some((bound) => bound && boundsByTime(bound, beside))) return expr;
+			return { kind: 'logical', op: expr.negated ? 'or' : 'and', args: ends.map((end, index) => read[index] ?? end) };
 		}
-		return boundsByTime(expr, joined, attributes) ? dateBoundOf(expr, attributes)! : expr;
+		const bound = dateBoundOf(expr, attributes);
+		return bound && boundsByTime(bound, joined) ? bound : expr;
 	});
 }
 
-function boundsByTime(expr: ExprNode, joined: ExprNode[], attributes: IndexedAttribute[]): boolean {
-	const range = dateBoundOf(expr, attributes) && rangeLeaf(expr);
-	if (!range) return false;
-	const anyBranch = UPPER_COMPARATORS[range.comparator] !== undefined;
-	return isPartialDate(range.value) || joined.some((other) => boundsByPartialDate(other, range.column, anyBranch));
-}
+type DateBound = Extract<ExprNode, { kind: 'dateBound' }>;
 
-function dateBoundOf(expr: ExprNode, attributes: IndexedAttribute[]): ExprNode | undefined {
+function dateBoundOf(expr: ExprNode, attributes: IndexedAttribute[]): DateBound | undefined {
 	const range = rangeLeaf(expr);
-	if (typeof range?.value !== 'string') return undefined;
-	const { column, op, value: text } = range;
-	const epoch = dateTextEpoch(text);
-	if (epoch === undefined || !isUntyped(findAttribute(column, attributes))) return undefined;
-	return { kind: 'dateBound', expr: { kind: 'column', name: column }, op, text, epoch };
+	const epoch = typeof range?.value === 'string' ? dateTextEpoch(range.value) : undefined;
+	if (epoch === undefined || !isUntyped(findAttribute(range!.column, attributes))) return undefined;
+	const { column, op, value } = range!;
+	return { kind: 'dateBound', expr: { kind: 'column', name: column }, op, text: value as string, epoch };
 }
 
-/** Whether `value` is date text other than a full ISO date: without a time or a zone, or naming no real time. */
+function boundsByTime({ expr, op, text, epoch }: DateBound, joined: ExprNode[]): boolean {
+	if (isPartial(text, epoch)) return true;
+	const { name } = expr as Extract<ExprNode, { kind: 'column' }>;
+	const anyBranch = op === '<' || op === '<=';
+	return joined.some((other) => boundsByPartialDate(other, name, anyBranch));
+}
+
+/** Whether date text is other than a full ISO date: without a time or a zone, or naming no real time. */
+const isPartial = (text: string, epoch: number) => !(epoch === epoch && ISO_DATE.test(text));
+
 function isPartialDate(value: unknown): boolean {
 	const epoch = typeof value === 'string' ? dateTextEpoch(value) : undefined;
-	return epoch !== undefined && !(epoch === epoch && ISO_DATE.test(value as string));
+	return epoch !== undefined && isPartial(value as string, epoch);
 }
 
 /** Whether a partial date bounds `column` in `expr`: on either side if it has to hold, and from below in any branch. */
@@ -233,10 +234,11 @@ function boundsByPartialDate(expr: ExprNode, column: string, anyBranch: boolean)
 }
 
 function holdsPartialFloor(expr: ExprNode, column: string): boolean {
-	const parts = branchesOf(expr) ?? (expr.kind === 'logical' ? expr.args : undefined);
-	if (parts) return parts.some((part) => holdsPartialFloor(part, column));
-	return rangesOf(expr).some(
-		(range) => range.column === column && LOWER_COMPARATORS[range.comparator] && isPartialDate(range.value)
+	if (expr.kind === 'logical') return expr.args.some((arg) => holdsPartialFloor(arg, column));
+	// both ends of a BETWEEN are read alike, so a partial date at either makes the other a floor by time
+	const either = expr.kind === 'between';
+	return (either ? splitBetween(expr).flatMap(rangesOf) : rangesOf(expr)).some(
+		(range) => range.column === column && (either || LOWER_COMPARATORS[range.comparator]) && isPartialDate(range.value)
 	);
 }
 
@@ -476,20 +478,24 @@ function quotedRange(
 	return attribute?.indexed && isUntyped(attribute) ? (range as RangeLeaf & { value: string }) : undefined;
 }
 
-// `v >= 'a' AND v <= 'b'` on an untyped attribute is one split range, as `v BETWEEN 'a' AND 'b'` is. A bound the index
-// cannot read stays out of it, and the rest still drives the scan.
+// `v >= 'a' AND v <= 'b'` on an untyped attribute is one split range, as `v BETWEEN 'a' AND 'b'` is. With more bounds
+// than two, one the index cannot read stays out of it, and the rest still drive the scan.
 function fuseQuotedRanges(conjuncts: ExprNode[], attributes: IndexedAttribute[] | undefined): ExprNode[] {
 	if (conjuncts.length < 2) return conjuncts;
-	const groups = new Map<string, ExprNode[]>();
+	const sides = new Map<string, { lower: ExprNode[]; upper: ExprNode[]; readable: ExprNode[] }>();
 	for (const e of conjuncts) {
 		const range = quotedRange(e, attributes);
-		if (!range || isAmbiguousKey(range.value, stringToNumber(range.value))) continue;
-		const group = groups.get(range.column);
-		if (group) group.push(e);
-		else groups.set(range.column, [e]);
+		if (!range) continue;
+		let entry = sides.get(range.column);
+		if (!entry) sides.set(range.column, (entry = { lower: [], upper: [], readable: [] }));
+		entry[LOWER_COMPARATORS[range.comparator] ? 'lower' : 'upper'].push(e);
+		if (!isAmbiguousKey(range.value, stringToNumber(range.value))) entry.readable.push(e);
 	}
 	const fused = new Map<ExprNode, ExprNode[]>();
-	for (const group of groups.values()) if (group.length > 1) for (const e of group) fused.set(e, group);
+	for (const { lower, upper, readable } of sides.values()) {
+		const group = lower.length === 1 && upper.length === 1 ? [lower[0], upper[0]] : readable;
+		if (group.length > 1) for (const e of group) fused.set(e, group);
+	}
 	if (fused.size === 0) return conjuncts;
 	return conjuncts.flatMap((e) => {
 		const group = fused.get(e);
