@@ -393,6 +393,10 @@ const LIVE_BLOB_REUSE_READY = 158;
 const MAX_LIVE_BLOB_OFFERS = 256;
 const MAX_LIVE_BLOB_CANDIDATES = 512;
 const LIVE_BLOB_OFFER_TIMEOUT = 120_000;
+// Reporting a saved blob costs about 100 us at any size, and every new blob pays it. What a repeat then saves grows with
+// the blob: nothing at 64 KB, about the same 100 us at 128 KB, and 360 us here, where one repeat in five pays for the
+// rest. Measured over loopback, where the bytes cost least.
+const LIVE_BLOB_REUSE_ABOVE = 256 * 1024;
 type BlobOffer = [offset: number, fileId: string, offerId: number];
 type BlobOfferResult = [offerId: number, needBody: boolean];
 
@@ -14052,6 +14056,7 @@ export function replicateOverWS(
 								!messageIsCopyFrame &&
 								auditRecord.type === 'put' &&
 								remoteFileId &&
+								blob.size > LIVE_BLOB_REUSE_ABOVE &&
 								Number.isSafeInteger(blob.size)
 							) {
 								(frameBlobReady ??= new Map()).set(remoteFileId, {
