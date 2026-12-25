@@ -2561,6 +2561,47 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 			assert.deepStrictEqual(stagingLeft(fixture.name), []);
 		});
 
+		it('stops at startup before its rollback copy when storage.blobPaths moved its blob root, and resumes once it is put back', async function () {
+			const fixture = await seededDatabase();
+			const { jobId } = await requestRestoreOnRestart(fixture);
+			const staged = stagingLeft(fixture.name);
+			const [blobRoot] = getBlobPathsForDatabaseName(fixture.name);
+			const blobs = statSync(blobRoot).ino;
+			await waitFor(() => filesUnder(blobRoot, () => true).length === 1, {
+				timeout: 30000,
+				message: 'expected only the live blob in the blob root before the restart',
+			});
+			const replaced = filesUnder(blobRoot, () => true).map((path) => relative(blobRoot, path));
+			const configured = env.get(CONFIG_PARAMS.STORAGE_BLOBPATHS);
+			env.setProperty(CONFIG_PARAMS.STORAGE_BLOBPATHS, [join(scratch, `${fixture.name}-moved-blobs`)]);
+			try {
+				await boot(fixture.name);
+			} finally {
+				env.setProperty(CONFIG_PARAMS.STORAGE_BLOBPATHS, configured);
+			}
+			const receipt = receiptOf(fixture.dir);
+			assert.strictEqual(receipt.state, 'terminal');
+			assert.match(receipt.last_error, /storage\.blobPaths changed.*This attempt replaced nothing/);
+			assert.strictEqual(
+				receipt.pre_restore_backup_id,
+				undefined,
+				'no rollback copy was taken of a blob root the swap would not replace'
+			);
+			assert.strictEqual(receipt.pre_restore_started_at, undefined);
+			assert.strictEqual(statSync(blobRoot).ino, blobs, 'the staged blob root was not moved aside');
+			assert.deepStrictEqual(stagingLeft(fixture.name), staged, 'the archive stays staged');
+			assert.strictEqual((await jobTable().get(jobId)).status, JOB_STATUS_ENUM.ERROR);
+
+			await requestRestore(fixture.name, { resume: true });
+			await boot(fixture.name);
+			assert.strictEqual(readRestoreReceipt(fixture.dir).kind, 'absent');
+			assert.deepStrictEqual(await snapshot(loadedItems(fixture.name)), fixture.archived);
+			assert.deepStrictEqual(stagingLeft(fixture.name), []);
+			const [rollbackCopy] = readdirSync(join(backupDirForDatabase(fixture.name), 'blobs'));
+			const copied = join(backupDirForDatabase(fixture.name), 'blobs', rollbackCopy, '0');
+			for (const path of replaced) assert.ok(existsSync(join(copied, path)), `the rollback copy holds ${path}`);
+		});
+
 		it('refuses an upload without on_restart over a pending restart restore of a backup, before reading it', async function () {
 			const fixture = await seededDatabase();
 			await createBackup({ database: fixture.name });

@@ -721,7 +721,7 @@ async function adoptOrTakePreRestoreBackup(lock: RestoreLock, receipt: RestoreRe
 
 /**
  * A source this start's blob paths cannot address, or whose recorded count is malformed, or a staged
- * archive's destination that is a link, or a destination a managed restore would mishandle
+ * archive's destination that configuration moved or that is a link, or a destination a managed restore would mishandle
  * (`assertRestoreDestinationsUsable`), is refused the way a moved database path is: terminally, since
  * another boot would refuse it again.
  */
@@ -847,10 +847,11 @@ export async function runRestartAttempt(found: RestoreReceipt): Promise<boolean>
 		// A source this instance cannot address is refused ahead of the rollback copy it would waste. A
 		// managed manifest that cannot be read yet is left to the full resolution after the copy.
 		if (isStagedReceipt(receipt)) {
-			const { assertStagedPartsUnlinked, assertStagedRootCount, readStagedRecord } =
+			const { assertStagedDestinations, assertStagedPartsUnlinked, assertStagedRootCount, readStagedRecord } =
 				await import('./archiveStaging.ts');
 			const record = readStagedRecord(receipt.staging_dir!, receipt.database);
 			const check = () => {
+				assertStagedDestinations(record, receipt.database_path, blobRoots);
 				assertStagedRootCount(record, blobRoots);
 				assertStagedPartsUnlinked(record);
 			};
