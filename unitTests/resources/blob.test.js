@@ -5,6 +5,7 @@ const { table, getDatabases } = require('#src/resources/databases');
 const { recordUpdater, removeEntry } = require('#src/resources/RecordEncoder');
 const { Readable, PassThrough } = require('node:stream');
 const { EventEmitter } = require('node:events');
+const { syncBuiltinESMExports } = require('node:module');
 const { auditRetention: configuredAuditRetention, setAuditRetention } = require('#src/resources/auditStore');
 const { setMainIsWorker } = require('#src/server/threads/manageThreads');
 const { transaction } = require('#src/resources/transaction');
@@ -595,10 +596,12 @@ describe('Blob test', () => {
 				callback(error);
 				Atomics.sub(table, slot, 1);
 			});
+		syncBuiltinESMExports();
 		try {
 			await deleteBlobAndWait(blob);
 		} finally {
 			fs.unlink = unlink;
+			syncBuiltinESMExports();
 		}
 		assert.equal(claimed, true, 'premise: the hold met the claim');
 		assert.equal(Atomics.load(table, slot), 0);

@@ -329,7 +329,8 @@ export class LMDBTransaction extends DatabaseTransaction {
 							const entry = loadEntry ? loadEntry(write) : write.entry;
 							if (entry?.metadataFlags & HAS_BLOBS) return entry.value;
 						},
-						(write) => write.store.getEntry(write.key)?.value
+						(write) => write.store.getEntry(write.key)?.value,
+						this.sourceApply
 					);
 			try {
 				for (const write of this.writes) {
