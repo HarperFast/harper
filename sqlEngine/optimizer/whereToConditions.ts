@@ -138,8 +138,8 @@ export function whereToConditions(predicate: ExprNode | undefined, attributes?: 
 	if (reread) residuals.push(...reread);
 	const result: ConvertResult = { conditions: fuseRangeBounds(conditions, attributes), operator: 'and' };
 	if (residuals.length > 0) {
-		const dated = quoted ? new Set(joined.flatMap(partialDateColumns)) : undefined;
-		const read = dated?.size ? readDateBounds(residuals, joined, dated, attributes) : residuals;
+		const dated = quoted ? datedColumns(joined) : undefined;
+		const read = dated?.all.size ? readDateBounds(residuals, joined, dated, attributes) : residuals;
 		result.residual = read.length === 1 ? read[0] : { kind: 'logical', op: 'and', args: read };
 	}
 	return result;
@@ -149,12 +149,12 @@ export function whereToConditions(predicate: ExprNode | undefined, attributes?: 
  * `exprs` with the date text bounds on untyped columns read by time, as `readMixedRange` reads them for an index.
  * `joined` holds every condition that has to hold together with them, themselves included. A full ISO date keeps the
  * text order, which puts every number below it, unless one of those bounds its column by a partial date: with one side
- * read by time and the other as text, the range would be open. `dated`: the columns the statement bounds by such a date.
+ * read by time and the other as text, the range would be open. `dated` holds the columns each of them bounds by such a date.
  */
 function readDateBounds(
 	exprs: ExprNode[],
 	joined: ExprNode[],
-	dated: Set<string>,
+	dated: DatedColumns,
 	attributes: IndexedAttribute[]
 ): ExprNode[] {
 	return mapChanged(exprs, (expr) => {
@@ -170,31 +170,46 @@ function readDateBounds(
 		if (expr.kind === 'between') {
 			const ends = branchesOf(expr) ?? splitBetween(expr);
 			const read = ends.map((end) => dateBoundOf(end, dated, attributes));
-			if (!read.some((bound) => bound && boundsByTime(bound, [...ends, ...joined]))) return expr;
+			if (!read.some((bound) => bound && boundsByTime(bound, [...ends, ...joined], dated))) return expr;
 			return { kind: 'logical', op: expr.negated ? 'or' : 'and', args: ends.map((end, index) => read[index] ?? end) };
 		}
 		const bound = dateBoundOf(expr, dated, attributes);
-		return bound && boundsByTime(bound, joined) ? bound : expr;
+		return bound && boundsByTime(bound, joined, dated) ? bound : expr;
 	});
 }
 
 type DateBound = Extract<ExprNode, { kind: 'dateBound' }>;
 
-function dateBoundOf(expr: ExprNode, dated: Set<string>, attributes: IndexedAttribute[]): DateBound | undefined {
+interface DatedColumns {
+	all: Set<string>;
+	of(expr: ExprNode): string[];
+}
+
+function datedColumns(joined: ExprNode[]): DatedColumns {
+	const read = new Map<ExprNode, string[]>();
+	const of = (expr: ExprNode) => {
+		let columns = read.get(expr);
+		if (!columns) read.set(expr, (columns = partialDateColumns(expr)));
+		return columns;
+	};
+	return { all: new Set(joined.flatMap(of)), of };
+}
+
+function dateBoundOf(expr: ExprNode, dated: DatedColumns, attributes: IndexedAttribute[]): DateBound | undefined {
 	const range = rangeLeaf(expr);
-	if (!range || !dated.has(range.column) || typeof range.value !== 'string') return undefined;
+	if (!range || !dated.all.has(range.column) || typeof range.value !== 'string') return undefined;
 	const { column, op, value: text } = range;
 	const epoch = dateTextEpoch(text);
 	if (epoch === undefined || !isUntyped(findAttribute(column, attributes))) return undefined;
 	return { kind: 'dateBound', expr: { kind: 'column', name: column }, op, text, epoch };
 }
 
-function boundsByTime({ expr, op, text, epoch }: DateBound, joined: ExprNode[]): boolean {
+function boundsByTime({ expr, op, text, epoch }: DateBound, joined: ExprNode[], dated: DatedColumns): boolean {
 	if (isPartial(text, epoch)) return true;
 	const { name } = expr as Extract<ExprNode, { kind: 'column' }>;
 	// as text, an upper bound admits every number, so a partial date in one branch beside it is enough
 	const upper = op === '<' || op === '<=';
-	return joined.some((other) => (upper || !branchesOf(other)) && partialDateColumns(other).includes(name));
+	return joined.some((other) => (upper || !branchesOf(other)) && dated.of(other).includes(name));
 }
 
 /** Date text other than a full ISO date: without a time or a zone, or naming no real time. */
