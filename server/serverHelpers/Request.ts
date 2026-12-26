@@ -4,7 +4,7 @@ import type { Socket } from 'node:net';
 import { TLSSocket } from 'node:tls';
 import { EventEmitter, setMaxListeners } from 'node:events';
 import { Readable } from 'node:stream';
-import { Headers as ResponseHeaders } from './Headers.ts';
+import { Headers as ResponseHeaders, SessionHeaders } from './Headers.ts';
 import { NodeAdapterResponse, type AdaptedResponse } from './NodeAdapterResponse.ts';
 import type { ConnectionInfo, ProxiedConnection } from './proxyProtocol.ts';
 import harperLogger from '../../utility/logging/harper_logger.ts';
@@ -37,6 +37,7 @@ export class Request<Body = any> {
 	#aborted = false;
 	public _nodeRequest: IncomingMessage;
 	public _nodeResponse?: NodeServerResponse;
+	public _sessionHeaders = new SessionHeaders(this);
 	public method: string;
 	public url: string;
 	public headers: RequestHeaders;
@@ -305,6 +306,7 @@ export class BunRequest {
 	// Provide _nodeRequest as null for code that checks it; _nodeResponse is not applicable
 	public _nodeRequest: any = null;
 	public _nodeResponse: any = null;
+	public _sessionHeaders = new SessionHeaders(this);
 	public method: string;
 	public url: string;
 	public headers: RequestHeaders;
@@ -425,6 +427,7 @@ export class UwsRequest {
 	#transportAborted = false;
 	public _nodeRequest: any = null;
 	public _nodeResponse: any = null;
+	public _sessionHeaders = new SessionHeaders(this);
 	public method: string;
 	public url: string;
 	public headers: RequestHeaders;

@@ -127,6 +127,8 @@ const AUTHENTICATION_ERROR_MSGS = {
 	NO_USER_TO_MINT_FOR: 'no user to mint a token for; create a user first',
 	SESSION_REFUSED:
 		"A request with 'Origin: null' cannot use a session, because it does not say which site it comes from. Use a token or Basic credentials instead.",
+	SESSION_NEEDS_COOKIE:
+		'A session cannot be signed in over a WebSocket or once the response has started, because its new cookie can no longer be sent. Sign in with an HTTP request before it is answered, or call login() to sign in only this connection.',
 };
 
 const OPERATION_AUTH_ERROR_MSGS = {

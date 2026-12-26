@@ -479,6 +479,8 @@ export async function createUwsServer(options: UwsServerOptions): Promise<UwsSer
 						request.endEarlyHints();
 						res.cork(() => {
 							res.writeStatus('413 Payload Too Large');
+							const sessionHeaders = request._sessionHeaders.take();
+							if (sessionHeaders) for (const [name, value] of sessionHeaders) res.writeHeader(name, value as string);
 							if (!isLast && listsClose(headers.connection)) {
 								res.writeHeader('Connection', 'close');
 								res.writeHeader('content-type', 'text/plain');
@@ -547,7 +549,7 @@ export async function createUwsServer(options: UwsServerOptions): Promise<UwsSer
 			if (request.isAborted || responseCompleted) return;
 			responseCompleted = true;
 			request.endEarlyHints();
-			respondWithError(res, method, release, error, draining);
+			respondWithError(res, request, method, release, error, draining);
 		};
 		let handled: ReturnType<typeof handler>;
 		try {
@@ -641,6 +643,7 @@ export async function createUwsServer(options: UwsServerOptions): Promise<UwsSer
 
 function respondWithError(
 	res: UwsResponse,
+	request: UwsRequest,
 	method: string,
 	release: Release,
 	error: any,
@@ -653,10 +656,13 @@ function respondWithError(
 	} catch {
 		head = statusLine(500);
 	}
+	head += '\r\ncontent-type: text/plain';
+	const sessionHeaders = request._sessionHeaders.take();
+	if (sessionHeaders) for (const [name, value] of sessionHeaders) head = headerLine(head, name, value);
 	// the same renderer as the Node and Bun terminal handlers: the class name is the
 	// error code a client branches on, and it must not depend on the runtime
-	if (method === 'HEAD') respondWithoutBody(res, head + '\r\ncontent-type: text/plain', closeConnection);
-	else res.respond(head + '\r\ncontent-type: text/plain', errorToString(error), closeConnection);
+	if (method === 'HEAD') respondWithoutBody(res, head, closeConnection);
+	else res.respond(head, errorToString(error), closeConnection);
 }
 
 // uWS's end() writes Content-Length: 0 for an empty body, where Node writes none on a response that has
@@ -701,7 +707,12 @@ let headClosesConnection = false;
  * that lists close is left out too and reported in {@link headClosesConnection}, for uWS to write and
  * act on.
  */
-function renderHead(status: unknown, headers: Headers, bodyless: boolean): string | Buffer {
+function renderHead(
+	status: unknown,
+	headers: Headers,
+	bodyless: boolean,
+	sessionHeaders: Headers | undefined
+): string | Buffer {
 	let head = statusLine(status);
 	headClosesConnection = false;
 	// WHATWG Headers comma-join Set-Cookie on iteration, which merges multiple cookies into one and
@@ -745,6 +756,7 @@ function renderHead(status: unknown, headers: Headers, bodyless: boolean): strin
 		else head = headerLine(head, name, value);
 	}
 	if (setCookies) for (const cookie of setCookies) head = headerLine(head, 'set-cookie', cookie);
+	if (sessionHeaders) for (const [name, value] of sessionHeaders) head = headerLine(head, name, value);
 	return NON_ASCII.test(head) ? Buffer.from(head, 'latin1') : head;
 }
 
@@ -785,12 +797,12 @@ function writeResponse(
 	const streaming = body != null && typeof (body as any).pipe === 'function';
 	let head: string | Buffer;
 	try {
-		head = renderHead(status, headers, bodyless);
+		head = renderHead(status, headers, bodyless, request._sessionHeaders.take());
 	} catch (error) {
 		discardSource(body);
 		// the request was already recorded with the handler's status, so this is where the 500 shows
 		logError(errorForLog(error));
-		return respondWithError(res, method, release, error, closing);
+		return respondWithError(res, request, method, release, error, closing);
 	}
 	const closeConnection = headClosesConnection || closing;
 	if (!streaming) {
@@ -801,7 +813,7 @@ function writeResponse(
 		} catch (error) {
 			// thrown before anything was written: a body type uWS cannot send
 			logError(errorForLog(error));
-			respondWithError(res, method, release, error, closing);
+			respondWithError(res, request, method, release, error, closing);
 		}
 		return;
 	}

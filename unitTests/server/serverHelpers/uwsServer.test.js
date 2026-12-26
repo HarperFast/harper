@@ -579,7 +579,10 @@ function afterCompleteResponse(raw) {
 		const overLimitServer = await createUwsServer({
 			socketPath: overLimitSocket,
 			maxBodyBytes: 1024,
-			handler: async (request) => ({ status: 200, body: await readBody(request) }),
+			handler: async (request) => {
+				request._sessionHeaders.headers = new HarperHeaders({ 'Set-Cookie': 'hdb-session=1' }); // as a sign-in does
+				return { status: 200, body: await readBody(request) };
+			},
 		});
 		try {
 			// A real over-limit upload is always this shape: production's default maxBodyBytes is 100 MiB
@@ -592,6 +595,7 @@ function afterCompleteResponse(raw) {
 				body: Buffer.alloc(8192),
 			});
 			assert.strictEqual(res.status, 413);
+			assert.deepStrictEqual(res.headers['set-cookie'], ['hdb-session=1']);
 		} finally {
 			overLimitServer.close();
 			try {

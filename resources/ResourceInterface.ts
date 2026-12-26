@@ -88,7 +88,10 @@ export interface Context {
 	/** The WebSocket subprotocol the handshake answered, when a handler on the port registered it (WebSocket requests only). */
 	webSocketProtocol?: string;
 	/** Check the username and password against the core user table to verify user identity */
-	/** Signs in with a password, or with a Harper or identity-provider token as `token`, and stores the session. */
+	/**
+	 * Signs in with a password, or with a Harper login token or an identity provider's token as `token`, and starts a new
+	 * session. Over a WebSocket, or once the response has started, signs in only the connection.
+	 */
 	login?: (username: string | undefined, password?: string, token?: string) => Promise<void>;
 	/** Describes the current cookie-based session if it is present and grants the capacity to delete it. authentication.enableSessions must be turned on in the harperdb-config.yaml  */
 	session?: Session;

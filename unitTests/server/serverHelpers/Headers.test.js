@@ -3,9 +3,11 @@ const assert = require('assert');
 
 const {
 	Headers,
+	SessionHeaders,
 	appendHeader,
 	mergeHeaders,
 	toWriteHeadHeaders,
+	withSessionHeaders,
 	addVaryHeader,
 } = require('#src/server/serverHelpers/Headers');
 describe('Test Headers', () => {
@@ -455,6 +457,22 @@ describe('toWriteHeadHeaders', () => {
 		} finally {
 			await new Promise((resolve) => server.close(resolve));
 		}
+	});
+});
+
+describe('withSessionHeaders', () => {
+	it("adds the session's headers beside the given ones, and leaves those as they are", () => {
+		const given = { 'set-cookie': ['a=1', 'b=2'], 'X-A': '1' };
+		const session = new SessionHeaders();
+		assert.strictEqual(withSessionHeaders(given, session), given);
+		assert.strictEqual(withSessionHeaders(given, undefined), given);
+		session.headers = new Headers({ 'Set-Cookie': 'hdb-session=1', 'X-Hdb-Session': 'Secure' });
+		assert.deepStrictEqual(withSessionHeaders(given, session), {
+			'set-cookie': ['a=1', 'b=2', 'hdb-session=1'],
+			'X-A': '1',
+			'X-Hdb-Session': 'Secure',
+		});
+		assert.deepStrictEqual(given, { 'set-cookie': ['a=1', 'b=2'], 'X-A': '1' });
 	});
 });
 
