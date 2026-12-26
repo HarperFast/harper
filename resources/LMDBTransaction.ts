@@ -41,6 +41,7 @@ import { Transaction as RocksTransaction } from '@harperfast/rocksdb-js';
 import type { RootDatabaseKind } from './databases.ts';
 
 const MAX_OPTIMISTIC_SIZE = 100;
+const storesRowAgain = (write: TransactionWrite) => write.fullUpdate === false || write.keepsRow;
 const trackedTxns = new Set<DatabaseTransaction>();
 function latestAuditPosition(store: any): number | undefined {
 	if (store) for (const key of store.getKeys({ start: Infinity, end: 1, reverse: true, limit: 1 })) return key;
@@ -325,7 +326,7 @@ export class LMDBTransaction extends DatabaseTransaction {
 				: holdReferencedBlobs(
 						this.writes,
 						(write) => {
-							if (write.fullUpdate !== false && !write.keepsRow) return;
+							if (!storesRowAgain(write)) return;
 							const entry = loadEntry ? loadEntry(write) : write.entry;
 							if (entry?.metadataFlags & HAS_BLOBS) return entry.value;
 						},
@@ -348,8 +349,10 @@ export class LMDBTransaction extends DatabaseTransaction {
 			const write = this.writes[writeIndex++];
 			if (write) {
 				if (write.key != null) {
-					if (retries > 0 || !write.entry) {
-						// if the first optimistic attempt failed, we need to try again with the very latest version
+					if (retries > 0 || !write.entry || (write.entry.metadataFlags & HAS_BLOBS && storesRowAgain(write))) {
+						// If the first optimistic attempt failed, we need to try again with the very latest version. A write that
+						// keeps its row's blobs takes them from the row stored now: this one's files can be gone, also when a
+						// refill gave the row the same version.
 						write.entry = write.store.getEntry(write.key);
 					}
 
@@ -726,16 +729,7 @@ function startMonitoringTxns() {
 					// Read-only long transaction (no atomicity/index risk — e.g. a large scan or export), or a
 					// canonical-source apply/replay that must never drop a write: preserve the prior behavior of
 					// committing to close out the snapshot without poisoning the transaction.
-					try {
-						const result = txn.commit();
-						if ((result as any)?.then) {
-							(result as any).catch((error) => {
-								harperLogger.debug?.(`Error committing timed out transaction: ${error.message}`);
-							});
-						}
-					} catch (error) {
-						harperLogger.debug?.(`Error committing timed out transaction: ${error.message}`);
-					}
+					txn.commitForMonitor();
 					txn.timeout = Math.max(txnExpiration, txn.timeoutBudget ?? 0);
 				}
 			} else {

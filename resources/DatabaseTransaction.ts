@@ -3240,6 +3240,27 @@ export class DatabaseTransaction implements Transaction {
 		return false;
 	}
 
+	/** Commit for the open-transaction monitor. The owner's own commit joins it, and rejects if it failed. */
+	commitForMonitor(): void {
+		let result: MaybePromise<CommitResolution>;
+		try {
+			result = this.commit();
+		} catch (error) {
+			result = Promise.reject(error);
+		}
+		if (typeof (result as any)?.then !== 'function') return;
+		const monitorCommit = result as Promise<CommitResolution>;
+		this.monitorCommit = monitorCommit;
+		monitorCommit.then(
+			() => {
+				if (this.monitorCommit === monitorCommit) this.monitorCommit = undefined;
+			},
+			(error) => {
+				harperLogger.debug?.(`Error committing timed out transaction: ${error.message}`);
+			}
+		);
+	}
+
 	/**
 	 * A submitted native write is this transaction's point of no destructive return. Only a FRESH
 	 * attempt — none already in flight, and no `options.transaction` from an immediate-commit re-entry —
@@ -5430,24 +5451,7 @@ function startMonitoringTxns() {
 					// Read-only long transaction (no atomicity/index risk — e.g. a large scan or export), or a
 					// canonical-source apply/replay that must never drop a write: preserve the prior behavior of
 					// committing to close out the snapshot without poisoning the transaction.
-					let result: MaybePromise<CommitResolution>;
-					try {
-						result = txn.commit();
-					} catch (error) {
-						result = Promise.reject(error);
-					}
-					if ((result as any)?.then) {
-						const monitorCommit = result as Promise<CommitResolution>;
-						txn.monitorCommit = monitorCommit;
-						monitorCommit.then(
-							() => {
-								if (txn.monitorCommit === monitorCommit) txn.monitorCommit = undefined;
-							},
-							(error) => {
-								harperLogger.debug?.(`Error committing timed out transaction: ${error.message}`);
-							}
-						);
-					}
+					txn.commitForMonitor();
 					txn.timeout = Math.max(txnExpiration, txn.timeoutBudget ?? 0);
 				}
 			} else {
