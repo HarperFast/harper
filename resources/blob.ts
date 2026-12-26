@@ -3835,8 +3835,8 @@ function isFileGone(storageInfo: StorageInfo): boolean {
  * Hold the files that a commit's writes reference, so that none can be claimed before its encode marks it, and refuse
  * the commit if one is already gone. Call before the commit queues anything: LMDB keeps what was queued ahead of a
  * throw. Release the holds once every write is encoded.
- * @param keptRecord the stored record whose blobs a write encodes again
- * @param storedRecord the record stored now, as a write's version can name another one than it read
+ * @param keptRecord the row stored now whose blobs a write encodes again, which is written even if a file is missing
+ * @param storedRecord the row stored now, as a write's version can name another one than it read
  * @param sourceApply whether the writes come from a peer or a source
  */
 export function holdReferencedBlobs<W extends { recordBlobs?: Blob[] }>(
@@ -3859,11 +3859,11 @@ export function holdReferencedBlobs<W extends { recordBlobs?: Blob[] }>(
 			(holds ??= new Map()).set(fileId, release);
 		}
 		// A received body fills its file, also one that a stored row lost; only an accepted offer relies on the file.
-		const received = !kept && sourceApply && storageInfo.replicationReceive;
-		const reused = received ? storageInfo.acceptedOffer : !kept && referencesSavedFile(storageInfo);
+		const received = sourceApply && storageInfo.replicationReceive;
+		const reused = !kept && (received ? storageInfo.acceptedOffer : referencesSavedFile(storageInfo));
 		if (storageInfo.fileState?.discarded)
 			throw reused ? new BlobReclamationBusyError(FILE_DELETED) : discardedBlobError();
-		if (!(kept || reused) || !isFileGone(storageInfo)) return;
+		if (!reused || !isFileGone(storageInfo)) return;
 		// A row whose file never arrived has to stay writable. A refused offer is delivered again, with the body.
 		if (!received && collectRetainedFileIds(storedRecord(write))?.has(fileId)) return;
 		throw new BlobReclamationBusyError(FILE_DELETED);

@@ -9,6 +9,7 @@ const { setupTestDBPath } = require('../testUtils');
 const { table } = require('#src/resources/databases');
 const { transaction } = require('#src/resources/transaction');
 const { setMainIsWorker } = require('#src/server/threads/manageThreads');
+const { setTxnExpiration } = require('#src/resources/LMDBTransaction');
 const { waitFor } = require('../waitFor');
 const {
 	createBlob,
@@ -131,28 +132,47 @@ describe('a write that references a reclaimed blob file', function () {
 	}
 
 	// first, while no conflict has made this database's commits exclusive
-	for (const [write, action] of [
-		['put', async (id, context) => Rows.put({ ...(await Rows.get(id, context)), tag: `${id} new` }, context)],
-		['patch', async (id, context) => Rows.patch(id, { tag: `${id} new` }, context)],
-		['publish', async (id, context) => Rows.publish(id, { tag: 'message' }, context)],
+	it('a row filled again with another file, at the version the transaction read, on LMDB', async function () {
+		if (!LMDB) return this.skip();
+		const { id, filePath } = await seed();
+		const { version } = Rows.primaryStore.getEntry(id);
+		const refill = createBlob(randomBytes(20000));
+		await refused(
+			transaction(async (context) => {
+				await Rows.put({ ...(await Rows.get(id, context)), tag: `${id} new` }, context);
+				await call('evict', { key: id });
+				await reclaimed(filePath);
+				await Rows.put({ id, tag: `${id} refilled`, blob: refill }, { timestamp: version });
+				assert.equal(Rows.primaryStore.getEntry(id).version, version, 'premise: the refill has the same version');
+			})
+		);
+		assert.equal(stored(id).tag, `${id} refilled`);
+	});
+
+	for (const [write, action, tag] of [
+		['patch', (id, context) => Rows.patch(id, { tag: `${id} new` }, context), 'new'],
+		['publish', (id, context) => Rows.publish(id, { tag: 'message' }, context), 'refilled'],
+		['relocate', async (id, context) => (await Rows.getResource(id, context))._writeRelocate(id, {}), 'refilled'],
 	])
-		it(`a ${write} to a row filled again with another file, at the version it read, on LMDB`, async function () {
-			if (!LMDB) return this.skip();
-			const { id, filePath } = await seed();
-			const { version } = Rows.primaryStore.getEntry(id);
-			const refill = createBlob(randomBytes(20000));
-			await refused(
-				transaction(async (context) => {
+		for (const [when, refillOptions] of [
+			['at the version it read', (version) => ({ timestamp: version })],
+			['at a new version', () => ({})],
+		])
+			it(`a ${write} keeps the file its row was filled again with, ${when}, on LMDB`, async function () {
+				if (!LMDB) return this.skip();
+				const { id, filePath } = await seed();
+				const { version } = Rows.primaryStore.getEntry(id);
+				const refill = createBlob(randomBytes(20000));
+				await transaction(async (context) => {
 					await action(id, context);
 					await call('evict', { key: id });
 					await reclaimed(filePath);
-					await Rows.put({ id, tag: `${id} refilled`, blob: refill }, { timestamp: version });
-					assert.equal(Rows.primaryStore.getEntry(id).version, version, 'premise: the refill has the same version');
-				})
-			);
-			assert.equal(stored(id).tag, `${id} refilled`);
-			assert.equal(getFileId(stored(id).blob), getFileId(refill));
-		});
+					await Rows.put({ id, tag: `${id} refilled`, blob: refill }, refillOptions(version));
+				});
+				assert.equal(stored(id).tag, `${id} ${tag}`);
+				assert.equal(getFileId(stored(id).blob), getFileId(refill));
+				assert.equal((await (await Rows.get(id)).blob.bytes()).length, 20000);
+			});
 
 	it('after another thread evicts the row', () => rewriteAfter((id) => call('evict', { key: id })));
 	it('after this thread evicts the row', () =>
@@ -320,6 +340,31 @@ describe('a write that references a reclaimed blob file', function () {
 		await deleteBlobAndWait(lost);
 		// not the 503, which would replay the frame until it succeeds
 		await assert.rejects(apply(lost), (error) => /discarded/.test(error.message) && error.code === undefined);
+	});
+
+	it('a refusal reaches a replicated transaction that the open-transaction monitor committed, on LMDB', async function () {
+		if (!LMDB) return this.skip();
+		const { id: offeredId, filePath, blob } = await seed();
+		unlinkSync(filePath);
+		const id = newId();
+		const context = { sourceApply: true };
+		setTxnExpiration(20);
+		try {
+			const applied = transaction(context, async () => {
+				await Rows.get(offeredId, context); // the monitor watches a transaction that has read
+				await Rows.put(
+					{ id, tag: 'applied', blob: useReplicatedBlobFile(createBlob(randomBytes(20000)), blob) },
+					context
+				);
+				const link = context.transaction.next;
+				await waitFor(() => link.monitorCommit, { message: 'the monitor commits' });
+				await link.monitorCommit.catch(() => {});
+			});
+			await refused(applied);
+		} finally {
+			setTxnExpiration(30000);
+		}
+		assert.equal(stored(id), undefined);
 	});
 
 	it('a row whose file cannot be looked up stays writable', async function () {
