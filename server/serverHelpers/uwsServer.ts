@@ -157,8 +157,12 @@ function headerName(name: string): string {
 
 function addHeader(headers: Record<string, string | string[]>, name: string, value: string): void {
 	const existing = headers[name];
-	if (typeof existing === 'string') headers[name] = [existing, value];
-	else if (Array.isArray(existing)) existing.push(value);
+	if (typeof existing === 'string') {
+		// these two are read as text everywhere, so they are joined as on Node
+		if (name === 'cookie') headers[name] = `${existing}; ${value}`;
+		else if (name === 'origin') headers[name] = `${existing}, ${value}`;
+		else headers[name] = [existing, value];
+	} else if (Array.isArray(existing)) existing.push(value);
 	else headers[name] = value;
 }
 
