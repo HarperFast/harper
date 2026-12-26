@@ -30,10 +30,12 @@ function send(
 	url: string,
 	method: string,
 	headers: OutgoingHttpHeaders,
-	body?: string
+	body?: string,
+	localAddress?: string
 ): Promise<[number, any, IncomingHttpHeaders]> {
 	return new Promise((resolveResponse, reject) => {
-		const req = request(url, { method, headers: { Accept: 'application/json', ...headers }, agent: false }, (res) => {
+		const options = { method, headers: { Accept: 'application/json', ...headers }, agent: false, localAddress };
+		const req = request(url, options, (res) => {
 			let text = '';
 			res.setEncoding('utf8');
 			res.on('data', (chunk) => (text += chunk));
@@ -108,7 +110,7 @@ suite('authorizeLocal covers only requests sent from this machine', (ctx: Contex
 				[FORM_BODY, USER_INFO_FORM],
 			] as const) {
 				const [status, refusal] = await send(operations, 'POST', { ...type, ...headers }, body);
-				strictEqual(status, 401, JSON.stringify(refusal));
+				deepStrictEqual([status, refusal.error], [401, 'Must login']);
 			}
 			const [status, user] = await send(whoAmI, 'GET', headers);
 			deepStrictEqual([status, user.username], [200, null]);
@@ -141,6 +143,19 @@ suite('authorizeLocal covers only requests sent from this machine', (ctx: Contex
 				ok(vary?.split(', ').includes(name), `${vary} without ${name}`);
 		}
 	});
+
+	// isLocalPeerAddress() accepts only 127.0.0.x, so on Linux the rest of 127.0.0.0/8 can stand in for another machine
+	test(
+		'a client on another machine that names localhost: no user',
+		{ skip: process.platform !== 'linux' && 'only Linux can connect from all of 127.0.0.0/8' },
+		async () => {
+			const headers = { ...JSON_BODY, Host: 'localhost' };
+			const [status, refusal] = await send(operations, 'POST', headers, USER_INFO, '127.1.0.1');
+			deepStrictEqual([status, refusal.error], [401, 'Must login']);
+			const [, user] = await send(whoAmI, 'GET', { Host: 'localhost' }, undefined, '127.1.0.1');
+			strictEqual(user.username, null);
+		}
+	);
 
 	test('each thread warns once about each header, without its value', async () => {
 		for (const name of ['first', 'second', 'third']) {

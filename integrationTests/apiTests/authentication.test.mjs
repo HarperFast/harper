@@ -9,10 +9,6 @@
  * - `describe_all` with a valid JWT operation token
  *
  * Self-contained: no schema or table setup required.
- *
- * `describe_all with empty credentials` is skipped on Bun: sending
- * `Basic <base64(':')>` (empty user:pass) causes a stack overflow in
- * Harper-on-Bun instead of a graceful 401. Tracked in issue #696.
  */
 import { suite, test, before, after } from 'node:test';
 import assert from 'node:assert';
@@ -20,7 +16,6 @@ import request from 'supertest';
 import { startHarper, teardownHarper } from '@harperfast/integration-testing';
 import { createApiClient } from './utils/client.mjs';
 
-// Empty Basic-auth credentials cause a stack overflow in Harper-on-Bun (issue #696)
 const skipOnBun = process.env.HARPER_RUNTIME === 'bun';
 
 suite('Authentication', (ctx) => {
@@ -70,7 +65,7 @@ suite('Authentication', (ctx) => {
 			.expect(401);
 	});
 
-	test('describe_all with empty credentials returns 401', { skip: skipOnBun }, async () => {
+	test('describe_all with empty credentials returns 401', async () => {
 		await request(client.operationsURL)
 			.post('')
 			.set({
@@ -78,6 +73,7 @@ suite('Authentication', (ctx) => {
 				'Content-Type': 'application/json',
 			})
 			.send({ operation: 'describe_all' })
+			.timeout(15_000)
 			.expect((r) => {
 				assert.ok(r.text.includes('Must login') || r.text.includes('Login failed'), r.text);
 			})
