@@ -367,7 +367,29 @@ describe('a write that references a reclaimed blob file', function () {
 		assert.equal(stored(id), undefined);
 	});
 
+	for (const conflict of [false, true])
+		it(`a monitor's commit ${conflict ? 'that meets a newer row' : 'that waits for a blob'} completes, on LMDB`, async function () {
+			if (!LMDB) return this.skip();
+			const id = newId();
+			await Rows.put({ id, tag: `${id} old` });
+			const context = { sourceApply: true, timestamp: Date.now() + 1000 };
+			setTxnExpiration(200); // the other write lands before the monitor commits
+			try {
+				await transaction(context, async () => {
+					await Rows.get(id, context); // the monitor watches a transaction that has read
+					const blob = conflict ? undefined : createBlob(randomBytes(20000), { saveBeforeCommit: true });
+					await Rows.patch(id, { tag: `${id} new`, blob }, context);
+					if (conflict) await Rows.put({ id, tag: `${id} between`, nested: 'between' }, {});
+					await waitFor(() => stored(id).tag === `${id} new`, { message: 'the monitor stores the write' });
+				});
+			} finally {
+				setTxnExpiration(30000);
+			}
+			assert.equal(stored(id).nested, conflict ? 'between' : undefined);
+		});
+
 	it('a row whose file cannot be looked up stays writable', async function () {
+		if (process.platform === 'win32' || process.getuid() === 0) return this.skip();
 		const { id, filePath } = await seed();
 		const directory = dirname(filePath);
 		chmodSync(directory, 0);

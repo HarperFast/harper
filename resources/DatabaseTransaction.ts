@@ -750,6 +750,8 @@ export type CommitOptions = {
 	 * fresh commit issued while it is still running.
 	 */
 	continuation?: boolean;
+	/** Internal: the link whose own attempt this call goes on with, so it must not wait for that attempt's `monitorCommit`. */
+	resumes?: DatabaseTransaction;
 };
 
 type ReadTransaction = (LMDBTransaction | RocksTransaction) & {
@@ -3273,7 +3275,7 @@ export class DatabaseTransaction implements Transaction {
 	 */
 	commit(options: CommitOptions = {}): MaybePromise<CommitResolution> {
 		if (options.doneWriting && !options.continuation) this.scopeEnding = true;
-		if (this.monitorCommit && !options.transaction) {
+		if (this.monitorCommit && !options.transaction && options.resumes !== this) {
 			return this.monitorCommit.then(
 				() => this.commit(options),
 				(error) => {

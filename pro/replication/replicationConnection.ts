@@ -9785,6 +9785,10 @@ export function replicateOverWS(
 			}
 		}
 	}
+	function hasReusableCandidate(recordOffers: Map<string, number>): boolean {
+		for (const fileId of recordOffers.keys()) if (reusableLiveBlobs.has(fileId)) return true;
+		return false;
+	}
 	/** The stored row's complete files that a record's offers can use, by offered file. Adds their holds to `releases`. */
 	async function findReusableBlobs(
 		recordOffers: Map<string, number>,
@@ -14131,7 +14135,7 @@ export function replicateOverWS(
 				if (
 					!copyStored &&
 					auditRecord.extendedType & HAS_BLOBS &&
-					(recordOffers || resumedBlobOrigins.has(localSourceNodeId))
+					((recordOffers && hasReusableCandidate(recordOffers)) || resumedBlobOrigins.has(localSourceNodeId))
 				) {
 					try {
 						const existing = tableDecoder.getEntry?.(id);
