@@ -97,7 +97,7 @@ const STRICT_LEADER_ENV = { AUTHENTICATION_AUTHORIZELOCAL: 'false' };
 
 const sessionFile = (node) => join(node.dataRootDir, 'tmp', 'clone-leader-session.json');
 // the leader names the cookie after the request's Host: sessionCookiePrefix
-const sessionCookie = (node, sessionId) => `${node.hostname.replace(/\W/, '_')}:9925-hdb-session=${sessionId}`;
+const sessionCookie = (node, sessionId) => `${encodeURIComponent(`${node.hostname}:9925`)}-hdb-session=${sessionId}`;
 
 function cloneOptions(leader, hostname, token, env = {}, config = {}) {
 	return {

@@ -155,7 +155,7 @@ function send(
 const basic = (username: string, password: string) =>
 	'Basic ' + Buffer.from(`${username}:${password}`).toString('base64');
 
-/** The session id in a Set-Cookie; the cookie name is partitioned by the request's Host (<address with the first dot as _>:<port>-hdb-session). */
+/** The session id in a Set-Cookie; the cookie name is partitioned by the request's Host. */
 function sessionIdOf(reply: Reply): string | undefined {
 	const set = reply.headers['set-cookie'];
 	const first = Array.isArray(set) ? set[0] : set;
@@ -164,7 +164,7 @@ function sessionIdOf(reply: Reply): string | undefined {
 
 /** The cookie a client holding session `id` sends to the listener on `port`. */
 const cookieFor = (ctx: ContextWithHarper, id: string, port: number) =>
-	`${loopbackHost(ctx, port).replace(/\W/, '_')}-hdb-session=${id}`;
+	`${encodeURIComponent(loopbackHost(ctx, port))}-hdb-session=${id}`;
 
 async function repeated<T>(count: number, run: () => Promise<T>): Promise<T[]> {
 	const out: T[] = [];

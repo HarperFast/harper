@@ -60,7 +60,7 @@ describe('authentication session helpers', function () {
 		assert.strictEqual(user, undefined);
 		assert.deepStrictEqual(Object.keys(session), ['update']);
 		const cookie = sessionCookie(response);
-		assert.match(cookie, /^example_com-hdb-session=/);
+		assert.match(cookie, /^example\.com-hdb-session=/);
 		assert.deepStrictEqual((await storedSession(cookie)).cart, ['widget']);
 		await databases.system.hdb_session.delete(sessionIdOf(cookie));
 	});
@@ -80,6 +80,25 @@ describe('authentication session helpers', function () {
 		assert.strictEqual(response.headers.get('Set-Cookie'), undefined, 'an existing session is not re-issued');
 		await waitFor(async () => (await storedSession(cookie))?.cart?.[0] === 'gadget');
 		assert.strictEqual((await storedSession(cookie)).user, 'admin');
+		await databases.system.hdb_session.delete(sessionIdOf(cookie));
+	});
+
+	it('uses a session only for the origin that started it', async () => {
+		const origin = 'https://a.b.example';
+		const login = await authenticate(remoteRequest({ origin }), (request) => request.login('admin', 'password'));
+		const cookie = sessionCookie(login.response);
+		await waitFor(async () => (await storedSession(cookie))?.user === 'admin');
+		const userOf = async (headers) => (await authenticate(remoteRequest({ cookie, ...headers }))).user?.username;
+		assert.strictEqual(await userOf({ origin }), 'admin');
+		assert.strictEqual(await userOf({ host: 'a.b.example' }), 'admin', 'a same-origin GET sends no Origin');
+		for (const other of ['a-b.example', 'a_b.example', 'a.b-example', 'a.b.example:8443', 'c.example']) {
+			assert.strictEqual(await userOf({ origin: `https://${other}` }), undefined, other);
+			assert.strictEqual(await userOf({ host: other }), undefined, other);
+		}
+		// the name an earlier release gave both a.b.example and a-b.example
+		const earlier = `a_b.example-hdb-session=${sessionIdOf(cookie)}`;
+		for (const host of ['a.b.example', 'a-b.example', 'a_b.example'])
+			assert.strictEqual(await userOf({ origin: `https://${host}`, cookie: earlier }), undefined, host);
 		await databases.system.hdb_session.delete(sessionIdOf(cookie));
 	});
 

@@ -785,7 +785,7 @@ describe('TypeStrip runtime boundaries', () => {
 					assert.strictEqual(hasStarted(), true);
 					await runStartup();
 					const { authentication } = await import(${JSON.stringify(pathToFileURL(resolve(root, `${prefix}security/auth.${extension}`)).href)});
-					const result = await authentication({headers:{asObject:{host:'example.test',cookie:'example_test-hdb-session=missing'}},ip:'203.0.113.1',method:'GET',pathname:'/',protocol:'http'}, async () => ({status:200,headers:new Headers(),body:{ok:true}}));
+					const result = await authentication({headers:{asObject:{host:'example.test',cookie:'example.test-hdb-session=missing'}},ip:'203.0.113.1',method:'GET',pathname:'/',protocol:'http'}, async () => ({status:200,headers:new Headers(),body:{ok:true}}));
 					assert.strictEqual(result.status, 200);
 					const { closeLoadedDatabases } = await import(${JSON.stringify(pathToFileURL(resolve(root, `${prefix}resources/databases.${extension}`)).href)});
 					await closeLoadedDatabases();

@@ -66,15 +66,21 @@ describe('leaderSession', () => {
 			return json(response, 200, { message: 'ok' });
 		};
 
-	it('names the cookie after the target host, as the leader does', () => {
-		assert.strictEqual(sessionCookieFor('http://10.0.0.5:9925', 'abc'), '10_0.0.5:9925-hdb-session=abc');
-		assert.strictEqual(sessionCookieFor('wss://leader.example:9933', 'abc'), 'leader_example:9933-hdb-session=abc');
+	it('names the cookie after the target host, as this release and the ones before it do', () => {
+		assert.strictEqual(
+			sessionCookieFor('http://10.0.0.5:9925', 'abc'),
+			'10.0.0.5%3A9925-hdb-session=abc; 10_0.0.5:9925-hdb-session=abc'
+		);
+		assert.strictEqual(
+			sessionCookieFor('wss://leader.example:9933', 'abc'),
+			'leader.example%3A9933-hdb-session=abc; leader_example:9933-hdb-session=abc'
+		);
 	});
 
 	it('reads the session id and expiry from Set-Cookie', () => {
 		const parsed = parseSessionCookie([
 			'other=1; Path=/',
-			'127_0.0.1:9925-hdb-session=sid-1; Path=/; Expires=Tue, 01 Oct 8307 19:33:20 GMT; HttpOnly',
+			'127.0.0.1%3A9925-hdb-session=sid-1; Path=/; Expires=Tue, 01 Oct 8307 19:33:20 GMT; HttpOnly',
 		]);
 		assert.strictEqual(parsed.sessionId, 'sid-1');
 		assert.strictEqual(parsed.expiresAt, Date.parse('Tue, 01 Oct 8307 19:33:20 GMT'));
