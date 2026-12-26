@@ -297,6 +297,7 @@ export class LMDBTransaction extends DatabaseTransaction {
 		let unusedBlobs: ReturnType<typeof captureUnusedBlobs>;
 		let committedLogPosition: number | undefined;
 		let writeIndex = 0;
+		let committed: TransactionWrite[] = [];
 		this.writes = this.writes.filter((write) => write); // filter out removed entries
 		this.postCommitNotifications?.clear();
 		const doWrite = (write) => {
@@ -329,7 +330,8 @@ export class LMDBTransaction extends DatabaseTransaction {
 			} finally {
 				releaseBlobs?.();
 			}
-			unusedBlobs = captureUnusedBlobs(this.writes);
+			committed = this.writes.slice();
+			unusedBlobs = captureUnusedBlobs(committed);
 			this.refuseUnconfirmable();
 		};
 		// this uses optimistic locking to submit a transaction, conditioning each write on the expected version
@@ -465,7 +467,7 @@ export class LMDBTransaction extends DatabaseTransaction {
 					}
 					endUnusedBlobCapture(unusedBlobs);
 					// now reset transactions tracking; this transaction be reused and committed again
-					this.clearWrites();
+					this.clearCommittedWrites(committed);
 					this.timestamp = 0;
 					while (this.next) this.detachNext();
 					const completed =
@@ -504,6 +506,20 @@ export class LMDBTransaction extends DatabaseTransaction {
 			txnResolution.next = nextResolution as any;
 		}
 		return txnResolution;
+	}
+
+	/** A write staged while `committed` was landing stays for the next commit; clearWrites() would drop it unstored. */
+	private clearCommittedWrites(committed: TransactionWrite[]): void {
+		if (this.writes.at(-1) !== committed.at(-1)) {
+			for (const write of committed) {
+				write.releaseResidencyMapFence?.();
+				this.detachWrite(write);
+			}
+			this.writes = this.writes.filter((write) => write);
+			this.validated = 0;
+			if (this.writes.length > 0) return;
+		}
+		this.clearWrites();
 	}
 
 	private abortCommitFailure(error, next: DatabaseTransaction | undefined): never {

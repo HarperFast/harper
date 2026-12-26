@@ -331,6 +331,7 @@ describe('a write that references a reclaimed blob file', function () {
 			const id = newId();
 			await Rows.put({ id, tag: `${id} old` });
 			const context = { sourceApply: true, timestamp: Date.now() + 1000 };
+			Rows.primaryStore.retryRisk = 0; // an exclusive commit would load the newer row and never conflict
 			setTxnExpiration(200); // the other write lands before the monitor commits
 			try {
 				await transaction(context, async () => {
@@ -344,7 +345,31 @@ describe('a write that references a reclaimed blob file', function () {
 				setTxnExpiration(30000);
 			}
 			assert.equal(stored(id).nested, conflict ? 'between' : undefined);
+			if (conflict) assert.ok(Rows.primaryStore.retryRisk > 0, 'the first attempt conflicted');
 		});
+
+	it("writes staged while a monitor's commit lands are stored by the transaction's own commit, on LMDB", async function () {
+		if (!LMDB) return this.skip();
+		const [id, lateId] = [newId(), newId()];
+		await Rows.put({ id, tag: `${id} old` });
+		const context = { sourceApply: true };
+		setTxnExpiration(20);
+		try {
+			await transaction(context, async () => {
+				await Rows.get(id, context); // the monitor watches a transaction that has read
+				await Rows.put({ id, tag: `${id} new` }, context);
+				const link = context.transaction.next;
+				while (!link.monitorCommit) await new Promise(setImmediate); // it lands within a few milliseconds
+				await Rows.patch(id, { nested: 'late' }, context);
+				await Rows.put({ id: lateId, tag: 'late' }, context);
+				assert.ok(link.monitorCommit, "staged while the monitor's commit was landing");
+			});
+		} finally {
+			setTxnExpiration(30000);
+		}
+		assert.deepEqual({ ...stored(id) }, { id, tag: `${id} new`, nested: 'late' });
+		assert.equal(stored(lateId)?.tag, 'late');
+	});
 
 	it('a row whose file cannot be looked up stays writable', async function () {
 		if (process.platform === 'win32' || process.getuid() === 0) return this.skip();
