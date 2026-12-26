@@ -49,6 +49,7 @@ import { isLocalPeerAddress } from '../server/serverHelpers/peerAddress.ts';
 import { convertToMS } from '../utility/common_utils.ts';
 import { verifyCertificate } from './certificateVerification/index.ts';
 import { sessionCookiePrefix } from './sessionCookie.ts';
+import { nonLocalHeader } from './localTrust.ts';
 import {
 	authenticationChallenge,
 	credentialRejectionError,
@@ -104,6 +105,7 @@ function envFlag(value: string | undefined): boolean | undefined {
 const DEFAULT_COOKIE_EXPIRES = 'Tue, 01 Oct 8307 19:33:20 GMT';
 
 const MAX_WARNED_STALE_CREDENTIALS = 1024;
+const warnedNonLocalHeaders = new Set<string>();
 let authorizationCache = new Map<string, User | null>();
 let failedCredentials = new Set<string>();
 let warnedStaleCredentials = new Set<string>();
@@ -149,6 +151,19 @@ let authorizeAllAsLocal = false;
 export function bypassAuth() {
 	AUTHORIZE_LOCAL = true;
 	authorizeAllAsLocal = true;
+}
+
+function isSentLocally(method: string, headers: Record<string, any>): boolean {
+	const header = nonLocalHeader(method, headers);
+	if (header === undefined) return true;
+	const { warn } = authLogger.conditional;
+	if (warn && !warnedNonLocalHeaders.has(header)) {
+		warnedNonLocalHeaders.add(header);
+		warn(
+			`authentication.authorizeLocal does not cover a request whose "${header}" header shows a host or site other than localhost. It needs credentials.`
+		);
+	}
+	return false;
 }
 
 /**
@@ -528,7 +543,7 @@ export async function authentication(request, nextHandler) {
 			}
 		} else if (
 			(AUTHORIZE_LOCAL && authorizeAllAsLocal) || // explicit bypass (test mode)
-			(AUTHORIZE_LOCAL && isLocalPeerAddress(request.ip)) ||
+			(AUTHORIZE_LOCAL && isLocalPeerAddress(request.ip) && isSentLocally(request.method, headers)) ||
 			(request?._nodeRequest?.socket?.server?._pipeName &&
 				request?._nodeRequest?.socket?.server?.bypassLocalAuth &&
 				request.ip === undefined) // allow operations API domain socket
@@ -604,7 +619,9 @@ function applyResponseHeaders(request, response, responseHeaders: any[], wasUnau
 	// its absence when no Origin was sent is origin-dependent too — so a shared cache must
 	// partition on Origin either way (#1518)
 	const corsEnabled = request.isOperationsServer ? operationsCors : appsCors;
-	if ((l > 0 || corsEnabled || identityDependent) && typeof response === 'object') {
+	// one URL answers a loopback request as the local user or as nobody, depending on the headers nonLocalHeader() reads
+	const sourceDependent = AUTHORIZE_LOCAL && isLocalPeerAddress(request.ip);
+	if ((l > 0 || corsEnabled || identityDependent || sourceDependent) && typeof response === 'object') {
 		let headers = response.headers;
 		// normalize plain-object headers so get/set below work uniformly
 		if (!headers || typeof headers.set !== 'function') response.headers = headers = new Headers(headers);
@@ -612,7 +629,9 @@ function applyResponseHeaders(request, response, responseHeaders: any[], wasUnau
 			const name = responseHeaders[i++];
 			headers.set(name, responseHeaders[i++]);
 		}
-		if (corsEnabled) addVaryHeader(headers, 'Origin');
+		if (corsEnabled || sourceDependent) addVaryHeader(headers, 'Origin');
+		if (sourceDependent)
+			for (const name of ['Sec-Fetch-Site', 'Sec-Fetch-Mode', 'Sec-Fetch-Dest']) addVaryHeader(headers, name);
 		// #1565: keep identity-dependent responses out of shared caches. An explicit
 		// `public`/`s-maxage` set by the app is RFC 9111's opt-in for shared-caching an
 		// authenticated response, so that is trusted as-is — but only for successfully

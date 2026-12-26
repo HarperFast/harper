@@ -1,0 +1,168 @@
+import { suite, test, before, after } from 'node:test';
+import { ok, strictEqual, deepStrictEqual } from 'node:assert';
+import { readFileSync } from 'node:fs';
+import { request, type IncomingHttpHeaders, type OutgoingHttpHeaders } from 'node:http';
+import { join, resolve } from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
+import WebSocket from 'ws';
+import { setupHarperWithFixture, teardownHarper, type ContextWithHarper } from '@harperfast/integration-testing';
+
+const FIXTURE_PATH = resolve(import.meta.dirname, 'ipv6-local-trust');
+const USER_INFO = JSON.stringify({ operation: 'user_info' });
+const JSON_BODY = { 'Content-Type': 'application/json' };
+const FORM_BODY = { 'Content-Type': 'multipart/form-data; boundary=form' };
+const USER_INFO_FORM = '--form\r\nContent-Disposition: form-data; name="operation"\r\n\r\nuser_info\r\n--form--\r\n';
+
+const LOCAL_SOURCES: [string, OutgoingHttpHeaders][] = [
+	['no browser headers', {}],
+	['a localhost page on another port', { 'Origin': 'http://localhost:5173', 'Sec-Fetch-Site': 'same-site' }],
+];
+const OTHER_SOURCES: [string, OutgoingHttpHeaders][] = [
+	['another site', { 'Origin': 'https://example.com', 'Sec-Fetch-Site': 'cross-site' }],
+	['an opaque origin', { 'Origin': 'null', 'Sec-Fetch-Site': 'cross-site' }],
+	['a name that resolves to loopback', { Host: 'example.com' }],
+	['a container that reaches its host', { Host: 'host.docker.internal:9925' }],
+	['a cross-site subresource', { 'Sec-Fetch-Site': 'cross-site', 'Sec-Fetch-Mode': 'no-cors' }],
+];
+const FOLLOWED_LINK = { 'Sec-Fetch-Site': 'cross-site', 'Sec-Fetch-Mode': 'navigate', 'Sec-Fetch-Dest': 'document' };
+
+function send(
+	url: string,
+	method: string,
+	headers: OutgoingHttpHeaders,
+	body?: string
+): Promise<[number, any, IncomingHttpHeaders]> {
+	return new Promise((resolveResponse, reject) => {
+		const req = request(url, { method, headers: { Accept: 'application/json', ...headers }, agent: false }, (res) => {
+			let text = '';
+			res.setEncoding('utf8');
+			res.on('data', (chunk) => (text += chunk));
+			res.on('error', reject);
+			res.on('end', () => {
+				try {
+					resolveResponse([res.statusCode!, text && JSON.parse(text), res.headers]);
+				} catch {
+					reject(new Error(`${res.statusCode} from ${url}: ${text}`));
+				}
+			});
+		});
+		req.on('error', reject);
+		req.setTimeout(15_000, () => req.destroy(new Error(`no response from ${url}`)));
+		req.end(body);
+	});
+}
+
+function webSocketUser(url: string, headers: OutgoingHttpHeaders): Promise<string | null> {
+	return new Promise((resolveUser, reject) => {
+		const socket = new WebSocket(url, { headers: { Accept: 'application/json', ...headers } as any });
+		const timer = setTimeout(() => socket.terminate(), 15_000);
+		socket.once('message', (data) => {
+			try {
+				resolveUser(JSON.parse(data.toString()).username);
+			} catch {
+				reject(new Error(`WebSocket message from ${url}: ${data}`));
+			}
+			socket.terminate();
+		});
+		socket.once('error', reject);
+		socket.once('close', (code) => {
+			clearTimeout(timer);
+			reject(new Error(`WebSocket closed before a message: ${code}`));
+		});
+	});
+}
+
+suite('authorizeLocal covers only requests sent from this machine', (ctx: ContextWithHarper) => {
+	let operations: string;
+	let whoAmI: string;
+
+	before(async () => {
+		// cacheTTL is also how often authentication clears its caches, which must not include the warnings already given
+		await setupHarperWithFixture(ctx, FIXTURE_PATH, {
+			config: { authentication: { authorizeLocal: true, cacheTTL: 50 } },
+		});
+		operations = ctx.harper.operationsAPIURL;
+		whoAmI = new URL('/WhoAmI/', ctx.harper.httpURL).href;
+	});
+	after(() => teardownHarper(ctx));
+
+	for (const [name, headers] of LOCAL_SOURCES) {
+		test(`${name}: the local user`, async () => {
+			for (const [type, body] of [
+				[JSON_BODY, USER_INFO],
+				[FORM_BODY, USER_INFO_FORM],
+			] as const) {
+				const [status, user] = await send(operations, 'POST', { ...type, ...headers }, body);
+				deepStrictEqual([status, user.username], [200, 'local']);
+			}
+			const [status, user] = await send(whoAmI, 'GET', headers);
+			deepStrictEqual([status, user.username], [200, 'local']);
+			strictEqual(await webSocketUser(whoAmI.replace('http', 'ws'), headers), 'local');
+		});
+	}
+
+	for (const [name, headers] of OTHER_SOURCES) {
+		test(`${name}: no user without credentials`, async () => {
+			for (const [type, body] of [
+				[JSON_BODY, USER_INFO],
+				[FORM_BODY, USER_INFO_FORM],
+			] as const) {
+				const [status, refusal] = await send(operations, 'POST', { ...type, ...headers }, body);
+				strictEqual(status, 401, JSON.stringify(refusal));
+			}
+			const [status, user] = await send(whoAmI, 'GET', headers);
+			deepStrictEqual([status, user.username], [200, null]);
+			strictEqual(await webSocketUser(whoAmI.replace('http', 'ws'), headers), null);
+		});
+
+		test(`${name}: the named user with credentials`, async () => {
+			const { username, password } = ctx.harper.admin;
+			const Authorization = 'Basic ' + Buffer.from(`${username}:${password}`).toString('base64');
+			const [status, user] = await send(operations, 'POST', { ...JSON_BODY, ...headers, Authorization }, USER_INFO);
+			deepStrictEqual([status, user.username], [200, username]);
+		});
+	}
+
+	test('a link on another site opens a page as the local user, but cannot submit', async () => {
+		const [status, user] = await send(whoAmI, 'GET', FOLLOWED_LINK);
+		deepStrictEqual([status, user.username], [200, 'local']);
+		const [refused] = await send(operations, 'POST', { ...JSON_BODY, ...FOLLOWED_LINK }, USER_INFO);
+		strictEqual(refused, 401);
+	});
+
+	test('a cache can tell an answer to the local user from one without a user', async () => {
+		for (const [headers, expected] of [
+			[{}, 'local'],
+			[{ 'Sec-Fetch-Site': 'cross-site' }, null],
+		] as const) {
+			const [, user, { vary }] = await send(whoAmI, 'GET', headers);
+			strictEqual(user.username, expected);
+			for (const name of ['Origin', 'Sec-Fetch-Site', 'Sec-Fetch-Mode', 'Sec-Fetch-Dest'])
+				ok(vary?.split(', ').includes(name), `${vary} without ${name}`);
+		}
+	});
+
+	test('each thread warns once about each header, without its value', async () => {
+		for (const name of ['first', 'second', 'third']) {
+			for (const source of [
+				{ Host: `${name}.example.com` },
+				{ Origin: `https://${name}.example.com` },
+				{ 'Sec-Fetch-Site': `cross-site, ${name}.example.com` },
+			]) {
+				await send(operations, 'POST', { ...JSON_BODY, ...source }, USER_INFO);
+			}
+			await sleep(100); // longer than the cacheTTL
+		}
+		await sleep(1000); // time for a repeated warning to reach the file
+		const logFile = join(ctx.harper.logDir ?? join(ctx.harper.dataRootDir, 'log'), 'hdb.log');
+		const warnings = readFileSync(logFile, 'utf8').match(/\[[^\]]+\].*authorizeLocal does not cover.*$/gm) ?? [];
+		for (const header of ['host', 'origin', 'sec-fetch-site']) {
+			ok(
+				warnings.some((line) => line.includes(`"${header}"`)),
+				`no warning about ${header}`
+			);
+		}
+		deepStrictEqual(warnings, [...new Set(warnings)]);
+		ok(!warnings.join('\n').includes('example.com'), 'a header value was logged');
+	});
+});

@@ -137,7 +137,7 @@ Empty-root `harper run` loads auth/installer modules before `install()` writes c
 
 ## Local trust is a principal, not a stored user (`security/user.ts`, `security/auth.ts`)
 
-Transport-trusted requests (`authentication.authorizeLocal` on `isLocalPeerAddress` loopback, operations socket `bypassLocalAuth`, loopback MQTT, test `bypassAuth()`) run as `localPrincipal()`: a record-less super user named `local` working with zero stored users.
+Transport-trusted requests (`authentication.authorizeLocal` on `isLocalPeerAddress` loopback that `nonLocalHeader` (`security/localTrust.ts`) finds no foreign `Host`/`Origin`/`Sec-Fetch-Site` in, operations socket `bypassLocalAuth`, loopback MQTT, test `bypassAuth()`) run as `localPrincipal()`: a record-less super user named `local` working with zero stored users.
 
 - `isLocalPrincipal` checks `_localPrincipal: true`, set only by trusted code (never copied by `userView` or external auth paths; string key for Bun/uWS JSON forwarding and MQTT wills). `add_user` rejects `local`; pre-existing stored `local` rows stay ordinary users.
 - Dropped by `session.update` and never token-minted: credential-free `create_authentication_tokens` mints for `getSuperUser` (first active stored `super_user`) or 409s. By-name rehydration checks `isLocalPrincipal` first (MQTT wills rebuild from marker; live-subscription and MCP `list_changed` skip it as irrevocable).
