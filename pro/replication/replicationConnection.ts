@@ -11016,13 +11016,11 @@ export function replicateOverWS(
 									// the row write must not hold up later frames on this socket
 									void resolve(entry).then((kept) => {
 										if (!kept && blobsToDelete) {
-											// The blobs are asynchronously used, and it is very difficult to actually know
-											// when they can be safely deleted (we might be able to use a WeakRef with CleanupRegistry).
-											// For now, this should give us plenty of time and provide adequate cleanup measures.
-											// A concurrent fetch of the same record shares these files: the row check keeps what a
-											// committed one references, the capture what a later one encodes, and the second between
-											// them lets one already encoded commit. The wait starts when the files are complete, as
-											// a write that stores one again encodes at once and commits only then.
+											// It is very difficult to know when the blobs can be deleted safely (we might be able to use a
+											// WeakRef with CleanupRegistry). A concurrent fetch of the same record shares these files: the
+											// row check keeps those a committed record references, and the capture those a record encodes
+											// after it starts. The delay between the two lets a write that had already encoded them commit.
+											// It starts once the files are complete, as a write that stores one again waits for that too.
 											const discard = () => {
 												const reclaim = captureBlobReclamation(blobsToDelete);
 												setTimeout(() => {
