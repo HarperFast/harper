@@ -26,7 +26,6 @@ import {
 	endUnusedBlobCapture,
 	holdReferencedBlobs,
 } from './blob.ts';
-import { HAS_BLOBS } from './auditStore.ts';
 import {
 	ServerError,
 	DatabaseClosingError,
@@ -36,12 +35,10 @@ import {
 import { getNextMonotonicTime } from '../utility/lmdb/commonUtility.ts';
 import * as harperLogger from '../utility/logging/harper_logger.ts';
 import type { Context } from './ResourceInterface.ts';
-import type { Entry } from './RecordEncoder.ts';
 import { Transaction as RocksTransaction } from '@harperfast/rocksdb-js';
 import type { RootDatabaseKind } from './databases.ts';
 
 const MAX_OPTIMISTIC_SIZE = 100;
-const storesRowAgain = (write: TransactionWrite) => write.fullUpdate === false || write.keepsRow;
 const trackedTxns = new Set<DatabaseTransaction>();
 function latestAuditPosition(store: any): number | undefined {
 	if (store) for (const key of store.getKeys({ start: Infinity, end: 1, reverse: true, limit: 1 })) return key;
@@ -320,22 +317,13 @@ export class LMDBTransaction extends DatabaseTransaction {
 				(commitCompletions ??= []).push(completion);
 			}
 		};
-		const doWrites = (loadEntry?: (write: TransactionWrite) => Partial<Entry>) => {
+		const doWrites = (loadLatest = false) => {
 			const releaseBlobs = this.isReplay
 				? undefined
-				: holdReferencedBlobs(
-						this.writes,
-						(write) => {
-							if (!storesRowAgain(write)) return;
-							const entry = loadEntry ? loadEntry(write) : write.entry;
-							if (entry?.metadataFlags & HAS_BLOBS) return entry.value;
-						},
-						(write) => write.store.getEntry(write.key)?.value,
-						this.sourceApply
-					);
+				: holdReferencedBlobs(this.writes, (write) => write.store.getEntry(write.key)?.value, this.sourceApply);
 			try {
 				for (const write of this.writes) {
-					if (loadEntry) write.entry = loadEntry(write);
+					if (loadLatest) write.entry = write.store.getEntry(write.key);
 					doWrite(write);
 				}
 			} finally {
@@ -349,10 +337,8 @@ export class LMDBTransaction extends DatabaseTransaction {
 			const write = this.writes[writeIndex++];
 			if (write) {
 				if (write.key != null) {
-					if (retries > 0 || !write.entry || (write.entry.metadataFlags & HAS_BLOBS && storesRowAgain(write))) {
-						// If the first optimistic attempt failed, we need to try again with the very latest version. A write that
-						// keeps its row's blobs takes them from the row stored now: this one's files can be gone, also when a
-						// refill gave the row the same version.
+					if (retries > 0 || !write.entry) {
+						// if the first optimistic attempt failed, we need to try again with the very latest version
 						write.entry = write.store.getEntry(write.key);
 					}
 
@@ -405,7 +391,7 @@ export class LMDBTransaction extends DatabaseTransaction {
 					const auditStore = store.rootStore.auditStore;
 					const beforePosition = requiresAbortableCommit ? latestAuditPosition(auditStore) : undefined;
 					// we load latest data while in the transaction
-					doWrites((write) => write.store.getEntry(write.key));
+					doWrites(true);
 					if (this.confirmationCount) {
 						const afterPosition = latestAuditPosition(auditStore);
 						// This child holds the writer lock: a new audit key belongs to this batch, even

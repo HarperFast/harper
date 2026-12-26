@@ -149,31 +149,6 @@ describe('a write that references a reclaimed blob file', function () {
 		assert.equal(stored(id).tag, `${id} refilled`);
 	});
 
-	for (const [write, action, tag] of [
-		['patch', (id, context) => Rows.patch(id, { tag: `${id} new` }, context), 'new'],
-		['publish', (id, context) => Rows.publish(id, { tag: 'message' }, context), 'refilled'],
-		['relocate', async (id, context) => (await Rows.getResource(id, context))._writeRelocate(id, {}), 'refilled'],
-	])
-		for (const [when, refillOptions] of [
-			['at the version it read', (version) => ({ timestamp: version })],
-			['at a new version', () => ({})],
-		])
-			it(`a ${write} keeps the file its row was filled again with, ${when}, on LMDB`, async function () {
-				if (!LMDB) return this.skip();
-				const { id, filePath } = await seed();
-				const { version } = Rows.primaryStore.getEntry(id);
-				const refill = createBlob(randomBytes(20000));
-				await transaction(async (context) => {
-					await action(id, context);
-					await call('evict', { key: id });
-					await reclaimed(filePath);
-					await Rows.put({ id, tag: `${id} refilled`, blob: refill }, refillOptions(version));
-				});
-				assert.equal(stored(id).tag, `${id} ${tag}`);
-				assert.equal(getFileId(stored(id).blob), getFileId(refill));
-				assert.equal((await (await Rows.get(id)).blob.bytes()).length, 20000);
-			});
-
 	it('after another thread evicts the row', () => rewriteAfter((id) => call('evict', { key: id })));
 	it('after this thread evicts the row', () =>
 		rewriteAfter((id) => {
@@ -245,59 +220,29 @@ describe('a write that references a reclaimed blob file', function () {
 		assert.deepEqual(unhandled, []);
 	});
 
-	for (const [write, action] of [
-		['put', async (row, context) => Rows.put({ ...row, tag: `${row.id} new` }, context)],
-		['patch', async (row, context) => Rows.patch(row.id, { tag: `${row.id} new` }, context)],
-		['publish', async (row, context) => Rows.publish(row.id, { tag: 'message' }, context)],
-		['relocate', async (row, context) => (await Rows.getResource(row.id, context))._writeRelocate(row.id, {})],
-	])
-		it(`a ${write} is refused whole while the file it keeps is being unlinked, on LMDB`, async function () {
-			if (!LMDB) return this.skip();
-			const { id, blob } = await seed();
-			const otherId = newId();
-			const { table: holds, slot } = getBlobHoldStateForTesting(Rows.primaryStore.rootStore, getFileId(blob));
-			const attempt = () =>
-				transaction(async (context) => {
-					await Rows.put({ id: otherId, tag: `${id} other` }, context);
-					await action({ id, ...(await Rows.get(id, context)) }, context);
-				});
-			Atomics.sub(holds, slot, CLAIMED);
-			try {
-				await refused(attempt());
-			} finally {
-				Atomics.add(holds, slot, CLAIMED);
-			}
-			assert.equal(stored(otherId), undefined);
-			assert.equal(stored(id).tag, `${id} old`);
-			assert.deepEqual([tagged(`${id} old`), tagged(`${id} new`), tagged(`${id} other`)], [1, 0, 0]);
-
-			await attempt();
-			const changed = write === 'put' || write === 'patch' ? 1 : 0;
-			assert.deepEqual([tagged(`${id} old`), tagged(`${id} new`), tagged(`${id} other`)], [1 - changed, changed, 1]);
-			assert.equal(Atomics.load(holds, slot), 0, 'both attempts released their holds');
-		});
-
-	it('a patch too large to be optimistic is refused whole for a file its row gained since, on LMDB', async function () {
+	it('a write is refused whole while the file it brings is being unlinked, on LMDB', async function () {
 		if (!LMDB) return this.skip();
-		const id = newId();
-		await Rows.put({ id, tag: `${id} old` });
-		const otherIds = Array.from({ length: 120 }, newId);
-		let release;
-		const commit = transaction(async (context) => {
-			for (const otherId of otherIds) await Rows.put({ id: otherId, tag: `${id} other` }, context);
-			await Rows.patch(id, { tag: `${id} new` }, context);
-			const { fileId } = await call('put', { key: id });
-			const { table: holds, slot } = getBlobHoldStateForTesting(Rows.primaryStore.rootStore, fileId);
-			Atomics.sub(holds, slot, CLAIMED);
-			release = () => Atomics.add(holds, slot, CLAIMED);
-		});
+		const { id, blob } = await seed();
+		const otherId = newId();
+		const { table: holds, slot } = getBlobHoldStateForTesting(Rows.primaryStore.rootStore, getFileId(blob));
+		const attempt = () =>
+			transaction(async (context) => {
+				await Rows.put({ id: otherId, tag: `${id} other` }, context);
+				await Rows.put({ ...(await Rows.get(id, context)), id, tag: `${id} new` }, context);
+			});
+		Atomics.sub(holds, slot, CLAIMED);
 		try {
-			await refused(commit);
+			await refused(attempt());
 		} finally {
-			release();
+			Atomics.add(holds, slot, CLAIMED);
 		}
-		assert.equal(tagged(`${id} other`), 0);
-		assert.equal(stored(id).tag, undefined);
+		assert.equal(stored(otherId), undefined);
+		assert.equal(stored(id).tag, `${id} old`);
+		assert.deepEqual([tagged(`${id} old`), tagged(`${id} new`), tagged(`${id} other`)], [1, 0, 0]);
+
+		await attempt();
+		assert.deepEqual([tagged(`${id} old`), tagged(`${id} new`), tagged(`${id} other`)], [0, 1, 1]);
+		assert.equal(Atomics.load(holds, slot), 0, 'both attempts released their holds');
 	});
 
 	it('a new blob that was discarded before it was stored is refused with nothing else stored', async () => {

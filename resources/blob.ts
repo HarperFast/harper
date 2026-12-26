@@ -3832,16 +3832,14 @@ function isFileGone(storageInfo: StorageInfo): boolean {
 }
 
 /**
- * Hold the files that a commit's writes reference, so that none can be claimed before its encode marks it, and refuse
- * the commit if one is already gone. Call before the commit queues anything: LMDB keeps what was queued ahead of a
- * throw. Release the holds once every write is encoded.
- * @param keptRecord the row stored now whose blobs a write encodes again, which is written even if a file is missing
+ * Hold the files of the blobs that a commit's writes bring, so that none can be claimed before its encode marks it, and
+ * refuse the commit if one is already gone. Call before the commit queues anything: LMDB keeps what was queued ahead of
+ * a throw. Release the holds once every write is encoded. A blob that a write keeps from its row is not among them.
  * @param storedRecord the row stored now, as a write's version can name another one than it read
  * @param sourceApply whether the writes come from a peer or a source
  */
 export function holdReferencedBlobs<W extends { recordBlobs?: Blob[] }>(
 	writes: W[],
-	keptRecord: (write: W) => any,
 	storedRecord: (write: W) => any,
 	sourceApply?: boolean
 ): (() => void) | undefined {
@@ -3849,7 +3847,7 @@ export function holdReferencedBlobs<W extends { recordBlobs?: Blob[] }>(
 	const releaseHolds = () => {
 		for (const release of holds?.values() ?? []) release();
 	};
-	const hold = (write: W, blob: Blob, kept: boolean) => {
+	const hold = (write: W, blob: Blob) => {
 		const storageInfo = storageInfoForBlob.get(blob);
 		const fileId = storageInfo?.fileId;
 		if (!fileId || isStoredInRecord(blob, storageInfo)) return;
@@ -3860,7 +3858,7 @@ export function holdReferencedBlobs<W extends { recordBlobs?: Blob[] }>(
 		}
 		// A received body fills its file, also one that a stored row lost; only an accepted offer relies on the file.
 		const received = sourceApply && storageInfo.replicationReceive;
-		const reused = !kept && (received ? storageInfo.acceptedOffer : referencesSavedFile(storageInfo));
+		const reused = received ? storageInfo.acceptedOffer : referencesSavedFile(storageInfo);
 		if (storageInfo.fileState?.discarded)
 			throw reused ? new BlobReclamationBusyError(FILE_DELETED) : discardedBlobError();
 		if (!reused || !isFileGone(storageInfo)) return;
@@ -3869,10 +3867,7 @@ export function holdReferencedBlobs<W extends { recordBlobs?: Blob[] }>(
 		throw new BlobReclamationBusyError(FILE_DELETED);
 	};
 	try {
-		for (const write of writes) {
-			for (const blob of write.recordBlobs ?? []) hold(write, blob, false);
-			findBlobsInObject(keptRecord(write), (blob) => hold(write, blob, true));
-		}
+		for (const write of writes) for (const blob of write.recordBlobs ?? []) hold(write, blob);
 	} catch (error) {
 		releaseHolds();
 		throw error;
