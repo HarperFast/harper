@@ -282,7 +282,7 @@ export class LMDBTransaction extends DatabaseTransaction {
 					}
 					if (stagedWrites > 0 && this.writes.length === 0 && this.open === TRANSACTION_STATE.CLOSED)
 						throw new ServerError('Transaction was aborted while its commit was waiting on pre-commit work', 500);
-					return this.commit({ ...options, continuation: true });
+					return this.commit({ ...options, continuation: true, resumes: this });
 				})();
 			}
 		}
@@ -500,7 +500,7 @@ export class LMDBTransaction extends DatabaseTransaction {
 					if (options) options.retries = retries + 1;
 					else options = { retries: 1 };
 					// A continuation: a poison that landed mid-commit must not abandon the retry ladder.
-					return this.commit({ ...options, continuation: true }); // try again
+					return this.commit({ ...options, continuation: true, resumes: this }); // try again
 				}
 			});
 		}
