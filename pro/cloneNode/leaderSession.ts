@@ -1,7 +1,7 @@
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import type { IncomingMessage } from 'node:http';
-import { sessionCookiePrefix } from '../../security/sessionCookie.ts';
+import { earlierSessionCookiePrefix, sessionCookiePrefix } from '../../security/sessionCookie.ts';
 import { postToLeader, readLeaderResponse, type LeaderHTTPTarget } from './leaderHTTP.ts';
 
 export type SavedLeaderSession = { leaderURL: string; sessionId: string; createdAt: number; expiresAt?: number };
@@ -13,9 +13,13 @@ export const LEADER_SESSION_MIN_LIFETIME_MS = 2 * 60 * 1000;
 const LEADER_SESSION_NO_EXPIRY_MS = 365 * 24 * 60 * 60 * 1000;
 const LEADER_SESSION_REQUEST_IDLE_MS = 2 * 60 * 1000;
 
-/** The leader names the cookie after the request's Host, which differs between its operations and replication ports. */
+/**
+ * The leader names the cookie after the request's Host, which differs between its operations and replication ports.
+ * It may run a release before 5.5, which looks only for the second name.
+ */
 export function sessionCookieFor(url: string, sessionId: string): string {
-	return sessionCookiePrefix(new URL(url).host) + sessionId;
+	const { host } = new URL(url);
+	return `${sessionCookiePrefix(host)}${sessionId}; ${earlierSessionCookiePrefix(host)}${sessionId}`;
 }
 
 export function parseSessionCookie(

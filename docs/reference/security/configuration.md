@@ -81,6 +81,8 @@ _Type: boolean — Default: `true`_
 
 Enables cookie-based sessions to maintain an authenticated session across requests. This is the preferred authentication mechanism for web browsers: cookies hold the token securely without exposing it to JavaScript, reducing XSS vulnerability risk.
 
+Each host and port has a session of its own. The cookie is named after the host and port in the request's `Origin`, or in its `Host` when the browser sends no `Origin`, for example `localhost%3A9925-hdb-session`. A request uses only the session with that name, so a page on another host or port signs in separately, while `http` and `https` pages on the same host and port share a session.
+
 See [Local request identity](#local-request-identity) for why transport trust does not authenticate a session.
 
 ### `operationTokenTimeout`

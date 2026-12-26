@@ -7,6 +7,7 @@
  * - `create_authentication_tokens` happy path + edge cases (empty fields,
  *   wrong credentials, empty both fields)
  * - `describe_all` with a valid JWT operation token
+ * - a `login` session, and that no other origin can use it
  *
  * Self-contained: no schema or table setup required.
  */
@@ -132,6 +133,26 @@ suite('Authentication', (ctx) => {
 			Array.isArray(setCookie) && setCookie.some((c) => c.includes('hdb-session=')),
 			`expected an hdb-session cookie, got ${JSON.stringify(setCookie)}`
 		);
+	});
+
+	test('a session works only for the origin that signed in', { skip: skipOnBun }, async () => {
+		const send = (headers, operation) =>
+			request(client.operationsURL)
+				.post('')
+				.set({ 'Content-Type': 'application/json', ...headers })
+				.send(operation);
+		const Origin = 'https://harper.corp.example';
+		const { username, password } = admin;
+		const login = await send({ Origin }, { operation: 'login', username, password }).expect(200);
+		const [Cookie] = login.headers['set-cookie'][0].split(';');
+
+		const own = await send({ Origin, Cookie }, { operation: 'user_info' }).expect(200);
+		assert.strictEqual(own.body.username, username);
+		// a browser sends the cookie with requests from these pages too
+		for (const other of ['https://harper-corp.example', 'https://harper_corp.example', `${Origin}:8443`]) {
+			const refused = await send({ Origin: other, Cookie }, { operation: 'user_info' });
+			assert.strictEqual(refused.status, 401, `${other}: ${refused.text}`);
+		}
 	});
 
 	// Fabric Connect flow (harper#1544): mint a purpose-scoped login token, then trade it for a
