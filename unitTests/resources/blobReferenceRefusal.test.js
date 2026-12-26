@@ -1,7 +1,7 @@
 require('../testUtils');
 const assert = require('node:assert');
 const { Worker } = require('node:worker_threads');
-const { chmodSync, existsSync, unlinkSync } = require('node:fs');
+const { chmodSync, existsSync, statSync, unlinkSync } = require('node:fs');
 const { dirname } = require('node:path');
 const { randomBytes } = require('node:crypto');
 const { setTimeout: delay } = require('node:timers/promises');
@@ -17,8 +17,10 @@ const {
 	getBlobHoldStateForTesting,
 	getFileId,
 	getFilePathForBlob,
+	markReplicatedBlobReceive,
 	saveBlob,
 	setDeletionDelay,
+	useReplicatedBlobFile,
 } = require('#src/resources/blob');
 
 // not one of the databases testUtils aliases onto one path: each alias would load its own class
@@ -89,6 +91,12 @@ describe('a write that references a reclaimed blob file', function () {
 		else await delay(DELETION_DELAY * 6);
 	}
 
+	/** Rejects, and gives writes that LMDB wrongly queued ahead of the refusal time to land. */
+	async function refused(commit) {
+		await assert.rejects(commit, REFUSED);
+		await delay(50);
+	}
+
 	/** Rewrites the row in a transaction that also writes `others` new rows, and loses its row's file while open. */
 	async function rewriteAfter(remove, { others = 1, nested = false } = {}) {
 		const body = randomBytes(20000);
@@ -105,7 +113,7 @@ describe('a write that references a reclaimed blob file', function () {
 			await Rows.put({ ...row, id, tag: `${id} new` }, context);
 		});
 		if (LMDB) {
-			await assert.rejects(commit, REFUSED);
+			await refused(commit);
 			assert.equal(stored(id), undefined, 'the refused row must not be stored');
 			for (const otherId of otherIds) assert.equal(stored(otherId), undefined, 'nor any other row of its transaction');
 			assert.equal(tagged(`${id} other`) + tagged(`${id} new`), 0, 'nor their index entries');
@@ -123,23 +131,28 @@ describe('a write that references a reclaimed blob file', function () {
 	}
 
 	// first, while no conflict has made this database's commits exclusive
-	it('a row filled again with another file, at the version the transaction read, on LMDB', async function () {
-		if (!LMDB) return this.skip();
-		const { id, filePath } = await seed();
-		const { version } = Rows.primaryStore.getEntry(id);
-		const refill = createBlob(randomBytes(20000));
-		await assert.rejects(
-			transaction(async (context) => {
-				await Rows.put({ ...(await Rows.get(id, context)), tag: `${id} new` }, context);
-				await call('evict', { key: id });
-				await reclaimed(filePath);
-				await Rows.put({ id, tag: `${id} refilled`, blob: refill }, { timestamp: version });
-				assert.equal(Rows.primaryStore.getEntry(id).version, version, 'premise: the refill has the same version');
-			}),
-			REFUSED
-		);
-		assert.equal(stored(id).tag, `${id} refilled`);
-	});
+	for (const [write, action] of [
+		['put', async (id, context) => Rows.put({ ...(await Rows.get(id, context)), tag: `${id} new` }, context)],
+		['patch', async (id, context) => Rows.patch(id, { tag: `${id} new` }, context)],
+		['publish', async (id, context) => Rows.publish(id, { tag: 'message' }, context)],
+	])
+		it(`a ${write} to a row filled again with another file, at the version it read, on LMDB`, async function () {
+			if (!LMDB) return this.skip();
+			const { id, filePath } = await seed();
+			const { version } = Rows.primaryStore.getEntry(id);
+			const refill = createBlob(randomBytes(20000));
+			await refused(
+				transaction(async (context) => {
+					await action(id, context);
+					await call('evict', { key: id });
+					await reclaimed(filePath);
+					await Rows.put({ id, tag: `${id} refilled`, blob: refill }, { timestamp: version });
+					assert.equal(Rows.primaryStore.getEntry(id).version, version, 'premise: the refill has the same version');
+				})
+			);
+			assert.equal(stored(id).tag, `${id} refilled`);
+			assert.equal(getFileId(stored(id).blob), getFileId(refill));
+		});
 
 	it('after another thread evicts the row', () => rewriteAfter((id) => call('evict', { key: id })));
 	it('after this thread evicts the row', () =>
@@ -167,7 +180,7 @@ describe('a write that references a reclaimed blob file', function () {
 			await Rows.put({ id: copyId, tag: 'copy', blob: row.blob }, context);
 		});
 		if (LMDB) {
-			await assert.rejects(commit, REFUSED);
+			await refused(commit);
 			assert.equal(stored(copyId), undefined);
 			assert.equal(stored(kept.id).tag, `${kept.id} old`);
 		} else {
@@ -216,6 +229,7 @@ describe('a write that references a reclaimed blob file', function () {
 		['put', async (row, context) => Rows.put({ ...row, tag: `${row.id} new` }, context)],
 		['patch', async (row, context) => Rows.patch(row.id, { tag: `${row.id} new` }, context)],
 		['publish', async (row, context) => Rows.publish(row.id, { tag: 'message' }, context)],
+		['relocate', async (row, context) => (await Rows.getResource(row.id, context))._writeRelocate(row.id, {})],
 	])
 		it(`a ${write} is refused whole while the file it keeps is being unlinked, on LMDB`, async function () {
 			if (!LMDB) return this.skip();
@@ -229,7 +243,7 @@ describe('a write that references a reclaimed blob file', function () {
 				});
 			Atomics.sub(holds, slot, CLAIMED);
 			try {
-				await assert.rejects(attempt(), REFUSED);
+				await refused(attempt());
 			} finally {
 				Atomics.add(holds, slot, CLAIMED);
 			}
@@ -238,7 +252,7 @@ describe('a write that references a reclaimed blob file', function () {
 			assert.deepEqual([tagged(`${id} old`), tagged(`${id} new`), tagged(`${id} other`)], [1, 0, 0]);
 
 			await attempt();
-			const changed = write === 'publish' ? 0 : 1;
+			const changed = write === 'put' || write === 'patch' ? 1 : 0;
 			assert.deepEqual([tagged(`${id} old`), tagged(`${id} new`), tagged(`${id} other`)], [1 - changed, changed, 1]);
 			assert.equal(Atomics.load(holds, slot), 0, 'both attempts released their holds');
 		});
@@ -258,7 +272,7 @@ describe('a write that references a reclaimed blob file', function () {
 			release = () => Atomics.add(holds, slot, CLAIMED);
 		});
 		try {
-			await assert.rejects(commit, REFUSED);
+			await refused(commit);
 		} finally {
 			release();
 		}
@@ -276,10 +290,36 @@ describe('a write that references a reclaimed blob file', function () {
 				await Rows.put({ id: otherId, tag: `${otherId} other` }, context);
 				await Rows.put({ id: newId(), tag: 'discarded', blob }, context);
 			}),
-			LMDB ? REFUSED : /discarded/
+			/discarded/
 		);
+		await delay(50);
 		assert.equal(stored(otherId), undefined);
 		assert.equal(tagged(`${otherId} other`) + tagged('discarded'), 0);
+	});
+
+	it('a replicated write is refused only for a file that stands in for a body', async () => {
+		const { id, filePath, blob } = await seed();
+		unlinkSync(filePath);
+		const { blob: repaired } = stored(id);
+		markReplicatedBlobReceive(repaired);
+		const applied = newId();
+		const apply = async (blob) =>
+			transaction({ sourceApply: true }, (context) => Rows.put({ id: applied, tag: 'applied', blob }, context));
+		// its body is still arriving, for another row that has the same file
+		await apply(repaired);
+		assert.equal(getFileId(stored(applied).blob), getFileId(blob));
+		await Rows.delete(applied);
+
+		const offered = apply(useReplicatedBlobFile(createBlob(randomBytes(20000)), blob));
+		if (LMDB) await refused(offered);
+		else await offered;
+		assert.equal(stored(applied)?.tag, LMDB ? undefined : 'applied');
+
+		const lost = createBlob(randomBytes(20000));
+		await decodeFromDatabase(() => saveBlob(lost).saving, Rows.primaryStore.rootStore);
+		await deleteBlobAndWait(lost);
+		// not the 503, which would replay the frame until it succeeds
+		await assert.rejects(apply(lost), (error) => /discarded/.test(error.message) && error.code === undefined);
 	});
 
 	it('a row whose file cannot be looked up stays writable', async function () {
@@ -287,6 +327,7 @@ describe('a write that references a reclaimed blob file', function () {
 		const directory = dirname(filePath);
 		chmodSync(directory, 0);
 		try {
+			assert.throws(() => statSync(filePath), { code: 'EACCES' }, 'premise');
 			const row = await Rows.get(id);
 			await Rows.put({ ...row, tag: `${id} new` });
 		} finally {

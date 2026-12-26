@@ -85,7 +85,7 @@ type StorageInfo = {
 	// A replication transfer can supply more than one apply transaction. Its files are
 	// owned by the receive path until apply; an individual skipped write cannot discard one.
 	replicationReceive?: boolean;
-	// Stands in for a body the peer was told not to send, so the row's own file cannot be missing
+	// Stands in for a body the peer was told not to send
 	acceptedOffer?: boolean;
 	// The file `blobFileMissingOrIncompleteAsync` last found damaged, for the locked recheck to recognize
 	probedDamage?: { fileSize: number; header: Buffer };
@@ -309,6 +309,13 @@ class BlobReclamationBusyError extends Error {
 		super(message);
 		this.name = 'BlobReclamationBusyError';
 	}
+}
+const FILE_DELETED =
+	'A blob in this write was discarded and its file deleted; reload the record or supply the data again before retrying the write';
+function discardedBlobError(): Error {
+	return new Error(
+		'Blob was discarded (its file was deleted by an aborted or superseded write) and can no longer be stored; the data must be re-supplied'
+	);
 }
 class BlobReadError extends Error {
 	statusCode: number;
@@ -2276,9 +2283,7 @@ export function saveBlob(blob: FileBackedBlob, deleteOnFailure = false) {
 			// explicit delete). Re-storing it would commit a reference to a file that no longer exists —
 			// a permanently unreadable record, and for a replicated one a blob the peer can never fetch.
 			// Fail here, where the cause is still known, instead of at the eventual read (issue #2062).
-			throw new Error(
-				'Blob was discarded (its file was deleted by an aborted or superseded write) and can no longer be stored; the data must be re-supplied'
-			);
+			throw discardedBlobError();
 		}
 		if (storageInfo.fileId) return storageInfo; // if there is any file id, we are already saving and can return the info
 		storageInfo.store = currentStore;
@@ -3832,42 +3837,41 @@ function isFileGone(storageInfo: StorageInfo): boolean {
  * throw. Release the holds once every write is encoded.
  * @param keptRecord the stored record whose blobs a write encodes again
  * @param storedRecord the record stored now, as a write's version can name another one than it read
+ * @param sourceApply whether the writes come from a peer or a source
  */
 export function holdReferencedBlobs<W extends { recordBlobs?: Blob[] }>(
 	writes: W[],
 	keptRecord: (write: W) => any,
-	storedRecord: (write: W) => any
+	storedRecord: (write: W) => any,
+	sourceApply?: boolean
 ): (() => void) | undefined {
 	let holds: Map<string, () => void> | undefined;
 	const releaseHolds = () => {
 		for (const release of holds?.values() ?? []) release();
 	};
-	const hold = (blob: Blob) => {
+	const hold = (write: W, blob: Blob, kept: boolean) => {
 		const storageInfo = storageInfoForBlob.get(blob);
 		const fileId = storageInfo?.fileId;
-		if (!fileId || isStoredInRecord(blob, storageInfo) || holds?.has(fileId)) return;
-		const release = holdBlobFile(blob);
-		if (!release) throw new BlobReclamationBusyError();
-		(holds ??= new Map()).set(fileId, release);
+		if (!fileId || isStoredInRecord(blob, storageInfo)) return;
+		if (!holds?.has(fileId)) {
+			const release = holdBlobFile(blob);
+			if (!release) throw new BlobReclamationBusyError();
+			(holds ??= new Map()).set(fileId, release);
+		}
+		// A received body fills its file, also one that a stored row lost; only an accepted offer relies on the file.
+		const received = !kept && sourceApply && storageInfo.replicationReceive;
+		const reused = received ? storageInfo.acceptedOffer : !kept && referencesSavedFile(storageInfo);
+		if (storageInfo.fileState?.discarded)
+			throw reused ? new BlobReclamationBusyError(FILE_DELETED) : discardedBlobError();
+		if (!(kept || reused) || !isFileGone(storageInfo)) return;
+		// A row whose file never arrived has to stay writable. A refused offer is delivered again, with the body.
+		if (!received && collectRetainedFileIds(storedRecord(write))?.has(fileId)) return;
+		throw new BlobReclamationBusyError(FILE_DELETED);
 	};
 	try {
 		for (const write of writes) {
-			for (const blob of write.recordBlobs ?? []) {
-				const storageInfo = storageInfoForBlob.get(blob);
-				if (!storageInfo?.fileId || isStoredInRecord(blob, storageInfo)) continue;
-				hold(blob);
-				if (!storageInfo.fileState?.discarded) {
-					if (!referencesSavedFile(storageInfo) || !isFileGone(storageInfo)) continue;
-					// A row whose file never arrived has to stay writable. An offer being applied does not need that: its
-					// frame is delivered again, with the body.
-					const applyingOffer = storageInfo.acceptedOffer && storageInfo.recordId === undefined;
-					if (!applyingOffer && collectRetainedFileIds(storedRecord(write))?.has(storageInfo.fileId)) continue;
-				}
-				throw new BlobReclamationBusyError(
-					'A blob in this write was discarded and its file deleted; reload the record or supply the data again before retrying the write'
-				);
-			}
-			findBlobsInObject(keptRecord(write), hold);
+			for (const blob of write.recordBlobs ?? []) hold(write, blob, false);
+			findBlobsInObject(keptRecord(write), (blob) => hold(write, blob, true));
 		}
 	} catch (error) {
 		releaseHolds();

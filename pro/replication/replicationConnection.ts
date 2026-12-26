@@ -9734,11 +9734,14 @@ export function replicateOverWS(
 		releases: (() => void)[]
 	): Promise<Map<string, Blob>> {
 		const reuse = new Map<string, Blob>();
-		const files = new Map<string, Blob>();
-		findBlobsInObject(storedEntry.value, (blob) => files.set(getFileId(blob), blob));
+		let files: Map<string, Blob> | undefined;
 		for (const fileId of recordOffers.keys()) {
 			const candidate = reusableLiveBlobs.get(fileId);
 			if (!candidate || candidate.table !== tableDecoder.table || compareKeys(candidate.id, id) !== 0) continue;
+			if (!files) {
+				files = new Map();
+				findBlobsInObject(storedEntry.value, (blob) => files.set(getFileId(blob), blob));
+			}
 			const localBlob = files.get(candidate.localFileId);
 			if (!localBlob) continue;
 			const release = holdBlobFile(localBlob);
