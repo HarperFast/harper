@@ -86,7 +86,7 @@ In `vm` and `vm-current-context`, all four entry points (ESM `linker`, both `imp
 
 ## Authentication converts every principal-resolution failure into a decision (`security/auth.ts`)
 
-`authentication()` resolves mTLS cert CN, `Authorization`, and `hdb_session` via overridable `server.getUser`. Every failure routes through `settleAuthFailure()` / `rejectAuthenticationInPlace()`, never throws (escaped throws unwind to `server/http.ts` as plain text, harper#2703): internal faults and operations-API routes answer 401 in place; tagged credential rejections defer to the route owner.
+`authentication()` resolves mTLS cert CN, `Authorization`, and `hdb_session` via overridable `server.getUser`. Every failure routes through `settleAuthFailure()` / `rejectAuthenticationInPlace()`, never throws (escaped throws unwind to `server/http.ts` as plain text, harper#2703): internal faults and operations-API routes answer 401 in place; tagged credential rejections defer to the route owner. The refused token exchange below is answered in place too: the token is valid, so a route would go on without the session the client asked for.
 
 - `server/REST.ts` and `server/mqtt.ts` discard `await chainCompletion`, so `rejectAuthenticationInPlace` sets `markAuthenticationRejectedInPlace` for `assertNoDeferredCredentialRejection` to fail WebSocket/MQTT upgrades closed.
 - Route owners call `settleDeferredCredentialRejection` before reading `request.user`, so a rejected cert never falls through to Basic, session, or local bypass.
@@ -95,6 +95,8 @@ In `vm` and `vm-current-context`, all four entry points (ESM `linker`, both `imp
 ## A request's session helpers are bound module functions, never function literals assigned to a property (`security/auth.ts`)
 
 `request.session.update` and `request.login` bind module functions `updateSession` / `loginWithSession` to a per-request `SessionState` after copying stored session fields (overwriting stored `update`, working detached). Never assign function literals directly to properties (`request.login = async function ...`) on hot paths: V8's `CheckAssigningFunctionLiteralToProperty` pretenures them in old space, pinning the young context (`request`, headers, `response`) until major GC; bind module functions or assign locals first (`unitTests/security/authSessions.test.js`).
+
+`Origin: null` names no site, so it can name no session: both helpers are `refuseSession` then, and the exchange of a provider token for a session is refused. `statedOrigin` excepts a page's request to its own server (`Sec-Fetch-Site: same-origin`). `security/sessionCookie.ts` owns the cookie's name, for lookup, issue and Pro's clones.
 
 ## User and role lookups read the records, and nothing derived from them outlives them (`security/user.ts`)
 

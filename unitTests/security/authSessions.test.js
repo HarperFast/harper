@@ -1,6 +1,7 @@
 'use strict';
 
 const assert = require('node:assert');
+const { randomUUID } = require('node:crypto');
 const testUtils = require('../testUtils.js');
 const { waitFor } = require('../waitFor');
 const { databases } = require('#src/resources/databases');
@@ -100,6 +101,44 @@ describe('authentication session helpers', function () {
 		for (const host of ['a.b.example', 'a-b.example', 'a_b.example'])
 			assert.strictEqual(await userOf({ origin: `https://${host}`, cookie: earlier }), undefined, host);
 		await databases.system.hdb_session.delete(sessionIdOf(cookie));
+	});
+
+	it('gives a form on a page with a no-referrer policy the session of its own host', async () => {
+		const host = 'a.b.example';
+		const form = { host, 'origin': 'null', 'sec-fetch-site': 'same-origin' };
+		const login = await authenticate(remoteRequest(form), (request) => request.login('admin', 'password'));
+		const cookie = sessionCookie(login.response);
+		await waitFor(async () => (await storedSession(cookie))?.user === 'admin');
+		const userOf = async (headers) => (await authenticate(remoteRequest({ host, cookie, ...headers }))).user?.username;
+		assert.strictEqual(await userOf(form), 'admin');
+		assert.strictEqual(await userOf({}), 'admin', 'the page it leads to');
+		assert.strictEqual(await userOf({ origin: `https://${host}` }), 'admin', 'a fetch from that page');
+		for (const site of ['cross-site', 'same-site', undefined])
+			assert.strictEqual(await userOf({ 'origin': 'null', 'sec-fetch-site': site }), undefined, site);
+		await databases.system.hdb_session.delete(sessionIdOf(cookie));
+	});
+
+	it('gives a page without an origin no session', async () => {
+		const sessions = databases.system.hdb_session;
+		const earlier = { id: randomUUID(), user: 'admin' };
+		await sessions.put(earlier);
+		const cookie = `null-hdb-session=${earlier.id}`;
+		const refused = { statusCode: 403, message: /'Origin: null'/ };
+		for (const site of ['cross-site', 'same-site', undefined]) {
+			const page = { cookie, 'origin': 'null', 'sec-fetch-site': site };
+			const { user, response } = await authenticate(remoteRequest(page), async (request) => {
+				assert.deepStrictEqual(Object.keys(request.session), ['update']);
+				await assert.rejects(request.login('admin', 'wrong password'), refused);
+				await assert.rejects(request.session.update({ cart: ['widget'] }), refused);
+				await assert.rejects(request.session.update({ user: null }), refused);
+				assert.strictEqual(request.user, undefined);
+			});
+			assert.strictEqual(user, undefined, site);
+			assert.strictEqual(response.headers.get('Set-Cookie'), undefined, site);
+		}
+		const { user } = await authenticate(remoteRequest({ host: 'null', cookie }));
+		assert.strictEqual(user?.username, 'admin');
+		await sessions.delete(earlier.id);
 	});
 
 	it('keeps update and login working when detached from the request or copied', async () => {

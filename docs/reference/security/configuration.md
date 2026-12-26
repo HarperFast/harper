@@ -42,7 +42,7 @@ For why this matters to a CI pipeline whose token has expired, see [Token creden
 An HTTP or WebSocket request from a loopback address, which is `127.0.0.x` or `::1`, is authorized automatically only when its headers are consistent with it being sent from this machine:
 
 - `Host`, or `:authority` in HTTP/2, names loopback when present: `localhost`, a name ending in `.localhost`, `127.x.x.x` or `[::1]`, on any port.
-- `Origin`, when present, is an `http` or `https` origin on one of those hosts, on any port. A frontend dev server on `http://localhost:5173` can call Harper without credentials.
+- `Origin`, when present, is an `http` or `https` origin on one of those hosts, on any port. A frontend dev server on `http://localhost:5173` can call Harper without credentials. `Origin: null` is accepted only together with `Sec-Fetch-Site: same-origin`, as sent by a form on a page with a `no-referrer` policy to its own server.
 - Without an `Origin`, `Sec-Fetch-Site`, when present, is `same-origin`, `same-site` or `none`, unless the browser is following a link to a page. Browsers treat `localhost` and `127.0.0.1` as different sites, so a page that loads images, scripts or frames from Harper needs to use the same host name for both.
 
 Clients that are not browsers, such as `curl` and scripts, normally send only `Host`, so they are covered when they connect to a loopback name.
@@ -77,11 +77,18 @@ How long (in milliseconds) an authentication result — a particular `Authorizat
 
 _Type: boolean — Default: `true`_
 
-<VersionBadge version="v4.2.0" />
+<VersionBadge version="v4.2.0" /> <VersionBadge type="changed" version="v5.5.0" />
 
 Enables cookie-based sessions to maintain an authenticated session across requests. This is the preferred authentication mechanism for web browsers: cookies hold the token securely without exposing it to JavaScript, reducing XSS vulnerability risk.
 
-Each host and port has a session of its own. The cookie is named after the host and port in the request's `Origin`, or in its `Host` when the browser sends no `Origin`, for example `localhost%3A9925-hdb-session`. A request uses only the session with that name, so a page on another host or port signs in separately, while `http` and `https` pages on the same host and port share a session.
+Each host and port has a session of its own. The cookie is named after the host and port in the request's `Origin`, or in its `Host` when the browser sends no `Origin`, for example `localhost%3A9925-hdb-session`. A request uses only the session with that name, so a page on another host or port signs in separately. The scheme is not part of the name, so `http://app.example` and `https://app.example` use the same cookie. One that was set over `https` is not sent over `http`.
+
+`Origin: null` together with `Sec-Fetch-Site: same-origin`, which a form on a page with a `no-referrer` policy sends, counts as no `Origin`. Any other request with `Origin: null` cannot use a session, because it does not say which site it comes from. The `login` and `logout` operations, `request.login()` and `request.session.update()` fail for it with status `403`. Browsers send such requests from:
+
+- Local HTML files, sandboxed frames, and workers started from a `data:` URL. Use a [token](./jwt-authentication.md) or [Basic credentials](./basic-authentication.md) there. A `WebSocket` or an `EventSource` cannot send either, so serve a page that needs one from a web server.
+- Pages whose request reaches Harper through a redirect by another origin than their own. The browser drops the `Authorization` header as well, so call Harper's own address instead.
+- Forms on a plain `http` site other than `localhost`, if the page has a `no-referrer` policy, because browsers do not send `Sec-Fetch-Site` there. Serve the site over `https`, or give the page the policy `strict-origin`.
+- Forms on a page from another host or port than Harper's, if it has a `no-referrer` or `same-origin` policy. Give your own pages the policy `strict-origin`. A page that you do not control can send such a form as well, for example a payment provider's, so catch the error in a handler that only keeps data for its visitors.
 
 See [Local request identity](#local-request-identity) for why transport trust does not authenticate a session.
 

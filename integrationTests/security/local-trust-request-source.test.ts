@@ -16,6 +16,7 @@ const USER_INFO_FORM = '--form\r\nContent-Disposition: form-data; name="operatio
 const LOCAL_SOURCES: [string, OutgoingHttpHeaders][] = [
 	['no browser headers', {}],
 	['a localhost page on another port', { 'Origin': 'http://localhost:5173', 'Sec-Fetch-Site': 'same-site' }],
+	['a form on a page with a no-referrer policy', { 'Origin': 'null', 'Sec-Fetch-Site': 'same-origin' }],
 ];
 const OTHER_SOURCES: [string, OutgoingHttpHeaders][] = [
 	['another site', { 'Origin': 'https://example.com', 'Sec-Fetch-Site': 'cross-site' }],

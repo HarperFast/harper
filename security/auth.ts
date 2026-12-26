@@ -49,7 +49,7 @@ import { isLocalPeerAddress } from '../server/serverHelpers/peerAddress.ts';
 import { convertToMS } from '../utility/common_utils.ts';
 import { verifyCertificate } from './certificateVerification/index.ts';
 import { sessionCookiePrefix } from './sessionCookie.ts';
-import { nonLocalHeader } from './localTrust.ts';
+import { nonLocalHeader, statedOrigin } from './localTrust.ts';
 import {
 	authenticationChallenge,
 	credentialRejectionError,
@@ -241,11 +241,14 @@ export async function authentication(request, nextHandler) {
 		let session;
 		let principalRow;
 		let principalFault;
+		let sessionRefused = false;
 		if (ENABLE_SESSIONS) {
 			// we prefix the cookie name with the origin so that we can partition/separate session/authentications
 			// host, to protect against CSRF
-			if (!origin) origin = headers.host;
-			if (cookie) {
+			origin = statedOrigin(headers);
+			sessionRefused = origin === 'null';
+			origin ||= headers.host;
+			if (cookie && !sessionRefused) {
 				const cookiePrefix = sessionCookiePrefix(origin);
 				for (const entry of cookie.split(/;\s+/)) {
 					if (entry.startsWith(cookiePrefix)) {
@@ -561,8 +564,8 @@ export async function authentication(request, nextHandler) {
 				providerExpiresAt: principalRow?.identityPrincipal?.authExpiresAt * 1000 || undefined,
 			};
 			// bound rather than closures assigned to a property: security/DESIGN.md
-			request.session.update = updateSession.bind(sessionState);
-			request.login = loginWithSession.bind(sessionState);
+			request.session.update = sessionRefused ? refuseSession : updateSession.bind(sessionState);
+			request.login = sessionRefused ? refuseSession : loginWithSession.bind(sessionState);
 			// The exchange for browser transports that cannot send an Authorization header (EventSource, WebSocket):
 			// a request authenticated by a provider's Bearer token that asks for a session gets one holding its principal.
 			// Not on a WebSocket, whose upgrade sends no cookie back: the session it replaced would end with no successor.
@@ -572,10 +575,16 @@ export async function authentication(request, nextHandler) {
 				isProviderPrincipal(request.user) &&
 				headers['x-hdb-session']?.toLowerCase?.() === 'create'
 			) {
+				if (sessionRefused) {
+					const message = AUTHENTICATION_ERROR_MSGS.SESSION_REFUSED;
+					// the token itself is valid, so the challenge must not call it invalid
+					const refusal = rejectAuthenticationInPlace(request, message, 'Bearer', false, 'credentials');
+					return applyResponseHeaders(request, refusal, responseHeaders, wasUnauthorized);
+				}
 				try {
 					await startProviderSession.call(sessionState, request.user);
 				} catch (error) {
-					const failureResponse = settleAuthFailure(request, error, 'Session');
+					const failureResponse = settleAuthFailure(request, error, 'Bearer');
 					if (failureResponse) return applyResponseHeaders(request, failureResponse, responseHeaders, wasUnauthorized);
 				}
 			}
@@ -700,6 +709,10 @@ interface SessionState {
 	publishAfterWrite?: boolean;
 	/** For the next update, from a login: the user it signs in, not yet `request.user`. */
 	signingIn?: any;
+}
+
+async function refuseSession(): Promise<never> {
+	throw credentialRejectionError(AUTHENTICATION_ERROR_MSGS.SESSION_REFUSED, HTTP_STATUS_CODES.FORBIDDEN);
 }
 
 function updateSession(this: SessionState, updatedSession) {

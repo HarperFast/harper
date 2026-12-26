@@ -594,6 +594,15 @@ describe('identity providers (#5166)', function () {
 				await dropSession(sessionId);
 			});
 
+			it('refuses to exchange a provider token for a page without an origin', async () => {
+				const req = request({ 'authorization': `Bearer ${sign()}`, 'x-hdb-session': 'create', 'origin': 'null' });
+				const { response } = await authenticate(req);
+				assert.strictEqual(sessionCookie(response), undefined);
+				assert.strictEqual(response.status, 401);
+				assert.match(JSON.parse(response.body).error, /'Origin: null'/);
+				assert.strictEqual(response.headers.get('WWW-Authenticate'), 'Bearer realm="Harper"');
+			});
+
 			it('treats a session past its token expiry as anonymous', async () => {
 				const sessionId = 'idp_expired-session';
 				const stored = (authExpiresAt) => ({

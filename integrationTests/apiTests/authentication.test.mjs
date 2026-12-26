@@ -7,7 +7,7 @@
  * - `create_authentication_tokens` happy path + edge cases (empty fields,
  *   wrong credentials, empty both fields)
  * - `describe_all` with a valid JWT operation token
- * - a `login` session, and that no other origin can use it
+ * - a `login` session, that no other origin can use it, and that a page without an origin gets none
  *
  * Self-contained: no schema or table setup required.
  */
@@ -135,12 +135,13 @@ suite('Authentication', (ctx) => {
 		);
 	});
 
+	const send = (headers, operation) =>
+		request(client.operationsURL)
+			.post('')
+			.set({ 'Content-Type': 'application/json', ...headers })
+			.send(operation);
+
 	test('a session works only for the origin that signed in', { skip: skipOnBun }, async () => {
-		const send = (headers, operation) =>
-			request(client.operationsURL)
-				.post('')
-				.set({ 'Content-Type': 'application/json', ...headers })
-				.send(operation);
 		const Origin = 'https://harper.corp.example';
 		const { username, password } = admin;
 		const login = await send({ Origin }, { operation: 'login', username, password }).expect(200);
@@ -153,6 +154,40 @@ suite('Authentication', (ctx) => {
 			const refused = await send({ Origin: other, Cookie }, { operation: 'user_info' });
 			assert.strictEqual(refused.status, 401, `${other}: ${refused.text}`);
 		}
+	});
+
+	test('a form on a page with a no-referrer policy signs in to its own host', { skip: skipOnBun }, async () => {
+		const form = { 'Origin': 'null', 'Sec-Fetch-Site': 'same-origin' };
+		const { username, password } = admin;
+		const login = await send(form, { operation: 'login', username, password }).expect(200);
+		const [Cookie] = login.headers['set-cookie'][0].split(';');
+
+		for (const headers of [form, { Origin: new URL(client.operationsURL).origin }]) {
+			const own = await send({ ...headers, Cookie }, { operation: 'user_info' }).expect(200);
+			assert.strictEqual(own.body.username, username);
+		}
+		const other = await send({ 'Origin': 'null', 'Sec-Fetch-Site': 'cross-site', Cookie }, { operation: 'user_info' });
+		assert.strictEqual(other.status, 401, other.text);
+	});
+
+	test('a page without an origin cannot use a session', { skip: skipOnBun }, async () => {
+		const page = { 'Origin': 'null', 'Sec-Fetch-Site': 'cross-site' };
+		const { username, password } = admin;
+		const login = { operation: 'login', username, password };
+		const refused = await send(page, login);
+		assert.strictEqual(refused.status, 403, refused.text);
+		assert.match(refused.body.error, /'Origin: null'/);
+		assert.strictEqual(refused.headers['set-cookie'], undefined);
+
+		// the cookie that an earlier release gave such a page
+		const signedIn = await send({}, login).expect(200);
+		const Cookie = signedIn.headers['set-cookie'][0].replace(/^.*?-hdb-session=([^;]+).*$/, 'null-hdb-session=$1');
+		const other = await send({ ...page, Cookie }, { operation: 'user_info' });
+		assert.strictEqual(other.status, 401, other.text);
+
+		const Authorization = `Basic ${Buffer.from(`${username}:${password}`).toString('base64')}`;
+		const own = await send({ ...page, Authorization }, { operation: 'user_info' }).expect(200);
+		assert.strictEqual(own.body.username, username);
 	});
 
 	// Fabric Connect flow (harper#1544): mint a purpose-scoped login token, then trade it for a

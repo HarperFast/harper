@@ -849,7 +849,8 @@ export class SignIn extends Resource {
 		const { username, password } = (await data) ?? {};
 		try {
 			await context.login(username, password);
-		} catch {
+		} catch (error: any) {
+			if (error.statusCode !== 401) throw error;
 			return new Response('Invalid credentials', { status: 403 });
 		}
 		return new Response('Logged in', { status: 200 });
