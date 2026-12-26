@@ -138,7 +138,8 @@ export function whereToConditions(predicate: ExprNode | undefined, attributes?: 
 	if (reread) residuals.push(...reread);
 	const result: ConvertResult = { conditions: fuseRangeBounds(conditions, attributes), operator: 'and' };
 	if (residuals.length > 0) {
-		const read = quoted && joined.some(holdsPartialDate) ? readDateBounds(residuals, joined, attributes) : residuals;
+		const dated = quoted ? new Set(joined.flatMap(partialDateColumns)) : undefined;
+		const read = dated?.size ? readDateBounds(residuals, joined, dated, attributes) : residuals;
 		result.residual = read.length === 1 ? read[0] : { kind: 'logical', op: 'and', args: read };
 	}
 	return result;
@@ -148,82 +149,66 @@ export function whereToConditions(predicate: ExprNode | undefined, attributes?: 
  * `exprs` with the date text bounds on untyped columns read by time, as `readMixedRange` reads them for an index.
  * `joined` holds every condition that has to hold together with them, themselves included. A full ISO date keeps the
  * text order, which puts every number below it, unless one of those bounds its column by a partial date: with one side
- * read by time and the other as text, the range would be open.
+ * read by time and the other as text, the range would be open. `dated`: the columns the statement bounds by such a date.
  */
-function readDateBounds(exprs: ExprNode[], joined: ExprNode[], attributes: IndexedAttribute[]): ExprNode[] {
+function readDateBounds(
+	exprs: ExprNode[],
+	joined: ExprNode[],
+	dated: Set<string>,
+	attributes: IndexedAttribute[]
+): ExprNode[] {
 	return mapChanged(exprs, (expr) => {
 		if (expr.kind === 'logical') {
 			const others = joined.filter((other) => other !== expr);
 			const args = mapChanged(expr.args, (arg) => {
 				const parts = flattenAnd(arg);
-				const read = readDateBounds(parts, [...others, ...parts], attributes);
+				const read = readDateBounds(parts, [...others, ...parts], dated, attributes);
 				return read === parts ? arg : andAll(read);
 			});
 			return args === expr.args ? expr : { ...expr, args };
 		}
 		if (expr.kind === 'between') {
 			const ends = branchesOf(expr) ?? splitBetween(expr);
-			const beside = [...joined, ...ends];
-			const read = ends.map((end) => dateBoundOf(end, attributes));
-			if (!read.some((bound) => bound && boundsByTime(bound, beside))) return expr;
+			const read = ends.map((end) => dateBoundOf(end, dated, attributes));
+			if (!read.some((bound) => bound && boundsByTime(bound, [...ends, ...joined]))) return expr;
 			return { kind: 'logical', op: expr.negated ? 'or' : 'and', args: ends.map((end, index) => read[index] ?? end) };
 		}
-		const bound = dateBoundOf(expr, attributes);
+		const bound = dateBoundOf(expr, dated, attributes);
 		return bound && boundsByTime(bound, joined) ? bound : expr;
 	});
 }
 
 type DateBound = Extract<ExprNode, { kind: 'dateBound' }>;
 
-function dateBoundOf(expr: ExprNode, attributes: IndexedAttribute[]): DateBound | undefined {
+function dateBoundOf(expr: ExprNode, dated: Set<string>, attributes: IndexedAttribute[]): DateBound | undefined {
 	const range = rangeLeaf(expr);
-	const epoch = typeof range?.value === 'string' ? dateTextEpoch(range.value) : undefined;
-	if (epoch === undefined || !isUntyped(findAttribute(range!.column, attributes))) return undefined;
-	const { column, op, value } = range!;
-	return { kind: 'dateBound', expr: { kind: 'column', name: column }, op, text: value as string, epoch };
+	if (!range || !dated.has(range.column) || typeof range.value !== 'string') return undefined;
+	const { column, op, value: text } = range;
+	const epoch = dateTextEpoch(text);
+	if (epoch === undefined || !isUntyped(findAttribute(column, attributes))) return undefined;
+	return { kind: 'dateBound', expr: { kind: 'column', name: column }, op, text, epoch };
 }
 
 function boundsByTime({ expr, op, text, epoch }: DateBound, joined: ExprNode[]): boolean {
 	if (isPartial(text, epoch)) return true;
 	const { name } = expr as Extract<ExprNode, { kind: 'column' }>;
-	const anyBranch = op === '<' || op === '<=';
-	return joined.some((other) => boundsByPartialDate(other, name, anyBranch));
+	// as text, an upper bound admits every number, so a partial date in one branch beside it is enough
+	const upper = op === '<' || op === '<=';
+	return joined.some((other) => (upper || !branchesOf(other)) && partialDateColumns(other).includes(name));
 }
 
-/** Whether date text is other than a full ISO date: without a time or a zone, or naming no real time. */
+/** Date text other than a full ISO date: without a time or a zone, or naming no real time. */
 const isPartial = (text: string, epoch: number) => !(epoch === epoch && ISO_DATE.test(text));
 
-function isPartialDate(value: unknown): boolean {
-	const epoch = typeof value === 'string' ? dateTextEpoch(value) : undefined;
-	return epoch !== undefined && isPartial(value as string, epoch);
-}
-
-/** Whether a partial date bounds `column` in `expr`: on either side if it has to hold, and from below in any branch. */
-function boundsByPartialDate(expr: ExprNode, column: string, anyBranch: boolean): boolean {
-	if (branchesOf(expr)) return anyBranch && holdsPartialFloor(expr, column);
-	return rangesOf(expr).some((range) => range.column === column && isPartialDate(range.value));
-}
-
-function holdsPartialFloor(expr: ExprNode, column: string): boolean {
-	if (expr.kind === 'logical') return expr.args.some((arg) => holdsPartialFloor(arg, column));
-	if (expr.kind !== 'between') {
-		const range = rangeLeaf(expr);
-		return range?.column === column && LOWER_COMPARATORS[range.comparator] !== undefined && isPartialDate(range.value);
+function partialDateColumns(expr: ExprNode): string[] {
+	if (expr.kind === 'logical') return expr.args.flatMap(partialDateColumns);
+	const columns: string[] = [];
+	for (const end of expr.kind === 'between' ? splitBetween(expr) : [expr]) {
+		const range = rangeLeaf(end);
+		const epoch = typeof range?.value === 'string' ? dateTextEpoch(range.value) : undefined;
+		if (epoch !== undefined && isPartial(range!.value as string, epoch)) columns.push(range!.column);
 	}
-	// two date ends are read alike, so a partial one makes the end that bounds from below a floor by time
-	const ends = splitBetween(expr).map(rangeLeaf);
-	const floor = ends.find(
-		(end) => end?.column === column && (LOWER_COMPARATORS[end.comparator] === undefined) === Boolean(expr.negated)
-	);
-	return isDateText(floor?.value) && ends.some((end) => isPartialDate(end?.value));
-}
-
-const isDateText = (value: unknown) => typeof value === 'string' && dateTextEpoch(value) !== undefined;
-
-function holdsPartialDate(expr: ExprNode): boolean {
-	if (expr.kind === 'logical') return expr.args.some(holdsPartialDate);
-	const ends = expr.kind === 'between' ? splitBetween(expr) : [expr];
-	return ends.some((end) => isPartialDate(rangeLeaf(end)?.value));
+	return columns;
 }
 
 function branchesOf(expr: ExprNode): ExprNode[] | undefined {
@@ -505,7 +490,6 @@ function quotedRange(
 	return attribute?.indexed && isUntyped(attribute) ? (range as RangeLeaf & { value: string }) : undefined;
 }
 
-// the ends of an AND of one lower and one upper quoted bound on one attribute
 function quotedPair(expr: ExprNode, attributes: IndexedAttribute[] | undefined): RangeLeaf[] | undefined {
 	if (expr.kind !== 'logical' || expr.op !== 'and' || expr.args.length !== 2) return undefined;
 	const low = quotedRange(expr.args[0], attributes);
