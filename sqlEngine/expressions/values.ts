@@ -27,6 +27,7 @@ const BIGINT_SPELLING = /^(?:[+-]?\d+|0[xX][\da-fA-F]+|0[oO][0-7]+|0[bB][01]+)$/
 const DECIMAL_SPELLING = /^([+-]?)(\d*)(?:\.(\d*))?(?:[eE]([+-]?\d+))?$/;
 const MAX_WRITTEN_SCALE = 400;
 const SHORTEST_SCALED = 10n ** BigInt(MAX_WRITTEN_SCALE);
+const DATE_TEXT = /^(\d{4}-\d{2}-\d{2})(?:[T ](\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?)(Z|[+-]\d{2}:\d{2})?)?$/;
 const NATIVE_SCAN_LIMIT = 100_000;
 
 let scansLeft = 0;
@@ -43,6 +44,17 @@ export function compareNumeric(x: Numeric, y: Numeric): number {
 export function stringToNumber(s: string): number {
 	const n = Number(s);
 	return n === 0 && s.trim() === '' ? Number.NaN : n;
+}
+
+/** The epoch of ISO date text, in UTC when it names no zone: NaN for a day or time that does not exist, undefined for other text. */
+export function dateTextEpoch(text: string): number | undefined {
+	const match = DATE_TEXT.exec(text);
+	if (match === null) return undefined;
+	const [, day, time = '00:00', zone = 'Z'] = match;
+	const midnight = new Date(day).getTime();
+	// V8 reads February 31st as March 3rd
+	if (midnight !== midnight || !new Date(midnight).toISOString().startsWith(day)) return Number.NaN;
+	return new Date(`${day}T${time}${zone}`).getTime();
 }
 
 export function readText(text: string): TextReading {

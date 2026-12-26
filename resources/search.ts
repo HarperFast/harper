@@ -998,29 +998,28 @@ function overflowResolver(
 // overflow entry's value) is settled before distinctRecords collapses a record onto one entry
 function admitCoveredEntries(
 	range: any,
-	attributeName: string,
 	coverAttribute: boolean,
-	filter: ((record: any) => boolean) | undefined,
+	admitsKey: ((key: any) => boolean) | undefined,
 	sorting: boolean,
 	resolveOverflow: (sync: boolean, entry: any) => any
 ) {
 	let budget: EventLoopBudget;
-	const admit = (entry) => (filter({ [attributeName]: entry.key }) ? entry : SKIP);
+	const admit = (entry) => (admitsKey(entry.key) ? entry : SKIP);
 	const admitted = range.map(function (entry) {
 		const { key, value: primaryKey } = entry;
 		if (negativeZeroShape(key, primaryKey)) entry.uncovered = true;
 		else if (
 			typeof key === 'string' &&
 			key.length > MAX_SEARCH_KEY_LENGTH &&
-			(coverAttribute || (filter !== undefined && !sorting))
+			(coverAttribute || (admitsKey !== undefined && !sorting))
 		)
 			return resolveOverflow(this?.isSync, entry);
-		if (!filter) return entry;
+		if (!admitsKey) return entry;
 		if (this?.isSync) return admit(entry);
 		const pause = (budget ??= new EventLoopBudget()).pause();
 		return pause ? pause.then(() => admit(entry)) : admit(entry);
 	});
-	if (filter) admitted[CHECKS_BUDGET] = true;
+	if (admitsKey) admitted[CHECKS_BUDGET] = true;
 	return admitted;
 }
 
@@ -1387,6 +1386,8 @@ export function searchByIndex(
 		filter = filter ?? filterByType(searchCondition, Table, null, filtered, isPrimaryKey);
 	}
 	if (stringPrefix && index && !needFullScan) end = getStringPrefixUpperBound(start);
+	const keyCheck = filter ? undefined : searchCondition[STRING_CHECK];
+	if (keyCheck) filter = filterByType(searchCondition, Table, null, filtered, isPrimaryKey);
 	if (reverse) {
 		let newEnd = start;
 		start = end;
@@ -1610,9 +1611,8 @@ export function searchByIndex(
 			? admit
 				? admitCoveredEntries(
 						index.getRange(rangeOptions),
-						attribute_name,
 						coverAttribute,
-						filter,
+						filter && admitsKey,
 						resolvedComparator === 'sort',
 						resolveOverflow
 					)
@@ -1620,15 +1620,10 @@ export function searchByIndex(
 			: index.getRange(rangeOptions).map(
 					filter
 						? function ({ key, value }) {
-								let recordMatcher: any;
-								if (typeof key === 'string' && key.length > MAX_SEARCH_KEY_LENGTH) {
-									// if it is an overflow string, need to get the actual value from the database
-									recordMatcher = Table.primaryStore.getSync(value);
-								} else recordMatcher = { [attribute_name]: key };
-								if (this.isSync) return filter(recordMatcher) ? value : SKIP;
-								const pause = (budget ??= new EventLoopBudget()).pause();
-								if (pause) return pause.then(() => (filter(recordMatcher) ? value : SKIP));
-								return filter(recordMatcher) ? value : SKIP;
+								// before any pause, which the scan's read transaction may not outlive
+								const admitted = admitKey(key, value);
+								const pause = this.isSync ? undefined : (budget ??= new EventLoopBudget()).pause();
+								return pause ? pause.then(() => admitted) : admitted;
 							}
 						: ({ value }) => value
 				);
@@ -1657,6 +1652,15 @@ export function searchByIndex(
 			});
 		scanned[CHECKS_BUDGET] = true;
 		return scanned;
+	}
+	function admitsKey(key) {
+		return keyCheck ? typeof key !== 'string' || keyCheck(key) : filter({ [attribute_name]: key });
+	}
+	function admitKey(key, primaryKey) {
+		if (typeof key !== 'string' || key.length <= MAX_SEARCH_KEY_LENGTH) return admitsKey(key) ? primaryKey : SKIP;
+		// the key holds only the start of the value, and no other element of a list may answer for it
+		const stored = Table.primaryStore.getSync(primaryKey, { transaction })?.[attribute_name];
+		return overflowedValue(stored, key, attribute_name, filter) === undefined ? SKIP : primaryKey;
 	}
 	function recordRead(entry) {
 		if ((Table.databaseName !== 'system' || Table.name === 'hdb_analytics') && entry?.value) {
@@ -2578,6 +2582,11 @@ export function filterByType(searchCondition, Table, context, filtered, isPrimar
 		allowObjectMatching?: boolean
 	) {
 		let thresholdRemainingMisses: number;
+		const stringCheck = searchCondition[STRING_CHECK];
+		if (stringCheck) {
+			const compares = filter;
+			filter = (value) => compares(value) && (typeof value !== 'string' || stringCheck(value));
+		}
 		allowObjectMatching ||= isPrimaryKey;
 		canUseIndex =
 			canUseIndex && // is it a comparator that makes sense to use index
@@ -2838,6 +2847,9 @@ function relationshipScanRuns(table, path: any[], offset: number, comparator, va
 
 // SQL's reading of `ne`: an array or object is a value, so it is not NULL, and an empty array equals no value
 export const WHOLE_NULL = Symbol('wholeNull');
+
+// what a string selected by a SQL range also has to pass, where key order alone selects too many
+export const STRING_CHECK = Symbol('stringCheck');
 
 // a condition value SQL already read as a typed literal, which `_prepareQueryConditions` must not re-read as URL text
 export const SQL_VALUE = Symbol('sqlValue');

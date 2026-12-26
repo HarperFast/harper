@@ -16,7 +16,8 @@ const {
 	conditionUsesIndex,
 	conditionIsPushable,
 } = require('#src/sqlEngine/optimizer/whereToConditions');
-const { WHOLE_NULL } = require('#src/resources/search');
+const { compilePredicate } = require('#src/sqlEngine/expressions/compile');
+const { STRING_CHECK, WHOLE_NULL } = require('#src/resources/search');
 
 const col = (name) => ({ kind: 'column', name });
 const lit = (value) => ({ kind: 'literal', value });
@@ -248,5 +249,244 @@ describe('sqlEngine whereToConditions: literal-on-the-left comparisons', () => {
 			assert.deepStrictEqual(litLeft.conditions, []);
 			assert.ok(litLeft.residual);
 		}
+	});
+});
+
+describe('sqlEngine whereToConditions: date text in the row filter', () => {
+	const MIDNIGHT = Date.UTC(2025, 0, 1);
+	const COLUMNS = [
+		{ name: 'at', indexed: false },
+		{ name: 'any', type: 'Any', indexed: false },
+		{ name: 'count', type: 'Int', indexed: false },
+		{ name: 'day', type: 'String', indexed: false },
+		{ name: 'made', type: 'Date', indexed: false },
+		{ name: 'tags', type: 'array', elementType: 'Any', indexed: false },
+	];
+	const residual = (predicate, attributes = COLUMNS) => whereToConditions(predicate, attributes).residual;
+
+	it('reads a stored number, bigint or Date by time and a string as text on an untyped column', () => {
+		for (const name of ['at', 'any', 'undeclared']) {
+			const passes = compilePredicate(residual(binop('<', name, '2025-01-01')));
+			for (const value of [MIDNIGHT - 1, BigInt(MIDNIGHT - 1), new Date(MIDNIGHT - 1), '2024-12-31', true])
+				assert.strictEqual(passes({ [name]: value }), true, `${name} ${value}`);
+			for (const value of [MIDNIGHT, BigInt(MIDNIGHT), new Date(MIDNIGHT), '2025-01-01', NaN, null, undefined])
+				assert.strictEqual(passes({ [name]: value }), false, `${name} ${value}`);
+		}
+	});
+
+	it('reaches a bound under NOT, OR and BETWEEN, and one with the literal on the left', () => {
+		const later = { at: MIDNIGHT + 1 };
+		const flipped = { kind: 'binop', op: '>', left: lit('2025-01-01'), right: col('at') };
+		const range = (negated) => ({ kind: 'between', expr: col('at'), low: lit(5), high: lit('2025-01-01'), negated });
+		const not = (arg) => ({ kind: 'logical', op: 'not', args: [arg] });
+		const either = { kind: 'logical', op: 'or', args: [flipped, binop('=', 'count', 1)] };
+		for (const [predicate, expected] of [
+			[flipped, false],
+			[not(flipped), true],
+			[either, false],
+			[range(false), false],
+			[range(true), true],
+		])
+			assert.strictEqual(compilePredicate(residual(predicate))(later), expected, JSON.stringify(predicate));
+	});
+
+	it('reads a full ISO date by time beside such a bound, wherever the index takes one of them', () => {
+		const zoned = '2025-01-01T00:00:00Z';
+		const and = (...args) => ({ kind: 'logical', op: 'and', args });
+		const range = { kind: 'between', expr: col('at'), low: lit('2024-06-01'), high: lit(zoned) };
+		const unpushable = { kind: 'logical', op: 'or', args: [binop('<', 'at', zoned), binop('=', 'count', 1)] };
+		const indexed = COLUMNS.map((column) => (column.name === 'at' ? { ...column, indexed: true } : column));
+		for (const predicate of [range, and(binop('>=', 'at', '2024-06-01'), binop('<', 'at', zoned))]) {
+			assert.strictEqual(compilePredicate(residual(predicate))({ at: MIDNIGHT + 1 }), false);
+			assert.strictEqual(compilePredicate(residual(predicate))({ at: MIDNIGHT - 1 }), true);
+		}
+		const split = residual(and(binop('>=', 'at', '2024-06-01'), unpushable), indexed);
+		assert.strictEqual(compilePredicate(split)({ at: MIDNIGHT + 1 }), false);
+	});
+
+	it('reads a full ISO date by time only where such a bound has to hold with it', () => {
+		const and = (...args) => ({ kind: 'logical', op: 'and', args });
+		const or = (...args) => ({ kind: 'logical', op: 'or', args });
+		const ISO = '2025-01-01T00:00:00Z';
+		const later = { at: MIDNIGHT + 1, count: 1 };
+		const count = binop('=', 'count', 1);
+		for (const [predicate, selected] of [
+			// another branch leaves it the text order, which puts every number below it
+			[or(and(binop('>=', 'at', ISO), count), binop('<', 'at', '2020-01-01')), false],
+			[or(and(binop('<', 'at', ISO), count), binop('<', 'at', '2020-01-01')), true],
+			[and(binop('>=', 'at', ISO), or(binop('<', 'at', '2020-01-01'), count)), true],
+			// both have to hold, so neither side is open
+			[
+				and(
+					{ kind: 'between', expr: col('at'), low: lit('2023-01-01'), high: lit('2024-06-01'), negated: true },
+					binop('<', 'at', ISO)
+				),
+				false,
+			],
+			[
+				and(
+					{
+						kind: 'between',
+						expr: col('at'),
+						low: lit('2024-06-01'),
+						high: lit('2024-12-01T00:00:00Z'),
+						negated: true,
+					},
+					binop('<=', 'at', ISO)
+				),
+				false,
+			],
+			[and(binop('<', 'at', ISO), or(binop('>=', 'at', '2024-06-01'), binop('=', 'count', 2))), false],
+			[
+				and(
+					binop('<', 'at', ISO),
+					or(and(binop('>=', 'at', '2024-01-01T00:00:00Z'), binop('<=', 'at', '2026-01-01')), binop('=', 'count', 2))
+				),
+				false,
+			],
+			[and(binop('<', 'at', ISO), or(binop('<', 'at', '2020-01-01'), count)), false],
+			[
+				and(
+					or(binop('<', 'at', ISO), binop('=', 'count', 2)),
+					or(binop('>=', 'at', '2024-06-01'), binop('=', 'count', 2))
+				),
+				false,
+			],
+			[and(binop('>=', 'at', '2024-06-01'), or(and(binop('<', 'at', ISO), count), binop('=', 'count', 2))), false],
+		])
+			assert.strictEqual(compilePredicate(residual(predicate))(later), selected, JSON.stringify(predicate));
+	});
+
+	it('reads both ends of a full ISO window the same way beside a lower date in another branch', () => {
+		const window = {
+			kind: 'between',
+			expr: col('at'),
+			low: lit('2024-06-01T00:00:00Z'),
+			high: lit('2025-01-01T00:00:00Z'),
+		};
+		const floor = {
+			kind: 'logical',
+			op: 'or',
+			args: [binop('>=', 'at', '2024-01-01'), binop('=', 'count', 2)],
+		};
+		for (const negated of [false, true]) {
+			const predicate = { kind: 'logical', op: 'and', args: [{ ...window, negated }, floor] };
+			assert.strictEqual(compilePredicate(residual(predicate))({ at: MIDNIGHT - 1 }), !negated, `inside, ${negated}`);
+			assert.strictEqual(compilePredicate(residual(predicate))({ at: MIDNIGHT + 1 }), negated, `after, ${negated}`);
+		}
+	});
+
+	it('reads a date BETWEEN tests against a column', () => {
+		const predicate = { kind: 'between', expr: lit('2025-01-01'), low: col('at'), high: lit('2025-12-31') };
+		assert.strictEqual(compilePredicate(residual(predicate))({ at: MIDNIGHT }), true);
+		assert.strictEqual(compilePredicate(residual(predicate))({ at: MIDNIGHT + 1 }), false);
+	});
+
+	it('selects no invalid Date', () => {
+		for (const op of ['<', '>='])
+			assert.strictEqual(compilePredicate(residual(binop(op, 'at', '2025-01-01')))({ at: new Date(NaN) }), false, op);
+	});
+
+	it('selects no number by a date that does not exist, with a zone or without', () => {
+		for (const text of ['2025-02-31', '2025-02-31T00:00:00Z'])
+			for (const op of ['<', '>='])
+				assert.strictEqual(compilePredicate(residual(binop(op, 'at', text)))({ at: MIDNIGHT }), false, `${op} ${text}`);
+	});
+
+	it('leaves a typed or list column, a full ISO date alone, other text and an unknown schema as they were', () => {
+		for (const name of ['count', 'day', 'made', 'tags']) {
+			const predicate = binop('<', name, '2025-01-01');
+			assert.strictEqual(residual(predicate), predicate, name);
+		}
+		for (const text of ['2025-01-01T00:00:00Z', '2025-01', 'abc', '20']) {
+			const predicate = binop('<', 'at', text);
+			assert.strictEqual(residual(predicate), predicate, text);
+		}
+		const predicate = binop('=', 'at', '2025-01-01');
+		assert.strictEqual(residual(predicate), predicate);
+		assert.strictEqual(whereToConditions(binop('<', 'at', '2025-01-01')).residual, undefined);
+	});
+});
+
+describe('sqlEngine whereToConditions: an unquoted number below a quoted bound', () => {
+	const UNTYPED = [
+		{ name: 'v', indexed: true },
+		{ name: 'w', indexed: true },
+		{ name: 'n', type: 'Int', indexed: true },
+	];
+	const between = (name, low, high) => ({ kind: 'between', expr: col(name), low: lit(low), high: lit(high) });
+	const logical = (op, ...args) => ({ kind: 'logical', op, args });
+	const convert = (predicate) => whereToConditions(predicate, UNTYPED);
+	const checks = ({ conditions }) =>
+		conditions.flatMap((condition) =>
+			condition.conditions ? checks(condition) : condition[STRING_CHECK] ? [condition] : []
+		);
+
+	const paired = logical('and', binop('>=', 'v', 0), binop('<=', 'v', '20'));
+
+	it('has the quoted bound check each string by the number AND-ed with it', () => {
+		for (const predicate of [
+			between('v', 0, '20'),
+			paired,
+			logical('and', binop('>=', 'v', '1'), binop('<=', 'v', '20'), binop('>', 'v', 0)),
+			logical('or', paired, binop('=', 'w', '123')),
+			logical(
+				'or',
+				binop('=', 'w', 1),
+				logical('and', logical('and', binop('>=', 'v', 0), binop('=', 'w', 2)), binop('<=', 'v', '20'))
+			),
+		]) {
+			const converted = convert(predicate);
+			assert.strictEqual(converted.residual, undefined, 'LIMIT still pushes');
+			const [condition, ...others] = checks(converted);
+			assert.strictEqual(others.length, 0);
+			assert.strictEqual(typeof condition.value[0], 'string', 'only strings reach the check');
+			for (const text of ['1', '15', '', 'abc']) assert.strictEqual(condition[STRING_CHECK](text), true, text);
+			for (const text of ['-5', ' -5']) assert.strictEqual(condition[STRING_CHECK](text), false, text);
+		}
+	});
+
+	it('checks a string by every such number', () => {
+		const [condition] = checks(convert(logical('and', between('v', 1, '20'), binop('>', 'v', 5), binop('>=', 'v', 3))));
+		for (const [text, passes] of [
+			['3', false],
+			['5', false],
+			['15', true],
+		])
+			assert.strictEqual(condition[STRING_CHECK](text), passes, text);
+	});
+
+	it('leaves the number a condition of its own, which drives the scan when the row filter answers the quoted bound', () => {
+		assert.deepStrictEqual(convert(paired).conditions[0], { attribute: 'v', comparator: 'ge', value: 0 });
+		const { conditions, residual } = convert(logical('and', binop('>=', 'v', 0), binop('<=', 'v', '20.0')));
+		assert.deepStrictEqual(conditions, [{ attribute: 'v', comparator: 'ge', value: 0 }]);
+		assert.strictEqual(compilePredicate(residual)({ v: '-5' }), false);
+		assert.strictEqual(compilePredicate(residual)({ v: 15 }), true);
+	});
+
+	it('adds no check where key order selects no string too many', () => {
+		for (const predicate of [
+			between('v', '0', '20'),
+			between('v', 0, 20),
+			between('v', '0', 20),
+			between('n', 0, '20'),
+			binop('>=', 'v', 0),
+			logical('and', binop('>=', 'v', 0), binop('<=', 'w', '20')),
+			logical('or', binop('>=', 'v', 0), binop('<', 'v', '20')),
+			logical('and', binop('>=', 'v', 0), logical('or', binop('<=', 'v', '20'), binop('=', 'w', 1))),
+			logical('and', logical('or', binop('>=', 'v', 0), binop('=', 'w', 1)), binop('<=', 'v', '20')),
+			logical('and', logical('or', binop('>=', 'v', 0), binop('<', 'v', '20')), binop('=', 'w', 1)),
+			logical(
+				'or',
+				binop('=', 'w', 1),
+				logical(
+					'and',
+					logical('and', binop('=', 'w', 2), logical('or', binop('>=', 'v', 0), binop('<', 'v', '20'))),
+					binop('=', 'n', 3)
+				)
+			),
+			logical('and', binop('>=', 'v', 0), { ...between('v', 'a', 'z'), negated: true }),
+		])
+			assert.deepStrictEqual(checks(convert(predicate)), [], JSON.stringify(predicate));
 	});
 });
