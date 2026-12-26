@@ -59,7 +59,7 @@ import { peerSupportsResidencySlots } from './protocolCapabilities.ts';
 import { onShardingConfigurationChange } from '../../config/shardingConfiguration.ts';
 import type { Logger } from '../../utility/logging/logger.ts';
 import { createHash, randomUUID, type Hash } from 'node:crypto';
-import { toBufferKey } from 'ordered-binary';
+import { compareKeys, toBufferKey } from 'ordered-binary';
 import {
 	getDatabases,
 	databases,
@@ -289,6 +289,11 @@ import {
 	deleteBlob,
 	saveBlob,
 	getFileId,
+	isSaving,
+	markReplicatedBlobReceive,
+	useReplicatedBlobFile,
+	captureBlobReclamation,
+	deleteUnstoredBlob,
 	findBlobsInObject,
 	blobFileMissingOrIncompleteAsync,
 	openStoredBlobBody,
@@ -298,7 +303,7 @@ import {
 	unregisterBlobReceiveInFlight,
 	BLOB_UNAVAILABLE_STATUS,
 } from '../../resources/blob.ts';
-import { PassThrough, Transform, pipeline, type Readable } from 'node:stream';
+import { PassThrough, Readable, Transform, pipeline } from 'node:stream';
 import { createInflate } from 'node:zlib';
 import { FrameWriter } from './frameWriter.ts';
 import { isExplicitDatabaseSubscription, tableReplicates } from './replicatedDatabases.ts';
@@ -383,6 +388,81 @@ const LOG_ANSWER = 154;
 // sender -> receiver: the copy anchored on the sender's own log of this generation holds every row it has of its own,
 // proven by a clean scan of the tail; `false` withdraws the mark from the route
 const ROUTE_WHOLE = 155;
+const LIVE_BLOB_REUSE_FRAME = 156;
+const LIVE_BLOB_REUSE_RESULT = 157;
+const LIVE_BLOB_REUSE_READY = 158;
+const MAX_LIVE_BLOB_OFFERS = 256;
+const MAX_LIVE_BLOB_CANDIDATES = 512;
+const LIVE_BLOB_OFFER_TIMEOUT = 120_000;
+// Reporting a saved blob costs about 100 us at any size, and every new blob pays it. What a repeat then saves grows with
+// the blob: nothing at 64 KB, about the same 100 us at 128 KB, and 360 us here, where one repeat in five pays for the
+// rest. Measured over loopback, where the bytes cost least.
+const LIVE_BLOB_REUSE_ABOVE = 256 * 1024;
+type BlobOffer = [offset: number, fileId: string, offerId: number];
+type BlobOfferResult = [offerId: number, needBody: boolean];
+
+// A database queue can retire while it still owns frames from several sockets.
+const blobReleasesByApplyQueue = new WeakMap<object, Set<() => void>>();
+// frameSettle (a copy pass's hold) is called only by core's apply loop: a frame whose terminal event the queue
+// refused or dropped is settled through its begin event's onDropped/onAbandoned instead.
+function sendWithBlobSettlement(queue: any, event: any, frameSettle?: () => void): boolean {
+	const release = event.onSettled;
+	if (!release) {
+		if (frameSettle) event.onSettled = frameSettle;
+		return queue.send(event) !== false;
+	}
+	let releases = blobReleasesByApplyQueue.get(queue);
+	if (!releases) {
+		releases = new Set();
+		blobReleasesByApplyQueue.set(queue, releases);
+		queue.once('close', () => {
+			for (const settle of releases) settle();
+			releases.clear();
+		});
+	}
+	releases.add(release);
+	event.onApplyStart = () => releases.delete(release);
+	event.onSettled = () => {
+		releases.delete(release);
+		release();
+		frameSettle?.();
+	};
+	if (queue.send(event) !== false) return true;
+	releases.delete(release);
+	release();
+	return false;
+}
+
+/** The offers of a live blob reuse frame by record offset, each with the answer that it needs no body so far. */
+function readLiveBlobOffers(offers: BlobOffer[], frameLength: number) {
+	const incomingOffers = new Map<number, Map<string, number>>();
+	const offerResults = new Map<number, boolean>();
+	for (const [offset, fileId, offerId] of offers) {
+		if (
+			!Number.isSafeInteger(offset) ||
+			offset < 8 ||
+			offset >= frameLength ||
+			typeof fileId !== 'string' ||
+			!Number.isSafeInteger(offerId) ||
+			offerId >= 0 ||
+			offerResults.has(offerId) ||
+			incomingOffers.get(offset)?.has(fileId)
+		)
+			throw new Error('Invalid live blob offer');
+		let recordOffers = incomingOffers.get(offset);
+		if (!recordOffers) incomingOffers.set(offset, (recordOffers = new Map()));
+		recordOffers.set(fileId, offerId);
+		offerResults.set(offerId, false);
+	}
+	return { incomingOffers, offerResults };
+}
+
+function rememberLiveBlob<K, V>(map: Map<K, V>, key: K, value: V) {
+	map.delete(key);
+	if (map.size >= MAX_LIVE_BLOB_CANDIDATES) map.delete(map.keys().next().value);
+	map.set(key, value);
+}
+
 // Identifies the table ordering the leader copies in (see orderTablesForCopy). The resume skip-loop
 // trusts that every table before the cursor's currentTable was already copied — only true if the
 // resume runs under the SAME order that built the cursor. Bump this whenever orderTablesForCopy
@@ -667,8 +747,14 @@ export function holdFailedFrame(
 	error?: unknown,
 	requiresCompleteHistory = false
 ): boolean {
-	// Placement can recover without changing the frame; skipping it would permanently lose a valid write.
-	if (requiresCompleteHistory || error instanceof ResidencyPlacementError || error instanceof DatabaseShardingHeldError)
+	// Placement can recover without changing the frame, and a frame refused over a blob file is delivered again with
+	// the blob's body; skipping either would permanently lose a valid write.
+	if (
+		requiresCompleteHistory ||
+		error instanceof ResidencyPlacementError ||
+		error instanceof DatabaseShardingHeldError ||
+		(error as { code?: string })?.code === 'BLOB_RECLAMATION_BUSY'
+	)
 		return true;
 	const prior = attemptsByPeer.get(peerKey);
 	const attempts = prior && prior.position === position ? prior.attempts + 1 : 1;
@@ -1887,9 +1973,8 @@ export function createReceiveQueueGate(highWaterMark: number): {
  * the process lifetime, permanently 503-ing reads of that blob (harper-pro#527 review). This trades a
  * brief window — an in-flight handler on THIS closing connection could still attach and save the stream
  * after its marker is gone — for closing a leak that otherwise never heals; that window is bounded to
- * this one connection's already-queued work, and `unregisterBlobReceiveInFlight` is idempotent (guarded
- * on absent state), so `receiveBlobs`'s own later release for the same stream, if it does still run, is a
- * safe no-op rather than a double-release.
+ * this one connection's already-queued work. The caller releases each stream's registration once,
+ * so this teardown cannot consume another transfer's registration for the same file ID.
  *
  * Exported so the teardown can be unit-tested in isolation; the production caller is the ws `'close'`
  * handler in `replicateOverWS`. Deleting the current entry mid-iteration is safe for a Map.
@@ -7705,14 +7790,102 @@ export function replicateOverWS(
 	// receive watchdog then killed the subscription, and the audit cursor advanced past the
 	// missing blob. 900000 lets in-flight transfers complete across a peer restart window.
 	const blobTimeout = env.get(CONFIG_PARAMS.REPLICATION_BLOBTIMEOUT) ?? 900000;
+	const blobSweepInterval = Math.max(Math.min(blobTimeout > 0 ? blobTimeout : 900000, 60000), 1000);
 	const blobsInFlight = new Map();
+	const blobReceiveMarkers = new WeakMap<object, () => void>();
+	function startBlobReceive(fileId: string, streamKey: string, tracked = true) {
+		const stream = createBlobReceiveStream(blobTimeout) as PassThrough & { fileId: string; clearMarker: () => void };
+		const store = auditStore?.rootStore;
+		stream.fileId = fileId;
+		if (tracked) blobsInFlight.set(streamKey, stream);
+		registerBlobReceiveInFlight(fileId, store);
+		let marked = true;
+		stream.clearMarker = () => {
+			if (!marked) return;
+			marked = false;
+			unregisterBlobReceiveInFlight(fileId, store);
+		};
+		blobReceiveMarkers.set(stream, stream.clearMarker);
+		return stream;
+	}
+	function releaseBlobReceiveMarker(stream: object) {
+		const release = blobReceiveMarkers.get(stream);
+		if (!release) return;
+		blobReceiveMarkers.delete(stream);
+		release();
+	}
 	// Blobs whose file was (or is being) repaired IN PLACE (#699): these are files a committed
 	// record already references, so they must never enter a decode-failure/relocation cleanup list.
 	const inPlaceRepairedBlobs = new WeakSet();
-	// Latch a resume's leading-duplicate repair window OFF once the resumed stream has passed the
-	// re-delivered span: a run of stored-entry misses means later records are new and the per-record
-	// getEntry would be a pure miss tax.
-	const repairWindowMissRunByNode = new Map<number | undefined, number>();
+	// The durable cursor can trail committed rows when a receive failed mid-blob. Repair
+	// eligibility outlives the cursor-bounded fast-skip window for these origins.
+	const resumedBlobOrigins = new Set<number>();
+	const reusableLiveBlobs = new Map<string, { table: unknown; id: any; localFileId: string }>();
+	const liveBlobReceives = new WeakMap<Blob, { users: number; release: () => void }>();
+	const liveBlobSaves = new WeakMap<Blob, Promise<void>>();
+	const peerLiveBlobs = new Map<string, true>();
+	const pendingBlobOffers = new Map<number, { blob: Blob; recordId: any; sent: boolean; release: () => void }>();
+	let nextBlobOfferId = -1; // copy transfer IDs are positive
+	let offerProbe: { offerId: number; pongs: number; awaiting?: string } | undefined;
+	let offerPingCount = 0;
+	function liveBlobReuseEnabled() {
+		return !TEST_OMIT_CAPABILITIES && peerCapabilities.liveBlobReuse === 1;
+	}
+	function offerLiveBlob(blob: Blob, recordId: any, offset: number): BlobOffer | undefined {
+		const fileId = getFileId(blob);
+		if (!fileId || !Number.isSafeInteger(blob.size) || !peerLiveBlobs.has(fileId)) return;
+		if (pendingBlobOffers.size >= MAX_LIVE_BLOB_OFFERS) return;
+		const release = holdBlobFile(blob);
+		if (!release) return;
+		const offerId = nextBlobOfferId--;
+		pendingBlobOffers.set(offerId, { blob, recordId, release, sent: false });
+		return [offset, fileId, offerId];
+	}
+	function settleBlobOffer(offerId: number, needBody: boolean) {
+		const offer = pendingBlobOffers.get(offerId);
+		if (!offer) return;
+		pendingBlobOffers.delete(offerId);
+		try {
+			if (needBody) {
+				peerLiveBlobs.delete(getFileId(offer.blob));
+				void sendBlobs(offer.blob, offer.recordId, offerId).catch((error) => {
+					logger.warn?.(connectionId, 'Could not send requested replication blob', error);
+					close(1011, 'Could not send requested replication blob');
+				});
+			}
+		} finally {
+			offer.release();
+		}
+	}
+	/**
+	 * Answers come in frame order, so the oldest sent offer stands for the rest. Only a pong shows the peer has read
+	 * that far: data it has not read can sit in kernel buffers with no back-pressure here. While a ping is unanswered
+	 * nothing counts, and the connection watchdogs own the link.
+	 */
+	function blobOfferTimedOut(): boolean {
+		const [oldest] = pendingBlobOffers;
+		if (!oldest?.[1].sent) return false;
+		if (offerProbe?.offerId !== oldest[0]) offerProbe = { offerId: oldest[0], pongs: 0 };
+		if (offerProbe.awaiting) return false;
+		// the first pong shows the offer was read; each later one, a sweep interval spent reading since
+		if (offerProbe.pongs - 1 >= LIVE_BLOB_OFFER_TIMEOUT / blobSweepInterval) return true;
+		offerProbe.awaiting = `blob-offer-${++offerPingCount}`;
+		ws.ping(offerProbe.awaiting);
+		return false;
+	}
+	ws.on('pong', (payload?: Buffer) => {
+		const probe = offerProbe;
+		const token = payload?.toString();
+		if (!token || token !== probe?.awaiting) return;
+		const count = () => {
+			if (probe.awaiting !== token) return; // the peer repeated its pong
+			probe.awaiting = undefined;
+			probe.pongs++;
+		};
+		// an answer that arrived ahead of this pong can still be waiting in the inbound queue
+		messageProcessing.then(count, count);
+	});
+
 	const repairDeclines: Record<string, number> = {};
 	// Blob-transfer ids whose record was skipped as an identity tie. The chunk handler drops their chunks on sight,
 	// so a blob whose bytes arrive after its record never opens a stream no consumer will ever drain.
@@ -9342,7 +9515,7 @@ export function replicateOverWS(
 		if (stream.writableEnded) {
 			blobsInFlight.delete(streamKey);
 			orphanedBlobs.forget(streamKey);
-			unregisterBlobReceiveInFlight(stream.fileId, auditStore?.rootStore);
+			releaseBlobReceiveMarker(stream);
 			return;
 		}
 		skippedBlobIds.set(streamKey, Date.now());
@@ -9367,7 +9540,7 @@ export function replicateOverWS(
 		const reclaimed = orphanedBlobs.recordFrameProcessed(blobsInFlight, (streamKey, stream) => {
 			bytes += (stream.readableLength ?? 0) + (stream.writableLength ?? 0);
 			logger.debug?.(connectionId, 'Reclaiming orphaned blob stream', streamKey, 'from', remoteNodeName);
-			unregisterBlobReceiveInFlight(stream.fileId, auditStore?.rootStore);
+			releaseBlobReceiveMarker(stream);
 			stream.destroy(new Error(`Blob ${stream.fileId} from ${remoteNodeName} was never claimed by a record`));
 		});
 		if (reclaimed > 0)
@@ -9381,10 +9554,16 @@ export function replicateOverWS(
 
 	// Blobs are announced ahead of their record, so a skipped record's are already buffered; without this they
 	// would sit until the blobsTimer sweep a blobTimeout later (900s default).
-	function discardRecordBlobs(auditRecord: AuditRecord, tableDecoder: { decoder: any }) {
+	function discardRecordBlobs(
+		auditRecord: AuditRecord,
+		tableDecoder: { decoder: any },
+		recordOffers?: Map<string, number>
+	) {
 		try {
-			for (const blob of collectAuditRecordBlobsFromBinary(auditRecord, tableDecoder, auditStore?.rootStore))
-				discardIncomingBlobStream(blob);
+			for (const blob of collectAuditRecordBlobsFromBinary(auditRecord, tableDecoder, auditStore?.rootStore)) {
+				// no body follows a declined offer, so dropping by file id would eat a later record's transfer of the file
+				if (!recordOffers?.has(getFileId(blob))) discardIncomingBlobStream(blob);
+			}
 		} catch (error) {
 			logger.trace?.(connectionId, 'could not enumerate the blobs of a skipped record', auditRecord.recordId, error);
 		}
@@ -9537,6 +9716,57 @@ export function replicateOverWS(
 		if (wsClosed || connectionSuperseded()) return false;
 		return adoptSubscription(resolved);
 	}
+	function releaseFrameBlobs(releases: (() => void)[]) {
+		for (const release of releases.splice(0)) {
+			try {
+				release();
+			} catch (error) {
+				logger.warn?.(connectionId, 'Error settling replication blob ownership', error);
+			}
+		}
+	}
+	function reusableCandidate(fileId: string, tableDecoder: any, id: any) {
+		const candidate = reusableLiveBlobs.get(fileId);
+		if (candidate?.table === tableDecoder.table && compareKeys(candidate.id, id) === 0) return candidate;
+	}
+	function hasReusableCandidate(recordOffers: Map<string, number>, tableDecoder: any, id: any): boolean {
+		for (const fileId of recordOffers.keys()) if (reusableCandidate(fileId, tableDecoder, id)) return true;
+		return false;
+	}
+	/** The stored row's complete files that a record's offers can use, by offered file. Adds their holds to `releases`. */
+	async function findReusableBlobs(
+		recordOffers: Map<string, number>,
+		tableDecoder: any,
+		id: any,
+		storedEntry: any,
+		releases: (() => void)[]
+	): Promise<Map<string, Blob>> {
+		const reuse = new Map<string, Blob>();
+		let files: Map<string, Blob> | undefined;
+		for (const fileId of recordOffers.keys()) {
+			const candidate = reusableCandidate(fileId, tableDecoder, id);
+			if (!candidate) continue;
+			if (!files) {
+				files = new Map();
+				findBlobsInObject(storedEntry.value, (blob) => files.set(getFileId(blob), blob));
+			}
+			const localBlob = files.get(candidate.localFileId);
+			if (!localBlob) continue;
+			const release = holdBlobFile(localBlob);
+			if (!release) continue;
+			releases.push(release);
+			if ((await blobFileMissingOrIncompleteAsync(localBlob)) === false) reuse.set(fileId, localBlob);
+		}
+		if (reuse.size) {
+			// A different apply can replace the row while the file probe is awaiting I/O.
+			const current = readLocalEntry(tableDecoder, id);
+			const retained = collectRetainedFileIds(current?.value);
+			for (const [fileId, blob] of reuse) if (!retained?.has(getFileId(blob))) reuse.delete(fileId);
+		}
+		return reuse;
+	}
+	// V8 never fully optimizes a function above 61,440 bytes of bytecode (`--max-optimized-bytecode-size`), and this one
+	// is within a few thousand of that: put new code in a helper.
 	async function onWSMessage(body: Buffer): Promise<void> {
 		// A replication header should begin with either a transaction timestamp or messagepack message of
 		// of an array that begins with the command code
@@ -9546,6 +9776,11 @@ export function replicateOverWS(
 			return;
 		}
 		lastMessageTime = performance.now();
+		let incomingOffers: Map<number, Map<string, number>> | undefined;
+		let offerResults: Map<number, boolean> | undefined;
+		let frameBlobReleases: (() => void)[] | undefined;
+		let frameBlobReady: Map<string, { table: any; id: any; blob: Blob; saving?: Promise<void> }> | undefined;
+		let frameOwnsBlobReleases = false;
 		try {
 			if (operationRepliesOnly) {
 				const [command, data] = body[0] > 127 ? decode(body) : [];
@@ -9556,10 +9791,23 @@ export function replicateOverWS(
 				} else rejectAuthorization('Expected an operation response');
 				return;
 			}
+			let message = body[0] > 127 ? decode(body) : undefined;
+			if (message?.[0] === LIVE_BLOB_REUSE_FRAME) {
+				const [, auditFrame, offers] = message;
+				if (
+					!liveBlobReuseEnabled() ||
+					!Buffer.isBuffer(auditFrame) ||
+					!Array.isArray(offers) ||
+					offers.length > MAX_LIVE_BLOB_OFFERS ||
+					(inCopyMode && !copyCompleteReceived)
+				)
+					throw new Error('Invalid live blob reuse frame');
+				({ incomingOffers, offerResults } = readLiveBlobOffers(offers, auditFrame.length));
+				body = auditFrame;
+				message = undefined;
+			}
 			const decoder = ((body as any).dataView = new Decoder(body.buffer, body.byteOffset, body.byteLength));
-			if (body[0] > 127) {
-				// not a transaction, special message
-				const message = decode(body);
+			if (message) {
 				const [command, data, tableId] = message;
 				switch (command) {
 					case NODE_NAME: {
@@ -10065,7 +10313,6 @@ export function replicateOverWS(
 							if (connectionSuperseded()) return;
 						}
 						const copyWasAlreadyActive = inCopyMode;
-						repairWindowMissRunByNode.clear();
 						inCopyMode = true;
 						if (!copyWasAlreadyActive) subscriptionSetupWatchdog?.pause();
 						copiedTablesThisPass.clear(); // reset per-pass reload-marker tracking (harper-pro#495)
@@ -10386,6 +10633,27 @@ export function replicateOverWS(
 						replicationSharedStatus[RECEIVED_TIME_POSITION] = Date.now();
 						replicationSharedStatus[RECEIVING_STATUS_POSITION] = RECEIVING_STATUS_WAITING;
 						break;
+					case LIVE_BLOB_REUSE_READY: {
+						if (!liveBlobReuseEnabled() || typeof data !== 'string' || data.length > 256)
+							throw new Error('Invalid live blob reuse receipt');
+						rememberLiveBlob(peerLiveBlobs, data, true);
+						logger.debug?.(connectionId, 'Peer can reuse live blob ' + data);
+						break;
+					}
+					case LIVE_BLOB_REUSE_RESULT: {
+						if (!liveBlobReuseEnabled() || !Array.isArray(data) || data.length > MAX_LIVE_BLOB_OFFERS)
+							throw new Error('Invalid live blob reuse result');
+						for (const [offerId, needBody] of data as BlobOfferResult[]) {
+							if (
+								!Number.isSafeInteger(offerId) ||
+								typeof needBody !== 'boolean' ||
+								!pendingBlobOffers.get(offerId)?.sent
+							)
+								throw new Error('Unknown live blob offer');
+							settleBlobOffer(offerId, needBody);
+						}
+						break;
+					}
 					case BLOB_CHUNK: {
 						if (inCopyMode) noteCopyProgress(); // copy blob chunk arriving — the copy is advancing (#453)
 						// this is a blob chunk, we need to write it to the blob store
@@ -10414,7 +10682,7 @@ export function replicateOverWS(
 							skippedBlobIds.set(streamKey, Date.now());
 							if (finished) {
 								skippedBlobIds.delete(streamKey);
-								if (blobsInFlight.delete(streamKey)) unregisterBlobReceiveInFlight(fileId, auditStore?.rootStore);
+								if (blobsInFlight.delete(streamKey) && stream) releaseBlobReceiveMarker(stream);
 							}
 							break;
 						}
@@ -10423,18 +10691,13 @@ export function replicateOverWS(
 							// superseding subscription's replay): take it in place of the unclaimed copy.
 							blobsInFlight.delete(streamKey);
 							orphanedBlobs.forget(streamKey);
-							unregisterBlobReceiveInFlight(stream.fileId, auditStore?.rootStore);
+							releaseBlobReceiveMarker(stream);
 							stream.destroy();
 							stream = undefined;
 						}
 						if (!stream) {
-							stream = createBlobReceiveStream(blobTimeout);
-							stream.fileId = fileId;
-							// expectedSize is set only by the validated assignment below, so an invalid first
-							// size (NaN/Infinity/negative) is never stored — a codec is then refused without a
-							// valid size rather than binding to a bad bound.
-							blobsInFlight.set(streamKey, stream);
-							registerBlobReceiveInFlight(fileId, auditStore?.rootStore);
+							// expectedSize is set only by the validated assignment below.
+							stream = startBlobReceive(fileId, streamKey);
 						}
 						// Only ever store a valid size, and freeze it once a codec is bound: a codec-less chunk
 						// carries no codec to violate, so without the freeze a peer could announce a small size
@@ -10503,13 +10766,16 @@ export function replicateOverWS(
 									// never connect to a record — forget it instead of writing to a dead stream.
 									blobsInFlight.delete(streamKey);
 									orphanedBlobs.forget(streamKey);
-									unregisterBlobReceiveInFlight(stream.fileId, auditStore?.rootStore);
+									releaseBlobReceiveMarker(stream);
 								} else {
 									stream.end(blobBody);
 									if (!stream.connectedToBlob && !stream.destroyed)
 										orphanedBlobs.completedUnconnected(streamKey, stream);
 								}
-								if (stream.connectedToBlob) blobsInFlight.delete(streamKey);
+								if (stream.connectedToBlob) {
+									blobsInFlight.delete(streamKey);
+									if (stream.saveSettled) releaseBlobReceiveMarker(stream);
+								}
 							} else if (stream.destroyed || stream.writableEnded) {
 								// The stream was already torn down before this mid-blob chunk arrived —
 								// typically because saveBlob's pipeline failed (e.g. ENOENT on
@@ -10566,7 +10832,7 @@ export function replicateOverWS(
 								error
 							);
 							blobsInFlight.delete(streamKey);
-							if (!stream.connectedToBlob) unregisterBlobReceiveInFlight(stream.fileId, auditStore?.rootStore);
+							if (!stream.connectedToBlob || stream.saveSettled) releaseBlobReceiveMarker(stream);
 						}
 						break;
 					}
@@ -10758,20 +11024,30 @@ export function replicateOverWS(
 									// the row write must not hold up later frames on this socket
 									void resolve(entry).then((kept) => {
 										if (!kept && blobsToDelete) {
-											// The blobs are asynchronously used, and it is very difficult to actually know
-											// when they can be safely deleted (we might be able to use a WeakRef with CleanupRegistry).
-											// For now, this should give us plenty of time and provide adequate cleanup measures.
-											// A concurrent fetch of the same record shares these files, so only the ones the
-											// row does not reference by then go.
-											setTimeout(() => {
-												let retained: Set<string> | undefined;
-												try {
-													retained = collectRetainedFileIds(requestedTable?.primaryStore.getEntry(key)?.value);
-												} catch {
-													// the table is gone: no row of it can hold these files
-												}
-												for (const blob of blobsToDelete) if (!retained?.has(getFileId(blob))) deleteBlob(blob);
-											}, 60000).unref();
+											// It is very difficult to know when the blobs can be deleted safely (we might be able to use a
+											// WeakRef with CleanupRegistry). A concurrent fetch of the same record shares these files: the
+											// row check keeps those a committed record references, and the capture those a record encodes
+											// after it starts. The delay between the two lets a write that had already encoded them commit.
+											// It starts once the files are complete, as a write that stores one again waits for that too.
+											const discard = () => {
+												const reclaim = captureBlobReclamation(blobsToDelete);
+												setTimeout(() => {
+													try {
+														let retained: Set<string> | undefined;
+														try {
+															retained = collectRetainedFileIds(requestedTable?.primaryStore.getEntry(key)?.value);
+														} catch {
+															// the table is gone: no row of it can hold these files
+														}
+														reclaim(retained);
+													} catch (error) {
+														logger.warn?.(connectionId, 'Error discarding the blobs of an unkept record', key, error);
+													}
+												}, 1000).unref();
+											};
+											void Promise.allSettled(blobsToDelete.map(isSaving)).then(() => {
+												setTimeout(discard, 59000).unref();
+											});
 										}
 									});
 								},
@@ -10870,6 +11146,7 @@ export function replicateOverWS(
 						let originFloorById: number[] | undefined;
 						let liveStartByLog: Map<string, number> | undefined;
 						const frame = new FrameWriter();
+						const frameBlobOffers: BlobOffer[] = [];
 						const settleOwnOriginRange = (recovery: OwnOriginRecoveryRange, range: any) => {
 							if (closed || wsClosed) return;
 							const purgeBound = getLogPurgeBounds(auditStore, recovery.name)?.get(recovery.name);
@@ -11121,6 +11398,7 @@ export function replicateOverWS(
 								`Withholding transaction ${key} from ${remoteNodeName} on ${databaseName}: a corrupt transaction-log frame cut it short`
 							);
 							frame.position = frame.encodingStart;
+							for (const [, , offerId] of frameBlobOffers.splice(0)) settleBlobOffer(offerId, false);
 							currentTransaction.txnLogKey = 0;
 							return true;
 						};
@@ -11470,7 +11748,19 @@ export function replicateOverWS(
 									// if there are blobs, we need to find them and send their contents
 									decodeWithBlobCallback(
 										() => auditRecord.getValue(primaryStore),
-										(blob) => sendBlobs(blob, auditRecord.recordId),
+										(blob) => {
+											if (liveBlobReuseEnabled() && auditRecord.type === 'put' && !encodeCopy) {
+												const offset = frame.position - frame.encodingStart;
+												const fileId = getFileId(blob);
+												if (frameBlobOffers.some(([at, id]) => at === offset && id === fileId)) return;
+												const offer = offerLiveBlob(blob, auditRecord.recordId, offset);
+												if (offer) {
+													frameBlobOffers.push(offer);
+													return;
+												}
+											}
+											void sendBlobs(blob, auditRecord.recordId);
+										},
 										primaryStore.rootStore
 									);
 								}
@@ -11531,7 +11821,23 @@ export function replicateOverWS(
 								// closes the leg so it resumes from the un-advanced cursor (as the blob path does).
 								if (checkExcessMessageSize(frame.position - frame.encodingStart))
 									throw new Error('Replication message too large to send');
-								ws.send(frame.encodingBuffer.subarray(frame.encodingStart, frame.position));
+								const body = frame.encodingBuffer.subarray(frame.encodingStart, frame.position);
+								if (frameBlobOffers.length > 0) {
+									const offers = frameBlobOffers.splice(0);
+									const wrapped = encode([LIVE_BLOB_REUSE_FRAME, body, offers]);
+									if (exceedsMaxPayload(wrapped.length)) {
+										// The original frame fits. Send ordinary bodies if adding offers would make it too large.
+										for (const [, , offerId] of offers) {
+											const offer = pendingBlobOffers.get(offerId);
+											void sendBlobs(offer.blob, offer.recordId);
+											settleBlobOffer(offerId, false);
+										}
+										ws.send(body);
+									} else {
+										ws.send(wrapped);
+										for (const [, , offerId] of offers) pendingBlobOffers.get(offerId).sent = true;
+									}
+								} else ws.send(body);
 								// A frame actually went out: tell the outbound connection so it can reset its reconnect
 								// backoff on genuine progress rather than on bare socket-open (harper-pro#339).
 								if (!supersededOrClosed()) options.connection?.onFrameSent?.();
@@ -11552,6 +11858,7 @@ export function replicateOverWS(
 						auditSubscription = new EventEmitter();
 						auditSubscription.once('close', () => {
 							closed = true;
+							for (const [, , offerId] of frameBlobOffers.splice(0)) settleBlobOffer(offerId, false);
 							clearTimeout(skippedMessageSequenceUpdateTimer);
 							subscriptionResidencySender?.close();
 							subscriptionToHdbNodes?.end();
@@ -13391,6 +13698,7 @@ export function replicateOverWS(
 			const copyFrameSupportsCheckpoints = messageIsCopyFrame && copyApplyActive() && supportsCheckpointFloors();
 			do {
 				getSharedStatus();
+				const recordOffers = incomingOffers?.get(decoder.position);
 				const eventLength = decoder.readInt();
 				if (eventLength === 9 && decoder.getUint8(decoder.position) == REMOTE_SEQUENCE_UPDATE) {
 					// this is an empty txn ending, but need to record the timestamps
@@ -13481,7 +13789,7 @@ export function replicateOverWS(
 						'skipping record of a dropped table generation',
 						databaseName + '.' + tableDecoder.name
 					);
-					if (auditRecord.extendedType & HAS_BLOBS) discardRecordBlobs(auditRecord, tableDecoder);
+					if (auditRecord.extendedType & HAS_BLOBS) discardRecordBlobs(auditRecord, tableDecoder, recordOffers);
 					decoder.position = start + eventLength;
 					continue;
 				}
@@ -13513,7 +13821,7 @@ export function replicateOverWS(
 						remoteNodeName,
 						dropReason
 					);
-					if (auditRecord.extendedType & HAS_BLOBS) discardRecordBlobs(auditRecord, tableDecoder);
+					if (auditRecord.extendedType & HAS_BLOBS) discardRecordBlobs(auditRecord, tableDecoder, recordOffers);
 					const originId = remoteShortIdToLocalId.get(auditRecord.nodeId);
 					if (
 						!(requestsLeftOut(tableDecoder.name) || auditRecord.extendedType & LOCAL_ONLY
@@ -13660,8 +13968,7 @@ export function replicateOverWS(
 				event = undefined; // reset before each decode attempt
 				let receivedBlobs: any[] | undefined;
 				// Dangling-blob repair pairing (#699): computed only for blob-carrying records in the windows
-				// where identity-tie duplicates occur — every copy frame and a resume's leading-duplicate tail —
-				// so live replication never pays the existing-entry read. A tie's re-delivered bytes stream
+				// where identity-tie duplicates occur — every copy frame and resumed origins. A tie's re-delivered bytes stream
 				// INTO the stored record's damaged fileIds (repairBlobFile), so the tie-skipped record needs
 				// no rewrite and its dangling reference heals in place. MUST be computed BEFORE
 				// decodeBlobsWithWrites: getEntry decodes the stored value, and doing that while this
@@ -13684,48 +13991,41 @@ export function replicateOverWS(
 					if (barrier?.type === 'lockBarrier')
 						(frameBarriers ??= []).push({ originId: localSourceNodeId, nonce: barrier.nonce });
 				}
-				let repairTargets: any[] | null = null;
-				if (copyStored) {
-					repairTargets = copyStored.repairTargets;
-				} else if (
+				let repairTargets: any[] | null = copyStored?.repairTargets ?? null;
+				let storedEntry;
+				if (
+					!copyStored &&
 					auditRecord.extendedType & HAS_BLOBS &&
-					(repairWindowMissRunByNode.get(localSourceNodeId) ?? 0) < 8 &&
-					leadingDupCursorByNode.has(localSourceNodeId as any)
+					((recordOffers && hasReusableCandidate(recordOffers, tableDecoder, id)) ||
+						resumedBlobOrigins.has(localSourceNodeId))
 				) {
-					let storedEntry: any = null;
-					let entryReadResolved = false;
 					try {
-						storedEntry = tableDecoder?.getEntry?.(id);
-						if (storedEntry && typeof storedEntry.then === 'function') storedEntry = await storedEntry;
-						entryReadResolved = true;
+						const existing = tableDecoder.getEntry?.(id);
+						storedEntry = existing?.then ? await existing : existing;
+						if (storedEntry?.version === auditRecord.version && resumedBlobOrigins.has(localSourceNodeId)) {
+							repairTargets = await collectBlobRepairTargets(
+								tableDecoder,
+								id,
+								auditRecord.version,
+								localSourceNodeId,
+								blobFileMissingOrIncompleteAsync,
+								repairDeclines,
+								storedEntry
+							);
+						}
 					} catch {
 						repairDeclines['entry-read-error'] = (repairDeclines['entry-read-error'] ?? 0) + 1;
 					}
-					if (storedEntry != null) {
-						repairWindowMissRunByNode.delete(localSourceNodeId);
-						repairTargets = await collectBlobRepairTargets(
-							tableDecoder,
-							id,
-							auditRecord.version,
-							localSourceNodeId,
-							blobFileMissingOrIncompleteAsync,
-							repairDeclines,
-							storedEntry
-						);
-					} else if (entryReadResolved) {
-						repairWindowMissRunByNode.set(
-							localSourceNodeId,
-							(repairWindowMissRunByNode.get(localSourceNodeId) ?? 0) + 1
-						);
-						repairDeclines['no-stored-entry'] = (repairDeclines['no-stored-entry'] ?? 0) + 1;
-					}
-					if (connectionSuperseded()) return;
 				}
+				const reuse =
+					recordOffers && !repairTargets && storedEntry && auditRecord.type === 'put'
+						? await findReusableBlobs(recordOffers, tableDecoder, id, storedEntry, (frameBlobReleases ??= []))
+						: undefined;
 				if (messageIsCopyFrame && copyCertification && incompleteCopyTie && !copyCertificateRevoked) {
 					copyCertificateRevoked = true;
 					await revokeShardingCertificate(databaseName);
 				}
-				// Async repair inspection may have outlived this socket; do not mint files after its close sweep.
+				// Async repair inspection or a reuse probe may have outlived this socket; do not mint files after its close sweep.
 				if (connectionSuperseded()) return;
 				let repairIndex = 0;
 				try {
@@ -13754,18 +14054,53 @@ export function replicateOverWS(
 						auditStore?.rootStore,
 						(blob) => {
 							const repairTarget = repairTargets?.[repairIndex++];
+							const remoteFileId = getFileId(blob);
+							const offerId = recordOffers?.get(remoteFileId);
+							const candidate = reuse?.get(remoteFileId);
+							if (candidate && candidate.size === blob.size && !offerResults.get(offerId))
+								return useReplicatedBlobFile(blob, candidate);
 							let localBlob;
 							try {
-								localBlob = receiveBlobs(blob, id, copyFrameIndex, repairTarget, tableDecoder.name, localSourceNodeId);
+								localBlob = receiveBlobs(
+									blob,
+									id,
+									copyFrameIndex,
+									repairTarget,
+									tableDecoder.name,
+									localSourceNodeId,
+									!messageIsCopyFrame,
+									offerId
+								);
 							} catch (blobSetupFault) {
 								// A sync throw here is a local blob-store fault, not an undecodable value; tag it so
 								// the catch below holds instead of skip-and-advancing (harper-pro#715).
 								throw new BlobSetupError(blobSetupFault);
 							}
+							if (offerId !== undefined) offerResults.set(offerId, true);
+							const owner = liveBlobReceives.get(localBlob);
+							if (owner) {
+								owner.users++;
+								(frameBlobReleases ??= []).push(owner.release);
+							}
+							if (
+								liveBlobReuseEnabled() &&
+								!messageIsCopyFrame &&
+								auditRecord.type === 'put' &&
+								remoteFileId &&
+								blob.size > LIVE_BLOB_REUSE_ABOVE &&
+								Number.isSafeInteger(blob.size)
+							) {
+								(frameBlobReady ??= new Map()).set(remoteFileId, {
+									table: tableDecoder.table,
+									id,
+									blob: localBlob,
+									saving: liveBlobSaves.get(localBlob) ?? isSaving(localBlob),
+								});
+							}
 							// An in-place-repaired blob is a file a committed record already references (possibly a
 							// coalesced reuse from an earlier record in this message) — never let the decode-failure
 							// cleanup below unlink it.
-							if (!inPlaceRepairedBlobs.has(localBlob)) (receivedBlobs ??= []).push(localBlob);
+							if (messageIsCopyFrame && !inPlaceRepairedBlobs.has(localBlob)) (receivedBlobs ??= []).push(localBlob);
 							return localBlob;
 						}
 					);
@@ -14067,7 +14402,23 @@ export function replicateOverWS(
 					}
 					return onFrameFailure(error, position);
 				},
+				onSettled: frameBlobReleases && (() => releaseFrameBlobs(frameBlobReleases)),
 				async onCommit() {
+					if (frameBlobReady && !connectionSuperseded()) {
+						for (const [fileId, candidate] of frameBlobReady) {
+							void Promise.resolve(candidate.saving)
+								.then(() => {
+									if (connectionSuperseded()) return;
+									rememberLiveBlob(reusableLiveBlobs, fileId, {
+										table: candidate.table,
+										id: candidate.id,
+										localFileId: getFileId(candidate.blob),
+									});
+									ws.send(encode([LIVE_BLOB_REUSE_READY, fileId]));
+								})
+								.catch((error) => logger.debug?.(connectionId, 'Live blob reuse receipt was not sent', error));
+						}
+					}
 					// Test-only: hold this copy commit (and so the commit-backlog pause) open — see the hook.
 					const testCommitDelay = isCopyFrame && maybeDelayCopyCommitForTest(databaseName);
 					if (testCommitDelay) await testCommitDelay;
@@ -14186,10 +14537,15 @@ export function replicateOverWS(
 				},
 			};
 			pendingRouteState.attachTo(endTxnEvent);
-			if (frameSettle) endTxnEvent.onSettled = frameSettle;
-			tableSubscriptionToReplicator.send(endTxnEvent);
+			frameOwnsBlobReleases = sendWithBlobSettlement(tableSubscriptionToReplicator, endTxnEvent, frameSettle);
 			frameSettle = undefined;
 			frameOpen = false;
+			if (!frameOwnsBlobReleases && offerResults?.size) {
+				wsClosed = true;
+				close(1011, 'Live blob replication apply queue closed');
+				return;
+			}
+			if (offerResults?.size) ws.send(encode([LIVE_BLOB_REUSE_RESULT, [...offerResults]]));
 			if (drainEndTxnDeferred) {
 				drainEndTxnDeferred = false;
 				const drainEvent = seqUpdateEndTxn(
@@ -14228,9 +14584,18 @@ export function replicateOverWS(
 		} finally {
 			if (frameOpen) {
 				frameOpen = false;
-				tableSubscriptionToReplicator.send({ type: 'abort_txn', txnStream, onSettled: frameSettle });
+				frameOwnsBlobReleases = sendWithBlobSettlement(
+					tableSubscriptionToReplicator,
+					{
+						type: 'abort_txn',
+						txnStream,
+						onSettled: frameBlobReleases && (() => releaseFrameBlobs(frameBlobReleases)),
+					},
+					frameSettle
+				);
 			}
 			frameSettle = undefined;
+			if (frameBlobReleases && !frameOwnsBlobReleases) releaseFrameBlobs(frameBlobReleases);
 			if (postSeqWriteCheckDeferred) {
 				enqueuePostSeqWriteBarrier();
 			}
@@ -14388,9 +14753,12 @@ export function replicateOverWS(
 		// Tombstones only matter while the sender that queued those chunks is still attached; a reconnect
 		// re-streams from the resume cursor, so carrying them across would drop chunks we do want.
 		skippedBlobIds.clear();
+		for (const offerId of pendingBlobOffers.keys()) settleBlobOffer(offerId, false);
+		peerLiveBlobs.clear();
+		reusableLiveBlobs.clear();
 		if (blobsInFlight.size > 0) {
 			const aborted = abortInFlightBlobsOnClose(blobsInFlight, remoteNodeName, (_blobId, stream) =>
-				unregisterBlobReceiveInFlight(stream.fileId, auditStore?.rootStore)
+				releaseBlobReceiveMarker(stream)
 			);
 			logger.debug?.(connectionId, `aborted ${aborted} in-flight blob receive(s) on close for re-request`);
 		}
@@ -14497,10 +14865,10 @@ export function replicateOverWS(
 			reason,
 		});
 	}
-	async function sendBlobs(blob: Blob, recordId: any) {
+	async function sendBlobs(blob: Blob, recordId: any, requestedTransferId?: number) {
 		// found a blob, start sending it
 		const id = getFileId(blob);
-		const transferId = (blob as Blob & { replicationTransferId?: number }).replicationTransferId;
+		const transferId = requestedTransferId ?? getBlobTransferId(blob);
 		const blobSendKey = transferId ?? id;
 		if (wsClosed) {
 			warnBlobSendDeclined(id, 'connection closed');
@@ -14530,7 +14898,11 @@ export function replicateOverWS(
 		// Announced synchronously, before the owning record's frame (DESIGN.md invariant 19); the
 		// `storedCodec` hint only prefilters — the open confirms against the local file header.
 		let storedBody: ReturnType<typeof openStoredBlobBody>;
-		if (peerAcceptedBlobCodecs.has('deflate') && (blob as Blob & { storedCodec?: string }).storedCodec === 'deflate') {
+		if (
+			requestedTransferId === undefined &&
+			peerAcceptedBlobCodecs.has('deflate') &&
+			(blob as Blob & { storedCodec?: string }).storedCodec === 'deflate'
+		) {
 			storedBody = openStoredBlobBody(blob);
 			if (storedBody) {
 				try {
@@ -14845,11 +15217,13 @@ export function replicateOverWS(
 		copyFrameIndex?: number,
 		repairTarget?: any,
 		tableName?: string,
-		originId?: number
+		originId?: number,
+		liveReceive = false,
+		requestedTransferId?: number
 	) {
 		// write the blob to the blob store
 		const blobId = getFileId(remoteBlob);
-		const transferId = getBlobTransferId(remoteBlob);
+		const transferId = requestedTransferId ?? getBlobTransferId(remoteBlob);
 		const streamKey = getBlobTransferKey(blobId, transferId);
 		// A record that IS being applied always outranks a tombstone for the same transfer. A matching
 		// file id alone is insufficient: adjacent copy records can share an id while requiring distinct
@@ -14865,17 +15239,15 @@ export function replicateOverWS(
 			// No chunk of a released transfer comes again, so its late record's stream stays out of
 			// blobsInFlight; the tombstone stays to fail any other record of that transfer the same way.
 			reclaimedBeforeRecord = orphanedBlobs.wasReclaimed(streamKey);
-			stream = createBlobReceiveStream(blobTimeout);
-			stream.fileId = blobId;
-			if (!reclaimedBeforeRecord) blobsInFlight.set(streamKey, stream);
-			registerBlobReceiveInFlight(blobId, auditStore?.rootStore);
+			stream = startBlobReceive(blobId, streamKey, !reclaimedBeforeRecord);
 		}
 		stream.connectedToBlob = true;
 		stream.lastChunk = Date.now();
 		stream.recordId = id;
 		if (remoteBlob.size === undefined && stream.expectedSize !== undefined)
 			(remoteBlob as any).size = stream.expectedSize;
-		if (stream.blob && inPlaceRepairedBlobs.has(stream.blob)) return stream.blob;
+		const sharedBlob: Blob | undefined = stream.blob;
+		if (sharedBlob && (!repairTarget || getFileId(sharedBlob) === getFileId(repairTarget))) return sharedBlob;
 		// In-place dangling-reference repair (#699): this record is an identity-tie duplicate and
 		// `repairTarget` is the stored record's damaged blob — stream the re-delivered bytes INTO its
 		// existing fileId instead of minting a fresh one the tie-skipped record would never reference.
@@ -14883,8 +15255,9 @@ export function replicateOverWS(
 		// saving fresh would let the tie-skipped record keep its damaged reference while the cursor advances.
 		let localBlob: any;
 		let finished: Promise<void> | undefined;
+		let releaseSaved: (() => void) | undefined;
 		try {
-			if (repairTarget && !stream.blob) {
+			if (repairTarget) {
 				const sizesMatch =
 					repairTarget.size === undefined || remoteBlob.size === undefined || repairTarget.size === remoteBlob.size;
 				if (sizesMatch) {
@@ -14893,7 +15266,19 @@ export function replicateOverWS(
 					// are known, so this is the same value without a wire-controlled path to it. This bound must
 					// be fixed now, before any bytes reach the inflater.
 					const repairSize = repairTarget.size ?? remoteBlob.size;
-					const repairSource = stream.codec ? createRepairInflater(stream, repairSize) : stream;
+					// An earlier version may already be consuming the coalesced transfer. Read the same
+					// bytes from its completed save instead of stealing or teeing its live stream.
+					const sharedOwner = sharedBlob && liveBlobReceives.get(sharedBlob);
+					const repairSource = sharedBlob
+						? Readable.from(
+								(async function* () {
+									await stream.saving;
+									yield* sharedBlob.stream();
+								})()
+							)
+						: stream.codec
+							? createRepairInflater(stream, repairSize)
+							: stream;
 					// The verification callback below runs lazily at stream-finish (core/resources/blob.ts), by
 					// which point a record-before-chunks race (record frame processed before this transfer's own
 					// chunks) may have since populated stream.expectedSize from a later chunk. Re-read it live
@@ -14903,41 +15288,74 @@ export function replicateOverWS(
 						() => repairBlobFile(repairTarget, repairSource, () => repairSize ?? stream.expectedSize),
 						tableSubscriptionToReplicator.auditStore?.rootStore
 					);
+					if (finished && sharedOwner) {
+						sharedOwner.users++;
+						finished = finished.finally(sharedOwner.release);
+					}
 				}
 				if (!finished) {
 					const reason = sizesMatch ? 'repair-start-declined' : 'repair-size-mismatch';
 					repairDeclines[reason] = (repairDeclines[reason] ?? 0) + 1;
 					const error = new Error(`Blob repair deferred for damaged file ${getFileId(repairTarget)} (${reason})`);
-					stream.destroy(error);
+					if (!sharedBlob) stream.destroy(error);
 					finished = Promise.reject(error);
 				}
 				localBlob = repairTarget;
 				inPlaceRepairedBlobs.add(repairTarget);
+				markReplicatedBlobReceive(repairTarget);
 			}
 			if (!localBlob) {
 				// the receiver's own compression config does not apply to a stored-codec transfer (no recompress)
-				localBlob =
-					stream.blob ??
-					(stream.codec
-						? createBlobFromStoredBody(stream, {
-								type: (remoteBlob as { type?: string }).type,
-								size: (remoteBlob as { size?: number }).size,
-								codec: stream.codec,
-							})
-						: createBlob(stream, remoteBlob));
+				localBlob = stream.codec
+					? createBlobFromStoredBody(stream, {
+							type: (remoteBlob as { type?: string }).type,
+							size: (remoteBlob as { size?: number }).size,
+							codec: stream.codec,
+						})
+					: createBlob(stream, remoteBlob);
+				if (liveReceive) markReplicatedBlobReceive(localBlob);
 				// start the save immediately. TODO: If we could add support for blobs to directly pass on a stream to the consumer
 				// we would skip this
 				finished = decodeFromDatabase(
 					() => saveBlob(localBlob).saving,
 					tableSubscriptionToReplicator.auditStore?.rootStore
 				);
+				if (liveReceive) {
+					const releaseHold = holdBlobFile(localBlob);
+					const releaseMarker = blobReceiveMarkers.get(stream);
+					const ownership = {
+						users: releaseMarker ? 2 : 1,
+						release() {
+							if (--ownership.users > 0) return;
+							liveBlobReceives.delete(localBlob);
+							try {
+								deleteUnstoredBlob(localBlob);
+							} catch (error) {
+								logger.warn?.(connectionId, 'Error deleting the file of a blob that was not stored', error);
+							}
+							releaseHold?.();
+						},
+					};
+					liveBlobReceives.set(localBlob, ownership);
+					if (releaseMarker)
+						blobReceiveMarkers.set(stream, () => {
+							releaseMarker();
+							ownership.release();
+						});
+					if (finished) releaseSaved = ownership.release;
+					else ownership.release();
+				}
+			}
+			if (liveReceive && finished) liveBlobSaves.set(localBlob, finished);
+			if (!sharedBlob) {
+				stream.saving = finished;
+				stream.blob = localBlob;
 			}
 		} catch (error) {
 			// Outside blobsInFlight, no sweep or close would release the marker a failed setup leaves.
-			if (reclaimedBeforeRecord) unregisterBlobReceiveInFlight(blobId, auditStore?.rootStore);
+			if (reclaimedBeforeRecord) releaseBlobReceiveMarker(stream);
 			throw error;
 		}
-		stream.blob = localBlob; // record the blob so we can reuse it if another request uses the same blob
 		if (reclaimedBeforeRecord && !stream.destroyed) {
 			// Its bytes were released as orphaned and will not be sent again on this connection. A plain error
 			// is transient to the save's .catch: it holds the resume cursor and the reconnect re-streams the blob.
@@ -15112,7 +15530,15 @@ export function replicateOverWS(
 						}
 					}
 					logger.debug?.(`Finished receiving blob stream ${blobId}`);
-					unregisterBlobReceiveInFlight(blobId, auditStore?.rootStore);
+					releaseSaved?.();
+					// An errored save can settle before its last chunk. Its reads report the blob as pending from
+					// here, but its file stays owned until the chunk handler or teardown removes that stream.
+					if (!sharedBlob) {
+						stream.saveSettled = true;
+						stream.clearMarker();
+						if (connectionSuperseded() && blobsInFlight.get(streamKey) === stream) blobsInFlight.delete(streamKey);
+						if (!liveReceive || blobsInFlight.get(streamKey) !== stream) releaseBlobReceiveMarker(stream);
+					}
 					if (!saveFailed) {
 						try {
 							settleBlobGapBudget(blobId, id, tableName);
@@ -15235,6 +15661,7 @@ export function replicateOverWS(
 								const armKey = Math.max(rowNode?.originLogKey ?? 0, rowNode?.seqId ?? 0, start);
 								if (armKey > 1) {
 									leadingDupCursorByNode.set(originId, armKey);
+									resumedBlobOrigins.add(originId);
 								}
 							}
 							if (subscriptionRequestSent) return;
@@ -15806,6 +16233,7 @@ export function replicateOverWS(
 						: proxiedSkipCursor;
 				if (nodeId !== undefined && !copyResume && leadingDupArmCursor !== undefined && leadingDupArmCursor > 1) {
 					leadingDupCursorByNode.set(nodeId, leadingDupArmCursor);
+					resumedBlobOrigins.add(nodeId);
 					logger.debug?.(
 						connectionId,
 						'armed leading-duplicate fast-skip',
@@ -15816,8 +16244,8 @@ export function replicateOverWS(
 						leadingDupArmCursor
 					);
 				} else if (nodeId !== undefined) {
-					// Re-subscription without a resumable cursor (or a copy): clear any stale latch so we never
-					// dedupe against an old window.
+					// A refreshed subscription cannot fast-skip from an old cursor. Keep exact-tie
+					// repair armed for origins that already resumed on this socket.
 					leadingDupCursorByNode.delete(nodeId);
 				}
 				// a full copy's rows carry no audit entries either, so its request proves no prefix for anyone
@@ -16301,6 +16729,17 @@ export function replicateOverWS(
 	blobsTimer = setInterval(
 		() => {
 			const now = Date.now();
+			if (!wsClosed && blobOfferTimedOut()) {
+				// The record owns the offer at its original log position. A new socket replays
+				// that position with an empty readiness cache and ordinary blob transfers.
+				logger.warn?.(
+					connectionId,
+					`Closing the replication link to ${remoteNodeName} (db: "${databaseName}"): it answers pings but not ${pendingBlobOffers.size} pending blob offer(s)`
+				);
+				wsClosed = true;
+				close(1011, 'Live blob offer timed out');
+				return;
+			}
 			// Discount the time spent in the *current* (not-yet-ended) back-pressure pause: a pause can outlast
 			// blobTimeout, and this sweep fires independently of the pause, so without crediting the ongoing
 			// pause it would destroy a healthy stream mid-pause before `removePauseReason` ever runs (harper-pro
@@ -16314,7 +16753,7 @@ export function replicateOverWS(
 					);
 					blobsInFlight.delete(blobId);
 					orphanedBlobs.forget(blobId);
-					unregisterBlobReceiveInFlight(stream.fileId ?? blobId, auditStore?.rootStore);
+					releaseBlobReceiveMarker(stream);
 					stream.destroy(new Error(`Timeout waiting for blob stream in replication from ${remoteNodeName}`));
 				}
 			}
@@ -16322,10 +16761,10 @@ export function replicateOverWS(
 				if (skippedAt + blobTimeout <= now) skippedBlobIds.delete(streamKey);
 			}
 			orphanedBlobs.expireReclaimed(now - blobTimeout);
-			// Sweep more often than the idle threshold: with the interval coupled to blobTimeout (900s
-			// default), an orphaned stream could hold its buffered chunks for up to 2x blobTimeout.
 		},
-		Math.max(Math.min(blobTimeout > 0 ? blobTimeout : 900000, 60000), 1000)
+		// Sweep more often than the idle threshold: with the interval coupled to blobTimeout (900s
+		// default), an orphaned stream could hold its buffered chunks for up to 2x blobTimeout.
+		blobSweepInterval
 	).unref();
 
 	let nextId = 1;

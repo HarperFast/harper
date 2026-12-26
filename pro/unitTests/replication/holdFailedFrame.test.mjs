@@ -19,6 +19,13 @@ describe('holdFailedFrame', () => {
 		expect(attempts.size).to.equal(0);
 	});
 
+	it('keeps replaying a frame refused because a blob file was reclaimed', () => {
+		const attempts = new Map();
+		const error = Object.assign(new Error('Blob storage is being reclaimed'), { code: 'BLOB_RECLAMATION_BUSY' });
+		for (let n = 0; n < 10; n++) expect(holdFailedFrame(attempts, 'peer/db', 100, 2, error)).to.equal(true);
+		expect(attempts.size).to.equal(0);
+	});
+
 	it('replays a failed frame up to the limit, then moves past it', () => {
 		const attempts = new Map();
 		const decisions = [1, 2, 3, 4].map(() => holdFailedFrame(attempts, 'peer/db', 100, 2));

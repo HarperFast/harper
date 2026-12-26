@@ -4394,6 +4394,7 @@ export function makeTable(options): TableResourceClass {
 									logger.error?.('Bad subscription event', event);
 									continue;
 								}
+								event.onApplyStart?.();
 								const firstWrite = event.type === 'transaction' ? event.writes[0] : event;
 								if (!firstWrite) {
 									logger.error?.('Bad subscription event', event);
@@ -6490,6 +6491,7 @@ export function makeTable(options): TableResourceClass {
 							nodeId: options?.nodeId,
 							viaNodeId: options?.viaNodeId,
 							transaction,
+							committedBy,
 							write,
 							tableToTrack: isCopyApply ? null : tableName,
 							recordVersion: txnTime,
@@ -6625,6 +6627,7 @@ export function makeTable(options): TableResourceClass {
 							viaNodeId: options?.viaNodeId,
 							expiresAt: options.expiresAt,
 							transaction,
+							committedBy,
 							write,
 							recordVersion: txnTime,
 							additionalAuditRefs:
@@ -6700,7 +6703,7 @@ export function makeTable(options): TableResourceClass {
 		) {
 			if (maintenanceClosed || isReadOnlyMode()) return Promise.resolve();
 			let entry;
-			let removedRecordWithBlobs;
+			let releaseBlobs: ReturnType<typeof captureBlobReclamation> | undefined;
 			// Raw on RocksDB: this method commits or aborts the handle itself, and its catch expects a conflict
 			// to reject with ERR_BUSY (resources/DESIGN.md, over-time transactions).
 			const lmdbTransaction = primaryStore.ifVersion
@@ -6754,9 +6757,9 @@ export function makeTable(options): TableResourceClass {
 					// the entry read in this transaction, not the caller's copy: a resequenced write can reuse its version
 					updateIndices(id, entry.value, null, options, false, Boolean(entry.metadataFlags & INVALIDATED));
 					stageDerivedIndexEviction(transaction as RocksTransaction, id, existingVersion);
-					// not removeEntry: it queues blob reclamation at staging, and this commit can still conflict
+					// not removeEntry: this commit can still conflict, and does not run the transaction's postCommitNotifications
+					if (entry.value && entry.metadataFlags & HAS_BLOBS) releaseBlobs = captureBlobReclamation(entry.value);
 					primaryStore.removeSync(id, options);
-					if (entry.value && entry.metadataFlags & HAS_BLOBS) removedRecordWithBlobs = entry.value;
 				}
 				committed = true;
 				// Eviction is best-effort cleanup, run fire-and-forget from the read path as well as the
@@ -6791,12 +6794,12 @@ export function makeTable(options): TableResourceClass {
 					else logger.warn?.('Error evicting record', id, error);
 				};
 				const commit = commitTrackedRocksTransaction(transaction as RocksTransaction, primaryStore);
-				if (!removedRecordWithBlobs) return trackMaintenanceCommit(commit.catch(onCommitFailure));
+				if (!releaseBlobs) return trackMaintenanceCommit(commit.catch(onCommitFailure));
 				return trackMaintenanceCommit(
 					commit.then(() => {
 						try {
 							// a write committed since the eviction may reference the same files again
-							deleteBlobsInObject(removedRecordWithBlobs, collectRetainedFileIds(primaryStore.getEntry(id)?.value));
+							releaseBlobs(collectRetainedFileIds(primaryStore.getEntry(id)?.value));
 						} catch (error) {
 							logger.warn?.('Error deleting blobs of evicted record', id, error);
 						}
@@ -9154,6 +9157,7 @@ export function makeTable(options): TableResourceClass {
 								viaNodeId: options?.viaNodeId,
 								originatingOperation: (context as any)?.originatingOperation,
 								transaction,
+								committedBy,
 								write,
 								// no per-row db-write analytics for a bulk copy; system tables never track
 								tableToTrack: isCopyApply || databaseName === 'system' ? null : options?.replay ? null : tableName,
@@ -9169,7 +9173,7 @@ export function makeTable(options): TableResourceClass {
 							storeRecord ? auditRecordToStore : (auditRecordToStore ?? recordUpdate)
 						);
 						if (storeRecord && keepWriterReplica) {
-							(transaction.replicaCommitNotifications ??= new Set()).add(noteReplicaStored);
+							(transaction.postCommitNotifications ??= new Set()).add(noteReplicaStored);
 						}
 						if ((residencyId || write.residencyId) && audit && !isCopyApply && !transaction?.isRetry)
 							write.residencyId = residencyId;
@@ -9540,6 +9544,7 @@ export function makeTable(options): TableResourceClass {
 								nodeId: options?.nodeId,
 								viaNodeId: options?.viaNodeId,
 								transaction,
+								committedBy,
 								write,
 								tableToTrack: isCopyApply ? null : tableName,
 								recordVersion: txnTime,
@@ -9560,7 +9565,12 @@ export function makeTable(options): TableResourceClass {
 						if (!audit || isRocksDB) scheduleCleanup();
 					} else {
 						// Only RocksDB's remove() takes an options object; on LMDB the 2nd arg is ifVersion, and its writes already join the batched txn.
-						removeEntry(primaryStore, existingEntry, isRocksDB && transaction ? { transaction } : undefined);
+						removeEntry(
+							primaryStore,
+							existingEntry,
+							isRocksDB && transaction ? { transaction } : undefined,
+							transaction ?? committedBy
+						);
 					}
 					write.stagedEntry = stagedRemoval; // the key holds no record for the rest of this transaction
 					if (write.trackRecordVersion) write.recordVersionApplied = true;
@@ -12538,6 +12548,7 @@ export function makeTable(options): TableResourceClass {
 							nodeId: options?.nodeId,
 							viaNodeId: options?.viaNodeId,
 							transaction,
+							committedBy,
 							write,
 							tableToTrack: tableName,
 							auditLocalOnly: options?.localOnly,
@@ -12613,7 +12624,13 @@ export function makeTable(options): TableResourceClass {
 					store: primaryStore,
 					requiresExclusiveCommit: Boolean(residencyPolicy) || isResidencyMapTable,
 					skipReplicationConfirmation: true,
-					commit: (txnTime: number, _existingEntry: any, _retry: any, transaction: any) => {
+					commit: (
+						txnTime: number,
+						_existingEntry: any,
+						_retry: any,
+						transaction: any,
+						committedBy?: DatabaseTransaction
+					) => {
 						// before the marker is staged, so a subscription that registers after the append samples its key
 						if (isRocksDB) raiseUnresumableThrough(auditStore.rootStore, reservedLocalKey(transaction));
 						return updateRecord(
@@ -12623,7 +12640,13 @@ export function makeTable(options): TableResourceClass {
 							txnTime,
 							0,
 							true, // audit: emit the marker to the transaction log
-							{ nodeId: getThisNodeId(auditStore) ?? 0, transaction, localOnly: true, tableToTrack: null },
+							{
+								nodeId: getThisNodeId(auditStore) ?? 0,
+								transaction,
+								committedBy,
+								localOnly: true,
+								tableToTrack: null,
+							},
 							'reload',
 							false,
 							undefined
@@ -16959,7 +16982,6 @@ export function makeTable(options): TableResourceClass {
 			// and let the transaction commit in the background
 			let resolved, sharedEntry: Entry;
 			let stagedWrite: any;
-			let removedRecordWithBlobs;
 			const commitPromise = transaction(sourceContext, async (_txn) => {
 				const start = performance.now();
 				let updatedRecord, createdTimeToAssign, sourceVersion, uncappedAtPin: number;
@@ -17198,9 +17220,8 @@ export function makeTable(options): TableResourceClass {
 					entry: undefined,
 					reloadCommitBase: true,
 					nodeName: 'source',
-					commit: (_txnTime, existingEntry, _retry, transaction: any) => {
+					commit: (_txnTime, existingEntry, _retry, transaction: any, committedBy?: DatabaseTransaction) => {
 						sourceWrite.skipped = false; // reset on each retry; cleanup happens after commit if still true
-						removedRecordWithBlobs = undefined;
 						const racedVersion = existingEntry?.version;
 						// A first fill may replace a record that raced it only when its candidate version strictly
 						// orders after that record. The comparison has to be replica-independent, so a tie leaves the
@@ -17295,6 +17316,7 @@ export function makeTable(options): TableResourceClass {
 									residencyId,
 									residencySlot: residencyPolicy?.byAttribute ? slot : undefined,
 									transaction,
+									committedBy,
 									write: sourceWrite,
 									tableToTrack: tableName,
 									thisNodeId,
@@ -17325,6 +17347,7 @@ export function makeTable(options): TableResourceClass {
 									{
 										user: (sourceContext as any)?.user,
 										transaction,
+										committedBy,
 										write: sourceWrite,
 										tableToTrack: tableName,
 										recordVersion,
@@ -17337,14 +17360,14 @@ export function makeTable(options): TableResourceClass {
 									'delete',
 									Boolean(invalidated)
 								);
-							} else if (isRocksDB) {
-								// not removeEntry, which would queue the blob files for deletion before this commit lands
-								primaryStore.remove(id, { transaction });
-								if (existingEntry.value && existingEntry.metadataFlags & HAS_BLOBS)
-									removedRecordWithBlobs = existingEntry.value;
 							} else {
-								// joins LMDB's conditional batch; its promise gates the blob deletion
-								removeEntry(primaryStore, existingEntry, existingVersion);
+								// on LMDB the 2nd argument is a version condition, and the removal joins its transaction
+								removeEntry(
+									primaryStore,
+									existingEntry,
+									isRocksDB ? { transaction } : existingVersion,
+									transaction ?? committedBy
+								);
 							}
 						}
 					},
@@ -17386,14 +17409,6 @@ export function makeTable(options): TableResourceClass {
 						fill.unstoredRecord = !stagedWrite && (sharedEntry.value != null || existingEntry != null);
 					}
 					releaseFill();
-					if (removedRecordWithBlobs) {
-						try {
-							// a write committed since the removal may reference the same files again
-							deleteBlobsInObject(removedRecordWithBlobs, collectRetainedFileIds(primaryStore.getEntry(id)?.value));
-						} catch (error) {
-							logger.warn?.(`Error deleting blobs of record ${id} removed from ${tableName}`, error);
-						}
-					}
 				},
 				(error) => {
 					const dropped = disposed && error?.code === 'ERR_COLUMN_FAMILY_DROPPED';
@@ -18583,7 +18598,7 @@ export function makeTable(options): TableResourceClass {
 				})().catch((error) => logger.warn?.('Error releasing replica blobs', id, error))
 			);
 		};
-		if (transaction) (transaction.replicaCommitNotifications ??= new Set()).add(finish);
+		if (transaction) (transaction.postCommitNotifications ??= new Set()).add(finish);
 		else finish();
 		// null: this walk makes the caller's one release when it finishes
 		return releasesForCaller ? null : new Set([...retained, ...candidates]);
@@ -18729,6 +18744,12 @@ export function makeTable(options): TableResourceClass {
 		saveInRecord?: boolean,
 		trackPersistedBlobs?: boolean
 	): any {
+		if (!isRocksDB) {
+			write.recordBlobs = undefined;
+			findBlobsInObject(record, (blob) => {
+				(write.recordBlobs ??= []).push(blob);
+			});
+		}
 		const preCommit = startPreCommitBlobsForRecord(record, primaryStore.rootStore, saveInRecord, trackPersistedBlobs);
 		if (preCommit) {
 			// track the blobs on the write so abort/skip paths can clean up the files if the commit doesn't reference them

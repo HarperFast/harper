@@ -82,6 +82,11 @@ type StorageInfo = {
 	// Slices share this state with their source, so condemning either instance invalidates every view
 	// that can still re-encode the same fileId.
 	fileState?: { discarded?: boolean };
+	// A replication transfer can supply more than one apply transaction. Its files are
+	// owned by the receive path until apply; an individual skipped write cannot discard one.
+	replicationReceive?: boolean;
+	// Stands in for a body the peer was told not to send
+	acceptedOffer?: boolean;
 	// The file `blobFileMissingOrIncompleteAsync` last found damaged, for the locked recheck to recognize
 	probedDamage?: { fileSize: number; header: Buffer };
 };
@@ -300,10 +305,17 @@ class BlobReclamationBusyError extends Error {
 	statusCode = 503;
 	code = 'BLOB_RECLAMATION_BUSY';
 	retryable = true;
-	constructor() {
-		super('Blob storage is being reclaimed; reload the record before retrying the write');
+	constructor(message = 'Blob storage is being reclaimed; reload the record before retrying the write') {
+		super(message);
 		this.name = 'BlobReclamationBusyError';
 	}
+}
+const FILE_DELETED =
+	'A blob in this write was discarded and its file deleted; reload the record or supply the data again before retrying the write';
+function discardedBlobError(): Error {
+	return new Error(
+		'Blob was discarded (its file was deleted by an aborted or superseded write) and can no longer be stored; the data must be re-supplied'
+	);
 }
 class BlobReadError extends Error {
 	statusCode: number;
@@ -1628,7 +1640,7 @@ export function holdBlobFile(blob: Blob): (() => void) | null {
 	return () => {
 		if (released) return;
 		released = true;
-		if (Atomics.sub(table, slot + HOLDS, 1) === 1) scheduleReclamation(Date.now());
+		Atomics.sub(table, slot + HOLDS, 1);
 	};
 }
 
@@ -1659,13 +1671,16 @@ function snapshotStillSees(storageInfo: BlobFileInfo | undefined, supersededAt: 
 	return oldestSnapshotSeconds * 1000 <= supersededAt + 1000;
 }
 
-/** Undo a reclaimer's claim once its unlink has landed, leaving the slot usable again. */
+/**
+ * Undo a reclaimer's claim once its unlink has landed, leaving the slot usable again. Subtracted, because a hold that
+ * the claim refuses adds its count before it takes it back.
+ */
 function releaseReclaimClaim(storageInfo: BlobFileInfo | undefined): void {
 	const store = storageInfo?.store;
 	const fileId = storageInfo?.fileId;
 	if (!store || !fileId) return;
 	const state = blobHoldState(store, fileId);
-	if (state) Atomics.compareExchange(state.table, state.slot + HOLDS, RECLAIMING, 0);
+	if (state) Atomics.sub(state.table, state.slot + HOLDS, RECLAIMING);
 }
 
 /**
@@ -1761,6 +1776,14 @@ function resetDrainedQueue(): void {
  */
 export function deleteBlob(blob: Blob): void {
 	queueBlobReclamation(blob);
+}
+
+/**
+ * Delete a received blob's file if no write stored it. Only the received instance can bring a new file its first
+ * reference, so a file it was never encoded with has none.
+ */
+export function deleteUnstoredBlob(blob: Blob): void {
+	if (storageInfoForBlob.get(blob)?.recordId === undefined) deleteBlob(blob);
 }
 
 export function deleteBlobAndWait(blob: Blob): Promise<void> {
@@ -1916,9 +1939,8 @@ function runReclamation(): void {
 			held = false;
 		}
 		if (held && !expired) {
-			// A release on this thread reschedules directly; this poll is the backstop for a release on
-			// another thread, and is bounded below because a 0ms delay would spin the timer. Re-queuing
-			// also guarantees the age cap gets a wakeup if the holder never releases.
+			// A release only drops the count, so this poll finds it. Bounded below because a 0ms delay would
+			// spin the timer. Re-queuing also guarantees the age cap gets a wakeup if the holder never releases.
 			const recheck = Math.min(
 				now + Math.max(getReclamationDelay(), HELD_RECHECK_INTERVAL),
 				pending.enqueuedAt + ageCap
@@ -1955,7 +1977,7 @@ function runReclamation(): void {
 			if (pendingReclamation.size === 0) queueTailDeadline = 0;
 			// Hand the slot back: it is shared by hash, so leaving it claimed would make every later
 			// hold on a colliding fileId report the file as already reclaimed.
-			releaseReclaimClaim(storageInfo);
+			if (!expired) releaseReclaimClaim(storageInfo);
 			if (error && (error as NodeJS.ErrnoException).code !== 'ENOENT') {
 				logger.debug?.('Error trying to remove blob file', error);
 				settleReclamationWaiters(pending, error);
@@ -2261,9 +2283,7 @@ export function saveBlob(blob: FileBackedBlob, deleteOnFailure = false) {
 			// explicit delete). Re-storing it would commit a reference to a file that no longer exists —
 			// a permanently unreadable record, and for a replicated one a blob the peer can never fetch.
 			// Fail here, where the cause is still known, instead of at the eventual read (issue #2062).
-			throw new Error(
-				'Blob was discarded (its file was deleted by an aborted or superseded write) and can no longer be stored; the data must be re-supplied'
-			);
+			throw discardedBlobError();
 		}
 		if (storageInfo.fileId) return storageInfo; // if there is any file id, we are already saving and can return the info
 		storageInfo.store = currentStore;
@@ -2752,6 +2772,25 @@ function writeBlobWithStream(
 
 export function getFileId(blob: Blob): string {
 	return storageInfoForBlob.get(blob)?.fileId;
+}
+
+export function markReplicatedBlobReceive(blob: Blob): void {
+	const storageInfo = storageInfoForBlob.get(blob);
+	if (storageInfo) storageInfo.replicationReceive = true;
+}
+
+/** Keep the decoded wire descriptor while substituting a verified local backing file. */
+export function useReplicatedBlobFile(descriptor: Blob, localBlob: Blob): Blob {
+	const local = storageInfoForBlob.get(localBlob);
+	storageInfoForBlob.set(descriptor, {
+		storageIndex: local.storageIndex,
+		fileId: local.fileId,
+		store: local.store,
+		storedCodec: local.storedCodec,
+		replicationReceive: true,
+		acceptedOffer: true,
+	});
+	return descriptor;
 }
 
 export function isSaving(blob: Blob): Promise<void> {
@@ -3528,19 +3567,14 @@ function endCapture(candidate: CapturedBlob): void {
 	candidate.watch = undefined;
 }
 
-/**
- * Watch an object's blob files from now, and return a release that queues for reclamation those
- * that no record version has referenced since and that it is not told to retain. The release
- * decides every file once: a second call does nothing.
- */
-export function captureBlobReclamation(object: any): (retainedFileIds?: Set<string>) => void {
+function watchBlobsInObject(object: any, retainedFileIds?: Set<string>): CapturedBlob[] {
 	const candidates: CapturedBlob[] = [];
 	// One candidate per file: a second one would take its baseline after a mark the first still has to see.
 	let captured: Map<BlobWatch, CapturedBlob> | undefined;
 	try {
 		findBlobsInObject(object, (blob) => {
 			const info = storageInfoForBlob.get(blob);
-			if (!info?.fileId || !info.store) return;
+			if (!info?.fileId || !info.store || retainedFileIds?.has(info.fileId)) return;
 			const watch = watchBlobFile(info);
 			if (!watch) return;
 			const candidate = captured ? captured.get(watch) : candidates[0]?.watch === watch ? candidates[0] : undefined;
@@ -3563,6 +3597,19 @@ export function captureBlobReclamation(object: any): (retainedFileIds?: Set<stri
 		for (const candidate of candidates) endCapture(candidate);
 		throw error;
 	}
+	return candidates;
+}
+
+/**
+ * Watch an object's blob files from now, except those already known to be retained, and return a
+ * release that queues for reclamation those that no record version has referenced since and that it
+ * is not told to retain. The release decides every file once: a second call does nothing.
+ */
+export function captureBlobReclamation(
+	object: any,
+	alreadyRetained?: Set<string>
+): (retainedFileIds?: Set<string>) => void {
+	const candidates = watchBlobsInObject(object, alreadyRetained);
 	const release = (retainedFileIds?: Set<string>) => {
 		try {
 			for (const candidate of candidates) {
@@ -3586,27 +3633,12 @@ export function captureBlobReclamation(object: any): (retainedFileIds?: Set<stri
 }
 
 /**
- * Delete blobs in an object, recursively searching for blobs. When `retainedFileIds`
- * is supplied, blobs whose fileId is in that set are skipped — used by the update path
- * to avoid deleting a blob the new record still references.
- *
- * Background: `RecordEncoder` calls this with the *prior* row's value on every update.
- * If a caller updates an unrelated attribute on a row that still carries a file-backed
- * blob, the unfiltered delete unlinks the blob file ~`deletionDelay` ms later, even
- * though the new row still references the same fileId. The retainedFileIds set
- * prevents that data loss.
- *
- * @param object
- * @param retainedFileIds optional set of fileIds the caller wants to keep on disk
+ * Delete the blobs of a row that is being dropped with its table or database, recursively searching for them. This
+ * starts watching for references only as it queues, so where a later write can reference the same files, use
+ * {@link captureBlobReclamation} instead.
  */
-export function deleteBlobsInObject(object: any, retainedFileIds?: Set<string>): void {
-	findBlobsInObject(object, (blob) => {
-		if (retainedFileIds?.size) {
-			const fileId = getFileId(blob);
-			if (fileId && retainedFileIds.has(fileId)) return;
-		}
-		deleteBlob(blob);
-	});
+export function deleteBlobsInObject(object: any): void {
+	findBlobsInObject(object, deleteBlob);
 }
 
 /**
@@ -3751,6 +3783,105 @@ export function startPreCommitBlobsForRecord(
 }
 
 /**
+ * Watch the files that a transaction's skipped and superseded writes saved. Call once every write has staged, as a
+ * later write to the same key can encode the file again, and before the commit is submitted. A file that cannot be
+ * watched is left out, so it is not reclaimed. End it with {@link endUnusedBlobCapture}.
+ */
+export function captureUnusedBlobs(
+	writes: ({ savedBlobs?: Blob[]; skipped?: boolean; superseded?: boolean } | undefined)[]
+): Map<Blob, CapturedBlob> | undefined {
+	let blobs: Blob[] | undefined;
+	for (const write of writes) {
+		if (!write?.savedBlobs || !(write.skipped || write.superseded)) continue;
+		for (const blob of write.savedBlobs) {
+			// cleanup leaves a received file to its receive
+			if (!storageInfoForBlob.get(blob)?.replicationReceive) (blobs ??= []).push(blob);
+		}
+	}
+	if (!blobs) return;
+	const captured = new Map<Blob, CapturedBlob>();
+	const candidates = watchBlobsInObject(blobs);
+	for (const candidate of candidates) for (const blob of candidate.blobs) captured.set(blob, candidate);
+	abandonedCaptures.register(captured, candidates, captured);
+	return captured;
+}
+
+/** Whether a record holds the blob's bytes itself. Such a blob can still have been given a file id. */
+function isStoredInRecord(blob: Blob, storageInfo: StorageInfo): boolean {
+	return (
+		storageInfo.contentBuffer &&
+		(storageInfo.contentBuffer.length < FILE_STORAGE_THRESHOLD || (blob as FileBackedBlob).saveInRecord)
+	);
+}
+
+/**
+ * Whether storing this blob only adds a reference to a file saved earlier. Until a blob's own save has settled and a
+ * record has been encoded with it, the file belongs to the write bringing it, and a failed receive never had one.
+ */
+function referencesSavedFile(storageInfo: StorageInfo): boolean {
+	return !storageInfo.saving || (storageInfo.saved === true && storageInfo.recordId !== undefined);
+}
+
+/** Whether the file is known to be gone. One that cannot be checked does not stop a write that keeps it. */
+function isFileGone(storageInfo: StorageInfo): boolean {
+	try {
+		return !statSync(getFilePath(storageInfo), { throwIfNoEntry: false });
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * Hold the files of the blobs that a commit's writes bring, so that none can be claimed before its encode marks it, and
+ * refuse the commit if one is already gone. Call before the commit queues anything: LMDB keeps what was queued ahead of
+ * a throw. Release the holds once every write is encoded. A blob that a write keeps from its row is not among them.
+ * @param storedRecord the row stored now, as a write's version can name another one than it read
+ * @param sourceApply whether the writes come from a peer or a source
+ */
+export function holdReferencedBlobs<W extends { recordBlobs?: Blob[] }>(
+	writes: W[],
+	storedRecord: (write: W) => any,
+	sourceApply?: boolean
+): (() => void) | undefined {
+	let holds: Map<string, () => void> | undefined;
+	const releaseHolds = () => {
+		for (const release of holds?.values() ?? []) release();
+	};
+	const hold = (write: W, blob: Blob) => {
+		const storageInfo = storageInfoForBlob.get(blob);
+		const fileId = storageInfo?.fileId;
+		if (!fileId || isStoredInRecord(blob, storageInfo)) return;
+		if (!holds?.has(fileId)) {
+			const release = holdBlobFile(blob);
+			if (!release) throw new BlobReclamationBusyError();
+			(holds ??= new Map()).set(fileId, release);
+		}
+		// A received body fills its file, also one that a stored row lost; only an accepted offer relies on the file.
+		const received = sourceApply && storageInfo.replicationReceive;
+		const reused = received ? storageInfo.acceptedOffer : referencesSavedFile(storageInfo);
+		if (storageInfo.fileState?.discarded)
+			throw reused ? new BlobReclamationBusyError(FILE_DELETED) : discardedBlobError();
+		if (!reused || !isFileGone(storageInfo)) return;
+		// A row whose file never arrived has to stay writable. A refused offer is delivered again, with the body.
+		if (!received && collectRetainedFileIds(storedRecord(write))?.has(fileId)) return;
+		throw new BlobReclamationBusyError(FILE_DELETED);
+	};
+	try {
+		for (const write of writes) for (const blob of write.recordBlobs ?? []) hold(write, blob);
+	} catch (error) {
+		releaseHolds();
+		throw error;
+	}
+	return holds && releaseHolds;
+}
+
+export function endUnusedBlobCapture(captured: Map<Blob, CapturedBlob> | undefined): void {
+	if (!captured) return;
+	for (const candidate of captured.values()) endCapture(candidate);
+	abandonedCaptures.unregister(captured);
+}
+
+/**
  * Clean up blob files that were pre-saved as part of a transaction that ended up not committing
  * (e.g. transaction aborted, optimistic-lock retry where the commit handler skipped the update).
  *
@@ -3765,22 +3896,30 @@ export function startPreCommitBlobsForRecord(
  * would corrupt that record (harper-pro#406).
  * @param blobs blobs that were registered via {@link startPreCommitBlobsForRecord}
  * @param retainedFileIds fileIds the committed record still references; never deleted
+ * @param captured what {@link captureUnusedBlobs} returned before the commit; required once it has landed
  */
-export function cleanupUnusedBlobs(blobs: Blob[] | undefined, retainedFileIds?: Set<string>): void {
+export function cleanupUnusedBlobs(
+	blobs: Blob[] | undefined,
+	retainedFileIds?: Set<string>,
+	captured?: Map<Blob, CapturedBlob>
+): void {
 	if (!blobs?.length) return;
 	for (const blob of blobs) {
 		const storageInfo = storageInfoForBlob.get(blob);
-		if (!storageInfo?.fileId || (blob as FileBackedBlob).saveInRecord) continue; // no file written, nothing to clean up
+		if (!storageInfo?.fileId || storageInfo.replicationReceive || (blob as FileBackedBlob).saveInRecord) continue;
 		if (retainedFileIds?.has(storageInfo.fileId)) continue; // the committed record still references this blob
+		const candidate = captured?.get(blob);
+		// another write has encoded this file since, so it owns the file and this instance must stay storable
+		if (captured && !(candidate?.watch && blobReferencesSeen(candidate.watch) === candidate.references)) continue;
 		// Tombstone the instance as soon as the deletion is DECIDED, not when the unlink is issued: the
 		// unlink waits for an in-flight save to settle, and a re-store in that window would otherwise
 		// mint a reference to a file that is already condemned (issue #2062).
 		discardStorage(storageInfo);
 		const settle = storageInfo.saving ?? Promise.resolve();
-		settle.then(
-			() => deleteBlob(blob),
-			() => deleteBlob(blob) // even on save failure, attempt cleanup in case a partial file remains
-		);
+		const watch = candidate && watchBlobFile(storageInfo); // shares the capture's until the queue has its own
+		const reclaim = () => queueBlobReclamation(blob, undefined, candidate?.references);
+		// even on save failure, attempt cleanup in case a partial file remains
+		settle.then(reclaim, reclaim).finally(() => unwatchBlobFile(watch));
 	}
 	// idempotent: subsequent calls (e.g. from abort after commit-handler already cleaned up) are no-ops
 	blobs.length = 0;
@@ -3872,10 +4011,7 @@ addExtension({
 			if (size !== undefined) options.size = blob.size = size;
 		}
 		if (storageInfo) {
-			if (
-				storageInfo.contentBuffer &&
-				(storageInfo.contentBuffer?.length < FILE_STORAGE_THRESHOLD || blob.saveInRecord)
-			) {
+			if (isStoredInRecord(blob, storageInfo)) {
 				options.size = storageInfo.contentBuffer.length;
 				return blobPackr.pack([options, storageInfo.contentBuffer]);
 			}

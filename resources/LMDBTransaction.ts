@@ -19,7 +19,13 @@ import {
 	type TransactionWrite,
 	type CommitResolution,
 } from './DatabaseTransaction.ts';
-import { cleanupUnusedBlobs, collectRetainedFileIds } from './blob.ts';
+import {
+	captureUnusedBlobs,
+	cleanupUnusedBlobs,
+	collectRetainedFileIds,
+	endUnusedBlobCapture,
+	holdReferencedBlobs,
+} from './blob.ts';
 import {
 	ServerError,
 	DatabaseClosingError,
@@ -44,6 +50,7 @@ export const TRANSACTION_STATE = {
 };
 
 export class LMDBTransaction extends DatabaseTransaction {
+	postCommitNotifications?: Set<() => void>;
 	stagesWriteOnSave = false;
 	#context: Context;
 	writes: TransactionWrite[] = []; // the set of writes to commit if the conditions are met
@@ -272,7 +279,7 @@ export class LMDBTransaction extends DatabaseTransaction {
 					}
 					if (stagedWrites > 0 && this.writes.length === 0 && this.open === TRANSACTION_STATE.CLOSED)
 						throw new ServerError('Transaction was aborted while its commit was waiting on pre-commit work', 500);
-					return this.commit({ ...options, continuation: true });
+					return this.commit({ ...options, continuation: true, resumes: this });
 				})();
 			}
 		}
@@ -287,9 +294,12 @@ export class LMDBTransaction extends DatabaseTransaction {
 		let conditionResolutions: Promise<boolean>[] | undefined;
 		const completions = [];
 		let commitCompletions: Promise<void>[];
+		let unusedBlobs: ReturnType<typeof captureUnusedBlobs>;
 		let committedLogPosition: number | undefined;
 		let writeIndex = 0;
+		let committed: TransactionWrite[] = [];
 		this.writes = this.writes.filter((write) => write); // filter out removed entries
+		this.postCommitNotifications?.clear();
 		const doWrite = (write) => {
 			let completion;
 			write.stagedAudit = 'none';
@@ -307,6 +317,22 @@ export class LMDBTransaction extends DatabaseTransaction {
 				completion.then(undefined, () => {});
 				(commitCompletions ??= []).push(completion);
 			}
+		};
+		const doWrites = (loadLatest = false) => {
+			const releaseBlobs = this.isReplay
+				? undefined
+				: holdReferencedBlobs(this.writes, (write) => write.store.getEntry(write.key)?.value, this.sourceApply);
+			try {
+				for (const write of this.writes) {
+					if (loadLatest) write.entry = write.store.getEntry(write.key);
+					doWrite(write);
+				}
+			} finally {
+				releaseBlobs?.();
+			}
+			committed = this.writes.slice();
+			unusedBlobs = captureUnusedBlobs(committed);
+			this.refuseUnconfirmable();
 		};
 		// this uses optimistic locking to submit a transaction, conditioning each write on the expected version
 		const nextCondition = () => {
@@ -329,10 +355,7 @@ export class LMDBTransaction extends DatabaseTransaction {
 					nextCondition();
 				}
 			} else {
-				for (const write of this.writes) {
-					doWrite(write);
-				}
-				this.refuseUnconfirmable();
+				doWrites();
 			}
 		};
 
@@ -369,12 +392,8 @@ export class LMDBTransaction extends DatabaseTransaction {
 				const transactionResolution = runTransaction.call(store, () => {
 					const auditStore = store.rootStore.auditStore;
 					const beforePosition = requiresAbortableCommit ? latestAuditPosition(auditStore) : undefined;
-					for (const write of this.writes) {
-						// we load latest data while in the transaction
-						write.entry = write.store.getEntry(write.key);
-						doWrite(write);
-					}
-					this.refuseUnconfirmable();
+					// we load latest data while in the transaction
+					doWrites(true);
 					if (this.confirmationCount) {
 						const afterPosition = latestAuditPosition(auditStore);
 						// This child holds the writer lock: a new audit key belongs to this batch, even
@@ -392,6 +411,16 @@ export class LMDBTransaction extends DatabaseTransaction {
 		if (resolution) {
 			return resolution.then((resolution) => {
 				if (resolution) {
+					const notifications = this.postCommitNotifications;
+					this.postCommitNotifications = undefined;
+					if (notifications)
+						for (const notify of notifications) {
+							try {
+								notify();
+							} catch (error) {
+								harperLogger.warn?.('Post-commit notification failed', error);
+							}
+						}
 					if (this.next) {
 						completions.push(this.next.commit({ ...options, continuation: true }));
 					}
@@ -425,11 +454,20 @@ export class LMDBTransaction extends DatabaseTransaction {
 					// later write retained survives). Deferred until here so a retry that *would* have
 					// referenced the blob can flip skipped/superseded back to false first.
 					for (const write of this.writes) {
-						if (write?.savedBlobs && (write.skipped || (write.superseded && !write.blobsAuditReferenced)))
-							cleanupUnusedBlobs(write.savedBlobs, collectRetainedFileIds(write.store.getEntry(write.key)?.value));
+						if (
+							unusedBlobs &&
+							write?.savedBlobs &&
+							(write.skipped || (write.superseded && !write.blobsAuditReferenced))
+						)
+							cleanupUnusedBlobs(
+								write.savedBlobs,
+								collectRetainedFileIds(write.store.getEntry(write.key)?.value),
+								unusedBlobs
+							);
 					}
+					endUnusedBlobCapture(unusedBlobs);
 					// now reset transactions tracking; this transaction be reused and committed again
-					this.clearWrites();
+					this.clearCommittedWrites(committed);
 					this.timestamp = 0;
 					while (this.next) this.detachNext();
 					const completed =
@@ -450,7 +488,7 @@ export class LMDBTransaction extends DatabaseTransaction {
 					if (options) options.retries = retries + 1;
 					else options = { retries: 1 };
 					// A continuation: a poison that landed mid-commit must not abandon the retry ladder.
-					return this.commit({ ...options, continuation: true }); // try again
+					return this.commit({ ...options, continuation: true, resumes: this }); // try again
 				}
 			});
 		}
@@ -468,6 +506,20 @@ export class LMDBTransaction extends DatabaseTransaction {
 			txnResolution.next = nextResolution as any;
 		}
 		return txnResolution;
+	}
+
+	/** A write staged while `committed` was landing stays for the next commit; clearWrites() would drop it unstored. */
+	private clearCommittedWrites(committed: TransactionWrite[]): void {
+		if (this.writes.at(-1) !== committed.at(-1)) {
+			for (const write of committed) {
+				write.releaseResidencyMapFence?.();
+				this.detachWrite(write);
+			}
+			this.writes = this.writes.filter((write) => write);
+			this.validated = 0;
+			if (this.writes.length > 0) return;
+		}
+		this.clearWrites();
 	}
 
 	private abortCommitFailure(error, next: DatabaseTransaction | undefined): never {
@@ -560,6 +612,7 @@ export class LMDBTransaction extends DatabaseTransaction {
 		} finally {
 			try {
 				this.open = TRANSACTION_STATE.CLOSED;
+				this.postCommitNotifications = undefined;
 				this.endScopeOwnership();
 				this.clearWrites();
 				this.releaseContext(!this.timedOut && !this.disconnected);
@@ -678,16 +731,7 @@ function startMonitoringTxns() {
 					// Read-only long transaction (no atomicity/index risk — e.g. a large scan or export), or a
 					// canonical-source apply/replay that must never drop a write: preserve the prior behavior of
 					// committing to close out the snapshot without poisoning the transaction.
-					try {
-						const result = txn.commit();
-						if ((result as any)?.then) {
-							(result as any).catch((error) => {
-								harperLogger.debug?.(`Error committing timed out transaction: ${error.message}`);
-							});
-						}
-					} catch (error) {
-						harperLogger.debug?.(`Error committing timed out transaction: ${error.message}`);
-					}
+					txn.commitForMonitor();
 					txn.timeout = Math.max(txnExpiration, txn.timeoutBudget ?? 0);
 				}
 			} else {

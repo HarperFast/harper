@@ -1,4 +1,5 @@
 import { loadRuntimeModule } from '../utility/packageUtils.js';
+import { holdBlobFile } from '../resources/blob.ts';
 import * as awaitRestartRuntimeModule from './awaitRestart.ts';
 import * as isolatedApplicationsRuntimeModule from '../server/threads/isolatedApplications.ts';
 import * as secretOperationsRuntimeModule from './secretOperations.ts';
@@ -779,6 +780,7 @@ async function deployComponent(req?: any) {
 	const installCapture = createInstallCapture();
 	let stagedOnOrigin = false;
 	let releaseRequester;
+	let releasePayload: (() => void) | null | undefined;
 	let entryPointWarning;
 	try {
 		// On the origin, tee the tarball (Buffer or Readable from the multipart parser)
@@ -806,14 +808,15 @@ async function deployComponent(req?: any) {
 			// double the peer's total worst-case wait — whatever's left of payloadTimeoutMs after
 			// the row arrives is what the blob retry gets.
 			const payloadDeadline = Date.now() + payloadTimeoutMs;
-			const row = await awaitDeploymentRow(req._deploymentId, { timeoutMs: payloadTimeoutMs });
+			const { payload_blob: payload } = await awaitDeploymentRow(req._deploymentId, { timeoutMs: payloadTimeoutMs });
+			releasePayload = holdBlobFile(payload);
 			// Blob content can stall independently of the row itself arriving (e.g. a
 			// parked/declined blob send on the origin, harper-pro#403) — the header lands but
 			// content bytes don't, and stream() gives up with a retryable 503 after
 			// blobReadTimeout of no progress. Retry with backoff, bounded by the remaining
 			// budget, so a transient stall doesn't fail the whole deploy (harper-pro incident,
 			// 2026-07-16).
-			extractionPayload = readPayloadBlobWithRetry(() => row.payload_blob.stream(), {
+			extractionPayload = readPayloadBlobWithRetry(() => payload.stream(), {
 				timeoutMs: Math.max(0, payloadDeadline - Date.now()),
 			});
 		}
@@ -993,6 +996,8 @@ async function deployComponent(req?: any) {
 			fingerprintInstall: !isActivation,
 			certification,
 		});
+		releasePayload?.();
+		releasePayload = undefined;
 		// Nothing ran `validateCandidate`, which ends this phase.
 		if (application.alreadyActive) emit('phase', { phase: 'prepare', status: 'done' });
 		// A release already live here reaches admission without its descriptor.
@@ -1315,6 +1320,7 @@ async function deployComponent(req?: any) {
 		}
 		throw outErr;
 	} finally {
+		releasePayload?.();
 		// A worker that asked for its own restart answers, or fails, before main replaces it.
 		await releaseRequester?.();
 	}
