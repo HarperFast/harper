@@ -245,6 +245,14 @@ describe('sqlEngine whereToConditions: date text in the row filter', () => {
 			[and(binop('<', 'at', ISO), or(binop('>=', 'at', '2024-06-01'), binop('=', 'count', 2))), false],
 			[
 				and(
+					binop('<', 'at', ISO),
+					or(and(binop('>=', 'at', '2024-01-01T00:00:00Z'), binop('<=', 'at', '2026-01-01')), binop('=', 'count', 2))
+				),
+				false,
+			],
+			[and(binop('<', 'at', ISO), or(binop('<', 'at', '2020-01-01'), count)), false],
+			[
+				and(
 					or(binop('<', 'at', ISO), binop('=', 'count', 2)),
 					or(binop('>=', 'at', '2024-06-01'), binop('=', 'count', 2))
 				),
