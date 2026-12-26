@@ -84,6 +84,30 @@ describe('authentication session helpers', function () {
 		await databases.system.hdb_session.delete(sessionIdOf(cookie));
 	});
 
+	it('finds the session of a page over HTTP/2, and shares it with the domain of its host', async () => {
+		const env = require('#src/utility/environment/environmentManager');
+		const authority = { 'host': undefined, ':authority': 'app.example:9926' };
+		const domains = env.get('authentication_cookie_domains');
+		env.setProperty('authentication_cookie_domains', ['.app.example']);
+		try {
+			const login = await authenticate(remoteRequest({ ...authority, origin: 'https://app.example:9926' }), (request) =>
+				request.login('admin', 'password')
+			);
+			assert.match(login.response.headers.get('Set-Cookie'), /; Domain=\.app\.example(;|$)/);
+			const cookie = sessionCookie(login.response);
+			const { user } = await authenticate(remoteRequest({ ...authority, cookie }));
+			assert.strictEqual(user?.username, 'admin', 'a same-origin GET sends no Origin');
+			await databases.system.hdb_session.delete(sessionIdOf(cookie));
+			const other = await authenticate(remoteRequest({ ...authority, ':authority': 'other-app.example' }), (request) =>
+				request.session.update({ cart: ['widget'] })
+			);
+			assert.doesNotMatch(other.response.headers.get('Set-Cookie'), /Domain/, 'a host whose name only ends the same');
+			await databases.system.hdb_session.delete(sessionIdOf(sessionCookie(other.response)));
+		} finally {
+			env.setProperty('authentication_cookie_domains', domains);
+		}
+	});
+
 	it('uses a session only for the origin that started it', async () => {
 		const origin = 'https://a.b.example';
 		const login = await authenticate(remoteRequest({ origin }), (request) => request.login('admin', 'password'));
