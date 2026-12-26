@@ -220,6 +220,19 @@ describe('a write that references a reclaimed blob file', function () {
 		assert.deepEqual(unhandled, []);
 	});
 
+	it('a patch without a blob keeps the one its row was replaced with, on LMDB', async function () {
+		if (!LMDB) return this.skip(); // RocksDB keeps the replaced file for the transaction instead
+		const { id, filePath } = await seed();
+		let replacement;
+		await transaction(async (context) => {
+			await Rows.patch(id, { tag: `${id} new` }, context);
+			replacement = await call('put', { key: id });
+			await reclaimed(filePath);
+		});
+		assert.equal(stored(id).tag, `${id} new`);
+		assert.equal(getFileId(stored(id).blob), replacement.fileId);
+	});
+
 	it('a write is refused whole while the file it brings is being unlinked, on LMDB', async function () {
 		if (!LMDB) return this.skip();
 		const { id, blob } = await seed();
