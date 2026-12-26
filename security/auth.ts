@@ -198,6 +198,7 @@ export async function authentication(request, nextHandler) {
 	const headers = request.headers.asObject; // we cheat and use the node headers object since it is a little faster
 	const authorization = headers.authorization;
 	const cookie = headers.cookie;
+	const host = headers[':authority'] ?? headers.host;
 	let origin = headers.origin;
 	const responseHeaders = [];
 	// a 401 that gets rewritten to a login-redirect 302 below must still be treated as
@@ -247,7 +248,7 @@ export async function authentication(request, nextHandler) {
 			// host, to protect against CSRF
 			origin = statedOrigin(headers);
 			sessionRefused = origin === 'null';
-			origin ||= headers.host;
+			origin ||= host;
 			if (cookie && !sessionRefused) {
 				const cookiePrefix = sessionCookiePrefix(origin);
 				for (const entry of cookie.split(/;\s+/)) {
@@ -556,8 +557,8 @@ export async function authentication(request, nextHandler) {
 		if (ENABLE_SESSIONS) {
 			sessionState = {
 				request,
-				headers,
 				sessionId,
+				host,
 				origin,
 				responseHeaders,
 				response: undefined,
@@ -692,8 +693,8 @@ function authAuditLog(request, sessionId: string | undefined, username, status, 
 
 interface SessionState {
 	request: any;
-	headers: any;
 	sessionId: string | undefined;
+	host: string | undefined;
 	origin: string | undefined;
 	// the authentication middleware's pending response headers until it has applied them
 	responseHeaders: any[] | null;
@@ -716,15 +717,15 @@ async function refuseSession(): Promise<never> {
 }
 
 function updateSession(this: SessionState, updatedSession) {
-	const { request, headers, origin, pendingPrincipal, endingSession, publishAfterWrite, signingIn } = this;
+	const { request, host, origin, pendingPrincipal, endingSession, publishAfterWrite, signingIn } = this;
 	this.pendingPrincipal = this.endingSession = this.signingIn = undefined;
 	this.publishAfterWrite = false;
 	const expires = env.get(CONFIG_PARAMS.AUTHENTICATION_COOKIE_EXPIRES);
 	const useSecure =
 		request.protocol === 'https' ||
-		headers.host?.startsWith('localhost:') ||
-		headers.host?.startsWith('127.0.0.1:') ||
-		headers.host?.startsWith('::1');
+		host?.startsWith('localhost:') ||
+		host?.startsWith('127.0.0.1:') ||
+		host?.startsWith('::1');
 	let cookie: string | undefined;
 	if (!this.sessionId) {
 		this.sessionId = this.nextSessionId ?? uuid();
@@ -732,15 +733,15 @@ function updateSession(this: SessionState, updatedSession) {
 		const domains = env.get(CONFIG_PARAMS.AUTHENTICATION_COOKIE_DOMAINS);
 		const expiresString = expires ? new Date(Date.now() + convertToMS(expires)).toUTCString() : DEFAULT_COOKIE_EXPIRES;
 		const domain =
-			headers.host &&
+			host &&
 			domains?.find((domain) => {
 				// find a domain that matches the host header
 				// the configured cookie domain starts with a dot, that indicates a wildcard, so we need to remove it
 				if (domain.startsWith('.')) domain = domain.slice(1);
 				// host can have a port, so we need to remove it because we are comparing domain names
-				const portStart = headers.host.indexOf(':');
-				const host = portStart !== -1 ? headers.host.slice(0, portStart) : headers.host;
-				return host.endsWith(domain);
+				const portStart = host.indexOf(':');
+				const hostname = portStart !== -1 ? host.slice(0, portStart) : host;
+				return hostname === domain || hostname.endsWith(`.${domain}`);
 			});
 		// "Secure" can work with localhost/127.0.0.1 in certain browsers.
 		// https://github.com/httpwg/http-extensions/issues/2605
