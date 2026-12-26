@@ -314,7 +314,7 @@ describe('sqlEngine whereToConditions: date text in the row filter', () => {
 			// another branch leaves it the text order, which puts every number below it
 			[or(and(binop('>=', 'at', ISO), count), binop('<', 'at', '2020-01-01')), false],
 			[or(and(binop('<', 'at', ISO), count), binop('<', 'at', '2020-01-01')), true],
-			[and(binop('>=', 'at', ISO), or(binop('<', 'at', '2020-01-01'), count)), false],
+			[and(binop('>=', 'at', ISO), or(binop('<', 'at', '2020-01-01'), count)), true],
 			// both have to hold, so neither side is open
 			[
 				and(

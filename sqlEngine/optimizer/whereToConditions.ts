@@ -148,8 +148,8 @@ export function whereToConditions(predicate: ExprNode | undefined, attributes?: 
 /**
  * `exprs` with the date text bounds on untyped columns read by time, as `readMixedRange` reads them for an index.
  * `joined` holds every condition that has to hold together with them, themselves included. A full ISO date keeps the
- * text order, which puts every number below it, unless one of those bounds its column by a partial date: with one side
- * read by time and the other as text, the range would be open. `dated` holds the columns each of them bounds by such a date.
+ * text order, which puts every number below it, unless one of those bounds its column by a partial date, in any branch:
+ * with one side read by time and the other as text, the range would be open. `dated` names each one's such columns.
  */
 function readDateBounds(
 	exprs: ExprNode[],
@@ -168,7 +168,12 @@ function readDateBounds(
 			return args === expr.args ? expr : { ...expr, args };
 		}
 		if (expr.kind === 'between') {
-			const ends = branchesOf(expr) ?? splitBetween(expr);
+			const ends: ExprNode[] = expr.negated
+				? [
+						{ kind: 'binop', op: '<', left: expr.expr, right: expr.low },
+						{ kind: 'binop', op: '>', left: expr.expr, right: expr.high },
+					]
+				: splitBetween(expr);
 			const read = ends.map((end) => dateBoundOf(end, dated, attributes));
 			if (!read.some((bound) => bound && boundsByTime(bound, [...ends, ...joined], dated))) return expr;
 			return { kind: 'logical', op: expr.negated ? 'or' : 'and', args: ends.map((end, index) => read[index] ?? end) };
@@ -187,9 +192,10 @@ interface DatedColumns {
 
 function datedColumns(joined: ExprNode[]): DatedColumns {
 	const read = new Map<ExprNode, string[]>();
-	const of = (expr: ExprNode) => {
+	const of = (expr: ExprNode): string[] => {
 		let columns = read.get(expr);
-		if (!columns) read.set(expr, (columns = partialDateColumns(expr)));
+		if (!columns)
+			read.set(expr, (columns = expr.kind === 'logical' ? expr.args.flatMap(of) : partialDateColumns(expr)));
 		return columns;
 	};
 	return { all: new Set(joined.flatMap(of)), of };
@@ -204,19 +210,15 @@ function dateBoundOf(expr: ExprNode, dated: DatedColumns, attributes: IndexedAtt
 	return { kind: 'dateBound', expr: { kind: 'column', name: column }, op, text, epoch };
 }
 
-function boundsByTime({ expr, op, text, epoch }: DateBound, joined: ExprNode[], dated: DatedColumns): boolean {
-	if (isPartial(text, epoch)) return true;
+function boundsByTime({ expr, text, epoch }: DateBound, joined: ExprNode[], dated: DatedColumns): boolean {
 	const { name } = expr as Extract<ExprNode, { kind: 'column' }>;
-	// as text, an upper bound admits every number, so a partial date in one branch beside it is enough
-	const upper = op === '<' || op === '<=';
-	return joined.some((other) => (upper || !branchesOf(other)) && dated.of(other).includes(name));
+	return isPartial(text, epoch) || joined.some((other) => dated.of(other).includes(name));
 }
 
 /** Date text other than a full ISO date: without a time or a zone, or naming no real time. */
 const isPartial = (text: string, epoch: number) => !(epoch === epoch && ISO_DATE.test(text));
 
 function partialDateColumns(expr: ExprNode): string[] {
-	if (expr.kind === 'logical') return expr.args.flatMap(partialDateColumns);
 	const columns: string[] = [];
 	for (const end of expr.kind === 'between' ? splitBetween(expr) : [expr]) {
 		const range = rangeLeaf(end);
@@ -224,15 +226,6 @@ function partialDateColumns(expr: ExprNode): string[] {
 		if (epoch !== undefined && isPartial(range!.value as string, epoch)) columns.push(range!.column);
 	}
 	return columns;
-}
-
-function branchesOf(expr: ExprNode): ExprNode[] | undefined {
-	if (expr.kind === 'logical' && expr.op !== 'and') return expr.args;
-	if (expr.kind !== 'between' || !expr.negated) return undefined;
-	return [
-		{ kind: 'binop', op: '<', left: expr.expr, right: expr.low },
-		{ kind: 'binop', op: '>', left: expr.expr, right: expr.high },
-	];
 }
 
 const isText = (expr: ExprNode) => expr.kind === 'literal' && typeof expr.value === 'string';
