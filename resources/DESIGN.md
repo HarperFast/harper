@@ -133,7 +133,7 @@ Closing the owning handle releases the fill's lock (`releaseRecordLock` ignores 
 - `write.skipped` is set only when a round staged neither record nor audit entry (#3182).
 - Skips clean up after commit, never inline: a retry can make the skipped write win. Abort spares files a durable log or audit entry owns (`blobsAuditReferenced`).
 - **Watch a file for references from the moment its removal is staged** (`captureBlobReclamation`, `captureUnusedBlobs`; #5066). Started after the commit, it misses writes in between (`evictionBlobs.test.js`). Not covered: cleanup when nothing committed, and a writer without a snapshot that encoded before the watch.
-- **LMDB pins no file for an open transaction**, unlike RocksDB: `holdReferencedBlobs` checks a commit's files (not a replay's) before any write; lmdb-js keeps those ahead of a throw (`blobReferenceRefusal.test.js`).
+- **LMDB pins no file for an open transaction**, unlike RocksDB: `holdReferencedBlobs` checks blobs a commit brings (not a replay's) before any write; lmdb-js keeps any ahead of a throw (`blobReferenceRefusal.test.js`).
 - A deleted file tombstones its `Blob`, so `saveBlob` throws (#2062). `cleanupOrphans` scans every retained audit value: history owns its files.
 - `evict()` unlinks only from its own commit; an unavailable source blob never aborts a replicated apply (`blob.test.js`).
 - Only an encode of the same file cancels its reclaim, replica captures too: `watchBlobFile` publishes count, then cell (`blobReclamationCrossWorker.test.js`).

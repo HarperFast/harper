@@ -6553,7 +6553,6 @@ export function makeTable(options): TableResourceClass {
 				entry: this.#entry,
 				recordVersion: options?.version,
 				lockHandle: undefined,
-				keepsRow: true,
 				reloadCommitBase: true,
 				before:
 					(this.constructor as any).source?.relocate && !(context as any)?.source
@@ -12456,7 +12455,6 @@ export function makeTable(options): TableResourceClass {
 				entry: keyed ? entryBeforeWrite(this.#entry, id, transaction, true) : this.#entry,
 				baseReadTxn: keyed ? this.#commitBaseTxn(id) : undefined,
 				chainsStagedState: keyed,
-				keepsRow: keyed,
 				reloadCommitBase: keyed,
 				nodeName: (context as any)?.nodeName,
 				recordVersion: options?.version,
