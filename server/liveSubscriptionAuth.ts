@@ -312,9 +312,9 @@ export function registerLiveSubscription(
 		subscription[REGISTERED_ENTRY] = entry;
 		subscription.prependListener('close', untrackOnClose);
 	} else if (!revoke) {
-		// Both transports ultimately call end() on normal teardown (MQTT unsubscribe/disconnect; SSE close
-		// is wired to end()); wrap it so a closed stream never leaks a registry entry. Also listen for
-		// 'close' to cover any iterable that closes without an end(). Skipped when `revoke` is supplied:
+		// Both transports call end() on normal teardown when the stream has one (MQTT unsubscribe/disconnect;
+		// SSE close is wired to end()); wrap it so a closed stream never leaks a registry entry. Also listen for
+		// 'close' to cover a stream released through close(), such as the default queue. Skipped when `revoke` is supplied:
 		// the caller owns unregistration, and a subscription shared by many subscribers must not be
 		// mutated once per registrant.
 		const originalEnd = typeof subscription.end === 'function' ? subscription.end.bind(subscription) : null;
