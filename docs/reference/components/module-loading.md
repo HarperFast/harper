@@ -118,6 +118,8 @@ The default is a deliberate compromise: packages that depend on `harper` want ap
 
 The table describes the locked intrinsics. The freeze modes leave `Function.prototype` extensible; see [What is locked](#what-is-locked).
 
+Each thread locks its own intrinsics. Since v5.5.0, every thread that executes requests locks them unless the mode is `none`, whether or not a component has JavaScript: the HTTP and replication workers, the main thread (which serves the operations API), and the thread that runs a job such as `csv_data_load`. A thread that loads no application code locks once its components have loaded, whichever of the other modes is set.
+
 `ses` is the strictest mode, and the most likely to break packages that change built-ins. Any other mode name, including a misspelled one, behaves like `freeze`.
 
 ### What is locked
@@ -137,6 +139,8 @@ Because sealing leaves existing properties writable, a pollution payload that ov
 ### Changes while components load
 
 Under `seal-after-load` and `freeze-after-load`, a component or its dependencies can still extend an intrinsic while they load, as polyfills and libraries such as `reflect-metadata` do. Once all components have loaded, adding a property to a locked intrinsic by assignment throws a `TypeError` in strict-mode code (every ES module is strict) and is silently ignored in sloppy-mode code. `Object.defineProperty` throws in both. Under `seal` and `freeze`, the same applies from before the first application module loads.
+
+The main thread stays locked when `restart_service` or a deploy reloads components, because only worker threads are replaced. Under the after-load modes, a plugin that sets `runOnMainThread: true` and extends an intrinsic while it loads therefore needs a full Harper restart after it is deployed.
 
 ### Upgrading and downgrading
 
