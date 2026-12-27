@@ -32,11 +32,11 @@ See [Configuration Options](../configuration/options.md#applications) for the se
 
 The defaults above are the ones a new install gets. Earlier v5 releases installed different values, and an upgrade keeps the values already in `harper-config.yaml`, so check that file before reasoning about which isolation model you are on:
 
-| Setting            | v5.0.0 default | Current default                                                                |
-| ------------------ | -------------- | ------------------------------------------------------------------------------ |
-| `lockdown`         | `freeze`       | `seal-after-load`, since v5.4.0 (`freeze-after-load` from v5.0.2 through v5.3) |
-| `moduleLoader`     | `vm`           | `vm-current-context`, since v5.1.0                                             |
-| `allowedDirectory` | not available  | `app`, since v5.0.4                                                            |
+| Setting            | v5.0.0 default | Current default                                                                                       |
+| ------------------ | -------------- | ----------------------------------------------------------------------------------------------------- |
+| `lockdown`         | `freeze`       | `seal-after-load`, since v5.4.0, or v5.5.0 in Harper Pro (`freeze-after-load` from v5.0.2 until then) |
+| `moduleLoader`     | `vm`           | `vm-current-context`, since v5.1.0                                                                    |
+| `allowedDirectory` | not available  | `app`, since v5.0.4                                                                                   |
 
 The `moduleLoader` change matters most: on v5.0.x an application runs under `vm` with its own intrinsics, which is the mode that causes cross-context `instanceof` to fail.
 
@@ -134,7 +134,7 @@ Freezing also makes every existing property read-only. That blocks changing a pr
 
 Because sealing leaves existing properties writable, a pollution payload that overwrites an existing method, such as `__proto__.toString`, still succeeds under the seal modes. That mostly breaks behavior (a denial of service) rather than granting access, and it is the trade the default accepts. Choose `freeze-after-load` when you want existing intrinsic properties to be unchangeable too.
 
-`seal-after-load` replaced `freeze-after-load` as the default in v5.4.0 because frozen prototypes are slow on Node.js. With them, V8 takes a slow path for every store into an array hole (such as filling a `new Array(n)`) for all code on that thread, Harper's own included: in Harper's benchmark, msgpackr decoding inside a worker ran about four times slower under `freeze-after-load` than under `seal-after-load`. Sealing does not have that cost.
+`seal-after-load` replaced `freeze-after-load` as the default in v5.4.0 (v5.5.0 in Harper Pro) because frozen prototypes are slow on Node.js. With them, V8 takes a slow path for every store into an array hole (such as filling a `new Array(n)`) for all code on that thread, Harper's own included: in Harper's benchmark, msgpackr decoding inside a worker ran about four times slower under `freeze-after-load` than under `seal-after-load`. Sealing does not have that cost.
 
 ### Changes while components load
 
@@ -144,7 +144,7 @@ The main thread stays locked when `restart_service` or a deploy reloads componen
 
 ### Upgrading and downgrading
 
-New installs get `seal-after-load`. An upgrade keeps the value already in `harper-config.yaml`: an instance installed on v5.0.2 through v5.3 keeps `freeze-after-load` until you change it, and one installed on v5.0.0 or v5.0.1 keeps `freeze`. In a cluster, switch to a seal mode only after every node runs v5.4.0 or later. If the file has no `lockdown` value, as after an in-place upgrade from v4, Harper does not lock the intrinsics at all; set the value to turn lockdown on.
+New installs get `seal-after-load`; Harper Pro v5.4 still installed `freeze-after-load`. An upgrade keeps the value already in `harper-config.yaml`: an instance installed on v5.0.2 through v5.3, or on Harper Pro v5.0.2 through v5.4, keeps `freeze-after-load` until you change it, and one installed on v5.0.0 or v5.0.1 keeps `freeze`. In a cluster, switch to a seal mode only after every node runs v5.4.0 or later. If the file has no `lockdown` value, as after an in-place upgrade from v4, Harper does not lock the intrinsics at all; set the value to turn lockdown on.
 
 Before downgrading an instance that uses a seal mode to v5.0.1 through v5.3, set `lockdown: freeze-after-load` (added in v5.0.1, and the default from v5.0.2). Those releases do not recognize the seal modes, so they treat them as `freeze` and lock before any application code loads, and a dependency that extends an intrinsic while it loads then fails. Even with `freeze-after-load`, the older release freezes rather than seals, so code that assigns to an existing intrinsic property after load, which sealing allows, throws there. v5.0.0 has no after-load mode: on that release, only `none` lets a dependency extend an intrinsic while it loads.
 
