@@ -131,6 +131,7 @@ import {
 	exportIdMapping,
 	getIdOfRemoteNode,
 	getNodeNameForId,
+	invalidateNodeNames,
 	remoteToLocalNodeId,
 	getThisNodeId,
 } from '../../resources/nodeIdMapping.ts';
@@ -277,7 +278,7 @@ import {
 import * as process from 'node:process';
 import { setTimeout as delay } from 'node:timers/promises';
 import { isIP, type Socket } from 'node:net';
-import { recordAction } from '../../resources/analytics/write.ts';
+import { describeBuiltInAnalytics, recordAction } from '../../resources/analytics/write.ts';
 import {
 	createBlob,
 	createBlobFromStoredBody,
@@ -1307,6 +1308,32 @@ export function isValidFrameTxnLogKey(value: unknown): boolean {
 export function isValidRecordVersion(value: unknown): boolean {
 	return isValidReplicationClock(value);
 }
+/** Whether a retained delete boundary outranks a head's own identity, in core's order: version, then origin name. */
+export function boundaryOutranksHead(
+	auditStore: any,
+	boundary: { version: number; nodeId?: number },
+	head: { version: number; nodeId?: number }
+): boolean {
+	if (boundary.version !== head.version) return boundary.version > head.version;
+	const boundaryId = boundary.nodeId ?? 0;
+	const headId = head.nodeId ?? 0;
+	if (boundaryId === headId) return false;
+	// Cached because the copy walk reaches this on every tied row. Core ranks against the live mapping, so a
+	// miss reads it, and drops a cache that turns out to be behind.
+	const nameOf = (id: number) => {
+		const cached = getNodeNameForId(auditStore, id, true);
+		if (cached !== undefined) return cached;
+		const live = Object.entries(exportIdMapping(auditStore) ?? {}).find(([, mapped]) => mapped === id)?.[0];
+		if (live !== undefined) invalidateNodeNames(auditStore);
+		return live;
+	};
+	const boundaryName = nameOf(boundaryId);
+	const headName = nameOf(headId);
+	if (boundaryName !== undefined && headName !== undefined) return boundaryName > headName;
+	if (boundaryName !== undefined) return true;
+	if (headName !== undefined) return false;
+	return boundaryId > headId;
+}
 export function getCopyTxnLogKey(entry: any, auditStore: any, tableId: number, recordNodeId = entry.nodeId): number {
 	if (STORAGE_IS_ROCKSDB && entry.additionalAuditRefs?.length) {
 		let readError: unknown;
@@ -1587,13 +1614,12 @@ export function keepaliveArmsOnOpen(readyState: number): boolean {
  * (harper-pro#432) territory.
  *
  * Coverage: FRAME-level errors (header/command decode, audit-entry structure, unexpected rejections
- * from awaited handler work) reach the outer catch directly. A per-record VALUE decode failure is
- * caught first by the inner catch around `decodeBlobsWithWrites` — which logs the decoder's structures
- * and the offending bytes for diagnosis, then RE-THROWS (only when the table decoder resolved) so it
- * rides this same close path instead of skip-and-logging while the resume cursor advances past the
- * hole. That closes the #1163/#1453 structure-fork silent-gap class: the reconnect rebuilds the table
- * decoder from the peer's re-sent structures, healing the fork on resume. An unknown tableId (decoder
- * unresolved — a transient schema-propagation case, not a fork) stays skip-and-log.
+ * from awaited handler work) reach the outer catch directly. A per-record VALUE decode failure never
+ * reaches here: the inner catch around `decodeBlobsWithWrites` disposes of it per
+ * `classifyReplicationDecodeError` — skip-and-count for a genuinely undecodable value
+ * (harper-pro#537), or its own hold-and-reconnect close when the fault is local blob setup
+ * (harper-pro#715); an unknown tableId (transient schema propagation) holds via the missing-decoder
+ * branch before decode is attempted.
  *
  * Exported for unit tests (`closeOnInboundMessageError.test.mjs`); the production caller is the
  * catch in `onWSMessage`.
@@ -3016,7 +3042,7 @@ export function matchesCloneCopyCompletion(marker: DbisCursor | undefined, clone
  */
 export type DatabaseSubscription = {
 	then?: unknown; // present only on the unresolved placeholder
-	retired?: boolean; // a placeholder given up on by a bounded wait — never usable, always re-derive
+	retired?: boolean; // an expired placeholder, or a subscription whose stores closed; never usable again
 	auditStore?: any;
 	dbisDB?: DbisStore;
 	[key: string]: any;
@@ -3269,17 +3295,82 @@ export function activeDatabaseSubscription(subscription?: DatabaseSubscription):
 	return subscription?.retired ? undefined : subscription;
 }
 
+function storeClosing(store: any): boolean {
+	const status = store?.status;
+	return status === 'closing' || status === 'closed';
+}
+
+export function databaseSubscriptionClosed(subscription?: DatabaseSubscription): boolean {
+	if (!subscription || subscription.then) return false;
+	const { auditStore, dbisDB } = subscription;
+	// a standalone legacy LMDB audit root has no rootStore, and a database close shuts dbisDB before the root
+	return storeClosing(auditStore?.rootStore ?? auditStore) || storeClosing(dbisDB);
+}
+
+const retiredQueueSessionChecks = new Set<(retired: DatabaseSubscription) => void>();
+
+export function retireDatabaseSubscription(
+	databaseName: string,
+	subscription: DatabaseSubscription,
+	subscriptions: Map<string, any>
+): void {
+	if (subscription.retired) return;
+	subscription.retired = true;
+	if (subscriptions.get(databaseName) === subscription) subscriptions.delete(databaseName);
+	try {
+		subscription.close?.();
+	} catch (error) {
+		logger.warn?.('could not close the retired subscription queue for', databaseName, error);
+	}
+	for (const closeIfBound of retiredQueueSessionChecks) {
+		try {
+			closeIfBound(subscription);
+		} catch (error) {
+			logger.warn?.('could not close a replication session for the retired subscription to', databaseName, error);
+		}
+	}
+}
+
+export function retireClosedDatabaseSubscriptions(subscriptions: Map<string, any>): void {
+	for (const [databaseName, subscription] of subscriptions) {
+		if (databaseSubscriptionClosed(subscription)) retireDatabaseSubscription(databaseName, subscription, subscriptions);
+	}
+}
+
+export function registeredDatabaseSubscription(
+	databaseName: string,
+	subscriptions: Map<string, any>
+): DatabaseSubscription | undefined {
+	const subscription = subscriptions.get(databaseName);
+	if (!databaseSubscriptionClosed(subscription)) return activeDatabaseSubscription(subscription);
+	retireDatabaseSubscription(databaseName, subscription, subscriptions);
+}
+
+export function cachedDatabaseSubscription(
+	cached: DatabaseSubscription | undefined,
+	databaseName: string,
+	subscriptions: Map<string, any>
+): DatabaseSubscription | undefined {
+	// a settled placeholder resolved to a queue that may since have been retired; the registry holds what replaced it
+	if (cached?.then) return subscriptions.get(databaseName) === cached ? activeDatabaseSubscription(cached) : undefined;
+	if (databaseSubscriptionClosed(cached)) retireDatabaseSubscription(databaseName, cached, subscriptions);
+	return activeDatabaseSubscription(cached);
+}
+
 export function subscriptionForConnection(
 	cached: DatabaseSubscription | undefined,
 	databaseName: string,
 	subscriptions: Map<string, any>
 ): DatabaseSubscription {
-	return activeDatabaseSubscription(cached) ?? subscriptionForDatabase(databaseName, subscriptions);
+	return (
+		cachedDatabaseSubscription(cached, databaseName, subscriptions) ??
+		subscriptionForDatabase(databaseName, subscriptions)
+	);
 }
 
 export function subscriptionForDatabase(databaseName: string, subscriptions: Map<string, any>): DatabaseSubscription {
 	return (
-		activeDatabaseSubscription(subscriptions.get(databaseName)) ??
+		registeredDatabaseSubscription(databaseName, subscriptions) ??
 		createPendingDatabaseSubscription(databaseName, subscriptions)
 	);
 }
@@ -3475,21 +3566,38 @@ export const DECODE_MISSING_STRUCTURE_METRIC = 'decode-missing-structure';
 // Every dropped/held record is counted, so a stuck-but-retrying node can't look identical to a healthy
 // one and a silent skip can't masquerade as "caught up" (harper-pro#537 review). `decode-drop`: record
 // skipped and the cursor advanced (any decode failure that is not the missing-structure class above).
-// `decode-hold`: record retained, connection closed to resync, cursor NOT advanced (unknown table id).
+// `decode-hold`: record retained, connection closed to resync, cursor NOT advanced (unknown table
+// id, or a local blob-setup fault per harper-pro#715).
 export const DECODE_DROP_METRIC = 'decode-drop';
 export const DECODE_HOLD_METRIC = 'decode-hold';
 export const FAILED_FRAME_SKIP_METRIC = 'failed-frame-skip';
+const REPLICATION_LATENCY_METRIC = 'replication-latency';
+describeBuiltInAnalytics(REPLICATION_LATENCY_METRIC, { unit: 'milliseconds' });
 
 /**
- * Classify a decode error thrown while applying a received copy/audit record, choosing how loudly to
- * surface the skip. (harper-pro#537)
+ * Marks a synchronous throw from `receiveBlobs`'s setup prologue (stream creation, in-flight
+ * registration into the root store, the synchronous `saveBlob` start) so
+ * `classifyReplicationDecodeError` can tell a local blob-store fault apart from a genuinely
+ * undecodable record value. Thrown only by the decode blob callback in `onWSMessage`; the original
+ * fault rides `cause`. Constraint: the decode stack must surface this object with its own properties
+ * intact — the classifier matches the `isBlobSetupError` brand (with `instanceof` as a same-realm
+ * fallback), so a layer that rethrows a *new* error would silently demote the verdict to a
+ * cursor-advancing skip. (harper-pro#715)
+ */
+export class BlobSetupError extends Error {
+	readonly isBlobSetupError = true;
+	constructor(cause: unknown) {
+		super('Blob setup failed while decoding a replication record', { cause });
+	}
+}
+
+/**
+ * Classify a decode error thrown while applying a received copy/audit record. (harper-pro#537, #715)
  *
- * Both verdicts SKIP the record and let the resume cursor advance — a decode error reaching this
- * catch is treated as permanent. Transient conditions are already handled upstream (blob-gap `hold`,
- * apply-queue backpressure), and every known source of a decode failure has been root-caused, so one
- * that still reaches here is almost certainly unrecoverable old-version/corrupt data that no re-copy
- * can heal (re-fetching re-ships the same undecodable bytes). Holding the leg would only wedge it, so
- * we drop the record and keep the copy moving; the verdicts differ only in observability:
+ * The skip verdicts drop the record and let the resume cursor advance — a genuine decode error
+ * reaching this catch is permanent (every known decode-failure source has been root-caused as
+ * unrecoverable old-version/corrupt data that a re-copy re-ships byte-identically; holding the leg
+ * would only wedge it). They differ only in observability:
  *
  * - `skip-missing-structure`: the record references a shared structure genuinely absent on this node
  *   (`isMissingStructureError` — structon/msgpackr already reloaded structures from durable storage
@@ -3498,10 +3606,18 @@ export const FAILED_FRAME_SKIP_METRIC = 'failed-frame-skip';
  * - `skip`: any other decode failure — unexpected post-root-cause, so it is logged loudly at error
  *   level for investigation.
  *
+ * `hold-blob-setup` is the exception (harper-pro#715): a `BlobSetupError` did not come from the
+ * value decoder at all — `receiveBlobs` runs synchronously inside the decode callback, so a local,
+ * typically transient blob-store fault (EMFILE, directory creation, a store error registering the
+ * in-flight marker) surfaces through the same catch. That record is still deliverable; skipping
+ * would seal it under the advancing resume cursor, so the caller holds: close, reconnect, resume
+ * from the durable cursor, and re-request it — mirroring the missing-decoder hold.
+ *
  * Exported so the policy can be exercised in isolation by
  * `unitTests/replication/classifyReplicationDecodeError.test.mjs`.
  */
-export function classifyReplicationDecodeError(error: unknown): 'skip-missing-structure' | 'skip' {
+export function classifyReplicationDecodeError(error: unknown): 'hold-blob-setup' | 'skip-missing-structure' | 'skip' {
+	if ((error as BlobSetupError)?.isBlobSetupError || error instanceof BlobSetupError) return 'hold-blob-setup';
 	return isMissingStructureError(error) ? 'skip-missing-structure' : 'skip';
 }
 
@@ -6549,8 +6665,7 @@ export function replicateOverWS(
 	if (tableSubscriptionToReplicator?.then)
 		(tableSubscriptionToReplicator as Promise<any>)
 			.then((sub) => {
-				if (!sub) return;
-				tableSubscriptionToReplicator = sub;
+				if (!sub || wsClosed || connectionSuperseded() || !adoptSubscription(sub)) return;
 				if (tableSubscriptionToReplicator.auditStore) auditStore = tableSubscriptionToReplicator.auditStore;
 				bindReceivingNodeIds();
 			})
@@ -7423,12 +7538,11 @@ export function replicateOverWS(
 		)
 			return;
 		try {
-			if (tableSubscriptionToReplicator?.retired)
-				tableSubscriptionToReplicator = subscriptionForConnection(
-					tableSubscriptionToReplicator,
-					databaseName,
-					dbSubscriptions
-				);
+			if (tableSubscriptionToReplicator?.retired) {
+				if (closeIfQueueRetired()) return;
+				const current = subscriptionForConnection(tableSubscriptionToReplicator, databaseName, dbSubscriptions);
+				if (!adoptSubscription(current)) return;
+			}
 			if (!tableSubscriptionToReplicator?.send) {
 				if (attempt < 60) {
 					setTimeout(() => flushRouteState(attempt + 1), 1000).unref();
@@ -8611,23 +8725,60 @@ export function replicateOverWS(
 		}
 	}
 	/**
-	 * A closed queue takes an event without calling its onCommit or onFailure, so the event's marks stay pending and
-	 * a cursor removal it carried goes back in line. The cached subscription is not retired, so the replacement the
+	 * A closed queue refuses an event, so neither its onCommit nor its onFailure runs: the event's marks stay pending and
+	 * a cursor removal it carried goes back in line. The cached subscription might not be retired, so the replacement the
 	 * database now holds, if any, is taken explicitly, and a placeholder is adopted once it resolves: nothing marks it
 	 * retired, so the retries would otherwise keep reading the placeholder.
 	 */
 	function afterRefusedSend(removalNodeId?: number): void {
+		if (closeIfQueueRetired(true)) return;
 		const replacement = subscriptionForDatabase(databaseName, dbSubscriptions);
-		tableSubscriptionToReplicator = replacement;
-		if (replacement?.then)
+		if (!adoptSubscription(replacement)) return;
+		if (replacement.then)
 			(replacement as Promise<DatabaseSubscription | undefined>)
 				.then((resolved) => {
-					if (resolved?.send && tableSubscriptionToReplicator === replacement && !connectionSuperseded())
-						tableSubscriptionToReplicator = resolved;
+					if (!resolved?.send || tableSubscriptionToReplicator !== replacement || wsClosed || connectionSuperseded())
+						return;
+					adoptSubscription(resolved);
 				})
 				.catch((error) => logger.warn?.(connectionId, 'replacement subscription failed for', databaseName, error));
 		if (removalNodeId !== undefined) deferCopyCursorRemoval(removalNodeId);
 		else scheduleRouteStateFlushRetry();
+	}
+	// a session still holding a closed generation's stores reconnects rather than pair them with a newer queue
+	function adoptSubscription(subscription: DatabaseSubscription): boolean {
+		tableSubscriptionToReplicator = subscription;
+		if (subscription.then) return true;
+		if (closeIfQueueRetired(true)) return false;
+		const held = resolveDatabaseStores(undefined, tables);
+		if (databaseSubscriptionClosed(held) || databaseSubscriptionClosed({ auditStore })) {
+			closeForRetiredQueue();
+			return false;
+		}
+		auditStore ??= subscription.auditStore;
+		return true;
+	}
+	let closedForRetiredQueue = false;
+	function closeIfQueueRetired(checkStores = false): boolean {
+		const subscription = tableSubscriptionToReplicator;
+		if (!subscription || subscription.then) return false;
+		if (!subscription.retired) {
+			if (!checkStores || !databaseSubscriptionClosed(subscription)) return false;
+			retireDatabaseSubscription(databaseName, subscription, dbSubscriptions);
+		}
+		closeForRetiredQueue();
+		return true;
+	}
+	function closeForRetiredQueue(): void {
+		if (closedForRetiredQueue) return;
+		closedForRetiredQueue = true;
+		// inbound off before the close, as closeOnInboundMessageError does: queued frames must not apply after it
+		wsClosed = true;
+		logger.info?.(connectionId, 'the subscription for', databaseName, 'was retired; reconnecting');
+		close(1011, `Subscription for database ${databaseName} was retired`);
+	}
+	function closeIfBoundTo(retired: DatabaseSubscription): void {
+		if (retired === tableSubscriptionToReplicator) closeForRetiredQueue();
 	}
 	function scheduleRouteStateVerification(_event?: any): void {
 		enqueuePostSeqWriteBarrier();
@@ -9354,12 +9505,11 @@ export function replicateOverWS(
 	 * then abandon the message rather than fall through to a `.send()`.
 	 */
 	async function whenSubscriptionResolved(): Promise<boolean> {
-		if (tableSubscriptionToReplicator?.retired)
-			tableSubscriptionToReplicator = subscriptionForConnection(
-				tableSubscriptionToReplicator,
-				databaseName,
-				dbSubscriptions
-			);
+		if (tableSubscriptionToReplicator?.retired) {
+			if (closeIfQueueRetired()) return false;
+			const current = subscriptionForConnection(tableSubscriptionToReplicator, databaseName, dbSubscriptions);
+			if (!adoptSubscription(current)) return false;
+		}
 		if (!tableSubscriptionToReplicator?.then) return true;
 		// Socket intake is paused for the duration of the wait — see awaitPendingSubscription. Liveness while
 		// paused belongs to the pause-stall watchdog, whose threshold is floored above
@@ -9378,12 +9528,14 @@ export function replicateOverWS(
 			);
 			// 1011 (internal error), no `finish`: same transient-close semantics as an inbound message error,
 			// so the normal retry path reconnects with backoff and re-streams from the durable cursor.
+			// inbound off first: a queued frame applied now would move the cursor past this abandoned one
+			wsClosed = true;
 			close(1011, `No local subscription registered for database ${databaseName}`);
 			return false;
 		}
-		tableSubscriptionToReplicator = resolved;
-		auditStore ??= resolved.auditStore;
-		return true;
+		// a timed-out wait above still expires the placeholder of a session that has closed
+		if (wsClosed || connectionSuperseded()) return false;
+		return adoptSubscription(resolved);
 	}
 	async function onWSMessage(body: Buffer): Promise<void> {
 		// A replication header should begin with either a transaction timestamp or messagepack message of
@@ -10214,7 +10366,7 @@ export function replicateOverWS(
 						lastSequenceIdReceived = data;
 						// The resume cursor is persisted by the subscription queue, so this needs the resolved
 						// subscription just like the record path below (harper-pro#622).
-						if (!(await whenSubscriptionResolved())) return;
+						if (!(await whenSubscriptionResolved()) || wsClosed || connectionSuperseded()) return;
 						// Clamp: a sequence-id update carries no commit/blob-durability gate, so while any blob is not
 						// yet durable it must not push the resume cursor past the last fully-durable point (same as the
 						// inline REMOTE_SEQUENCE_UPDATE branch below). seqUpdateEndTxn also gates copy-apply durability.
@@ -10745,6 +10897,7 @@ export function replicateOverWS(
 						};
 						let skippedMessageSequenceUpdateTimer: ReturnType<typeof setTimeout> | undefined;
 						let copying = false;
+						if (closeIfQueueRetired(true)) return;
 						// dbSubscriptions, not the module-level map: that is the map Replicator.subscribe() resolves
 						// from for this connection, so writing anywhere else would leave a placeholder pending forever.
 						tableSubscriptionToReplicator = subscriptionForConnection(
@@ -10975,7 +11128,9 @@ export function replicateOverWS(
 							auditRecord,
 							cursor,
 							subscriptionNodeId = auditRecord.nodeId,
-							encodeCopy?: () => Buffer
+							encodeCopy?: () => Buffer,
+							// a delete a copy sends in place of the publish over it is also selected at the publish's key
+							copyHeadKey?: number
 						) => {
 							if (closed || wsClosed) return;
 							if (sourceReadiness.some(sourceNotReady)) throw new Error('Sharding source completeness was revoked');
@@ -11062,12 +11217,20 @@ export function replicateOverWS(
 							const timeRange = subscribedNodeIds?.[subscriptionNodeId];
 							// if we have a list of excluded nodes, that means we are including nodes by default so if the nodeId is not
 							// in the subscribedNodeIds list, than it matches the subscription
-							const matchesSubscription = matchesSubscriptionPosition(
-								timeRange as any,
-								!!excludedNodes,
-								originFloorById?.[subscriptionNodeId],
-								subscriptionPosition
-							);
+							const matchesSubscription =
+								matchesSubscriptionPosition(
+									timeRange as any,
+									!!excludedNodes,
+									originFloorById?.[subscriptionNodeId],
+									subscriptionPosition
+								) ||
+								(copyHeadKey !== undefined &&
+									matchesSubscriptionPosition(
+										timeRange as any,
+										!!excludedNodes,
+										originFloorById?.[subscriptionNodeId],
+										copyHeadKey
+									));
 							if (!matchesSubscription) {
 								if (DEBUG_MODE)
 									logger.trace?.(
@@ -11537,7 +11700,7 @@ export function replicateOverWS(
 									}
 								);
 								if (!resolvedDatabaseSubscription || closed || wsClosed || connectionSuperseded()) return;
-								tableSubscriptionToReplicator = resolvedDatabaseSubscription;
+								if (!adoptSubscription(resolvedDatabaseSubscription)) return;
 								auditStore = tableSubscriptionToReplicator.auditStore;
 								bindReceivingNodeIds();
 								residencySender = subscriptionResidencySender = registerResidencySender(
@@ -12113,7 +12276,7 @@ export function replicateOverWS(
 												const legacyCopy = await probeLegacyCopy();
 												if (legacyCopy) copyResume = undefined;
 												if (closed || wsClosed) return;
-												logger.info?.('Replicating all tables to', remoteNodeName);
+												logger.info?.('Replicating all tables to', remoteNodeName, 'for database', databaseName);
 												// Anchored in this node's own `local` log only. It does NOT depend on the tail being single-log:
 												// `excluded` is always an array here, so the range below is normally the multi-log aggregate, and
 												// that aggregate applies `exactStart` only to the logs named in `startByLog`. Gated on the store
@@ -12478,8 +12641,19 @@ export function replicateOverWS(
 																.includes(remoteNodeName)
 														)
 															continue;
+														const retainedDelete =
+															entry.value == null &&
+															!(entry.metadataFlags & (INVALIDATED | REPLICA)) &&
+															(!(entry.metadataFlags & FULL_WRITE_HEAD) ||
+																(entry.copiedDeleteBoundary &&
+																	boundaryOutranksHead(auditStore, entry.copiedDeleteBoundary, entry)))
+																? entry.copiedDeleteBoundary
+																: undefined;
 														// same origin normalization as recordNodeId below: a row with no id reads as id 0
-														if (withheldOriginNodeId !== undefined && (entry.nodeId ?? 0) === withheldOriginNodeId) {
+														if (
+															withheldOriginNodeId !== undefined &&
+															(retainedDelete ? retainedDelete.nodeId : (entry.nodeId ?? 0)) === withheldOriginNodeId
+														) {
 															withheldRecordCount++;
 															continue;
 														}
@@ -12497,14 +12671,21 @@ export function replicateOverWS(
 														// origin on the follower. `entry.nodeId` is this node's local id for that
 														// origin (absent reads as 0, as the encoder writes it) — the same id space the wire uses.
 														const recordNodeId = entry.nodeId ?? 0;
-														const copyTxnLogKey = getCopyTxnLogKey(entry, auditStore, table.tableId, recordNodeId);
+														const headTxnLogKey = getCopyTxnLogKey(entry, auditStore, table.tableId, recordNodeId);
 														const isReplica = Boolean(entry.metadataFlags & REPLICA);
 														const isStub = Boolean(entry.metadataFlags & (INVALIDATED | REPLICA));
 														const stubAsInvalidation =
 															isStub && peerCapabilitiesLearned && peerSupportsResidencyStubCopy(peerCapabilities);
 														const legacyStubCopy = isStub && !stubAsInvalidation;
 														if (legacyStubCopy && table.residency) continue;
-														const copyType = stubAsInvalidation ? 'invalidate' : 'put';
+														const tombstoneAsDelete =
+															entry.value == null &&
+															!isStub &&
+															Boolean(entry.metadataFlags & FULL_WRITE_HEAD || retainedDelete);
+														const copyVersion = retainedDelete ? retainedDelete.version : entry.version;
+														const copyNodeId = retainedDelete ? retainedDelete.nodeId : recordNodeId;
+														const copyTxnLogKey = retainedDelete ? retainedDelete.version : headTxnLogKey;
+														const copyType = stubAsInvalidation ? 'invalidate' : tombstoneAsDelete ? 'delete' : 'put';
 														// a replica's body and lifetime are this node's alone; the peer gets what a stub holder sends
 														let copyValue = entry.value;
 														if (isReplica) {
@@ -12524,15 +12705,17 @@ export function replicateOverWS(
 															(entry.residencyId && !legacyStubCopy ? HAS_CURRENT_RESIDENCY_ID : 0);
 														const encodeCopyRecord = () =>
 															createAuditEntry({
-																version: entry.version,
+																version: copyVersion,
 																tableId: table.tableId,
 																recordId: entry.key,
 																previousVersion: null,
-																nodeId: recordNodeId,
+																nodeId: copyNodeId,
 																type: copyType,
-																encodedRecord: encodeCopyRecordValue(table.primaryStore, copyValue, (blob) =>
-																	sendBlobs(blob, entry.key)
-																),
+																encodedRecord: tombstoneAsDelete
+																	? undefined
+																	: encodeCopyRecordValue(table.primaryStore, copyValue, (blob) =>
+																			sendBlobs(blob, entry.key)
+																		),
 																extendedType: copyExtendedType,
 																residencyId: entry.residencyId,
 																residencySlot: entry.residencySlot,
@@ -12555,16 +12738,17 @@ export function replicateOverWS(
 																	return copyValue;
 																},
 																encoded,
-																version: entry.version,
+																version: copyVersion,
 																residencyId: entry.residencyId,
 																residencySlot: entry.residencySlot,
-																nodeId: recordNodeId,
+																nodeId: copyNodeId,
 																extendedType: copyExtendedType,
 																expiresAt: isReplica ? undefined : entry.expiresAt,
 															},
 															copyTxnLogKey,
 															nodeId,
-															encodeCopy
+															encodeCopy,
+															retainedDelete ? headTxnLogKey : undefined
 														);
 														if (closed || wsClosed) return;
 														logger.debug?.(
@@ -13570,14 +13754,14 @@ export function replicateOverWS(
 						auditStore?.rootStore,
 						(blob) => {
 							const repairTarget = repairTargets?.[repairIndex++];
-							const localBlob = receiveBlobs(
-								blob,
-								id,
-								copyFrameIndex,
-								repairTarget,
-								tableDecoder.name,
-								localSourceNodeId
-							);
+							let localBlob;
+							try {
+								localBlob = receiveBlobs(blob, id, copyFrameIndex, repairTarget, tableDecoder.name, localSourceNodeId);
+							} catch (blobSetupFault) {
+								// A sync throw here is a local blob-store fault, not an undecodable value; tag it so
+								// the catch below holds instead of skip-and-advancing (harper-pro#715).
+								throw new BlobSetupError(blobSetupFault);
+							}
 							// An in-place-repaired blob is a file a committed record already references (possibly a
 							// coalesced reuse from an earlier record in this message) — never let the decode-failure
 							// cleanup below unlink it.
@@ -13588,8 +13772,25 @@ export function replicateOverWS(
 				} catch (error) {
 					// tableDecoder is guaranteed set here (the unknown-tableId case returns above), so the derefs
 					// below are safe without optional chaining. Every failure is counted; classifyReplicationDecodeError
-					// only picks the label (harper-pro#537). The old bare catch skipped silently — no metric, no class.
-					if (classifyReplicationDecodeError(error) === 'skip-missing-structure') {
+					// picks the disposition (skip labels per harper-pro#537, hold for blob-setup faults per #715).
+					// The old bare catch skipped silently — no metric, no class.
+					const decodeErrorVerdict = classifyReplicationDecodeError(error);
+					if (decodeErrorVerdict === 'hold-blob-setup') {
+						// Local blob-store fault from receiveBlobs's synchronous setup, not an undecodable record —
+						// skipping would seal a still-deliverable record under the resume cursor (harper-pro#715).
+						// Blobs already accepted for this record are deliberately NOT unlinked: the reconnect
+						// re-stream re-saves the same fileIds (the transient-gap rule in receiveBlobs's .catch).
+						recordAction(true, DECODE_HOLD_METRIC, databaseName + '.' + tableDecoder.name);
+						logger.warn?.(
+							connectionId,
+							`Blob setup failed while decoding record ${id} in ${tableDecoder.name}; holding and reconnecting to retry`,
+							(error as BlobSetupError).cause
+						);
+						wsClosed = true;
+						close(1011, 'blob setup failed while decoding; reconnecting to retry');
+						return;
+					}
+					if (decodeErrorVerdict === 'skip-missing-structure') {
 						// Missing shared structure (harper#1163): genuinely absent on this node, re-copy re-ships the
 						// same undecodable bytes. Surface it through the same metric core's local-read path fires so
 						// the drop is alertable rather than laundered as emptiness. Kept concise: this is the #537
@@ -13875,7 +14076,7 @@ export function replicateOverWS(
 						if (databaseName !== 'system') {
 							recordAction(
 								latency,
-								'replication-latency',
+								REPLICATION_LATENCY_METRIC,
 								remoteNodeName + '.' + databaseName + '.' + event.table,
 								event.type,
 								'ingest'
@@ -14140,6 +14341,7 @@ export function replicateOverWS(
 		instanceRetired = true;
 		wsClosed = true;
 		endCopyPassHold(copyPassHold);
+		retiredQueueSessionChecks.delete(closeIfBoundTo);
 		stopShardingConfigurationWatch();
 		unregisterHomesDigestAnnouncer?.();
 		if (residencySender && code === 1011 && reasonBuffer?.toString() === OWNED_SLOTS_COPY_REFUSAL) {
@@ -14207,6 +14409,7 @@ export function replicateOverWS(
 		logger.debug?.(connectionId, 'closed', code, reasonBuffer?.toString());
 	}
 	ws.on('close', retireInstance);
+	retiredQueueSessionChecks.add(closeIfBoundTo);
 
 	function close(code?, reason?, intentional?: boolean) {
 		try {
@@ -15842,12 +16045,15 @@ export function replicateOverWS(
 		return true;
 	}
 	function setDatabase(databaseName) {
-		tableSubscriptionToReplicator =
-			activeDatabaseSubscription(tableSubscriptionToReplicator) ??
-			activeDatabaseSubscription(dbSubscriptions.get(databaseName));
 		if (!checkDatabaseAccess(databaseName)) {
 			throw new Error(`Access to database "${databaseName}" is not permitted`);
 		}
+		// unbound first: a handshake has no positions yet, so retiring a closed cached queue must not close it
+		const cached = tableSubscriptionToReplicator;
+		tableSubscriptionToReplicator = undefined;
+		tableSubscriptionToReplicator =
+			cachedDatabaseSubscription(cached, databaseName, dbSubscriptions) ??
+			registeredDatabaseSubscription(databaseName, dbSubscriptions);
 		if (!tableSubscriptionToReplicator) {
 			logger.warn?.(`No database named "${databaseName}" was declared and registered`);
 		}

@@ -19,7 +19,9 @@ const { databases } = require('#src/resources/databases');
 const { server } = require('#src/server/Server');
 const { stableNodeId } = require('#src/resources/analytics/hostnames');
 const { get } = require('#src/resources/analytics/read');
-const { HistoryStore, DEFAULT_TIERS } = require('#src/resources/analytics/historyStore');
+const { HistoryStore, tiersFrom } = require('#src/resources/analytics/historyStore');
+// without the finest tier
+const COARSE_TIERS = tiersFrom(undefined, { periodMs: 60000, finestMs: 60000 });
 const { readHistory } = require('#src/resources/analytics/historyRead');
 const { stateFromRow, foldState, newState } = require('#src/resources/analytics/historyBlock');
 const {
@@ -176,7 +178,7 @@ describe('analytics history store against hdb_analytics', function () {
 		console.log(JSON.stringify(results, null, '\t'));
 		for (const result of results) {
 			console.log(
-				`${result.scale} series/min | disk/year: table ${result.table.diskPerYearMB} MB, store ${result.store.diskMB} MB | ` +
+				`${result.scale} series/min, no finest tier | disk/year: table ${result.table.diskPerYearMB} MB, store ${result.store.diskMB} MB | ` +
 					`24 h: table ${result.table.query24h} ms, store ${result.store.query24h.elapsed} ms | ` +
 					`30 d: table ~${result.table.query30d} ms, store ${result.store.query30d.elapsed} ms | ` +
 					`1 y: table ~${result.table.query1y} ms, store ${result.store.query1y.elapsed} ms | ` +
@@ -192,7 +194,7 @@ describe('analytics history store against hdb_analytics', function () {
 			const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'harper-history-bench-'));
 			let store;
 			try {
-				store = new HistoryStore(directory, DEFAULT_TIERS);
+				store = new HistoryStore(directory, COARSE_TIERS);
 				const emptyStoreBytes = directorySize(directory);
 				// timed is the entry write alone, not the rows' generation, nor the rollup and flush a running node does after it
 				let tier1Writing = 0;
@@ -209,7 +211,7 @@ describe('analytics history store against hdb_analytics', function () {
 					[1, 30 * DAY, 10],
 					[2, 365 * DAY, 60],
 				]) {
-					const period = DEFAULT_TIERS[tierIndex].period;
+					const period = COARSE_TIERS[tierIndex].period;
 					const templates = series.map((labels) => ({ labels, state: foldedState(labels, rowsPerEntry) }));
 					const byMetric = new Map();
 					for (const item of templates) {

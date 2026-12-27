@@ -14,13 +14,14 @@ import {
 	mkdirSync,
 	readdirSync,
 	readFileSync,
+	readlinkSync,
 	realpathSync,
 	renameSync,
 	rmdirSync,
 	rmSync,
 	statSync,
 } from 'node:fs';
-import { readdir, readFile, stat, statfs } from 'node:fs/promises';
+import { lstat, readdir, readFile, stat, statfs } from 'node:fs/promises';
 import { basename, dirname, extname, join, relative, resolve, sep } from 'node:path';
 import { threadId } from 'node:worker_threads';
 import { ClientError, ServerError } from '../utility/errors/hdbError.ts';
@@ -33,8 +34,11 @@ import { processIncarnation } from '../server/threads/processIncarnation.ts';
 import {
 	getQuotaStatus,
 	getStorageSpaceStats,
+	isFreshQuotaStatus,
 	isWithinQuotaRoot,
 	QUOTA_STATUS_MAX_AGE_MS,
+	quotaStatusPath,
+	type QuotaStatusData,
 } from '../server/storageReclamation.ts';
 import { databaseRoots } from '../resources/databases.ts';
 import { getBlobPathsForDatabaseName, rimrafSteadily } from '../resources/blob.ts';
@@ -100,6 +104,8 @@ export interface StagedRecord {
 	parts: StagedPart[];
 	generation?: { id: string; epoch: number };
 	evidence?: Record<string, unknown>;
+	/** `[time, bytes]`: by that time, the writes of that many `quota_bytes` had returned (`sampleQuotaWrites`). */
+	quota_written?: [number, number][];
 	created_at: number;
 	proven_at?: number;
 }
@@ -188,8 +194,9 @@ export function assertRocksDestination(databaseName: string, databaseDir: string
 	}
 }
 
+/** Of the entry itself, as a rename meets it: a link's own filesystem, not its target's. */
 function deviceOf(path: string): number {
-	return statSync(existsSync(path) ? path : nearestExistingAncestor(path)).dev;
+	return (lstatSync(path, { throwIfNoEntry: false }) ?? statSync(nearestExistingAncestor(path))).dev;
 }
 
 /**
@@ -198,27 +205,39 @@ function deviceOf(path: string): number {
  */
 function assertDestinationsApart(destinations: string[]): void {
 	// through symlinks, as far as the path exists: two spellings of one directory are one destination
-	const paths = destinations.map((destination) => {
-		const path = resolve(destination);
+	const throughLinks = (path: string) => {
 		const existing = existsSync(path) ? path : nearestExistingAncestor(path);
 		return join(realpathSync(existing), relative(existing, path));
-	});
+	};
+	const resolved = destinations.map((destination) => resolve(destination));
+	assertApart(resolved, resolved.map(throughLinks));
+	// a link on the way, which resolving hides, is what a rename of the destination above it carries away
+	assertApart(resolved, resolved);
+	assertApart(
+		resolved,
+		resolved.map((path) => join(throughLinks(dirname(path)), basename(path)))
+	);
+}
+
+function assertApart(names: string[], paths: string[]): void {
 	for (const [index, path] of paths.entries()) {
-		const other = paths.find(
-			(candidate, at) => at !== index && (candidate === path ? at > index : candidate.startsWith(path + sep))
+		const at = paths.findIndex(
+			(candidate, other) => other !== index && (candidate === path ? other > index : candidate.startsWith(path + sep))
 		);
-		if (other === undefined) continue;
+		if (at === -1) continue;
 		throw new ClientError(
-			`Cannot restore an archive while ${other} is ${other === path ? 'also' : 'inside'} ${path}: the restore installs the database directory and each blob path by renaming it, so each must be a directory of its own (storage.path, storage.blobPaths)`
+			`Cannot restore an archive while ${names[at]} is ${paths[at] === path ? 'also' : 'inside'} ${names[index]}: the restore installs the database directory and each blob path by renaming it, so each must be a directory of its own (storage.path, storage.blobPaths)`
 		);
 	}
 }
 
 /**
  * Creates every part empty; refuses, naming both paths, a part not on its destination's filesystem, and
- * destinations that overlap.
+ * destinations that overlap. A link at a blob root is refused once the archive is known to carry blobs
+ * (`admitManifest`), since an engine-only restore never renames one.
  */
 export function createStagingAreas(plan: StagingPlan): void {
+	unlinkedEntry(plan.parts[0].destination);
 	assertDestinationsApart(plan.parts.map((part) => part.destination));
 	for (const part of plan.parts) {
 		mkdirAgainstRemoval(part.staged);
@@ -306,11 +325,11 @@ export function stagedAreas(record: Pick<StagedRecord, 'parts'>): string[] {
 }
 
 /**
- * The bytes every archive extracted since the quota report measured usage (`quotaMeasuredAt`) wrote under
- * the quota's root, which the report cannot count; all of them when there is no report. One still staged is read from its `staged.json`, and
- * one installed from the same record where `keepInstalledCharge` moved it. An area with no
- * `staged.json` is still being written or was abandoned mid-extraction, and is skipped: sizing it would
- * mean walking it. A record that is there and cannot be read refuses the admission while it is young
+ * The bytes under the quota's root, written since the report measured usage (`measuredAt`), that it cannot
+ * count; all of them when there is no report. An archive is charged from its `staged.json`, or from the same
+ * record where `keepInstalledCharge` moved it, less what its samples show was written before the
+ * measurement. An archive with neither, left by a removal or extraction that failed, is charged by its
+ * files (`writtenSince`). A record that is there and cannot be read refuses the admission while it is young
  * enough to charge anything.
  */
 async function stagedSinceReport(measuredAt: number | undefined, plan: StagingPlan): Promise<number> {
@@ -319,6 +338,8 @@ async function stagedSinceReport(measuredAt: number | undefined, plan: StagingPl
 	);
 	// by staging id: an installed archive has its charge and its area until the area is removed
 	const charges = new Map<string, number>();
+	const recorded = new Set<string>();
+	const areasOf = new Map<string, string[]>();
 	const count = async (id: string, file: string) => {
 		if (id === plan.stagingId) return;
 		let text: string;
@@ -326,6 +347,7 @@ async function stagedSinceReport(measuredAt: number | undefined, plan: StagingPl
 			text = await readFile(file, 'utf8');
 		} catch (error: any) {
 			if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') return;
+			recorded.add(id);
 			let old = false;
 			try {
 				old = (await stat(file)).mtimeMs < oldestChargeThatMatters();
@@ -342,15 +364,19 @@ async function stagedSinceReport(measuredAt: number | undefined, plan: StagingPl
 			return;
 		}
 		const bytes = record?.archive?.quota_bytes;
-		if (!Number.isFinite(bytes) || bytes <= 0) return;
-		if (Number.isFinite(measuredAt) && Number.isFinite(record.created_at) && record.created_at < measuredAt!) return;
-		charges.set(id, bytes);
+		if (!Number.isFinite(bytes) || bytes < 0) return;
+		recorded.add(id);
+		if (bytes === 0) return;
+		if (measuredAt === undefined) charges.set(id, bytes);
+		else if (!measuredAfter(record, measuredAt)) charges.set(id, bytes - writtenBy(record, bytes, measuredAt));
 	};
 	for (const location of locations) {
 		for (const name of await listDirAsync(location)) {
 			if (!name.endsWith(STAGED_SUFFIX)) continue;
 			for (const id of await listDirAsync(join(location, name))) {
-				await count(id, join(location, name, id, STAGED_RECORD));
+				const area = join(location, name, id);
+				areasOf.set(id, [...(areasOf.get(id) ?? []), area]);
+				await count(id, join(area, STAGED_RECORD));
 			}
 		}
 	}
@@ -360,26 +386,154 @@ async function stagedSinceReport(measuredAt: number | undefined, plan: StagingPl
 			if (name.endsWith(CHARGE_SUFFIX)) await count(name.slice(0, -CHARGE_SUFFIX.length), join(location, name));
 		}
 	}
+	const walked = new Set<string>();
+	for (const [id, areas] of areasOf) {
+		if (id === plan.stagingId || recorded.has(id)) continue;
+		let bytes = 0;
+		for (const area of areas) {
+			const identity = await directoryIdentity(area);
+			if (!identity || walked.has(identity) || !(await isWithinQuotaRoot(area))) continue;
+			walked.add(identity);
+			bytes += await writtenSince(area, measuredAt);
+		}
+		if (bytes > 0) charges.set(id, bytes);
+	}
 	let total = 0;
 	for (const bytes of charges.values()) total += bytes;
 	return total;
 }
 
 /**
+ * The record's samples when every one is valid, neither their times nor their bytes ever decrease, and
+ * none is later than `created_at`, which extraction stamps after its last sample; undefined otherwise:
+ * a clock that stepped back leaves no order to trust. A record with no samples has none to distrust.
+ */
+function trustedSamples(record: any, quotaBytes: number): [number, number][] | undefined {
+	const samples = record.quota_written ?? [];
+	if (!Array.isArray(samples)) return undefined;
+	let lastAt = -Infinity;
+	let lastBytes = 0;
+	for (const sample of samples) {
+		if (!Array.isArray(sample)) return undefined;
+		const [at, bytes] = sample;
+		if (!Number.isFinite(at) || !Number.isFinite(bytes) || at < lastAt || bytes < lastBytes || bytes > quotaBytes)
+			return undefined;
+		lastAt = at;
+		lastBytes = bytes;
+	}
+	return lastAt > record.created_at ? undefined : samples;
+}
+
+/** Whether the report measured after the whole archive was written, so it counts all of it. */
+function measuredAfter(record: any, measuredAt: number): boolean {
+	return (
+		Number.isFinite(record.created_at) &&
+		record.created_at < measuredAt &&
+		trustedSamples(record, record.archive?.quota_bytes) !== undefined
+	);
+}
+
+/** Of `quota_bytes`, what the record's samples show was written before `measuredAt`; 0 unless they are trusted. */
+function writtenBy(record: any, quotaBytes: number, measuredAt: number): number {
+	let written = 0;
+	for (const [at, bytes] of trustedSamples(record, quotaBytes) ?? []) if (at < measuredAt) written = bytes;
+	return written;
+}
+
+/**
+ * A write stamps a file's time before its blocks are allocated, so a file last written up to this long
+ * before a report measured may hold bytes the report did not count.
+ */
+const WRITE_SETTLE_MS = 60 * 1000;
+
+/**
+ * The size of every file under `directory` last written since `measuredAt` (less the settle margin), which
+ * the report could not count; every file when there is none. A file written before then was counted, wherever
+ * it has moved since, since the quota counts the owner's files and a rename keeps the time; nothing Harper
+ * stages sets a file's time.
+ */
+async function writtenSince(directory: string, measuredAt: number | undefined): Promise<number> {
+	let bytes = 0;
+	for (const name of await listDirAsync(directory)) {
+		const path = join(directory, name);
+		let stats;
+		try {
+			stats = await lstat(path);
+		} catch (error: any) {
+			if (error?.code === 'ENOENT') continue;
+			throw unreadForQuota(path, error);
+		}
+		if (stats.isDirectory()) bytes += await writtenSince(path, measuredAt);
+		else if (stats.isFile() && !(stats.mtimeMs < measuredAt! - WRITE_SETTLE_MS)) bytes += stats.size;
+	}
+	return bytes;
+}
+
+async function directoryIdentity(path: string): Promise<string | undefined> {
+	try {
+		const stats = await lstat(path, { bigint: true });
+		return stats.isDirectory() ? `${stats.dev}:${stats.ino}` : undefined;
+	} catch (error: any) {
+		if (error?.code === 'ENOENT') return undefined;
+		throw unreadForQuota(path, error);
+	}
+}
+
+/**
  * host-manager measures usage when its sweep starts and stamps `updatedAt` as it writes each instance's
- * report, which can be most of a sweep later, so a report counts only an archive this much older than it.
+ * report, which can be most of a sweep later, so without its `measuredAt` a report counts only an archive
+ * this much older than it.
  */
 export const QUOTA_REPORT_LAG_MS = 2 * 60 * 1000;
 
-/** When the quota report on disk measured usage, at the latest; undefined with none. */
-async function quotaMeasuredAt(): Promise<number | undefined> {
-	const updatedAt = (await getQuotaStatus())?.updatedAt;
-	return updatedAt === undefined ? undefined : updatedAt - QUOTA_REPORT_LAG_MS;
+/** How long before its `updatedAt` a report may say it measured; charges and samples are kept that long. */
+const QUOTA_MEASUREMENT_MAX_LAG_MS = QUOTA_STATUS_MAX_AGE_MS;
+
+/**
+ * When a fresh quota report measured usage, at the earliest; undefined without one, or when its own
+ * `measuredAt` is not a time `QUOTA_MEASUREMENT_MAX_LAG_MS` allows, so that everything stays charged.
+ */
+function quotaMeasuredAt(status: QuotaStatusData | null | undefined): number | undefined {
+	if (!isFreshQuotaStatus(status)) return undefined;
+	const { measuredAt, updatedAt } = status;
+	if (measuredAt == null) return updatedAt - QUOTA_REPORT_LAG_MS;
+	return typeof measuredAt === 'number' &&
+		measuredAt >= updatedAt - QUOTA_MEASUREMENT_MAX_LAG_MS &&
+		measuredAt <= updatedAt
+		? measuredAt
+		: undefined;
+}
+
+const QUOTA_SAMPLE_INTERVAL_MS = 1000;
+
+/**
+ * Samples, once a second and once more when stopped, how many bytes under the quota's root an extraction's
+ * writes have completed, for its record's `quota_written`: the samples a report still read could need, and
+ * the last one before them.
+ */
+export function sampleQuotaWrites(completed: () => number): { samples: [number, number][]; stop: () => void } {
+	const samples: [number, number][] = [];
+	const sample = () => {
+		// read before the time it is stamped with, so the writes had returned by then
+		const bytes = completed();
+		const at = Date.now();
+		if (bytes > (samples.at(-1)?.[1] ?? 0)) samples.push([at, bytes]);
+		while (samples.length > 1 && samples[1][0] < oldestChargeThatMatters()) samples.shift();
+	};
+	const timer = setInterval(sample, QUOTA_SAMPLE_INTERVAL_MS);
+	timer.unref();
+	return {
+		samples,
+		stop: () => {
+			clearInterval(timer);
+			sample();
+		},
+	};
 }
 
 /** Any report still read measured after an archive this old, so a charge that old charges nothing. */
 function oldestChargeThatMatters(): number {
-	return Date.now() - QUOTA_STATUS_MAX_AGE_MS - QUOTA_REPORT_LAG_MS;
+	return Date.now() - QUOTA_STATUS_MAX_AGE_MS - Math.max(QUOTA_REPORT_LAG_MS, QUOTA_MEASUREMENT_MAX_LAG_MS);
 }
 
 /**
@@ -450,18 +604,20 @@ function recordToCharge(stagingDir: string): StagedRecord | undefined {
 
 /**
  * Before a receipt's staged archive is removed. Where any part was installed, the payload is now live
- * data that no `staged.json` in an area counts, so while the quota report on disk predates the archive,
+ * data that no `staged.json` in an area counts, so unless a fresh quota report measured after the archive,
  * the record itself is moved beside the areas as its charge: a rename, which needs no space, to where
- * `stagedSinceReport` reads charges. Rejects when the record cannot be read or moved, and the caller
- * then leaves the area, whose record still charges.
+ * `stagedSinceReport` reads charges. A report that is stale or cannot be read keeps it too: the next one
+ * published may have measured before the archive. Rejects when the record cannot be read or moved, and the caller then leaves
+ * the area, whose record still charges.
  */
 export async function keepInstalledCharge(stagingDir: string): Promise<void> {
 	removeExpiredCharges(dirname(dirname(stagingDir)));
 	const record = recordToCharge(stagingDir);
 	if (!record || !hasInstalledPart(record)) return;
-	// no report, or one taken since: the next report read counts the archive itself
-	const measuredAt = await quotaMeasuredAt();
-	if (measuredAt === undefined || measuredAt > record.created_at) return;
+	const reportPath = quotaStatusPath();
+	if (!reportPath || !pathPresent(reportPath)) return;
+	const measuredAt = quotaMeasuredAt(await getQuotaStatus());
+	if (measuredAt !== undefined && measuredAfter(record, measuredAt)) return;
 	renameDurably(join(stagingDir, STAGED_RECORD), chargePath(stagingDir));
 }
 
@@ -512,10 +668,13 @@ function lessReserve(available: number, size: number): number {
 /**
  * One sample per filesystem, and one of the quota, when staging starts: what is free, less a reserve for
  * the databases it serves. Serialized extraction makes a statfs sample current; the quota sample is charged
- * with the archives staged since its report, whose time is read before the sample so it is no later.
+ * with what was written since the same report measured.
  */
 export async function stagingBudgets(plan: StagingPlan): Promise<StagingBudgets> {
-	const measuredAt = await quotaMeasuredAt();
+	const report = await getQuotaStatus();
+	const measuredAt = quotaMeasuredAt(report);
+	// a fresh report with no usable measurement time still bounds the restore, with everything charged
+	const status = isFreshQuotaStatus(report) ? report : null;
 	const remaining = new Map<string, number>();
 	const keys = new Map<StagedPart, readonly string[]>();
 	for (const part of plan.parts) {
@@ -525,7 +684,7 @@ export async function stagingBudgets(plan: StagingPlan): Promise<StagingBudgets>
 			remaining.set(device, lessReserve(fs.bavail * fs.bsize, fs.blocks * fs.bsize));
 		}
 		// per part, not per device: a part inside the quota's root can share a device with one outside it
-		const { available, size, basis } = await getStorageSpaceStats(part.staged);
+		const { available, size, basis } = await getStorageSpaceStats(part.staged, status);
 		if (basis === 'quota') {
 			if (!(remaining.get(QUOTA_BUDGET)! < Infinity)) {
 				const charged = await stagedSinceReport(measuredAt, plan);
@@ -551,7 +710,7 @@ export function assertUploadFits(plan: StagingPlan, budgets: StagingBudgets, con
 	}
 	if (contentLength! > total) {
 		throw new ClientError(
-			`The archive is ${contentLength} bytes, more than the ${total} this restore may use beside database directory ${plan.parts[0].destination} and its blob roots`,
+			`The archive is ${contentLength} bytes as sent, more than the ${total} this restore may use beside database directory ${plan.parts[0].destination} and its blob roots. That length includes the tar and upload framing, so an uncompressed archive of many small files can be refused although its files fit; send it gzip-compressed, as get_backup makes it by default`,
 			HTTP_STATUS_CODES.INSUFFICIENT_STORAGE
 		);
 	}
@@ -612,6 +771,7 @@ export function archiveRouter(
 				engineOnly = true;
 				excludedBy = 'allow_engine_only restores an archive with no manifest without its blobs';
 			}
+			if (!engineOnly) for (const part of blobParts) unlinkedEntry(part.destination);
 			options.onManifest(manifest, waived);
 		},
 		route(segments, kind): EntryDestination | null {
@@ -704,6 +864,29 @@ function statIfPresent(path: string, followLink = true) {
 	}
 }
 
+/** The entry at a destination as a rename meets it: one that replaces a link rather than following it. */
+function unlinkedEntry(path: string) {
+	const entry = statIfPresent(path, false);
+	if (entry?.isSymbolicLink()) {
+		throw linkRefusal(
+			path,
+			'a restore installs each directory by renaming it into place, which would replace the link rather than what it points to. Replace the link with the directory itself, or remove a link whose target is gone, then retry'
+		);
+	}
+	return entry;
+}
+
+function linkRefusal(path: string, reason: string): ClientError {
+	let described = '';
+	try {
+		described = ` to ${JSON.stringify(readlinkSync(path))}`;
+		if (!pathPresent(path)) described += ', which does not exist';
+	} catch {
+		// only the description is lost (a link removed since, a loop); the lstat decided the refusal
+	}
+	return new ClientError(`Cannot restore the archive while ${path} is a symbolic link${described}: ${reason}`, 409);
+}
+
 /** The recorded directory itself, never a link to it, which a rename would install as a link. */
 function isRecordedDirectory(path: string, part: StagedPart): boolean {
 	const found = statIfPresent(path, false);
@@ -764,8 +947,8 @@ export function assertStagedSwapInstalled(record: StagedRecord): InstalledPart[]
 /** Decided from the disk alone, so a retry after any crash runs the same table. */
 function partAction(part: StagedPart): PartAction {
 	const staged = statIfPresent(part.staged, false) !== undefined;
-	const destination = pathPresent(part.destination);
-	const previous = pathPresent(part.previous);
+	const destination = unlinkedEntry(part.destination) !== undefined;
+	const previous = statIfPresent(part.previous, false);
 	if (!staged) {
 		if (destination && installedHere(part)) return 'installed';
 		throw new Error(
@@ -777,6 +960,13 @@ function partAction(part: StagedPart): PartAction {
 	}
 	if (!destination) return 'install';
 	if (previous) {
+		// a link left by an earlier swap's move aside, with the destination gone, still resumes
+		if (previous.isSymbolicLink()) {
+			throw linkRefusal(
+				part.previous,
+				`it occupies the path ${part.destination} is moved aside to. Move that link out of the staging area without changing what it points to, then retry`
+			);
+		}
 		throw new Error(
 			`${part.destination} exists although its replaced generation was already moved to ${part.previous}; the swap stops rather than replace it`
 		);
@@ -830,6 +1020,11 @@ export function assertStagedRootCount(record: StagedRecord, blobRoots: string[])
 	}
 }
 
+/** Checked before the checks that follow links, so a linked destination is refused as one. */
+export function assertStagedPartsUnlinked(record: StagedRecord): void {
+	for (const part of record.parts) unlinkedEntry(part.destination);
+}
+
 /**
  * Before anything is destroyed: the record is proven, every destination is where current configuration
  * puts it and is not LMDB, and every part is either already installed or still staged and renamable.
@@ -848,6 +1043,7 @@ export function verifyStagedSwap(record: StagedRecord, databaseDir: string, blob
 		);
 	}
 	assertStagedRootCount(record, blobRoots);
+	assertStagedPartsUnlinked(record);
 	assertDestinationsApart([databaseDir, ...blobRoots]);
 	assertRocksDestination(record.database, databaseDir);
 	for (const part of record.parts) assertRenamable(part, partAction(part));
@@ -868,7 +1064,7 @@ export function applyStagedSwap(record: StagedRecord): void {
 		const action = partAction(part);
 		// a rename found already done may be one whose parent directories were never flushed
 		if (action === 'move-aside-and-install') renameDurably(part.destination, part.previous);
-		else if (pathPresent(part.previous)) syncRenameParents(part.destination, part.previous);
+		else if (statIfPresent(part.previous, false)) syncRenameParents(part.destination, part.previous);
 		if (action === 'installed') syncRenameParents(part.staged, part.destination);
 		else renameDurably(part.staged, part.destination);
 	}

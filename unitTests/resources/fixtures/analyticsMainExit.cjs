@@ -31,8 +31,8 @@ runStartup()
 			assert.strictEqual(recordedOnce('final-commit-probe'), 1, 'the final window reached its listeners before exit');
 			assert.deepStrictEqual(
 				analytics.waitingAnalytics(),
-				{ periods: 0, rows: 0, droppedReports: 0 },
-				'a report first received at exit is kept for no cycle'
+				{ windows: 0, rows: 0, droppedReports: 0 },
+				'a report first received at exit goes to the exit drain, not to a cycle'
 			);
 		} else {
 			// A report is kept in memory until its cycle, so one the process took before it exited is in no table.

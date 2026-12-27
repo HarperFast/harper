@@ -65,6 +65,8 @@ interface ExtractStreamOptions {
 	createWriteStream?: (handle: FileHandle) => Writable;
 	/** Kept current with the archive bytes read, for a caller that samples progress. */
 	progress?: { archiveBytes: number };
+	/** Given, before any entry is written, a reader of the bytes charged to a budget whose writes have returned. */
+	onCompleted?: (completed: (budget: string) => number) => void;
 }
 
 interface ExtractStreamResult {
@@ -123,6 +125,16 @@ export async function extractArchiveStream(
 			result.charged.set(key, (result.charged.get(key) ?? 0) + bytes);
 		}
 	};
+
+	let active: { budgets: readonly string[]; unwritten: () => number } | undefined;
+	const trackUnwritten =
+		options.onCompleted &&
+		((budgets: readonly string[], unwritten: (() => number) | undefined) =>
+			(active = unwritten && { budgets, unwritten }));
+	options.onCompleted?.((key) => {
+		const charged = result.charged.get(key) ?? 0;
+		return active?.budgets.includes(key) ? charged - active.unwritten() : charged;
+	});
 
 	const hash = createHash('sha256');
 	const tap = new Transform({
@@ -316,7 +328,8 @@ export async function extractArchiveStream(
 				destination.budgets,
 				charge,
 				openWriter,
-				untilFeedFails
+				untilFeedFails,
+				trackUnwritten
 			);
 			result.files++;
 		}
@@ -346,7 +359,8 @@ async function writeEntry(
 	budgets: readonly string[],
 	charge: (budgets: readonly string[], bytes: number) => void,
 	openWriter: (handle: FileHandle) => Writable,
-	untilFeedFails: <T>(work: Promise<T>) => Promise<T>
+	untilFeedFails: <T>(work: Promise<T>) => Promise<T>,
+	trackUnwritten?: (budgets: readonly string[], unwritten: (() => number) | undefined) => void
 ): Promise<number> {
 	let handle: FileHandle;
 	try {
@@ -358,20 +372,23 @@ async function writeEntry(
 	let written = 0;
 	const counter = new Transform({
 		transform(chunk: Buffer, _encoding, callback) {
-			written += chunk.length;
 			try {
 				charge(budgets, chunk.length);
 			} catch (error) {
 				callback(error);
 				return;
 			}
+			written += chunk.length;
 			callback(null, chunk);
 		},
 	});
 	const writer = openWriter(handle);
+	// a writer that does not count what it wrote has written nothing until it finishes
+	trackUnwritten?.(budgets, () => written - (Number((writer as { bytesWritten?: number }).bytesWritten) || 0));
 	const writing = pipeline(stream, counter, writer);
 	try {
 		await untilFeedFails(writing);
+		trackUnwritten?.(budgets, undefined);
 	} catch (error) {
 		// settled before the caller cleans up: nothing may still write into what it removes
 		counter.destroy();

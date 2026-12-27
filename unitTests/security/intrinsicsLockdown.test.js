@@ -161,4 +161,28 @@ describe('lockDownIntrinsics', function () {
 		assert.strictEqual(result.afterLoad.strictAdd['Object.prototype'], 'TypeError');
 		assert.strictEqual(result.afterLoad.strictAdd['Function.prototype'], 'TypeError');
 	});
+
+	it('"freeze-after-load": a prototype a component froze itself does not stop the rest from freezing', async () => {
+		const result = await probeLockdown('freeze-after-load', { frozenMap: true });
+		assert.strictEqual(result.lockOutcome, 'locked');
+		assert.deepStrictEqual(result.afterLoad.frozen, FROZEN.frozen);
+		assert.deepStrictEqual(result.afterLoad.unsealed, []);
+	});
+
+	it('"freeze-after-load": a global whose getter throws rejects the lock, after the others are frozen', async () => {
+		const result = await probeLockdown('freeze-after-load', { throwingGetter: true });
+		assert.strictEqual(result.lockOutcome, 'RangeError');
+		assert.deepStrictEqual(result.afterLoad.frozen, FROZEN.frozen);
+		assert.strictEqual(result.afterLoad.strictAdd['Object.prototype'], 'TypeError');
+	});
+
+	for (const component of ['refusingGlobals', 'throwingDateNow']) {
+		it(`"freeze-after-load" with ${component}: rejects the lock, after the others are frozen`, async () => {
+			const result = await probeLockdown('freeze-after-load', { [component]: true });
+			assert.notStrictEqual(result.lockOutcome, 'locked');
+			assert.strictEqual(result.afterLoad.frozen['Object.prototype'], true);
+			assert.strictEqual(result.afterLoad.frozen['Array.prototype'], true);
+			assert.strictEqual(result.replacementPrototypeFrozen, true);
+		});
+	}
 });

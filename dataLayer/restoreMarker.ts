@@ -195,7 +195,7 @@ const unwritableRootsWarned = new Set<string>();
  * its message is the only signal available. Matched conservatively and deliberately *not* widened to
  * every throw: degrading on a transient EMFILE would open a database with no exclusion at all.
  */
-function isUnwritableRootError(error: any): boolean {
+export function isUnwritableRootError(error: any): boolean {
 	if (UNWRITABLE_ROOT_CODES.has(error?.code)) return true;
 	return UNWRITABLE_ROOT_MESSAGE.test(typeof error?.message === 'string' ? error.message : '');
 }

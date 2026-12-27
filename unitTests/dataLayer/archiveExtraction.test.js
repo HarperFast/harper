@@ -9,6 +9,7 @@ const { PassThrough, Readable, Writable } = require('node:stream');
 const { gzipSync } = require('node:zlib');
 const { pack } = require('tar-stream');
 const { extractArchiveStream } = require('#src/dataLayer/archiveExtraction');
+const { waitFor } = require('../waitFor.js');
 const { archiveRouter, createStagingAreas, mintStagingId, planStaging } = require('#src/dataLayer/archiveStaging');
 const {
 	ARCHIVE_MANIFEST_ENTRY,
@@ -520,6 +521,45 @@ describe('archive extraction from a stream', function () {
 			['volume a', 600],
 			['volume b', 600],
 		]);
+	});
+
+	it('reads as completed only the bytes whose writes have returned, partway through a file', async function () {
+		const archive = await archiveOf([
+			{ name: 'CURRENT', body: 'c'.repeat(100) },
+			{ name: 'big.sst', body: Buffer.alloc(4 * 1024 ** 2, 7) },
+		]);
+		let held;
+		let completed;
+		const extraction = extract(archive, {
+			onCompleted: (read) => (completed = read),
+			// counts what it wrote, as a file stream does, and holds big.sst's first write
+			createWriteStream: () => {
+				const writer = new Writable({
+					write(chunk, _encoding, callback) {
+						const done = () => {
+							writer.bytesWritten += chunk.length;
+							callback();
+						};
+						if (writer.bytesWritten === 0 && chunk[0] === 7 && !held) held = done;
+						else done();
+					},
+				});
+				writer.bytesWritten = 0;
+				return writer;
+			},
+		});
+		const device = String(require('node:fs').statSync(engine()).dev);
+		let whileHeld;
+		try {
+			await waitFor(() => held, { timeout: 10000 });
+			whileHeld = completed(device);
+		} finally {
+			held?.();
+		}
+		const result = await extraction;
+		assert.strictEqual(whileHeld, 100, 'the held write is charged and not completed');
+		assert.strictEqual(completed(device), result.charged.get(device));
+		assert.strictEqual(completed('another budget'), 0);
 	});
 
 	it('stops with 507 once a filesystem budget is spent', async function () {

@@ -550,6 +550,7 @@ describe('Harper full-text analytics lifecycle and persistence', function () {
 			Object.getOwnPropertyDescriptor(global, name),
 		]);
 		let Product;
+		const started = Math.floor(Date.now() / 5000) * 5000;
 		const label = `telemetry-live-${Date.now()}`;
 		function change(enabled) {
 			fs.writeFileSync(
@@ -647,8 +648,11 @@ describe('Harper full-text analytics lifecycle and persistence', function () {
 			await waitFor(async () => {
 				await analytics.runAggregationCycle(1000, 1000);
 				const found = [];
+				// the store's minute is still running, so its windows are read
 				for await (const row of await analyticsRead.getOp({
 					metric: 'fulltext',
+					start_time: started,
+					bucket_ms: 5000,
 					conditions: [{ attribute: 'path', comparator: 'equals', value: writer.path }],
 				}))
 					found.push(row);

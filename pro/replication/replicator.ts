@@ -33,11 +33,13 @@ import {
 	createWebSocket,
 	peerAnswerStatus,
 	replicateOverWS,
-	createPendingDatabaseSubscription,
 	databaseSubscriptions,
 	tableUpdateListeners,
 	LATENCY_POSITION,
 	deriveConnectionTruth,
+	registeredDatabaseSubscription,
+	retireClosedDatabaseSubscriptions,
+	subscriptionForDatabase,
 } from './replicationConnection.ts';
 import {
 	admitRecordLocks,
@@ -66,6 +68,7 @@ import {
 	readNodeForAuth,
 } from './knownNodes.ts';
 import { CONFIG_PARAMS, THREAD_TYPES } from '../../utility/hdbTerms.ts';
+import { schemaHandler } from '../../server/itc/serverHandlers.ts';
 import { isWorkerPoolActive, isWorkerPoolPending } from '../../server/threads/workerPools.ts';
 import { exportIdMapping, getIdOfRemoteNode } from '../../resources/nodeIdMapping.ts';
 import * as tls from 'node:tls';
@@ -515,6 +518,7 @@ function assignReplicationSource(options) {
 	getDatabases();
 	admitRecordLocks(() => replicatedLmdbDatabases(options));
 	enabledDatabases = options.databases;
+	retireClosedSubscriptionsOnSchemaEvents(options.databaseSubscriptions || databaseSubscriptions);
 	// we need to set up the replicator as a source for each database that is replicated
 	forEachReplicatedDatabase(options, (database, databaseName) => {
 		if (!database) {
@@ -531,6 +535,25 @@ function assignReplicationSource(options) {
 			tableUpdateListeners.get(Table)?.forEach((listener) => listener(Table));
 		}
 	});
+}
+
+const sweptSubscriptionMaps = new Set<WeakRef<Map<string, any>>>();
+let sweepingOnSchemaEvents = false;
+// schemaHandler calls listeners after a restore's close and before acknowledging it
+export function retireClosedSubscriptionsOnSchemaEvents(subscriptions: Map<string, any>): void {
+	if (!sweepingOnSchemaEvents) {
+		sweepingOnSchemaEvents = true;
+		schemaHandler.addListener((message) => {
+			if (message?.restorePhase !== 'close') return;
+			for (const reference of sweptSubscriptionMaps) {
+				const swept = reference.deref();
+				if (swept) retireClosedDatabaseSubscriptions(swept);
+				else sweptSubscriptionMaps.delete(reference);
+			}
+		});
+	}
+	for (const reference of sweptSubscriptionMaps) if (reference.deref() === subscriptions) return;
+	sweptSubscriptionMaps.add(new WeakRef(subscriptions));
 }
 
 /**
@@ -558,7 +581,7 @@ export function setReplicator(dbName: string, table: any, options: any) {
 			static async subscribe() {
 				assertDatabaseResidencyAvailable(dbName);
 				const dbSubscriptions = options.databaseSubscriptions || databaseSubscriptions;
-				let subscription = dbSubscriptions.get(dbName);
+				let subscription: any = registeredDatabaseSubscription(dbName, dbSubscriptions);
 				const tableById = subscription?.tableById || [];
 				tableById[table.tableId] = table;
 				const resolve = subscription?.ready;
@@ -877,12 +900,8 @@ export function subscribeToNode(request: any) {
 				request.database
 			);
 		}
-		let subscriptionToTable = databaseSubscriptions.get(request.database);
-		if (!subscriptionToTable) {
-			// Wait for it to be created
-			logger.info(`Waiting for subscription to database ${request.database}`);
-			subscriptionToTable = createPendingDatabaseSubscription(request.database);
-		}
+		const subscriptionToTable = subscriptionForDatabase(request.database, databaseSubscriptions);
+		if (subscriptionToTable.then) logger.info(`Waiting for subscription to database ${request.database}`);
 		const connectionStatus = { reused: false };
 		const connection = getSubscriptionConnection(
 			request.nodes[0].url,

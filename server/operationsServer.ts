@@ -1,6 +1,7 @@
 // @ts-nocheck
 import cluster from 'node:cluster';
 import zlib from 'node:zlib';
+import { Readable } from 'node:stream';
 import * as env from '../utility/environment/environmentManager.ts';
 try {
 	env.initSync();
@@ -35,10 +36,10 @@ import {
 	reqBodyValidationHandler,
 } from './serverHelpers/serverHandlers.ts';
 import { registerFastifyInstance } from './http.ts';
-import { registerContentHandlers } from './serverHelpers/contentTypes.ts';
+import { metricsContentType, registerContentHandlers } from './serverHelpers/contentTypes.ts';
 import { getConfigObj } from '../config/configUtils.ts';
 import { operationsOriginGuardMiddleware, registerMcpProfile } from '../components/mcp/index.ts';
-import type { OperationFunctionName } from './serverHelpers/serverUtilities.ts';
+import { getMetrics, type OperationFunctionName } from './serverHelpers/serverUtilities.ts';
 type ParsedSqlObject = any;
 import { generateJsonApi } from '../resources/openApi.ts';
 import { Resources } from '../resources/Resources.ts';
@@ -245,6 +246,34 @@ function buildServer(isHttps: boolean, resources: Resources): FastifyInstance {
 	} else {
 		app.get('/', (req, res) => res.sendFile('running.html'));
 	}
+
+	// Register after the compression plugin so its onRoute hook sees the scrape route.
+	app.register(async function metricsRoute(instance) {
+		instance.get(
+			'/metrics',
+			{
+				compress: { customTypes: /^(?:application\/openmetrics-text|text\/plain)\b/ },
+				onRequest: (request, _reply, done) => {
+					// Otherwise a metrics-only Accept header masks a 401 with a 406.
+					request.raw.requestedContentType = 'application/json';
+					done();
+				},
+				preValidation: [authAndEnsureUserOnRequest],
+			},
+			async (request, reply) => {
+				const { format, contentType } = metricsContentType(request.headers.accept);
+				const source = await getMetrics(request.hdb_user, format);
+				if (reply.raw.destroyed) {
+					await source[Symbol.asyncIterator]().return?.();
+					return;
+				}
+				const stream = Readable.from(source, { objectMode: false });
+				reply.raw.once('close', () => stream.destroy());
+				reply.header('Vary', 'Accept').header('Cache-Control', 'no-store').type(contentType);
+				return stream;
+			}
+		);
+	});
 
 	// Describe the APIs.
 	app.get('/api/openapi/rest', { preValidation: [authAndEnsureUserOnRequest] }, restOpenAPIHandler(resources));

@@ -56,3 +56,12 @@ export function measureKind(attribute: string): number {
 	}
 	return kind;
 }
+
+// The lifetime dictionary never evicts an identity. Only a new key can go to overflow.
+export const MAX_SERIES_PER_METRIC = 10000;
+export const MAX_METRICS = 4096;
+export const OVERFLOW_PATH = '(other)';
+
+export function seriesOverflows(seriesCount: number, limit = MAX_SERIES_PER_METRIC): boolean {
+	return seriesCount >= limit;
+}

@@ -213,7 +213,8 @@ restore and the next startup applies it, before anything can open the target.
   any). A `pending` receipt with `retain_previous` takes the pre-restore backup in the restore child
   (`createPreRestoreBackup`, the one backup allowed past the reservation; `pre_restore_for` lets a
   retry, or this attempt once its child fails after the manifest, adopt it) and pins it. Only the copy's
-  own failure, a conflict aside, is terminal (`preRestoreBackupFailed`); a pin failure uses the budget. Then `applyProveAndCommit`, the step online and offline restores share,
+  own failure, a conflict aside, is terminal (`preRestoreBackupFailed`); a pin failure uses the budget. A
+  staged archive's linked destination is refused before the copy, terminally (`assertStagedPartsUnlinked`). Then `applyProveAndCommit`, the step online and offline restores share,
   with the engine-lock probe on: it aborts only on a lock conflict, so a corrupt old directory stays
   replaceable.
 - **Failure never exits.** The receipt keeps its error and the target stays blocked; the next restart
@@ -257,10 +258,13 @@ database directory and next to each blob root), and installed by rename (harper#
 - **The swap table is decided from the disk.** Per part, whether the staged directory, the destination
   and `previous/` exist, and whether the destination is the staged directory's recorded inode, decide
   the action (`partAction`); a retry after any crash, on any route, runs the same table, and every
-  other combination fails closed. `previous/` sits in the part's own area so the move aside never
+  other combination fails closed. Each entry is read as the rename meets it (`lstat`): a link at a
+  destination, live or dangling, is refused before anything is renamed (`unlinkedEntry`), since the
+  rename would replace it and leave its target on the old files; at `previous/` only while the
+  destination is present, so a swap stopped after moving a link aside still resumes. `previous/` sits in the part's own area so the move aside never
   crosses a filesystem; a part on another filesystem than its destination is refused, never copied. Destinations
-  at or inside one another are refused too (`assertDestinationsApart`): moving one aside would carry
-  another's installed part away after destruction began.
+  at or inside one another are refused too (`assertDestinationsApart`), as configured, by target and by entry: moving one
+  aside would carry another's installed part, or a link to it, away after destruction began.
 - **An engine-only archive is checked on both sides of the close (`isEngineOnly`).** Each proof
   replays over placeholder roots and reads the referenced files in the live roots (each header, and a
   compressed body in full, as any blob assessment does), so nothing the child runs (audit cleanup included) can remove a live
@@ -286,26 +290,31 @@ database directory and next to each blob root), and installed by rename (harper#
   inherited in `superseded_staging_dirs`, and every area of a key whose receipt is unreadable, or that
   has a marker and no readable receipt. A serving thread removes an area one entry at a time
   (`rimrafSteadily`), holding the extraction lock until it is gone; a refused upload is answered without
-  waiting for it. A staged receipt is version 2,
+  waiting for it. An offline archive restore's area, which nothing names while it is proven, is held
+  by its process instead: that process holds `.restore-offline.lock` shared, and Harper's holds it
+  exclusively from `initialize` to exit (`offlineRestoreLock.ts`), so the sweep never runs beside a live
+  one and the kernel frees a dead one's hold, whatever became of its pid. On a filesystem without `flock` (the FUSE mounts behind Docker Desktop bind mounts) the binding's lock is a no-op, so the two are not kept apart there, as with Harper's other restore locks. A staged receipt is version 2,
   which an older Harper reads as unreadable, blocking the database rather than reading the area as a
   repository.
 - **One extraction at a time** (`archiveExtractionLock.ts`), so a statfs sample excludes every earlier
-  upload; a `quota-status.json` sample, read for up to 5 minutes, is charged with every archive
-  extracted since the report (`stagedSinceReport`): one still staged by its `staged.json`, so that
-  charge ends with the area, and one installed by the same record, which `keepInstalledCharge` moves
-  to `<staging id>.charge` in the `` `restore` `` directory before the area goes, since its bytes are
-  then live data. The move is a rename, so it needs no space; if it fails the area stays, still
-  charging, and the startup sweep tries the move again before it removes the area (`sweepMayRemove`).
-  A record or charge that cannot be read is not one that charges nothing: it stays until its own
-  time says it is too old to matter, and until then an admission that meets it is refused with 503. A charge is the payload written under the quota's root (`quota_bytes`, counted even with no fresh report, which a later one can predate), with nothing taken off for the generation it replaced. A file linked into place whole, not
-  an flock: a deploy's worker restarts would strand an flock taken on an HTTP worker. A stale lock is
-  taken over by replacing it, under an OS lock held only across synchronous code, with the contender's
-  own, which lists the stale owner's areas as `abandoned` until they are removed (`takeOverStaleLock`), so a
-  contender that dies strands no marker; a worker terminated inside that synchronous section leaves the OS
-  lock held, refusing takeovers until restart. Startup removes a lock only if it still names the owner it
-  read, under the same OS lock. Whoever finds a lock abandoned removes each extraction's
-  parts all or none, by whether a receipt names its engine area; the main thread does so when the holding
-  thread exits.
+  upload. The lock is a file linked into place whole, not an flock, which a deploy's worker restarts
+  would strand on an HTTP worker. A stale lock is replaced (`takeOverStaleLock`), under an OS lock held
+  only across synchronous code, by the contender's own, listing the stale owner's areas as `abandoned`
+  until removed, so a dying contender strands no marker; a worker killed there blocks takeovers until
+  restart. Startup removes a lock only if it still names the owner it read, under the same OS lock.
+  Whoever finds a lock abandoned, or the main thread when the holder exits, removes each extraction's
+  parts all or none, by whether a receipt names its engine area.
+- **Quota charges** (`stagedSinceReport`): a `quota-status.json` under 5 minutes old is charged with
+  every archive extracted since it measured: by its `staged.json` while staged, and once installed
+  (live data) by that record renamed to `<staging id>.charge` in `` `restore` `` (`keepInstalledCharge`;
+  a rename needs no space; if it fails the area stays, charging, until `sweepMayRemove` retries at
+  startup). An unreadable record or charge refuses admission with 503 until its own time ages it out. A
+  charge is the payload written under the quota root (`quota_bytes`), counted even with no fresh report
+  (a later one can predate it) and with nothing off for the generation replaced, less what its samples
+  (`quota_written`) show returned from `write()` (as XFS counts) by the measurement (`measuredAt` in
+  the charge window, `updatedAt` less `QUOTA_REPORT_LAG_MS` if absent, else nothing). A record-less
+  area charges files written since the measurement less `WRITE_SETTLE_MS` (`writtenSince`): mtime is
+  stamped before allocation, and Harper sets none.
 
 ### Pulled archives: Harper writes a source's credentials to no durable record (`dataLayer/restorePull.ts`)
 
@@ -344,6 +353,10 @@ engine's backup misses them; every backup operation handles them alongside (`exc
   markers are hard-linked (published blob paths are write-once), `.repair` temporaries are omitted,
   an incomplete blob becomes a PENDING (`0xfe`) marker, and one that vanished after classification an
   ERROR (`0xff`) marker, so a snapshot inode never changes as a live write finishes.
+- **A managed restore refuses a linked blob root, live or dangling (`assertRestoreDestinationsUsable`)**,
+  at admission and in the child's verify phase, before the marker: `restoreBlobSnapshot` replaces the
+  root entry, leaving the link target's blobs behind. A live linked database directory is followed (the
+  engine purges inside it); a destination resolving to no directory is refused, as it fails after the purge.
 - **`get_backup`** appends the blobs under `blobs/<rootIndex>/<relpath>` through one assembly
   (`streamBackupArchive`), since `harper-backup.json` must be the first entry. It asks the binding for
   a plain tar, withholds its 1024-byte trailer (verified all-zero), appends with `tar-stream`, and

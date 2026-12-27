@@ -32,7 +32,12 @@ import {
 	raiseBlobFileIdFloor,
 	type BlobReferenceAssessment,
 } from '../resources/blob.ts';
-import { assertBlobSnapshotRestorable, fsyncTree, restoreBlobSnapshot } from './blobBackup.ts';
+import {
+	assertBlobSnapshotRestorable,
+	assertRestoreDestinationsUsable,
+	fsyncTree,
+	restoreBlobSnapshot,
+} from './blobBackup.ts';
 import type { InstalledPart, StagedRecord } from './archiveStaging.ts';
 import type { BackupManifest } from './backupManifest.ts';
 import { readRestoreReceipt } from './restoreReceipt.ts';
@@ -184,6 +189,12 @@ async function applyAndProve(args: ApplyAndProveArgs): Promise<RestoreEvidence> 
 			args.databaseName,
 			() => args.interrupted
 		);
+		// the paths apply writes, which the parent chose, not this process's configuration
+		await assertRestoreDestinationsUsable(
+			args.databaseName,
+			args.databasePath,
+			args.manifest!.blobs ? args.blobRoots : []
+		);
 	});
 	if (args.probe) await inPhase('probe', () => probeEngineLock(args.databaseName, args.databasePath));
 	await inPhase('apply', async () => {
@@ -198,6 +209,7 @@ async function applyAndProve(args: ApplyAndProveArgs): Promise<RestoreEvidence> 
 		if (args.manifest!.blobs) {
 			await restoreBlobSnapshot(args.backupDir, args.backupId!, args.sourceDatabase, args.blobRoots, {
 				durable: true,
+				targetDatabase: args.databaseName,
 			});
 		}
 		for (const root of roots) await makeOwnerWritable(root);

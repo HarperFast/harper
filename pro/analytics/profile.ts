@@ -2,7 +2,7 @@
  * This module is responsible for profiling threads so we can determine how much CPU usage can be attributed
  * to user code, harper code, and individual "hot" functions
  */
-import { addAnalyticsListener, recordAction } from '../../resources/analytics/write.ts';
+import { addAnalyticsListener, describeBuiltInAnalytics, recordAction } from '../../resources/analytics/write.ts';
 import { getHdbBasePath } from '../../utility/environment/environmentManager.js';
 import { PACKAGE_ROOT } from '../../utility/packageUtils.js';
 import { MAX_SET_TIMEOUT_MS } from '../../utility/hdbTerms.ts';
@@ -28,6 +28,9 @@ if (process.env.RUN_HDB_APP) userCodeFolders.push(realpathSync(process.env.RUN_H
 let profilerTimer: NodeJS.Timeout | undefined;
 let profilerStarted = false;
 export const PROFILER_SAMPLING_METRIC = 'profiler-sampling';
+describeBuiltInAnalytics('cpu-usage', { unit: 'seconds' });
+describeBuiltInAnalytics('gpu-usage', { unit: 'seconds' });
+describeBuiltInAnalytics(PROFILER_SAMPLING_METRIC, { unit: 'milliseconds' }, 'sum');
 let samplingSince: number | undefined;
 let unreportedSamplingMs = 0;
 // @datadog/pprof prebuilds link the raw V8 ABI and segfault under V8 pointer compression. The

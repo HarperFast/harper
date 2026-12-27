@@ -33,10 +33,10 @@ describe('analytics in a new process', function () {
 	}
 
 	for (const variant of ['leftover', 'empty'])
-		it(`keeps the cadence from hdb_analytics and reads no stored report (${variant} hdb_raw_analytics)`, () =>
+		it(`aggregates in the next process what it received, and no stored report (${variant} hdb_raw_analytics)`, () =>
 			runOnOneRoot(['seed', 'restart'], variant));
 
-	it('keeps the cadence from the history store, and writes no hdb_analytics row, with analytics.history on', () =>
+	it('reads both processes’ periods from the history store, and writes no hdb_analytics row, with analytics.history on', () =>
 		runOnOneRoot(['seed', 'restart'], 'history', { history: true, replicate: false }));
 
 	it('keeps no report while analytics.aggregatePeriod is 0', () => runOnOneRoot(['off'], '', { aggregatePeriod: 0 }));

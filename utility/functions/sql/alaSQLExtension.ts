@@ -5,7 +5,7 @@
 
 import isEqual from 'lodash/isEqual.js';
 import uniqWith from 'lodash/uniqWith.js';
-import * as mathjs from 'mathjs';
+import * as mathjs from './lazyMathjs.ts';
 import jsonata from 'jsonata';
 import * as hdbUtils from '../../common_utils.ts';
 export const distinct_array = (array) => {

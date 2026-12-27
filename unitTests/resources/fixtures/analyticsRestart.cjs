@@ -18,10 +18,25 @@ const report = (path) => ({ threadId: 1, metrics: [{ metric: 'restart-probe', pa
 const keys = (store) => [...store.getKeys({ start: false, end: Infinity })];
 const aggregateKeys = () => keys(getDatabases().system.hdb_analytics.primaryStore);
 
+const PERIOD = 300;
+
+// The scheduler the first report starts is stopped, and a first cycle sets the period; a report is then put in a
+// clock window already over, so the next cycle takes it.
+async function driveCycles() {
+	analytics.addAnalyticsReport({ threadId: 1, metrics: [] });
+	analytics.stopScheduledAggregationForTests();
+	await analytics.runAggregationCycle(1000, PERIOD);
+}
+
+function pastWindow() {
+	return (Math.floor(getNextMonotonicTime() / PERIOD) - 1) * PERIOD + 1;
+}
+
 async function seed() {
 	const stored = storedReportsTable();
-	analytics.addAnalyticsReport(report('before-restart'));
-	await analytics.runAggregationCycle(1000, 60_000);
+	await driveCycles();
+	analytics.addAnalyticsReport(report('before-restart'), pastWindow());
+	await analytics.runAggregationCycle(1000, PERIOD);
 	// Awaited, and issued after the cycle's unawaited aggregate writes, so those are committed before the exit too.
 	const ids = [getNextMonotonicTime(), getNextMonotonicTime(), getNextMonotonicTime()];
 	for (const id of ids) await stored.put(id, { id, ...report('stored-before-restart') });
@@ -38,7 +53,7 @@ async function restart() {
 	const aggregated = (path) => rollups.some((row) => row.metric === 'restart-probe' && row.path === path);
 
 	const startup = watchStore(stored.primaryStore);
-	analytics.addAnalyticsReport(report('after-restart'));
+	await driveCycles();
 	// one key probe (a range read underneath on LMDB), and nothing else on a table that holds no report
 	assert.strictEqual(startup.calls[0], 'getKeys');
 	if (variant === 'empty')
@@ -51,22 +66,19 @@ async function restart() {
 	if (variant === 'empty') await new Promise(setImmediate);
 
 	const cycles = watchStore(stored.primaryStore);
-	// The earlier process aggregated under an hour ago, which this one knows only from hdb_analytics, or with history
-	// on, where that table has no row, from the store's newest entry.
-	await analytics.runAggregationCycle(1000, 3_600_000);
-	assert.deepStrictEqual(rollups, [], 'a cycle inside the period the earlier process ended does not aggregate');
-	assert.strictEqual(analytics.waitingAnalytics().periods, 1, 'the report still waits for its cycle');
-	await analytics.runAggregationCycle(1000, 1);
-	assert.ok(aggregated('after-restart'), 'the first cycle past that period aggregates what arrived since the start');
+	analytics.addAnalyticsReport(report('after-restart'), pastWindow());
+	await analytics.runAggregationCycle(1000, PERIOD);
+	assert.ok(aggregated('after-restart'), 'the cycle aggregates what arrived since the start');
 	assert.ok(!aggregated('stored-before-restart'), 'reports an earlier process stored are not aggregated');
-	assert.strictEqual(analytics.waitingAnalytics().periods, 0);
+	assert.strictEqual(analytics.waitingAnalytics().windows, 0);
 	assert.deepStrictEqual(cycles.calls, [], 'no cycle touched the stored-report table');
 	cycles.restore();
 	assert.deepStrictEqual(keys(stored.primaryStore), []);
 	if (variant !== 'history') return;
 	const found = [];
-	for await (const row of await get('restart-probe', { startTime: 0 })) found.push(row.path);
-	assert.deepStrictEqual(found, ['before-restart', 'after-restart'], 'both processes’ cycles are read from the store');
+	// the store's minute may still be running, so its windows are read
+	for await (const row of await get('restart-probe', { startTime: 0, bucketMs: 5000 })) found.push(row.path);
+	assert.deepStrictEqual(found, ['before-restart', 'after-restart'], 'both processes’ reports are read from the store');
 	// awaited, and issued after the cycle's writes, so a row a cycle wrote would be committed and listed too
 	const marker = [getNextMonotonicTime(), 0];
 	await getDatabases().system.hdb_analytics.put(marker, { metric: 'restart-marker' });
@@ -79,7 +91,7 @@ function aggregationOff() {
 	analytics.onAnalyticsReport((threadId, metrics) => received.push(metrics));
 	for (let i = 0; i < 3; i++) analytics.addAnalyticsReport(report('aggregation-off'));
 	assert.strictEqual(received.length, 3);
-	assert.deepStrictEqual(analytics.waitingAnalytics(), { periods: 0, rows: 0, droppedReports: 0 });
+	assert.deepStrictEqual(analytics.waitingAnalytics(), { windows: 0, rows: 0, droppedReports: 0 });
 }
 
 runStartup()

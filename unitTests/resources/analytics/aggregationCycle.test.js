@@ -21,9 +21,15 @@ function runCycle() {
 	return analytics.runAggregationCycle(PERIOD, PERIOD);
 }
 
-// A cycle that consumed its whole backlog leaves the cadence guard closed for a period.
+// Until every window open now is over.
 function nextPeriod() {
 	return delay(PERIOD + 50);
+}
+
+// A time in a clock window `periods` periods back, with no report yet: what is seeded from it is in windows already
+// over, so the next cycle takes it, and a seed of a few milliseconds stays in one window.
+function pastWindow(periods = 8) {
+	return (Math.floor(getNextMonotonicTime() / PERIOD) - periods) * PERIOD + 1;
 }
 
 function rawReport(id, path) {
@@ -59,35 +65,23 @@ function receivedReport(matches) {
 	return received.find((report) => (report.metrics ?? []).some(matches));
 }
 
-// The stored-report path this replaced: reports were rows keyed by arrival time, and a cycle read from its cursor
-// to one period past the first row it found. `events` are reports and `'cycle'` marks, in order.
-function storedPathCycles(events, toPeriod) {
-	const stored = [];
-	const cycles = [];
-	let cursor = -Infinity;
-	for (const event of events) {
-		if (event !== 'cycle') {
-			stored.push({ key: event.id, value: JSON.parse(JSON.stringify(event)) });
-			continue;
-		}
-		const aggregate = new analytics.PeriodAggregate(toPeriod);
-		let firstForPeriod;
-		let lastTime;
-		for (const { key, value } of stored) {
-			if (key <= cursor) continue;
-			if (firstForPeriod !== undefined) {
-				if (key > firstForPeriod + toPeriod) break;
-			} else firstForPeriod = key;
-			lastTime = key;
-			aggregate.add(value);
-		}
-		aggregate.finish();
-		if (lastTime !== undefined) cursor = lastTime;
-		const rows = [...aggregate.actions.values()];
-		for (const row of rows) row.time = lastTime;
-		cycles.push(rows);
+// What a cycle publishes for each clock period that has reports: the period's reports, in arrival order, folded by one
+// `PeriodAggregate` directly, each row stamped with the arrival of the period's last report.
+function clockPeriodRows(reports, period) {
+	const byPeriod = new Map();
+	for (const report of reports) {
+		const start = Math.floor(report.id / period) * period;
+		if (!byPeriod.has(start)) byPeriod.set(start, []);
+		byPeriod.get(start).push(report);
 	}
-	return cycles;
+	return [...byPeriod.values()].map((inPeriod) => {
+		const aggregate = new analytics.PeriodAggregate(period);
+		for (const report of inPeriod) aggregate.add(JSON.parse(JSON.stringify(report)));
+		aggregate.finish();
+		const rows = [...aggregate.actions.values()];
+		for (const row of rows) row.time = inPeriod[inPeriod.length - 1].id;
+		return rows;
+	});
 }
 
 function stable(rows) {
@@ -141,10 +135,12 @@ function waitForAggregatedMetric(metric, time) {
 // Stop new live reports (an in-flight flush stops at its next yield), then take what had arrived.
 async function drainLiveReports() {
 	analytics.setAnalyticsEnabled(false);
-	await nextPeriod();
-	// one period a cycle, and another suite in this process may have left several
-	do await runCycle();
-	while (analytics.waitingAnalytics().periods > 0);
+	// a flush already under way can still deliver a report into a window that is not over yet
+	for (let tries = 0; tries < 5 && (tries === 0 || analytics.waitingAnalytics().windows > 0); tries++) {
+		await nextPeriod();
+		await runCycle();
+	}
+	assert.strictEqual(analytics.waitingAnalytics().windows, 0, 'every window that waited was taken');
 }
 
 function sampleReport(id, threadId, entry) {
@@ -250,7 +246,7 @@ describe('analytics aggregation cycle', () => {
 	it('keeps the latest exact cumulative sample per worker and logical index without averaging counters', async function () {
 		this.timeout(30000);
 		await drainLiveReports();
-		const first = getNextMonotonicTime();
+		const first = pastWindow();
 		const metric = 'fulltext';
 		const entry = (sampledAt, value, extra = {}) => ({
 			metric,
@@ -339,22 +335,23 @@ describe('analytics aggregation cycle', () => {
 		await aggregatedWritePath('AggWindowLate', 'the report after the empty cycle is aggregated');
 	});
 
-	it('aggregates a backlog longer than one period across cycles', async function () {
+	it('aggregates a backlog of several periods in one cycle, each period in its own rows', async function () {
 		this.timeout(30000);
-		// Three reports a period apart, the shape a late tick leaves behind. A cycle rolls up one
-		// period, and the two that follow it run back to back only because the first took a period
-		// that a later report had closed.
-		const base = getNextMonotonicTime();
+		await drainLiveReports();
+		// three windows a period apart, the shape a stalled main thread leaves behind
+		const base = pastWindow();
 		seedReports([
 			rawReport(base, 'AggWindow1'),
-			rawReport(base + PERIOD + 1, 'AggWindow2'),
-			rawReport(base + 2 * PERIOD + 2, 'AggWindow3'),
+			rawReport(base + PERIOD, 'AggWindow2'),
+			rawReport(base + 2 * PERIOD, 'AggWindow3'),
 		]);
-
-		await nextPeriod();
-		for (let cycle = 0; cycle < 3; cycle++) await runCycle();
-
+		const from = rollups.length;
+		await runCycle();
 		for (const path of ['AggWindow1', 'AggWindow2', 'AggWindow3']) await aggregatedWritePath(path);
+		const periods = rollups
+			.slice(from)
+			.map((rows) => rows.map((row) => row.path).filter((path) => path?.startsWith('AggWindow')));
+		assert.deepStrictEqual(periods, [['AggWindow1'], ['AggWindow2'], ['AggWindow3']], 'one listener call a period');
 	});
 
 	it('refuses a cycle that starts while another is running', async function () {
@@ -374,7 +371,7 @@ describe('analytics aggregation cycle', () => {
 	it('takes the peak of each thread over a period and sums those peaks across threads', async function () {
 		this.timeout(30000);
 		await drainLiveReports();
-		const first = getNextMonotonicTime();
+		const first = pastWindow();
 		const second = first + PERIOD + 1;
 		// Thread 0 and sparse thread 7, two samples each, in two periods. Period one's maxDepth is
 		// 10 + 8 = 18: the per-thread peaks, not their means (7 + 5.5 = 12.5) or the largest peak (10).
@@ -417,7 +414,7 @@ describe('analytics aggregation cycle', () => {
 	it('averages a measure over only the samples that carry it, and peaks it from its first sample', async function () {
 		this.timeout(30000);
 		await drainLiveReports();
-		const first = getNextMonotonicTime();
+		const first = pastWindow();
 		const probe = (id, count, measures) => sampleReport(id, 1, { metric: 'sparse-probe', count, ...measures });
 		seedReports([
 			probe(first, 2, { mean: 0.7, rare: 6 }),
@@ -442,7 +439,7 @@ describe('analytics aggregation cycle', () => {
 	it('combines a measure absent from the first sample or present on only some threads', async function () {
 		this.timeout(30000);
 		await drainLiveReports();
-		const first = getNextMonotonicTime();
+		const first = pastWindow();
 		const gauge = (id, threadId, measures) =>
 			sampleReport(id, threadId, { metric: 'sparse-thread-probe', byThread: true, ...measures });
 		seedReports([
@@ -467,7 +464,7 @@ describe('analytics aggregation cycle', () => {
 	it('folds a metric that reports its own field named threads', async function () {
 		this.timeout(30000);
 		await drainLiveReports();
-		const first = getNextMonotonicTime();
+		const first = pastWindow();
 		seedReports([
 			sampleReport(first, 1, { metric: 'threads-field-probe', count: 1, mean: 2, threads: 4 }),
 			sampleReport(first + 1, 1, { metric: 'threads-field-probe', count: 1, mean: 4, threads: 4 }),
@@ -482,9 +479,8 @@ describe('analytics aggregation cycle', () => {
 
 	it('stores a per-thread gauge as one row per thread', async function () {
 		this.timeout(30000);
-		await nextPeriod();
-		await runCycle();
-		const first = getNextMonotonicTime();
+		await drainLiveReports();
+		const first = pastWindow();
 		seedReports([
 			delayReport(first, 0, { mean: 1, maxDelay: 4, count: 50 }),
 			delayReport(first + 1, 0, { mean: 3, maxDelay: 12, count: 50 }),
@@ -523,9 +519,8 @@ describe('analytics aggregation cycle', () => {
 
 	it('rolls duration up once per thread, across its paths, without changing its aggregate rows', async function () {
 		this.timeout(30000);
-		await nextPeriod();
-		await runCycle();
-		const first = getNextMonotonicTime();
+		await drainLiveReports();
+		const first = pastWindow();
 		const threadSeven = durationReport(first + 1, 7, 'ThreadPath', 30, 6);
 		threadSeven.metrics.push(
 			sampledEntry({ metric: 'duration', path: 'OtherPath', method: 'POST' }, new Array(10).fill(2))
@@ -594,7 +589,7 @@ describe('analytics aggregation cycle', () => {
 	it('keeps a per-thread row apart from an ordinary entry whose method spells its old key', async function () {
 		this.timeout(30000);
 		await drainLiveReports();
-		const first = getNextMonotonicTime();
+		const first = pastWindow();
 		seedReports([
 			sampledReport(
 				first,
@@ -650,7 +645,7 @@ describe('analytics aggregation cycle', () => {
 			const metric = `bucket-${shape}`;
 			const values = samples(shape, 12000, 3, 25);
 			const reports = [];
-			let id = getNextMonotonicTime();
+			let id = pastWindow();
 			for (let from = 0; from < values.length; from += 3000)
 				reports.push(sampledReport(id++, 1, sampledEntry({ metric, path: 'one' }, values.slice(from, from + 3000))));
 			// three threads recording 10, 100 and 1,000 values a report
@@ -742,7 +737,7 @@ describe('analytics aggregation cycle', () => {
 	it('answers a series of equal values with that value at every percentile', async function () {
 		this.timeout(30000);
 		await drainLiveReports();
-		const first = getNextMonotonicTime();
+		const first = pastWindow();
 		seedReports([
 			sampledReport(first, 1, sampledEntry({ metric: 'bucket-equal' }, new Array(40).fill(1024))),
 			sampledReport(first + 1, 2, sampledEntry({ metric: 'bucket-equal' }, [1024])),
@@ -756,7 +751,7 @@ describe('analytics aggregation cycle', () => {
 	it('folds the count and mean of a report whose buckets it cannot take, without percentiles, and aggregates what follows', async function () {
 		this.timeout(30000);
 		await drainLiveReports();
-		const first = getNextMonotonicTime();
+		const first = pastWindow();
 		const damaged = { metric: 'bucket-skew', path: 'damaged' };
 		seedReports([
 			// a damaged histogram: its run passes the last bucket
@@ -808,7 +803,7 @@ describe('analytics aggregation cycle', () => {
 		});
 		const watched = watchStore(stored.primaryStore);
 		try {
-			const first = getNextMonotonicTime();
+			const first = pastWindow();
 			seedReports([rawReport(first, 'AggWindowInMemory'), rawReport(first + PERIOD + 1, 'AggWindowInMemoryNext')]);
 			await nextPeriod();
 			await runCycle();
@@ -829,10 +824,10 @@ describe('analytics aggregation cycle', () => {
 		await stored.primaryStore.remove(1);
 	});
 
-	it('publishes the rows the stored-report path published for the same reports and cycles', async function () {
+	it('publishes, for each clock period, the rows its reports fold to directly', async function () {
 		this.timeout(30000);
 		await drainLiveReports();
-		const start = getNextMonotonicTime();
+		const start = pastWindow() + 4;
 		const values = samples('lognormal', 900, 5, 40);
 		// What three threads report in one second: counters, a sampled series, gauges and an exact counter.
 		const second = (time, part) =>
@@ -864,42 +859,24 @@ describe('analytics aggregation cycle', () => {
 					},
 				],
 			}));
-		const gap = PERIOD + 10;
-		const events = [
+		// four periods with reports, and an empty one between the first two
+		const reports = [
 			...second(start, 0),
 			...second(start + 10, 1),
-			'cycle',
-			// no report arrives before this one
-			'cycle',
-			// three periods arrive while no cycle runs, the last of them still open
-			...second(start + 1000, 2),
-			...second(start + 1000 + gap, 3),
-			...second(start + 1000 + gap + 20, 4),
-			...second(start + 1000 + 2 * gap + 30, 5),
-			'cycle',
-			'cycle',
-			'cycle',
-			'cycle',
+			...second(start + 2 * PERIOD, 2),
+			...second(start + 3 * PERIOD, 3),
+			...second(start + 3 * PERIOD + 20, 4),
+			...second(start + 4 * PERIOD, 5),
 		];
-		const expected = storedPathCycles(events, PERIOD);
-		assert.deepStrictEqual(
-			expected.map((rows) => rows.length > 0),
-			[true, false, true, true, true, false],
-			'the stored path rolled up four periods in six cycles'
-		);
-		const published = [];
-		for (const event of events) {
-			if (event !== 'cycle') {
-				analytics.addAnalyticsReport(event, event.id);
-				continue;
-			}
-			const from = rollups.length;
-			await nextPeriod();
-			await runCycle();
-			published.push(rollups.slice(from).flat());
-		}
+		const expected = clockPeriodRows(reports, PERIOD);
+		assert.strictEqual(expected.length, 4);
+		for (const report of reports) analytics.addAnalyticsReport(report, report.id);
+		const from = rollups.length;
+		await runCycle();
+		const published = rollups.slice(from);
+		assert.strictEqual(published.length, expected.length, 'one listener call for each period with reports');
 		for (let cycle = 0; cycle < expected.length; cycle++)
-			assert.deepStrictEqual(stable(published[cycle]), stable(expected[cycle]), `cycle ${cycle + 1}`);
+			assert.deepStrictEqual(stable(published[cycle]), stable(expected[cycle]), `period ${cycle + 1}`);
 		const sampled = published[0].find((row) => row.metric === 'duration');
 		assert.strictEqual(typeof sampled.p95, 'number', 'the rows compared carry percentiles');
 		assert.strictEqual(published[0].filter((row) => row.metric === 'duration-by-thread').length, 3);
@@ -909,22 +886,21 @@ describe('analytics aggregation cycle', () => {
 		this.timeout(60000);
 		await drainLiveReports();
 		const before = analytics.waitingAnalytics();
-		assert.strictEqual(before.periods, 0);
-		const start = getNextMonotonicTime();
+		assert.strictEqual(before.windows, 0);
 		const stalled = analytics.MAX_WAITING_PERIODS + 5;
+		const start = pastWindow(stalled + 2);
 		for (let period = 0; period < stalled; period++) {
 			for (let report = 0; report < 3; report++)
-				seedReports([rawReport(start + period * (PERIOD + 1) + report, `AggWindowStalled${period}`)]);
+				seedReports([rawReport(start + period * PERIOD + report, `AggWindowStalled${period}`)]);
 		}
 		const waiting = analytics.waitingAnalytics();
 		// The newest periods stay: ten sealed ones and the one still open.
-		assert.strictEqual(waiting.periods, analytics.MAX_WAITING_PERIODS + 1);
+		assert.strictEqual(waiting.windows, analytics.MAX_WAITING_PERIODS + 1);
 		assert.strictEqual(waiting.rows, analytics.MAX_WAITING_PERIODS + 1, 'one row per series per period');
 		assert.strictEqual(waiting.droppedReports - before.droppedReports, 4 * 3);
 
-		await nextPeriod();
-		for (let cycle = 0; cycle <= analytics.MAX_WAITING_PERIODS; cycle++) await runCycle();
-		assert.strictEqual(analytics.waitingAnalytics().periods, 0);
+		await runCycle();
+		assert.strictEqual(analytics.waitingAnalytics().windows, 0, 'one cycle takes every window that is over');
 		for (let period = 4; period < stalled; period++) await aggregatedWritePath(`AggWindowStalled${period}`);
 		const aggregated = aggregatedWritePaths().filter((path) => path.startsWith('AggWindowStalled'));
 		assert.strictEqual(aggregated.length, analytics.MAX_WAITING_PERIODS + 1, 'each kept period was rolled up once');
@@ -937,23 +913,22 @@ describe('analytics aggregation cycle', () => {
 		const { conditional } = require('#src/utility/logging/harper_logger').forComponent('analytics');
 		const { trace } = conditional;
 		const before = analytics.waitingAnalytics().droppedReports;
-		const first = getNextMonotonicTime();
+		const first = pastWindow();
 		const unstorable = rawReport(first, 'AggWindowUnstorable');
 		// with trace logging on, each row is serialized for the log, which refuses a BigInt
 		unstorable.metrics[0].size = 1n;
 		conditional.trace = () => {};
 		try {
 			seedReports([unstorable, rawReport(first + 1, 'AggWindowUnstorable')]);
-			await nextPeriod();
 			await assert.rejects(runCycle(), (error) => /BigInt/.test(error.message));
 		} finally {
 			conditional.trace = trace;
 		}
 		assert.deepStrictEqual(
 			{ ...analytics.waitingAnalytics(), droppedReports: analytics.waitingAnalytics().droppedReports - before },
-			{ periods: 0, rows: 0, droppedReports: 2 }
+			{ windows: 0, rows: 0, droppedReports: 2 }
 		);
-		seedReports([rawReport(getNextMonotonicTime(), 'AggWindowAfterFailedCycle')]);
+		seedReports([rawReport(pastWindow(1), 'AggWindowAfterFailedCycle')]);
 		await runCycle();
 		await aggregatedWritePath('AggWindowAfterFailedCycle');
 		assert.ok(!aggregatedWritePaths().includes('AggWindowUnstorable'));
@@ -1186,45 +1161,69 @@ describe('analytics aggregation cycle', () => {
 	});
 });
 
-describe('analytics periods waiting for a cycle', () => {
-	const { WaitingPeriods, MAX_WAITING_PERIODS, MAX_WAITING_ROWS } = analytics;
+describe('analytics windows waiting for a cycle', () => {
+	const { WaitingWindows, MAX_WAITING_PERIODS, MAX_WAITING_ROWS } = analytics;
 	const report = (threadId, paths) => ({
 		threadId,
 		metrics: paths.map((path) => ({ metric: 'db-write', path, count: 1, mean: 10 })),
 	});
 	const paths = (count, prefix = 'p') => Array.from({ length: count }, (_, index) => `${prefix}${index}`);
+	const shape = (window) => [window.start, window.end, window.first, window.last, window.reports];
 
-	it('holds a row per series however many reports arrive in the period', () => {
-		const waiting = new WaitingPeriods();
+	it('holds a row per series however many reports arrive in the window', () => {
+		const waiting = new WaitingWindows();
 		for (let second = 0; second < 600; second++)
-			for (let threadId = 1; threadId <= 8; threadId++) waiting.add(report(threadId, paths(50)), 1000 + second, 60000);
-		assert.strictEqual(waiting.periods, 1);
+			for (let threadId = 1; threadId <= 8; threadId++)
+				waiting.add(report(threadId, paths(50)), 60000 + second, 60000, 60000);
+		assert.strictEqual(waiting.windows, 1);
 		assert.strictEqual(waiting.rows, 50);
-		const taken = waiting.take();
+		const [taken] = waiting.takeDue(120000);
 		assert.strictEqual(taken.reports, 4800);
 		assert.strictEqual(taken.aggregate.actions.get('db-write-p0').count, 4800);
-		assert.strictEqual(waiting.take(), undefined);
+		assert.deepStrictEqual(waiting.takeDue(Infinity), []);
 	});
 
-	it('closes a period at the first report more than a period after its first, as the stored cursor did', () => {
-		const waiting = new WaitingPeriods();
-		for (const time of [100, 400, 401, 402, 702, 703]) waiting.add(report(1, ['p']), time, 300);
-		// the edge is inclusive: 400 is 300 after 100 and stays in its period
-		const taken = [waiting.take(), waiting.take(), waiting.take(), waiting.take()];
-		assert.deepStrictEqual(
-			taken.map((period) => period && [period.first, period.last, period.reports, period.sealed]),
-			[[100, 400, 2, true], [401, 402, 2, true], [702, 703, 2, false], undefined]
-		);
+	it('puts a report in the window of the clock its arrival falls in, and takes a window once the clock is past it', () => {
+		const waiting = new WaitingWindows();
+		for (const time of [100, 299, 300, 301, 599, 601, 640]) waiting.add(report(1, ['p']), time, 300, 600);
+		// a window starts on a multiple of its length, and a report at its end is the next one's
+		assert.deepStrictEqual(waiting.takeDue(700).map(shape), [
+			[0, 300, 100, 299, 2],
+			[300, 600, 300, 599, 3],
+		]);
+		assert.deepStrictEqual(waiting.takeDue(899), [], 'the open window is not over');
+		const [open] = waiting.takeDue(900);
+		assert.deepStrictEqual(shape(open), [600, 900, 601, 640, 2]);
+		assert.deepStrictEqual([open.periodStart, open.periodMs, open.sealed], [600, 600, false]);
 	});
 
-	it('drops the oldest waiting period past ten, with one warning and a count for each', () => {
+	it('closes the open window after its length, when the clock it is on holds still', () => {
+		const waiting = new WaitingWindows();
+		waiting.add(report(1, ['p']), 1000, 300, 600);
+		const opened = performance.now();
+		assert.deepStrictEqual(waiting.takeDue(1000, 600, opened + 299), []);
+		assert.strictEqual(waiting.takeDue(1000, 600, opened + 301).length, 1);
+	});
+
+	it('closes a window opened under another period length', () => {
+		const waiting = new WaitingWindows();
+		waiting.add(report(1, ['hour']), 1000, 3600000, 3600000);
+		assert.strictEqual(waiting.takeDue(2000, 300).length, 1, 'a cycle of another period takes it');
+		waiting.add(report(1, ['hour']), 3000, 3600000, 3600000);
+		waiting.add(report(1, ['short']), 3001, 300, 300);
+		const [hour, short] = waiting.takeDue(3600);
+		assert.ok(hour.aggregate.actions.has('db-write-hour') && hour.sealed);
+		assert.ok(short.aggregate.actions.has('db-write-short'));
+	});
+
+	it('drops the oldest waiting window past ten periods, with one warning and a count for each', () => {
 		const warnings = [];
-		const waiting = new WaitingPeriods((message) => warnings.push(message));
+		const waiting = new WaitingWindows((message) => warnings.push(message));
 		const periods = MAX_WAITING_PERIODS + 4;
 		for (let period = 0; period < periods; period++)
 			for (let second = 0; second < 5; second++)
-				waiting.add(report(1, [`period-${period}`]), period * 1000 + second, 500);
-		assert.strictEqual(waiting.periods, MAX_WAITING_PERIODS + 1);
+				waiting.add(report(1, [`period-${period}`]), period * 1000 + second, 500, 500);
+		assert.strictEqual(waiting.windows, MAX_WAITING_PERIODS + 1);
 		assert.strictEqual(waiting.droppedReports, 3 * 5, 'the three oldest periods');
 		assert.strictEqual(warnings.length, 3, 'one warning for each dropped period');
 		assert.match(
@@ -1232,14 +1231,32 @@ describe('analytics periods waiting for a cycle', () => {
 			/dropped the 5 reports received from 1970-01-01T00:00:00.000Z to 1970-01-01T00:00:00.004Z/
 		);
 		assert.match(warnings[2], /\(15 dropped since start\)/);
-		assert.ok(waiting.take().aggregate.actions.has('db-write-period-3'), 'the oldest period kept is the fourth');
+		assert.ok(waiting.takeDue(0)[0].aggregate.actions.has('db-write-period-3'), 'the oldest kept is the fourth');
 	});
 
-	it('counts a period whose cycle failed, with a warning of its own', () => {
+	it('keeps ten periods worth of windows shorter than the period', () => {
+		const waiting = new WaitingWindows(() => {});
+		const windows = MAX_WAITING_PERIODS * 5 + 3;
+		for (let window = 0; window < windows; window++) waiting.add(report(1, ['p']), window * 100, 100, 500);
+		// sealed: ten periods of five windows each; and the open one
+		assert.strictEqual(waiting.windows, MAX_WAITING_PERIODS * 5 + 1);
+		assert.strictEqual(waiting.droppedReports, 2);
+	});
+
+	it('counts what waits by the time it covers, whatever the length of the newest window', () => {
+		const waiting = new WaitingWindows(() => {});
+		for (let window = 0; window < 12; window++) waiting.add(report(1, ['p']), 1000 + window * 100, 100, 1000);
+		// as after history is turned off: windows of a whole period from here on
+		for (const time of [3000, 4000]) waiting.add(report(1, ['p']), time, 1000, 1000);
+		assert.strictEqual(waiting.windows, 14);
+		assert.strictEqual(waiting.droppedReports, 0);
+	});
+
+	it('counts a window whose cycle failed, with a warning of its own', () => {
 		const warnings = [];
-		const waiting = new WaitingPeriods((message) => warnings.push(message));
-		for (const time of [5, 6, 7]) waiting.add(report(1, ['p']), time, 500);
-		waiting.drop(waiting.take(), 'An analytics aggregation cycle failed');
+		const waiting = new WaitingWindows((message) => warnings.push(message));
+		for (const time of [5, 6, 7]) waiting.add(report(1, ['p']), time, 500, 500);
+		waiting.drop(waiting.takeAll()[0], 'An analytics aggregation cycle failed');
 		assert.strictEqual(waiting.droppedReports, 3);
 		assert.deepStrictEqual(warnings, [
 			'An analytics aggregation cycle failed: dropped the 3 reports received from 1970-01-01T00:00:00.005Z to 1970-01-01T00:00:00.007Z (3 dropped since start)',
@@ -1247,11 +1264,11 @@ describe('analytics periods waiting for a cycle', () => {
 	});
 
 	it('covers the rows of a report that fails partway through its fold', () => {
-		const waiting = new WaitingPeriods();
-		waiting.add(report(1, ['whole']), 10, 500);
+		const waiting = new WaitingWindows();
+		waiting.add(report(1, ['whole']), 10, 500, 500);
 		const broken = { threadId: 1, metrics: [...report(1, ['partial']).metrics, null] };
-		assert.throws(() => waiting.add(broken, 20, 500), TypeError);
-		const taken = waiting.take();
+		assert.throws(() => waiting.add(broken, 20, 500, 500), TypeError);
+		const [taken] = waiting.takeAll();
 		assert.deepStrictEqual([taken.first, taken.last, taken.reports], [10, 20, 2]);
 		assert.ok(taken.aggregate.actions.has('db-write-partial'));
 	});
@@ -1292,22 +1309,22 @@ describe('analytics periods waiting for a cycle', () => {
 		for (const row of aggregate.actions.values()) assert.ok(!('distribution' in row), row.metric);
 	});
 
-	it('drops waiting periods past the row budget, down to the newest', () => {
+	it('drops waiting windows past the row budget, down to the newest', () => {
 		const warnings = [];
-		const waiting = new WaitingPeriods((message) => warnings.push(message));
+		const waiting = new WaitingWindows((message) => warnings.push(message));
 		const series = paths(MAX_WAITING_ROWS / 2.5);
-		for (let period = 0; period < 6; period++) waiting.add(report(1, series), period * 1000, 500);
-		// five sealed periods would hold 100,000 rows: two fit the budget, and the open one is not counted against it
-		assert.strictEqual(waiting.periods, 3);
+		for (let period = 0; period < 6; period++) waiting.add(report(1, series), period * 1000, 500, 500);
+		// five sealed windows would hold 100,000 rows: two fit the budget, and the open one is not counted against it
+		assert.strictEqual(waiting.windows, 3);
 		assert.ok(waiting.rows - series.length <= MAX_WAITING_ROWS, `${waiting.rows} rows`);
 		assert.strictEqual(waiting.droppedReports, 3);
 		assert.strictEqual(warnings.length, 3);
 
-		// one period wider than the whole budget still waits for its cycle
-		const wide = new WaitingPeriods((message) => warnings.push(message));
-		wide.add(report(1, paths(MAX_WAITING_ROWS + 10, 'w')), 0, 500);
-		wide.add(report(1, ['next']), 1000, 500);
+		// one window wider than the whole budget still waits for its cycle
+		const wide = new WaitingWindows((message) => warnings.push(message));
+		wide.add(report(1, paths(MAX_WAITING_ROWS + 10, 'w')), 0, 500, 500);
+		wide.add(report(1, ['next']), 1000, 500, 500);
 		assert.strictEqual(wide.droppedReports, 0);
-		assert.strictEqual(wide.take().aggregate.actions.size, MAX_WAITING_ROWS + 10);
+		assert.strictEqual(wide.takeAll()[0].aggregate.actions.size, MAX_WAITING_ROWS + 10);
 	});
 });

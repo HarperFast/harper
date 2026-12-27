@@ -1,3 +1,4 @@
+import type { MetricsFormat } from '../../resources/analytics/metrics.ts';
 import { operationDispatchState, type LocalOperationDispatch } from './operationDispatchState.ts';
 /**
  * Cross-thread bridge for `server.registerOperation()` (#1736).
@@ -31,6 +32,7 @@ import * as terms from '../../utility/hdbTerms.ts';
 import * as env from '../../utility/environment/environmentManager.ts';
 import harperLogger from '../../utility/logging/harper_logger.ts';
 import { ClientError, ServerError } from '../../utility/errors/hdbError.ts';
+import { lockdownFinished } from '../../security/intrinsicsLockdown.ts';
 import PermissionResponseObject from '../../security/data_objects/PermissionResponseObject.ts';
 import { sendItcEvent } from '../threads/itc.ts';
 import {
@@ -99,6 +101,10 @@ if (isMainThread) {
 	for (const [name, grantable] of workerData.mainThreadOperations) recordMainThreadOperation(name, grantable);
 }
 
+export function mainThreadReachable(): boolean {
+	return isMainThread || spawnedByMain;
+}
+
 function recordMainThreadOperation(name: string, grantable: boolean) {
 	if (!isMainThread && !spawnedByMain) return;
 	mainThreadOperations.set(name, grantable);
@@ -115,13 +121,18 @@ function recordMainThreadOperation(name: string, grantable: boolean) {
 export function announceRegisteredOperation(name: string, grantable = false) {
 	if (isMainThread) recordMainThreadOperation(name, grantable);
 	// Job workers are left out of ordinary gossip, but a job already running may call the operation.
-	sendItcEvent(
-		{
-			type: terms.ITC_EVENT_TYPES.OPERATION_REGISTERED,
-			message: { name, grantable },
-		},
-		isMainThread
-	).catch((error) => operationLog.error(`Failed to announce registered operation '${name}'`, error));
+	const announce = () =>
+		sendItcEvent(
+			{
+				type: terms.ITC_EVENT_TYPES.OPERATION_REGISTERED,
+				message: { name, grantable },
+			},
+			isMainThread
+		);
+	// main serves the operations API while workers load, and forwards to a worker as soon as it hears of the name
+	(isMainThread ? announce() : lockdownFinished.then(announce)).catch((error) =>
+		operationLog.error(`Failed to announce registered operation '${name}'`, error)
+	);
 }
 
 export function operationRegisteredHandler(event: {
@@ -204,23 +215,28 @@ export function getRemoteOperationFunction(
 	name: string,
 	bypassAuth = false
 ): ((body: any) => Promise<any>) | undefined {
-	if (isMainThread) {
-		if (!registeredByWorker.has(name)) return undefined;
-		return (body: any) => executeRemoteOperation(name, body, bypassAuth);
-	}
-	if (!mainThreadOperations.has(name)) return undefined;
+	if (!isRemoteOperation(name)) return undefined;
+	if (isMainThread) return (body: any) => executeRemoteOperation(name, body, bypassAuth);
 	return (body: any) => executeMainThreadOperation(name, body, bypassAuth);
+}
+
+export function isRemoteOperation(name: string): boolean {
+	return isMainThread ? registeredByWorker.has(name) : mainThreadOperations.has(name);
 }
 
 /**
  * A forwarding operation function for an operation that, for this request, must run on the main thread
  * though this thread has it too (a pull restore, whose job worker main spawns with its credentials).
  */
-export function forwardToMainThread(name: string, bypassAuth = false): (body: any) => Promise<any> {
+export function forwardToMainThread(
+	name: string,
+	bypassAuth = false,
+	metricsFormat?: MetricsFormat
+): (body: any) => Promise<any> {
 	return (body: any) => {
 		if (!spawnedByMain)
 			throw new ServerError(`Operation '${name}' runs on the main thread, which this thread cannot reach`, 503);
-		return executeMainThreadOperation(name, body, bypassAuth);
+		return executeMainThreadOperation(name, body, bypassAuth, metricsFormat);
 	};
 }
 
@@ -316,14 +332,15 @@ function sendExecuteRequest(
 	targetThreadId: number,
 	forwardBody: any,
 	bypassAuth: boolean,
-	logView: Record<string, unknown> | undefined
+	logView: Record<string, unknown> | undefined,
+	metricsFormat?: MetricsFormat
 ): Promise<any> | undefined {
 	const requestId = nextRequestId++;
 	let sent;
 	try {
 		sent = threads.sendToThread(targetThreadId, {
 			type: terms.ITC_EVENT_TYPES.OPERATION_EXECUTE_REQUEST,
-			message: { requestId, body: forwardBody, bypassAuth, originator: threadId, logView },
+			message: { requestId, body: forwardBody, bypassAuth, originator: threadId, logView, metricsFormat },
 		});
 	} catch (error) {
 		// Structured-clone failure (e.g. a function or native handle on the request body) is a
@@ -356,13 +373,19 @@ function sendExecuteRequest(
 	});
 }
 
-async function executeMainThreadOperation(name: string, body: any, bypassAuth: boolean): Promise<any> {
+async function executeMainThreadOperation(
+	name: string,
+	body: any,
+	bypassAuth: boolean,
+	metricsFormat?: MetricsFormat
+): Promise<any> {
 	const pending = sendExecuteRequest(
 		name,
 		MAIN_THREAD_ID,
 		withoutNonForwardableFields(body),
 		bypassAuth,
-		forwardedLogView(body)
+		forwardedLogView(body),
+		metricsFormat
 	);
 	if (!pending) throw new ServerError(`Operation '${name}' runs on the main thread, which is unreachable`, 503);
 	return pending;
@@ -401,6 +424,7 @@ export async function operationExecuteRequestHandler(event: {
 		requestId: number;
 		body: any;
 		bypassAuth?: boolean;
+		metricsFormat?: MetricsFormat;
 		originator: number;
 		logView?: Record<string, unknown>;
 	};
@@ -417,7 +441,12 @@ export async function operationExecuteRequestHandler(event: {
 		// worker forwarding without creating a client-spoofable request property.
 		const trustedBypassAuth = bypassAuth === true;
 		const result = await runWithOperationAuthorizationBypass(trustedBypassAuth, () => {
-			const operationFunction = localDispatch.chooseOperation(body, trustedBypassAuth, true);
+			const operationFunction = localDispatch.chooseOperation(
+				body,
+				trustedBypassAuth,
+				true,
+				event.message.metricsFormat
+			);
 			return localDispatch.processLocalTransaction({ body }, operationFunction);
 		});
 		if (result instanceof Readable || typeof result?.pipe === 'function') {

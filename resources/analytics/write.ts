@@ -1,6 +1,6 @@
-import { parentPort, threadId } from 'node:worker_threads';
+import { parentPort, threadId, workerData } from 'node:worker_threads';
 import { onStartup } from '../../utility/lifecycle.ts';
-import { hasThreadExited, onMessageByType } from '../../server/threads/manageThreads.ts';
+import { hasThreadExited, onMessageByType, onThreadExit } from '../../server/threads/manageThreads.ts';
 import { getDatabases, table, isReadOnlyMode } from '../databases.ts';
 import type { Databases, Table, Tables } from '../databases.ts';
 import harperLogger from '../../utility/logging/harper_logger.ts';
@@ -15,7 +15,7 @@ import { CONFIG_PARAMS, MAX_SET_TIMEOUT_MS } from '../../utility/hdbTerms.ts';
 import { server } from '../../server/Server.ts';
 import * as fs from 'node:fs';
 import { getAnalyticsHostnameTable, nodeIds, stableNodeId } from './hostnames.ts';
-import { MAX_MEASURE_NAME, METRIC } from './metadata.ts';
+import { MAX_MEASURE_NAME, METRIC, SERIES_ATTRIBUTES } from './metadata.ts';
 import { acceptsFullTextTelemetryRow, setFullTextAnalyticsEnabled } from './fullTextTelemetryRuntime.ts';
 import {
 	readEventLoopDelay,
@@ -26,9 +26,36 @@ import {
 import { getTransactionQueueDepths, setCommitLatencyRecorder } from '../DatabaseTransaction.ts';
 import { contextStorage } from '../transaction.ts';
 import { RocksDatabase, type TransactionLogStats } from '@harperfast/rocksdb-js';
-import { closeHistoryStore, historyTakesCycle, newestHistoryCycleTime, writeHistoryCycle } from './history.ts';
-import type { Cycle } from './historyStore.ts';
+import {
+	appendHistoryWindow,
+	drainHistoryForExit,
+	historyKept,
+	historyTakesCycle,
+	historyWindowMs,
+	stopHistoryRollups,
+	writeHistoryPeriod,
+} from './history.ts';
+import { type Cycle, type CycleRow, nextDouble } from './historyStore.ts';
+import {
+	type SeriesState,
+	REPORT_ROW,
+	SUMMED,
+	UNBINNED,
+	addWindow,
+	newState,
+	periodRowState,
+	stateFromRow,
+	stateToRow,
+} from './historyBlock.ts';
 import { type Histogram, HistogramSum, PERCENTILES, PERCENTILE_FRACTIONS, binValues } from './historyHistogram.ts';
+import { Metrics, type MetricsFormat } from './metrics.ts';
+import {
+	metricDeclarations,
+	normalizeDeclaration,
+	type AnalyticsDeclaration,
+	type BuiltInShape,
+	type MetricDeclaration,
+} from './declarations.ts';
 
 const log = forComponent('analytics').conditional;
 const isBun = typeof globalThis.Bun !== 'undefined';
@@ -253,14 +280,55 @@ export function requestAnalyticsFlush(): void {
 export function flushAnalyticsForExit(): Promise<void> {
 	if (exitAnalyticsFlush) return exitAnalyticsFlush;
 	analyticsExiting = true;
+	// a cycle in flight stores what it has and rolls nothing up
+	if (!parentPort) stopHistoryRollups();
 	clearTimeout(sendAnalyticsTimeout);
 	sendAnalyticsTimeout = null;
 	return (exitAnalyticsFlush = contextStorage.exit(async () => {
-		await runningAnalyticsFlush?.catch(() => {});
-		if (checkAnalyticsEnabled(false)) await flushAnalytics(true);
-		else for (const listener of [...analyticsListeners]) listener([], true);
-		if (!parentPort) await closeHistoryStore(runningAggregation);
+		try {
+			await runningAnalyticsFlush?.catch(() => {});
+			if (checkAnalyticsEnabled(false)) await flushAnalytics(true);
+			else for (const listener of [...analyticsListeners]) listener([], true);
+		} finally {
+			if (!parentPort) await drainAnalyticsForExit();
+		}
 	}));
+}
+
+/**
+ * A clean stop, on main, once every report has come in: after the running cycle, each window no cycle appended goes to
+ * the store, if the store is its period's sink, before the store closes. No cycle runs and no listener is called; a
+ * period whose sink is the table keeps what it waits with, as before.
+ */
+async function drainAnalyticsForExit(): Promise<void> {
+	clearTimeout(aggregationTimer);
+	stopHistoryRollups();
+	await runningAggregation?.catch(() => {});
+	const cycles: Cycle[] = [];
+	const windowOf = new Map<Cycle, ReportedWindow>();
+	if (gathering?.store && gathering.lastEntry) {
+		cycles.push(gathering.lastEntry);
+		windowOf.set(gathering.lastEntry, gathering.lastWindow);
+	}
+	for (const window of waitingWindows.takeAll()) {
+		try {
+			const period = gatheredPeriod(window.periodStart, window.periodMs, window.end - window.start);
+			if (!period.store) continue;
+			const cycle = {
+				rows: window.aggregate.windowRows(window.aggregate.finish(), window.last),
+				min: storeKey(window.start),
+			};
+			cycles.push(cycle);
+			windowOf.set(cycle, window);
+		} catch (error) {
+			waitingWindows.drop(window, 'Unable to store the analytics that waited at shutdown');
+			log.warn?.('Unable to store the analytics that waited at shutdown', error);
+		}
+	}
+	for (const cycle of await drainHistoryForExit(cycles)) {
+		const window = windowOf.get(cycle);
+		if (window) waitingWindows.drop(window, WINDOW_NOT_STORED);
+	}
 }
 
 /**
@@ -420,6 +488,17 @@ function getHostNodeId(hostname: string) {
 	return nodeId;
 }
 
+function storeCollectedMetric(table: Table, metric: Metric, counters?: readonly string[]) {
+	storeMetric(table, metric);
+	if (activeMetrics && !isReadOnlyMode()) {
+		try {
+			activeMetrics.collect(metric, counters);
+		} catch (error) {
+			log.warn?.('Unable to update scrape metrics', error);
+		}
+	}
+}
+
 function storeMetric(table: Table, metric: Metric, histogram?: Histogram) {
 	// Skip writes in read-only mode
 	if (isReadOnlyMode()) return;
@@ -431,8 +510,10 @@ function storeMetric(table: Table, metric: Metric, histogram?: Histogram) {
 		return;
 	}
 	const nodeId = getHostNodeId(server.hostname);
+	const time = getNextMonotonicTime();
+	if (time > lastTableRowTime) lastTableRowTime = time;
 	const metricValue = {
-		id: [getNextMonotonicTime(), nodeId],
+		id: [time, nodeId],
 		...metric,
 	};
 	log.trace?.(`storing metric ${JSON.stringify(metricValue)}`);
@@ -500,7 +581,7 @@ function storeTableSizeMetrics(analyticsTable: Table, dbName: string, tables: Ta
 			size: tableSize,
 		};
 		log.trace?.(`table ${fullTableName} size metric: ${JSON.stringify(metric)}`);
-		storeMetric(analyticsTable, metric);
+		storeCollectedMetric(analyticsTable, metric);
 		dbUsedSize += tableSize;
 	}
 	return dbUsedSize;
@@ -529,7 +610,7 @@ export function storeDBSizeMetrics(analyticsTable: Table, databases: Databases) 
 					size: dbSize,
 					transactionLog: dbAuditSize,
 				};
-				storeMetric(analyticsTable, metric);
+				storeCollectedMetric(analyticsTable, metric);
 			} else {
 				const dbTotalSize = fs.statSync(firstTable.primaryStore.path).size;
 				const dbUsedSize = storeTableSizeMetrics(analyticsTable, db, tables);
@@ -542,7 +623,7 @@ export function storeDBSizeMetrics(analyticsTable: Table, databases: Databases) 
 					free: dbFree,
 					audit: dbAuditSize,
 				};
-				storeMetric(analyticsTable, metric);
+				storeCollectedMetric(analyticsTable, metric);
 			}
 		} catch (error) {
 			// a table or db was deleted, could get an error here
@@ -557,7 +638,7 @@ export async function storeVolumeMetrics(analyticsTable: Table, databases: Datab
 			try {
 				const [firstTable] = Object.values(tables);
 				const storageStats = await firstTable?.getStorageStats();
-				if (!storageStats) {
+				if (!storageStats || analyticsExiting) {
 					return;
 				}
 				const metric = {
@@ -565,7 +646,7 @@ export async function storeVolumeMetrics(analyticsTable: Table, databases: Datab
 					database: db,
 					...storageStats,
 				};
-				storeMetric(analyticsTable, metric);
+				storeCollectedMetric(analyticsTable, metric);
 				log.trace?.(`db ${db} storage volume metrics: ${JSON.stringify(metric)}`);
 			} catch (error) {
 				// a table or db was deleted, could get an error here
@@ -840,7 +921,7 @@ export function storeRocksDBStatsMetrics(
 				const tableStats = normalizeRocksDBStats(tbl.primaryStore.getStats());
 				if (!firstNormalizedStats) firstNormalizedStats = tableStats;
 				const tableMetric = buildRocksDBTableMetric(db, tableName, tableStats, now, period);
-				storeMetric(analyticsTable, tableMetric);
+				storeCollectedMetric(analyticsTable, tableMetric);
 			} catch (error) {
 				// A table may be removed mid-collection — keep iterating siblings.
 				log.warn?.(`Error getting RocksDB stats for table ${db}.${tableName}`, error);
@@ -854,7 +935,7 @@ export function storeRocksDBStatsMetrics(
 			// so reporting them as a delta would produce a misleading spike.
 			if (lastDbStats !== undefined) {
 				const dbMetric = buildRocksDBDbMetric(db, firstNormalizedStats, lastDbStats, now, period);
-				storeMetric(analyticsTable, dbMetric);
+				storeCollectedMetric(analyticsTable, dbMetric, ROCKSDB_DB_COUNTERS);
 				log.trace?.(`db ${db} rocksdb stats metric: ${JSON.stringify(dbMetric)}`);
 			}
 			lastRocksDBDbStats.set(db, firstNormalizedStats);
@@ -883,7 +964,7 @@ export function storeRocksDBStatsMetrics(
 				// DB-level skip above).
 				if (lastLogStats !== undefined) {
 					const logMetric = buildRocksDBTxnLogMetric(db, logName, logStats, lastLogStats, now, period);
-					storeMetric(analyticsTable, logMetric);
+					storeCollectedMetric(analyticsTable, logMetric, ROCKSDB_TXNLOG_COUNTERS);
 					log.trace?.(`db ${db} log ${logName} rocksdb txnlog metric: ${JSON.stringify(logMetric)}`);
 				}
 				if (!logStatsByName) {
@@ -1005,7 +1086,7 @@ let nodeStorageSize: number | undefined;
 
 function storeNodeStorageMetric(analyticsTable: Table) {
 	if (nodeStorageSize !== undefined) {
-		storeMetric(analyticsTable, { metric: METRIC.NODE_STORAGE, size: nodeStorageSize });
+		storeCollectedMetric(analyticsTable, { metric: METRIC.NODE_STORAGE, size: nodeStorageSize });
 		nodeStorageSize = undefined;
 	}
 	if (nodeStorageInterval <= 0 || ++nodeStorageCycleCount % nodeStorageInterval !== 1) return;
@@ -1024,53 +1105,46 @@ function storeNodeStorageMetric(analyticsTable: Table) {
 		.finally(() => (nodeStorageWalkInFlight = false));
 }
 
-// Upper bound on the cold-start reverse scan that seeds `lastAggregationMark`. A healthy node's
-// newest record matches at depth 1; this cap only engages in the pathological no-matching-record
-// case, keeping the one-time main-thread decode cost bounded instead of O(table size). See #1538.
+// Upper bound on the cold-start reverse scan for this node's newest hdb_analytics row. A healthy node's newest record
+// matches at depth 1; this cap only engages when no record near the top is this node's, keeping the one-time
+// main-thread decode cost bounded instead of O(table size). See #1538.
 const MAX_LAST_AGGREGATION_SCAN = 1000;
-// This node's last completed aggregation on the monotonic clock, as report times are: a wall-clock step back would
-// otherwise refuse cycles while periods keep closing. Tracked in O(1) across cycles within a process.
-let lastAggregationMark: number | undefined;
-// A cycle took a period that later reports had already closed, so the next one skips the cadence
-// guard and takes the period after it.
-let aggregationBehind = false;
 
 /**
- * Find the time of the local node's most recent aggregation record by scanning back from the
- * newest entry. The scan is BOUNDED to `maxScan` records: if no composite-id record for this node
- * sits near the top — e.g. legacy scalar ids carried across an upgrade, or a node that has never
- * completed an aggregation — an unbounded reverse scan would decode the entire table with msgpackr
- * on the main thread, starving TLS handshakes and other main-thread work. Returns `undefined` when
- * no match is found within the bound, so the caller aggregates now rather than scanning to EOF.
- * Exported for testing. See #1538.
+ * The time in the id of this node's newest hdb_analytics row, scanning back from the newest entry. The scan is BOUNDED
+ * to `maxScan` records: if no composite-id record for this node sits near the top (legacy scalar ids, or a node that
+ * has never written one), an unbounded reverse scan would decode the entire table with msgpackr on the main thread.
+ * Returns `undefined` when no match is found within the bound. Exported for testing. See #1538.
  */
-export function findLastAggregationTime(
+export function newestLocalRowTime(
 	primaryStore: { getRange(options: object): Iterable<{ value?: any }> },
 	localNodeId: number,
 	maxScan: number = MAX_LAST_AGGREGATION_SCAN
 ): number | undefined {
 	let scanned = 0;
 	for (const entry of primaryStore.getRange({ start: Infinity, end: false, reverse: true })) {
-		if (entry.value?.time && Array.isArray(entry.value.id) && entry.value.id[1] === localNodeId)
-			return entry.value.time;
+		const id = entry.value?.id;
+		if (Array.isArray(id) && id[1] === localNodeId && typeof id[0] === 'number') return id[0];
 		if (++scanned >= maxScan) break;
 	}
 	return undefined;
 }
 
 let aggregationRunning = false;
-let runningAggregation: Promise<void> | undefined;
+let runningAggregation: Promise<boolean> | undefined;
 let historyCycle: Cycle | undefined;
 
-/** The scheduler does not await its callback, and a cycle that started inside another would take
- * the next period before the cadence marker moved. */
-export async function runAggregationCycle(fromPeriod, toPeriod = 60000) {
+/**
+ * Takes the windows that are over and works each period that has ended. The scheduler does not await its callback,
+ * and a cycle that started inside another would take windows out of order. Resolves whether it worked a period.
+ */
+export async function runAggregationCycle(_fromPeriod?: number, toPeriod = 60000): Promise<boolean> {
 	// a cycle after exit began would find the store closed and write its period to the table
-	if (aggregationRunning || analyticsExiting) return;
+	if (aggregationRunning || analyticsExiting) return false;
 	aggregationRunning = true;
 	cyclePeriod = toPeriod;
 	try {
-		await (runningAggregation = aggregation(fromPeriod, toPeriod));
+		return await (runningAggregation = aggregation(toPeriod));
 	} finally {
 		aggregationRunning = false;
 		runningAggregation = undefined;
@@ -1087,6 +1161,8 @@ export class PeriodAggregate {
 	#histogramSums = new Map<string, HistogramSum>();
 	#unbinned = new Set<string>();
 	#threadsToAverage = [];
+	// the keys of `byThread` rows, whose count and measures are gauges, as `finish()` leaves no mark of it
+	#gauges = new Set<string>();
 	// A measure's weight is the count of only the samples that carried it, per action or thread record.
 	#measureCounts = new Map<object, Record<string, number>>();
 
@@ -1185,6 +1261,7 @@ export class PeriodAggregate {
 				action.threads = [];
 				action.threads[threadId] = { ...measures };
 				this.#threadsToAverage.push(action);
+				this.#gauges.add(key);
 			}
 		}
 		// The count and mean of a report fold whether or not its buckets can be added: a damaged histogram is refused
@@ -1232,67 +1309,129 @@ export class PeriodAggregate {
 		}
 		return histograms;
 	}
+
+	/**
+	 * After `finish()`: each row of the window, stamped `time`, as a finest entry stores it, with what decides how windows
+	 * add up to a period (`addWindow`): every row is a report row; one that is not a gauge or cumulative is summed, with
+	 * the samples each of its measures was weighed by. The rows are the caller's from here on.
+	 */
+	windowRows(histograms: Map<string, Histogram>, time: number): WindowRow[] {
+		const rows: WindowRow[] = [];
+		for (const [key, action] of this.actions) {
+			action.time = time;
+			let flags = REPORT_ROW;
+			let weights: Record<string, number> | undefined;
+			if (this.#unbinned.has(key)) flags |= UNBINNED;
+			if (!action.cumulative && !this.#gauges.has(key)) {
+				flags |= SUMMED;
+				weights = this.#measureCounts.get(action);
+			}
+			rows.push({ key, row: action, histogram: histograms.get(key), flags, weights });
+		}
+		return rows;
+	}
+}
+
+interface WindowRow extends CycleRow {
+	key: string;
 }
 
 export const MAX_WAITING_PERIODS = 10;
 export const MAX_WAITING_ROWS = 50000;
 
-interface ReportedPeriod {
+interface ReportedWindow {
 	aggregate: PeriodAggregate;
+	// [start, end) on the clock reports arrive by, a multiple of its length from the epoch
+	start: number;
+	end: number;
+	periodStart: number;
+	periodMs: number;
 	first: number;
 	last: number;
 	reports: number;
+	// performance.now() when its first report came: a window also closes this long after, for a clock that holds still
+	opened: number;
 	sealed: boolean;
 }
 
 /**
- * The reports no cycle has taken yet, added up as they arrive: one running aggregate per period, so
- * what waits grows with the series reported and not with the reports. See DESIGN.md.
+ * The reports no cycle has taken yet, added up as they arrive into windows aligned to the clock: one running aggregate
+ * per window, so what waits grows with the series reported and not with the reports. See DESIGN.md.
  */
-export class WaitingPeriods {
+export class WaitingWindows {
 	droppedReports = 0;
-	#sealed: ReportedPeriod[] = [];
+	#sealed: ReportedWindow[] = [];
 	#sealedRows = 0;
-	#open: ReportedPeriod | undefined;
+	#sealedMs = 0;
+	#open: ReportedWindow | undefined;
 	#warn: (message: string) => void;
 
 	constructor(warn = (message: string) => log.warn?.(message)) {
 		this.#warn = warn;
 	}
 
-	/** `time` is the report's arrival, which never goes back; `period` is the length of a period that opens now. */
-	add(report: { metrics?: Metric[]; threadId?: number }, time: number, period: number): void {
+	/**
+	 * `time` is the report's arrival, which never goes back. `length` is the length of a window that opens now, which
+	 * divides `periodMs`, the aggregation period's.
+	 */
+	add(report: { metrics?: Metric[]; threadId?: number }, time: number, length: number, periodMs: number): void {
 		let open = this.#open;
-		if (open && time > open.first + open.aggregate.period) {
+		if (open && (time >= open.end || open.periodMs !== periodMs)) {
 			this.#seal(open);
 			open = undefined;
 		}
-		open ??= this.#open = {
-			aggregate: new PeriodAggregate(period),
-			first: time,
-			last: time,
-			reports: 0,
-			sealed: false,
-		};
+		if (!open) {
+			const start = Math.floor(time / length) * length;
+			open = this.#open = {
+				aggregate: new PeriodAggregate(length),
+				start,
+				end: start + length,
+				periodStart: Math.floor(time / periodMs) * periodMs,
+				periodMs,
+				first: time,
+				last: time,
+				reports: 0,
+				opened: performance.now(),
+				sealed: false,
+			};
+		}
 		// Before the fold: a report that throws partway leaves rows behind, which this time and count then cover.
 		open.last = time;
 		open.reports++;
 		open.aggregate.add(report);
 	}
 
-	/** A sealed period has a later report behind it. */
-	take(): ReportedPeriod | undefined {
-		const taken = this.#sealed.shift();
-		if (taken) {
-			this.#sealedRows -= taken.aggregate.actions.size;
-			return taken;
-		}
+	/**
+	 * The windows that are over, oldest first: sealed by a later report, or open past its end on the clock or, while the
+	 * clock holds still after a step back, for its length since its first report, or opened under another period length.
+	 */
+	takeDue(now: number, periodMs?: number, elapsed = performance.now()): ReportedWindow[] {
+		const due = this.#sealed;
+		this.#sealed = [];
+		this.#sealedRows = 0;
+		this.#sealedMs = 0;
 		const open = this.#open;
-		this.#open = undefined;
-		return open;
+		if (
+			open &&
+			(open.end <= now ||
+				elapsed - open.opened >= open.end - open.start ||
+				(periodMs !== undefined && open.periodMs !== periodMs))
+		) {
+			due.push(open);
+			this.#open = undefined;
+		}
+		return due;
 	}
 
-	get periods(): number {
+	takeAll(): ReportedWindow[] {
+		return this.takeDue(Infinity);
+	}
+
+	get openLength(): number | undefined {
+		return this.#open && this.#open.end - this.#open.start;
+	}
+
+	get windows(): number {
 		return this.#sealed.length + (this.#open ? 1 : 0);
 	}
 
@@ -1300,158 +1439,363 @@ export class WaitingPeriods {
 		return this.#sealedRows + (this.#open?.aggregate.actions.size ?? 0);
 	}
 
-	#seal(period: ReportedPeriod): void {
-		period.sealed = true;
-		this.#sealed.push(period);
-		this.#sealedRows += period.aggregate.actions.size;
-		// The newest sealed period stays whatever its size: a cycle always built one period's rows in memory.
+	#seal(window: ReportedWindow): void {
+		window.sealed = true;
+		this.#sealed.push(window);
+		this.#sealedRows += window.aggregate.actions.size;
+		this.#sealedMs += window.end - window.start;
+		// the newest sealed one stays whatever its size
 		while (
-			this.#sealed.length > MAX_WAITING_PERIODS ||
-			(this.#sealedRows > MAX_WAITING_ROWS && this.#sealed.length > 1)
+			this.#sealed.length > 1 &&
+			(this.#sealedMs > MAX_WAITING_PERIODS * window.periodMs || this.#sealedRows > MAX_WAITING_ROWS)
 		) {
 			const dropped = this.#sealed.shift();
 			this.#sealedRows -= dropped.aggregate.actions.size;
+			this.#sealedMs -= dropped.end - dropped.start;
 			this.drop(dropped, 'Analytics aggregation is behind');
 		}
 	}
 
-	/** Counts a period whose rows were not all stored: pushed out, or taken by a cycle that failed. */
-	drop(period: ReportedPeriod, why: string): void {
-		this.droppedReports += period.reports;
+	/** Counts a window, or a period, whose rows were not all stored: pushed out, or taken by a cycle that failed. */
+	drop(window: { reports: number; first: number; last: number }, why: string): void {
+		this.droppedReports += window.reports;
 		this.#warn(
-			`${why}: dropped the ${period.reports} reports received from ${new Date(period.first).toISOString()} to ${new Date(period.last).toISOString()} (${this.droppedReports} dropped since start)`
+			`${why}: dropped the ${window.reports} reports received from ${new Date(window.first).toISOString()} to ${new Date(window.last).toISOString()} (${this.droppedReports} dropped since start)`
 		);
 	}
 }
 
-const waitingPeriods = new WaitingPeriods();
-// The length of a period of reports: that of the cycles that take them, which the scheduler never varies.
+const waitingWindows = new WaitingWindows();
+const WINDOW_NOT_STORED = 'Analytics history did not store a window';
 let cyclePeriod: number | undefined;
+// the window length of the period now open
+let windowPlan: { periodEnd: number; length: number } | undefined;
 
-/** Reports received and not yet taken by a cycle, and those dropped because no cycle took them in time. */
-export function waitingAnalytics(): { periods: number; rows: number; droppedReports: number } {
-	return { periods: waitingPeriods.periods, rows: waitingPeriods.rows, droppedReports: waitingPeriods.droppedReports };
+/** The length of a window opening at `time`: the period's, chosen when its first window opens. */
+function windowLength(time: number, periodMs: number): number {
+	if (windowPlan && time < windowPlan.periodEnd && windowPlan.periodEnd - periodMs <= time) return windowPlan.length;
+	const length = historyKept() ? historyWindowMs(periodMs) : periodMs;
+	windowPlan = { periodEnd: (Math.floor(time / periodMs) + 1) * periodMs, length };
+	return length;
 }
 
-async function aggregation(fromPeriod, toPeriod = 60000) {
-	const analyticsTable = getAnalyticsTable();
-	const taskQueueLatency = (async () => {
-		const start = performance.now();
-		// measure how long it takes to enqueue and get a callback from a simple/fast task:
-		// The result is discarded — only the round trip is being measured — so a missing file is not a
-		// failure. It rejects whenever the probe races a rotation, which the write-path size guard
-		// makes a routine event rather than a once-a-minute one, and an unhandled rejection here takes
-		// the process down over a latency measurement.
-		await stat(getLogFilePath()).catch(() => {});
-		const delay = performance.now() - start;
-		if (delay > 5000) {
-			log.warn?.('Unusually high task queue latency on the main thread of ' + Math.round(delay) + 'ms');
-		}
-		return delay;
-	})();
-	const localNodeId = getHostNodeId(server.hostname);
-	// Find the time of this node's last aggregation. In steady state this is tracked in O(1) via
-	// `lastAggregationMark` (set at the end of every completed run below), so cycles after the
-	// first never touch the table. On the first cycle after boot we seed it once from the table
-	// via a bounded reverse scan (see findLastAggregationTime). Caching the seeded value keeps
-	// the next cycle O(1) even when this run early-returns below as "too recent"; a bound-hit
-	// (no match) leaves it undefined so we don't early-return, proceed to aggregate, and stamp the
-	// cadence marker at the end of the cycle instead (#1538).
-	if (lastAggregationMark === undefined) {
-		let lastForPeriod = findLastAggregationTime(analyticsTable.primaryStore, localNodeId);
-		// with history on no row is written, so the newest cycle is the store's newest tier-1 entry
-		const stored = newestHistoryCycleTime();
-		if (stored !== undefined && !(lastForPeriod >= stored)) lastForPeriod = stored;
-		// a wall-clock seed later than the clock (it stepped back across the restart) counts as now
-		if (lastForPeriod !== undefined) lastAggregationMark = performance.now() - Math.max(0, Date.now() - lastForPeriod);
-	}
-	// was the last aggregation too recent to calculate a whole period?
-	if (!aggregationBehind && lastAggregationMark !== undefined && performance.now() - toPeriod < lastAggregationMark)
-		return;
-	historyCycle = historyTakesCycle() ? { rows: [], min: undefined } : undefined;
-	// Taken once: a cycle that fails after this does not see the period again, so its rows are never stored twice.
-	const reported = waitingPeriods.take();
-	aggregationBehind = Boolean(reported?.sealed);
-	let hasUpdates = false;
-	if (reported) {
-		const aggregateActions = reported.aggregate.actions;
-		try {
-			const histograms = reported.aggregate.finish();
-			for (const [key, value] of aggregateActions) {
-				value.time = reported.last;
-				storeMetric(analyticsTable, value, histograms.get(key));
-				hasUpdates = true;
-			}
-		} catch (error) {
-			waitingPeriods.drop(reported, 'An analytics aggregation cycle failed');
-			throw error;
-		}
-		if (hasUpdates) {
-			for (const listener of analyticsAggregateListeners)
-				callListener(listener, 'aggregate', aggregateActions.values());
-		}
-	}
-	const now = Date.now();
-	const { idle, active } = (globalThis as any).Bun
-		? { idle: 0, active: 0 }
-		: (performance as any).eventLoopUtilization();
-	// don't record boring entries
-	if (hasUpdates || active * 10 > idle) {
-		const value = {
-			metric: METRIC.MAIN_THREAD_UTILIZATION,
-			idle: idle - lastIdle,
-			active: active - lastActive,
-			taskQueueLatency: await taskQueueLatency,
-			time: now,
-			...process.memoryUsage(),
-		};
-		storeMetric(analyticsTable, value);
-	}
-	lastIdle = idle;
-	lastActive = active;
+/** Reports received and not yet taken by a cycle, and those dropped because no cycle took them in time. */
+export function waitingAnalytics(): { windows: number; rows: number; droppedReports: number } {
+	return { windows: waitingWindows.windows, rows: waitingWindows.rows, droppedReports: waitingWindows.droppedReports };
+}
 
-	// resource-usage metrics
-	const resourceUsage = process.resourceUsage() as ResourceUsage;
-	resourceUsage.time = now;
-	// normalize to milliseconds
-	resourceUsage.userCPUTime = resourceUsage.userCPUTime / 1000;
-	resourceUsage.systemCPUTime = resourceUsage.systemCPUTime / 1000;
-	log.trace?.(`process.resourceUsage: ${JSON.stringify(resourceUsage)}`);
-	const currentResourceUsage = diffResourceUsage(lastResourceUsage, resourceUsage);
-	log.trace?.(`diffed resourceUsage: ${JSON.stringify(currentResourceUsage)}`);
-	currentResourceUsage.time = now;
-	currentResourceUsage.period = lastResourceUsage.time ? now - lastResourceUsage.time : toPeriod;
-	currentResourceUsage.cpuUtilization = calculateCPUUtilization(currentResourceUsage, currentResourceUsage.period);
-	const cruMetric = {
-		metric: METRIC.RESOURCE_USAGE,
-		...currentResourceUsage,
+interface GatheredPeriod {
+	start: number;
+	end: number;
+	// of its windows
+	length: number;
+	// its sink is the history store
+	store: boolean;
+	// whether its windows are added up into rows: for the table, or for the listeners there were when it began
+	listened: boolean;
+	// performance.now() when a cycle first met it: it also ends a period's length after, for a clock that holds still
+	opened: number;
+	windows: number;
+	reports: number;
+	first: number;
+	last: number;
+	// the rows of its only window; from a second one on, `sums`
+	single?: WindowRow[];
+	sums?: Map<string, { labels: Record<string, any>; state: SeriesState }>;
+	// with the store: its last window's entry, which the period work appends with the main thread's own rows
+	lastEntry?: Cycle;
+	lastWindow?: ReportedWindow;
+}
+
+let gathering: GatheredPeriod | undefined;
+let workedThrough: number | undefined;
+// the end of the newest period an elapsed close worked before the clock reached it
+let measuredThrough: number | undefined;
+let lastTableRowTime = -Infinity;
+
+function gatheredPeriod(start: number, periodMs: number, length: number): GatheredPeriod {
+	if (gathering?.start === start) return gathering;
+	return (gathering = emptyPeriod(start, periodMs, length));
+}
+
+function emptyPeriod(start: number, periodMs: number, length: number): GatheredPeriod {
+	const store = historyTakesCycle();
+	return {
+		start,
+		end: start + periodMs,
+		length,
+		store,
+		listened: !store || analyticsAggregateListeners.length > 0,
+		opened: performance.now(),
+		windows: 0,
+		reports: 0,
+		first: start,
+		last: start,
 	};
-	storeMetric(analyticsTable, cruMetric);
-	lastResourceUsage = resourceUsage;
-	lastAggregationMark = performance.now();
+}
 
-	// `system` is set as non-enumerable on the object returned by getDatabases() so most
-	// callers skip it; for analytics we want it included, so build a view where it's enumerable.
-	const databases = getDatabasesIncludingSystem();
+/**
+ * A store entry's key: its window's start, or just past the newest hdb_analytics row so that row stays below the
+ * cutover. A period worked after the switch from the table can end before that row, whose id was minted when an earlier
+ * period was worked; its entry then lands in a later period.
+ */
+function storeKey(start: number): number {
+	return lastTableRowTime < start ? start : nextDouble(lastTableRowTime);
+}
 
-	// database-size & table-size metrics
-	storeDBSizeMetrics(analyticsTable, databases);
+function addRows(sums: Map<string, { labels: Record<string, any>; state: SeriesState }>, rows: WindowRow[]) {
+	for (const { key, row, histogram, flags, weights } of rows) {
+		const state = stateFromRow(row, histogram, flags, weights);
+		const sum = sums.get(key);
+		if (sum) addWindow(sum.state, state);
+		else {
+			const labels: Record<string, any> = {};
+			for (const attribute of SERIES_ATTRIBUTES) if (row[attribute] !== undefined) labels[attribute] = row[attribute];
+			// copied: the first window's histogram may still be in an entry that is not appended yet
+			sums.set(key, { labels, state: addWindow(newState(), state) });
+		}
+	}
+}
 
-	// database storage volume metrics
-	await storeVolumeMetrics(analyticsTable, databases);
+function addToPeriod(period: GatheredPeriod, window: ReportedWindow, rows: WindowRow[]): void {
+	if (!period.reports) period.first = window.first;
+	period.reports += window.reports;
+	period.last = window.last;
+	period.windows++;
+	if (!period.listened) return;
+	if (period.windows === 1) {
+		period.single = rows;
+		return;
+	}
+	if (period.single) {
+		period.sums = new Map();
+		addRows(period.sums, period.single);
+		period.single = undefined;
+	}
+	addRows(period.sums, rows);
+}
 
-	// rocksdb engine stats (only for RocksDB-backed databases)
-	const rocksDBPeriod = lastRocksDBStatsTime ? now - lastRocksDBStatsTime : undefined;
-	storeRocksDBStatsMetrics(analyticsTable, databases, now, rocksDBPeriod);
-	pruneRocksDBStatsCache(databases);
-	lastRocksDBStatsTime = now;
+async function storeWindow(cycle: Cycle, window: ReportedWindow): Promise<void> {
+	if (!(await appendHistoryWindow(cycle))) waitingWindows.drop(window, WINDOW_NOT_STORED);
+}
 
-	// node storage metric (total HDB directory size), measured by the walk an earlier cycle started
-	storeNodeStorageMetric(analyticsTable);
+/** A window that is over: into its period, and with the store, its entry, unless it is the period's last. */
+async function takeWindow(window: ReportedWindow, periodMs: number): Promise<void> {
+	const period = gatheredPeriod(window.periodStart, periodMs, window.end - window.start);
+	let rows: WindowRow[];
+	try {
+		rows = window.aggregate.windowRows(window.aggregate.finish(), window.last);
+	} catch (error) {
+		// taken once: its rows are never stored twice
+		waitingWindows.drop(window, 'An analytics aggregation cycle failed');
+		throw error;
+	}
+	addToPeriod(period, window, rows);
+	if (!period.store) return;
+	const cycle: Cycle = { rows, min: storeKey(window.start) };
+	if (window.end < period.end) await storeWindow(cycle, window);
+	else {
+		// a clock that held still can close the period's last window more than once
+		if (period.lastEntry) await storeWindow(period.lastEntry, period.lastWindow);
+		period.lastEntry = cycle;
+		period.lastWindow = window;
+	}
+}
 
-	const cycle = historyCycle;
-	historyCycle = undefined;
-	if (cycle) await writeHistoryCycle(cycle);
+/**
+ * Works the period gathered if it ended by `boundary`, or, once the cycle has taken every window that was over when
+ * it started at `startedAt`, if a period's length had passed by then since a cycle met it; then, once, the newest
+ * period that ended by `boundary` with no window. Only a period ending at `now`'s boundary takes the main thread's own
+ * measurements.
+ */
+async function workPeriodsBefore(
+	boundary: number,
+	periodMs: number,
+	nowBoundary: number,
+	startedAt?: number
+): Promise<boolean> {
+	let worked = false;
+	if (gathering && (gathering.end <= boundary || startedAt - gathering.opened >= periodMs)) {
+		const period = gathering;
+		gathering = undefined;
+		// a period an elapsed close worked is rolled up at the boundary the clock passes next
+		workedThrough = Math.max(workedThrough, Math.min(period.end, nowBoundary));
+		if (period.end > nowBoundary) measuredThrough = period.end;
+		// ended by elapsed time: the clock holds still, and this is the period that ends now; its bucket is rolled up
+		// once the clock passes its end, as reports still arrive into it
+		await workPeriod(
+			period,
+			periodMs,
+			period.end === nowBoundary || period.end > boundary,
+			Math.min(period.end, nowBoundary)
+		);
+		worked = true;
+	}
+	if (boundary > workedThrough) {
+		workedThrough = boundary;
+		const length = historyKept() ? historyWindowMs(periodMs) : periodMs;
+		const collect = boundary === nowBoundary && boundary !== measuredThrough;
+		await workPeriod(emptyPeriod(boundary - periodMs, periodMs, length), periodMs, collect, boundary);
+		worked = true;
+	}
+	return worked;
+}
+
+/** A failure is counted and the cycle goes on with the windows it took; it then rejects with the first failure. */
+async function aggregation(periodMs: number): Promise<boolean> {
+	const startedAt = performance.now();
+	const now = getNextMonotonicTime();
+	const nowBoundary = Math.floor(now / periodMs) * periodMs;
+	const windows = waitingWindows.takeDue(now, periodMs, startedAt);
+	workedThrough ??= Math.min(windows[0]?.periodStart ?? Infinity, nowBoundary);
+	let worked = false;
+	let failure: unknown;
+	const attempt = async (step: () => Promise<unknown>) => {
+		try {
+			if ((await step()) === true) worked = true;
+		} catch (error) {
+			failure ??= error;
+		}
+	};
+	for (const window of windows) {
+		await attempt(() => workPeriodsBefore(window.periodStart, periodMs, nowBoundary));
+		await attempt(() => takeWindow(window, periodMs));
+	}
+	await attempt(() => workPeriodsBefore(nowBoundary, periodMs, nowBoundary, startedAt));
+	if (failure !== undefined) throw failure;
+	return worked;
+}
+
+/**
+ * Once per clock period: its rows to the table (or, with the store, only to the listeners), the aggregate listeners,
+ * the main thread's own measurements, and with the store, the period's last entry, the rollups and maintenance. A
+ * period worked once exit began (by the cycle in flight) stores what it has, and calls and measures nothing.
+ */
+async function workPeriod(period: GatheredPeriod, periodMs: number, collect: boolean, through: number): Promise<void> {
+	historyCycle = period.store
+		? (period.lastEntry ??= { rows: [], min: storeKey(period.end - period.length) })
+		: undefined;
+	try {
+		await periodRowsAndMeasurements(period, periodMs, collect && !analyticsExiting);
+	} finally {
+		const cycle = historyCycle;
+		historyCycle = undefined;
+		if (cycle && !(await writeHistoryPeriod(cycle, through)) && period.lastWindow)
+			waitingWindows.drop(period.lastWindow, WINDOW_NOT_STORED);
+	}
+}
+
+async function periodRowsAndMeasurements(period: GatheredPeriod, periodMs: number, collect: boolean): Promise<void> {
+	if (collect) activeMetrics?.beginCollection();
+	const analyticsTable = getAnalyticsTable();
+	const taskQueueLatency =
+		collect &&
+		(async () => {
+			const start = performance.now();
+			// measure how long it takes to enqueue and get a callback from a simple/fast task:
+			// The result is discarded — only the round trip is being measured — so a missing file is not a
+			// failure. It rejects whenever the probe races a rotation, which the write-path size guard
+			// makes a routine event rather than a once-a-minute one, and an unhandled rejection here takes
+			// the process down over a latency measurement.
+			await stat(getLogFilePath()).catch(() => {});
+			const delay = performance.now() - start;
+			if (delay > 5000) {
+				log.warn?.('Unusually high task queue latency on the main thread of ' + Math.round(delay) + 'ms');
+			}
+			return delay;
+		})();
+	// its only window's rows, copied where its store entry holds them too, or its windows added up into the rows the
+	// period's reports fold to
+	const rows: CycleRow[] = !period.single
+		? []
+		: period.store || period.length < periodMs
+			? period.single.map((cycleRow) => ({ ...cycleRow, row: { ...cycleRow.row, period: periodMs } }))
+			: period.single;
+	if (period.sums) {
+		for (const { labels, state } of period.sums.values()) {
+			const summed = periodRowState(state, periodMs);
+			rows.push({ row: stateToRow(summed, { ...labels }), histogram: summed.histogram });
+		}
+	}
+	// with the store, the report rows are already in its entries
+	try {
+		if (!period.store) for (const { row, histogram } of rows) storeMetric(analyticsTable, row, histogram);
+	} catch (error) {
+		waitingWindows.drop(period, 'An analytics aggregation cycle failed');
+		throw error;
+	}
+	const hasUpdates = period.reports > 0;
+	if (rows.length && analyticsAggregateListeners.length && !analyticsExiting) {
+		// each listener its own iterator over rows no later period reuses
+		const delivered = rows.map(({ row }) => row);
+		for (const listener of analyticsAggregateListeners) callListener(listener, 'aggregate', delivered.values());
+	}
+	// once a cycle, for the period that ends at its boundary: periods a stall left behind are worked without them, so the
+	// next measurement covers the whole time since the last
+	if (collect) {
+		const now = Date.now();
+		const { idle, active } = (globalThis as any).Bun
+			? { idle: 0, active: 0 }
+			: (performance as any).eventLoopUtilization();
+		// don't record boring entries
+		if (hasUpdates || active * 10 > idle) {
+			const latency = await taskQueueLatency;
+			if (analyticsExiting) return;
+			const value = {
+				metric: METRIC.MAIN_THREAD_UTILIZATION,
+				idle: idle - lastIdle,
+				active: active - lastActive,
+				taskQueueLatency: latency,
+				time: now,
+				...process.memoryUsage(),
+			};
+			storeCollectedMetric(analyticsTable, value);
+		}
+		lastIdle = idle;
+		lastActive = active;
+		if (analyticsExiting) return;
+
+		// resource-usage metrics
+		const resourceUsage = process.resourceUsage() as ResourceUsage;
+		resourceUsage.time = now;
+		// normalize to milliseconds
+		resourceUsage.userCPUTime = resourceUsage.userCPUTime / 1000;
+		resourceUsage.systemCPUTime = resourceUsage.systemCPUTime / 1000;
+		log.trace?.(`process.resourceUsage: ${JSON.stringify(resourceUsage)}`);
+		const currentResourceUsage = diffResourceUsage(lastResourceUsage, resourceUsage);
+		log.trace?.(`diffed resourceUsage: ${JSON.stringify(currentResourceUsage)}`);
+		currentResourceUsage.time = now;
+		currentResourceUsage.period = lastResourceUsage.time ? now - lastResourceUsage.time : periodMs;
+		currentResourceUsage.cpuUtilization = calculateCPUUtilization(currentResourceUsage, currentResourceUsage.period);
+		const cruMetric = {
+			metric: METRIC.RESOURCE_USAGE,
+			...currentResourceUsage,
+		};
+		storeCollectedMetric(analyticsTable, cruMetric);
+		lastResourceUsage = resourceUsage;
+
+		// `system` is set as non-enumerable on the object returned by getDatabases() so most
+		// callers skip it; for analytics we want it included, so build a view where it's enumerable.
+		const databases = getDatabasesIncludingSystem();
+
+		// database-size & table-size metrics
+		storeDBSizeMetrics(analyticsTable, databases);
+
+		// database storage volume metrics
+		await storeVolumeMetrics(analyticsTable, databases);
+		if (analyticsExiting) return;
+
+		// rocksdb engine stats (only for RocksDB-backed databases)
+		const rocksDBPeriod = lastRocksDBStatsTime ? now - lastRocksDBStatsTime : undefined;
+		storeRocksDBStatsMetrics(analyticsTable, databases, now, rocksDBPeriod);
+		// a sweep a throw cut short is not complete, so it hides no gauge it did not reach
+		activeMetrics?.endCollection();
+		pruneRocksDBStatsCache(databases);
+		lastRocksDBStatsTime = now;
+
+		// node storage metric (total HDB directory size), measured by the walk an earlier cycle started
+		storeNodeStorageMetric(analyticsTable);
+	}
 }
 let lastIdle = 0;
 let lastActive = 0;
@@ -1521,47 +1865,159 @@ function getAnalyticsTable() {
 	);
 }
 
-if (!parentPort) onMessageByType(ANALYTICS_REPORT_TYPE, recordAnalytics);
+const DESCRIBE_ANALYTICS_TYPE = 'analytics-describe';
+
+/**
+ * Declares a metric's label names, unit and description for `/metrics` and `describe_metric`. Throws a `TypeError` for
+ * an invalid declaration. The main thread decides, and logs a warning for a declaration it refuses: the metric was
+ * declared differently first, or `/metrics` already reported it.
+ */
+export function describeAnalytics(metric: string, declaration: AnalyticsDeclaration): void {
+	declareMetric(metric, declaration);
+}
+
+/**
+ * `describeAnalytics` for a metric Harper records in `shape`, whose unit-suffixed names are then reserved like core
+ * built-ins'.
+ */
+export function describeBuiltInAnalytics(
+	metric: string,
+	declaration: AnalyticsDeclaration,
+	shape: BuiltInShape = 'histogram'
+): void {
+	declareMetric(metric, declaration, shape);
+}
+
+// The test registeredOperations.ts's mainThreadReachable() makes, inlined: importing that module here changes when
+// config loads relative to analyticsEnabled.
+const spawnedByMain = Array.isArray(workerData?.mainThreadOperations);
+let unreachableLogged = false;
+function declareMetric(metric: string, declaration: AnalyticsDeclaration, builtIn?: BuiltInShape) {
+	const normalized = normalizeDeclaration(metric, declaration);
+	if (!parentPort) declareOnMain(metric, normalized, builtIn);
+	// on the port analytics reports use, so it reaches main before this thread's next report
+	else if (spawnedByMain)
+		parentPort.postMessage({ type: DESCRIBE_ANALYTICS_TYPE, metric, declaration: normalized.declaration, builtIn });
+	else if (!unreachableLogged) {
+		unreachableLogged = true;
+		log.debug?.(`Analytics declarations from thread ${threadId} do not reach /metrics: main did not start this thread`);
+	}
+}
+
+function declareOnMain(metric: string, declaration: MetricDeclaration, builtIn?: BuiltInShape) {
+	metricDeclarations.declare(metric, declaration, activeMetrics, builtIn);
+}
+
+if (!parentPort) {
+	onMessageByType(ANALYTICS_REPORT_TYPE, recordAnalytics);
+	onMessageByType(DESCRIBE_ANALYTICS_TYPE, ({ metric, declaration, builtIn }) => {
+		try {
+			declareOnMain(
+				metric,
+				normalizeDeclaration(metric, declaration),
+				builtIn === 'histogram' || builtIn === 'sum' ? builtIn : undefined
+			);
+		} catch (error) {
+			log.warn?.(`Analytics metric '${metric}' could not be declared:`, error);
+		}
+	});
+}
 let scheduledTasksRunning;
-let aggregationTimer: ReturnType<typeof setInterval> | undefined;
+let schedulerStopped = false;
+let aggregationTimer: ReturnType<typeof setTimeout> | undefined;
+let aggregateRetentionMs: number | undefined;
+// a tick runs this long after a window's end, so the clock reports arrive by has passed it
+const TICK_LAG = 25;
+
 function startScheduledTasks() {
 	scheduledTasksRunning = true;
-	nodeStorageInterval = envGet(CONFIG_PARAMS.ANALYTICS_STORAGEINTERVAL) ?? DEFAULT_STORAGE_INTERVAL;
-	const AGGREGATE_PERIOD = envGet(CONFIG_PARAMS.ANALYTICS_AGGREGATEPERIOD) * 1000;
-	cyclePeriod = AGGREGATE_PERIOD;
 	void clearStoredReports();
-	if (AGGREGATE_PERIOD > 0) {
-		const aggregateRetentionMs = envGet(CONFIG_PARAMS.ANALYTICS_AGGREGATERETENTIONMS) ?? AGGREGATE_EXPIRATION;
-		aggregationTimer = setInterval(
-			async () => {
-				try {
-					await runAggregationCycle(analyticsDelay, AGGREGATE_PERIOD);
-				} catch (error) {
-					log.warn?.('Analytics aggregation failed', error);
-					return;
-				}
-				// 0 means "keep forever" — skip aggregate cleanup, matching storageInterval: 0 convention
-				if (aggregateRetentionMs && !analyticsExiting) {
-					await cleanupTable('aggregate', () => cleanupExpiredAnalytics(getAnalyticsTable(), aggregateRetentionMs));
-				}
-			},
-			Math.max(0, Math.min(AGGREGATE_PERIOD / 2, MAX_SET_TIMEOUT_MS))
-		).unref();
+	if (configureAggregation()) scheduleAggregation();
+}
+
+/** The aggregation period, and what its windows need before the first is kept. Whether there is a period. */
+function configureAggregation(): boolean {
+	nodeStorageInterval = envGet(CONFIG_PARAMS.ANALYTICS_STORAGEINTERVAL) ?? DEFAULT_STORAGE_INTERVAL;
+	cyclePeriod = envGet(CONFIG_PARAMS.ANALYTICS_AGGREGATEPERIOD) * 1000;
+	if (!(cyclePeriod > 0)) return false;
+	aggregateRetentionMs = envGet(CONFIG_PARAMS.ANALYTICS_AGGREGATERETENTIONMS) ?? AGGREGATE_EXPIRATION;
+	// the store's first entry after a switch is keyed past the rows an earlier process wrote too
+	try {
+		const newest = newestLocalRowTime(getAnalyticsTable().primaryStore, getHostNodeId(server.hostname));
+		if (newest > lastTableRowTime) lastTableRowTime = newest;
+	} catch (error) {
+		log.warn?.('Unable to read the newest analytics row', error);
+	}
+	return true;
+}
+
+/** The next cycle, just after the next end of the window now open, or of the windows the next period would have. */
+function scheduleAggregation(): void {
+	if (analyticsExiting || schedulerStopped || !(cyclePeriod > 0)) return;
+	const now = getNextMonotonicTime();
+	const length = waitingWindows.openLength ?? (historyKept() ? historyWindowMs(cyclePeriod) : cyclePeriod);
+	// at least a few ticks' lag: a clock that holds still just before a boundary would otherwise re-run it at once
+	const delay = Math.max((Math.floor(now / length) + 1) * length - now + TICK_LAG, Math.min(4 * TICK_LAG, length / 2));
+	aggregationTimer = setTimeout(tickAggregation, Math.min(delay, MAX_SET_TIMEOUT_MS)).unref();
+}
+
+async function tickAggregation(): Promise<void> {
+	aggregationTimer = undefined;
+	try {
+		const worked = await runAggregationCycle(analyticsDelay, cyclePeriod);
+		// 0 means "keep forever" — skip aggregate cleanup, matching storageInterval: 0 convention. Not awaited: its first
+		// pass compacts, which must not hold back the next window's entry
+		if (worked && aggregateRetentionMs && !analyticsExiting)
+			void cleanupTable('aggregate', () => cleanupExpiredAnalytics(getAnalyticsTable(), aggregateRetentionMs));
+	} catch (error) {
+		log.warn?.('Analytics aggregation failed', error);
+	} finally {
+		scheduleAggregation();
 	}
 }
 
 /**
- * Stops the scheduled cycles for the rest of the process, so a test drives every cycle itself: a tick takes the period
+ * Stops the scheduled cycles for the rest of the process, so a test drives every cycle itself: a tick takes the windows
  * a test is building, and sets the period length to the configured one.
  */
 export function stopScheduledAggregationForTests(): void {
-	clearInterval(aggregationTimer);
+	schedulerStopped = true;
+	clearTimeout(aggregationTimer);
 	aggregationTimer = undefined;
+}
+
+/**
+ * Forgets the newest hdb_analytics row and the window length chosen for the last report's period, as a new process on
+ * an empty table: a test's new store keys its entries by their windows, and reports it seeds into a past period open
+ * windows of the length the store now gives.
+ */
+export function forgetAggregationForTests(): void {
+	lastTableRowTime = -Infinity;
+	windowPlan = undefined;
 }
 
 let totalBytesProcessed = 0;
 const lastUtilizations = new Map();
 const LOG_ANALYTICS = false; // TODO: Make this a config option if we really want this
+let activeMetrics: Metrics | undefined;
+
+export function metricsArmedForTests() {
+	return activeMetrics !== undefined;
+}
+
+export function clearFullTextMetrics() {
+	activeMetrics?.clearFullText();
+}
+
+export function scrapeMetrics(format: MetricsFormat, knownOperation: (name: string) => boolean) {
+	if (!activeMetrics) {
+		activeMetrics = new Metrics(knownOperation, metricDeclarations);
+		onThreadExit((id: number) => activeMetrics.removeThread(id));
+		onAnalyticsReport((threadId, rows, exited) => activeMetrics.report(threadId, rows, exited));
+	}
+	return activeMetrics.scrape(format);
+}
+
 function recordAnalytics(message, worker?) {
 	// Skip writes in read-only mode
 	if (isReadOnlyMode()) return;
@@ -1598,11 +2054,14 @@ export function addAnalyticsReport(
 	report: { threadId?: number; metrics?: Metric[]; time?: number; period?: number },
 	time = getNextMonotonicTime()
 ) {
-	// The exit flush's report is handed on below and kept for no cycle: none will run.
-	if (!scheduledTasksRunning && !analyticsExiting) startScheduledTasks();
+	// A report once exit began is kept for the exit drain, not for a cycle: none runs.
+	if (!scheduledTasksRunning) {
+		if (!analyticsExiting) startScheduledTasks();
+		else if (cyclePeriod === undefined) configureAggregation();
+	}
 	try {
 		// With aggregation off no cycle would ever take a period, so nothing is kept for one.
-		if (cyclePeriod > 0) waitingPeriods.add(report, time, cyclePeriod);
+		if (cyclePeriod > 0) waitingWindows.add(report, time, windowLength(time, cyclePeriod), cyclePeriod);
 	} catch (error) {
 		log.warn?.('Unable to aggregate an analytics report', error);
 	}
@@ -1753,3 +2212,4 @@ function rebalance({ counts, values, totalCount }, resetCounts: boolean) {
 */
 
 server.recordAnalytics = recordAction;
+server.describeAnalytics = describeAnalytics;

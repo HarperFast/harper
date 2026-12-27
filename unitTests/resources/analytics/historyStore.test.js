@@ -145,7 +145,8 @@ describe('analytics history store', function () {
 		assert.deepStrictEqual(
 			tiers.map(({ name, period, retention }) => [name, period, retention]),
 			[
-				['tier-1', 0, 12 * 3600000],
+				['finest-5000', 5000, 3600000],
+				['tier-1-60000', 60000, 12 * 3600000],
 				['tier-2-300000', 300000, 7 * 86400000],
 				['tier-3-1800000', 1800000, 365 * 86400000],
 			]
@@ -192,10 +193,10 @@ describe('analytics history store', function () {
 		let store = openStore(tiersFrom(undefined));
 		await store.writeCycle(cycle(Date.now(), [{ metric: 'm', count: 1 }]));
 		const series = [{ labels: { metric: 'm' }, state: stateFromRow({ metric: 'm', count: 1 }) }];
-		for (const key of [bucket, bucket + HOUR]) await store.writeFolded(2, key, new Map([['m', series]]));
-		const keys = () => [1, 2].map((tier) => entriesOf(store, tier, 'm').map((entry) => entry.key));
+		for (const key of [bucket, bucket + HOUR]) await store.writeFolded(3, key, new Map([['m', series]]));
+		const keys = () => [2, 3].map((tier) => entriesOf(store, tier, 'm').map((entry) => entry.key));
 		assert.deepStrictEqual(keys(), [[], [bucket, bucket + HOUR]]);
-		const segment = path.join(directory, 'transaction_logs', store.tiers[2].name, '1.txnlog');
+		const segment = path.join(directory, 'transaction_logs', store.tiers[3].name, '1.txnlog');
 		await closeStore(store);
 		// retention goes by the age of the file: past tier 2's 30 days, inside tier 3's 365
 		fs.utimesSync(segment, hundredDaysAgo / 1000, hundredDaysAgo / 1000);
@@ -207,6 +208,35 @@ describe('analytics history store', function () {
 
 		store = openStore(tiersFrom(undefined));
 		assert.deepStrictEqual(keys(), [[], [bucket, bucket + HOUR]]);
+	});
+
+	it('puts a finest tier under tier 1 when its window divides the aggregation period, and none when it does not', () => {
+		const layout = (options) =>
+			tiersFrom(undefined, options).map(({ name, period, retention }) => [name, period, retention]);
+		assert.deepStrictEqual(layout({ periodMs: 60000, finestMs: 5000 }).slice(0, 2), [
+			['finest-5000', 5000, 3600000],
+			['tier-1-60000', 60000, 48 * 3600000],
+		]);
+		assert.strictEqual(tiersFrom(undefined).find((tier) => tier.finest).period, 5000, 'the default');
+		// no finer window: tier 1 is tier 0
+		assert.deepStrictEqual(layout({ periodMs: 7000, finestMs: 7000 })[0], ['tier-1-7000', 7000, 48 * 3600000]);
+		// a finest tier keeps at least two aggregation periods
+		assert.deepStrictEqual(layout({ periodMs: 3600000, finestMs: 5000 })[0], ['finest-5000', 5000, 2 * 3600000]);
+		assert.deepStrictEqual(layout({ periodMs: 60000, finestMs: 1000, finestRetention: '30m' })[0], [
+			'finest-1000',
+			1000,
+			30 * 60000,
+		]);
+		// named by place and period: another aggregation period or window starts its tier empty, and a period that moves
+		// to another place gets a log of its own, never one another tier kept by its own retention
+		assert.deepStrictEqual(
+			layout({ periodMs: 30000, finestMs: 10000 }).map(([name]) => name),
+			['finest-10000', 'tier-1-30000', 'tier-2-600000', 'tier-3-3600000']
+		);
+		assert.deepStrictEqual(
+			tiersFrom([{}, { period: 3600 }, { period: 86400 }]).map(({ name }) => name),
+			['finest-5000', 'tier-1-60000', 'tier-2-3600000', 'tier-3-86400000']
+		);
 	});
 
 	it('purges a tier past its retention by age, whatever its rollup did, although its commits write nothing to the store', async function () {
@@ -608,6 +638,42 @@ describe('analytics history store', function () {
 		store.stopping = false;
 		assert.strictEqual(await store.rollup(0), 1);
 		assert.deepStrictEqual(foldedRows(store, 1, 'm'), [[8000, 2]]);
+	});
+
+	it('appends no bucket once a shutdown has begun, though its fold was complete', async () => {
+		const store = openStore();
+		await writeCycles(store, 9000);
+		const { newestKey } = store;
+		let asked = 0;
+		// the second look at the newest bucket is the append's
+		store.newestKey = function (tier) {
+			if (tier === 1 && ++asked === 2) this.stopping = true;
+			return newestKey.call(this, tier);
+		};
+		assert.strictEqual(await store.rollup(0), 0);
+		delete store.newestKey;
+		assert.strictEqual(asked, 2);
+		assert.strictEqual(store.newestKey(1), undefined);
+		store.stopping = false;
+		await store.rollup(0);
+		assert.deepStrictEqual(foldedRows(store, 1, 'm'), [[8000, 2]]);
+	});
+
+	it('leaves a row its histogram when another row of the cycle has the same labels', async () => {
+		const store = openStore();
+		const row = { metric: 'm', path: 'p', count: 2 };
+		const histogram = histogramOf([1, 2]);
+		const before = shapeOf(histogram);
+		await store.writeCycle({
+			min: 10000,
+			rows: [
+				{ row, histogram },
+				{ row: { ...row, count: 1 }, histogram: histogramOf([3]) },
+			],
+		});
+		assert.deepStrictEqual(shapeOf(histogram), before);
+		const [entry] = entriesOf(store, 0, 'm');
+		assert.deepStrictEqual(shapeOf(entry.blocks.get('m').states[0].histogram), shapeOf(histogramOf([1, 2, 3])));
 	});
 
 	it('keeps the coarser tiers readable when it opens with nothing left in tier 1', async () => {
