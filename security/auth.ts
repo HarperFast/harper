@@ -277,14 +277,15 @@ export async function authentication(request, nextHandler) {
 						stored = await sessions.get(id);
 						principalRow = await principalRead;
 					} else stored = await sessions.get(id);
-					// a browser sends two of them, the older first, once a sign-in under changed `authentication.cookie.domains`
-					// has set the second and ended the session of the first, which a late update can store again without a user
-					const signedIn = stored?.user || principalRow || principalFault;
-					if (signedIn || (stored && !session)) {
+					// A browser sends two of them, the older first, once a sign-in under changed `authentication.cookie.domains`
+					// has set the second and ended the session of the first. A late update can store that one again, with no
+					// `user`. A session that was signed out has `user: null`, and counts: the sign-out holds.
+					const counts = stored?.user !== undefined || principalRow || principalFault;
+					if (counts || (stored && !session)) {
 						session = stored;
 						sessionId = id;
 					}
-					if (signedIn) break;
+					if (counts) break;
 					sessionId ??= id;
 				}
 			}
@@ -881,7 +882,9 @@ async function storeSession(this: SessionState, updatedSession, values, { setsUs
 	const sessions = getSessionTable();
 	let timestamp: number | undefined;
 	if (checksUser) {
-		const stored = await sessions.get(id, {});
+		const read: { lastModified?: number } = {};
+		const startedAt = Date.now(); // not after the read: a pause there could make this update newer than a sign-out
+		const stored = await sessions.get(id, read);
 		if (stored?.user !== sessionUser) {
 			// another request has signed that user out, so no copy of the session from before signs them in, now or later
 			delete values.user;
@@ -889,8 +892,7 @@ async function storeSession(this: SessionState, updatedSession, values, { setsUs
 		} else if (values.user) {
 			// Dated just after the row it goes by: a sign-out stored since then is newer, so that storage drops this update.
 			// The thousandth of the time since that row lets the later of two overlapping updates win.
-			const storedAt = stored.getUpdatedTime();
-			timestamp = storedAt + Math.max(Date.now() - storedAt, 1) / 1000;
+			timestamp = read.lastModified + Math.max(startedAt - read.lastModified, 1) / 1000;
 		}
 	}
 	if (pendingPrincipal || endingSession || signsOut) {
