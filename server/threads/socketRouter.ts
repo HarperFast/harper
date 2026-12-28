@@ -137,6 +137,8 @@ export async function startHTTPThreads(threadCount = 2, dynamicThreads?: boolean
 			}
 			await loadRootComponents();
 			if (isProcessShuttingDown()) return [];
+			const { finishLockdown } = await import('../../security/jsLoader.ts');
+			await finishLockdown();
 			const { listenOnPorts } = await import('./threadServer.ts');
 			if (isProcessShuttingDown()) return [];
 			await listenOnPorts();

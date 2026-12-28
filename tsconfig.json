@@ -55,7 +55,7 @@
 
 		// Enforce erasable syntax only so we can use Node.js type-stripping
 		"erasableSyntaxOnly": true,
-		// Required: third-party type declarations (mathjs, msgpackr) have incompatible type errors
+		// Required: third-party type declarations (msgpackr) have incompatible type errors
 		"skipLibCheck": true
 	}
 }

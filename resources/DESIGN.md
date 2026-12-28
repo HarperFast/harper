@@ -25,7 +25,7 @@ Declarations compile to `fullTextIndexes`, never `attributes` (no stored value).
 - LMDB merges keep the older version (`noAuditOutOfOrderPatch.test.js`). Duplicates use committed identity; only minted keys mark a retry's own staging (`readsOwnStaging`, `replicatedRetryDuplicate.test.js`).
 - RocksDB's watermark stalls at uncommitted entries, so ref walks pass `followingCommittedRef`. Gap: history walks follow one chain, plus late messages (#3977).
 - Merged single-key reads use `onlyStartKey` to stop each origin at its first different key: a lower key later in one log can hide another origin's match (`historyReader.test.js`, `outOfOrderFullPut.test.js`).
-- A replicated publish is skipped only on its logged entry (`isMessageLogged`), at or below the record's version, with abort markers on; in history older than the process only a record vouches for it (`replicatedPublishRedelivery.test.js`).
+- A replicated publish is skipped only on its logged entry (`isMessageLogged`), with abort markers on: a record at or above it vouches; otherwise only an entry past the process's earliest open counts (`replicatedPublishRedelivery.test.js`).
 - **A record's version never moves back**: older messages keep it; only audited RocksDB tables reference them for history. Unaudited late publishes keep existing locators and receipts, without late-message replay (`isLateEntry`, `latePublishVersionRegression.test.js`).
 - `FULL_WRITE_HEAD`: the head replaced the record and is unchanged since; any other write clears it (`fullWriteHead.test.js`).
 - `NULL_RECORD`: the stored record is null, in the metadata word for fixed-offset readers (a compaction filter). Only the encode hook sets or clears it and decode hides it; it does not mean removable, and older rows lack it (`nullRecordFlag.test.js`).
@@ -47,7 +47,6 @@ Each element gets its own target (`elementTargetFactory`) without `checkPermissi
 - The slot map is never rebuilt from config; map writes serialize on `acquireResidencyMapFence`. `installResidencyMap` imports lazily: an eager import reorders boot.
 - `captureResidencyOwners` pins owners for a commit and its retries; replicas never own.
 - Quarantines clear only on restart; live holds are retryable (`DatabaseShardingHeldError`) and replay bypasses them.
-- `blobReferenceGeneration` fences replica blob reclaim and is never cleared; unverifiable files go to orphan cleanup (`declarativeResidency.test.js`).
 
 ## Full PUT resequencing
 
@@ -135,6 +134,7 @@ Closing the owning handle releases the fill's lock (`releaseRecordLock` ignores 
 - Skips clean up after commit, never inline: a retry can make the skipped write win. Abort spares files a durable log or audit entry owns (`blobsAuditReferenced`).
 - A deleted file tombstones its `Blob`, so `saveBlob` throws (#2062). `cleanupOrphans` scans every retained audit value: history owns its files.
 - `evict()` unlinks only from its own commit (`evictionBlobs.test.js`); an unavailable source blob never aborts a replicated apply (`blob.test.js`).
+- Only an encode of the same file cancels its reclaim, replica captures too: `watchBlobFile` publishes count, then cell (`blobReclamationCrossWorker.test.js`).
 
 ## Blob compression: policy at `saveBlob`, completeness from the writer lock
 

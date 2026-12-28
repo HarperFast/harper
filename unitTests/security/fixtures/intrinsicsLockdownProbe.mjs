@@ -128,6 +128,14 @@ if (workerData.refusingGlobals) {
 	globalThis.Function = new Proxy(function RefusingFunction() {}, refusing);
 	globalThis.WeakRef = new Proxy(class RefusingWeakRef {}, refusing);
 }
+if (workerData.throwingDateNow)
+	Object.defineProperty(Date, 'now', {
+		configurable: true,
+		get() {
+			throw new RangeError('component getter');
+		},
+	});
+if (workerData.frozenMap) Object.freeze(Map.prototype);
 let markLoaded;
 const whenLoaded = new Promise((resolve) => (markLoaded = resolve));
 const locking = lockDownIntrinsics(workerData.mode, whenLoaded);
@@ -137,4 +145,9 @@ const lockOutcome = await Promise.resolve(locking).then(
 	() => 'locked',
 	(error) => error?.name ?? String(error)
 );
-parentPort.postMessage({ duringLoad, afterLoad: probe('after'), lockOutcome });
+parentPort.postMessage({
+	duringLoad,
+	afterLoad: probe('after'),
+	lockOutcome,
+	replacementPrototypeFrozen: Object.isFrozen(WeakRef.prototype),
+});

@@ -1088,7 +1088,7 @@ export function recordUpdater(
 	store,
 	tableId,
 	auditStore,
-	retainAuditBlobs?: (id: any, entry: any, retained?: Set<string>, transaction?: any) => Set<string> | undefined
+	retainAuditBlobs?: (id: any, entry: any, retained?: Set<string>, transaction?: any) => Set<string> | null | undefined
 ) {
 	return function (
 		id,
