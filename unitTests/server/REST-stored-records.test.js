@@ -680,6 +680,23 @@ describe('REST reads of tables with a source', () => {
 			assert.strictEqual(response.headers.get('x-built'), 'yes', url);
 			assert.ok(response.headers.get('Vary'), url);
 			assert.deepStrictEqual([...built], [['x-built', 'yes']], url);
+			const cbor = decode(await bytesOf(await request('GET', url, { accept: 'application/cbor' })));
+			assert.ok(!cbor.headers.has('Vary'), url);
+		}
+	});
+
+	it('does not take response fields from a stored __proto__ attribute', async () => {
+		const Cache = makeTable('CacheOfProto', [{ name: 'headers', type: 'Any' }]);
+		const stored =
+			'{"headers":{"x-source":"yes"},"name":"kept","__proto__":{"status":418,"data":{"from":"prototype"}}}';
+		Cache.sourcedFrom({ get: () => JSON.parse(stored) });
+		const request = serve({ Cache });
+		for (const query of ['', '', '?select(id,name,headers,__proto__)']) {
+			const response = await request('GET', `/Cache/one${query}`);
+			assert.strictEqual(response.status, 200, query);
+			assert.strictEqual(response.headers.get('x-source'), 'yes', query);
+			assert.strictEqual((await jsonOf(response)).name, 'kept', query);
+			await committed(Cache, 'one');
 		}
 	});
 

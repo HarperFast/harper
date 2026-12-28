@@ -112,20 +112,17 @@ function finalizeResponse(
 		// durability gate widened in #1641) and encodes the corrupted object. Copy so response
 		// mutations never reach the stored record. Preserving the prototype keeps computed-attribute
 		// getters resolving (entryMap-backed methods like getUpdatedTime() return undefined on the
-		// copy, but nothing on this path reads them); it also means a stored field that shadows a
-		// same-named computed attribute would hit the prototype's setter here rather than becoming an
-		// own property — a schema shape that shouldn't exist. See HarperFast/harper#1702. A record from another
-		// node has no entry, only the mark, and can still be waiting to be stored as a replica.
-		responseData = Object.assign(Object.create(Object.getPrototypeOf(responseData)), responseData);
+		// copy, but nothing on this path reads them). See HarperFast/harper#1702. A record from another
+		// node has no entry, only the mark, and can still be waiting to be stored as a replica. The literal defines
+		// the fields, so a stored `__proto__` attribute does not become the prototype.
+		responseData = { __proto__: Object.getPrototypeOf(responseData), ...responseData };
 	}
 	// a Map or Headers is merged into in place, so the one a row or a frozen object still holds is replaced first;
 	// defined, as an attribute's accessor can refuse the assignment
 	if (keepsHeaders && typeof responseData.headers?.set === 'function' && responseData.headers[Symbol.iterator])
-		Object.defineProperty(responseData, 'headers', {
+		Reflect.defineProperty(responseData, 'headers', {
 			value: mergeHeaders(new Headers(), responseData.headers),
 			writable: true,
-			enumerable: true,
-			configurable: true,
 		});
 	// merge headers from response
 	const responseHeaders = mergeHeaders(responseData.headers, headers);
