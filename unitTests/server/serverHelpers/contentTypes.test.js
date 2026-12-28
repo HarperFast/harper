@@ -1295,6 +1295,7 @@ describe('contentTypes – request decoding', function () {
 		['malformed JSON', 'application/json', Buffer.from('{"a":'), 'SyntaxError'],
 		['malformed JSON with a long integer', 'application/json', Buffer.from('{"a":1234567890123456,'), 'SyntaxError'],
 		['text in an unsupported charset', 'text/xml; charset=windows-1252', Buffer.from('<a/>'), 'TypeError'],
+		['an empty text in an unsupported charset', 'text/xml; charset=windows-1252', Buffer.alloc(0), 'TypeError'],
 	]) {
 		it(`gives ${name} in a body the status 400 and keeps the error class`, async function () {
 			await assert.rejects(readBody(contentType, body), (error) => {
@@ -1307,17 +1308,8 @@ describe('contentTypes – request decoding', function () {
 
 	for (const charset of ['UTF-8', '"utf-8"', '"UTF-8"']) {
 		it(`decodes text with charset=${charset} as a charset it knows`, async function () {
-			const contentType = `text/xml; charset=${charset}`;
-			assert.deepStrictEqual(await readBody(contentType, Buffer.from('é')), { contentType: 'text/xml', data: 'é' });
-			// an unknown charset's decoder gives an error the status 400; a known one's leaves it alone
-			const failure = new Error('from toString');
-			const failing = {
-				toString() {
-					throw failure;
-				},
-			};
-			assert.throws(() => getDeserializer(contentType)(failing), failure);
-			assert.strictEqual(failure.statusCode, undefined);
+			const body = await readBody(`text/xml; charset=${charset}`, Buffer.from('é'));
+			assert.deepStrictEqual(body, { contentType: 'text/xml', data: 'é' });
 		});
 	}
 

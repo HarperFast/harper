@@ -896,7 +896,7 @@ const BUFFER_ENCODINGS = [
 	'hex',
 ];
 function isBufferEncoding(value: string): value is NodeJS.BufferEncoding {
-	return BUFFER_ENCODINGS.includes(value.toLowerCase());
+	return BUFFER_ENCODINGS.includes(value) || BUFFER_ENCODINGS.includes(value.toLowerCase());
 }
 
 /**
@@ -981,18 +981,14 @@ function deserializerUnknownType(contentType: ContentType): Deserialize {
 
 	if (contentType.type.startsWith('text/')) {
 		// convert the data to a string since it is text (using the provided charset if specified)
-		const declaredCharset = contentType.parameters?.charset;
-		const charset = declaredCharset ? declaredCharset.replace(/^"(.*)"$/, '$1') : 'utf-8';
-		const deserializeText: Deserialize = (data) => ({
-			contentType: contentType.type,
-			// @ts-expect-error We are okay with passing whatever the user has specified as the encoding to the `toString` method
-			data: data.toString(charset),
-		});
-		if (declaredCharset && !isBufferEncoding(charset)) {
-			logger.info?.(`Unknown Buffer encoding ${charset} in content-type. Proceeding anyways.`);
-			return refusingWith400(deserializeText);
+		let charset = contentType.parameters?.charset || 'utf-8';
+		if (charset[0] === '"') charset = charset.replace(/^"(.*)"$/, '$1');
+		if (!isBufferEncoding(charset)) {
+			return () => {
+				throw new ClientError(new TypeError(`Unknown encoding: ${charset}`), 400);
+			};
 		}
-		return deserializeText;
+		return (data) => ({ contentType: contentType.type, data: data.toString(charset as NodeJS.BufferEncoding) });
 	} else if (contentType.type === 'application/octet-stream') {
 		// use this type as a way of directly transferring binary data (since that is what it means)
 		return (data) => data;
