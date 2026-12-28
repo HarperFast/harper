@@ -123,7 +123,7 @@ describe('wholeTransactions subscriptions', () => {
 	});
 
 	describe('on RocksDB', () => {
-		beforeEach(function () {
+		before(function () {
 			if (!freshTable().auditStore.reusableIterable) this.skip();
 		});
 
