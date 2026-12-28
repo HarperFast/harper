@@ -1294,7 +1294,6 @@ replicationConfirmation(
 const confirmationWatchersByNode = new Map<string, { remove: () => void }>();
 function trackConfirmations() {
 	if (commitsAwaitingReplication) return;
-	commitsAwaitingReplication = new Map();
 	subscribeToNodeUpdates((nodeRecord, nodeId) => {
 		// keyed 'replication-confirmation' so it runs concurrently with the subscription-manager
 		// watcher and supersedes only a prior confirmation watcher on re-invocation (harper-pro#460).
@@ -1313,6 +1312,8 @@ function trackConfirmations() {
 		}
 		watchConfirmationsFrom(nodeNameAtUpdate);
 	}, 'replication-confirmation');
+	// last, so a first scan that throws is tried again
+	commitsAwaitingReplication = new Map();
 }
 
 function watchConfirmationsFrom(nodeName: string) {

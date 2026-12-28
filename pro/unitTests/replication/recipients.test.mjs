@@ -7,6 +7,7 @@ import { getThisNodeName } from '#src/server/nodeName';
 import { getHDBNodeTable, getNodeURL } from '#src/pro/replication/knownNodes';
 import {
 	getDrainPeers,
+	getRecoveryPeers,
 	getReplicationRecipients,
 	mergePeers,
 	routeAuthorizesSend,
@@ -84,6 +85,15 @@ describe('sendsDatabaseTo', () => {
 			);
 			assert.strictEqual(sends({ row: { replicates: { receivesFrom: [{ source: 'another-peer' }] } } }), false);
 		});
+	});
+
+	it("leaves a peer that receives from any source to this node's own row", () => {
+		for (const replicates of [{ receives: true }, { receivesFrom: [{}] }, { receivesFrom: [{ database: DB }] }]) {
+			assert.strictEqual(sends({ row: { replicates } }, { sendsTo: [{ target: 'another-peer' }] }), false);
+			assert.strictEqual(sends({ row: { replicates } }, { sendsTo: [{ target: 'peer' }] }), true);
+		}
+		const row = { replicates: { receivesFrom: [{ source: SELF }] } };
+		assert.strictEqual(sends({ row }, { sendsTo: [{ target: 'another-peer' }] }), true);
 	});
 
 	describe("with no direction on either side, this node's own row decides", () => {
@@ -179,6 +189,16 @@ describe('getReplicationRecipients', () => {
 		configure(settings);
 		return getReplicationRecipients(database).map((peer) => peer.name);
 	};
+	const withStoredRow = (name, row, check) => {
+		const { primaryStore } = getHDBNodeTable();
+		const getSync = primaryStore.getSync;
+		primaryStore.getSync = (key, ...rest) => (key === name ? row : getSync.call(primaryStore, key, ...rest));
+		try {
+			check();
+		} finally {
+			primaryStore.getSync = getSync;
+		}
+	};
 	const nodes = [
 		{ name: 'recipient-one', replicates: true, shard: 1 },
 		{ name: 'recipient-two', replicates: true, shard: 2 },
@@ -224,6 +244,27 @@ describe('getReplicationRecipients', () => {
 		assert.deepStrictEqual(getDrainPeers(database).notReceiving, ['10.1.2.3']);
 	});
 
+	it('expects writes back only from a routed peer this node subscribes to', () => {
+		const database = 'recipients-recovery';
+		const { auditStore } = table({
+			database,
+			table: 'Records',
+			audit: true,
+			attributes: [{ name: 'id', isPrimaryKey: true }],
+		});
+		getIdOfRemoteNode('recipient-routed', auditStore);
+		const self = getThisNodeName();
+		const peers = (replicates) => {
+			configure({ databases: '*', routes: [{ hostname: 'recipient-routed', replicates }], nodes: [nodes[0]] });
+			let recovery;
+			withStoredRow(self, { name: self, replicates: true }, () => (recovery = getRecoveryPeers(database)));
+			return recovery;
+		};
+		assert.deepStrictEqual(peers(undefined), ['recipient-one', 'recipient-routed']);
+		assert.deepStrictEqual(peers({ sends: true, receives: true }), ['recipient-one', 'recipient-routed']);
+		assert.deepStrictEqual(peers({ sends: true, receives: false }), ['recipient-one']);
+	});
+
 	it('does not count a route-only peer whose route withholds a table, but lets a removal ask it', () => {
 		const database = 'recipients-withheld';
 		const { auditStore } = table({
@@ -242,17 +283,6 @@ describe('getReplicationRecipients', () => {
 		assert.deepStrictEqual(recipients(route({ database, excludeTables: ['Raw'] }), database), []);
 		assert.deepStrictEqual(getDrainPeers(database), { peers: ['recipient-partial'], notReceiving: [] });
 	});
-
-	const withStoredRow = (name, row, check) => {
-		const { primaryStore } = getHDBNodeTable();
-		const getSync = primaryStore.getSync;
-		primaryStore.getSync = (key, ...rest) => (key === name ? row : getSync.call(primaryStore, key, ...rest));
-		try {
-			check();
-		} finally {
-			primaryStore.getSync = getSync;
-		}
-	};
 
 	it("lets a removal ask a peer that this node's own row does not name", () => {
 		const name = getThisNodeName();

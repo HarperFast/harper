@@ -62,7 +62,7 @@ import {
 } from './knownNodes.ts';
 import { resetReplicationSharedStatus } from './sharedStatusSlots.ts';
 import { isExplicitDatabaseSubscription, isReplicatedDatabase } from './replicatedDatabases.ts';
-import { getReplicationRecipients, routeOnlyPeer } from './recipients.ts';
+import { getRecoveryPeers, routeOnlyPeer } from './recipients.ts';
 import { ownPrivateUrls, samePrivateUrls } from './privatePaths.ts';
 import {
 	RECEIVING_STATUS_POSITION,
@@ -1739,7 +1739,7 @@ export async function startOnMainThread(options) {
 				selfCatchupOfDatabase.set(dbName, lastTimeInAuditStore(table.auditStore) as number);
 				try {
 					const synced = openOwnOriginRecoveryEpoch(dbName, table.auditStore, table.dbisDB, continuity, () =>
-						getReplicationRecipients(dbName).map((peer) => peer.name)
+						getRecoveryPeers(dbName)
 					);
 					if (synced) epochSyncs.push({ database: dbName, synced });
 				} catch (error) {

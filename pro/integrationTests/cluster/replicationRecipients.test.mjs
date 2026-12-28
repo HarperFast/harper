@@ -8,6 +8,7 @@ import {
 	postOperation,
 	sendOperation,
 	stopAndTeardownNodes,
+	stopNodeProcess,
 	waitForCondition,
 } from './clusterShared.mjs';
 
@@ -36,8 +37,12 @@ async function startPair(started, databases, { directions = [], shards = [] } = 
 			const context = { name: 'replication recipients', harper: { hostname } };
 			started.push(context);
 			const replicates = directions[i];
-			await startHarper(context, {
-				env: { HARPER_NO_FLUSH_ON_EXIT: true, HARPER_TEST_ORIGIN_FLOOR_INTERVAL_MS: '500' },
+			context.options = {
+				env: {
+					HARPER_NO_FLUSH_ON_EXIT: true,
+					HARPER_TEST_ORIGIN_FLOOR_INTERVAL_MS: '500',
+					HARPER_TEST_BOOT_ID: 'recipients-boot-1',
+				},
 				config: {
 					analytics: { aggregatePeriod: -1 },
 					logging: { colors: false, stdStreams: false, console: true },
@@ -51,7 +56,8 @@ async function startPair(started, databases, { directions = [], shards = [] } = 
 						routes: [{ hostname: hostnames[1 - i], port: 9933, ...(replicates && { replicates }) }],
 					},
 				},
-			});
+			};
+			await startHarper(context, context.options);
 			return context.harper;
 		})
 	);
@@ -267,10 +273,28 @@ suite('replication recipients: a peer known only through a static route', { time
 			});
 			assert.strictEqual(removal.status, 504, JSON.stringify(removal.body));
 			assert.ok(removal.body.error.includes(core.hostname), removal.body.error);
-			assert.doesNotMatch(removal.body.error, /could not be asked/);
 			await sendOperation(edge, { operation: 'remove_node', hostname: edge.hostname, cancel: true });
+			assert.match(removal.body.error, /partial history|does not carry every table/);
 			const accepted = await write(edge, 'after-cancel');
 			assert.strictEqual(accepted.status, 200, JSON.stringify(accepted.body));
+		}
+	);
+
+	test(
+		'does not hold up recovery after a machine restart, since it never sends anything back',
+		{ skip: isLMDB && 'RocksDB floors' },
+		async () => {
+			const context = started.find(({ harper }) => harper.hostname === edge.hostname);
+			await stopNodeProcess(edge);
+			context.harper = { hostname: edge.hostname, dataRootDir: edge.dataRootDir };
+			const { env, config } = context.options;
+			await startHarper(context, { env: { ...env, HARPER_TEST_BOOT_ID: 'recipients-boot-2' }, config });
+			const fence = await postOperation(context.harper, {
+				operation: 'remove_node_fence',
+				node: edge.hostname,
+			});
+			assert.strictEqual(fence.status, 200, JSON.stringify(fence.body));
+			assert.deepStrictEqual(fence.body.databases.data.peers, [core.hostname]);
 		}
 	);
 });

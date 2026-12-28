@@ -116,7 +116,7 @@ A request for an existing `hostname` record that carries `revoked_certificates` 
 
 ### Remove Node
 
-Removes a Harper node from the cluster and stops all replication to and from that node. Run it on any member, naming the node to remove. Where nodes know each other only through configured routes, run it on the node to remove.
+Removes a Harper node from the cluster and stops all replication to and from that node. Run it on any member, naming the node to remove. If the node to remove knows that member only through a configured route, run it on the node to remove instead.
 
 <VersionBadge type="changed" version="v5.5.0" />
 

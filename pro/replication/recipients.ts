@@ -12,6 +12,7 @@ import {
 	peersWithRows,
 	routeEntriesIncludePeer,
 	selfNodeReplicates,
+	shouldReplicateFromNode,
 	type NodeRecord,
 } from './knownNodes.ts';
 import { isReplicatedDatabase } from './replicatedDatabases.ts';
@@ -59,7 +60,14 @@ export function sendsDatabaseTo(
 ): boolean {
 	const routed = routeAuthorizesSend(route?.replicates, name, databaseName);
 	if (routed !== undefined) return routed;
-	if (row?.replicates && typeof row.replicates === 'object') return rowAuthorizesSend(row, thisNodeName, databaseName);
+	if (row?.replicates && typeof row.replicates === 'object') {
+		if (!rowAuthorizesSend(row, thisNodeName, databaseName)) return false;
+		// an entry for any source does not mean it subscribes to this node: without a route to it, it reads this one's row
+		const naming = row.replicates.receivesFrom?.filter?.((entry: any) => entry?.source || typeof entry === 'string');
+		return (
+			routeEntriesIncludePeer(naming, thisNodeName, databaseName) || ownRowSends(selfReplicates, name, databaseName)
+		);
+	}
 	// without a row the gate has nothing to refuse on, so even a route that only lists subscriptions is sent everything
 	if (row && row.replicates !== true) return false;
 	return ownRowSends(selfReplicates, name, databaseName);
@@ -128,13 +136,15 @@ const namesWithIds = new WeakMap<object, Set<string>>();
  * it, and a write, recovery or removal waiting for it would wait forever.
  */
 function hasOriginId(name: string, databaseName: string): boolean {
+	let checked: any;
 	for (const tableName in databases[databaseName]) {
 		const auditStore = databases[databaseName][tableName]?.auditStore;
-		if (!auditStore) continue;
+		if (!auditStore || auditStore === checked) continue;
+		checked = auditStore;
 		let names = namesWithIds.get(auditStore);
 		if (names?.has(name)) return true;
 		// decodes the stored map on every call
-		if (!Object.hasOwn(exportIdMapping(auditStore), name)) return false;
+		if (!Object.hasOwn(exportIdMapping(auditStore), name)) continue;
 		if (!names) namesWithIds.set(auditStore, (names = new Set()));
 		names.add(name);
 		return true;
@@ -168,6 +178,16 @@ export function getReplicationRecipients(databaseName: string): ReplicationPeer[
 			sendsDatabaseTo(peer, selfReplicates, thisNodeName, databaseName) &&
 			(peer.row || (hasOriginId(peer.name, databaseName) && !withholdsTables(peer, databaseName)))
 	);
+}
+
+/** A routed peer this node never subscribes to has no way to return its writes. */
+export function getRecoveryPeers(databaseName: string): string[] {
+	return getReplicationRecipients(databaseName)
+		.filter(
+			({ row, route }) =>
+				row || shouldReplicateFromNode({ ...route, configRouteReplicates: route.replicates }, databaseName)
+		)
+		.map((peer) => peer.name);
 }
 
 /**
