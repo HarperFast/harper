@@ -136,7 +136,7 @@ function hasOriginId(name: string, databaseName: string): boolean {
 		let names = namesWithIds.get(auditStore);
 		if (names?.has(name)) return true;
 		// decodes the stored map on every call
-		if (exportIdMapping(auditStore)[name] === undefined) return false;
+		if (!Object.hasOwn(exportIdMapping(auditStore), name)) return false;
 		if (!names) namesWithIds.set(auditStore, (names = new Set()));
 		names.add(name);
 		return true;
