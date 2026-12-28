@@ -811,6 +811,21 @@ type SourceWriteLockFrame = {
 	parent: SourceWriteLockFrame | undefined;
 };
 const sourceWriteLockScope = new AsyncLocalStorage<SourceWriteLockFrame>();
+type ActiveSourceCallFrame = { write: any; active: boolean; parent: ActiveSourceCallFrame | undefined };
+const sourceCallScope = new AsyncLocalStorage<ActiveSourceCallFrame>();
+function isActiveSourceCall(write: any): boolean {
+	for (let frame = sourceCallScope.getStore(); frame; frame = frame.parent) {
+		if (frame.active && frame.write === write) return true;
+	}
+	return false;
+}
+function setOwnProperty(target: any, key: string, value: any): void {
+	if (key === '__proto__') {
+		Object.defineProperty(target, key, { value, enumerable: true, writable: true, configurable: true });
+	} else {
+		target[key] = value;
+	}
+}
 function activeSourceWriteLockFrame(store: any, keyId: unknown): SourceWriteLockFrame | undefined {
 	for (let frame = sourceWriteLockScope.getStore(); frame; frame = frame.parent) {
 		if (frame.active && frame.store === store && frame.keyId === keyId) return frame;
@@ -841,7 +856,7 @@ function clonePatchValue(value: any): any {
 	if (proto === Object.prototype || proto === null) {
 		const copy: any = {};
 		for (const key in value) {
-			if (Object.hasOwn(value, key)) copy[key] = clonePatchValue(value[key]);
+			if (Object.hasOwn(value, key)) setOwnProperty(copy, key, clonePatchValue(value[key]));
 		}
 		return copy;
 	}
@@ -852,7 +867,7 @@ function snapshotPatchForSource(instance: any, changes: any, mergeOwn: boolean):
 	const snapshot: any = {};
 	if (merged && typeof merged === 'object') {
 		for (const key in merged) {
-			if (Object.hasOwn(merged, key)) snapshot[key] = clonePatchValue(merged[key]);
+			if (Object.hasOwn(merged, key)) setOwnProperty(snapshot, key, clonePatchValue(merged[key]));
 		}
 	}
 	return snapshot;
@@ -879,21 +894,38 @@ function afterPriorSourceWrite(
 	transaction: any,
 	context: any
 ) {
-	let pending: Promise<unknown> | null | undefined;
+	let pending: Promise<unknown> | undefined;
 	if (write.priorWrite) {
 		for (let prior = write.priorWrite; prior; prior = prior.priorWrite) {
-			if (prior.sourceWritten !== undefined) {
+			if (prior.sourceWritten !== undefined && !isActiveSourceCall(prior)) {
 				pending = prior.sourceWritten;
 				break;
 			}
 		}
 	}
+	const runScoped = () => {
+		const frame: ActiveSourceCallFrame = { write, active: true, parent: sourceCallScope.getStore() };
+		let result: any;
+		try {
+			result = sourceCallScope.run(frame, writeToSource);
+		} catch (error) {
+			frame.active = false;
+			throw error;
+		}
+		if (typeof result?.then === 'function') {
+			return result.finally(() => {
+				frame.active = false;
+			});
+		}
+		frame.active = false;
+		return result;
+	};
 	const written = pending
 		? pending.then(() => {
 				assertWanted(transaction, context, write);
-				return writeToSource();
+				return runScoped();
 			})
-		: writeToSource();
+		: runScoped();
 	if (typeof written?.then === 'function') write.sourceWritten = written;
 	return written;
 }
@@ -17282,7 +17314,7 @@ export function makeTable(options): TableResourceClass {
 			}
 			raw = data;
 		}
-		if (typeof raw.toJSON === 'function') raw = raw.toJSON();
+		if (typeof raw.toJSON === 'function' && !(raw instanceof RecordObject)) raw = raw.toJSON();
 		if (!raw || typeof raw !== 'object' || Array.isArray(raw) || ArrayBuffer.isView(raw)) {
 			throw new ServerError(
 				`The source answered a read of record ${id} of ${tableName} with a value that is not a record`,

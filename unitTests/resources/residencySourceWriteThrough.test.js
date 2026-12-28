@@ -530,10 +530,13 @@ describe('Residency-backed partial writes in put-only source fallback (harper#57
 
 		setSourceFillLockTimeoutForTesting(80);
 		origin.records.set('hung-get', { id: 'hung-get', title: 't', price: 1, sku: 's' });
+		const getsBeforeHung = origin.gets;
 		const releaseHungGet = gate(origin.getGates);
 		const hungGetPatch = Table.patch('hung-get', { title: 'lapsed' });
 		await waitFor(
-			() => !Table.primaryStore.hasLock([Symbol.for('source-write'), Table.tableName, 'hung-get']) && origin.gets > 0
+			() =>
+				origin.gets > getsBeforeHung &&
+				!Table.primaryStore.hasLock([Symbol.for('source-write'), Table.tableName, 'hung-get'])
 		);
 		await Table.patch('hung-get', { price: 50 });
 		assert.strictEqual(origin.records.get('hung-get').price, 50);
@@ -595,16 +598,17 @@ describe('Residency-backed partial writes in put-only source fallback (harper#57
 			},
 		});
 
-		// Pin an outer snapshot on B before A commits; B's source read must see A's commit.
 		const ctxB = {};
+		let bPinned = false;
 		let releaseA;
 		const aReady = new Promise((resolve) => (releaseA = resolve));
 		const patchB = transaction(ctxB, async () => {
 			await Origin.get('t1', ctxB);
+			bPinned = true;
 			await aReady;
 			await Cache.patch('t1', { price: 2 }, ctxB);
 		});
-		await new Promise((resolve) => setTimeout(resolve, 15));
+		await waitFor(() => bPinned);
 		await Cache.patch('t1', { title: 'from-a' });
 		releaseA();
 		await patchB;
@@ -614,6 +618,57 @@ describe('Residency-backed partial writes in put-only source fallback (harper#57
 		assert.strictEqual(finalOrigin.price, 2);
 		assert.strictEqual(finalOrigin.sku, 's1');
 		assert.strictEqual(Side.primaryStore.getEntry('side-effect'), undefined);
+	});
+
+	it('does not pollute snapshot prototype on __proto__ keys and skips toJSON on table-backed RecordObjects', async () => {
+		const Origin = makeTable({
+			extraAttributes: [{ name: 'label', computed: true, enumerable: true }],
+		});
+		Origin.setComputedAttribute('label', (rec) => `lbl:${rec.title}`);
+		const Cache = makeTable();
+		await Origin.put('rec1', { id: 'rec1', title: 'v1', price: 10, sku: 's1' });
+		Cache.setResidencyById(() => undefined);
+		Cache.sourcedFrom({
+			get: (id) => Origin.get(id),
+			put: (id, record) => transaction({}, () => Origin.put(id, record)),
+		});
+
+		const protoPatch = JSON.parse('{"title":"v2","__proto__":{"price":"injected"}}');
+		await Cache.patch('rec1', protoPatch);
+		const updated = await Origin.get('rec1');
+		assert.strictEqual(updated.title, 'v2');
+		assert.strictEqual(updated.price, 10);
+		assert.strictEqual(updated.sku, 's1');
+	});
+
+	it('does not self-wait when a source hook awaits an instance save to its own record', async () => {
+		const Table = makeTable();
+		const records = new Map([['self', { id: 'self', title: 'orig', price: 1, sku: 's' }]]);
+		let nestedSaved = false;
+		Table.setResidencyById(() => undefined);
+		Table.sourcedFrom({
+			get: async (id) => ({ ...records.get(id) }),
+			put: async (id, record, ctx) => {
+				records.set(id, { ...record });
+				await new Promise((resolve) => setImmediate(resolve));
+				if (!nestedSaved) {
+					nestedSaved = true;
+					const inst = await Table.getResource({ id }, ctx, {});
+					inst.update({ price: 55 }, false);
+					await inst.save();
+				}
+			},
+		});
+
+		const started = performance.now();
+		const ctx = {};
+		const row = await Table.getResource({ id: 'self' }, ctx, {});
+		row.update({ title: 'outer' }, false);
+		await row.save();
+		assert.ok(performance.now() - started < 2000, 'instance save inside source hook self-waited');
+		assert.strictEqual(records.get('self').title, 'outer');
+		assert.strictEqual(records.get('self').price, 55);
+		assert.strictEqual(records.get('self').sku, 's');
 	});
 
 	it('orders same-transaction PUT then PATCH and PATCH then PATCH sequentially', async () => {
@@ -651,11 +706,11 @@ describe('Residency-backed partial writes in put-only source fallback (harper#57
 
 			const releaseFillGet = gate(origin.getGates);
 			const getPromise = Table.get('inv');
-			await new Promise((resolve) => setTimeout(resolve, 15));
+			await waitFor(() => origin.gets > 0);
 
 			const started = performance.now();
 			const patchPromise = Table.patch('inv', { title: 'fast-patch' });
-			await new Promise((resolve) => setTimeout(resolve, 15));
+			await new Promise((resolve) => setImmediate(resolve));
 			releaseFillGet();
 			await Promise.all([getPromise, patchPromise]);
 			const elapsed = performance.now() - started;

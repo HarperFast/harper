@@ -857,8 +857,7 @@ export type TransactionWrite = {
 	// Audit pruning owns blobs referenced by an appended audit entry once its handle commits or
 	// has a durable log; a staged entry in an unsubmitted handle owns none.
 	blobsAuditReferenced?: boolean;
-	// Pending source write promise for this write's key, so a later write in the same transaction waits for it.
-	sourceWritten?: Promise<unknown> | null;
+	sourceWritten?: Promise<unknown>;
 	// The record lock covering this write's key, whichever instance staged it; DatabaseTransaction.save()
 	// applies the lock's stamps, floor and liveness checks through it.
 	lockHandle?: RecordLockHandle;
