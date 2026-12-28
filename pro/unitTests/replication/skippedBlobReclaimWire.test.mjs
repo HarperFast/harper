@@ -1,14 +1,14 @@
 /** Drives a resumed replication session over a fake socket: which files a fast-skipped record's blobs leave (pro/replication/DESIGN.md, non-obvious behavior 8). */
 import assert from 'node:assert';
 import { EventEmitter } from 'node:events';
-import { readdirSync } from 'node:fs';
+import { existsSync, readdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { decode, encode } from 'msgpackr';
 import { setHdbBasePath } from '#src/utility/environment/environmentManager';
 import { loadGQLSchema } from '#src/resources/graphql';
 import { databases } from '#src/resources/databases';
 import { HAS_BLOBS, createAuditEntry } from '#src/resources/auditStore';
-import { getFileId, getFilePathForBlob, setDeletionDelay } from '#src/resources/blob';
+import { getBlobHoldStateForTesting, getFileId, getFilePathForBlob, setDeletionDelay } from '#src/resources/blob';
 import { getIdOfRemoteNode } from '#src/resources/nodeIdMapping';
 import { FrameWriter } from '#src/pro/replication/frameWriter';
 import { buildLocalCapabilities } from '#src/pro/replication/protocolCapabilities';
@@ -189,6 +189,10 @@ describe('blob files of a record the leading-duplicate fast-skip drops', functio
 		await barrier();
 		await sendBlob(before);
 		await until(() => row('sharer'), 'the live record to apply');
+		await until(() => session.blobGapStateForTest().outstandingBlobs === 0, 'the received save to settle');
+		const { payload } = row('sharer').value;
+		const { pendingReclamation } = getBlobHoldStateForTesting(Rows.primaryStore.rootStore, getFileId(payload));
+		assert.equal(pendingReclamation, false, "the live record's file is being removed");
 		assert.ok(Buffer.from(await row('sharer').value.payload.bytes()).equals(PAYLOAD));
 		assert.equal(blobFiles().length, before + 1, 'the two records did not share one received file');
 	});
@@ -209,11 +213,15 @@ describe('blob files of a record the leading-duplicate fast-skip drops', functio
 			encode([GET_RECORD_RESPONSE, request[1], { value: encodedRecord, version: appliedVersion, originNode: PEER }])
 		);
 		const answer = await sweep;
+		const sweptPath = getFilePathForBlob(answer.value.payload);
+		sendChunk(PAYLOAD.subarray(0, half), false);
+		await until(() => existsSync(sweptPath), 'the sweep to create its file');
 		sendRecord('swept', appliedVersion);
 		await barrier();
-		await sendBlob(before);
+		sendChunk(PAYLOAD.subarray(half), true);
 		await answer.blobsSettled;
-		await until(() => blobFiles().length === before, 'the file the sweep saved to go');
+		await until(() => !existsSync(sweptPath), 'the file the sweep saved to go');
+		assert.equal(blobFiles().length, before);
 		assert.equal((await row('swept').value.payload.bytes()).length, PAYLOAD.length);
 	});
 });

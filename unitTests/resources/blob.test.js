@@ -2319,6 +2319,18 @@ describe('Blob test', () => {
 			await waitFor(() => !existsSync(fresh.path) && !isQueued(fresh), { timeout: 1500 });
 		});
 
+		it('does not pass the deadline of an entry a dropped database left on to the failed save that replaces it', async () => {
+			setDeletionDelay(60_000);
+			const old = await savedStreamBlob('o', declareRoot('uncommittedblobtail'));
+			deleteBlob(old.blob);
+			await dropDatabase('uncommittedblobtail');
+			const failed = await failedStreamBlob(declareRoot('uncommittedblobtail'));
+			assert.strictEqual(failed.path, old.path, 'the recreated database reuses the file id');
+			setDeletionDelay(0);
+			deleteUncommittedBlob(failed.blob, failed.generation);
+			await waitFor(() => !existsSync(failed.path), { timeout: 3000 });
+		});
+
 		it('leaves the files of a recreated database alone', async () => {
 			setDeletionDelay(300);
 			const store = declareRoot('uncommittedblobdrop');

@@ -1727,11 +1727,11 @@ function cancelBlobReclamation(storageInfo: StorageInfo): void {
 	const pending = pendingReclamation.get(filePath);
 	if (!pending) return;
 	dropReclamation(filePath, pending);
-	if (pendingReclamation.size === 0) resetDrainedQueue();
 }
 
 function dropReclamation(filePath: string, pending: PendingReclamation, error?: Error): void {
 	pendingReclamation.delete(filePath);
+	if (pendingReclamation.size === 0) resetDrainedQueue();
 	endReclamationWatch(pending);
 	settleReclamationWaiters(pending, error);
 }
@@ -1877,7 +1877,6 @@ function runReclamation(): void {
 		if (pending.unlinking) continue;
 		if (pending.savedAt && !ownsUncommittedPath(pending.fileInfo.store, pending.savedAt)) {
 			dropReclamation(filePath, pending);
-			if (pendingReclamation.size === 0) resetDrainedQueue();
 			continue;
 		}
 		// Unlinking during a restore would delete bytes it just wrote at this path.
@@ -2287,7 +2286,6 @@ function discardReclamationForDatabases(databaseNames: Set<string>): void {
 		if (!databaseNames.has(blobSaveDatabaseName(pending.fileInfo?.store))) continue;
 		dropReclamation(filePath, pending);
 	}
-	if (pendingReclamation.size === 0) resetDrainedQueue();
 }
 
 /** Register a dispatched blob-root unlink so a restore fence can wait for it to land. */
