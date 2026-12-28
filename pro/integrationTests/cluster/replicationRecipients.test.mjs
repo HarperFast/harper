@@ -1,9 +1,4 @@
-/**
- * Which peers count for a database (harper#5726). The peers a confirmed write counts, tracks acknowledgments from and
- * is sent to, and the peers `remove_node` waits for, must be one set. When they differed, a job refused a write its
- * node could confirm, a write to a local-only database waited out the timeout instead of answering 400, and a live
- * node holding a local-only database could not be removed.
- */
+// The peers a confirmed write counts and `remove_node` waits for are the ones the database is sent to (harper#5726).
 import { suite, test, before, after } from 'node:test';
 import assert from 'node:assert';
 import { join } from 'node:path';
@@ -33,7 +28,6 @@ const LOCAL_ONLY = 'local_only';
 // a write counted on a peer that can never confirm it answers 504 after this long
 const CONFIRMATION_TIMEOUT_MS = 15_000;
 
-/** Two nodes, each with a route to the other, which `directions` can restrict. */
 async function startPair(started, databases, { directions = [], shards = [] } = {}) {
 	const hostnames = [await getNextAvailableLoopbackAddress(), await getNextAvailableLoopbackAddress()];
 	// together, so neither waits on a peer that is not up; settled, so a failed start leaves no node behind

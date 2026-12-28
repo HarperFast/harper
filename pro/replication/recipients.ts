@@ -5,6 +5,8 @@
 import * as env from '../../utility/environment/environmentManager.js';
 import { CONFIG_PARAMS } from '../../utility/hdbTerms.ts';
 import { getThisNodeName, getThisNodeUrl } from '../../server/nodeName.ts';
+import { databases } from '../../resources/databases.ts';
+import { exportIdMapping } from '../../resources/nodeIdMapping.ts';
 import {
 	getHDBNodeTable,
 	getNodeURL,
@@ -55,7 +57,8 @@ export function sendsDatabaseTo(
 	const routed = routeAuthorizesSend(route?.replicates, name, databaseName);
 	if (routed !== undefined) return routed;
 	if (row?.replicates && typeof row.replicates === 'object') return rowAuthorizesSend(row, thisNodeName, databaseName);
-	if ((row ?? route)?.replicates !== true) return false;
+	// without a row the gate has nothing to refuse on, so even a route that only lists subscriptions is sent everything
+	if (row && row.replicates !== true) return false;
 	return (
 		selfReplicates == null ||
 		selfReplicates === true ||
@@ -122,21 +125,35 @@ export function routeOnlyPeer(name: string): any {
 }
 
 /**
+ * A route can name a node by an address its row does not have. The handshake refuses that name, so it never gets an
+ * origin id, and a write, recovery or removal waiting for it would wait forever.
+ */
+function hasConnectedAs(name: string, databaseName: string): boolean {
+	for (const tableName in databases[databaseName]) {
+		const auditStore = databases[databaseName][tableName]?.auditStore;
+		if (auditStore) return !!exportIdMapping(auditStore)[name];
+	}
+	return false;
+}
+
+/**
  * `anyShard` keeps the peers that a `sharded` database entry places on another shard. They normally receive nothing,
  * but their own configuration decides, so a removal asks them instead of assuming it.
  */
 export function getReplicationRecipients(databaseName: string, anyShard = false): ReplicationPeer[] {
-	const databases = env.get(CONFIG_PARAMS.REPLICATION_DATABASES);
+	const replicated = env.get(CONFIG_PARAMS.REPLICATION_DATABASES);
 	const shard = env.get(CONFIG_PARAMS.REPLICATION_SHARD);
 	const thisNodeName = getThisNodeName();
 	const selfReplicates = selfNodeReplicates(getHDBNodeTable().primaryStore, thisNodeName);
 	return knownPeers().peers.filter(
 		(peer) =>
 			isReplicatedDatabase(
-				databases,
+				replicated,
 				databaseName,
 				() => anyShard || (peer.row ?? peer.route).shard === shard,
-				databases === databaseName
-			) && sendsDatabaseTo(peer, selfReplicates, thisNodeName, databaseName)
+				replicated === databaseName
+			) &&
+			sendsDatabaseTo(peer, selfReplicates, thisNodeName, databaseName) &&
+			(!!peer.row || hasConnectedAs(peer.name, databaseName))
 	);
 }

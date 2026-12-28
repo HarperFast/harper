@@ -1,6 +1,8 @@
 import { expect } from 'chai';
 import { setupTestDBPath } from '../testUtils.js';
 import { get, setProperty } from '#src/utility/environment/environmentManager';
+import { table } from '#src/resources/databases';
+import { getIdOfRemoteNode } from '#src/resources/nodeIdMapping';
 import { getHDBNodeTable, getNodeURL } from '#src/pro/replication/knownNodes';
 import {
 	getReplicationRecipients,
@@ -23,10 +25,20 @@ describe('sendsDatabaseTo', () => {
 		expect(sends({ row: { replicates: true } }, undefined)).to.equal(true);
 	});
 
-	it('does not send to a peer that has only subscriptions, or does not replicate', () => {
+	it('does not send to a peer whose row has only subscriptions, or does not replicate', () => {
 		expect(sends({ row: { replicates: null, subscriptions: [{ database: DB, table: 't' }] } })).to.equal(false);
 		expect(sends({ row: { replicates: false } })).to.equal(false);
-		expect(sends({ route: { replicates: false, subscriptions: [{ database: DB, table: 't' }] } })).to.equal(false);
+	});
+
+	it('sends to a peer with no row whose route only lists subscriptions, as the send gate does', () => {
+		const [peer] = mergePeers(
+			[],
+			[{ hostname: 'b', subscriptions: [{ database: DB, table: 't' }] }],
+			SELF,
+			getNodeURL({ name: SELF }),
+			() => undefined
+		);
+		expect(sendsDatabaseTo(peer, true, SELF, DB)).to.equal(true);
 	});
 
 	describe('a route with a direction decides alone', () => {
@@ -184,10 +196,24 @@ describe('getReplicationRecipients', () => {
 		expect(recipients({ databases, shard: 3, nodes }, DB, true)).to.deep.equal(['recipient-one', 'recipient-two']);
 	});
 
-	it('drops a route-only peer once its name is removed, before the peer list is republished', async () => {
+	it('counts a route-only peer once it has connected under that name', () => {
+		const database = 'recipients-routed';
+		const { auditStore } = table({
+			database,
+			table: 'Records',
+			audit: true,
+			attributes: [{ name: 'id', isPrimaryKey: true }],
+		});
+		const settings = { databases: '*', routes: [{ hostname: 'recipient-connected' }, '10.1.2.3'], nodes };
+		expect(recipients(settings, database)).to.deep.equal(['recipient-one', 'recipient-two']);
+		getIdOfRemoteNode('recipient-connected', auditStore);
+		expect(recipients(settings, database)).to.deep.equal(['recipient-one', 'recipient-two', 'recipient-connected']);
+	});
+
+	it('drops a route-only peer once its name is removed, before the peer list is republished', () => {
 		const name = 'recipient-routed';
 		const { primaryStore } = getHDBNodeTable();
-		expect(recipients({ databases: '*', routes: [{ hostname: name }], nodes: [] }, DB)).to.deep.equal([name]);
+		recipients({ databases: '*', routes: [{ hostname: name }], nodes: [] }, DB);
 		expect(routeOnlyPeer(name)?.name).to.equal(name);
 		const getSync = primaryStore.getSync;
 		primaryStore.getSync = (key, ...rest) => (key === name ? null : getSync.call(primaryStore, key, ...rest));
