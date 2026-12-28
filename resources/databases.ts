@@ -6720,11 +6720,7 @@ export function setIndexHandoffTimeout(ms: number): number {
 const INDEX_HANDOFF_RETRY_MS = 5000;
 const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
-/**
- * One thread's part in an index build that clears the store: reload the catalog, prove the named builds'
- * handles are the ones in use, and wait out every commit staged through the handles they replaced.
- * It throws instead of acknowledging a reload that did not take.
- */
+/** One thread's part in an index build handoff (index-build-handoff.md); it throws rather than acknowledge a reload that did not take. */
 export async function adoptIndexBuilds(message: {
 	schema: string;
 	table: string;
@@ -6772,11 +6768,7 @@ async function reloadUntilLoaded(schema: string, tableName: string, branchPath?:
 	}
 }
 
-/**
- * Empties the stores of builds that start from nothing, so that no thread writes them through a handle opened
- * under other options or for the previous contents (index-build-handoff.md). Returns the attributes left for
- * this build to scan.
- */
+/** Empties the stores of builds that start from nothing (index-build-handoff.md); returns the attributes left to scan. */
 async function handOffIndexStores(Table, attributes, buildIds: Map<any, string>, branchPath?: string): Promise<any[]> {
 	const { rootStore } = Table.primaryStore;
 	const deadline = Date.now() + indexHandoffTimeoutMs;
