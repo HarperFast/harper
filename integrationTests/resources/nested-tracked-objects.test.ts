@@ -1,8 +1,5 @@
-/**
- * A component edits nested objects of a record with spread and `delete`, over REST. Each edit is read back in a
- * request of its own, so what is checked is what was stored. The `vm` loader runs the component in a context with
- * intrinsics of its own, where an object literal does not have Harper's `Object.prototype`.
- */
+// The `vm` loader runs the component in a context with intrinsics of its own, where an object literal does not have
+// Harper's `Object.prototype`.
 import { suite, test, before, after } from 'node:test';
 import { deepStrictEqual, strictEqual } from 'node:assert';
 import { resolve } from 'node:path';

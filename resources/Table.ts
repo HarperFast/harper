@@ -232,7 +232,7 @@ import {
 	hasChanges,
 	plainPayload,
 	plainRoot,
-	untrackFields,
+	assignsField,
 	ASSERT_TRACKED_WRITABLE,
 	GET_TRACKED_WRITE_GENERATION,
 } from './tracked.ts';
@@ -7650,7 +7650,8 @@ export function makeTable(options): TableResourceClass {
 			// a payload can carry tracked objects, as a spread of one does; a full update of the instance can be given
 			// them until validate runs
 			let instanceUpdate, plainUpdate;
-			if (!usesInstanceChanges) recordUpdate = plainPayload(recordUpdate);
+			// one with an origin node was decoded, so it holds none
+			if (!usesInstanceChanges && options?.nodeId === undefined) recordUpdate = plainPayload(recordUpdate);
 			let instanceChanges = tracksInstance ? recordUpdate : undefined;
 			let ownKeys: string[] | undefined;
 			let captureChanges, releaseChanges;
@@ -12417,6 +12418,7 @@ export function makeTable(options): TableResourceClass {
 			}
 		}
 		_writePublish(id: Id, message, options?: any): void | Promise<void> {
+			if (options?.nodeId === undefined) message = plainPayload(message);
 			const transaction = txnForContext(this.getContext());
 			id ??= null;
 			if (id !== null) checkValidId(id); // note that we allow the null id for publishing so that you can publish to the root topic
@@ -12776,10 +12778,11 @@ export function makeTable(options): TableResourceClass {
 							);
 						} else {
 							const properties = attribute.properties;
+							let coerced = value;
 							for (let i = 0, l = properties.length; i < l; i++) {
 								const attribute = properties[i];
 								if (attribute.relationship || attribute.computed) {
-									if (Object.hasOwn(value, attribute.name)) {
+									if (assignsField(value, attribute.name)) {
 										addError(
 											`${name}.${attribute.name}`,
 											'computed',
@@ -12789,7 +12792,10 @@ export function makeTable(options): TableResourceClass {
 									continue;
 								}
 								const updated = validateValue(value[attribute.name], attribute, name + '.' + attribute.name);
-								if (updated !== undefined) value[attribute.name] = updated;
+								if (updated === undefined) continue;
+								// a frozen object is a stored record's, shared with it
+								if (coerced === value && Object.isFrozen(value)) coerced = { ...value };
+								coerced[attribute.name] = updated;
 							}
 							if (attribute.sealed) {
 								for (const key in value) {
@@ -12802,6 +12808,7 @@ export function makeTable(options): TableResourceClass {
 									}
 								}
 							}
+							if (coerced !== value) return coerced;
 						}
 					} else {
 						switch (attribute.type) {
@@ -12883,11 +12890,14 @@ export function makeTable(options): TableResourceClass {
 							case 'array':
 								if (Array.isArray(value)) {
 									if (attribute.elements) {
+										let coerced = value;
 										for (let i = 0, l = value.length; i < l; i++) {
-											const element = value[i];
-											const updated = validateValue(element, attribute.elements, name + '[*]');
-											if (updated !== undefined) value[i] = updated;
+											const updated = validateValue(value[i], attribute.elements, name + '[*]');
+											if (updated === undefined) continue;
+											if (coerced === value && Object.isFrozen(value)) coerced = value.slice();
+											coerced[i] = updated;
 										}
+										if (coerced !== value) return coerced;
 									}
 								} else addError(name, 'type', `Value ${stringify(value)} in property ${name} must be an Array`);
 
@@ -17131,6 +17141,8 @@ export function makeTable(options): TableResourceClass {
 							}
 						}
 						updatedRecord = storedFieldsOnly(primaryStore.encoder, updatedRecord);
+						if (!reusedCachedRecord && !issuanceFailed && !context?.noCacheStore && !sourceContext.noCacheStore)
+							updatedRecord = plainPayload(updatedRecord);
 						if (!reusedCachedRecord) assertFullTextWrite(updatedRecord, true);
 						if (primaryKey && updatedRecord[primaryKey] !== id) updatedRecord[primaryKey] = id;
 					}
@@ -17244,7 +17256,6 @@ export function makeTable(options): TableResourceClass {
 					sourceContext.transaction.abort();
 					return;
 				}
-				if (updatedRecord) untrackFields(updatedRecord);
 				const dbTxn = txnForContext(sourceContext);
 				// no validate hook: the source is the record's source of truth, so a schema it disagrees with is what is wrong
 				const sourceWrite: any = {

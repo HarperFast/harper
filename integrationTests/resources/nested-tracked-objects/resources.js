@@ -2,7 +2,6 @@ import { tables } from 'harper';
 
 const { Person } = tables;
 
-// each handler edits nested objects the way plain JavaScript objects are edited
 const edits = {
 	spread(person) {
 		person.profile = { ...person.profile, note: 'x' };

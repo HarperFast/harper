@@ -9,9 +9,11 @@ const {
 	collapseChanges,
 	collapseData,
 	hasChanges,
+	plainPayload,
 	updateAndFreeze,
 } = require('#src/resources/tracked');
 const { setupTestDBPath } = require('../testUtils');
+const { waitFor } = require('../waitFor');
 const { setMainIsWorker } = require('#src/server/threads/manageThreads');
 
 const WHEN = 1_700_000_000_000;
@@ -72,7 +74,7 @@ describe('Nested objects of a tracked record behave like the plain objects they 
 				{ name: 'title', type: 'String' },
 				{ name: 'anyMeta', type: 'Any' },
 				{ name: 'typedMeta', type: 'NestedMeta', properties: nestedProperties },
-				{ name: 'items', type: 'Array', elements: { type: 'NestedMeta', properties: nestedProperties } },
+				{ name: 'items', type: 'array', elements: { type: 'NestedMeta', properties: nestedProperties } },
 			],
 		});
 	});
@@ -551,6 +553,159 @@ describe('Nested objects of a tracked record behave like the plain objects they 
 		}
 	});
 
+	it('stores what a source returns in a field that cannot be reassigned', async () => {
+		let sourced;
+		const ReadOnlySourced = table({
+			table: 'NestedReadOnlySourced',
+			database: 'test_nested_tracked',
+			attributes: [{ name: 'id', isPrimaryKey: true }, { name: 'anyMeta' }],
+		});
+		ReadOnlySourced.sourcedFrom({ get: () => sourced });
+		await NestedTable.put('read-only-source', { anyMeta: stored() });
+		await transaction(async (context) => {
+			const record = await NestedTable.update('read-only-source', context);
+			sourced = Object.defineProperty({ id: 'one' }, 'anyMeta', { value: record.anyMeta, enumerable: true });
+		});
+		const first = await ReadOnlySourced.get('one');
+		assert.strictEqual(containsTracked(first), false);
+		await waitFor(() => ReadOnlySourced.primaryStore.getEntry('one')?.value, { message: 'the fill to commit' });
+		assert.deepStrictEqual(plain(ReadOnlySourced.primaryStore.getEntry('one').value.anyMeta), plain(stored()));
+	});
+
+	it('gives a published message to the source as plain data', async () => {
+		const messages = [];
+		const Published = table({
+			table: 'NestedPublished',
+			database: 'test_nested_tracked',
+			audit: true,
+			attributes: [{ name: 'id', isPrimaryKey: true }, { name: 'anyMeta' }],
+		});
+		Published.sourcedFrom({ publish: (id, message) => void messages.push(message) });
+		await NestedTable.put('publish', { anyMeta: stored() });
+		await transaction(async (context) => {
+			const record = await NestedTable.update('publish', context);
+			await Published.publish('spread', { anyMeta: { ...record.anyMeta } }, context);
+			await Published.publish('nested', record.anyMeta, context);
+			await Published.publish('bytes', Buffer.from([1, 2]), context);
+		});
+		assert.strictEqual(
+			messages.some((message) => containsTracked(message)),
+			false
+		);
+		assert.deepStrictEqual(messages.slice(0, 2).map(plain), [plain({ anyMeta: stored() }), plain(stored())]);
+		assert.deepStrictEqual(messages[2], Buffer.from([1, 2]));
+	});
+
+	it('converts a value of a nested object given to another record without changing the first', async () => {
+		const text = new Date(WHEN).toISOString();
+		await NestedTable.put('convert', { anyMeta: { when: text, k: 1 }, extraMeta: [{ when: text }] });
+		const history = await historyLength('convert');
+		await transaction(async (context) => {
+			const record = await NestedTable.update('convert', context);
+			await NestedTable.put('converted', { typedMeta: record.anyMeta, items: record.extraMeta }, context);
+		});
+		const read = await NestedTable.get('convert');
+		await NestedTable.put('converted-read', { typedMeta: read.anyMeta, items: read.extraMeta });
+		for (const id of ['converted', 'converted-read']) {
+			const { typedMeta, items } = await NestedTable.get(id);
+			assert.deepStrictEqual(plain(typedMeta), plain({ when: new Date(WHEN), k: 1 }), id);
+			assert.deepStrictEqual(plain(items), plain([{ when: new Date(WHEN) }]), id);
+		}
+		assert.strictEqual(read.anyMeta.when, text);
+		assert.strictEqual((await NestedTable.get('convert')).anyMeta.when, text);
+		assert.strictEqual(await historyLength('convert'), history);
+	});
+
+	it('applies the rules of a sealed type with a computed attribute to a spread and a delete', async () => {
+		const Strict = table({
+			table: 'NestedStrict',
+			database: 'test_nested_tracked',
+			attributes: [
+				{ name: 'id', isPrimaryKey: true },
+				{
+					name: 'box',
+					type: 'Box',
+					sealed: true,
+					properties: [
+						{ name: 'width', type: 'Int' },
+						{ name: 'label', type: 'String' },
+						{ name: 'area', type: 'Int', computed: true },
+					],
+				},
+			],
+		});
+		const edit = (change) =>
+			transaction(async (context) => {
+				await change(await Strict.update('one', context), context);
+			});
+		await Strict.put('one', { box: { width: 2, label: 'a' } });
+		await edit((record, context) => {
+			assert.deepStrictEqual(Object.keys(record.box), ['width', 'label']);
+			record.box = { ...record.box, width: 3 };
+			delete record.box.label;
+			return Strict.put('two', { box: { ...record.box } }, context);
+		});
+		for (const id of ['one', 'two']) assert.deepStrictEqual(plain((await Strict.get(id)).box), { width: 3 }, id);
+		await assert.rejects(
+			edit((record) => (record.box = { ...record.box, other: 1 })),
+			/Property other is not allowed/
+		);
+		await assert.rejects(
+			edit((record) => (record.box = { ...record.box, area: 1 })),
+			/Computed property box.area may not be directly assigned/
+		);
+		assert.deepStrictEqual(plain((await Strict.get('one')).box), { width: 3 });
+	});
+
+	it('leaves an untouched class field alone when it refers to itself', async () => {
+		class Fielded extends NestedTable {
+			local = Object.assign({ hits: 0 }, { others: [] });
+			constructor(...args) {
+				super(...args);
+				this.local.self = this.local;
+				this.local.others.push(this.local);
+			}
+		}
+		await NestedTable.put('fielded', { title: 't', anyMeta: stored() });
+		await transaction(async (context) => {
+			const record = await Fielded.update('fielded', context);
+			record.anyMeta = { ...record.anyMeta, note: 'x' };
+		});
+		const saved = await NestedTable.get('fielded');
+		assert.deepStrictEqual(plain(saved.anyMeta), plain({ ...stored(), note: 'x' }));
+		assert.strictEqual(saved.local, undefined);
+	});
+
+	it('unwraps tracked objects in a payload of another class and in a value that refers to itself', async () => {
+		class Payload {
+			constructor(fields) {
+				Object.assign(this, fields);
+			}
+			label() {
+				return this.title;
+			}
+		}
+		await NestedTable.put('classes', { anyMeta: stored() });
+		await transaction(async (context) => {
+			const record = await NestedTable.update('classes', context);
+			const given = new Payload({ title: 'p', anyMeta: record.anyMeta });
+			const payload = plainPayload(given);
+			assert.strictEqual(containsTracked(payload), false);
+			assert.strictEqual(payload.label(), 'p');
+			assert.strictEqual(given.anyMeta, record.anyMeta, 'the payload given is not edited');
+			const untracked = new Payload({ title: 'u' });
+			assert.strictEqual(plainPayload(untracked), untracked);
+
+			const cyclic = { inner: record.anyMeta.inner, branches: [] };
+			cyclic.self = cyclic;
+			cyclic.branches.push(cyclic, cyclic);
+			assert.deepStrictEqual(plainPayload(cyclic).inner, stored().inner);
+			let nested = { inner: record.anyMeta.inner };
+			for (let i = 0; i < 300; i++) nested = { nested };
+			assert.strictEqual(containsTracked(plainPayload(nested)), false);
+		});
+	});
+
 	it('saves an undeclared property once when it holds a spread', async () => {
 		await NestedTable.put('own', { extraMeta: stored() });
 		const history = await historyLength('own');
@@ -659,6 +814,35 @@ describe('Nested objects of a tracked record behave like the plain objects they 
 			assert.strictEqual(JSON.stringify(nested), JSON.stringify(source));
 			nested.k = 1;
 			assert.deepStrictEqual(collapseData(nested), { ...source, k: 1 });
+			for (const getChanges of ['c', null]) {
+				const shadowed = new GenericTrackedObject({ getChanges });
+				shadowed.k = 1;
+				assert.deepStrictEqual(updateAndFreeze(shadowed), { getChanges, k: 1 });
+			}
+			assert.deepStrictEqual(
+				{ ...new GenericTrackedObject({ set: undefined, then: undefined }) },
+				{
+					set: undefined,
+					then: undefined,
+				}
+			);
+		});
+
+		it('holds plain data when it is given a spread of another one', () => {
+			const inner = { x: 1 };
+			const nested = new GenericTrackedObject({ inner });
+			const copy = new GenericTrackedObject({ ...nested });
+			assert.strictEqual(containsTracked(plainPayload({ copy })), false);
+			copy.inner.x = 2;
+			assert.strictEqual(nested.inner.x, 1);
+		});
+
+		it('lists a symbol key after the others', () => {
+			const tag = Symbol('tag');
+			const nested = new GenericTrackedObject({ a: 1 });
+			nested[tag] = 1;
+			nested.b = 2;
+			assert.deepStrictEqual(Reflect.ownKeys(nested), ['a', 'b', tag]);
 		});
 
 		it('keeps a __proto__ key as data', () => {
@@ -672,6 +856,7 @@ describe('Nested objects of a tracked record behave like the plain objects they 
 			const collapsed = collapseData(nested);
 			assert.deepStrictEqual(Object.keys(collapsed), ['a', '__proto__']);
 			assert.strictEqual(collapsed.admin, undefined);
+			assert.strictEqual(JSON.stringify(nested), '{"a":1,"__proto__":{"admin":true}}');
 			assert.strictEqual(new GenericTrackedObject({ a: 1 }).__proto__ === undefined, false);
 			assert.deepStrictEqual(Object.keys(new GenericTrackedObject({ a: 1 })), ['a']);
 		});
