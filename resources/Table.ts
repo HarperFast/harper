@@ -5831,7 +5831,10 @@ export function makeTable(options): TableResourceClass {
 			}
 			if (target?.property) {
 				TableResource._refuseScopedRelationships(target.property, this.getContext());
-				return storedAttributeValue(this.getProperty(target.property), target.select != null);
+				return storedAttributeValue(
+					this.getProperty(target.property),
+					target.select != null && constructor.loadAsInstance === true
+				);
 			}
 			if (!constructor.getReturnMutable) {
 				// if we are not explicitly using getReturnMutable, return the frozen record
@@ -15007,10 +15010,7 @@ export function makeTable(options): TableResourceClass {
 		if (entry?.then) return entry.then((entry) => withLocalEntry(entry, id, context, options, withEntry));
 		return withLocalEntry(entry, id, context, options, withEntry);
 	}
-	/**
-	 * A source's rows are stored like any other, and classes with different sources can share a store, so one source
-	 * that may answer with responses leaves every row of the store open to being one.
-	 */
+	/** Classes with different sources can share a store, and a row does not say which of them wrote it. */
 	function rowsAreStoredData(): boolean {
 		// sources can lead back to this table
 		if (resolvingStoredData || recordSources.length === 0) return true;
@@ -15021,9 +15021,12 @@ export function makeTable(options): TableResourceClass {
 			resolvingStoredData = false;
 		}
 	}
-	/** After a write, an instance holds the object that was stored. The caller can hold it too, so a copy is marked. */
+	/** After a write, an instance holds the object it was given. The caller can hold it too, so a copy is marked. */
 	function markStoredRecord(record: any) {
-		return storedDataMark(record) === undefined ? markedCopy(record, rowsAreStoredData()) : record;
+		if (storedDataMark(record) !== undefined) return record;
+		const stored = rowsAreStoredData();
+		const copy = markedCopy(record, stored);
+		return stored && copy === record ? markStoredData(record) : copy;
 	}
 	function markResidentRecord(loaded: Entry | undefined) {
 		if (loaded?.value && typeof loaded.value === 'object') markStoredData(loaded.value, rowsAreStoredData());

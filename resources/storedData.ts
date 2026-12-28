@@ -11,7 +11,6 @@ export function isResponseObject(value: any): boolean {
 	return value != null && value[STORED_DATA] !== true && Boolean(value.headers) && marks.get(value) !== true;
 }
 
-/** Unlike an instance, which inherits its table's answer, such a value can be copied. */
 export function isMarkedStoredData(value: any): boolean {
 	return marks.has(value);
 }
@@ -28,7 +27,7 @@ export function isPlainObject(value: any): boolean {
 	return value != null && Object.hasOwn(value, 'constructor') && Object.getPrototypeOf(value)?.constructor === Object;
 }
 
-/** A marked copy of a plain object. Anything else is returned as it is: only code can have made it. */
+/** Anything but a plain object is returned as it is: only code can have made it. */
 export function markedCopy(value: any, stored = true): any {
 	const prototype = Object.getPrototypeOf(value);
 	if (prototype !== null && !isPlainObject(value)) return value;

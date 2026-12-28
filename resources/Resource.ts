@@ -31,7 +31,14 @@ import type { JsonSchemaFragment } from './jsonSchemaTypes.ts';
 import { makeSchemaClass, type Contract, type SchemaClass } from './defineResource.ts';
 import { markStaticResourceInstance } from './staticResourceDispatch.ts';
 import { isFormDataIterable, resolveBody } from './resolveBody.ts';
-import { isResponseObject, markStoredData, storedAttributeValue, storedDataMark } from './storedData.ts';
+import {
+	STORED_DATA,
+	isMarkedStoredData,
+	isResponseObject,
+	markStoredData,
+	storedAttributeValue,
+	storedDataMark,
+} from './storedData.ts';
 import { compareKeys } from 'ordered-binary';
 import { isScalarSelect, recordAppliedSelect } from '../server/serverHelpers/contentTypes.ts';
 
@@ -1678,7 +1685,8 @@ export function projectRecord(context: any, select: any, transform: (record: any
 	);
 }
 function markProjection(select: any, record: any, projected: any) {
-	if (projected == null || storedDataMark(projected) !== undefined || !projected.headers) return projected;
+	if (projected == null || projected[STORED_DATA] !== undefined || !projected.headers) return projected;
+	if (isMarkedStoredData(projected)) return projected;
 	const stored = storedDataMark(record);
 	if (stored === undefined) return projected;
 	if (isScalarSelect(select)) return storedAttributeValue(projected);

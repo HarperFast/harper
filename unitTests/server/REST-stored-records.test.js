@@ -59,6 +59,7 @@ function serve(classes, options) {
 
 const RECORDS = {
 	object: { headers: { 'x-stored': 'yes', 'ETag': '"stored"', 'Cache-Control': 'public', 'Vary': 'Stored' } },
+	empty: { headers: {}, status: 418 },
 	string: { headers: 'plain text' },
 	array: { headers: ['a', 'b'] },
 	pairs: { headers: [['x-stored', 'yes']] },
@@ -314,7 +315,6 @@ describe('REST serves stored records as data', () => {
 
 	it('serves a record read back after a write to it', async () => {
 		const meta = { headers: { 'x-stored': 'yes' }, status: 418 };
-		// the arguments are (data, target), or (target, data) without an instance
 		const readBack = (Base, target) =>
 			class extends Base {
 				async patch(...args) {
@@ -354,6 +354,19 @@ describe('REST serves stored records as data', () => {
 		const nested = await send('GET', '/WithoutTarget/nestedOnly?select(meta)');
 		assertServedAsData(nested);
 		assert.deepStrictEqual(await jsonOf(nested), meta);
+		// it is stored without a copy, so on RocksDB the read finds the object itself
+		modes.OfClass = class extends Records {
+			async put(data, target) {
+				await super.put(Object.assign(new (class Order {})(), data));
+				return super.get(target);
+			}
+		};
+		const ofClass = await serve({ OfClass: modes.OfClass })('PUT', '/OfClass/written', JSON_ONLY, {
+			data: { id: 'written', headers: { 'x-stored': 'yes' }, status: 418 },
+		});
+		delete modes.OfClass;
+		assert.notStrictEqual(ofClass.status, 418);
+		assert.strictEqual(ofClass.headers.get('x-stored') ?? null, null);
 		for (const name in modes) {
 			for (const method of ['PUT', 'PATCH']) {
 				for (const headers of [{ 'x-stored': 'yes' }, 'plain text']) {
@@ -372,7 +385,10 @@ describe('REST serves stored records as data', () => {
 						else if (isRocksDB) assert.deepStrictEqual(body.headers, headers, label);
 						else if (method === 'PUT' && (name === 'Default' || name === 'True'))
 							assert.deepStrictEqual(body, {}, label);
-						else assert.ok(body.id === 'written' && body.headers, label);
+						else {
+							assert.strictEqual(body.id, 'written', label);
+							assert.ok(body.headers === 'plain text' || body.headers['x-stored'] === 'yes', label);
+						}
 					}
 				}
 			}
@@ -492,6 +508,25 @@ describe('REST serves what code built as a response', () => {
 		}
 	});
 
+	it('sends every cookie of a frozen response', async () => {
+		const headers = new Headers();
+		headers.append('Set-Cookie', 'a=1');
+		headers.append('Set-Cookie', 'b=2');
+		const frozen = Object.freeze({ status: 202, headers, data: { from: 'code' } });
+		const send = serve({
+			Frozen: class extends Resource {
+				static get() {
+					return frozen;
+				}
+			},
+		});
+		for (let read = 0; read < 2; read++) {
+			const response = await send('GET', '/Frozen/one');
+			assert.deepStrictEqual(response.headers.get('set-cookie'), ['a=1', 'b=2']);
+		}
+		assert.deepStrictEqual([...headers.keys()], ['set-cookie', 'set-cookie']);
+	});
+
 	it('honors headers that an object only has a getter for', async () => {
 		class Reply {
 			#headers = new Map([['x-built', 'yes']]);
@@ -603,15 +638,22 @@ describe('REST reads of tables with a source', () => {
 	it('keeps the headers of one response out of the cached row', async () => {
 		const Cache = makeTable('CacheOfMap', [{ name: 'headers', type: 'Any' }]);
 		Cache.sourcedFrom({ get: () => ({ headers: new Map([['x-source', 'yes']]), name: 'kept' }) });
-		const request = serve({ Cache });
+		const request = serve({
+			Cache,
+			Returned: class extends Cache {
+				get() {
+					return this;
+				}
+			},
+		});
 		await request('GET', '/Cache/one');
 		await committed(Cache, 'one');
-		for (let read = 0; read < 2; read++) {
-			const response = await request('GET', '/Cache/one');
-			assert.strictEqual(response.headers.get('x-source'), 'yes');
-			assert.ok(response.headers.get('Vary'));
+		for (const name of ['Cache', 'Cache', 'Returned', 'Returned']) {
+			const response = await request('GET', `/${name}/one`);
+			assert.strictEqual(response.headers.get('x-source'), 'yes', name);
+			assert.ok(response.headers.get('Vary'), name);
 			const { value } = await Cache.primaryStore.getEntry('one');
-			assert.deepStrictEqual([...value.headers], [['x-source', 'yes']]);
+			assert.deepStrictEqual([...value.headers], [['x-source', 'yes']], name);
 		}
 	});
 

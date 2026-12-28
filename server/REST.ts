@@ -61,7 +61,7 @@ import {
 import { Request } from '../server/serverHelpers/Request.ts';
 import { RequestTarget } from '../resources/RequestTarget.ts';
 import { entryMap } from '../resources/RecordEncoder.ts';
-import { isMarkedStoredData, isResponseObject } from '../resources/storedData.ts';
+import { isMarkedStoredData, isResponseObject, storedDataMark } from '../resources/storedData.ts';
 import {
 	evaluatePreconditions,
 	hasPreconditions,
@@ -96,10 +96,16 @@ function finalizeResponse(
 	resource?: typeof Resource
 ) {
 	let ownHeaders = responseData.headers;
+	// headers are merged into a Map or Headers in place, and a stored row or a frozen object keeps its own
+	if (
+		typeof ownHeaders?.set === 'function' &&
+		ownHeaders[Symbol.iterator] &&
+		(storedDataMark(responseData) !== undefined || Object.isFrozen(responseData))
+	)
+		ownHeaders = mergeHeaders(new Headers(), ownHeaders);
 	if (Object.isFrozen(responseData)) {
 		// make a copy if it is a frozen record
 		responseData = Object.assign({}, responseData);
-		ownHeaders = new Headers(ownHeaders);
 	} else if (entryMap.has(responseData) || isMarkedStoredData(responseData)) {
 		// A table/cache record handed to us for the response is also the live object that the
 		// resolving read queued for its store commit (see getFromSource in Table.ts, which shares
@@ -116,8 +122,6 @@ function finalizeResponse(
 		// own property — a schema shape that shouldn't exist. See HarperFast/harper#1702. A record from another
 		// node has no entry, only the mark, and can still be waiting to be stored as a replica.
 		responseData = Object.assign(Object.create(Object.getPrototypeOf(responseData)), responseData);
-		// headers are merged into a stored Map or Headers in place, and the record still holds it
-		ownHeaders = new Headers(ownHeaders);
 	}
 	// merge headers from response
 	const responseHeaders = mergeHeaders(ownHeaders, headers);

@@ -873,7 +873,7 @@ export function handleLocalTimeForGets(store, rootStore) {
 	store.decoder = store.encoder;
 	// the store's prototype carries the computed-attribute getters
 	const asRecordObject = (value) =>
-		isPlainObject(value)
+		value != null && Object.getPrototypeOf(value) !== store.encoder.structPrototype && isPlainObject(value)
 			? assignStoredFields(new store.encoder.structPrototype.constructor(), value, store.encoder)
 			: value;
 	if (store.cache) {
