@@ -6636,32 +6636,37 @@ export async function adoptIndexBuilds(message: {
 	schema: string;
 	table: string;
 	branchPath?: string;
+	rootPath?: string;
 	indexBuilds: Record<string, string>;
 }): Promise<void> {
-	const { schema, table: tableName, branchPath, indexBuilds } = message;
-	let Table: any;
+	const { schema, table: tableName, branchPath, rootPath, indexBuilds } = message;
+	let loaded: any;
 	try {
-		Table = (branchPath ? reloadBranchAt(branchPath) : resetDatabases()[schema])?.[tableName];
+		loaded = branchPath ? { [schema]: reloadBranchAt(branchPath) } : resetDatabases();
 	} catch (error) {
 		// a finished build has no further round
 		if (Object.keys(indexBuilds).length === 0) void reloadUntilLoaded(schema, tableName, branchPath);
 		throw error;
 	}
-	if (!Table) return;
-	let changedAt = 0;
-	for (const name in indexBuilds) {
-		const descriptor = Table.dbisDB.getSync(`${tableName}/${name}`);
-		// a later claim has its own round
-		if (descriptor?.indexingBuildId !== indexBuilds[name]) continue;
-		const index = Table.indices[name];
-		if (
-			index?.buildId !== indexBuilds[name] ||
-			indexHandleSuperseded(index, indexDefinitionOf(descriptor.indexed), descriptor.indexFormat)
-		)
-			throw new Error(`Index ${schema}.${tableName}.${name} could not be reopened for its rebuild`);
-		changedAt = Math.max(changedAt, index.changedAt);
+	// another name of the same directory has index handles of its own
+	for (const databaseName of new Set([schema, ...(rootPath ? loadedDatabaseNamesAt([rootPath]) : [])])) {
+		const Table = loaded[databaseName]?.[tableName];
+		if (!Table) continue;
+		let changedAt = 0;
+		for (const name in indexBuilds) {
+			const descriptor = Table.dbisDB.getSync(`${tableName}/${name}`);
+			// a later claim has its own round
+			if (descriptor?.indexingBuildId !== indexBuilds[name]) continue;
+			const index = Table.indices[name];
+			if (
+				index?.buildId !== indexBuilds[name] ||
+				indexHandleSuperseded(index, indexDefinitionOf(descriptor.indexed), descriptor.indexFormat)
+			)
+				throw new Error(`Index ${databaseName}.${tableName}.${name} could not be reopened for its rebuild`);
+			changedAt = Math.max(changedAt, index.changedAt);
+		}
+		if (changedAt > 0) await settleCommitsStagedBefore(Table.primaryStore.rootStore, changedAt);
 	}
-	if (changedAt > 0) await settleCommitsStagedBefore(Table.primaryStore.rootStore, changedAt);
 }
 
 async function reloadUntilLoaded(schema: string, tableName: string, branchPath?: string): Promise<void> {
@@ -6699,6 +6704,7 @@ async function handOffIndexStores(Table, attributes, buildIds: Map<any, string>,
 				undefined,
 				branchPath
 			);
+			message.rootPath = rootStore.path;
 			message.indexBuilds = Object.fromEntries(building.map((attribute) => [attribute.name, buildIds.get(attribute)]));
 			try {
 				await signalling.signalIndexBuilds(message, Math.max(1, Math.min(30_000, deadline - Date.now())));
@@ -6785,13 +6791,19 @@ async function completeIndexBuilds(
 	branchPath?: string
 ): Promise<boolean> {
 	let completedAny = false;
+	let failure: unknown;
 	for (let i = 0; i < attributes.length; i++) {
 		const attribute = attributes[i];
 		// `checkpointAlgorithm` survives completion, unlike the other build fields: without it an index built here is
 		// indistinguishable from one a release that could skip a failed record declared complete.
 		// The attribute keeps its claim until the row is written, so a failed write still marks it failed.
 		const completed = { checkpointAlgorithm: checkpointAlgorithmOf(i) };
-		if (!putIndexBuildRow(Table, attribute, buildIds.get(attribute), completed)) continue;
+		try {
+			if (!putIndexBuildRow(Table, attribute, buildIds.get(attribute), completed)) continue;
+		} catch (error) {
+			failure ??= error;
+			continue;
+		}
 		completedAny = true;
 		copyFields(attribute, completed, INDEX_BUILD_FIELDS);
 		attribute.dbi.isIndexing = false;
@@ -6801,7 +6813,10 @@ async function completeIndexBuilds(
 		const activeDbi = Table.indices[attribute.name];
 		if (activeDbi) activeDbi.isIndexing = false;
 	}
-	if (!completedAny) return false;
+	if (!completedAny) {
+		if (failure) throw failure;
+		return false;
+	}
 	const message = new SchemaEventMsg(
 		process.pid,
 		'indexing-finished',
@@ -6818,6 +6833,7 @@ async function completeIndexBuilds(
 			logger.warn(`Not every thread has reloaded since indexing ${Table.tableName} finished`, error);
 		}
 	} else await signalling.signalSchemaChange(message);
+	if (failure) throw failure;
 	logger.info(`Finished indexing ${Table.tableName} attributes`, attributes);
 	return true;
 }
