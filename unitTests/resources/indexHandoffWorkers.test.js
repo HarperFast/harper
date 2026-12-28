@@ -1,0 +1,130 @@
+require('../testUtils');
+const assert = require('node:assert');
+const { setTimeout: delay } = require('node:timers/promises');
+const { setupTestDBPath } = require('../testUtils');
+const { THREAD_TYPES } = require('#src/utility/hdbTerms');
+const { broadcastToEveryThread, onMessageByType, setMainIsWorker } = require('#src/server/threads/manageThreads');
+const { MESSAGE_TYPE, startHandoffWorker } = require('./indexHandoffWorkers.js');
+const {
+	COSINE,
+	EUCLIDEAN,
+	NATIVE,
+	ROWS,
+	vectorOf,
+	declare,
+	search,
+	assertFindsEveryRow,
+	populate,
+	contentsOf,
+	changeWhileHeld,
+} = require('./indexHandoffFixture.js');
+
+const ROUNDS = 3;
+const CHANGES = {
+	'native plane to JS graph': [NATIVE, COSINE],
+	'JS graph to native plane': [COSINE, NATIVE],
+	'distance': [COSINE, EUCLIDEAN],
+	'quantization': [
+		{ ...COSINE, quantization: 'int8' },
+		{ ...COSINE, quantization: 'none' },
+	],
+};
+
+describe('an index build that starts from nothing, with other threads holding the index', function () {
+	if (process.env.HARPER_STORAGE_ENGINE === 'lmdb') return;
+	this.timeout(120000);
+	const started = [];
+	const start = async (name) => {
+		const worker = await startHandoffWorker(name);
+		started.push(worker);
+		return worker;
+	};
+
+	before(() => {
+		setupTestDBPath();
+		setMainIsWorker(true);
+		onMessageByType(MESSAGE_TYPE, () => {});
+	});
+	afterEach(() => Promise.all(started.splice(0).map((worker) => worker.stop())));
+
+	for (const [change, [from, to]] of Object.entries(CHANGES)) {
+		it(`finds every row after a change of ${change} under writes from other threads`, async () => {
+			const workers = await Promise.all([start(), start(), start()]);
+			for (let round = 0; round < ROUNDS; round++) {
+				const name = `Writers${Object.keys(CHANGES).indexOf(change)}x${round}`;
+				await populate(name, from);
+				await Promise.all(
+					workers.map((worker, part) =>
+						worker.call('startWriting', { table: name, part, parts: workers.length, rows: ROWS })
+					)
+				);
+				const Changed = declare(name, to);
+				await Changed.indexingOperation;
+				const finished = await Promise.all(workers.map((worker) => worker.call('stopWriting')));
+				for (const { writes } of finished) assert.ok(writes > 0);
+				await assertFindsEveryRow(Changed);
+				for await (const { id, vec } of Changed.search({ select: ['id', 'vec'] }))
+					assert.strictEqual((await search(Changed, vec, 5))[0], id, `round ${round}: nearest to the vector of ${id}`);
+			}
+		});
+	}
+
+	it('clears nothing until every thread has settled the commits it staged before the change', async () => {
+		const worker = await start();
+		const Table = await populate('HeldCommit', COSINE);
+		await worker.call('holdCommit', { table: 'HeldCommit' });
+		const before = contentsOf(Table.indices.vec);
+		const Changed = declare('HeldCommit', EUCLIDEAN);
+		await delay(300);
+		assert.deepStrictEqual(contentsOf(Changed.indices.vec), before);
+		await worker.call('releaseCommit');
+		await Changed.indexingOperation;
+		await assertFindsEveryRow(Changed);
+	});
+
+	it('clears nothing until a thread that failed to reload has done so', async () => {
+		const worker = await start();
+		await populate('FailedReload', COSINE);
+		await worker.call('failReloads', { table: 'FailedReload', times: 2 });
+		const Changed = declare('FailedReload', EUCLIDEAN);
+		await Changed.indexingOperation;
+		assert.strictEqual(worker.events.length, 2);
+		for (const { entries } of worker.events) assert.ok(entries > ROWS, `${entries} entries left at a failed reload`);
+		await assertFindsEveryRow(Changed);
+	});
+
+	it('fences a job worker, and a thread that starts during the build', async () => {
+		const job = await start(THREAD_TYPES.JOB);
+		const Table = await populate('LateThread', COSINE);
+		await job.call('open', { table: 'LateThread' });
+		const Changed = await changeWhileHeld(Table, EUCLIDEAN, async (Held) => {
+			const before = contentsOf(Held.indices.vec);
+			const late = await start();
+			await late.call('put', { table: 'LateThread', id: 'late', seed: 900 });
+			await job.call('put', { table: 'LateThread', id: 'job', seed: 901 });
+			assert.deepStrictEqual(contentsOf(Held.indices.vec), before);
+		});
+		await Changed.indexingOperation;
+		await assertFindsEveryRow(Changed);
+		assert.strictEqual((await search(Changed, vectorOf(900), 5))[0], 'late');
+		assert.strictEqual((await search(Changed, vectorOf(901), 5))[0], 'job');
+	});
+
+	it('counts a thread that never answers only once it has ended, whichever thread asks', async () => {
+		const silent = await start();
+		const asking = await start();
+		let ended = false;
+		silent.worker.once('exit', () => (ended = true));
+		silent.call('block').catch(() => {});
+		const answered = [];
+		const asked = [
+			broadcastToEveryThread({ type: 'schema', message: { originator: 0 } }, 20000).then(() => answered.push(ended)),
+			asking.call('broadcast', { timeout: 20000 }).then(() => answered.push(ended)),
+		];
+		await delay(200);
+		assert.deepStrictEqual(answered, []);
+		await silent.stop();
+		await Promise.all(asked);
+		assert.deepStrictEqual(answered, [true, true]);
+	});
+});

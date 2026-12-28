@@ -531,9 +531,14 @@ describe('an index build whose row another thread rewrites at a chosen point', f
 		const vectors = Mixed.indices.v.customIndex;
 		const original = vectors.index;
 		const fed = [];
+		let written = false;
 		vectors.index = function (key, ...rest) {
-			// the chunk holding `id` has committed, and its custom indexes are being fed in key order
-			if (key === rowId(119)) writeFromOtherThread();
+			// the chunk holding `id` has committed, and its custom indexes are being fed in key order; this row is
+			// fed again when the write changed graph nodes that its insert read
+			if (key === rowId(119) && !written) {
+				written = true;
+				writeFromOtherThread();
+			}
 			if (key === id) fed.push(rest[0]);
 			return original.call(this, key, ...rest);
 		};
@@ -545,5 +550,48 @@ describe('an index build whose row another thread rewrites at a chosen point', f
 		writeFromOtherThread.assertSucceeded();
 		assert.deepStrictEqual(fed, [rewritten], 'the build fed the row once, as rewritten');
 		assert.deepStrictEqual(rawIndexEntries(Mixed, 'a'), expectedIndexEntries(Mixed, 'a'));
+	});
+
+	// Starts building a JS graph over 20 rows and has the writer thread commit `write` during the first insert,
+	// once that has read the graph as empty: an insert draws its level after it finds no entry point.
+	async function buildGraphWhileWriting(name, write) {
+		const schemaOf = (indexed) =>
+			`type ${name} @table(database: "${DATABASE}") { id: ID @primaryKey v: [Float]${indexed ? ' @indexed(type: "HNSW", nativePlane: false)' : ''} }`;
+		await loadGQLSchema(schemaOf(false));
+		let Graph = getDatabases()[DATABASE][name];
+		for (let i = 0; i < 20; i++) await Graph.put({ id: rowId(i), v: [1 + (i % 7), 1 + (i % 5), 1 + (i % 3), 1] });
+		const writeFromOtherThread = startWriter(name, [write]);
+		await loadGQLSchema(schemaOf(true));
+		Graph = getDatabases()[DATABASE][name];
+		assert.ok(Graph.indexingOperation, 'declaring the index starts a backfill');
+		const vectors = Graph.indices.v.customIndex;
+		const { random } = vectors;
+		let written = false;
+		vectors.random = () => {
+			if (!written) {
+				written = true;
+				writeFromOtherThread();
+			}
+			return random.call(vectors);
+		};
+		await Graph.indexingOperation;
+		assert.ok(written, 'the write landed during an insert');
+		writeFromOtherThread.assertSucceeded();
+		return Graph;
+	}
+
+	// A build that overwrites the writer's entry point cuts the written row off, and the scan is already past it.
+	it('links its rows to the graph that a writer started while the build read it as empty', async () => {
+		const Graph = await buildGraphWhileWriting('HeldGraph', { put: { id: 'before-row-0', v: [-1, -1, -1, -1] } });
+		const found = [];
+		for await (const { id } of Graph.search({ sort: { attribute: 'v', target: [1, 1, 1, 1] }, limit: 50 }))
+			found.push(id);
+		assert.deepStrictEqual(found.sort(), ['before-row-0', ...Array.from({ length: 20 }, (_, i) => rowId(i))]);
+	});
+
+	it('leaves out a row that a writer deletes while the build inserts it', async () => {
+		const Graph = await buildGraphWhileWriting('HeldDelete', { delete: rowId(0) });
+		assert.strictEqual(Graph.indices.v.getSync(rowId(0)), undefined);
+		assert.notStrictEqual(Graph.indices.v.getSync(rowId(1)), undefined);
 	});
 });
