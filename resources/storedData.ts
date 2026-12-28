@@ -6,8 +6,9 @@ export function storedDataMark(value: any): boolean | undefined {
 	return value[STORED_DATA] ?? marks.get(value);
 }
 
+/** A record can have a computed attribute named `headers`, so the prototype is asked first. */
 export function isResponseObject(value: any): boolean {
-	return Boolean(value?.headers && storedDataMark(value) !== true);
+	return value != null && value[STORED_DATA] !== true && Boolean(value.headers) && marks.get(value) !== true;
 }
 
 /** Unlike an instance, which inherits its table's answer, such a value can be copied. */
@@ -27,18 +28,24 @@ export function isPlainObject(value: any): boolean {
 	return value != null && Object.hasOwn(value, 'constructor') && Object.getPrototypeOf(value)?.constructor === Object;
 }
 
-/**
- * A value read out of a record. The record cache shares it with later reads, which may return it as a response, so a
- * copy takes the mark. An instance of a class is left as it is: only code can have put one there.
- */
-export function storedAttributeValue(value: any): any {
-	if (typeof value?.then === 'function') return value.then(storedAttributeValue);
-	if (!value?.headers || storedDataMark(value) !== undefined) return value;
+/** A marked copy of a plain object. Anything else is returned as it is: only code can have made it. */
+export function markedCopy(value: any, stored = true): any {
 	const prototype = Object.getPrototypeOf(value);
 	if (prototype !== null && !isPlainObject(value)) return value;
 	return markStoredData(
 		prototype === null || typeof value.toJSON === 'function'
 			? Object.create(prototype, Object.getOwnPropertyDescriptors(value))
-			: { ...value }
+			: { ...value },
+		stored
 	);
+}
+
+/**
+ * A value read out of a record. The record cache shares it with later reads, which may return it as a response, so a
+ * copy takes the mark. `selecting`: a select is still to be applied, and can reach a nested value that has `headers`.
+ */
+export function storedAttributeValue(value: any, selecting = false): any {
+	if (typeof value?.then === 'function') return value.then((value: any) => storedAttributeValue(value, selecting));
+	if (selecting ? value == null || typeof value !== 'object' : !value?.headers) return value;
+	return storedDataMark(value) === undefined ? markedCopy(value) : value;
 }

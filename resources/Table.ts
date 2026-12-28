@@ -226,6 +226,7 @@ import {
 	isPlainObject,
 	isResponseObject,
 	markStoredData,
+	markedCopy,
 	storedAttributeValue,
 	storedDataMark,
 } from './storedData.ts';
@@ -5830,7 +5831,7 @@ export function makeTable(options): TableResourceClass {
 			}
 			if (target?.property) {
 				TableResource._refuseScopedRelationships(target.property, this.getContext());
-				return storedAttributeValue(this.getProperty(target.property));
+				return storedAttributeValue(this.getProperty(target.property), target.select != null);
 			}
 			if (!constructor.getReturnMutable) {
 				// if we are not explicitly using getReturnMutable, return the frozen record
@@ -14218,7 +14219,7 @@ export function makeTable(options): TableResourceClass {
 	}
 	registerStoreTable(primaryStore, () => isNodeLocalTable(TableResource));
 	tableSubscribeMethods.add(TableResource.prototype.subscribe);
-	tableGetMethods.add(tableGet);
+	tableReadMethods.add(tableGet).add(tableGetResource);
 	return TableResource;
 	/**
 	 * Every subscription's live listener, one function for the table: the commit broadcast calls it with
@@ -15022,7 +15023,7 @@ export function makeTable(options): TableResourceClass {
 	}
 	/** After a write, an instance holds the object that was stored. The caller can hold it too, so a copy is marked. */
 	function markStoredRecord(record: any) {
-		return storedDataMark(record) === undefined ? markStoredData({ ...record }, rowsAreStoredData()) : record;
+		return storedDataMark(record) === undefined ? markedCopy(record, rowsAreStoredData()) : record;
 	}
 	function markResidentRecord(loaded: Entry | undefined) {
 		if (loaded?.value && typeof loaded.value === 'object') markStoredData(loaded.value, rowsAreStoredData());
@@ -18890,10 +18891,13 @@ const tableSubscribeMethods = new WeakSet<Function>();
 export function isTableSubscribe(method: unknown): boolean {
 	return typeof method === 'function' && tableSubscribeMethods.has(method);
 }
-const tableGetMethods = new WeakSet<Function>();
+const tableReadMethods = new WeakSet<Function>();
 function answersStoredData(source: any): boolean {
 	return (
-		source.get === Resource.get && tableGetMethods.has(source.prototype?.get) && source.prototype[STORED_DATA] === true
+		source.get === Resource.get &&
+		tableReadMethods.has(source.getResource) &&
+		tableReadMethods.has(source.prototype?.get) &&
+		source.prototype[STORED_DATA] === true
 	);
 }
 /**

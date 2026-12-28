@@ -1678,7 +1678,7 @@ export function projectRecord(context: any, select: any, transform: (record: any
 	);
 }
 function markProjection(select: any, record: any, projected: any) {
-	if (!projected?.headers || storedDataMark(projected) !== undefined) return projected;
+	if (projected == null || storedDataMark(projected) !== undefined || !projected.headers) return projected;
 	const stored = storedDataMark(record);
 	if (stored === undefined) return projected;
 	if (isScalarSelect(select)) return storedAttributeValue(projected);

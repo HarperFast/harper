@@ -121,6 +121,7 @@ describe('REST serves stored records as data', () => {
 			name: 'kept',
 			meta: { headers: { 'x-stored': 'yes' }, status: 418, body: 'raw' },
 		});
+		await Records.put({ id: 'deeper', meta: { inner: { headers: { 'x-stored': 'yes' }, status: 418 } } });
 	});
 
 	it('returns the whole record, with its own validators, for GET', async () => {
@@ -199,6 +200,16 @@ describe('REST serves stored records as data', () => {
 		}
 	});
 
+	it('returns what a select takes out of an attribute read by itself', async () => {
+		const inner = { headers: { 'x-stored': 'yes' }, status: 418 };
+		for (const name of ['Default', 'True']) {
+			const response = await request('GET', `/${name}/deeper.meta?select(inner)`);
+			assertServedAsData(response, name);
+			// only loadAsInstance = true applies the select as well
+			assert.deepStrictEqual(await jsonOf(response), name === 'True' ? inner : { inner }, name);
+		}
+	});
+
 	it('serves a select that resolves asynchronously', async () => {
 		const Computed = makeTable('Computed', [{ name: 'headers', computed: true }]);
 		Computed.setComputedAttribute('headers', async () => ({ 'x-stored': 'yes' }));
@@ -262,6 +273,16 @@ describe('REST serves stored records as data', () => {
 		await Computed.put({ id: 'one', name: 'kept' });
 		calls = 0;
 		assert.strictEqual((await Computed.get('one')).name, 'kept');
+		const send = serve({ Computed });
+		const selected = await send('GET', '/Computed/one?select(id,name)');
+		assert.deepStrictEqual(await jsonOf(selected), { id: 'one', name: 'kept' });
+		assert.strictEqual(calls, 0);
+		const whole = await send('GET', '/Computed/one');
+		assertServedAsData(whole);
+		await bytesOf(whole);
+		calls = 0;
+		const revalidate = { ...JSON_ONLY, 'if-none-match': whole.headers.get('ETag') };
+		assert.strictEqual((await send('GET', '/Computed/one', revalidate)).status, 304);
 		assert.strictEqual(calls, 0);
 	});
 
@@ -342,16 +363,16 @@ describe('REST serves stored records as data', () => {
 						const data = { id: 'written', name: 'kept', headers, status: 418, meta };
 						const response = await send(method, `/${name}/written${query}`, JSON_ONLY, { data });
 						assert.strictEqual(response.headers.get('x-stored') ?? null, null, label);
-						// LMDB does not show the write inside its own transaction, so there can be nothing to select
+						// LMDB does not show the write inside its own transaction: a read finds the earlier row, or after a
+						// put through an instance nothing
 						if (!isRocksDB && response.status === 204) continue;
 						assert.strictEqual(response.status, 200, label);
 						const body = await jsonOf(response);
-						if (!isRocksDB) {
-							assert.ok(!body.id || body.headers, label);
-							continue;
-						}
 						if (query === '?select(meta)') assert.deepStrictEqual(body, meta, label);
-						else assert.deepStrictEqual(body.headers, headers, label);
+						else if (isRocksDB) assert.deepStrictEqual(body.headers, headers, label);
+						else if (method === 'PUT' && (name === 'Default' || name === 'True'))
+							assert.deepStrictEqual(body, {}, label);
+						else assert.ok(body.id === 'written' && body.headers, label);
 					}
 				}
 			}
@@ -471,6 +492,27 @@ describe('REST serves what code built as a response', () => {
 		}
 	});
 
+	it('honors headers that an object only has a getter for', async () => {
+		class Reply {
+			#headers = new Map([['x-built', 'yes']]);
+			status = 202;
+			body = 'built';
+			get headers() {
+				return this.#headers;
+			}
+		}
+		const send = serve({
+			Getter: class extends Resource {
+				static get() {
+					return new Reply();
+				}
+			},
+		});
+		const response = await send('GET', '/Getter/one');
+		assert.strictEqual(response.status, 202);
+		assert.strictEqual(response.headers.get('x-built'), 'yes');
+	});
+
 	it('does not let a select of a stored value change what code returning that value means', async () => {
 		for (const url of ['/Plain/one?select(saved)', '/Plain/one.saved'])
 			assert.strictEqual((await request('GET', url)).status, 200);
@@ -535,6 +577,27 @@ describe('REST reads of tables with a source', () => {
 			}
 		}
 		assert.strictEqual(calls, 2);
+	});
+
+	it("returns a source's answer that is not a record as it is", async () => {
+		const Cache = makeTable('CacheOfOther');
+		const answers = {
+			array: () => [{ name: 'kept' }],
+			map: () => new Map([['name', 'kept']]),
+			bytes: () => new Uint8Array([1, 2, 3]),
+		};
+		Cache.sourcedFrom({ get: (id) => answers[id]() });
+		for (const id in answers) {
+			const { constructor } = answers[id]();
+			for (const read of ['filled', 'cached']) {
+				const answer = await Cache.get(id);
+				assert.ok(answer instanceof constructor, `${id} ${read}`);
+				if (id === 'array') assert.deepStrictEqual([...answer], answers.array(), read);
+				await committed(Cache, id);
+			}
+		}
+		const response = await serve({ Cache })('GET', '/Cache/array');
+		assert.deepStrictEqual(await jsonOf(response), [{ name: 'kept' }]);
 	});
 
 	it('keeps the headers of one response out of the cached row', async () => {
@@ -622,6 +685,18 @@ describe('REST reads of tables with a source', () => {
 		const response = await request('GET', '/Cache/replayed');
 		assert.strictEqual(response.headers.get('x-source'), 'yes');
 		assert.deepStrictEqual(await jsonOf(response), { from: 'source' });
+	});
+
+	it('replays what a source table with a getResource of its own answers', async () => {
+		class Origin extends makeTable('OriginOverride', [], 'stored_records_origin') {
+			static getResource() {
+				return { get: () => ({ headers: { 'x-source': 'yes' }, name: 'kept' }) };
+			}
+		}
+		const Cache = makeTable('CacheOfOverride', [{ name: 'headers', type: 'Any' }]);
+		Cache.sourcedFrom(Origin);
+		const response = await serve({ Cache })('GET', '/Cache/one');
+		assert.strictEqual(response.headers.get('x-source'), 'yes');
 	});
 
 	it('serves rows as data where tables are each a source of the other', async () => {

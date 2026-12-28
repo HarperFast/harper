@@ -95,9 +95,11 @@ function finalizeResponse(
 	target?: RequestTarget,
 	resource?: typeof Resource
 ) {
+	let ownHeaders = responseData.headers;
 	if (Object.isFrozen(responseData)) {
 		// make a copy if it is a frozen record
 		responseData = Object.assign({}, responseData);
+		ownHeaders = new Headers(ownHeaders);
 	} else if (entryMap.has(responseData) || isMarkedStoredData(responseData)) {
 		// A table/cache record handed to us for the response is also the live object that the
 		// resolving read queued for its store commit (see getFromSource in Table.ts, which shares
@@ -114,11 +116,11 @@ function finalizeResponse(
 		// own property — a schema shape that shouldn't exist. See HarperFast/harper#1702. A record from another
 		// node has no entry, only the mark, and can still be waiting to be stored as a replica.
 		responseData = Object.assign(Object.create(Object.getPrototypeOf(responseData)), responseData);
+		// headers are merged into a stored Map or Headers in place, and the record still holds it
+		ownHeaders = new Headers(ownHeaders);
 	}
-	// either copy still shares a stored Map with the record, and headers are merged into a Map in place
-	if (responseData.headers?.constructor === Map) responseData.headers = new Map(responseData.headers);
 	// merge headers from response
-	const responseHeaders = mergeHeaders(responseData.headers, headers);
+	const responseHeaders = mergeHeaders(ownHeaders, headers);
 	if (responseData.headers !== responseHeaders)
 		// if we rebuilt the headers, reassign it, but we don't want to assign to a Response object (which should already
 		// have a valid Headers object) or it will throw an error
