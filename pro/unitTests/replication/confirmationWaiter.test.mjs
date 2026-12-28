@@ -49,6 +49,7 @@ import {
 	CONFIRMATION_STATUS_POSITION,
 	PEER_CONFIRMATION_MARKERS_POSITION,
 	REPLICATION_SHARED_STATUS_SLOTS,
+	SENDS_PARTIAL_POSITION,
 } from '#src/pro/replication/sharedStatusSlots';
 
 function keyStatus(confirmed) {
@@ -397,14 +398,16 @@ describe('createConfirmationWaiter', () => {
 });
 
 describe('a peer the write was not checked against', () => {
-	const recipients = new Set(['recipient']);
+	const recipients = new Map([['recipient', { name: 'recipient', row: {} }]]);
 
 	it('is not credited by its status when the wait starts', () => {
 		const confirmationsByNode = new Map([
 			['recipient', new Map([['data', keyStatus(100)]])],
 			['other', new Map([['data', keyStatus(100)]])],
 		]);
-		expect(countAlreadyConfirmedPeers(confirmationsByNode, 'data', 100, 0, recipients)).to.deep.equal(recipients);
+		expect(countAlreadyConfirmedPeers(confirmationsByNode, 'data', 100, 0, recipients)).to.deep.equal(
+			new Set(['recipient'])
+		);
 	});
 
 	it('does not settle the wait by acknowledging', async () => {
@@ -427,6 +430,48 @@ describe('a peer the write was not checked against', () => {
 		notifyConfirmedWaiters(awaiting, 'recipient', keyStatus(100));
 		await wait;
 		expect(awaiting.size).to.equal(0);
+	});
+});
+
+describe('a peer whose sender skips a table', () => {
+	const partialStatus = (confirmed) => {
+		const status = keyStatus(confirmed);
+		status[SENDS_PARTIAL_POSITION] = 1;
+		return status;
+	};
+	const creditable = (peer) => new Map([['peer', { name: 'peer', ...peer }]]);
+	const credited = (status, peer) =>
+		countAlreadyConfirmedPeers(new Map([['peer', new Map([['data', status]])]]), 'data', 100, 0, creditable(peer)).size;
+
+	it('is credited only while it has a row', () => {
+		expect(credited(partialStatus(100), { row: {} })).to.equal(1);
+		expect(credited(partialStatus(100), { route: {} })).to.equal(0);
+		expect(credited(keyStatus(100), { route: {} })).to.equal(1);
+	});
+
+	it('is not credited later in the wait, though a new subscription takes every table', async () => {
+		const awaiting = new Set();
+		const peers = creditable({ route: {} });
+		const wait = createConfirmationWaiter(
+			awaiting,
+			'data',
+			100,
+			1,
+			20,
+			new Set(),
+			undefined,
+			undefined,
+			0,
+			undefined,
+			peers
+		);
+		notifyConfirmedWaiters(awaiting, 'peer', partialStatus(0));
+		notifyConfirmedWaiters(awaiting, 'peer', keyStatus(100));
+		const error = await wait.then(
+			() => undefined,
+			(error) => error
+		);
+		expect(error?.statusCode).to.equal(504);
 	});
 });
 

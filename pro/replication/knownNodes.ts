@@ -13,7 +13,7 @@ import * as env from '../../utility/environment/environmentManager.js';
 import { CONFIG_PARAMS } from '../../utility/hdbTerms.ts';
 import { logger } from '../../utility/logging/logger.ts';
 import { isExplicitDatabaseSubscription, isReplicatedDatabase } from './replicatedDatabases.ts';
-import { getReplicationRecipients, routeOnlyPeerNames } from './recipients.ts';
+import { getReplicationRecipients, routeOnlyPeerNames, stillPeers, type ReplicationPeer } from './recipients.ts';
 import {
 	ACKED_CONFIRMATION_MARKER_POSITION,
 	CONFIRMATION_MARKERS_SUPPORTED,
@@ -22,6 +22,7 @@ import {
 	PEER_CONFIRMATION_MARKERS_POSITION,
 	REPLICATION_SHARED_STATUS_SLOTS,
 	resetReplicationSharedStatus,
+	SENDS_PARTIAL_POSITION,
 } from './sharedStatusSlots.ts';
 import { createBackoff } from './backoff.ts';
 import { countSendingTo } from './residencyTopology.ts';
@@ -785,7 +786,22 @@ type AwaitingReplication = {
 	marker: number;
 	onConfirm: (nodeName: string) => void;
 	settled: boolean;
+	creditable?: CreditablePeers;
 };
+/**
+ * The peers a write was checked against: another can acknowledge without having been sent every table. One known only
+ * by a route is dropped for the rest of the wait once its sender skips a table.
+ */
+type CreditablePeers = Map<string, ReplicationPeer>;
+
+function credits(peers: CreditablePeers | undefined, nodeName: string, status: Float64Array): boolean {
+	if (!peers) return true;
+	const peer = peers.get(nodeName);
+	if (!peer) return false;
+	if (peer.row || status[SENDS_PARTIAL_POSITION] !== 1) return true;
+	peers.delete(nodeName);
+	return false;
+}
 
 /**
  * Per database: `[latest marker, waiters]`. A marker taken after a write commits is acknowledged by a capable peer
@@ -845,13 +861,13 @@ export function countAlreadyConfirmedPeers(
 	databaseName: string,
 	txnTime: number,
 	marker = 0,
-	creditable?: ReadonlySet<string>
+	creditable?: CreditablePeers
 ): Set<string> {
 	const confirmedPeers = new Set<string>();
 	for (const [nodeName, confirmationsForNode] of confirmationsByNode) {
-		if (creditable && !creditable.has(nodeName)) continue;
 		const replicatedTime = confirmationsForNode.get(databaseName);
-		if (replicatedTime && peerConfirms(replicatedTime, { txnTime, marker })) confirmedPeers.add(nodeName);
+		if (!replicatedTime || !credits(creditable, nodeName, replicatedTime)) continue;
+		if (peerConfirms(replicatedTime, { txnTime, marker })) confirmedPeers.add(nodeName);
 	}
 	return confirmedPeers;
 }
@@ -909,7 +925,8 @@ export function notifyConfirmedWaiters(
 	nodeName: string,
 	status: Float64Array
 ): void {
-	for (const waiter of awaiting) if (peerConfirms(status, waiter)) waiter.onConfirm(nodeName);
+	for (const waiter of awaiting)
+		if (credits(waiter.creditable, nodeName, status) && peerConfirms(status, waiter)) waiter.onConfirm(nodeName);
 }
 
 /**
@@ -920,9 +937,6 @@ export function notifyConfirmedWaiters(
  * `residentPeerLists`: one list of other resident nodes per distinct residency among the written
  * records. A non-resident's watermark passes `txnTime` without it holding the record, so each list
  * must reach `confirmationCount` on its own (harper-pro#1031).
- *
- * `creditable`: the peers the write was checked against. Another peer can acknowledge without having been sent
- * every table.
  */
 export function createConfirmationWaiter(
 	awaiting: Set<AwaitingReplication>,
@@ -935,7 +949,7 @@ export function createConfirmationWaiter(
 	peersGone?: PeersGoneWatch,
 	marker = 0,
 	onSettled?: () => void,
-	creditable?: ReadonlySet<string>
+	creditable?: CreditablePeers
 ): Promise<void> {
 	const residentGroups = residentPeerLists?.length ? residentPeerLists : undefined;
 	const isConfirmed = (confirmed: Set<string>) => {
@@ -979,9 +993,10 @@ export function createConfirmationWaiter(
 			txnTime,
 			marker,
 			settled: false,
+			creditable,
 			onConfirm: (nodeName) => {
 				if (entry.settled) return; // a peer that acks after we've already timed out is a no-op, not a double-resolve
-				if (confirmed.has(nodeName) || (creditable && !creditable.has(nodeName))) return;
+				if (confirmed.has(nodeName)) return;
 				confirmed.add(nodeName);
 				if (isConfirmed(confirmed)) {
 					settle();
@@ -1046,14 +1061,6 @@ function watchWaiter(waiter: WatchedWaiter): void {
 function unwatchWaiter(waiter: WatchedWaiter): void {
 	watchedWaiters.delete(waiter);
 }
-// recipients read once per sweep, not once per pending waiter
-let sweepRecipients: Map<string, { name: string }[]> | undefined;
-function recipientsDuringSweep(databaseName: string): { name: string }[] {
-	if (!sweepRecipients) return getReplicationRecipients(databaseName);
-	let recipients = sweepRecipients.get(databaseName);
-	if (!recipients) sweepRecipients.set(databaseName, (recipients = getReplicationRecipients(databaseName)));
-	return recipients;
-}
 /** One pass of the shared sweep; exported so tests can drive it with their own clock. */
 export function sweepWatchedWaiters(now = performance.now()): void {
 	if (!watchedWaiters.size) {
@@ -1061,33 +1068,28 @@ export function sweepWatchedWaiters(now = performance.now()): void {
 		peersGoneSweep = undefined;
 		return;
 	}
-	sweepRecipients = new Map();
-	try {
-		for (const waiter of watchedWaiters) {
-			let reachable: boolean;
-			try {
-				reachable = waiter.reachable();
-			} catch (error) {
-				logger.debug?.('Could not check the peers a lock-governed confirmation waits on', error);
-				reachable = true;
-			}
-			if (reachable) waiter.unreachableSince = -1;
-			else if (waiter.unreachableSince < 0) waiter.unreachableSince = now;
-			else if (now - waiter.unreachableSince >= waiter.graceMs) waiter.fail(now - waiter.unreachableSince);
+	for (const waiter of watchedWaiters) {
+		let reachable: boolean;
+		try {
+			reachable = waiter.reachable();
+		} catch (error) {
+			logger.debug?.('Could not check the peers a lock-governed confirmation waits on', error);
+			reachable = true;
 		}
-	} finally {
-		sweepRecipients = undefined;
+		if (reachable) waiter.unreachableSince = -1;
+		else if (waiter.unreachableSince < 0) waiter.unreachableSince = now;
+		else if (now - waiter.unreachableSince >= waiter.graceMs) waiter.fail(now - waiter.unreachableSince);
 	}
 }
 
-/** Whether the peers this node is sending `databaseName` to right now could still confirm the wait. */
+/** Whether those of `recipients` this node is sending `databaseName` to right now could still confirm the wait. */
 export function lockConfirmersReachable(
 	databaseName: string,
 	confirmationCount: number,
 	confirmed: ReadonlySet<string>,
-	residentPeerLists?: string[][]
+	residentPeerLists?: string[][],
+	recipients: { name: string }[] = getReplicationRecipients(databaseName)
 ): boolean {
-	const recipients = recipientsDuringSweep(databaseName);
 	if (!residentPeerLists?.length)
 		return confirmed.size + countSendingTo(databaseName, recipients, confirmed) >= confirmationCount;
 	for (const residents of residentPeerLists)
@@ -1147,13 +1149,14 @@ const LOCK_OPT_OUT =
  * Refuse, before the write is committed, a confirmation this node could never collect: more peers than it
  * replicates `databaseName` to, or than a written record's residents among them. A lock-governed count is
  * also refused while too few of them are connected, rather than left to wait for peers that are gone.
+ * Returns the peers it counted, for the wait to credit.
  */
 function assertConfirmationFeasible(
 	databaseName: string,
 	confirmationCount: number,
 	residentPeerLists?: string[][],
 	lockGoverned = false
-) {
+): ReplicationPeer[] {
 	const recipients = getReplicationRecipients(databaseName);
 	if (confirmationCount > recipients.length) {
 		const names = recipients.map((node) => node.name).join(', ');
@@ -1162,7 +1165,7 @@ function assertConfirmationFeasible(
 		);
 	}
 	if (residentPeerLists) assertResidentsReachable(residentPeerLists, recipients, confirmationCount, databaseName);
-	if (!lockGoverned) return;
+	if (!lockGoverned) return recipients;
 	let connected = countSendingTo(databaseName, recipients);
 	let of = recipients.length;
 	if (connected >= confirmationCount && residentPeerLists)
@@ -1177,6 +1180,7 @@ function assertConfirmationFeasible(
 			`Cannot commit a write made under a cluster record lock: it needs confirmation from ${confirmationCount} peer(s) for database "${databaseName}", and this node is sending it to ${connected} of ${of} right now. This database's writes were not committed, though another database's in the same transaction may have been; retry once a peer reconnects. ${LOCK_OPT_OUT}`,
 			503
 		);
+	return recipients;
 }
 
 // keyed by store, not name: a database dropped and created again has a new store, which its senders read
@@ -1236,7 +1240,8 @@ replicationConfirmation(
 		confirmationCount,
 		residentPeerLists?: string[][],
 		automatic = false,
-		lockGoverned = false
+		lockGoverned = false,
+		checkedPeers?: ReplicationPeer[]
 	): Promise<void> => {
 		trackConfirmations();
 		// no hdb_nodes event announces these peers
@@ -1246,7 +1251,7 @@ replicationConfirmation(
 			awaiting = new Set();
 			commitsAwaitingReplication.set(databaseName, awaiting);
 		}
-		const recipients = new Set(getReplicationRecipients(databaseName).map((peer) => peer.name));
+		const creditable = stillPeers(checkedPeers ?? getReplicationRecipients(databaseName));
 		const demand = demandFor(databaseName);
 		let marker = 0;
 		let onSettled: (() => void) | undefined;
@@ -1264,18 +1269,20 @@ replicationConfirmation(
 			txnTime,
 			confirmationCount,
 			replicationConfirmationTimeout(automatic),
-			countAlreadyConfirmedPeers(replicationConfirmationFloat64s, databaseName, txnTime, marker, recipients),
+			countAlreadyConfirmedPeers(replicationConfirmationFloat64s, databaseName, txnTime, marker, creditable),
 			residentPeerLists,
 			lockGoverned
 				? {
 						reachable: (confirmed) =>
-							lockConfirmersReachable(databaseName, confirmationCount, confirmed, residentPeerLists),
+							lockConfirmersReachable(databaseName, confirmationCount, confirmed, residentPeerLists, [
+								...creditable.values(),
+							]),
 						graceMs: PING_TIMEOUT,
 					}
 				: undefined,
 			marker,
 			onSettled,
-			recipients
+			creditable
 		);
 	},
 	assertConfirmationFeasible

@@ -166,6 +166,7 @@ import {
 	LAST_SEND_LOG_BREAK_RECONNECT_TIME_POSITION,
 	ACKED_CONFIRMATION_MARKER_POSITION,
 	PEER_CONFIRMATION_MARKERS_POSITION,
+	SENDS_PARTIAL_POSITION,
 	CONFIRMATION_MARKERS_SUPPORTED,
 	CONFIRMATION_MARKERS_UNKNOWN,
 	CONFIRMATION_MARKERS_UNSUPPORTED,
@@ -12030,6 +12031,10 @@ export function replicateOverWS(
 									: undefined;
 								lastConfirmationMarkerSent = 0;
 								if (sendsOwnLog && confirmationStatus) {
+									confirmationStatus[SENDS_PARTIAL_POSITION] =
+										sendExcludedTables || !firstNode.replicateByDefault || sentTableSet() !== replicatingTableSet()
+											? 1
+											: 0;
 									confirmationStatus[PEER_CONFIRMATION_MARKERS_POSITION] = !peerCapabilitiesLearned
 										? CONFIRMATION_MARKERS_UNKNOWN
 										: markersSupported

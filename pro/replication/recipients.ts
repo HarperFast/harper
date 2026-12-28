@@ -8,6 +8,7 @@ import {
 	getExcludedTablesForRouteEntries,
 	getHDBNodeTable,
 	getNodeURL,
+	getReplicationSharedStatus,
 	iterateRoutes,
 	peersWithRows,
 	routeEntriesIncludePeer,
@@ -15,8 +16,9 @@ import {
 	type NodeRecord,
 } from './knownNodes.ts';
 import { isExplicitDatabaseSubscription, isReplicatedDatabase } from './replicatedDatabases.ts';
+import { SENDS_PARTIAL_POSITION } from './sharedStatusSlots.ts';
 
-interface ReplicationPeer {
+export interface ReplicationPeer {
 	name: string;
 	row?: Partial<NodeRecord>;
 	route?: any;
@@ -70,7 +72,15 @@ export function sendsDatabaseTo(
 	return ownRowSends(selfReplicates, name, databaseName);
 }
 
-let cached: { nodes: unknown; routes: unknown; peers: ReplicationPeer[]; routeOnly: string[] } | undefined;
+let cached:
+	| {
+			nodes: unknown;
+			routes: unknown;
+			peers: ReplicationPeer[];
+			byName: Map<string, ReplicationPeer>;
+			routeOnly: string[];
+	  }
+	| undefined;
 
 function knownPeers() {
 	const nodes: any[] = peersWithRows();
@@ -79,7 +89,13 @@ function knownPeers() {
 		const peers = mergePeers(nodes, Array.isArray(routes) ? routes : [], getThisNodeName(), getThisNodeUrl(), (name) =>
 			getHDBNodeTable().primaryStore.getSync(name)
 		);
-		cached = { nodes, routes, peers, routeOnly: peers.filter((peer) => !peer.row).map((peer) => peer.name) };
+		cached = {
+			nodes,
+			routes,
+			peers,
+			byName: new Map(peers.map((peer) => [peer.name, peer])),
+			routeOnly: peers.filter((peer) => !peer.row).map((peer) => peer.name),
+		};
 	}
 	return cached;
 }
@@ -123,34 +139,35 @@ export const routeOnlyPeerNames = (): string[] => knownPeers().routeOnly;
 export function routeOnlyPeer(name: unknown): any {
 	// the peer list can trail a row written or deleted a moment ago
 	if (typeof name !== 'string' || !name || getHDBNodeTable().primaryStore.getSync(name) !== undefined) return undefined;
-	return knownPeers().peers.find((peer) => peer.name === name)?.route;
+	return knownPeers().byName.get(name)?.route;
 }
 
-const namesWithIds = new WeakMap<object, Set<string>>();
+const statusesOfIdentified = new WeakMap<object, Map<string, Float64Array>>();
 
 /**
- * A route can name a node by an address its row does not have. The handshake refuses that name, so no id is minted for
- * it, and a write, recovery or removal waiting for it would wait forever.
+ * The replication status of a peer that has an origin id here. A route can name a node by an address its row does not
+ * have. The handshake refuses that name, so no id is minted for it, and a write, recovery or removal waiting for it
+ * would wait forever.
  */
-function hasOriginId(name: string, databaseName: string): boolean {
+function identifiedStatus(name: string, databaseName: string): Float64Array | undefined {
 	let without: Set<any> | undefined;
 	for (const tableName in databases[databaseName]) {
 		const auditStore = databases[databaseName][tableName]?.auditStore;
 		if (!auditStore || without?.has(auditStore)) continue;
-		let names = namesWithIds.get(auditStore);
-		if (names?.has(name)) return true;
+		let statuses = statusesOfIdentified.get(auditStore);
+		let status = statuses?.get(name);
+		if (status) return status;
 		if (Object.hasOwn(exportIdMapping(auditStore), name)) {
-			if (!names) namesWithIds.set(auditStore, (names = new Set()));
-			names.add(name);
-			return true;
+			if (!statuses) statusesOfIdentified.set(auditStore, (statuses = new Map()));
+			statuses.set(name, (status = getReplicationSharedStatus(auditStore, databaseName, name)));
+			return status;
 		}
 		(without ??= new Set()).add(auditStore);
 	}
-	return false;
 }
 
 const isIdentified = (peer: ReplicationPeer, databaseName: string) =>
-	!!peer.row || hasOriginId(peer.name, databaseName);
+	!!peer.row || !!identifiedStatus(peer.name, databaseName);
 
 /** The send gate matches a plain string `replication.databases` by substring. */
 const servesDatabase = (replicated: any, databaseName: string, sameShard: () => boolean) =>
@@ -180,8 +197,19 @@ function identifiedRecipients(databaseName: string): ReplicationPeer[] {
 export function getReplicationRecipients(databaseName: string): ReplicationPeer[] {
 	return identifiedRecipients(databaseName).filter(
 		// an acknowledgment does not say which tables the sender skipped
-		({ name, row, route }) => row || !getExcludedTablesForRouteEntries(route.replicates?.sendsTo, name, databaseName)
+		({ name, row, route }) =>
+			row ||
+			(!getExcludedTablesForRouteEntries(route.replicates?.sendsTo, name, databaseName) &&
+				identifiedStatus(name, databaseName)?.[SENDS_PARTIAL_POSITION] !== 1)
 	);
+}
+
+/** The peers a write was checked against, by name, without any removed since. */
+export function stillPeers(checked: ReplicationPeer[]): Map<string, ReplicationPeer> {
+	const { byName } = knownPeers();
+	const still = new Map<string, ReplicationPeer>();
+	for (const peer of checked) if (byName.has(peer.name)) still.set(peer.name, peer);
+	return still;
 }
 
 /** The recipients that can return this node's writes. A peer known only by a send-only route never does. */

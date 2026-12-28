@@ -70,6 +70,8 @@ export const CONFIRMATION_MARKERS_UNKNOWN = 0;
 export const CONFIRMATION_MARKERS_UNSUPPORTED = 1;
 export const CONFIRMATION_MARKERS_SUPPORTED = 2;
 export const RECORD_LOCK_HOMES_DIGEST_CHANGES_POSITION = allocate();
+// Written with PEER_CONFIRMATION_MARKERS_POSITION: 1 while that connection skips a replicating table.
+export const SENDS_PARTIAL_POSITION = allocate();
 
 export const REPLICATION_SHARED_STATUS_SLOTS = 64;
 export const ALLOCATED_SLOTS = cursor;

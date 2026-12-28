@@ -244,6 +244,25 @@ describe('Replication confirmation defaults', () => {
 			assert.equal(await First.get(id), null);
 		});
 
+		it('hands each wait what the check before its commit returned', async () => {
+			const waited = {};
+			registerConfirmation(
+				(databaseName, ...rest) => {
+					waited[databaseName] = rest.at(-1);
+				},
+				(databaseName) => [`peer of ${databaseName}`]
+			);
+			setReplicationConfirmationDefaults({ writes: 1 });
+			await transaction({}, async () => {
+				await First.put({ id: nextId() });
+				await Second.put({ id: nextId() });
+			});
+			assert.deepStrictEqual(waited, {
+				'confirmation-default-first': ['peer of confirmation-default-first'],
+				'confirmation-default-second': ['peer of confirmation-default-second'],
+			});
+		});
+
 		it('refuses a default outside the non-negative integers', () => {
 			for (const value of [-1, 1.5, Number.NaN, '1'])
 				assert.throws(() => setReplicationConfirmationDefaults({ writes: value }), TypeError);

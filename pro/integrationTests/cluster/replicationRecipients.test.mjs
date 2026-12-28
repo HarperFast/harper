@@ -66,12 +66,12 @@ async function startPair(started, databases, { directions = [], shards = [] } = 
 	return starts.map((start) => start.value);
 }
 
-const createTable = (node, database) =>
-	ensureTableExists(node, { database, table: TABLE, primary_key: 'id', attributes: [{ name: 'id', type: 'ID' }] });
+const createTable = (node, database, table = TABLE) =>
+	ensureTableExists(node, { database, table, primary_key: 'id', attributes: [{ name: 'id', type: 'ID' }] });
 
 /** `replicatedConfirmation` left out takes the configured default, 1. */
-const write = (node, id, { database = 'data', ...options } = {}) =>
-	postOperation(node, { operation: 'upsert', database, table: TABLE, records: [{ id }], ...options });
+const write = (node, id, options) =>
+	postOperation(node, { operation: 'upsert', database: 'data', table: TABLE, records: [{ id }], ...options });
 
 const holds = (node, id) =>
 	waitForCondition(
@@ -297,6 +297,42 @@ suite('replication recipients: a peer known only through a static route', { time
 			assert.deepStrictEqual(fence.body.databases.data.peers, [core.hostname]);
 		}
 	);
+});
+
+suite('replication recipients: a routed peer that leaves out a table', { timeout: 180_000 }, () => {
+	const started = [];
+	const LEFT_OUT = 'left_out';
+	let sender, receiver;
+
+	before(async () => {
+		[sender, receiver] = await startPair(started, ['data'], {
+			directions: [undefined, { sends: true, receivesFrom: [{ database: 'data', excludeTables: [LEFT_OUT] }] }],
+		});
+		for (const node of [sender, receiver]) {
+			await createTable(node, 'data');
+			await createTable(node, 'data', LEFT_OUT);
+		}
+		await write(sender, 'from-sender', { replicatedConfirmation: 0 });
+		await holds(receiver, 'from-sender');
+	});
+
+	after(() => stopAndTeardownNodes(started.map((context) => context.harper)));
+
+	test('is not counted, though only its own route says so', async () => {
+		// it subscribes again once it has the table
+		const refused = await waitForCondition(
+			async (signal) => {
+				const response = await postOperation(
+					sender,
+					{ operation: 'upsert', database: 'data', table: LEFT_OUT, records: [{ id: 'left-out' }] },
+					{ signal }
+				);
+				return response.status !== 200 && response;
+			},
+			{ timeoutMs: 60_000, pollMs: 250, description: 'the sender to stop counting the receiver' }
+		);
+		assertRefused(refused, 1, 0);
+	});
 });
 
 suite("replication recipients: a shard's only node", { timeout: 180_000, skip: isLMDB && 'RocksDB floors' }, () => {

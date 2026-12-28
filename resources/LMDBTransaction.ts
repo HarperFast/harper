@@ -415,7 +415,9 @@ export class LMDBTransaction extends DatabaseTransaction {
 										position,
 										this.confirmationCount,
 										target?.residentPeerLists,
-										!this.requestedConfirmationCount
+										!this.requestedConfirmationCount,
+										this.lockGoverned(),
+										target?.checkedPeers
 									);
 							});
 					}
