@@ -569,7 +569,8 @@ describe('blobs a record claims (harper-pro#659)', function () {
 		}
 
 		async function runDiscard(discard, between = () => {}) {
-			const later = await captureTimers(1000, 1000, () => discard());
+			// The discard settles only once the captured timer fires, so it is not awaited here.
+			const later = await captureTimers(1000, 1000, () => void discard());
 			await between();
 			for (const callback of later) callback();
 		}
