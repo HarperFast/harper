@@ -5,7 +5,7 @@
 
 import isEqual from 'lodash/isEqual.js';
 import uniqWith from 'lodash/uniqWith.js';
-import * as mathjs from './lazyMathjs.ts';
+import * as statistics from './statistics.ts';
 import jsonata from 'jsonata';
 import * as hdbUtils from '../../common_utils.ts';
 export const distinct_array = (array) => {
@@ -15,11 +15,11 @@ export const distinct_array = (array) => {
 
 	return array;
 };
-export const mad = aggregateFunction.bind(null, mathjs.mad);
-export const mean = aggregateFunction.bind(null, mathjs.mean);
-export const mode = aggregateFunction.bind(null, mathjs.mode);
-export const prod = aggregateFunction.bind(null, mathjs.prod);
-export const median = aggregateFunction.bind(null, mathjs.median);
+export const mad = aggregateFunction.bind(null, statistics.mad);
+export const mean = aggregateFunction.bind(null, statistics.mean);
+export const mode = aggregateFunction.bind(null, statistics.mode);
+export const prod = aggregateFunction.bind(null, statistics.prod);
+export const median = aggregateFunction.bind(null, statistics.median);
 export { searchJSON };
 export default { distinct_array, searchJSON, mad, mean, mode, prod, median };
 

@@ -25,6 +25,7 @@ import { getEnvBuiltInComponents } from './../../components/Application.ts';
 import { PACKAGE_ROOT } from '../../utility/packageUtils.js';
 import * as env from '../../utility/environment/environmentManager.ts';
 import { runStartup } from '../../utility/lifecycle.ts';
+import { finishLockdown } from '../../security/jsLoader.ts';
 // Its imports register onStartup callbacks that runStartup() below must find already registered.
 import '../itc/serverHandlers.ts';
 import { flushAnalyticsForExit } from '../../resources/analytics/write.ts';
@@ -53,6 +54,8 @@ const JOB_ID = JOB_NAME.substring(4);
 				await import(pathToFileURL(join(PACKAGE_ROOT, packageIdentifier.slice(1))).toString());
 			}
 		}
+
+		await finishLockdown();
 
 		// When the job record is first inserted in hdbJob table by HDB, the incoming API request is included, this is
 		// how we pass the request to the job process. IPC was initially used but messages were getting lost under heavy load.

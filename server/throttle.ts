@@ -1,3 +1,4 @@
+import { AsyncResource } from 'node:async_hooks';
 import { logger } from '../utility/logging/logger.ts';
 import { Session, url as inspectorURL } from 'node:inspector';
 const MAX_EVENT_DELAY_TIME = 3000;
@@ -7,6 +8,10 @@ const WARNING_INTERVAL = 30000;
 const EVENT_QUEUE_MONITORING_INTERVAL = 3000;
 const LIMIT_EXCEEDED_LOG_INTERVAL = 5000;
 let lastEventQueueCheck = performance.now() + EVENT_QUEUE_MONITORING_INTERVAL;
+// the drain chain must not retain the first caller's context
+const runWithoutCallerContext = AsyncResource.bind((callback: (startTime: number) => void, startTime: number) => {
+	callback(startTime);
+}, 'throttle');
 /**
  * Throttle function to limit the number of calls to a function so that the event queue doesn't get overwhelmed.
  * @param fn
@@ -19,7 +24,7 @@ export function throttle(
 	maxQueueTimeLimit = DEFAULT_MAX_QUEUE_TIME,
 	name?: string
 ) {
-	let queuedCalls: any[];
+	let queuedCalls: Array<() => void> | null;
 	// only cycles since this queue was last empty (server/DESIGN.md)
 	let averageEventCycleTime = 0;
 	let lastLimitExceededLog = -Infinity;
@@ -37,21 +42,20 @@ export function throttle(
 				return onLimitExceeded(...args);
 			}
 			return new Promise((resolve, reject) => {
-				queuedCalls.push({
-					args,
-					fn() {
+				queuedCalls.push(
+					AsyncResource.bind(() => {
 						try {
 							const result = fn(...args);
 							resolve(result);
 						} catch (e) {
 							reject(e);
 						}
-					},
-				});
+					}, 'throttle')
+				);
 			});
 		}
 		queuedCalls = [];
-		waitForNextCycle(performance.now());
+		runWithoutCallerContext(waitForNextCycle, performance.now());
 		return fn(...args);
 	};
 	function waitForNextCycle(startTime: number) {
@@ -61,8 +65,7 @@ export function throttle(
 			averageEventCycleTime = (averageEventCycleTime * 4 + now - startTime) / 5;
 			const nextCall = queuedCalls.shift();
 			if (nextCall) {
-				const { fn: nextFunction } = nextCall;
-				nextFunction();
+				nextCall();
 				waitForNextCycle(now);
 			} else {
 				queuedCalls = null;
