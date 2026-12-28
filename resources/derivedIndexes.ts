@@ -336,6 +336,8 @@ export function attachDerivedIndexes(
 	const hnswSnapshot = attributes.map((attribute: any) => ({
 		name: attribute.name,
 		index: Table.indices[attribute.name]?.customIndex,
+		awaitingClear: Table.indices[attribute.name]?.awaitingClear,
+		maxLagMilliseconds: attribute.indexed.maxLagMilliseconds,
 		computedFrom: attribute.computed?.from,
 		computedFromExpression: attribute.computedFromExpression,
 		userResolver:
@@ -388,6 +390,8 @@ export function attachDerivedIndexes(
 				],
 			]),
 			options: { maxLagMilliseconds: attribute.indexed?.maxLagMilliseconds ?? DEFAULT_MAX_LAG_MILLISECONDS },
+			// still registered, so an eviction meanwhile is logged for the owner that rebuilds
+			isCurrent: () => !indexStore.awaitingClear,
 		});
 		const registeredBackend = registerBackend(registered, Table.tableId, id, 'HNSW', settlePredecessor, release);
 		registeredBackends.set(id, registeredBackend);
@@ -673,15 +677,18 @@ export function attachDerivedIndexes(
 			(attribute: any) => attribute.indexed?.type === 'HNSW' && Table.indices[attribute.name]?.customIndex?.postCommit
 		);
 		if (current.length !== hnswSnapshot.length) return false;
-		return hnswSnapshot.every(({ name, index, computedFrom, computedFromExpression, userResolver }) => {
+		return hnswSnapshot.every((attached) => {
+			const { name } = attached;
 			const indexStore = Table.indices[name];
 			const attribute = current.find((candidate: any) => candidate.name === name);
 			return (
-				indexStore?.customIndex === index &&
-				Object.is(attribute?.computed?.from, computedFrom) &&
-				attribute?.computedFromExpression === computedFromExpression &&
+				indexStore?.customIndex === attached.index &&
+				indexStore.awaitingClear === attached.awaitingClear &&
+				attribute?.indexed.maxLagMilliseconds === attached.maxLagMilliseconds &&
+				Object.is(attribute?.computed?.from, attached.computedFrom) &&
+				attribute?.computedFromExpression === attached.computedFromExpression &&
 				(attribute?.computed && !attribute.computedFromExpression ? Table.userResolvers?.[name] : undefined) ===
-					userResolver
+					attached.userResolver
 			);
 		});
 	}

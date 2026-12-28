@@ -8,12 +8,26 @@ import {
 	onMessageFromWorkers,
 	broadcastWithAcknowledgement as _broadcastWithAcknowledgement,
 	broadcastWithStrictAcknowledgement as _broadcastWithStrictAcknowledgement,
+	broadcastToEveryThread,
 } from './manageThreads.ts';
 let broadcastWithAcknowledgement = _broadcastWithAcknowledgement;
 const broadcastWithStrictAcknowledgement = _broadcastWithStrictAcknowledgement;
 
+<<<<<<< HEAD
 export { sendItcEvent, sendItcEventStrict, validateEvent, SchemaEventMsg };
 import * as serverItcHandlersModule from '../itc/serverHandlers.ts';
+=======
+export {
+	sendItcEvent,
+	sendItcEventStrict,
+	sendItcEventToEveryThread,
+	validateEvent,
+	SchemaEventMsg,
+	getServerItcHandlers,
+	SERVER_HANDLED_EVENT_TYPES,
+};
+import { loadRuntimeModule } from '../../utility/packageUtils.js';
+>>>>>>> 12d3822bf (fix: keep old HNSW index handles from writing to an index being rebuilt)
 import hdbLogger from '../../utility/logging/harper_logger.ts';
 let serverItcHandlers;
 const RESTORE_CLOSE_ACK_TIMEOUT_MS = 30000;
@@ -80,6 +94,12 @@ function sendItcEvent(event, includeJobWorkers: boolean | 'active' = false) {
 function sendItcEventStrict(event, timeout, includeJobWorkers: boolean | 'active' = false) {
 	if (event.message) event.message.originator = threadId;
 	return broadcastWithStrictAcknowledgement(event, timeout, includeJobWorkers);
+}
+
+/** Rejects unless every other thread, including one started meanwhile, acknowledges the event or exits. */
+function sendItcEventToEveryThread(event, timeout) {
+	if (event.message) event.message.originator = threadId;
+	return broadcastToEveryThread(event, timeout);
 }
 
 /**

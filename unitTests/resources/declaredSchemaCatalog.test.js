@@ -685,7 +685,7 @@ describe('A local schema declaration persists what it declares into the attribut
 			}
 			declare(true);
 			assert.ok(catalogRow('PlaneReadded', 'vector').indexingBuildId, 'the leftover plane state starts a build');
-			// the build yields before it clears, so the reopened index can be watched
+			// the reset waits for the build's handoff, so the reopened index can be watched
 			const index = PlaneReadded.indices.vector.customIndex;
 			let resets = 0;
 			index.resetDerivedStorage = function () {
@@ -693,7 +693,26 @@ describe('A local schema declaration persists what it declares into the attribut
 				return Object.getPrototypeOf(this).resetDerivedStorage.call(this);
 			};
 			await committed('PlaneReadded');
-			assert.ok(resets > 0, 'the build reset the plane');
+			const nearest = async () => {
+				const rows = [];
+				for await (const row of PlaneReadded.search({ sort: { attribute: 'vector', target: [1, 2, 3, 4] }, limit: 5 }))
+					rows.push(row.id);
+				return rows;
+			};
+			let found;
+			await waitFor(
+				async () => {
+					try {
+						found = await nearest();
+						return true;
+					} catch (error) {
+						if (error.statusCode !== 503) throw error;
+					}
+				},
+				{ timeout: 15_000, message: 'the readded index never became searchable' }
+			);
+			assert.ok(resets > 0, "the index's runner reset the plane");
+			assert.deepEqual(found, [], 'no record deleted while the index was undeclared is found');
 		});
 	});
 });

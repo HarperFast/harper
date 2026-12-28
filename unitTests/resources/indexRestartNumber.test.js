@@ -245,12 +245,12 @@ describe('indexing crash-recovery: restartNumber re-trigger (#1359)', () => {
 		const origStatusDesc = Object.getOwnPropertyDescriptor(rootStore, 'status');
 		const origGetRange = Tbl.primaryStore.getRange.bind(Tbl.primaryStore);
 		let scanIntercepted = 0;
-		Object.defineProperty(rootStore, 'status', { value: 'closed', configurable: true });
 		Tbl.primaryStore.getRange = () => ({
 			[Symbol.iterator]() {
 				return {
 					next() {
 						scanIntercepted++;
+						Object.defineProperty(rootStore, 'status', { value: 'closed', configurable: true });
 						throw new Error('Database not open');
 					},
 				};
