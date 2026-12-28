@@ -1531,7 +1531,7 @@ return { status: 200, headers: { 'X-Custom-Header': 'value' }, data: { message: 
 
 <VersionBadge type="changed" version="v5.5.0" />
 
-A record read from a table is data, whatever its attributes are called. A record with attributes named `headers`, `status`, `data` or `body` is returned whole, and none of them affects the response's headers or status. This also holds when your method returns what `super.get(target)` gave it, with or without a `select`. The one exception is a record with both `contentType` and `data`, which is [served as that content](../rest/content-types.md#storing-arbitrary-content-types).
+A record read from a table is data, whatever its attributes are called. A record with attributes named `headers`, `status`, `data` or `body` is returned whole, and none of them affects the response's headers or status. This also holds when your method returns what `super.get(target)` gave it, with or without a `select`. The one exception is a record with a `contentType` string and text or binary `data`, which is [served as that content](../rest/content-types.md#storing-arbitrary-content-types); so is an attribute with both, when it is read by itself.
 
 An object you build is your own value, so `headers` marks it as a response, also when you copied it from a record:
 
@@ -1542,7 +1542,7 @@ static async get(target) {
 }
 ```
 
-To send response headers with a record, wrap it: `{ status: 200, headers: { 'X-Custom-Header': 'value' }, data: record }`, or set them with `context.responseHeaders.set(name, value)`. Wrap an object of your own that has a `headers` field in the same way, with empty `headers`, to return it as data. A row you take out of a `search()` whose `select` names `headers` is such an object.
+To send response headers with a record, wrap it: `{ status: 200, headers: { 'X-Custom-Header': 'value' }, data: record }`, or set them with `context.responseHeaders.set(name, value)`. Wrap an object of your own that has a `headers` field in the same way, with empty `headers`, to return it as data. A row you take out of a `search()` whose `select` names `headers` is such an object, and so is an instance of one of your classes, such as a `Response`, that a computed attribute returns when it is read by itself.
 
 A [caching table](#sourcedfromresource-options) is different when its source is your own code. The source can return a response, and Harper replays the cached headers and status, so a row of that table with a `headers` attribute is served as a response, including a row a client wrote to it. The rule covers the whole table: once one of the classes that extend it has such a source, it applies to the rows of all of them. A caching table whose source is another table returns its rows as data, unless that table overrides `get` or has a source of your own code itself.
 

@@ -61,7 +61,7 @@ import {
 import { Request } from '../server/serverHelpers/Request.ts';
 import { RequestTarget } from '../resources/RequestTarget.ts';
 import { entryMap } from '../resources/RecordEncoder.ts';
-import { isResponseObject } from '../resources/storedData.ts';
+import { isResponseObject, storedDataMark } from '../resources/storedData.ts';
 import {
 	evaluatePreconditions,
 	hasPreconditions,
@@ -98,7 +98,7 @@ function finalizeResponse(
 	if (Object.isFrozen(responseData)) {
 		// make a copy if it is a frozen record
 		responseData = Object.assign({}, responseData);
-	} else if (entryMap.has(responseData)) {
+	} else if (entryMap.has(responseData) || storedDataMark(responseData) !== undefined) {
 		// A table/cache record handed to us for the response is also the live object that the
 		// resolving read queued for its store commit (see getFromSource in Table.ts, which shares
 		// one object so the response reflects commit-stamped timestamps). Mutating it below —
@@ -111,7 +111,8 @@ function finalizeResponse(
 		// getters resolving (entryMap-backed methods like getUpdatedTime() return undefined on the
 		// copy, but nothing on this path reads them); it also means a stored field that shadows a
 		// same-named computed attribute would hit the prototype's setter here rather than becoming an
-		// own property — a schema shape that shouldn't exist. See HarperFast/harper#1702.
+		// own property — a schema shape that shouldn't exist. See HarperFast/harper#1702. A record from another
+		// node has no entry, only the mark, and can still be waiting to be stored as a replica.
 		responseData = Object.assign(Object.create(Object.getPrototypeOf(responseData)), responseData);
 	}
 	// merge headers from response

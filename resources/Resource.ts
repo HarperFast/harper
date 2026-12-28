@@ -56,8 +56,9 @@ let sealedOpenings: WeakMap<object, any> | undefined;
 export function searchOpening(result: any): (Promise<unknown> & { release?: () => unknown }) | undefined {
 	const opening = result?.[SEARCH_OPENING];
 	if (opening) return opening;
-	const carrier = isResponseObject(result) ? result.data : result;
-	return carrier?.[SEARCH_OPENING] ?? sealedOpenings?.get(carrier);
+	if (!isResponseObject(result)) return sealedOpenings?.get(result);
+	const { data } = result;
+	return data?.[SEARCH_OPENING] ?? sealedOpenings?.get(data);
 }
 
 /** `consumed`: the consumer may have read an operand to its end, and such an operand can refuse a new cursor. */

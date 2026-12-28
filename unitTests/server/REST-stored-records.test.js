@@ -522,6 +522,18 @@ describe('REST reads of tables with a source', () => {
 		assert.strictEqual(typeof record.getUpdatedTime, 'function');
 	});
 
+	it('replays a response stored on another node without changing the record it received', async () => {
+		const Far = makeTable('Far');
+		Far.getResidencyById = () => ['another-node'];
+		const received = { id: 'one', headers: { 'x-source': 'yes' }, status: 203, data: { from: 'source' } };
+		Far.sourcedFrom({ load: async ({ key }) => ({ key, version: 1, value: received }) }, { intermediateSource: true });
+		Far.sourcedFrom({ get: () => sourceResponse({ from: 'source' }) });
+		const response = await serve({ Far })('GET', '/Far/one');
+		assert.strictEqual(response.status, 203);
+		assert.strictEqual(response.headers.get('x-source'), 'yes');
+		assert.deepStrictEqual(received.headers, { 'x-source': 'yes' });
+	});
+
 	describe('serves a row loaded from another node as data', () => {
 		const stored = (id) => ({ id, ...RECORDS.data, meta: { headers: { 'x-stored': 'yes' }, status: 418 } });
 		for (const [form, received] of [

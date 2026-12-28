@@ -15021,8 +15021,9 @@ export function makeTable(options): TableResourceClass {
 		const checkActive = options.transaction && getReadTransactionGuard(options.transaction);
 		return sourceLoad(entry).then((loaded) => {
 			checkActive?.();
+			if (options.transaction?.isDone) return withEntry(null, id, true);
 			markResidentRecord(loaded);
-			return withEntry(options.transaction?.isDone ? null : loaded, id, true);
+			return withEntry(loaded, id, true);
 		});
 	}
 	function withLocalEntry(entry, id, context, options, withEntry) {
@@ -18879,7 +18880,6 @@ export function isTableSubscribe(method: unknown): boolean {
 	return typeof method === 'function' && tableSubscribeMethods.has(method);
 }
 const tableGetMethods = new WeakSet<Function>();
-/** Whether all a caching source can answer with is another table's records. */
 function answersStoredData(source: any): boolean {
 	return (
 		source.get === Resource.get && tableGetMethods.has(source.prototype?.get) && source.prototype[STORED_DATA] === true

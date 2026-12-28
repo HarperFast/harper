@@ -6,7 +6,6 @@
 export const STORED_DATA = Symbol('storedData');
 const marks = new WeakMap<object, boolean>();
 
-/** The table's answer for a value it handed out, undefined for any other value. */
 export function storedDataMark(value: any): boolean | undefined {
 	return value[STORED_DATA] ?? marks.get(value);
 }
@@ -21,19 +20,10 @@ export function markStoredData<T extends object>(value: T, stored = true): T {
 	return value;
 }
 
-/**
- * Whether no class made this object. Its own `constructor` can be a stored attribute, and what a replication decoder
- * returns inherits from a bare `{}`.
- */
+/** As `value.constructor === Object`, but a record can have an attribute of that name. */
 export function isPlainObject(value: any): boolean {
-	if (value === null || typeof value !== 'object') return false;
-	const prototype = Object.getPrototypeOf(value);
-	return (
-		prototype === Object.prototype ||
-		(prototype !== null &&
-			Object.getPrototypeOf(prototype) === Object.prototype &&
-			!Object.hasOwn(prototype, 'constructor'))
-	);
+	if (value?.constructor === Object) return true;
+	return value != null && Object.hasOwn(value, 'constructor') && Object.getPrototypeOf(value)?.constructor === Object;
 }
 
 /**
