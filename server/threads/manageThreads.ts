@@ -2772,7 +2772,8 @@ function broadcastWithAcknowledgement(
 				postingToRecipient = true;
 				port.postMessage(message);
 			} catch (error) {
-				if (exitAcknowledges && postingToRecipient) continue; // its exit, or the timeout, settles this
+				// its exit, or the timeout, settles this
+				if (exitAcknowledges && error?.code === 'ERR_CLOSED_MESSAGE_PORT') continue;
 				harperLogger.error(`Unable to send message to worker`, error);
 				ackHandler?.({
 					error: {

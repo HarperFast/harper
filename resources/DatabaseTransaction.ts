@@ -4193,7 +4193,6 @@ export class DatabaseTransaction implements Transaction {
 									txnWithRetry.hasStagedLog = true;
 								}
 								const cappedRetries = this.noteRetryBoundary(transaction, error as any);
-								const logged = hasDurableLog(transaction, error as any);
 								const mustRetry = this.mustRetryLoggedCommit(transaction, error as any);
 								// Before the backoff gate below: the budget can already be spent on the first
 								// retry when an earlier store in this chain consumed it.
