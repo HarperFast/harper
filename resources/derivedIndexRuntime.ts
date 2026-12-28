@@ -782,7 +782,7 @@ class DerivedIndexRunner {
 			const [tableId] = registration.projections.keys();
 			if ((tableId | 0) === tableId) this.#quietTable = tableId;
 		}
-		this.#lockKey = `derived-index:${registration.backend.id}:runner`;
+		this.#lockKey = derivedIndexRunnerLockKey(registration.backend.id);
 		this.#markerKey = Symbol.for(`derived-index:${registration.backend.id}:condemned`);
 		const root = logStore.rootStore as { getSync?: unknown; removeSync?: unknown } | undefined;
 		this.#markersSupported =
@@ -2645,6 +2645,22 @@ export function publishDerivedIndexReadiness(
 	if (state === 'unknown') Atomics.store(views.words, READINESS_ATTEMPTS, 0);
 	Atomics.store(views.words, READINESS_REASON, READINESS_REASONS.indexOf(reason));
 	Atomics.store(views.words, READINESS_STATE, READINESS_STATES.indexOf(state));
+}
+
+/**
+ * Readers refuse the index, and the next runner to own it rebuilds from records with a full attempt budget.
+ * The caller holds the runner lock and has removed the durable cursor, which carries this across a restart.
+ */
+export function requireDerivedIndexRebuild(logStore: RocksTransactionLogStore, backendId: string): void {
+	const { words } = getReadinessViews(logStore, backendId);
+	Atomics.store(words, READINESS_ATTEMPTS, 0);
+	Atomics.store(words, READINESS_LAG_EXCEEDED, 0);
+	Atomics.store(words, READINESS_REBUILD_REQUEST, 1);
+	publishDerivedIndexReadiness(logStore, backendId, 'needs-rebuild', 'cursor-missing');
+}
+
+export function derivedIndexRunnerLockKey(backendId: string): string {
+	return `derived-index:${backendId}:runner`;
 }
 
 /** Publish a setup failure only while no elected runner has published a stronger state. */

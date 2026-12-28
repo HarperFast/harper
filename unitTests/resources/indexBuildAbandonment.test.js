@@ -159,9 +159,9 @@ describe('an index build that ends without completing is marked and recovered', 
 		const originalGetRange = Rebuilding.primaryStore.getRange;
 		Rebuilding.primaryStore.getRange = () => {
 			scanFailed = true;
+			Object.defineProperty(rootStore, 'status', { value: 'closed', configurable: true, writable: true });
 			throw new Error('Database not open');
 		};
-		Object.defineProperty(rootStore, 'status', { value: 'closed', configurable: true, writable: true });
 		try {
 			await Rebuilding.indexingOperation;
 		} finally {

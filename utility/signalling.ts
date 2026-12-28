@@ -5,7 +5,7 @@ import * as hdbTerms from './hdbTerms.ts';
 import hdbLogger from '../utility/logging/harper_logger.ts';
 import ITCEventObject from '../server/itc/utility/ITCEventObject.js';
 let serverItcHandlers;
-import { sendItcEvent, sendItcEventStrict } from '../server/threads/itc.ts';
+import { sendItcEvent, sendItcEventStrict, sendItcEventToEveryThread } from '../server/threads/itc.ts';
 
 // Await BOTH the local handler and the cross-worker broadcast. The local handler is what
 // rebuilds THIS thread's cache; firing it un-awaited let the originating worker return success
@@ -54,6 +54,13 @@ export async function signalSchemaChangeToPeers(message: any): Promise<void> {
 		await sendItcEventStrict(itcEventSchema, 210_000, true);
 		if (round === 0) await new Promise(setImmediate);
 	}
+}
+
+/** Runs `adoptIndexBuilds` for the message's `indexBuilds` on this and every other thread; rejects if one fails. */
+export async function signalIndexBuilds(message: any, timeout: number): Promise<void> {
+	const itcEventSchema = new ITCEventObject(hdbTerms.ITC_EVENT_TYPES.SCHEMA, message);
+	await serverItcHandlersModule.default.schema(itcEventSchema);
+	await sendItcEventToEveryThread(itcEventSchema, timeout);
 }
 
 /**

@@ -104,6 +104,8 @@ function autoScaleEf(nodeCount: number): number {
 	return Math.min(AUTO_EF_MAX, Math.max(AUTO_EF_BASE, scaled));
 }
 
+const DEFAULT_EF_CONSTRUCTION_SEARCH = 50;
+const DEFAULT_FILTER_EXPANSION = 24;
 // Candidate-list size used when searching a layer above 0. Those layers only supply the entry point
 // for the next layer down, so a greedy walk is enough; a larger value costs work proportional to the
 // layer's population without improving the entry point it hands off.
@@ -459,7 +461,7 @@ export class HierarchicalNavigableSmallWorld {
 	indexStore: any;
 	M: number = 16; // max number of connections per layer
 	efConstruction: number = 100; // size of dynamic candidate list
-	efConstructionSearch: number = 50; // size of dynamic candidate list for search
+	efConstructionSearch: number = DEFAULT_EF_CONSTRUCTION_SEARCH; // size of dynamic candidate list for search
 	mL: number = 1 / Math.log(this.M); // normalization factor for level generation
 	// how aggressive do we avoid connections that have alternate indirect routes; a value of 0 never avoids connections,
 	// a value of 1 is extremely aggressive.
@@ -475,7 +477,7 @@ export class HierarchicalNavigableSmallWorld {
 	// candidate list terminates naturally before this bound. Raising the multiplier mainly trades
 	// latency for recall on selective function predicates; 24 fills to roughly 4% selectivity before
 	// the budget binds. Per-query override via the search options.
-	filterExpansion = 24;
+	filterExpansion: number = DEFAULT_FILTER_EXPANSION;
 	// Whether the schema pinned filterExpansion. An explicit pin is an authoritative cost ceiling and
 	// keeps its exact meaning on every path; only an index that never set it gets the
 	// selectivity-derived budget an allow-set makes measurable.
@@ -532,13 +534,10 @@ export class HierarchicalNavigableSmallWorld {
 		}
 		const configuredM = options?.M;
 		const configuredEfConstruction = options?.efConstruction;
-		const configuredEfConstructionSearch = options?.efConstructionSearch;
 		const configuredML = options?.mL;
 		const configuredOptimizeRouting = options?.optimizeRouting;
-		const configuredFilterExpansion = options?.filterExpansion;
 		this.int8 = options?.quantization !== 'none';
-		// Respect an explicitly-configured ef (efConstruction seeds the search ef too); otherwise auto-scale both.
-		this.efSearchConfigured = configuredEfConstructionSearch !== undefined || configuredEfConstruction !== undefined;
+		this.applySearchOptions(options);
 		this.efConstructionConfigured = configuredEfConstruction !== undefined;
 		this.distance =
 			options?.distance === 'euclidean'
@@ -552,15 +551,9 @@ export class HierarchicalNavigableSmallWorld {
 				this.M = configuredM;
 				this.mL = 1 / Math.log(this.M); // recalculate
 			}
-			if (configuredEfConstruction !== undefined)
-				this.efConstruction = this.efConstructionSearch = configuredEfConstruction;
-			if (configuredEfConstructionSearch !== undefined) this.efConstructionSearch = configuredEfConstructionSearch;
+			if (configuredEfConstruction !== undefined) this.efConstruction = configuredEfConstruction;
 			if (configuredML !== undefined) this.mL = configuredML;
 			if (configuredOptimizeRouting !== undefined) this.optimizeRouting = configuredOptimizeRouting;
-			if (configuredFilterExpansion !== undefined) {
-				this.filterExpansion = configuredFilterExpansion;
-				this.filterExpansionConfigured = true;
-			}
 		}
 		if (options?.nativePlane) {
 			const { nativeM, nativeEfConstruction, nativeML, nativeOptimizeRouting, maxNodes, keyCap, layer0Cap } =
@@ -585,7 +578,17 @@ export class HierarchicalNavigableSmallWorld {
 		}
 	}
 
-	/** Remove derived native state after the option is disabled. */
+	/** Apply the options in `searchOnlyOptions` to a live index; an absent one returns to its default. */
+	applySearchOptions(options: any): void {
+		// an explicitly-configured ef is respected (efConstruction seeds the search ef too); otherwise it auto-scales
+		const configuredEf = options?.efConstructionSearch ?? options?.efConstruction;
+		this.efSearchConfigured = configuredEf !== undefined;
+		this.efConstructionSearch = configuredEf ?? DEFAULT_EF_CONSTRUCTION_SEARCH;
+		this.filterExpansionConfigured = options?.filterExpansion !== undefined;
+		this.filterExpansion = options?.filterExpansion ?? DEFAULT_FILTER_EXPANSION;
+	}
+
+	/** Remove derived native state after the option is disabled. The caller holds the index's runner lock. */
 	cleanupDisabledPlane(): void {
 		if (this.planeEligible) return;
 		const filePath = this.planeFilePath();
@@ -958,6 +961,23 @@ export class HierarchicalNavigableSmallWorld {
 		this.validateVector(primaryKey, vector);
 	}
 
+	/** The checks `index()` makes on a written vector, for a write whose index entry a build makes later. */
+	validateWrite(primaryKey: Id, vector: number[], existingVector?: number[]): void {
+		if (this.filePrimary) this.prepareCommitted(primaryKey, vector, existingVector);
+		else this.assertFiniteVector(primaryKey, vector);
+	}
+
+	private assertFiniteVector(primaryKey: Id, vector?: number[]): void {
+		if (!vector) return;
+		for (let i = 0; i < vector.length; i++) {
+			if (!Number.isFinite(vector[i])) {
+				throw new ClientError(
+					`Vector for attribute "${String(primaryKey)}" contains non-finite component at index ${i}: ${vector[i]}. Ensure the embedding produces only finite values.`
+				);
+			}
+		}
+	}
+
 	/** The runtime's projection guard: what fails here is delivered as unindexable, not applied. */
 	assertDerivedValue(vector: unknown, label: string): void {
 		this.assertPlaneVector(vector as number[], label);
@@ -1108,15 +1128,7 @@ export class HierarchicalNavigableSmallWorld {
 		// bisectInsert (arr[mid].distance <= NaN is always false → returns 0, pinning the
 		// candidate to rank 1 of every future search). Infinity causes analogous ordering
 		// anomalies. embedHook.ts intentionally passes NaN through and expects HNSW to guard.
-		if (vector) {
-			for (let i = 0; i < vector.length; i++) {
-				if (!Number.isFinite(vector[i])) {
-					throw new ClientError(
-						`Vector for attribute "${String(primaryKey)}" contains non-finite component at index ${i}: ${vector[i]}. Ensure the embedding produces only finite values.`
-					);
-				}
-			}
-		}
+		this.assertFiniteVector(primaryKey, vector);
 		// first get the node id for the primary key; we use internal node ids for better efficiency,
 		// but we must use a safe key that won't collide with the node ids
 		const safeKey = typeof primaryKey === 'number' ? [KEY_PREFIX, primaryKey] : primaryKey;
@@ -1126,7 +1138,11 @@ export class HierarchicalNavigableSmallWorld {
 		// because we use internal node ids for better efficiency, and we use a safe key
 		// that won't collide with the node ids, so we can't have a collision with internal
 		if (!nodeId) {
-			if (!vector) return; // didn't exist before, doesn't exist now, nothing to do
+			if (!vector) {
+				// The removal makes this commit conflict with a backfill that is inserting the row it deletes.
+				if (existingVector && options.transaction) this.indexStore.remove(safeKey, options);
+				return;
+			}
 			this.ensureIdIncrementer(options);
 			nodeId = Number(Atomics.add(this.idIncrementer!, 0, 1n));
 			this.indexStore.put(safeKey, nodeId, options);

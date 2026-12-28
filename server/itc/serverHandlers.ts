@@ -16,6 +16,7 @@ import {
 } from '../../resources/indexes/fullTextQueryProtocol.ts';
 import { isMainThread, threadId, workerData } from 'node:worker_threads';
 import {
+	adoptIndexBuilds,
 	databases,
 	resetDatabases,
 	closeDatabase as _closeDatabase,
@@ -148,7 +149,8 @@ async function schemaHandler(event?: any) {
 		}
 	}
 	await cleanLmdbMap(event.message);
-	await syncSchemaMetadata(event.message);
+	if (event.message.indexBuilds) await adoptIndexBuilds(event.message);
+	else await syncSchemaMetadata(event.message);
 	for (let listener of schemaListeners) {
 		try {
 			listener(event?.message);
