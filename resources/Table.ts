@@ -232,8 +232,6 @@ import {
 	hasChanges,
 	plainPayload,
 	plainRoot,
-	assignsField,
-	convertible,
 	ASSERT_TRACKED_WRITABLE,
 	GET_TRACKED_WRITE_GENERATION,
 } from './tracked.ts';
@@ -12780,11 +12778,13 @@ export function makeTable(options): TableResourceClass {
 							);
 						} else {
 							const properties = attribute.properties;
-							let converted = value;
+							let changes;
 							for (let i = 0, l = properties.length; i < l; i++) {
 								const attribute = properties[i];
 								if (attribute.relationship || attribute.computed) {
-									if (assignsField(value, attribute.name)) {
+									// a tracked sub-object also holds what is stored; its pending changes are what is assigned
+									changes ??= typeof value.getChanges === 'function' ? (value.getChanges() ?? {}) : value;
+									if (Object.hasOwn(changes, attribute.name)) {
 										addError(
 											`${name}.${attribute.name}`,
 											'computed',
@@ -12794,9 +12794,7 @@ export function makeTable(options): TableResourceClass {
 									continue;
 								}
 								const updated = validateValue(value[attribute.name], attribute, name + '.' + attribute.name);
-								if (updated === undefined) continue;
-								if (converted === value) converted = convertible(value);
-								converted[attribute.name] = updated;
+								if (updated !== undefined) value[attribute.name] = updated;
 							}
 							if (attribute.sealed) {
 								for (const key in value) {
@@ -12809,7 +12807,6 @@ export function makeTable(options): TableResourceClass {
 									}
 								}
 							}
-							if (converted !== value) return converted;
 						}
 					} else {
 						switch (attribute.type) {
@@ -12891,15 +12888,11 @@ export function makeTable(options): TableResourceClass {
 							case 'array':
 								if (Array.isArray(value)) {
 									if (attribute.elements) {
-										let converted = value;
 										for (let i = 0, l = value.length; i < l; i++) {
 											const element = value[i];
 											const updated = validateValue(element, attribute.elements, name + '[*]');
-											if (updated === undefined) continue;
-											if (converted === value) converted = convertible(value);
-											converted[i] = updated;
+											if (updated !== undefined) value[i] = updated;
 										}
-										if (converted !== value) return converted;
 									}
 								} else addError(name, 'type', `Value ${stringify(value)} in property ${name} must be an Array`);
 

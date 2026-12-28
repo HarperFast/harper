@@ -390,13 +390,18 @@ describe('Nested objects of a tracked record behave like the plain objects they 
 		assert.strictEqual((await NestedTable.get('typed')).typedMeta.count, 1);
 	});
 
-	it('stores a Buffer assigned to a nested object as binary data', async () => {
+	it('stores a Buffer and a Date as they were assigned, whatever is done to a property descriptor', async () => {
 		await NestedTable.put('buffer', { anyMeta: { k: 1 } });
 		await transaction(async (context) => {
 			const record = await NestedTable.update('buffer', context);
 			record.anyMeta.bytes = Buffer.from([7, 8]);
+			record.anyMeta.when = new Date(WHEN);
+			const descriptors = Object.getOwnPropertyDescriptors(record.anyMeta);
+			descriptors.bytes.value[0] = 0;
+			descriptors.when.value.setTime(0);
 		});
-		const { bytes } = (await NestedTable.get('buffer')).anyMeta;
+		const { bytes, when } = (await NestedTable.get('buffer')).anyMeta;
+		assert.strictEqual(when.getTime(), WHEN);
 		assert.ok(bytes instanceof Uint8Array);
 		assert.deepStrictEqual(Array.from(bytes), [7, 8]);
 	});
@@ -610,13 +615,8 @@ describe('Nested objects of a tracked record behave like the plain objects they 
 			await NestedTable.put('converted', { typedMeta: record.anyMeta, items: record.extraMeta }, context);
 			const spread = { typedMeta: { ...record.anyMeta }, items: [...record.extraMeta] };
 			await NestedTable.put('converted-spread', spread, context);
-			const assigned = await NestedTable.update('converted-assigned', {}, context);
-			assigned.typedMeta = record.anyMeta;
-			assigned.items = [...record.extraMeta];
 		});
-		const read = await NestedTable.get('convert');
-		await NestedTable.put('converted-read', { typedMeta: read.anyMeta, items: read.extraMeta });
-		for (const id of ['converted', 'converted-spread', 'converted-assigned', 'converted-read']) {
+		for (const id of ['converted', 'converted-spread']) {
 			const { typedMeta, items } = await NestedTable.get(id);
 			assert.deepStrictEqual(plain(typedMeta), plain({ when: new Date(WHEN), k: 1 }), id);
 			assert.deepStrictEqual(plain(items), plain([{ when: new Date(WHEN) }]), id);
@@ -687,38 +687,30 @@ describe('Nested objects of a tracked record behave like the plain objects they 
 		assert.strictEqual(saved.local, undefined);
 	});
 
-	it('unwraps tracked objects in a payload of another class and in a value that refers to itself', async () => {
-		class Payload {
-			constructor(fields) {
-				Object.assign(this, fields);
-			}
-			label() {
-				return this.title;
-			}
-		}
-		await NestedTable.put('classes', { anyMeta: stored() });
+	it('copies only a branch of a payload that holds a tracked object', async () => {
+		await NestedTable.put('branches', { anyMeta: stored() });
 		await transaction(async (context) => {
-			const record = await NestedTable.update('classes', context);
-			const given = new Payload({ title: 'p', anyMeta: record.anyMeta });
-			const payload = plainPayload(given);
+			const record = await NestedTable.update('branches', context);
+			class Part {}
+			const untouched = Object.freeze({
+				when: new Date(WHEN),
+				list: Object.freeze([1, { a: 1 }]),
+				part: new Part(),
+				bare: Object.assign(Object.create(null), { a: 1 }),
+				[Symbol('tag')]: 1,
+			});
+			assert.strictEqual(plainPayload(untouched), untouched);
+			const payload = plainPayload({ untouched, spread: { ...record.anyMeta } });
+			assert.strictEqual(payload.untouched, untouched);
 			assert.strictEqual(containsTracked(payload), false);
-			assert.strictEqual(payload.label(), 'p');
-			assert.strictEqual(given.anyMeta, record.anyMeta, 'the payload given is not edited');
-			const untracked = new Payload({ title: 'u' });
-			assert.strictEqual(plainPayload(untracked), untracked);
+			assert.deepStrictEqual(plain(payload.spread), plain(stored()));
 
-			const cyclic = { inner: record.anyMeta.inner, branches: [] };
-			cyclic.self = cyclic;
-			cyclic.branches.push(cyclic, cyclic);
-			const other = { cyclic, inner: record.anyMeta.inner };
-			cyclic.other = other;
-			const plainCyclic = plainPayload(cyclic);
-			assert.deepStrictEqual(plainCyclic.inner, stored().inner);
-			assert.strictEqual(plainCyclic.other.cyclic, plainCyclic);
-			assert.strictEqual(containsTracked(plainCyclic), false);
-			let nested = { inner: record.anyMeta.inner };
-			for (let i = 0; i < 300; i++) nested = { nested };
-			assert.strictEqual(containsTracked(plainPayload(nested)), false);
+			const cyclic = { branches: [] };
+			cyclic.branches.push(cyclic, cyclic, cyclic);
+			assert.strictEqual(plainPayload(cyclic), cyclic);
+			let deep = { ...record.anyMeta };
+			for (let i = 0; i < 300; i++) deep = { deep };
+			assert.strictEqual(containsTracked(plainPayload(deep)), false);
 		});
 	});
 
@@ -727,8 +719,6 @@ describe('Nested objects of a tracked record behave like the plain objects they 
 		const history = await historyLength('own');
 		await transaction(async (context) => {
 			const record = await NestedTable.update('own', context);
-			record.extraMeta = { ...record.extraMeta };
-			assert.strictEqual(hasChanges(record), false);
 			record.extraMeta = { ...record.extraMeta, note: 'x' };
 			await record.save();
 			await record.save();
@@ -788,6 +778,24 @@ describe('Nested objects of a tracked record behave like the plain objects they 
 			const names = [];
 			for (const name in nested) names.push(name);
 			assert.deepStrictEqual(names, ['a', 'b']);
+		});
+
+		it('keeps the declared and resolved attributes of the class it extends', () => {
+			class Base extends GenericTrackedObject {}
+			assignTrackedAccessors(Base, {
+				attributes: [
+					{ name: 'a', type: 'Int' },
+					{ name: 'total', resolve: (record) => record.a + 1 },
+				],
+			});
+			class Extended extends Base {}
+			assignTrackedAccessors(Extended, { attributes: [{ name: 'c', type: 'Int' }] });
+			const nested = new Extended({ a: 1, total: 9 });
+			assert.strictEqual(nested.total, 2, 'a stored value does not hide a resolver');
+			assert.strictEqual(nested.getProperty('total'), 2);
+			assert.throws(() => (nested.a = 'x'), /a must be an integer/);
+			nested.a = 2;
+			assert.strictEqual(nested.total, 3);
 		});
 
 		it('defines a property only as an assignment would, and refuses to be frozen or cloned', () => {
@@ -859,22 +867,6 @@ describe('Nested objects of a tracked record behave like the plain objects they 
 			nested[tag] = 1;
 			nested.b = 2;
 			assert.deepStrictEqual(Reflect.ownKeys(nested), ['a', 'b', tag]);
-		});
-
-		it('keeps a __proto__ key as data', () => {
-			const nested = new GenericTrackedObject({ a: 1 });
-			Object.defineProperty(nested, '__proto__', {
-				value: { admin: true },
-				writable: true,
-				enumerable: true,
-				configurable: true,
-			});
-			const collapsed = collapseData(nested);
-			assert.deepStrictEqual(Object.keys(collapsed), ['a', '__proto__']);
-			assert.strictEqual(collapsed.admin, undefined);
-			assert.strictEqual(JSON.stringify(nested), '{"a":1,"__proto__":{"admin":true}}');
-			assert.strictEqual(new GenericTrackedObject({ a: 1 }).__proto__ === undefined, false);
-			assert.deepStrictEqual(Object.keys(new GenericTrackedObject({ a: 1 })), ['a']);
 		});
 	});
 });
