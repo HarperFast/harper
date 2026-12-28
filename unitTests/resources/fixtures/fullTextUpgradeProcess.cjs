@@ -6,7 +6,7 @@ const assert = require('node:assert');
 	const chunks = [];
 	for await (const chunk of process.stdin) chunks.push(chunk);
 	const { mode, options, documents, payload, version = '0.5.0' } = JSON.parse(Buffer.concat(chunks));
-	assert(['0.5.0', '0.7.0', '0.8.0'].includes(version));
+	assert(['0.5.0', '0.7.0', '0.8.0', '0.9.0'].includes(version));
 	const binding = await import('@harperfast/fulltext/native');
 	const info = await binding.runtimeInfo();
 	assert.strictEqual(info.packageVersion, version);

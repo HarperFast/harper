@@ -5,7 +5,7 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const [root, ...requestedVersions] = process.argv.slice(2);
-const supportedVersions = ['0.5.0', '0.7.0', '0.8.0'];
+const supportedVersions = ['0.5.0', '0.7.0', '0.8.0', '0.9.0'];
 const versions = requestedVersions.length ? requestedVersions : supportedVersions;
 assert(
 	versions.every((version) => supportedVersions.includes(version)) && new Set(versions).size === versions.length,

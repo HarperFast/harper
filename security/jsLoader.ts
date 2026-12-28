@@ -44,10 +44,9 @@ import {
 	withFileRetry,
 	writePidRecord,
 } from './spawnPidFile.ts';
-import { whenComponentsLoaded } from '../server/threads/threadServer.ts';
 import { thisThreadOwnsApplication, thisThreadsIsolatedApplication } from '../server/threads/isolatedApplications.ts';
 import { onStartup } from '../utility/lifecycle.ts';
-import { lockDownIntrinsics, type Lockdown } from './intrinsicsLockdown.ts';
+import { lockDownIntrinsics, markLockdownFinished, type Lockdown } from './intrinsicsLockdown.ts';
 
 let APPLICATIONS_LOCKDOWN: Lockdown = env.get(CONFIG_PARAMS.APPLICATIONS_LOCKDOWN);
 const HARPER_MODULE_IDS = new Set([
@@ -66,7 +65,40 @@ const HARPER_MODULE_IDS = new Set([
 // are process-singletons), so one shared instance is observationally
 // identical to the per-Scope instances built in `components/Scope.ts`.
 
-let lockedDown = false;
+const { promise: componentsLoaded, resolve: markComponentsLoaded } = Promise.withResolvers<void>();
+let lockdownStarted = false;
+let afterLoadLockdown: Promise<void> | undefined;
+
+function startLockdown(): void {
+	if (lockdownStarted || !APPLICATIONS_LOCKDOWN || APPLICATIONS_LOCKDOWN === 'none') return;
+	if (APPLICATIONS_LOCKDOWN === 'ses') {
+		loadSES();
+		lockdown({
+			domainTaming: 'unsafe',
+			consoleTaming: 'unsafe',
+			errorTaming: 'unsafe',
+			errorTrapping: 'none',
+			stackFiltering: 'verbose',
+		});
+	} else {
+		afterLoadLockdown = lockDownIntrinsics(APPLICATIONS_LOCKDOWN, componentsLoaded)?.catch((error) =>
+			logger.error(`applications.lockdown ${APPLICATIONS_LOCKDOWN} failed; intrinsics may be partly locked`, error)
+		);
+	}
+	lockdownStarted = true;
+}
+
+/**
+ * Every thread that executes requests awaits this after loading its components and before its first request: a thread
+ * whose components have no JavaScript never reaches `scopedImport`, so in every mode this is what locks it.
+ */
+export async function finishLockdown(): Promise<void> {
+	startLockdown();
+	markComponentsLoaded();
+	await afterLoadLockdown;
+	markLockdownFinished();
+}
+
 /**
  * This is the main entry point for loading plugin and application modules that may be executed in a
  * separate top level scope. The scope indicates if we use a different top level scope or a standard import.
@@ -74,23 +106,7 @@ let lockedDown = false;
  * @param scope
  */
 export async function scopedImport(filePath: string | URL, scope?: ApplicationScope) {
-	if (!lockedDown && APPLICATIONS_LOCKDOWN && APPLICATIONS_LOCKDOWN !== 'none') {
-		lockedDown = true;
-		if (APPLICATIONS_LOCKDOWN === 'ses') {
-			loadSES();
-			lockdown({
-				domainTaming: 'unsafe',
-				consoleTaming: 'unsafe',
-				errorTaming: 'unsafe',
-				errorTrapping: 'none',
-				stackFiltering: 'verbose',
-			});
-		} else {
-			lockDownIntrinsics(APPLICATIONS_LOCKDOWN, whenComponentsLoaded)?.catch((error) =>
-				logger.error(`applications.lockdown ${APPLICATIONS_LOCKDOWN} failed; intrinsics may be partly locked`, error)
-			);
-		}
-	}
+	startLockdown();
 	const moduleUrl = (filePath instanceof URL ? filePath : pathToFileURL(filePath)).toString();
 	// Bind the component-load context for the duration of the load, so the process-wide `secrets`
 	// export (reached under the native loader, or by natively-loaded dependencies that import the

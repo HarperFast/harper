@@ -4,9 +4,9 @@
  * Run: npm run test:integration -- "integrationTests/components/intrinsics-lockdown.test.ts"
  */
 import { suite, test, before, after } from 'node:test';
-import { deepStrictEqual, strictEqual } from 'node:assert';
+import { deepStrictEqual, ok, strictEqual } from 'node:assert';
 import { join } from 'node:path';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { setupHarperWithFixture, teardownHarper, type ContextWithHarper } from '@harperfast/integration-testing';
@@ -214,4 +214,88 @@ lockdownSuite('none', (probe) => {
 	strictEqual(probe.shadowedToString, true);
 	deepStrictEqual(probe.sealed, [false, false, false]);
 	deepStrictEqual(probe.frozen, [false, false, false]);
+});
+
+const registerSource = (directory: string) => `
+import { existsSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { threadId } from 'node:worker_threads';
+const directory = ${JSON.stringify(directory)};
+server.registerOperation({
+	name: 'lockdown_forwarded_probe',
+	execute: async () => ({ threadId, extensible: Object.isExtensible(Object.prototype) }),
+});
+writeFileSync(join(directory, 'registered-' + threadId), '');
+while (!existsSync(join(directory, 'gate'))) await new Promise((resolve) => setTimeout(resolve, 50));
+`;
+
+suite('intrinsics lockdown: an operation registered by a worker that is still loading', (ctx: ContextWithHarper) => {
+	let fixtureParent: string;
+
+	before(async () => {
+		fixtureParent = await mkdtemp(join(tmpdir(), 'intrinsics-lockdown-'));
+		await writeFile(join(fixtureParent, 'gate'), '');
+		const appDirectory = join(fixtureParent, 'intrinsics-forwarded-app');
+		await mkdir(appDirectory);
+		await writeFile(join(appDirectory, 'config.yaml'), 'jsResource:\n  files: resources.js\nrest: true\n');
+		await writeFile(
+			join(appDirectory, 'package.json'),
+			JSON.stringify({ name: 'intrinsics-forwarded-app', type: 'module' })
+		);
+		await writeFile(join(appDirectory, 'resources.js'), registerSource(fixtureParent));
+		await setupHarperWithFixture(ctx, appDirectory, { config: { threads: { count: 1 } } });
+	});
+
+	after(async () => {
+		try {
+			await teardownHarper(ctx);
+		} finally {
+			if (fixtureParent) await rm(fixtureParent, { recursive: true, force: true });
+		}
+	});
+
+	async function callProbe(deadline: number): Promise<{ threadId: number; extensible: boolean } | undefined> {
+		const response = await fetch(ctx.harper.operationsAPIURL, {
+			method: 'POST',
+			headers: { 'Authorization': authHeader(ctx), 'Content-Type': 'application/json' },
+			body: JSON.stringify({ operation: 'lockdown_forwarded_probe' }),
+			signal: AbortSignal.timeout(Math.max(1, Math.min(10_000, deadline - Date.now()))),
+		});
+		const body = await response.json();
+		return response.ok ? (body as { threadId: number; extensible: boolean }) : undefined;
+	}
+
+	test('is not forwarded to that worker until it is locked', async () => {
+		const deadline = Date.now() + 90_000;
+		const first = await callProbe(deadline);
+		ok(first);
+		strictEqual(first.extensible, false);
+		await rm(join(fixtureParent, 'gate'));
+		const registered = async () =>
+			(await readdir(fixtureParent)).filter(
+				(name) => name.startsWith('registered-') && name !== `registered-${first.threadId}`
+			);
+		try {
+			await operation(ctx, { operation: 'restart_service', service: 'http_workers' });
+			while ((await registered()).length === 0) {
+				ok(Date.now() < deadline, 'the restarted worker never registered its operation');
+				await sleep(50);
+			}
+			// main rotates between the workers it knows, so a few calls would reach the loading one
+			for (let i = 0; i < 20; i++) {
+				const answer = await callProbe(deadline);
+				ok(!answer || answer.threadId === first.threadId, `worker ${answer?.threadId} answered while still loading`);
+				await sleep(25);
+			}
+		} finally {
+			await writeFile(join(fixtureParent, 'gate'), '');
+		}
+		let answer = await callProbe(deadline);
+		while (!answer || answer.threadId === first.threadId) {
+			ok(Date.now() < deadline, 'the restarted worker never answered');
+			await sleep(50);
+			answer = await callProbe(deadline);
+		}
+		strictEqual(answer.extensible, false);
+	});
 });
