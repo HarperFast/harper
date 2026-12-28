@@ -1,13 +1,11 @@
-/**
- * Which peers this node sends a database to (DESIGN.md, non-obvious behavior 41). The send gate in
- * replicationConnection.ts shares `routeAuthorizesSend` and `rowAuthorizesSend`, so a counted peer is one it accepts.
- */
+/** Which peers this node sends a database to. DESIGN.md, non-obvious behavior 41, has the rule and who asks it. */
 import * as env from '../../utility/environment/environmentManager.js';
 import { CONFIG_PARAMS } from '../../utility/hdbTerms.ts';
 import { getThisNodeName, getThisNodeUrl } from '../../server/nodeName.ts';
 import { databases } from '../../resources/databases.ts';
 import { exportIdMapping } from '../../resources/nodeIdMapping.ts';
 import {
+	getExcludedTablesForRouteEntries,
 	getHDBNodeTable,
 	getNodeURL,
 	iterateRoutes,
@@ -43,11 +41,16 @@ export function rowAuthorizesSend(row: any, thisNodeName: string, databaseName: 
 	);
 }
 
-/**
- * Where neither side names a direction, the peer subscribes by reading this node's own row, so that row decides.
- * A refusal only the peer knows of is not predicted: counting it can time out, while missing a peer that holds
- * writes would let `remove_node` finish without it.
- */
+/** With no direction on a peer's side, it subscribes by reading this node's own row. */
+function ownRowSends(selfReplicates: any, peerName: string, databaseName: string): boolean {
+	return (
+		selfReplicates == null ||
+		selfReplicates === true ||
+		!!selfReplicates.sends ||
+		routeEntriesIncludePeer(selfReplicates.sendsTo, peerName, databaseName)
+	);
+}
+
 export function sendsDatabaseTo(
 	{ name, row, route }: ReplicationPeer,
 	selfReplicates: any,
@@ -59,12 +62,7 @@ export function sendsDatabaseTo(
 	if (row?.replicates && typeof row.replicates === 'object') return rowAuthorizesSend(row, thisNodeName, databaseName);
 	// without a row the gate has nothing to refuse on, so even a route that only lists subscriptions is sent everything
 	if (row && row.replicates !== true) return false;
-	return (
-		selfReplicates == null ||
-		selfReplicates === true ||
-		!!selfReplicates.sends ||
-		routeEntriesIncludePeer(selfReplicates.sendsTo, name, databaseName)
-	);
+	return ownRowSends(selfReplicates, name, databaseName);
 }
 
 let cached: { nodes: unknown; routes: unknown; peers: ReplicationPeer[]; routeOnly: string[] } | undefined;
@@ -117,17 +115,17 @@ export function mergePeers(
 
 export const routeOnlyPeerNames = (): string[] => knownPeers().routeOnly;
 
-export function routeOnlyPeer(name: string | undefined): any {
+export function routeOnlyPeer(name: unknown): any {
 	// the peer list can trail a row written or deleted a moment ago
-	if (!name || getHDBNodeTable().primaryStore.getSync(name) !== undefined) return undefined;
+	if (typeof name !== 'string' || !name || getHDBNodeTable().primaryStore.getSync(name) !== undefined) return undefined;
 	return knownPeers().peers.find((peer) => peer.name === name)?.route;
 }
 
 const namesWithIds = new WeakMap<object, Set<string>>();
 
 /**
- * A route can name a node by an address its row does not have. The handshake refuses that name, so it never gets an
- * origin id, and a write, recovery or removal waiting for it would wait forever.
+ * A route can name a node by an address its row does not have. The handshake refuses that name, so no id is minted for
+ * it, and a write, recovery or removal waiting for it would wait forever.
  */
 function hasOriginId(name: string, databaseName: string): boolean {
 	for (const tableName in databases[databaseName]) {
@@ -144,38 +142,55 @@ function hasOriginId(name: string, databaseName: string): boolean {
 	return false;
 }
 
-function recipientsOf(databaseName: string, forDrain: boolean): ReplicationPeer[] {
-	const replicated = env.get(CONFIG_PARAMS.REPLICATION_DATABASES);
-	const shard = env.get(CONFIG_PARAMS.REPLICATION_SHARD);
-	const thisNodeName = getThisNodeName();
-	const selfReplicates = forDrain || selfNodeReplicates(getHDBNodeTable().primaryStore, thisNodeName);
-	return knownPeers().peers.filter(
-		(peer) =>
-			isReplicatedDatabase(
-				replicated,
-				databaseName,
-				() => forDrain || (peer.row ?? peer.route).shard === shard,
-				replicated === databaseName
-			) && sendsDatabaseTo(peer, selfReplicates, thisNodeName, databaseName)
+function replicatesWith(peer: ReplicationPeer, databaseName: string, replicated: any, anyShard: boolean): boolean {
+	return isReplicatedDatabase(
+		replicated,
+		databaseName,
+		() => anyShard || (peer.row ?? peer.route).shard === env.get(CONFIG_PARAMS.REPLICATION_SHARD),
+		replicated === databaseName
 	);
 }
 
 const isIdentified = (peer: ReplicationPeer, databaseName: string) =>
 	!!peer.row || hasOriginId(peer.name, databaseName);
 
+/** An acknowledgment does not say which tables the sender skipped, so such a route cannot confirm a write. */
+const withholdsTables = ({ name, route }: ReplicationPeer, databaseName: string) =>
+	!!getExcludedTablesForRouteEntries(route.replicates?.sendsTo, name, databaseName);
+
 export function getReplicationRecipients(databaseName: string): ReplicationPeer[] {
-	return recipientsOf(databaseName, false).filter((peer) => isIdentified(peer, databaseName));
+	const replicated = env.get(CONFIG_PARAMS.REPLICATION_DATABASES);
+	const thisNodeName = getThisNodeName();
+	const selfReplicates = selfNodeReplicates(getHDBNodeTable().primaryStore, thisNodeName);
+	return knownPeers().peers.filter(
+		(peer) =>
+			replicatesWith(peer, databaseName, replicated, false) &&
+			sendsDatabaseTo(peer, selfReplicates, thisNodeName, databaseName) &&
+			(peer.row || (hasOriginId(peer.name, databaseName) && !withholdsTables(peer, databaseName)))
+	);
 }
 
 /**
  * The peers a removal has to ask: every one the send gate would accept. This node's own row and a `sharded` database
  * entry say who is expected to subscribe, but a peer's own configuration can differ, so it answers for itself.
- * `unidentified` names routed peers that never connected under that name.
+ * `notReceiving` names the others this node is configured to send to: they refuse it, or never connected under that
+ * name. A node configured to send to nobody has no peer to ask.
  */
-export function getDrainPeers(databaseName: string): { peers: string[]; unidentified: string[] } {
+export function getDrainPeers(databaseName: string): { peers: string[]; notReceiving: string[] } {
+	const replicated = env.get(CONFIG_PARAMS.REPLICATION_DATABASES);
+	const thisNodeName = getThisNodeName();
+	const selfReplicates = selfNodeReplicates(getHDBNodeTable().primaryStore, thisNodeName);
 	const peers: string[] = [];
-	const unidentified: string[] = [];
-	for (const peer of recipientsOf(databaseName, true))
-		(isIdentified(peer, databaseName) ? peers : unidentified).push(peer.name);
-	return { peers: peers.sort(), unidentified };
+	const notReceiving: string[] = [];
+	let sends = false;
+	for (const peer of knownPeers().peers) {
+		if (!replicatesWith(peer, databaseName, replicated, true)) continue;
+		const { name, route } = peer;
+		const intended =
+			routeAuthorizesSend(route?.replicates, name, databaseName) ?? ownRowSends(selfReplicates, name, databaseName);
+		sends ||= intended || sendsDatabaseTo(peer, selfReplicates, thisNodeName, databaseName);
+		if (sendsDatabaseTo(peer, true, thisNodeName, databaseName) && isIdentified(peer, databaseName)) peers.push(name);
+		else if (intended) notReceiving.push(name);
+	}
+	return { peers: sends ? peers.sort() : [], notReceiving };
 }

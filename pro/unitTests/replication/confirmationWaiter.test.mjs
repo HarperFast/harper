@@ -396,6 +396,40 @@ describe('createConfirmationWaiter', () => {
 	});
 });
 
+describe('a peer the write was not checked against', () => {
+	const recipients = new Set(['recipient']);
+
+	it('is not credited by its status when the wait starts', () => {
+		const confirmationsByNode = new Map([
+			['recipient', new Map([['data', keyStatus(100)]])],
+			['other', new Map([['data', keyStatus(100)]])],
+		]);
+		expect(countAlreadyConfirmedPeers(confirmationsByNode, 'data', 100, 0, recipients)).to.deep.equal(recipients);
+	});
+
+	it('does not settle the wait by acknowledging', async () => {
+		const awaiting = new Set();
+		const wait = createConfirmationWaiter(
+			awaiting,
+			'data',
+			100,
+			1,
+			5000,
+			new Set(),
+			undefined,
+			undefined,
+			0,
+			undefined,
+			recipients
+		);
+		notifyConfirmedWaiters(awaiting, 'other', keyStatus(100));
+		expect(awaiting.size).to.equal(1);
+		notifyConfirmedWaiters(awaiting, 'recipient', keyStatus(100));
+		await wait;
+		expect(awaiting.size).to.equal(0);
+	});
+});
+
 describe('createConfirmationWaiter with resident peer lists', () => {
 	const timedOut = (promise) =>
 		promise.then(

@@ -194,6 +194,22 @@ suite('replication recipients: a peer that only sends', { timeout: 180_000 }, ()
 	test('is not counted by the node that receives from it', async () => {
 		assertRefused(await write(receiver, 'receive-only'), 1, 0);
 	});
+
+	test(
+		'leaves the receiving node with writes no peer has, so it is not removed',
+		{ skip: isLMDB && 'RocksDB floors' },
+		async () => {
+			const removal = await postOperation(receiver, {
+				operation: 'remove_node',
+				hostname: receiver.hostname,
+				timeout: 10_000,
+			});
+			assert.strictEqual(removal.status, 409, JSON.stringify(removal.body));
+			assert.ok(removal.body.error.includes(sender.hostname), removal.body.error);
+			const accepted = await write(receiver, 'after-refusal', { replicatedConfirmation: 0 });
+			assert.strictEqual(accepted.status, 200, JSON.stringify(accepted.body));
+		}
+	);
 });
 
 suite('replication recipients: a peer known only through a static route', { timeout: 180_000 }, () => {
@@ -232,6 +248,18 @@ suite('replication recipients: a peer known only through a static route', { time
 		'is waited for by a removal, which it cannot satisfy without force',
 		{ skip: isLMDB && 'RocksDB floors' },
 		async () => {
+			const receipt = await waitForCondition(
+				async (signal) => {
+					const { databases } = await sendOperation(
+						core,
+						{ operation: 'get_received_origin_floors', origin: edge.hostname, databases: ['data'] },
+						{ signal }
+					);
+					return databases.data.closedFloor && databases.data;
+				},
+				{ timeoutMs: 60_000, pollMs: 250, description: `${core.hostname} to record a floor` }
+			);
+			assert.strictEqual(receipt.fullCoverage, false);
 			const removal = await postOperation(edge, {
 				operation: 'remove_node',
 				hostname: edge.hostname,

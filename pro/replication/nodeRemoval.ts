@@ -182,10 +182,10 @@ function requiredPeers(
 	// writes to tables that do not replicate never leave this node
 	if (!Object.values(databases[database] ?? {}).some((table: any) => tableReplicates(table)))
 		return { peers: [], sharded: false };
-	const { peers, unidentified } = getDrainPeers(database);
-	if (peers.length === 0 && unidentified.length > 0)
+	const { peers, notReceiving } = getDrainPeers(database);
+	if (peers.length === 0 && notReceiving.length > 0)
 		throw new ClientError(
-			`${thisNode} sends database ${database} only to ${unidentified.join(', ')}, which has never connected to it, so its writes may exist only on it. Use force: true to remove it anyway`,
+			`${thisNode} is configured to send database ${database} to ${notReceiving.join(', ')}, but no peer receives it, so its writes may exist only on it. Use force: true to remove it anyway`,
 			409
 		);
 	const map = readResidencyMap(database);

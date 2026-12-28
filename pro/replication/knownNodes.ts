@@ -503,8 +503,10 @@ function notifyNodeListener(
 
 let publishedRows = new Map<string, any>();
 
-/** The peers with a row: `server.nodes`, or a scan on a thread that has not published it (a job, startup). */
+/** The peers with a row: `server.nodes`, or a scan while the main thread has yet to publish it at startup. */
 export function peersWithRows(): any[] {
+	// a job thread runs no other node watcher
+	if (server.nodes === UNPUBLISHED_NODES && !isMainThread) trackConfirmations();
 	if (server.nodes !== UNPUBLISHED_NODES) return server.nodes;
 	const thisNodeName = getThisNodeName();
 	const nodes: any[] = [];
@@ -843,10 +845,12 @@ export function countAlreadyConfirmedPeers(
 	confirmationsByNode: Map<string, Map<string, Float64Array>>,
 	databaseName: string,
 	txnTime: number,
-	marker = 0
+	marker = 0,
+	creditable?: ReadonlySet<string>
 ): Set<string> {
 	const confirmedPeers = new Set<string>();
 	for (const [nodeName, confirmationsForNode] of confirmationsByNode) {
+		if (creditable && !creditable.has(nodeName)) continue;
 		const replicatedTime = confirmationsForNode.get(databaseName);
 		if (replicatedTime && peerConfirms(replicatedTime, { txnTime, marker })) confirmedPeers.add(nodeName);
 	}
@@ -917,6 +921,9 @@ export function notifyConfirmedWaiters(
  * `residentPeerLists`: one list of other resident nodes per distinct residency among the written
  * records. A non-resident's watermark passes `txnTime` without it holding the record, so each list
  * must reach `confirmationCount` on its own (harper-pro#1031).
+ *
+ * `creditable`: the peers the write was checked against. Another peer can acknowledge without having been sent
+ * every table.
  */
 export function createConfirmationWaiter(
 	awaiting: Set<AwaitingReplication>,
@@ -928,7 +935,8 @@ export function createConfirmationWaiter(
 	residentPeerLists?: string[][],
 	peersGone?: PeersGoneWatch,
 	marker = 0,
-	onSettled?: () => void
+	onSettled?: () => void,
+	creditable?: ReadonlySet<string>
 ): Promise<void> {
 	const residentGroups = residentPeerLists?.length ? residentPeerLists : undefined;
 	const isConfirmed = (confirmed: Set<string>) => {
@@ -974,7 +982,7 @@ export function createConfirmationWaiter(
 			settled: false,
 			onConfirm: (nodeName) => {
 				if (entry.settled) return; // a peer that acks after we've already timed out is a no-op, not a double-resolve
-				if (confirmed.has(nodeName)) return;
+				if (confirmed.has(nodeName) || (creditable && !creditable.has(nodeName))) return;
 				confirmed.add(nodeName);
 				if (isConfirmed(confirmed)) {
 					settle();
@@ -1239,6 +1247,7 @@ replicationConfirmation(
 			awaiting = new Set();
 			commitsAwaitingReplication.set(databaseName, awaiting);
 		}
+		const recipients = new Set(getReplicationRecipients(databaseName).map((peer) => peer.name));
 		const demand = demandFor(databaseName);
 		let marker = 0;
 		let onSettled: (() => void) | undefined;
@@ -1256,7 +1265,7 @@ replicationConfirmation(
 			txnTime,
 			confirmationCount,
 			replicationConfirmationTimeout(automatic),
-			countAlreadyConfirmedPeers(replicationConfirmationFloat64s, databaseName, txnTime, marker),
+			countAlreadyConfirmedPeers(replicationConfirmationFloat64s, databaseName, txnTime, marker, recipients),
 			residentPeerLists,
 			lockGoverned
 				? {
@@ -1266,7 +1275,8 @@ replicationConfirmation(
 					}
 				: undefined,
 			marker,
-			onSettled
+			onSettled,
+			recipients
 		);
 	},
 	assertConfirmationFeasible

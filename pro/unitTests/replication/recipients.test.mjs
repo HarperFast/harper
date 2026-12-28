@@ -1,4 +1,4 @@
-import { expect } from 'chai';
+import assert from 'node:assert';
 import { setupTestDBPath } from '../testUtils.js';
 import { get, setProperty } from '#src/utility/environment/environmentManager';
 import { table } from '#src/resources/databases';
@@ -22,14 +22,14 @@ const sends = (peer, selfReplicates = true, database = DB) =>
 
 describe('sendsDatabaseTo', () => {
 	it('sends to a fully replicating peer, by row or by route', () => {
-		expect(sends({ row: { replicates: true } })).to.equal(true);
-		expect(sends({ route: { replicates: true } })).to.equal(true);
-		expect(sends({ row: { replicates: true } }, undefined)).to.equal(true);
+		assert.strictEqual(sends({ row: { replicates: true } }), true);
+		assert.strictEqual(sends({ route: { replicates: true } }), true);
+		assert.strictEqual(sends({ row: { replicates: true } }, undefined), true);
 	});
 
 	it('does not send to a peer whose row has only subscriptions, or does not replicate', () => {
-		expect(sends({ row: { replicates: null, subscriptions: [{ database: DB, table: 't' }] } })).to.equal(false);
-		expect(sends({ row: { replicates: false } })).to.equal(false);
+		assert.strictEqual(sends({ row: { replicates: null, subscriptions: [{ database: DB, table: 't' }] } }), false);
+		assert.strictEqual(sends({ row: { replicates: false } }), false);
 	});
 
 	it('sends to a peer with no row whose route only lists subscriptions, as the send gate does', () => {
@@ -40,43 +40,49 @@ describe('sendsDatabaseTo', () => {
 			getNodeURL({ name: SELF }),
 			() => undefined
 		);
-		expect(sendsDatabaseTo(peer, true, SELF, DB)).to.equal(true);
+		assert.strictEqual(sendsDatabaseTo(peer, true, SELF, DB), true);
 	});
 
 	describe('a route with a direction decides alone', () => {
 		it('refuses a receive-only peer whatever its row says', () => {
 			const route = { replicates: { sends: false, receives: true } };
-			expect(sends({ route, row: { replicates: true } })).to.equal(false);
-			expect(sends({ route, row: { replicates: { receives: true } } })).to.equal(false);
+			assert.strictEqual(sends({ route, row: { replicates: true } }), false);
+			assert.strictEqual(sends({ route, row: { replicates: { receives: true } } }), false);
 		});
 
 		it('sends to a send-only peer whatever its row says', () => {
 			const route = { replicates: { sends: true, receives: false } };
-			expect(sends({ route })).to.equal(true);
-			expect(sends({ route, row: { replicates: { sendsTo: [{ target: SELF }], receivesFrom: [] } } })).to.equal(true);
+			assert.strictEqual(sends({ route }), true);
+			assert.strictEqual(
+				sends({ route, row: { replicates: { sendsTo: [{ target: SELF }], receivesFrom: [] } } }),
+				true
+			);
 		});
 
 		it('scopes sendsTo to its database and target', () => {
 			const only = (entry) => ({ route: { replicates: { sendsTo: [entry] } } });
-			expect(sends(only({ database: DB }))).to.equal(true);
-			expect(sends(only({ database: 'other' }))).to.equal(false);
-			expect(sends(only({ target: 'another-peer' }))).to.equal(false);
-			expect(sends(only('peer'))).to.equal(true);
+			assert.strictEqual(sends(only({ database: DB })), true);
+			assert.strictEqual(sends(only({ database: 'other' })), false);
+			assert.strictEqual(sends(only({ target: 'another-peer' })), false);
+			assert.strictEqual(sends(only('peer')), true);
 		});
 	});
 
 	describe("without one, the peer's directional row decides", () => {
 		it('refuses a peer that only sends', () => {
 			const row = { replicates: { sendsTo: [{ target: SELF }], receivesFrom: [] } };
-			expect(sends({ row })).to.equal(false);
-			expect(sends({ row, route: { replicates: true } })).to.equal(false);
+			assert.strictEqual(sends({ row }), false);
+			assert.strictEqual(sends({ row, route: { replicates: true } }), false);
 		});
 
 		it('sends to a peer that receives from this node, for the databases it names', () => {
-			expect(sends({ row: { replicates: { receives: true } } })).to.equal(true);
-			expect(sends({ row: { replicates: { receivesFrom: [{ source: SELF }] } } })).to.equal(true);
-			expect(sends({ row: { replicates: { receivesFrom: [{ source: SELF, database: 'other' }] } } })).to.equal(false);
-			expect(sends({ row: { replicates: { receivesFrom: [{ source: 'another-peer' }] } } })).to.equal(false);
+			assert.strictEqual(sends({ row: { replicates: { receives: true } } }), true);
+			assert.strictEqual(sends({ row: { replicates: { receivesFrom: [{ source: SELF }] } } }), true);
+			assert.strictEqual(
+				sends({ row: { replicates: { receivesFrom: [{ source: SELF, database: 'other' }] } } }),
+				false
+			);
+			assert.strictEqual(sends({ row: { replicates: { receivesFrom: [{ source: 'another-peer' }] } } }), false);
 		});
 	});
 
@@ -84,13 +90,13 @@ describe('sendsDatabaseTo', () => {
 		const row = { replicates: true };
 
 		it('sends to the peers its sendsTo names', () => {
-			expect(sends({ row }, { sendsTo: [{ target: 'peer' }] })).to.equal(true);
-			expect(sends({ row }, { sends: true })).to.equal(true);
-			expect(sends({ row }, { sendsTo: [{ target: 'peer', database: 'other' }] })).to.equal(false);
+			assert.strictEqual(sends({ row }, { sendsTo: [{ target: 'peer' }] }), true);
+			assert.strictEqual(sends({ row }, { sends: true }), true);
+			assert.strictEqual(sends({ row }, { sendsTo: [{ target: 'peer', database: 'other' }] }), false);
 		});
 
 		it('sends to no peer when it only receives', () => {
-			expect(sends({ row }, { sendsTo: [], receivesFrom: [{ source: 'peer' }] })).to.equal(false);
+			assert.strictEqual(sends({ row }, { sendsTo: [], receivesFrom: [{ source: 'peer' }] }), false);
 		});
 	});
 });
@@ -98,14 +104,14 @@ describe('sendsDatabaseTo', () => {
 describe('the send gate shares the rule', () => {
 	it('leaves a route without a direction to the row', () => {
 		for (const replicates of [undefined, null, true, false])
-			expect(routeAuthorizesSend(replicates, 'peer', DB)).to.equal(undefined);
+			assert.strictEqual(routeAuthorizesSend(replicates, 'peer', DB), undefined);
 	});
 
 	it('accepts wildcard receivesFrom entries and refuses a missing row', () => {
-		expect(rowAuthorizesSend({ replicates: { receivesFrom: [{}] } }, SELF, DB)).to.equal(true);
-		expect(rowAuthorizesSend({ replicates: { receivesFrom: [{ database: DB }] } }, SELF, DB)).to.equal(true);
-		expect(rowAuthorizesSend(undefined, SELF, DB)).to.equal(false);
-		expect(rowAuthorizesSend({ replicates: { sends: true } }, SELF, DB)).to.equal(false);
+		assert.strictEqual(rowAuthorizesSend({ replicates: { receivesFrom: [{}] } }, SELF, DB), true);
+		assert.strictEqual(rowAuthorizesSend({ replicates: { receivesFrom: [{ database: DB }] } }, SELF, DB), true);
+		assert.strictEqual(rowAuthorizesSend(undefined, SELF, DB), false);
+		assert.strictEqual(rowAuthorizesSend({ replicates: { sends: true } }, SELF, DB), false);
 	});
 });
 
@@ -120,8 +126,8 @@ describe('mergePeers', () => {
 		]);
 
 	it('adds a routed peer that has no row', () => {
-		expect(merge([], ['b'])).to.deep.equal([['b', undefined, 'route']]);
-		expect(merge([row('a')], [{ hostname: 'b' }])).to.deep.equal([
+		assert.deepStrictEqual(merge([], ['b']), [['b', undefined, 'route']]);
+		assert.deepStrictEqual(merge([row('a')], [{ hostname: 'b' }]), [
 			['a', 'row', undefined],
 			['b', undefined, 'route'],
 		]);
@@ -130,29 +136,31 @@ describe('mergePeers', () => {
 	it('sends to a routed peer whose route gives no direction', () => {
 		for (const route of ['b', { hostname: 'b' }]) {
 			const [peer] = mergePeers([], [route], SELF, url(SELF), () => undefined);
-			expect(sendsDatabaseTo(peer, true, SELF, DB)).to.equal(true);
+			assert.strictEqual(sendsDatabaseTo(peer, true, SELF, DB), true);
 		}
 	});
 
 	it('counts a peer with a row and a route once, keeping both', () => {
-		expect(merge([row('b')], [{ hostname: 'b', replicates: { sends: true } }])).to.deep.equal([['b', 'row', 'route']]);
+		assert.deepStrictEqual(merge([row('b')], [{ hostname: 'b', replicates: { sends: true } }]), [
+			['b', 'row', 'route'],
+		]);
 	});
 
 	it('never counts a removed node, whose deleted row reads as null, though a route still names it', () => {
-		expect(merge([], ['b'], { b: null })).to.deep.equal([]);
+		assert.deepStrictEqual(merge([], ['b'], { b: null }), []);
 	});
 
 	it('leaves out this node, by name or by address', () => {
-		expect(merge([], [{ hostname: SELF }, { hostname: 'alias', url: url(SELF) }])).to.deep.equal([]);
+		assert.deepStrictEqual(merge([], [{ hostname: SELF }, { hostname: 'alias', url: url(SELF) }]), []);
 	});
 
 	it('counts one peer for a route whose address another peer already has', () => {
-		expect(merge([row('b')], [{ hostname: 'alias', url: url('b') }])).to.deep.equal([['b', 'row', undefined]]);
-		expect(merge([], ['b', { hostname: 'alias', url: url('b') }])).to.deep.equal([['b', undefined, 'route']]);
+		assert.deepStrictEqual(merge([row('b')], [{ hostname: 'alias', url: url('b') }]), [['b', 'row', undefined]]);
+		assert.deepStrictEqual(merge([], ['b', { hostname: 'alias', url: url('b') }]), [['b', undefined, 'route']]);
 	});
 
 	it('ignores a row without a name', () => {
-		expect(merge([{ url: url('x') }], [])).to.deep.equal([]);
+		assert.deepStrictEqual(merge([{ url: url('x') }], []), []);
 	});
 });
 
@@ -184,21 +192,21 @@ describe('getReplicationRecipients', () => {
 
 	it('has no recipient for a database left out of replication.databases', () => {
 		const databases = [DB, { name: 'by-name' }];
-		expect(recipients({ databases, nodes }, DB)).to.deep.equal(['recipient-one', 'recipient-two']);
-		expect(recipients({ databases, nodes }, 'by-name')).to.deep.equal(['recipient-one', 'recipient-two']);
-		expect(recipients({ databases, nodes }, 'local-only')).to.deep.equal([]);
+		assert.deepStrictEqual(recipients({ databases, nodes }, DB), ['recipient-one', 'recipient-two']);
+		assert.deepStrictEqual(recipients({ databases, nodes }, 'by-name'), ['recipient-one', 'recipient-two']);
+		assert.deepStrictEqual(recipients({ databases, nodes }, 'local-only'), []);
 	});
 
 	it('matches a databases setting given as one name', () => {
-		expect(recipients({ databases: DB, nodes }, DB)).to.have.length(2);
-		expect(recipients({ databases: DB, nodes }, 'local-only')).to.deep.equal([]);
+		assert.strictEqual(recipients({ databases: DB, nodes }, DB).length, 2);
+		assert.deepStrictEqual(recipients({ databases: DB, nodes }, 'local-only'), []);
 	});
 
 	it('counts only its own shard for a sharded entry, but lets a removal ask the others', () => {
 		const databases = [{ name: DB, sharded: true }];
-		expect(recipients({ databases, shard: 1, nodes }, DB)).to.deep.equal(['recipient-one']);
-		expect(recipients({ databases, shard: 3, nodes }, DB)).to.deep.equal([]);
-		expect(getDrainPeers(DB)).to.deep.equal({ peers: ['recipient-one', 'recipient-two'], unidentified: [] });
+		assert.deepStrictEqual(recipients({ databases, shard: 1, nodes }, DB), ['recipient-one']);
+		assert.deepStrictEqual(recipients({ databases, shard: 3, nodes }, DB), []);
+		assert.deepStrictEqual(getDrainPeers(DB), { peers: ['recipient-one', 'recipient-two'], notReceiving: [] });
 	});
 
 	it('counts a route-only peer once it has connected under that name', () => {
@@ -210,10 +218,29 @@ describe('getReplicationRecipients', () => {
 			attributes: [{ name: 'id', isPrimaryKey: true }],
 		});
 		const settings = { databases: '*', routes: [{ hostname: 'recipient-connected' }, '10.1.2.3'], nodes };
-		expect(recipients(settings, database)).to.deep.equal(['recipient-one', 'recipient-two']);
+		assert.deepStrictEqual(recipients(settings, database), ['recipient-one', 'recipient-two']);
 		getIdOfRemoteNode('recipient-connected', auditStore);
-		expect(recipients(settings, database)).to.deep.equal(['recipient-one', 'recipient-two', 'recipient-connected']);
-		expect(getDrainPeers(database).unidentified).to.deep.equal(['10.1.2.3']);
+		assert.deepStrictEqual(recipients(settings, database), ['recipient-one', 'recipient-two', 'recipient-connected']);
+		assert.deepStrictEqual(getDrainPeers(database).notReceiving, ['10.1.2.3']);
+	});
+
+	it('does not count a route-only peer whose route withholds a table, but lets a removal ask it', () => {
+		const database = 'recipients-withheld';
+		const { auditStore } = table({
+			database,
+			table: 'Records',
+			audit: true,
+			attributes: [{ name: 'id', isPrimaryKey: true }],
+		});
+		getIdOfRemoteNode('recipient-partial', auditStore);
+		const route = (entry) => ({
+			databases: '*',
+			routes: [{ hostname: 'recipient-partial', replicates: { sendsTo: [entry] } }],
+			nodes: [],
+		});
+		assert.deepStrictEqual(recipients(route({ database }), database), ['recipient-partial']);
+		assert.deepStrictEqual(recipients(route({ database, excludeTables: ['Raw'] }), database), []);
+		assert.deepStrictEqual(getDrainPeers(database), { peers: ['recipient-partial'], notReceiving: [] });
 	});
 
 	const withStoredRow = (name, row, check) => {
@@ -230,16 +257,33 @@ describe('getReplicationRecipients', () => {
 	it("lets a removal ask a peer that this node's own row does not name", () => {
 		const name = getThisNodeName();
 		withStoredRow(name, { name, replicates: { sendsTo: [{ target: 'recipient-one' }] } }, () => {
-			expect(recipients({ databases: '*', nodes }, DB)).to.deep.equal(['recipient-one']);
-			expect(getDrainPeers(DB).peers).to.deep.equal(['recipient-one', 'recipient-two']);
+			assert.deepStrictEqual(recipients({ databases: '*', nodes }, DB), ['recipient-one']);
+			assert.deepStrictEqual(getDrainPeers(DB).peers, ['recipient-one', 'recipient-two']);
 		});
+	});
+
+	it('names the peers this node is configured to send to when none of them receives', () => {
+		const sendOnly = { name: 'recipient-one', replicates: { sendsTo: [{ target: getThisNodeName() }] } };
+		assert.deepStrictEqual(recipients({ databases: '*', nodes: [sendOnly] }, DB), []);
+		assert.deepStrictEqual(getDrainPeers(DB), { peers: [], notReceiving: ['recipient-one'] });
+	});
+
+	it('has no peer to ask when this node only receives', () => {
+		const name = getThisNodeName();
+		configure({ databases: '*', nodes });
+		withStoredRow(name, { name, replicates: { sendsTo: [], receivesFrom: [{ source: 'recipient-one' }] } }, () =>
+			assert.deepStrictEqual(getDrainPeers(DB), { peers: [], notReceiving: [] })
+		);
+		const routes = nodes.map((node) => ({ hostname: node.name, replicates: { sends: false, receives: true } }));
+		configure({ databases: '*', nodes, routes });
+		assert.deepStrictEqual(getDrainPeers(DB), { peers: [], notReceiving: [] });
 	});
 
 	it('drops a route-only peer once its name is removed, before the peer list is republished', () => {
 		const name = 'recipient-routed';
 		recipients({ databases: '*', routes: [{ hostname: name }], nodes: [] }, DB);
-		expect(routeOnlyPeer(name)?.name).to.equal(name);
-		expect(routeOnlyPeer(undefined)).to.equal(undefined);
-		withStoredRow(name, null, () => expect(routeOnlyPeer(name)).to.equal(undefined));
+		assert.strictEqual(routeOnlyPeer(name)?.name, name);
+		assert.strictEqual(routeOnlyPeer(undefined), undefined);
+		withStoredRow(name, null, () => assert.strictEqual(routeOnlyPeer(name), undefined));
 	});
 });
