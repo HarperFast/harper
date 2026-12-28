@@ -6813,6 +6813,16 @@ async function handOffIndexStores(Table, attributes, buildIds: Map<any, string>,
 		}
 		return false;
 	};
+	const whileOwningStore = async (attribute, run: () => Promise<void>) => {
+		const lockKey = derivedIndexRunnerLockKey(`hnsw:${attribute.dbi.name}`);
+		if (!(await lockStore(attribute, lockKey))) return;
+		try {
+			if (isOwned(attribute)) await run();
+		} finally {
+			rootStore.unlock(lockKey);
+		}
+	};
+	const clearStore = (index) => (index.clearAsync ? index.clearAsync() : index.clear());
 
 	for (const attribute of attributes) {
 		if (attribute.lastIndexedKey == null) continue;
@@ -6825,34 +6835,33 @@ async function handOffIndexStores(Table, attributes, buildIds: Map<any, string>,
 	const rebuiltByRunner = [];
 	for (const attribute of await adoptOnEveryThread(attributes)) {
 		const index = attribute.dbi;
-		const backendId = `hnsw:${index.name}`;
-		const lockKey = derivedIndexRunnerLockKey(backendId);
-		if (!(await lockStore(attribute, lockKey))) continue;
-		try {
+		await whileOwningStore(attribute, async () => {
 			await waitForFullTextClear(rootStore, Table.tableId, {
 				timeoutMilliseconds: Math.max(1, deadline - Date.now()),
 			});
-			if (!isOwned(attribute)) continue;
+			if (!isOwned(attribute)) return;
 			if (index.customIndex?.postCommit) {
 				// Its runner resets the native file and mappings itself. Without a cursor it cannot adopt them, and
 				// the removal must be durable before the row stops saying that the index is being built.
 				index.removeSync(DERIVED_INDEX_CURSOR_KEY);
-				requireDerivedIndexRebuild(Table.auditStore, backendId);
+				requireDerivedIndexRebuild(Table.auditStore, `hnsw:${index.name}`);
 				await flushIndexStores(rootStore);
 				rebuiltByRunner.push(attribute);
 			} else {
 				index.customIndex?.cleanupDisabledPlane?.();
-				await (index.clearAsync ? index.clearAsync() : index.clear());
+				await clearStore(index);
 				publishClearedBuild(index, buildIds.get(attribute));
 				cleared.push(attribute);
 			}
-		} finally {
-			rootStore.unlock(lockKey);
-		}
+		});
 	}
 	if (rebuiltByRunner.length > 0)
 		await completeIndexBuilds(Table, rebuiltByRunner, buildIds, () => CHECKPOINT_ALGORITHM, branchPath);
-	return adoptOnEveryThread(cleared);
+	const admitted = await adoptOnEveryThread(cleared);
+	// A graph is not cleared again: a write staged before the clear could commit links to nodes that are gone.
+	for (const attribute of admitted)
+		if (!attribute.dbi.customIndex) await whileOwningStore(attribute, () => clearStore(attribute.dbi));
+	return admitted.filter(isOwned);
 }
 
 async function completeIndexBuilds(
@@ -7085,18 +7094,14 @@ async function runIndexing(Table, attributes, buildIds: Map<any, string>, branch
 					if (!(await commitStaged(i, stage))) return;
 				}
 			};
-			const dropEarlierEntries = async () => {
-				for (let i = 0; i < attributesLength; i++) {
-					const { dbi } = attributes[i];
-					const { customIndex } = dbi;
-					const earlier = customIndex ? customIndex.indexedPrimaryKeys() : dbi.getRange({});
+			const dropNodesOfMissingRows = async () => {
+				for (const i of customIndexes) {
+					const { customIndex } = attributes[i].dbi;
 					let visited = 0;
-					for (const entry of earlier) {
+					for (const primaryKey of customIndex.indexedPrimaryKeys()) {
 						const committed = await commitStaged(i, (transaction) => {
-							if (isSuperseded(i)) return;
-							if (!customIndex) dbi.remove(entry.key, entry.value, { transaction });
-							else if (!readForCommit(entry, transaction))
-								customIndex.index(entry, undefined, undefined, { transaction });
+							if (isSuperseded(i) || readForCommit(primaryKey, transaction)) return;
+							customIndex.index(primaryKey, undefined, undefined, { transaction });
 						});
 						if (!committed) return false;
 						if (++visited % INDEXING_YIELD_INTERVAL === 0) {
@@ -7262,7 +7267,7 @@ async function runIndexing(Table, attributes, buildIds: Map<any, string>, branch
 					await (attribute.dbi.clearAsync ? attribute.dbi.clearAsync() : attribute.dbi.clear());
 				}
 				if (restarted ? buildSuperseded(Table, attributes) : attributesToClear.length > 0 && ownsNoRow()) return;
-				if (isRocks && start === undefined && !(await dropEarlierEntries())) return;
+				if (isRocks && start === undefined && !(await dropNodesOfMissingRows())) return;
 				let nextCheckpointAt = performance.now() + indexingCheckpointPeriodMs;
 				let nextCheckpointRecord = indexed + indexingCheckpointMinRecords;
 				let restart = false;
