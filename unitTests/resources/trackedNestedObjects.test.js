@@ -586,14 +586,19 @@ describe('Nested objects of a tracked record behave like the plain objects they 
 			const record = await NestedTable.update('publish', context);
 			await Published.publish('spread', { anyMeta: { ...record.anyMeta } }, context);
 			await Published.publish('nested', record.anyMeta, context);
+			await Published.publish('array', record.anyMeta.list, context);
 			await Published.publish('bytes', Buffer.from([1, 2]), context);
 		});
 		assert.strictEqual(
 			messages.some((message) => containsTracked(message)),
 			false
 		);
-		assert.deepStrictEqual(messages.slice(0, 2).map(plain), [plain({ anyMeta: stored() }), plain(stored())]);
-		assert.deepStrictEqual(messages[2], Buffer.from([1, 2]));
+		assert.deepStrictEqual(messages.slice(0, 3).map(plain), [
+			plain({ anyMeta: stored() }),
+			plain(stored()),
+			plain(stored().list),
+		]);
+		assert.deepStrictEqual(messages[3], Buffer.from([1, 2]));
 	});
 
 	it('converts a value of a nested object given to another record without changing the first', async () => {
@@ -614,6 +619,18 @@ describe('Nested objects of a tracked record behave like the plain objects they 
 		assert.strictEqual(read.anyMeta.when, text);
 		assert.strictEqual((await NestedTable.get('convert')).anyMeta.when, text);
 		assert.strictEqual(await historyLength('convert'), history);
+		// an LMDB transaction does not read back what it has put
+		if (process.env.HARPER_STORAGE_ENGINE !== 'lmdb') {
+			await transaction(async (context) => {
+				await NestedTable.put('staged', { anyMeta: { when: text } }, context);
+				const staged = await NestedTable.update('staged', context);
+				await NestedTable.put('from-staged', { typedMeta: staged.anyMeta }, context);
+			});
+			assert.strictEqual((await NestedTable.get('staged')).anyMeta.when, text);
+			assert.deepStrictEqual((await NestedTable.get('from-staged')).typedMeta.when, new Date(WHEN));
+		}
+		await NestedTable.patch('converted', Object.freeze({ typedMeta: { when: text } }));
+		assert.deepStrictEqual((await NestedTable.get('converted')).typedMeta.when, new Date(WHEN));
 	});
 
 	it('applies the rules of a sealed type with a computed attribute to a spread and a delete', async () => {
@@ -699,7 +716,12 @@ describe('Nested objects of a tracked record behave like the plain objects they 
 			const cyclic = { inner: record.anyMeta.inner, branches: [] };
 			cyclic.self = cyclic;
 			cyclic.branches.push(cyclic, cyclic);
-			assert.deepStrictEqual(plainPayload(cyclic).inner, stored().inner);
+			const other = { cyclic, inner: record.anyMeta.inner };
+			cyclic.other = other;
+			const plainCyclic = plainPayload(cyclic);
+			assert.deepStrictEqual(plainCyclic.inner, stored().inner);
+			assert.strictEqual(plainCyclic.other.cyclic, plainCyclic);
+			assert.strictEqual(containsTracked(plainCyclic), false);
 			let nested = { inner: record.anyMeta.inner };
 			for (let i = 0; i < 300; i++) nested = { nested };
 			assert.strictEqual(containsTracked(plainPayload(nested)), false);

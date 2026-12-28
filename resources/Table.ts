@@ -7650,8 +7650,9 @@ export function makeTable(options): TableResourceClass {
 			// a payload can carry tracked objects, as a spread of one does; a full update of the instance can be given
 			// them until validate runs
 			let instanceUpdate, plainUpdate;
-			// one with an origin node was decoded, so it holds none
-			if (!usesInstanceChanges && options?.nodeId === undefined) recordUpdate = plainPayload(recordUpdate);
+			// a replicated or replayed one was decoded, so it holds none
+			if (!usesInstanceChanges && !transaction.isReplay && !isReplicationApply(transaction))
+				recordUpdate = plainPayload(recordUpdate);
 			let instanceChanges = tracksInstance ? recordUpdate : undefined;
 			let ownKeys: string[] | undefined;
 			let captureChanges, releaseChanges;
@@ -12418,8 +12419,8 @@ export function makeTable(options): TableResourceClass {
 			}
 		}
 		_writePublish(id: Id, message, options?: any): void | Promise<void> {
-			if (options?.nodeId === undefined) message = plainPayload(message);
 			const transaction = txnForContext(this.getContext());
+			if (!transaction.isReplay && !isReplicationApply(transaction)) message = plainPayload(message);
 			id ??= null;
 			if (id !== null) checkValidId(id); // note that we allow the null id for publishing so that you can publish to the root topic
 			const context = this.getContext();
@@ -12765,6 +12766,8 @@ export function makeTable(options): TableResourceClass {
 			const addError = (path: string, code: string, message: string) => {
 				(validationErrors || (validationErrors = [])).push({ path, code, message });
 			};
+			// a nested value can be shared with a stored record, so one that needs conversion is replaced, not edited
+			const replaceable = !Object.isFrozen(record);
 			const validateValue = (value, attribute: Attribute, name) => {
 				if (attribute.type && value != null) {
 					if (attribute.properties) {
@@ -12793,8 +12796,7 @@ export function makeTable(options): TableResourceClass {
 								}
 								const updated = validateValue(value[attribute.name], attribute, name + '.' + attribute.name);
 								if (updated === undefined) continue;
-								// a frozen object is a stored record's, shared with it
-								if (coerced === value && Object.isFrozen(value)) coerced = { ...value };
+								if (coerced === value && replaceable) coerced = { ...value };
 								coerced[attribute.name] = updated;
 							}
 							if (attribute.sealed) {
@@ -12894,7 +12896,7 @@ export function makeTable(options): TableResourceClass {
 										for (let i = 0, l = value.length; i < l; i++) {
 											const updated = validateValue(value[i], attribute.elements, name + '[*]');
 											if (updated === undefined) continue;
-											if (coerced === value && Object.isFrozen(value)) coerced = value.slice();
+											if (coerced === value && replaceable) coerced = value.slice();
 											coerced[i] = updated;
 										}
 										if (coerced !== value) return coerced;

@@ -668,11 +668,11 @@ function withoutTracked(value, depth: number, visited?: Map<object, any>) {
 		isArray = Array.isArray(value);
 		if (!isArray && !isPlainObject(value)) return value;
 	}
+	let copy;
 	if (visited) {
 		if (visited.has(value)) return visited.get(value);
-		visited.set(value, value);
+		visited.set(value, (copy = isArray ? value.slice() : { ...value }));
 	} else if (depth === MAX_UNCHECKED_DEPTH) throw TOO_DEEP;
-	let copy;
 	if (isArray) {
 		for (let i = 0, l = value.length; i < l; i++) {
 			const element = value[i];
@@ -688,7 +688,6 @@ function withoutTracked(value, depth: number, visited?: Map<object, any>) {
 			if (data !== child) (copy ??= { ...value })[key] = data;
 		}
 	}
-	if (copy) visited?.set(value, copy);
 	return copy ?? value;
 }
 /** plainData, copying a plain object or array itself, so a later edit of the assigned one is not in what is saved */
@@ -701,7 +700,7 @@ function detachedData(value) {
 export function plainPayload(payload) {
 	if (!hasTrackedValues || payload === null || typeof payload !== 'object') return payload;
 	const root = plainRoot(payload);
-	if (root !== payload || isTracked(payload)) return root;
+	if (root !== payload || (isTracked(payload) && !Array.isArray(payload))) return root;
 	const data = plainData(payload);
 	if (data !== payload || Array.isArray(payload) || ArrayBuffer.isView(payload) || isPlainObject(payload)) return data;
 	// an instance of another class, stored as its fields unless it says what it is stored as
