@@ -50,6 +50,37 @@ describe('legacy SQL statistics', function () {
 		}
 	});
 
+	it('orders -0 before +0, so the MEDIAN of both zeros is the same zero on every call', function () {
+		// Float64Array sorts -0 before +0; the median of that order is the expected one
+		const sortedMedian = (numbers) => {
+			const sorted = Float64Array.from(numbers).sort();
+			const middle = sorted.length >> 1;
+			return sorted.length % 2 === 0 ? (sorted[middle - 1] + sorted[middle]) / 2 : sorted[middle];
+		};
+		const cases = [
+			[1, -0, 0],
+			[-0, -0, 0],
+			[0, 0, -0],
+			[-0, 0, -1],
+			[-0, 0, 0, -0, 5],
+			[-0, -0, -0, 0, 5],
+			[0, -0, -0, -1],
+			[-0, -0, 0, 1],
+		];
+		for (const values of cases) {
+			const expected = sortedMedian(values);
+			for (let i = 0; i < 200; i++) {
+				const result = median(values);
+				assert.ok(
+					Object.is(result, expected),
+					`median(${values.map((v) => (Object.is(v, -0) ? '-0' : v))}) = ${Object.is(result, -0) ? '-0' : result}`
+				);
+			}
+		}
+		assert.ok(Object.is(median([1, -0, 0]), 0));
+		assert.ok(Object.is(median([-0, -0, 0]), -0));
+	});
+
 	it('gives the MEDIAN and MAD that sorting gives, whatever the order and however many values repeat', function () {
 		const sortedMedian = (numbers) => {
 			const sorted = numbers.slice().sort((a, b) => a - b);
