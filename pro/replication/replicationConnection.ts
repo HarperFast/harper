@@ -75,6 +75,7 @@ import {
 	catalogCreatedBefore,
 	catalogCreatedTime,
 	catalogExpiration,
+	catalogReplicatesTable,
 	tableDropEpoch,
 	stampTableCreatedTime,
 	tableLifecycleTime,
@@ -11222,16 +11223,20 @@ export function replicateOverWS(
 							}
 						};
 						const neverOwed = new Set<number>();
-						// Only a table that replicates joins the subscription's `tableById`. The records of an id missing there may be
-						// owed to the peer, unless its table is declared local or was dropped. Ids only rise, and a thread loads all
-						// live tables at once, so one that is not loaded and is below a loaded one belongs to a dropped table.
+						// Only a table that replicates joins the subscription's `tableById`, so an id missing there is of a local or
+						// dropped table, whose records no peer is owed, or of one this thread has not loaded yet.
 						const mayBeOwed = (tableId: number) => {
 							if (neverOwed.has(tableId)) return false;
 							const live: any[] = Object.values(getDatabases()[databaseName] ?? {});
 							const table = live.find((candidate) => candidate.tableId === tableId);
-							if (table ? tableReplicates(table) : !live.some((other) => other.tableId > tableId)) return true;
+							const { dbisDB } = tableSubscriptionToReplicator;
+							if (table ? tableReplicates(table) : catalogReplicatesTable(dbisDB, tableId)) return true;
 							neverOwed.add(tableId);
 							return false;
+						};
+						const markLeftOut = (skipped: any) => {
+							const table = skipped && liveDeclaration(skipped, skipped.tableName);
+							if (sendCoverageStatus && table && tableReplicates(table)) setSendCoverage(sendCoverageStatus, false);
 						};
 						const liveTableSet = (included: (table: any) => unknown) => {
 							const live = getDatabases()[databaseName] ?? {};
@@ -11330,12 +11335,8 @@ export function replicateOverWS(
 								const known = tableSubscriptionToReplicator.tableById[tableId];
 								tableEntry = tableById[tableId] = tableToTableEntry(known);
 								if (!tableEntry) {
-									if (sendCoverageStatus) {
-										if (!known) {
-											if (mayBeOwed(tableId)) noteSendCoverageLost(sendCoverageStatus);
-										} else if (tableReplicates(liveDeclaration(known, known.tableName)))
-											setSendCoverage(sendCoverageStatus, false);
-									}
+									if (known) markLeftOut(known);
+									else if (sendCoverageStatus && mayBeOwed(tableId)) noteSendCoverageLost(sendCoverageStatus);
 									logger.debug?.('Not subscribed to table', tableId);
 									return skipAuditRecord();
 								}
@@ -12766,7 +12767,10 @@ export function replicateOverWS(
 												}
 												for (const tableName of legacyCopy ? [] : orderedTableNames) {
 													const table = tables[tableName];
-													if (!tableToTableEntry(table)) continue; // if we aren't replicating this table, skip it
+													if (!tableToTableEntry(table)) {
+														markLeftOut(table);
+														continue; // if we aren't replicating this table, skip it
+													}
 													if (!reachedResumeTable) {
 														if (tableName !== resumeCurrentTable) continue; // already committed on the follower
 														reachedResumeTable = true;

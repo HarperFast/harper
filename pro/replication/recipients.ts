@@ -244,10 +244,8 @@ export function credits(checked: CheckedPeers | undefined, name: string, status:
 	return coverage === undefined ? checked.has(name) : !!status && fullSendCoverage(status) === coverage;
 }
 
-export const creditableRecipients = (checked: CheckedPeers, databaseName: string): ReplicationPeer[] =>
-	getReplicationRecipients(databaseName).filter(({ name }) =>
-		credits(checked, name, identifiedStatus(name, databaseName))
-	);
+export const canCredit = (checked: CheckedPeers | undefined, name: string, databaseName: string): boolean =>
+	credits(checked, name, identifiedStatus(name, databaseName));
 
 const routeReceives = (replicates: any, name: string, databaseName: string): boolean =>
 	replicates === true ||

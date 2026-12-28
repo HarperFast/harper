@@ -14,8 +14,8 @@ import { CONFIG_PARAMS } from '../../utility/hdbTerms.ts';
 import { logger } from '../../utility/logging/logger.ts';
 import { isExplicitDatabaseSubscription, isReplicatedDatabase } from './replicatedDatabases.ts';
 import {
+	canCredit,
 	checkedPeers,
-	creditableRecipients,
 	credits,
 	dropRemovedPeers,
 	getReplicationRecipients,
@@ -1058,6 +1058,14 @@ function watchWaiter(waiter: WatchedWaiter): void {
 function unwatchWaiter(waiter: WatchedWaiter): void {
 	watchedWaiters.delete(waiter);
 }
+// recipients read once per sweep, not once per pending waiter
+let sweepRecipients: Map<string, { name: string }[]> | undefined;
+function recipientsDuringSweep(databaseName: string): { name: string }[] {
+	if (!sweepRecipients) return getReplicationRecipients(databaseName);
+	let recipients = sweepRecipients.get(databaseName);
+	if (!recipients) sweepRecipients.set(databaseName, (recipients = getReplicationRecipients(databaseName)));
+	return recipients;
+}
 /** One pass of the shared sweep; exported so tests can drive it with their own clock. */
 export function sweepWatchedWaiters(now = performance.now()): void {
 	if (!watchedWaiters.size) {
@@ -1065,28 +1073,34 @@ export function sweepWatchedWaiters(now = performance.now()): void {
 		peersGoneSweep = undefined;
 		return;
 	}
-	for (const waiter of watchedWaiters) {
-		let reachable: boolean;
-		try {
-			reachable = waiter.reachable();
-		} catch (error) {
-			logger.debug?.('Could not check the peers a lock-governed confirmation waits on', error);
-			reachable = true;
+	sweepRecipients = new Map();
+	try {
+		for (const waiter of watchedWaiters) {
+			let reachable: boolean;
+			try {
+				reachable = waiter.reachable();
+			} catch (error) {
+				logger.debug?.('Could not check the peers a lock-governed confirmation waits on', error);
+				reachable = true;
+			}
+			if (reachable) waiter.unreachableSince = -1;
+			else if (waiter.unreachableSince < 0) waiter.unreachableSince = now;
+			else if (now - waiter.unreachableSince >= waiter.graceMs) waiter.fail(now - waiter.unreachableSince);
 		}
-		if (reachable) waiter.unreachableSince = -1;
-		else if (waiter.unreachableSince < 0) waiter.unreachableSince = now;
-		else if (now - waiter.unreachableSince >= waiter.graceMs) waiter.fail(now - waiter.unreachableSince);
+	} finally {
+		sweepRecipients = undefined;
 	}
 }
 
-/** Whether those of `recipients` this node is sending `databaseName` to right now could still confirm the wait. */
+/** Whether the peers this node is sending `databaseName` to right now could still confirm the wait. */
 export function lockConfirmersReachable(
 	databaseName: string,
 	confirmationCount: number,
 	confirmed: ReadonlySet<string>,
 	residentPeerLists?: string[][],
-	recipients: { name: string }[] = getReplicationRecipients(databaseName)
+	checked?: CheckedPeers
 ): boolean {
+	const recipients = recipientsDuringSweep(databaseName).filter(({ name }) => canCredit(checked, name, databaseName));
 	if (!residentPeerLists?.length)
 		return confirmed.size + countSendingTo(databaseName, recipients, confirmed) >= confirmationCount;
 	for (const residents of residentPeerLists)
@@ -1272,13 +1286,7 @@ replicationConfirmation(
 			lockGoverned
 				? {
 						reachable: (confirmed) =>
-							lockConfirmersReachable(
-								databaseName,
-								confirmationCount,
-								confirmed,
-								residentPeerLists,
-								creditableRecipients(checked, databaseName)
-							),
+							lockConfirmersReachable(databaseName, confirmationCount, confirmed, residentPeerLists, checked),
 						graceMs: PING_TIMEOUT,
 					}
 				: undefined,
