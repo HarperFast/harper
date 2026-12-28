@@ -742,6 +742,44 @@ describe('Residency-backed partial writes in put-only source fallback (harper#57
 		assert.strictEqual(records.get('self').sku, 's');
 	});
 
+	it('does not call source.put when a transaction aborts while source.get is in flight', async () => {
+		const Table = makeTable();
+		const origin = makeOrigin({
+			abort1: { id: 'abort1', title: 'orig', price: 1, sku: 'keep' },
+		});
+		Table.setResidencyById(() => undefined);
+		attachSource(Table, origin);
+
+		const releaseGet = gate(origin.getGates);
+		if (!isLMDB) {
+			const txnPromise = transaction({}, async (ctx) => {
+				await Table.patch('abort1', { title: 'aborted' }, ctx);
+				await waitFor(() => origin.gets > 0);
+				throw new Error('caller-abort');
+			});
+			await assert.rejects(() => txnPromise, /caller-abort/);
+			releaseGet();
+			await waitFor(() => !Table.primaryStore.hasLock([Symbol.for('source-write'), Table.tableName, 'abort1']));
+		} else {
+			const ctx = {};
+			let activeTxn;
+			const txnPromise = transaction(ctx, async () => {
+				activeTxn = ctx.transaction;
+				await Table.patch('abort1', { title: 'aborted' }, ctx);
+			});
+			await waitFor(() => origin.gets > 0);
+			activeTxn.abort();
+			releaseGet();
+			await assert.rejects(
+				() => txnPromise,
+				(err) => err.statusCode === 500
+			);
+			await waitFor(() => !Table.primaryStore.hasLock([Symbol.for('source-write'), Table.tableName, 'abort1']));
+		}
+		assert.strictEqual(origin.puts, 0, 'aborted transaction must not write to source.put');
+		assert.strictEqual(origin.records.get('abort1').title, 'orig');
+	});
+
 	it('orders same-transaction PUT then PATCH and PATCH then PATCH sequentially', async () => {
 		const Table = makeTable();
 		const origin = makeOrigin({

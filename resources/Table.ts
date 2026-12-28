@@ -845,6 +845,8 @@ function clonePatchValue(value: any): any {
 	if (!value || typeof value !== 'object') return value;
 	if (value.__op__) return { ...value };
 	if (value instanceof Date) return new Date(value.getTime());
+	if (value instanceof Map) return new Map(Array.from(value, ([k, v]) => [clonePatchValue(k), clonePatchValue(v)]));
+	if (value instanceof Set) return new Set(Array.from(value, clonePatchValue));
 	if (Buffer.isBuffer(value)) return Buffer.from(value);
 	if (value instanceof ArrayBuffer) return value.slice(0);
 	if (ArrayBuffer.isView(value)) {
@@ -887,13 +889,17 @@ async function deserializeSourceResponseBody(response: any, sourceHeaders: any, 
 	}
 	return undefined;
 }
-function pendingPriorSourceWrite(write: any): Promise<unknown> | undefined {
-	let pending: Promise<unknown> | undefined;
-	for (let prior = write.priorWrite; prior; prior = prior.priorWrite) {
-		if (isActiveSourceCall(prior)) return undefined;
-		if (pending === undefined && prior.sourceWritten !== undefined) pending = prior.sourceWritten;
+function leadsToActiveSourceCall(write: any): boolean {
+	for (let cur = write; cur; cur = cur.sourceWaitingOn) {
+		if (isActiveSourceCall(cur)) return true;
 	}
-	return pending;
+	return false;
+}
+function pendingPriorSourceWrite(write: any): any | undefined {
+	for (let prior = write.priorWrite; prior; prior = prior.priorWrite) {
+		if (prior.sourceWritten !== undefined && !leadsToActiveSourceCall(prior)) return prior;
+	}
+	return undefined;
 }
 function afterPriorSourceWrite(
 	write: any,
@@ -902,7 +908,9 @@ function afterPriorSourceWrite(
 	transaction: any,
 	context: any
 ) {
-	const pending = pendingPriorSourceWrite(write);
+	const prior = pendingPriorSourceWrite(write);
+	const pending = prior?.sourceWritten;
+	if (prior) write.sourceWaitingOn = prior;
 	const runScoped = () => {
 		const frame: ActiveSourceCallFrame = { write, active: true, parent: sourceCallScope.getStore() };
 		let result: any;
@@ -922,6 +930,7 @@ function afterPriorSourceWrite(
 	};
 	const written = pending
 		? pending.then(() => {
+				write.sourceWaitingOn = undefined;
 				assertWanted(transaction, context, write);
 				return runScoped();
 			})
@@ -17120,17 +17129,7 @@ export function makeTable(options): TableResourceClass {
 				throw new DatabaseClosingError(databaseName, !transaction.root && !transaction.snapshotFree);
 		}
 		if (droppingTable) throw new ServerError(`Table ${tableName} is being dropped`, 503);
-		if (!write?.saved) {
-			if (transaction.open === TRANSACTION_STATE.CLOSED && transaction.writes?.length === 0)
-				throw new ServerError('Transaction was aborted while a write to its source was waiting', 500);
-			if (
-				write &&
-				transaction.ownedWrites &&
-				!transaction.ownedWrites.has(write) &&
-				transaction.open !== TRANSACTION_STATE.LINGERING
-			)
-				throw new ServerError('Transaction was aborted while a write to its source was waiting', 500);
-		}
+		if (write?.aborted) throw new ServerError('Transaction was aborted while a write to its source was waiting', 500);
 	}
 	async function drainReentrantTail(frame: SourceWriteLockFrame): Promise<void> {
 		while (frame.reentrantTail) {
@@ -17171,22 +17170,22 @@ export function makeTable(options): TableResourceClass {
 				refreshTenure: activeFrame.refreshTenure,
 				parent: activeFrame,
 			};
+			let timedOutOnPrior = false;
 			try {
 				if (prior) {
-					let timedOut = false;
 					let timer: ReturnType<typeof setTimeout>;
 					await Promise.race([
 						prior,
 						new Promise<void>((resolve) => {
 							timer = setTimeout(() => {
-								timedOut = true;
+								timedOutOnPrior = true;
 								resolve();
 							}, sourceFillLockTimeout);
 							timer.unref?.();
 						}),
 					]);
 					clearTimeout(timer);
-					if (timedOut) {
+					if (timedOutOnPrior) {
 						throw new ServerError(`Timed out waiting to write record ${id} of ${tableName} to its source`, 503);
 					}
 				}
@@ -17197,8 +17196,21 @@ export function makeTable(options): TableResourceClass {
 			} finally {
 				childFrame.active = false;
 				if (childFrame.reentrantTail) await drainReentrantTail(childFrame);
-				releaseTail();
-				if (activeFrame.reentrantTail === myTurn) activeFrame.reentrantTail = undefined;
+				if (timedOutOnPrior && prior) {
+					prior.then(
+						() => {
+							releaseTail();
+							if (activeFrame.reentrantTail === myTurn) activeFrame.reentrantTail = undefined;
+						},
+						() => {
+							releaseTail();
+							if (activeFrame.reentrantTail === myTurn) activeFrame.reentrantTail = undefined;
+						}
+					);
+				} else {
+					releaseTail();
+					if (activeFrame.reentrantTail === myTurn) activeFrame.reentrantTail = undefined;
+				}
 			}
 		}
 		const lockKey = [SOURCE_WRITE_LOCK_KEY, tableName, id];
