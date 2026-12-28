@@ -27,7 +27,7 @@ export function isPlainObject(value: any): boolean {
 	return value != null && Object.hasOwn(value, 'constructor') && Object.getPrototypeOf(value)?.constructor === Object;
 }
 
-/** Anything but a plain object is returned as it is: only code can have made it. */
+/** Anything but a plain or null-prototype object is returned as it is: only code can have made it. */
 export function markedCopy(value: any, stored = true): any {
 	const prototype = Object.getPrototypeOf(value);
 	if (prototype !== null && !isPlainObject(value)) return value;

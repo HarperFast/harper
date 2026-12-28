@@ -641,9 +641,17 @@ describe('REST reads of tables with a source', () => {
 		const Cache = makeTable('CacheOfMap', [{ name: 'headers', type: 'Any' }]);
 		Cache.sourcedFrom({ get: () => ({ headers: new Map([['x-source', 'yes']]), name: 'kept' }) });
 		const built = new Map([['x-built', 'yes']]);
+		const Computed = makeTable('CacheOfComputed', [{ name: 'headers', computed: true }]);
+		Computed.setComputedAttribute('headers', () => built);
+		Computed.sourcedFrom({ get: () => ({ name: 'kept' }) });
 		const request = serve({
 			Cache,
 			Returned: class extends Cache {
+				get() {
+					return this;
+				}
+			},
+			Computed: class extends Computed {
 				get() {
 					return this;
 				}
@@ -666,7 +674,13 @@ describe('REST reads of tables with a source', () => {
 			const { value } = await Cache.primaryStore.getEntry('one');
 			assert.deepStrictEqual([...value.headers], [['x-source', 'yes']], url);
 		}
-		assert.strictEqual((await request('GET', '/Getter/one')).headers.get('x-built'), 'yes');
+		for (const url of ['/Getter/one', '/Computed/one']) {
+			const response = await request('GET', url);
+			assert.strictEqual(response.status, 200, url);
+			assert.strictEqual(response.headers.get('x-built'), 'yes', url);
+			assert.ok(response.headers.get('Vary'), url);
+			assert.deepStrictEqual([...built], [['x-built', 'yes']], url);
+		}
 	});
 
 	it('replays it from an instance that code returns', async () => {

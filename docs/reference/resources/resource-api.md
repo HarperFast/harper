@@ -1533,7 +1533,7 @@ return { status: 200, headers: { 'X-Custom-Header': 'value' }, data: { message: 
 
 A record read from a table is data, whatever its attributes are called. A record with attributes named `headers`, `status`, `data` or `body` is returned whole, and none of them affects the response's headers or status. This also holds when your method returns what `super.get(target)` gave it, with or without a `select`, and for one attribute read by itself, which `get` returns as a shallow copy when it has a `headers` field. The one exception is a record with a `contentType` string and text or binary `data`, which is [served as that content](../rest/content-types.md#storing-arbitrary-content-types); so is an attribute with both, when it is read by itself.
 
-An object you build is your own value, so `headers` marks it as a response, also when you copied it from a record. The same goes for a value your code takes out of a record that `get` returned, as in `return record.savedResponse`:
+An object you build is your own value, so `headers` marks it as a response, also when you copied it from a record. The same goes for a value your code takes out of a plain record that `get` returned, as in `return record.savedResponse`:
 
 ```javascript
 static async get(target) {

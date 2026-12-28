@@ -96,7 +96,7 @@ function finalizeResponse(
 	resource?: typeof Resource
 ) {
 	const frozen = Object.isFrozen(responseData);
-	const storedRow = entryMap.has(responseData) || isMarkedStoredData(responseData);
+	const storedRow = !frozen && (entryMap.has(responseData) || isMarkedStoredData(responseData));
 	const keepsHeaders = frozen || storedRow || responseData[STORED_DATA] !== undefined;
 	if (frozen) {
 		// make a copy if it is a frozen record
@@ -118,9 +118,15 @@ function finalizeResponse(
 		// node has no entry, only the mark, and can still be waiting to be stored as a replica.
 		responseData = Object.assign(Object.create(Object.getPrototypeOf(responseData)), responseData);
 	}
-	// a Map or Headers is merged into in place, so the one a row or a frozen object still holds is replaced first
+	// a Map or Headers is merged into in place, so the one a row or a frozen object still holds is replaced first;
+	// defined, as an attribute's accessor can refuse the assignment
 	if (keepsHeaders && typeof responseData.headers?.set === 'function' && responseData.headers[Symbol.iterator])
-		Reflect.set(responseData, 'headers', mergeHeaders(new Headers(), responseData.headers));
+		Object.defineProperty(responseData, 'headers', {
+			value: mergeHeaders(new Headers(), responseData.headers),
+			writable: true,
+			enumerable: true,
+			configurable: true,
+		});
 	// merge headers from response
 	const responseHeaders = mergeHeaders(responseData.headers, headers);
 	if (responseData.headers !== responseHeaders)
