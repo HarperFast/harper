@@ -252,7 +252,7 @@ describe('an index build that starts from nothing, with other threads holding th
 		assert.deepStrictEqual(answered, [true, true]);
 	});
 
-	it('tells a thread that arrives while another one fails, and reports that failure', async () => {
+	it('tells a thread that arrives while another one fails, reports that failure, and waits for no later arrival', async () => {
 		const told = [];
 		const failingPort = (threadId, onMessage) => ({
 			threadId,
@@ -265,7 +265,8 @@ describe('an index build that starts from nothing, with other threads holding th
 				throw new Error(`${threadId} failed`);
 			},
 		});
-		const late = failingPort('late');
+		const later = failingPort('later');
+		const late = failingPort('late', () => global.threads.push(later));
 		const first = failingPort('first', () => global.threads.push(late));
 		global.threads.push(first);
 		try {
@@ -274,7 +275,7 @@ describe('an index build that starts from nothing, with other threads holding th
 				(error) => error.errors.length === 1 && error.errors[0].message.endsWith('first failed')
 			);
 		} finally {
-			for (const port of [first, late])
+			for (const port of [first, late, later])
 				if (global.threads.includes(port)) global.threads.splice(global.threads.indexOf(port), 1);
 		}
 		assert.deepStrictEqual(told, ['first', 'late']);
