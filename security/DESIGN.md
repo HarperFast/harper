@@ -94,9 +94,9 @@ In `vm` and `vm-current-context`, all four entry points (ESM `linker`, both `imp
 
 ## A request's session helpers are bound module functions, never function literals assigned to a property (`security/auth.ts`)
 
-`request.session.update` and `request.login` bind `updateSession` / `loginWithSession` to a per-request `SessionState` after copying stored session fields (overwriting a stored `update`, working detached). Never assign a function literal to a property (`request.login = async function ...`) on a hot path: V8 (`CheckAssigningFunctionLiteralToProperty`) pretenures it, pinning the young context (`request`, headers, `response`) until major GC.
+`request.session.update` and `request.login` bind `updateSession` / `loginWithSession` to a per-request `SessionState` after copying stored session fields (overwriting a stored `update`, working detached). Never assign a function literal to a property (`request.login = async function ...`) on a hot path: V8 (`CheckAssigningFunctionLiteralToProperty`) pretenures it, pinning the young context (`request`, headers, `response`) until major GC. Nor are they `async`: `bind()` is then six times slower.
 
-No update gives a session id another user: `storeSession` stores a login, or an update with another `user`, under a fresh id and deletes the earlier row in that transaction. Updates run one after the other, each from what the ones before it stored. Where no cookie can go out (`canSendCookie`), a login signs in only the connection.
+No update gives a session id another user: `storeSession` stores a login, or an update with another `user`, under a fresh id and deletes the earlier row in that transaction. An update that keeps the user is dated just after the row it read, so storage drops it for a newer sign-out. Updates run one after the other, each from what the ones before it stored. Where no cookie can go out (`canSendCookie`), a login signs in only the connection.
 
 `Origin: null` names no site, so it can name no session: both helpers are `refuseSession` then, and the exchange of a provider token for a session is refused. `statedOrigin` excepts a page's request to its own server (`Sec-Fetch-Site: same-origin`). `security/sessionCookie.ts` owns the cookie's name, for lookup, issue and Pro's clones.
 

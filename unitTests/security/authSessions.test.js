@@ -288,7 +288,7 @@ describe('authentication session helpers', function () {
 	});
 
 	// a browser keeps both, and sends the older one first, when `authentication.cookie.domains` has changed
-	it('goes by the first of two session cookies whose session is stored', async () => {
+	it('goes by the first of two session cookies that is signed in, or else by the first whose session is stored', async () => {
 		const sessions = databases.system.hdb_session;
 		const current = sessionCookie((await authenticate(remoteRequest(), SIGN_INS['login()'])).response);
 		const ended = `example.com-hdb-session=${randomUUID()}`;
@@ -300,9 +300,21 @@ describe('authentication session helpers', function () {
 		await sessions.delete('idp:x');
 		const anonymous = { id: randomUUID(), cart: ['widget'] };
 		await sessions.put(anonymous);
-		const first = await authenticate(remoteRequest({ cookie: `example.com-hdb-session=${anonymous.id}; ${current}` }));
-		assert.strictEqual(first.user, undefined);
+		const stored = `example.com-hdb-session=${anonymous.id}`;
+		for (const [cookies, id, user] of [
+			[[stored, current], sessionIdOf(current), 'admin'],
+			[[current, stored], sessionIdOf(current), 'admin'],
+			[[stored, ended], anonymous.id],
+			[[ended, stored], anonymous.id],
+			[[ended, `${ended}2`], sessionIdOf(ended)],
+		]) {
+			const request = remoteRequest({ cookie: cookies.join('; ') });
+			assert.strictEqual((await authenticate(request)).user?.username, user);
+			await request.session.update({ ...request.session });
+			assert.strictEqual(request.session.id, id);
+		}
 		await sessions.delete(anonymous.id);
+		await sessions.delete(sessionIdOf(ended));
 		// each of them is a read, so only the first eight count
 		for (const [before, user] of [
 			[7, 'admin'],
@@ -480,6 +492,25 @@ describe('authentication session helpers', function () {
 					await databases.system.hdb_session.delete(sessionIdOf(cookie));
 				}
 			}
+		});
+
+		it('leaves the failure of an update or a login() that nobody awaits unhandled, so that it is logged', async () => {
+			const mochas = process.listeners('unhandledRejection'); // which fail the test
+			process.removeAllListeners('unhandledRejection');
+			const reasons = [];
+			process.on('unhandledRejection', (reason) => reasons.push(reason.message));
+			try {
+				await auth.authentication(sessionRequest(), async (request) => {
+					request.session.update({ user: 'admin', unstorable });
+					request.login('admin', 'not the password');
+					return { status: 200, headers: new Headers() };
+				});
+				await waitFor(() => reasons.length === 2);
+			} finally {
+				process.removeAllListeners('unhandledRejection');
+				for (const listener of mochas) process.on('unhandledRejection', listener);
+			}
+			assert.match(reasons.sort().join(), /^Login failed,cannot be encoded/);
 		});
 
 		it('waits for every login() that nobody awaits, also when they fail', async () => {
@@ -718,6 +749,58 @@ describe('authentication session helpers', function () {
 					);
 				}
 			});
+			await databases.system.hdb_session.delete(sessionIdOf(cookie));
+		});
+
+	/** Starts an update and returns once it has read its row, if it reads one. The function returned lets it write. */
+	async function holdBeforeWrite(update) {
+		const sessions = databases.system.hdb_session;
+		const { get } = sessions;
+		const read = Promise.withResolvers();
+		const released = Promise.withResolvers();
+		sessions.get = async (...args) => {
+			const row = await get.apply(sessions, args);
+			read.resolve();
+			await released.promise;
+			return row;
+		};
+		let stored;
+		try {
+			stored = update();
+		} finally {
+			delete sessions.get;
+		}
+		await Promise.race([read.promise, stored]);
+		return () => (released.resolve(), stored);
+	}
+
+	const save = (step) => (session) => session.update({ ...session, step });
+	const signOut = (session) => session.update({ user: null });
+	const leaveOutUser = (session) => session.update({ theme: 'dark' });
+	for (const [what, updates, writeOrder, expected] of [
+		['a sign-out stored since the read of a save', [save(1), signOut], [1, 0], [null, undefined]],
+		['an update without a user stored since the read of a save', [save(1), leaveOutUser], [1, 0], [null, undefined]],
+		['an update without a user that read before a save', [leaveOutUser, save(1)], [0, 1], [null, undefined]],
+		['the save that is stored last', [save(1), save(2)], [0, 1], ['admin', 2]],
+		['the save that is stored last, though it read first', [save(1), save(2)], [1, 0], ['admin', 1]],
+	])
+		it(`keeps ${what}, when both are under way at once`, async () => {
+			const login = await authenticate(remoteRequest(), (request) => request.login('admin', 'password'));
+			const cookie = sessionCookie(login.response);
+			const requests = updates.map(() => remoteRequest({ cookie }));
+			for (const request of requests) assert.strictEqual((await authenticate(request)).user.username, 'admin');
+			const nextMoment = () => new Promise((resolve) => setTimeout(resolve, 5)); // two in one millisecond have no order
+			const writes = [];
+			for (const [i, update] of updates.entries()) {
+				writes.push(await holdBeforeWrite(() => update(requests[i].session)));
+				await nextMoment();
+			}
+			for (const i of writeOrder) {
+				await writes[i]();
+				await nextMoment();
+			}
+			const { user, step } = await storedSession(cookie);
+			assert.deepStrictEqual([user ?? null, step], expected);
 			await databases.system.hdb_session.delete(sessionIdOf(cookie));
 		});
 

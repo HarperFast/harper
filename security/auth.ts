@@ -268,20 +268,23 @@ export async function authentication(request, nextHandler) {
 					const id = entry.slice(cookiePrefix.length, end === -1 ? entry.length : end);
 					// a principal row is not a session a cookie can name
 					if (id.startsWith(PRINCIPAL_ROW_PREFIX)) continue;
+					let stored;
 					// only a provider session has a principal row, and only a request it could authenticate reads it
 					if (isProviderSessionId(id) && !authorization && !request.isOperationsServer) {
 						const principalRead = (async () => sessions.get(PRINCIPAL_ROW_PREFIX + id))().catch(
 							(error) => void (principalFault = error)
 						);
-						session = await sessions.get(id);
+						stored = await sessions.get(id);
 						principalRow = await principalRead;
-					} else session = await sessions.get(id);
+					} else stored = await sessions.get(id);
 					// a browser sends two of them, the older first, once a sign-in under changed `authentication.cookie.domains`
-					// has set the second and ended the session of the first
-					if (session || principalRow || principalFault) {
+					// has set the second and ended the session of the first, which a late update can store again without a user
+					const signedIn = stored?.user || principalRow || principalFault;
+					if (signedIn || (stored && !session)) {
+						session = stored;
 						sessionId = id;
-						break;
 					}
+					if (signedIn) break;
 					sessionId ??= id;
 				}
 			}
@@ -754,7 +757,8 @@ function protocolOf({ request, sessionHeaders }: SessionState): string | undefin
 	}
 }
 
-async function updateSession(this: SessionState, updatedSession) {
+// this and loginWithSession() are not async, because bind(), which every request calls, is several times slower on those
+function updateSession(this: SessionState, updatedSession) {
 	const { request, sessionHeaders, pendingPrincipal, signingIn } = this;
 	this.pendingPrincipal = this.signingIn = undefined;
 	const setsUser = Object.hasOwn(updatedSession, 'user');
@@ -803,7 +807,7 @@ async function updateSession(this: SessionState, updatedSession) {
 			if (this.updates === settled) this.updates = undefined;
 		});
 	this.updates = settled;
-	return stored;
+	return stored.then(); // a promise of its own, so that a failure that nobody handles is still logged
 }
 
 /** Resolves to whether the update signed someone in. */
@@ -874,15 +878,24 @@ async function storeSession(this: SessionState, updatedSession, values, { setsUs
 	// before the write, because the response of code that does not wait for it can leave first
 	if (sessionHeaders) sessionHeaders.headers = addedHeaders;
 	const sessions = getSessionTable();
-	if (pendingPrincipal || endingSession || signsOut || checksUser) {
+	let timestamp: number | undefined;
+	if (checksUser) {
+		const stored = await sessions.get(id, {});
+		if (stored?.user !== sessionUser) {
+			// another request has signed that user out, so no copy of the session from before signs them in, now or later
+			delete values.user;
+			knownUser = sessionUser;
+		} else if (values.user) {
+			// Dated just after the row it goes by: a sign-out stored since then is newer, so that storage drops this update.
+			// The thousandth of the time since that row lets the later of two overlapping updates win.
+			const storedAt = stored.getUpdatedTime();
+			timestamp = storedAt + Math.max(Date.now() - storedAt, 1) / 1000;
+		}
+	}
+	if (pendingPrincipal || endingSession || signsOut) {
 		// one transaction, so no failure or crash leaves an ended session signed in or a new one half stored
 		await transaction({}, async (txn) => {
 			const inTransaction = { transaction: txn };
-			if (checksUser && (await sessions.get(id, inTransaction))?.user !== sessionUser) {
-				// another request has signed that user out, so no copy of the session from before signs them in, now or later
-				delete values.user;
-				knownUser = sessionUser;
-			}
 			// first what can fail to encode, because LMDB does not undo the writes before that
 			if (pendingPrincipal) await sessions.put(pendingPrincipal, { expiresAt: providerExpiresAt, transaction: txn });
 			await sessions.put(values, { expiresAt, transaction: txn });
@@ -893,7 +906,7 @@ async function storeSession(this: SessionState, updatedSession, values, { setsUs
 				await sessions.delete(endingSession, inTransaction);
 			}
 		});
-	} else await sessions.put(values, { expiresAt });
+	} else await sessions.put(values, { expiresAt, timestamp });
 	this.sessionId = id;
 	this.sessionUser = knownUser;
 	this.providerExpiresAt = providerExpiresAt;
@@ -913,13 +926,13 @@ async function startProviderSession(this: SessionState, user: ProviderPrincipal)
 	return identityPrincipal;
 }
 
-async function loginWithSession(this: SessionState, username: string, password?: string, token?: string) {
+function loginWithSession(this: SessionState, username: string, password?: string, token?: string) {
 	const login = performLogin.call(this, username, password, token);
 	const settled: Promise<void> = Promise.allSettled([this.logins, login]).then(() => {
 		if (this.logins === settled) this.logins = undefined;
 	});
 	this.logins = settled;
-	return login;
+	return login.then(); // as in updateSession()
 }
 
 async function performLogin(this: SessionState, username: string, password?: string, token?: string): Promise<void> {
