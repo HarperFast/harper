@@ -1,7 +1,6 @@
 #!/usr/bin/env node
-// CI runs unitTests/resources as three shard scripts (core:a-n, core:o-z, indexes) on the default
-// engine and delegates the LMDB CI shards to the same three scripts plus the non-resources LMDB
-// suites, so a file the globs stop selecting or an LMDB shard script edit silently drops coverage.
+// CI runs unitTests/resources only through three shard scripts, on both engines, so a file their
+// globs miss or an LMDB shard script edit that drops a subcommand would silently lose coverage.
 import { createRequire } from 'node:module';
 import path from 'node:path';
 
@@ -66,7 +65,6 @@ for (const [index, [shard, compiled]] of sets['test:unit'].entries()) {
 		);
 }
 
-// Verify the LMDB CI shards partition test:unit:lmdb without dropping or doubling a subcommand.
 const lmdbNonResources = chainedCommands('test:unit:lmdb:non-resources');
 if (lmdbNonResources.length === 0) errors.push('test:unit:lmdb:non-resources selects no commands');
 for (const part of lmdbNonResources) {
@@ -80,7 +78,10 @@ const lmdbFullExpected = new Set([
 ]);
 const lmdbFullSeen = new Set();
 for (const part of chainedCommands('test:unit:lmdb')) {
-	if (!lmdbFullExpected.has(part)) errors.push(`unexpected command in test:unit:lmdb: ${part}`);
+	if (!lmdbFullExpected.has(part))
+		errors.push(
+			`unexpected command in test:unit:lmdb: ${part} (if intentional, update lmdbFullExpected in build-tools/check-unit-partition.mjs)`
+		);
 	if (lmdbFullSeen.has(part)) errors.push(`duplicate command in test:unit:lmdb: ${part}`);
 	lmdbFullSeen.add(part);
 }
@@ -103,7 +104,10 @@ for (const shard of [
 	const parts = chainedCommands(shard);
 	if (parts.length === 0) errors.push(`${shard} selects no commands`);
 	for (const part of parts) {
-		if (!lmdbShardExpected.has(part)) errors.push(`unexpected command in ${shard}: ${part}`);
+		if (!lmdbShardExpected.has(part))
+			errors.push(
+				`unexpected command in ${shard}: ${part} (if intentional, update lmdbShardExpected in build-tools/check-unit-partition.mjs)`
+			);
 		if (lmdbShardOwners.has(part)) errors.push(`${part} is in both ${lmdbShardOwners.get(part)} and ${shard}`);
 		lmdbShardOwners.set(part, shard);
 	}

@@ -70,9 +70,10 @@ jobs:
         # `resources-core` halves are not balanced by size, so size each from its own runs.
         #
         # The resources shards partition the suite by file name, so a file added later lands in
-        # exactly one of them; AGENTS.md carries the pattern. Both the default-engine and LMDB
-        # CI shards delegate to them — `hnsw-plane` below and the Windows gate each run one file out
-        # of it — so `check:unit-partition` in the lint job fails an edit that drops or doubles a file.
+        # exactly one of them; AGENTS.md carries the pattern. The default-engine and LMDB shards
+        # both use these globs, and no other job runs the whole tree on either engine (`hnsw-plane`
+        # below and the Windows gate each run one file out of it), so `check:unit-partition` in the
+        # lint job fails an edit that drops or doubles a file.
         include:
           - shard: main
             script: test:unit:main:core
