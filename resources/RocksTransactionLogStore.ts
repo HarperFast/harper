@@ -87,9 +87,10 @@ export type TransactionLogIterable = Iterable<AuditRecord> & {
 	/** On a `peekAhead` range: the key of the first entry of the named log this range has not returned, as of now. */
 	nextKeyOf?(logName: string): number | undefined;
 	/**
-	 * On a `peekAhead` range: the lowest key of an entry any log holds that this range has not returned, as of now,
-	 * committed or still in flight, or `-Infinity` once it has read `limit` of them or a log's read ended before the
-	 * end that log had when the read finished. Throws when a log's unread entries cannot be read.
+	 * On a `peekAhead` range: the lowest key of an entry any log holds that this range has not returned, committed or
+	 * still in flight, as of one moment for every log, or `-Infinity` once it has read `limit` of them, a log's read
+	 * cannot reach that log's end, or a log is not mapped on this thread yet. Throws when a log's unread entries
+	 * cannot be read.
 	 */
 	lowestUnreturnedKey?(limit?: number): number | undefined;
 	/** On a range over every log with `includeLogName: 'range'`: the log of the entry it returned last. */
@@ -799,26 +800,33 @@ export class RocksTransactionLogStore extends EventEmitter {
 					syncLogs();
 					let lowest: number | undefined;
 					let read = 0;
-					for (let i = 0; i < iterators.length; i++) {
-						if (failedIterators.has(iterators[i])) continue;
-						// every unread entry, not the first: a log is in append order, so a lower key can follow it; and past
-						// the committed-read watermark, where a commit behind one still in flight waits unseen
-						const unread = logs[i].query({
-							startPosition: (iterators[i].source as any).position,
-							readUncommitted: true,
-						} as any);
-						try {
-							for (const entry of unread) {
-								if (++read > limit) return -Infinity;
-								if (!(lowest <= entry.timestamp)) lowest = entry.timestamp;
+					const readTo: TransactionLogPosition[] = iterators.map(({ source }) => (source as any).position);
+					// another thread can append to a log already read while a later one is, so this ends only on a pass that
+					// finds every log's end already read: when that pass began, no log held an entry not counted here
+					for (let grew = true; grew;) {
+						grew = false;
+						for (let i = 0; i < iterators.length; i++) {
+							if (failedIterators.has(iterators[i])) continue;
+							if (!positionPrecedes(readTo[i], logs[i].getStats().nextLogPosition)) continue;
+							// every unread entry, not the first: a log is in append order, so a lower key can follow it; and past
+							// the committed-read watermark, where a commit behind one still in flight waits unseen
+							const unread = logs[i].query({ startPosition: readTo[i], readUncommitted: true } as any);
+							try {
+								for (const entry of unread) {
+									if (++read > limit) return -Infinity;
+									if (!(lowest <= entry.timestamp)) lowest = entry.timestamp;
+								}
+								// a successor segment the read could not map ends it as quietly as the log's end does
+								if (!positionPrecedes(readTo[i], unread.position)) return -Infinity;
+								readTo[i] = unread.position;
+								grew = true;
+							} finally {
+								(unread as any).close?.();
 							}
-							// a successor segment the read could not map ends it as quietly as the log's end does; the end is read
-							// after the scan, so an append made during it counts as unread
-							if (positionPrecedes(unread.position, logs[i].getStats().nextLogPosition)) return -Infinity;
-						} finally {
-							(unread as any).close?.();
 						}
 					}
+					// one another thread created is mapped here only once its event is handled
+					if (this.rootStore.listLogs().some((logName) => !this.logByName.has(logName))) return -Infinity;
 					return lowest;
 				},
 			};

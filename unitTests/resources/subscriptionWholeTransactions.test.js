@@ -2,6 +2,7 @@
 // record that cannot be handed over whole ends the subscription instead (harper#5427).
 require('../testUtils');
 const assert = require('assert');
+const { setTimeout: delay } = require('node:timers/promises');
 const { setupTestDBPath } = require('../testUtils');
 const { waitFor } = require('../waitFor.js');
 const { table } = require('#src/resources/databases');
@@ -58,6 +59,9 @@ function shape(events) {
 				: event.id
 	);
 }
+
+const endOf = (log) => log.getStats().nextLogPosition;
+const precedes = (a, b) => a.sequence < b.sequence || (a.sequence === b.sequence && a.offset < b.offset);
 
 // Yields `entries` before the range's own entries on the next pass, as a decode failure or a lost id would; an
 // entry's `logName` is the log the range reports it from.
@@ -549,11 +553,12 @@ describe('wholeTransactions subscriptions', () => {
 				const broadcast = logStore.subscriptionLogRange[Symbol.iterator]();
 				while (!broadcast.next().done);
 				await applyFromOrigin(T, 'high', { name: 'high' }, tailId, Date.now() + 120_000);
+				const endsBefore = new Map([...logStore.logByName.values()].map((log) => [log, endOf(log)]));
 				const lowKey = Date.now();
 				await applyFromOrigin(T, 'low', { name: 'low' }, tailId, lowKey);
 				// rocksdb-js ends a read at a successor segment it cannot map as it ends one at the log's end, which a
-				// test cannot produce on demand: a tail read here ends after its first entry instead
-				for (const log of logStore.logByName.values()) {
+				// test cannot produce on demand: a tail read here never gets past the first entry instead
+				for (const [log, endBefore] of endsBefore) {
 					const query = log.query;
 					patched.push(() => delete log.query);
 					// rocksdb-js defines query read-only on the prototype, so it is shadowed rather than assigned
@@ -562,12 +567,11 @@ describe('wholeTransactions subscriptions', () => {
 						value: (options) => {
 							const read = query.call(log, options);
 							if (!options?.readUncommitted || !options.startPosition) return read;
-							let returned = 0;
 							return {
 								[Symbol.iterator]() {
 									return this;
 								},
-								next: () => (returned++ < 1 ? read.next() : { value: undefined, done: true }),
+								next: () => (precedes(read.position, endBefore) ? read.next() : { value: undefined, done: true }),
 								get position() {
 									return read.position;
 								},
@@ -594,81 +598,189 @@ describe('wholeTransactions subscriptions', () => {
 			}
 		});
 
-		it('keeps through at its start when a log grows while its unread tail is read', async () => {
+		for (const growsWhile of ['it is read', 'a later log is read']) {
+			it(`reports through below a commit appended to a log's unread tail while ${growsWhile}`, async () => {
+				const T = freshTable();
+				const startTime = Date.now() - 1;
+				const peerId = getIdOfRemoteNode('whole-transactions-growing-tail-replayed', T.auditStore);
+				const tailId = getIdOfRemoteNode('whole-transactions-growing-tail-grows', T.auditStore);
+				const laterId = getIdOfRemoteNode('whole-transactions-growing-tail-later', T.auditStore);
+				const opening = await T.subscribe({ isCollection: true, omitCurrent: true });
+				opened.push(opening);
+				const registry = opening.subscriptions.tables.envs;
+				const logStore = registry.auditStore;
+				const patched = [];
+				try {
+					registry.passYielded = registry.notifyScheduled = true;
+					await applyFromOrigin(T, 'peer', { name: 'peer' }, peerId, Date.now() + 60_000);
+					const broadcast = logStore.subscriptionLogRange[Symbol.iterator]();
+					while (!broadcast.next().done);
+					await applyFromOrigin(T, 'high', { name: 'high' }, tailId, Date.now() + 120_000);
+					await applyFromOrigin(T, 'higher', { name: 'higher' }, laterId, Date.now() + 180_000);
+					const tail = logStore.logById(tailId);
+					const readLast = growsWhile === 'it is read' ? tail : logStore.logById(laterId);
+					const endBefore = endOf(tail);
+					const lowKey = Date.now();
+					await applyFromOrigin(T, 'low', { name: 'low' }, tailId, lowKey);
+					// as if another thread appended 'low' once `readLast` was read: until then its log ends where it did before
+					let tailRead, appended;
+					const hideLow = () => (tailRead = appended = false);
+					for (const log of new Set([tail, readLast])) {
+						const { query, getStats } = log;
+						patched.push(() => {
+							delete log.query;
+							delete log.getStats;
+						});
+						Object.defineProperty(log, 'getStats', {
+							configurable: true,
+							value: () => {
+								const stats = getStats.call(log);
+								return log !== tail || appended ? stats : { ...stats, nextLogPosition: endBefore };
+							},
+						});
+						Object.defineProperty(log, 'query', {
+							configurable: true,
+							value: (options) => {
+								const read = query.call(log, options);
+								if (!options?.readUncommitted || !options.startPosition || appended) return read;
+								return {
+									[Symbol.iterator]() {
+										return this;
+									},
+									next: () => {
+										const result =
+											log !== tail || precedes(read.position, endBefore)
+												? read.next()
+												: { value: undefined, done: true };
+										if (result.done) {
+											if (log === tail) tailRead = true;
+											if (log === readLast) appended = tailRead;
+										}
+										return result;
+									},
+									get position() {
+										return read.position;
+									},
+									close: () => read.close(),
+								};
+							},
+						});
+					}
+					hideLow();
+					assert.strictEqual(logStore.subscriptionLogRange.lowestUnreturnedKey(), lowKey);
+					assert.ok(appended, 'the later log was not read after the one that grows');
+					hideLow();
+					const { events } = await subscribe(T, { startTime });
+					assert.deepEqual(shape(events), ['peer', 'replayed']);
+					assert.ok(appended);
+					const { through } = events.at(-1);
+					assert.ok(through < lowKey, `through ${through} is not below the commit appended at ${lowKey}`);
+					assert.ok(through >= startTime);
+				} finally {
+					for (const restore of patched) restore();
+					registry.passYielded = registry.notifyScheduled = false;
+				}
+			});
+		}
+
+		it('keeps through at its start while a log another thread created is not mapped here', async () => {
 			const T = freshTable();
 			const startTime = Date.now() - 1;
-			const peerId = getIdOfRemoteNode('whole-transactions-growing-tail-replayed', T.auditStore);
-			const tailId = getIdOfRemoteNode('whole-transactions-growing-tail-unread', T.auditStore);
 			const opening = await T.subscribe({ isCollection: true, omitCurrent: true });
 			opened.push(opening);
 			const registry = opening.subscriptions.tables.envs;
-			const logStore = registry.auditStore;
-			const precedes = (a, b) => a.sequence < b.sequence || (a.sequence === b.sequence && a.offset < b.offset);
-			const patched = [];
+			const { rootStore } = registry.auditStore;
+			const { listLogs } = rootStore;
+			await T.put('read', { name: 'read' });
+			await waitFor(() => registry.lastTxnTime > startTime);
 			try {
-				registry.passYielded = registry.notifyScheduled = true;
-				await applyFromOrigin(T, 'peer', { name: 'peer' }, peerId, Date.now() + 60_000);
-				const broadcast = logStore.subscriptionLogRange[Symbol.iterator]();
-				while (!broadcast.next().done);
-				await applyFromOrigin(T, 'high', { name: 'high' }, tailId, Date.now() + 120_000);
-				const endsBefore = new Map(
-					[...logStore.logByName.values()].map((log) => [log, log.getStats().nextLogPosition])
-				);
-				await applyFromOrigin(T, 'low', { name: 'low' }, tailId, Date.now());
-				// as if 'low' were appended while its log was read: the read ends where the log ended before it, and the
-				// log reports that end until its read is over
-				for (const [log, endBefore] of endsBefore) {
-					const { query, getStats } = log;
-					let readEnded = false;
-					patched.push(() => {
-						delete log.query;
-						delete log.getStats;
-					});
-					Object.defineProperty(log, 'getStats', {
-						configurable: true,
-						value: () => {
-							const stats = getStats.call(log);
-							return readEnded ? stats : { ...stats, nextLogPosition: endBefore };
-						},
-					});
-					Object.defineProperty(log, 'query', {
-						configurable: true,
-						value: (options) => {
-							const read = query.call(log, options);
-							if (!options?.readUncommitted || !options.startPosition) return read;
-							return {
-								[Symbol.iterator]() {
-									return this;
-								},
-								next: () => {
-									if (precedes(read.position, endBefore)) return read.next();
-									readEnded = true;
-									return { value: undefined, done: true };
-								},
-								get position() {
-									return read.position;
-								},
-								close: () => read.close(),
-							};
-						},
-					});
-				}
-				assert.strictEqual(logStore.subscriptionLogRange.lowestUnreturnedKey(), -Infinity);
-				const events = [];
-				opened.push(
-					await T.subscribe({
-						isCollection: true,
-						wholeTransactions: true,
-						startTime,
-						listener: (event) => events.push(event),
-					})
-				);
-				assert.deepEqual(shape(events), ['peer', 'replayed']);
+				// its event, which maps it, is handled on a later turn
+				Object.defineProperty(rootStore, 'listLogs', {
+					configurable: true,
+					value: () => [...listLogs.call(rootStore), 'whole-transactions-not-mapped'],
+				});
+				const { events } = await subscribe(T, { startTime });
+				assert.deepEqual(shape(events), ['read', 'replayed']);
 				assert.strictEqual(events.at(-1).through, startTime);
 			} finally {
-				for (const restore of patched) restore();
-				registry.passYielded = registry.notifyScheduled = false;
+				delete rootStore.listLogs;
 			}
+		});
+
+		for (const nextIsLow of [true, false]) {
+			it(`reports through below a lower-key commit made while replayed is owed, ${nextIsLow ? 'read next' : 'still unread'}`, async () => {
+				const T = freshTable();
+				const peerId = getIdOfRemoteNode('whole-transactions-owed-low', T.auditStore);
+				const startTime = Date.now();
+				const lowKey = startTime + 1;
+				await delay(3);
+				const opening = await T.subscribe({ isCollection: true, omitCurrent: true });
+				opened.push(opening);
+				const registry = opening.subscriptions.tables.envs;
+				try {
+					registry.passYielded = registry.notifyScheduled = true;
+					await writeTransaction(T, [0, 1, 2, 3, 4, 5, 6, 7]);
+					const broadcast = registry.auditStore.subscriptionLogRange[Symbol.iterator]();
+					for (let read = 0; read < 4;) if (broadcast.next().value.tableId === T.tableId) read++;
+					const { subscription, events } = await subscribe(T, { startTime });
+					assert.deepEqual(shape(events), [0, 1, 2, 3]);
+					await applyFromOrigin(T, 'low', { name: 'low' }, peerId, lowKey);
+					registry.passYielded = registry.notifyScheduled = false;
+					// in the split transaction's log, it is what the broadcast reads next; behind the low one, that one is
+					if (nextIsLow) await applyFromOrigin(T, 'last', { name: 'last' }, peerId, Date.now());
+					else await T.put('last', { name: 'last' });
+					await waitFor(() => events.some((event) => event.id === 'last') && events.at(-1).type === 'end_txn');
+					const shaped = shape(events);
+					const at = shaped.indexOf('replayed');
+					assert.deepEqual(shaped.slice(0, at), [0, 1, 2, 3, 4, 5, 6, 7, 'end_txn']);
+					assert.ok(shaped.indexOf('low') > at, `low was delivered before replayed: ${shaped}`);
+					const { through } = events[at];
+					assert.ok(through < lowKey, `through ${through} is not below the commit made at ${lowKey}`);
+					assert.ok(through >= startTime);
+					assert.strictEqual(subscription.replayedThrough, through);
+				} finally {
+					registry.passYielded = registry.notifyScheduled = false;
+				}
+			});
+		}
+
+		it('replays two commits one log made at one key as part of its single batch, with no signal between them', async () => {
+			const T = freshTable();
+			const peer = getIdOfRemoteNode('whole-transactions-one-key-replayed', T.auditStore);
+			const key = Date.now();
+			await applyFromOrigin(T, 'first', { name: 'first' }, peer, key);
+			await applyFromOrigin(T, 'second', { name: 'second' }, peer, key);
+			const { events } = await subscribe(T, { startTime: key - 1 });
+			await waitFor(() => events.at(-1)?.type === 'replayed');
+			assert.deepEqual(shape(events), ['first', 'second', 'replayed']);
+			assert.deepEqual(
+				events.slice(0, 2).map((event) => event.localTime),
+				[key, key]
+			);
+		});
+
+		it('leaves a relocation out of a replay, as live delivery does', async () => {
+			const T = freshTable();
+			await T.put('moved', { name: 'moved' });
+			const startTime = Date.now();
+			await delay(2);
+			const live = await subscribe(T, { startTime });
+			const relocateIn = (context, alsoWrite) =>
+				transaction(context, async () => {
+					(await T.getResource('moved', context))._writeRelocate('moved', {});
+					await alsoWrite?.();
+				});
+			const context = {};
+			await relocateIn(context, () => T.put('written', { name: 'written' }, context));
+			await relocateIn({});
+			await T.put('after', { name: 'after' });
+			await waitFor(() => live.events.some((event) => event.id === 'after') && live.events.at(-1).type === 'end_txn');
+			const logged = [...T.auditStore.getRange({ start: startTime })].filter(({ tableId }) => tableId === T.tableId);
+			assert.strictEqual(logged.filter(({ type }) => type === 'relocate').length, 2);
+			assert.deepEqual(shape(live.events), ['replayed', 'written', 'end_txn', 'after', 'end_txn']);
+			const { events } = await subscribe(T, { startTime });
+			await waitFor(() => events.at(-1)?.type === 'replayed');
+			assert.deepEqual(shape(events), ['written', 'after', 'replayed']);
 		});
 
 		for (const peerLogExists of [true, false]) {
@@ -942,10 +1054,16 @@ describe('wholeTransactions subscriptions', () => {
 
 		it('refuses with 410 rather than send replayed when it cannot read what the broadcast has not', async () => {
 			const T = freshTable();
-			// a pass that has read, so the range has a position in each log to read from
-			const first = await subscribe(T, { startTime: Date.now() });
+			const startTime = Date.now() - 1;
+			const opening = await T.subscribe({ isCollection: true, omitCurrent: true });
+			opened.push(opening);
+			const registry = opening.subscriptions.tables.envs;
+			registry.passYielded = registry.notifyScheduled = true;
+			// the range has read one, so it has a position in the log to read from, and left one
 			await T.put('read', { name: 'read' });
-			await waitFor(() => first.events.some((event) => event.id === 'read'));
+			const broadcast = registry.auditStore.subscriptionLogRange[Symbol.iterator]();
+			while (!broadcast.next().done);
+			await T.put('unread', { name: 'unread' });
 			const restores = [];
 			for (const log of T.auditStore.logByName.values()) {
 				const query = log.query;
@@ -967,11 +1085,12 @@ describe('wholeTransactions subscriptions', () => {
 				restores.push(() => delete log.query);
 			}
 			try {
-				const { subscription, events } = await subscribe(T, { startTime: Date.now() - 1 });
+				const { subscription, events } = await subscribe(T, { startTime });
 				await waitFor(() => subscription.closed);
-				assert.deepEqual(shape(events), ['error:410']);
+				assert.deepEqual(shape(events), ['read', 'error:410']);
 			} finally {
 				for (const restore of restores) restore();
+				registry.passYielded = registry.notifyScheduled = false;
 			}
 		});
 

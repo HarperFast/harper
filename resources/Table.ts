@@ -123,6 +123,7 @@ import {
 import { getThisNodeName } from '../server/nodeName.ts';
 import * as envMngr from '../utility/environment/environmentManager.ts';
 import {
+	ACTIONS_OF_INTEREST,
 	addSubscription,
 	broadcastRange,
 	certifiedFloors,
@@ -132,6 +133,7 @@ import {
 	failWholeTransactions,
 	fenceWholeTransactions,
 	isDispatching,
+	lowestUnsentKey,
 	routesTo,
 } from './transactionBroadcast.ts';
 import { keyArrayToString } from './Resources.ts';
@@ -1031,8 +1033,6 @@ export function subscriptionQueueLimit(): number {
 const REPLAY_YIELD_INTERVAL = 100; // yield to the event loop every N records during subscription replay
 const UNREACHED_LOG_POLL_MS = 100;
 const UNREACHED_LOG_LIMIT_MS = 5000;
-// the most entries the fence reads that the broadcast has not: past it, through stays at the start
-const UNREAD_TAIL_LIMIT = 10_000;
 // Cap for the out-of-order write reconciliation audit-chain walk in commit(). A pathologically deep
 // audit history (e.g. a replication full-copy of a large-history database) would otherwise walk and
 // buffer the entire backward chain per record, synchronously, on every worker — pinning the JS heap
@@ -12041,6 +12041,7 @@ export function makeTable(options): TableResourceClass {
 								if (auditRecord.tableId !== tableId || auditRecord.type === 'evict') continue;
 								if (isLockControlType(auditRecord.type)) continue;
 								const isReload = auditRecord.type === 'reload';
+								if (wholeTransactions && !isReload && !ACTIONS_OF_INTEREST.includes(auditRecord.type)) continue;
 								// the rows a reload back-filled have no history, so no replay can deliver them
 								if (isReload && replayRefusesReload)
 									return void refuseReplay(subscription, tableName, new ResumeHistoryUnavailableError(RELOAD_REFUSAL));
@@ -12123,25 +12124,14 @@ export function makeTable(options): TableResourceClass {
 								// below a split transaction even once it ends: a later entry of its log may still be unread
 								let through = subscription.replayedThrough ?? startTime;
 								if (through < startTime) subscription.replayedThrough = through = startTime;
-								// and below what the replay left to live delivery: a log it read only to the broadcast's
-								// position can hold a lower key than another log it read further
-								let leftToLive: number | undefined;
-								try {
-									leftToLive = liveRange?.lowestUnreturnedKey?.(UNREAD_TAIL_LIMIT);
-								} catch (error) {
-									logger.error?.(`Subscription replay on ${tableName} could not read the transaction log`, error);
-									return void refuseReplay(
-										subscription,
-										tableName,
-										new ResumeHistoryUnavailableError(UNREADABLE_LOG_REFUSAL)
-									);
-								}
-								if (leftToLive !== undefined && leftToLive <= through) {
-									subscription.replayedThrough = through =
-										leftToLive > startTime ? positionBefore(leftToLive) : startTime;
-								}
 								const settle = settleResume;
-								const sendReplayed = () => {
+								const sendReplayed = (leftToLive: number | undefined) => {
+									// and below what is left to live delivery as this is sent: a log read only to the broadcast's
+									// position can hold a lower key than another log read further
+									if (leftToLive <= through) {
+										subscription.replayedThrough = through =
+											leftToLive > startTime ? positionBefore(leftToLive) : startTime;
+									}
 									send({ type: 'replayed', through });
 									settle?.(isActive());
 								};
@@ -12164,9 +12154,20 @@ export function makeTable(options): TableResourceClass {
 									subscription.settleUnverified = () => settle?.(false);
 									return;
 								}
+								let leftToLive: number | undefined;
+								try {
+									leftToLive = lowestUnsentKey(liveRange);
+								} catch (error) {
+									logger.error?.(`Subscription replay on ${tableName} could not read the transaction log`, error);
+									return void refuseReplay(
+										subscription,
+										tableName,
+										new ResumeHistoryUnavailableError(UNREADABLE_LOG_REFUSAL)
+									);
+								}
 								// last, so a listener that subscribes again from it gets later events after it
 								try {
-									sendReplayed();
+									sendReplayed(leftToLive);
 								} catch (error) {
 									// at once: the gate is open, so a registration it started could drain into it
 									logger.error?.(error);

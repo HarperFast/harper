@@ -17,7 +17,7 @@ import {
 } from './subscriptionCheckpoint.ts';
 import { keyArrayToString } from './Resources.ts';
 import type { Id } from './ResourceInterface.ts';
-import type { OpenTransaction } from './RocksTransactionLogStore.ts';
+import type { OpenTransaction, TransactionLogIterable } from './RocksTransactionLogStore.ts';
 
 const allSubscriptions = Object.create(null); // using it as a map that doesn't change much
 const allSameThreadSubscriptions = Object.create(null); // using it as a map that doesn't change much
@@ -509,13 +509,14 @@ const INCOMPLETE_TRANSACTION = 'A transaction in the transaction log is incomple
  * Hands a `wholeTransactions` replay off to live delivery, in the turn its read reported done. `open` is what the
  * replay returned in part: the transaction the bound split, whose rest the broadcast reads next in that log. With
  * none, the caller sends `replayed` itself and this returns false. With one, the broadcast owes `replayed`: it
- * calls `deliverReplayed` after the split transaction's `end_txn`, when it leaves the key, and this returns true.
+ * calls `deliverReplayed` after the split transaction's `end_txn`, when it leaves the key, with the `lowestUnsentKey` of
+ * that moment, and this returns true.
  * Throws the refusal for a transaction the bound did not split but tore, or one it cannot tell from another log's.
  */
 export function fenceWholeTransactions(
 	subscription: any,
 	open: OpenTransaction[],
-	deliverReplayed: () => void
+	deliverReplayed: (leftToLive: number | undefined) => void
 ): boolean {
 	const subscriptions = subscription.subscriptions?.tables?.envs;
 	const range = subscriptions?.auditStore?.subscriptionLogRange;
@@ -552,6 +553,17 @@ export function fenceWholeTransactions(
 		setImmediate(() => notifyFromTransactionData(subscriptions, subscriptions.auditStore?.subscriptionLogRange, true));
 	}
 	return true;
+}
+
+// the most entries a handoff reads that the broadcast has not: past it, `through` stays at the replay's start
+const UNREAD_TAIL_LIMIT = 10_000;
+/**
+ * The lowest key the broadcast has still to send: `nextKey`, of an entry it has read, or that of any it has not read.
+ * `-Infinity` when that cannot be told; throws when a log cannot be read.
+ */
+export function lowestUnsentKey(range: TransactionLogIterable | undefined, nextKey?: number): number | undefined {
+	const unread = range?.lowestUnreturnedKey?.(UNREAD_TAIL_LIMIT);
+	return unread === undefined || nextKey < unread ? nextKey : unread;
 }
 
 /** What a `wholeTransactions` subscription whose listener failed ends with; the caller logs the original, which a peer is not sent. */
@@ -635,14 +647,23 @@ const incompleteTransaction = () => new ResumeHistoryUnavailableError(INCOMPLETE
  * The broadcast has read the last entry of the transaction at `key` (a later key followed it, or the log drained):
  * every `wholeTransactions` subscription ends if a log failed or the transaction ended without `endTxn`; otherwise
  * each one the transaction reached is sent its end_txn, and one owed `replayed` past this key is sent that next.
+ * `nextKey` is the key of the entry read past it, if any, which is not sent yet.
  */
-function leaveTransaction(subscriptions: any, key: number, endTxn: boolean, range: any, logName?: string): void {
+function leaveTransaction(
+	subscriptions: any,
+	key: number,
+	endTxn: boolean,
+	range: any,
+	logName?: string,
+	nextKey?: number
+): void {
 	try {
 		if (rangeFailures(range) > 0) return failAllWholeTransactions(subscriptions, unreadableLog);
 		if (!endTxn) return failAllWholeTransactions(subscriptions, incompleteTransaction);
 		// first: each ends its split transaction here, and its cleared txnInProgress keeps the loop below from ending it again
-		const owed: Map<Subscription, { key: number; logName: string; deliverReplayed: () => void }> | undefined =
-			subscriptions.owedReplays;
+		const owed:
+			| Map<Subscription, { key: number; logName: string; deliverReplayed: (leftToLive: number | undefined) => void }>
+			| undefined = subscriptions.owedReplays;
 		const owedKey: number | undefined = subscriptions.owedKey;
 		// while every debt is for one transaction, the end of another visits none of them
 		const owedHere =
@@ -650,14 +671,26 @@ function leaveTransaction(subscriptions: any, key: number, endTxn: boolean, rang
 			Number.isNaN(owedKey) ||
 			(owedKey === key && (logName === undefined || subscriptions.owedLogName === logName));
 		if (owed !== undefined && owedHere) {
+			// read once for all of them: any number can be owed the same transaction
+			let leftToLive: number | undefined;
+			let tailRead = false;
 			for (const [subscription, { key: owedKey, logName: owedLog, deliverReplayed }] of owed) {
 				if (owedKey !== key || (logName !== undefined && owedLog !== logName)) continue;
+				if (!tailRead) {
+					try {
+						leftToLive = lowestUnsentKey(range, nextKey);
+						tailRead = true;
+					} catch (error) {
+						warn('A transaction log could not be read past a replayed transaction', error);
+						return failAllWholeTransactions(subscriptions, unreadableLog);
+					}
+				}
 				owed.delete(subscription);
 				subscription.txnInProgress = null;
 				if (!subscription.subscriptions) continue;
 				try {
 					subscription.listener(null, { type: 'end_txn' }, key, true);
-					if (subscription.subscriptions) deliverReplayed();
+					if (subscription.subscriptions) deliverReplayed(leftToLive);
 				} catch (error) {
 					warn(error);
 					failWholeTransactions(subscription, deliveryFailure());
@@ -1062,7 +1095,8 @@ function detachIdPattern(tableSubscriptions: any, keySubscriptions: any) {
 		if (groups.size === 0) tableSubscriptions.idPatterns = undefined;
 	}
 }
-const ACTIONS_OF_INTEREST = ['put', 'patch', 'delete', 'message', 'invalidate'];
+/** The actions a subscription is sent live; a `wholeTransactions` replay sends the same. */
+export const ACTIONS_OF_INTEREST = ['put', 'patch', 'delete', 'message', 'invalidate'];
 // Maximum audit records processed per synchronous turn before yielding back to the event loop.
 // Sized to keep per-batch wall time within a few ms on commodity hardware while keeping the
 // scheduling overhead amortized; tune if profiling shows different shapes.
@@ -1180,7 +1214,14 @@ function notifyFromTransactionData(subscriptions, auditLogIterable?, allowYield 
 						if (trackProgress && progressKey !== subscriptions.progressStartsAfter)
 							trackProgress = advanceProgress(subscriptions, progressKey, auditLogIterable);
 						if (optedIn) {
-							leaveTransaction(subscriptions, progressKey, progressEndTxn, auditLogIterable, progressLogName);
+							leaveTransaction(
+								subscriptions,
+								progressKey,
+								progressEndTxn,
+								auditLogIterable,
+								progressLogName,
+								timestamp
+							);
 							optedIn = subscriptions.wholeTransactionSubscriptions !== undefined;
 						}
 						watching = trackProgress || optedIn;
