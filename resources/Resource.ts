@@ -31,7 +31,7 @@ import type { JsonSchemaFragment } from './jsonSchemaTypes.ts';
 import { makeSchemaClass, type Contract, type SchemaClass } from './defineResource.ts';
 import { markStaticResourceInstance } from './staticResourceDispatch.ts';
 import { isFormDataIterable, resolveBody } from './resolveBody.ts';
-import { STORED_DATA, isResponseObject, markStoredData, storedAttributeValue } from './storedData.ts';
+import { isResponseObject, markStoredData, storedAttributeValue, storedDataMark } from './storedData.ts';
 import { compareKeys } from 'ordered-binary';
 import { isScalarSelect, recordAppliedSelect } from '../server/serverHelpers/contentTypes.ts';
 
@@ -54,12 +54,10 @@ export const WRITE_CONDITION = Symbol('writeCondition');
 // a result that can not take a property keeps its opening here; created on first use, so other reads skip it
 let sealedOpenings: WeakMap<object, any> | undefined;
 export function searchOpening(result: any): (Promise<unknown> & { release?: () => unknown }) | undefined {
-	const enveloped = isResponseObject(result);
-	return (
-		result?.[SEARCH_OPENING] ??
-		(enveloped ? result.data?.[SEARCH_OPENING] : undefined) ??
-		sealedOpenings?.get(enveloped ? result.data : result)
-	);
+	const opening = result?.[SEARCH_OPENING];
+	if (opening) return opening;
+	const carrier = isResponseObject(result) ? result.data : result;
+	return carrier?.[SEARCH_OPENING] ?? sealedOpenings?.get(carrier);
 }
 
 /** `consumed`: the consumer may have read an operand to its end, and such an operand can refuse a new cursor. */
@@ -1169,8 +1167,8 @@ function transactional(
 }
 
 function authorizeSearchResult(result: any, user: any) {
-	const enveloped = isResponseObject(result);
-	const authorization = result?.[SEARCH_AUTHORIZATION] ?? (enveloped && result.data?.[SEARCH_AUTHORIZATION]);
+	const authorization =
+		result?.[SEARCH_AUTHORIZATION] ?? (isResponseObject(result) && result.data?.[SEARCH_AUTHORIZATION]);
 	return authorization
 		? when(authorization, (state: any) => {
 				if (state && typeof state === 'object') {
@@ -1180,6 +1178,7 @@ function authorizeSearchResult(result: any, user: any) {
 					const { gate } = state;
 					if (gate) {
 						if (result === gate) return state.results;
+						const enveloped = isResponseObject(result);
 						if (enveloped && result.data === gate) {
 							if (Object.isFrozen(result)) return { ...result, data: state.results };
 							result.data = state.results;
@@ -1666,7 +1665,6 @@ export function transformForSelect(select, resource) {
 	}
 }
 
-/** Applies a select's transform to one record; what comes out is stored data where the record is. */
 export function projectRecord(context: any, select: any, transform: (record: any) => any, record: any): any {
 	const projected = transform(record);
 	return recordAppliedSelect(
@@ -1679,10 +1677,11 @@ export function projectRecord(context: any, select: any, transform: (record: any
 	);
 }
 function markProjection(select: any, record: any, projected: any) {
-	if (!projected?.headers || projected[STORED_DATA] !== undefined || record[STORED_DATA] === undefined)
-		return projected;
+	if (!projected?.headers || storedDataMark(projected) !== undefined) return projected;
+	const stored = storedDataMark(record);
+	if (stored === undefined) return projected;
 	if (isScalarSelect(select)) return storedAttributeValue(projected);
-	return record[STORED_DATA] ? markStoredData(projected) : projected;
+	return stored ? markStoredData(projected) : projected;
 }
 
 /** The transform for a `{ name, select?, sort?, offset?, limit? }` selector's value; `targetResource` supplies resolvers. */

@@ -2738,7 +2738,8 @@ export function makeTable(options): TableResourceClass {
 	let lastIssuanceFailureWarn = -Infinity;
 	let lastSourceFillWaitersWarn = -Infinity;
 	let sourceLoad: any; // if a source has a load function (replicator), record it here
-	const recordSources: any[] = []; // the caching sources of every class over this store
+	const recordSources: any[] = [];
+	let resolvingStoredData = false;
 	let hasSourceGet: any;
 	let sourceFills: Map<unknown, SourceFill> | undefined;
 	let primaryKeyAttribute: Attribute | undefined;
@@ -5807,7 +5808,7 @@ export function makeTable(options): TableResourceClass {
 							}
 							if (target?.property) {
 								TableResource._refuseScopedRelationships(target.property, context);
-								return when(record?.[target.property], storedAttributeValue);
+								return storedAttributeValue(record?.[target.property]);
 							}
 							return record;
 						}
@@ -5822,7 +5823,7 @@ export function makeTable(options): TableResourceClass {
 			}
 			if (target?.property) {
 				TableResource._refuseScopedRelationships(target.property, this.getContext());
-				return when(this.getProperty(target.property), storedAttributeValue);
+				return storedAttributeValue(this.getProperty(target.property));
 			}
 			if (!constructor.getReturnMutable) {
 				// if we are not explicitly using getReturnMutable, return the frozen record
@@ -14105,12 +14106,11 @@ export function makeTable(options): TableResourceClass {
 		AssertTrue<ExactlyEqual<TableResourceClass['prototype'], TableResourceInstance>>,
 	];
 	const tablePrototype = TableResource.prototype;
-	// A source's rows are stored like any other, so one that may answer with responses leaves every row of the store
-	// open to being one. Read on demand: a source that is a table can get a source of its own later.
+	// Read on demand: a source that is a table can get a source of its own later.
 	for (const prototype of [primaryStore.encoder.structPrototype, tablePrototype, Updatable.prototype]) {
 		if (prototype)
 			Object.defineProperty(prototype, STORED_DATA, {
-				get: () => recordSources.every(answersStoredData),
+				get: rowsAreStoredData,
 				configurable: true,
 			});
 	}
@@ -14998,22 +14998,30 @@ export function makeTable(options): TableResourceClass {
 		if (entry?.then) return entry.then((entry) => withLocalEntry(entry, id, context, options, withEntry));
 		return withLocalEntry(entry, id, context, options, withEntry);
 	}
-	/** Another node's record arrives frozen and without this table's record prototype. */
-	function loadFromResident(entry): Promise<Entry> {
-		return sourceLoad(entry).then((loaded: Entry) =>
-			loaded?.value && !Array.isArray(loaded.value) && !ArrayBuffer.isView(loaded.value)
-				? {
-						...loaded,
-						value: Object.freeze(markStoredData({ ...loaded.value }, TableResource.prototype[STORED_DATA])),
-					}
-				: loaded
-		);
+	/**
+	 * A source's rows are stored like any other, and classes with different sources can share a store, so one source
+	 * that may answer with responses leaves every row of the store open to being one.
+	 */
+	function rowsAreStoredData(): boolean {
+		// sources can lead back to this table
+		if (resolvingStoredData || recordSources.length === 0) return true;
+		resolvingStoredData = true;
+		try {
+			return recordSources.every(answersStoredData);
+		} finally {
+			resolvingStoredData = false;
+		}
+	}
+	/** Another node's record arrives without this table's record prototype. */
+	function markResidentRecord(loaded: Entry | undefined) {
+		if (loaded?.value && typeof loaded.value === 'object') markStoredData(loaded.value, rowsAreStoredData());
 	}
 	function loadResidentRecord(entry, id, options, withEntry) {
 		// Capture the owner before yielding: abort releases the context, and RocksDB handles do not expose isDone.
 		const checkActive = options.transaction && getReadTransactionGuard(options.transaction);
-		return loadFromResident(entry).then((loaded) => {
+		return sourceLoad(entry).then((loaded) => {
 			checkActive?.();
+			markResidentRecord(loaded);
 			return withEntry(options.transaction?.isDone ? null : loaded, id, true);
 		});
 	}
@@ -15729,7 +15737,8 @@ export function makeTable(options): TableResourceClass {
 			return;
 		}
 		if (residentRoute ?? needsResidentLoad(entry, context))
-			return loadFromResident(entry).then((loaded) => {
+			return sourceLoad(entry).then((loaded) => {
+				markResidentRecord(loaded);
 				if (context && loaded?.version > (context.lastModified || 0)) context.lastModified = loaded.version;
 				return loaded;
 			});

@@ -477,7 +477,6 @@ export class GenericTrackedObject<T extends object = any> {
 	}
 }
 assignTrackedAccessors(GenericTrackedObject, {}, true);
-// Table.ts redefines it for the class that tracks a whole record
 Object.defineProperty(GenericTrackedObject.prototype, STORED_DATA, { value: true });
 /**
  * Collapse the changed and transitive and source/record data into single object that

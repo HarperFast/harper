@@ -1,9 +1,11 @@
 const assert = require('node:assert');
 const { decode } = require('cbor-x');
+const { Packr } = require('msgpackr');
+const { createStructon } = require('structon');
 const { setupTestDBPath } = require('../testUtils.js');
 const { waitFor } = require('../waitFor.js');
 const { table } = require('#src/resources/databases');
-const { Resource } = require('#src/resources/Resource');
+const { Resource, searchOpening, SEARCH_OPENING } = require('#src/resources/Resource');
 const { Resources } = require('#src/resources/Resources');
 const { setMainIsWorker } = require('#js/server/threads/manageThreads');
 const { handleApplication } = require('#src/server/REST');
@@ -39,11 +41,12 @@ async function bytesOf(response) {
 }
 const jsonOf = async (response) => JSON.parse(await bytesOf(response));
 
-function makeTable(name, attributes = [], database = 'stored_records') {
+function makeTable(name, attributes = [], database = 'stored_records', options = {}) {
 	return table({
 		table: `${name}${++sequence}`,
 		database,
 		attributes: [{ name: 'id', isPrimaryKey: true }, ...attributes],
+		...options,
 	});
 }
 
@@ -220,6 +223,60 @@ describe('REST serves stored records as data', () => {
 		}
 	});
 
+	it('serves records whose fields are read on demand', async () => {
+		const Typed = makeTable('Typed', [{ name: 'name' }, { name: 'meta', type: 'Any' }], undefined, {
+			randomAccessFields: true,
+		});
+		class True extends Typed {
+			static loadAsInstance = true;
+		}
+		const send = serve({ Typed, True });
+		const meta = { headers: { 'x-stored': 'yes' }, status: 418 };
+		for (const id in RECORDS) await Typed.put({ id, name: 'kept', ...RECORDS[id], meta });
+		for (const name of ['Typed', 'True']) {
+			for (const id in RECORDS) {
+				const record = { id, name: 'kept', ...RECORDS[id], meta };
+				for (const [query, expected] of [
+					['', record],
+					['?select(*)', record],
+					['?select(id,headers)', { id, headers: record.headers }],
+					['?select(meta)', meta],
+					['.meta', meta],
+				]) {
+					const response = await send('GET', `/${name}/${id}${query}`);
+					assertServedAsData(response, `${name} ${id}${query}`);
+					assert.deepStrictEqual(await jsonOf(response), JSON.parse(JSON.stringify(expected)), `${name} ${id}${query}`);
+				}
+			}
+		}
+	});
+
+	it('serves an attribute that code computed as it was built', async () => {
+		const Computed = makeTable('ComputedValues', [
+			{ name: 'bare', computed: true },
+			{ name: 'shaped', computed: true },
+			{ name: 'thenable', type: 'Any' },
+		]);
+		const headers = { 'x-stored': 'yes' };
+		Computed.setComputedAttribute('bare', () => Object.assign(Object.create(null), { headers, status: 418 }));
+		Computed.setComputedAttribute('shaped', () =>
+			Object.defineProperty({ headers, status: 418, hidden: true }, 'toJSON', { value: () => ({ headers }) })
+		);
+		await Computed.put({ id: 'one', thenable: { then: true, headers } });
+		const send = serve({ Computed });
+		for (const [query, expected] of [
+			['?select(bare)', { headers, status: 418 }],
+			['.bare', { headers, status: 418 }],
+			['?select(shaped)', { headers }],
+			['.shaped', { headers }],
+			['.thenable', { then: true, headers }],
+		]) {
+			const response = await send('GET', `/Computed/one${query}`);
+			assertServedAsData(response, query);
+			assert.deepStrictEqual(await jsonOf(response), expected, query);
+		}
+	});
+
 	it('delivers the record in an event-stream snapshot', async () => {
 		const response = await request('GET', '/Default/data', { accept: 'text/event-stream' });
 		assert.strictEqual(response.status, 200);
@@ -343,6 +400,19 @@ describe('REST serves what code built as a response', () => {
 	});
 });
 
+describe('searchOpening', () => {
+	it('returns an opening the result carries without reading its headers', () => {
+		const opening = Promise.resolve();
+		const result = {
+			[SEARCH_OPENING]: opening,
+			get headers() {
+				throw new Error('read');
+			},
+		};
+		assert.strictEqual(searchOpening(result), opening);
+	});
+});
+
 describe('REST reads of tables with a source', () => {
 	const committed = (Table, id) => waitFor(() => Table.primaryStore.getEntry(id)?.value);
 	const sourceResponse = (data, source = 'yes', status = 200) =>
@@ -431,31 +501,66 @@ describe('REST reads of tables with a source', () => {
 		assert.deepStrictEqual(await jsonOf(response), { from: 'source' });
 	});
 
-	it('serves a row loaded from another node as data', async () => {
-		const Remote = makeTable('Remote', [{ name: 'meta', type: 'Any' }]);
+	it('serves rows as data where tables are each a source of the other', async () => {
+		const Left = makeTable('Left');
+		const Right = makeTable('Right');
+		await Left.put({ id: 'one', ...RECORDS.status });
+		Left.sourcedFrom(Right);
+		Right.sourcedFrom(Left);
+		const response = await serve({ Left })('GET', '/Left/one');
+		assertServedAsData(response);
+		assert.deepStrictEqual(await jsonOf(response), { id: 'one', ...RECORDS.status });
+	});
+
+	const typed = new (createStructon(Packr))({ typedStructs: [], structures: [], freezeData: true });
+
+	it('gives a cached record its table methods when a replication decoder produced it', async () => {
+		const Cache = makeTable('CacheOfDecoded', [{ name: 'name' }]);
+		Cache.sourcedFrom({ get: (id) => typed.unpack(typed.pack({ id, name: 'kept' })) });
+		const record = await Cache.get('one');
+		assert.strictEqual(record.name, 'kept');
+		assert.strictEqual(typeof record.getUpdatedTime, 'function');
+	});
+
+	describe('serves a row loaded from another node as data', () => {
 		const stored = (id) => ({ id, ...RECORDS.data, meta: { headers: { 'x-stored': 'yes' }, status: 418 } });
-		Remote.getResidencyById = () => ['another-node'];
-		Remote.sourcedFrom(
-			{ load: async ({ key }) => ({ key, version: Date.now(), value: Object.freeze(stored(key)) }) },
-			{ intermediateSource: true }
-		);
-		class False extends Remote {
-			static loadAsInstance = false;
-		}
-		class True extends Remote {
-			static loadAsInstance = true;
-		}
-		const request = serve({ Remote, False, True });
-		for (const name of ['Remote', 'False', 'True']) {
-			const response = await request('GET', `/${name}/far`);
-			assert.strictEqual(response.status, 200, name);
-			assert.strictEqual(response.headers.get('x-stored') ?? null, null, name);
-			assert.deepStrictEqual(await jsonOf(response), stored('far'), name);
-			for (const url of [`/${name}/far?select(meta)`, `/${name}/far?select(id,headers,status)`]) {
-				const selected = await request('GET', url);
-				assert.strictEqual(selected.status, 200, url);
-				assert.strictEqual(selected.headers.get('x-stored') ?? null, null, url);
-			}
+		for (const [form, received] of [
+			['frozen', (id) => Object.freeze(stored(id))],
+			['typed', (id) => typed.unpack(typed.pack(stored(id)))],
+			['with fields read on demand', (id) => typed.unpack(typed.pack(stored(id)), { lazy: true })],
+		]) {
+			it(form, async () => {
+				if (form === 'with fields read on demand') assert.deepStrictEqual(Object.keys(received('far')), []);
+				const Remote = makeTable('Remote', [{ name: 'meta', type: 'Any' }]);
+				Remote.getResidencyById = () => ['another-node'];
+				let loaded;
+				Remote.sourcedFrom(
+					{ load: async ({ key }) => ({ key, version: Date.now(), value: (loaded = received(key)) }) },
+					{ intermediateSource: true }
+				);
+				class False extends Remote {
+					static loadAsInstance = false;
+				}
+				class True extends Remote {
+					static loadAsInstance = true;
+				}
+				const request = serve({ Remote, False, True });
+				for (const name of ['Remote', 'False', 'True']) {
+					for (const [query, expected] of [
+						['', stored('far')],
+						['?select(id,headers,status)', { id: 'far', headers: { 'x-stored': 'yes' }, status: 500 }],
+						['?select(meta)', stored('far').meta],
+						['.meta', stored('far').meta],
+					]) {
+						const url = `/${name}/far${query}`;
+						const response = await request('GET', url);
+						assert.strictEqual(response.status, 200, url);
+						assert.strictEqual(response.headers.get('x-stored') ?? null, null, url);
+						assert.deepStrictEqual(await jsonOf(response), expected, url);
+					}
+				}
+				assert.strictEqual(await False.get('far'), loaded);
+			});
 		}
 	});
 });

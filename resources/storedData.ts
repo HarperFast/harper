@@ -1,30 +1,49 @@
 /**
  * Whether a value came out of a table, so that what its attributes are called means nothing to HTTP. Tables define it
- * on the prototypes of the records they hand out; a spread or `Object.assign` copy does not carry it.
+ * on the prototypes of the records they hand out; `marks` answers for a value that has no such prototype. A spread or
+ * `Object.assign` copy has neither.
  */
 export const STORED_DATA = Symbol('storedData');
+const marks = new WeakMap<object, boolean>();
 
-/** `headers` marks a value that code returned as a response, but on a stored record it is an attribute like any other. */
+/** The table's answer for a value it handed out, undefined for any other value. */
+export function storedDataMark(value: any): boolean | undefined {
+	return value[STORED_DATA] ?? marks.get(value);
+}
+
 export function isResponseObject(value: any): boolean {
-	return Boolean(value?.headers && value[STORED_DATA] !== true);
+	return Boolean(value?.headers && storedDataMark(value) !== true);
 }
 
-/** By prototype, as a record can have an attribute named `constructor`. */
-export function isPlainObject(value: any): boolean {
-	return value != null && Object.getPrototypeOf(value) === Object.prototype;
-}
-
-/** `value` must be held by nothing else: the mark stays on it. */
+/** `value` must not be shared with a reader that could return it as a response: the mark stays on it. */
 export function markStoredData<T extends object>(value: T, stored = true): T {
-	return Object.defineProperty(value, STORED_DATA, { value: stored });
+	marks.set(value, stored);
+	return value;
+}
+
+/**
+ * Whether no class made this object. Its own `constructor` can be a stored attribute, and what a replication decoder
+ * returns inherits from a bare `{}`.
+ */
+export function isPlainObject(value: any): boolean {
+	if (value === null || typeof value !== 'object') return false;
+	const prototype = Object.getPrototypeOf(value);
+	return (
+		prototype === Object.prototype ||
+		(prototype !== null &&
+			Object.getPrototypeOf(prototype) === Object.prototype &&
+			!Object.hasOwn(prototype, 'constructor'))
+	);
 }
 
 /**
  * A value read out of a record. The record cache shares it with later reads, which may return it as a response, so a
- * copy takes the mark.
+ * copy takes the mark. An instance of a class is left as it is: only code can have put one there.
  */
 export function storedAttributeValue(value: any): any {
-	return value?.headers && value[STORED_DATA] === undefined && isPlainObject(value)
-		? markStoredData({ ...value })
-		: value;
+	if (typeof value?.then === 'function') return value.then(storedAttributeValue);
+	if (!value?.headers || storedDataMark(value) !== undefined) return value;
+	const prototype = Object.getPrototypeOf(value);
+	if (prototype !== null && !isPlainObject(value)) return value;
+	return markStoredData(Object.create(prototype, Object.getOwnPropertyDescriptors(value)));
 }
