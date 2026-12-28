@@ -586,7 +586,6 @@ export class HierarchicalNavigableSmallWorld {
 
 	applySearchOptions(options: any): void {
 		// an explicitly-configured ef is respected (efConstruction seeds the search ef too); otherwise it auto-scales
-		// (a stored null counts as configured)
 		const { efConstructionSearch = options?.efConstruction, filterExpansion } = options ?? {};
 		this.efSearchConfigured = efConstructionSearch !== undefined;
 		this.efConstructionSearch = this.efSearchConfigured ? efConstructionSearch : DEFAULT_EF_CONSTRUCTION_SEARCH;
@@ -969,7 +968,11 @@ export class HierarchicalNavigableSmallWorld {
 
 	validateWrite(primaryKey: Id, vector: number[], existingVector?: number[]): void {
 		if (this.filePrimary) this.prepareCommitted(primaryKey, vector, existingVector);
-		else this.assertFiniteVector(primaryKey, vector);
+		else {
+			if (vector != null && typeof vector[Symbol.iterator] !== 'function')
+				throw new ClientError(`Vector for attribute "${String(primaryKey)}" is not an array of numbers`);
+			this.assertFiniteVector(primaryKey, vector);
+		}
 	}
 
 	private assertFiniteVector(primaryKey: Id, vector?: number[]): void {
@@ -1139,9 +1142,6 @@ export class HierarchicalNavigableSmallWorld {
 		const safeKey = typeof primaryKey === 'number' ? [KEY_PREFIX, primaryKey] : primaryKey;
 		let nodeId = this.indexStore.getSync(safeKey, options);
 		// if the node id is not found, create a new node (and store it in the index store)
-		// (note that we don't need to check if the node id is already in the index store,
-		// because we use internal node ids for better efficiency, and we use a safe key
-		// that won't collide with the node ids, so we can't have a collision with internal
 		if (!nodeId) {
 			if (!vector) {
 				// The removal makes this commit conflict with a backfill that is inserting the row it deletes.
