@@ -12782,7 +12782,7 @@ export function makeTable(options): TableResourceClass {
 							for (let i = 0, l = properties.length; i < l; i++) {
 								const attribute = properties[i];
 								if (attribute.relationship || attribute.computed) {
-									fields ??= assignedFields(value); // a tracked object also holds what is stored
+									fields ??= assignedFields(value); // what a tracked object only holds as stored was not assigned
 									if (Object.hasOwn(fields, attribute.name)) {
 										addError(
 											`${name}.${attribute.name}`,

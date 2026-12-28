@@ -781,6 +781,13 @@ describe('Nested objects of a tracked record behave like the plain objects they 
 			record.anyMeta.cyclic = cyclic;
 			assert.strictEqual(plainPayload(record.anyMeta), record.anyMeta);
 			delete record.anyMeta.cyclic;
+			class Tags extends Array {
+				constructor(items) {
+					super();
+					this.push(...items);
+				}
+			}
+			assert.deepStrictEqual(plain(plainPayload(new Tags([record.anyMeta.inner, 2]))), plain([stored().inner, 2]));
 			let deep = { ...record.anyMeta };
 			for (let i = 0; i < 300; i++) deep = { deep };
 			assert.strictEqual(containsTracked(plainPayload(deep)), false);

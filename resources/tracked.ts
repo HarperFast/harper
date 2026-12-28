@@ -625,7 +625,7 @@ export function collapseData(target) {
 			else if (!ArrayBuffer.isView(value)) {
 				const data = plainData(value);
 				if (data !== value) value = data;
-				else value = Array.isArray(value) ? Array.prototype.slice.call(value) : collapseData(value);
+				else value = Array.isArray(value) ? copyByIndex(value) : collapseData(value);
 			}
 		}
 		copiedSource[key] = value;
@@ -690,7 +690,7 @@ function withoutTracked(value, depth: number) {
 			const element = value[i];
 			if (element === null || typeof element !== 'object') continue;
 			const data = withoutTracked(element, depth + 1);
-			if (data !== element) (copy ??= Array.prototype.slice.call(value))[i] = data;
+			if (data !== element) (copy ??= copyByIndex(value))[i] = data;
 		}
 	} else {
 		for (const key in value) {
@@ -702,11 +702,21 @@ function withoutTracked(value, depth: number) {
 	}
 	return copy ?? value;
 }
+// by index, since an array can have a constructor or methods of its own
+function copyByIndex(source) {
+	const copy = new Array(source.length);
+	for (let i = 0, l = source.length; i < l; i++) copy[i] = source[i];
+	return copy;
+}
 function editableData(value, depth: number) {
 	if (value === null || typeof value !== 'object') return value;
 	if (depth === MAX_DEPTH) throw TOO_DEEP;
 	const data = isTracked(value) ? collapseData(value) : value;
-	if (Array.isArray(data)) return data.map((element) => editableData(element, depth + 1));
+	if (Array.isArray(data)) {
+		const copy = copyByIndex(data);
+		for (let i = 0, l = copy.length; i < l; i++) copy[i] = editableData(copy[i], depth + 1);
+		return copy;
+	}
 	if (!isPlainObject(data)) return detached(data);
 	const copy = { ...data };
 	for (const key in copy) copy[key] = editableData(copy[key], depth + 1);
