@@ -1,5 +1,5 @@
 /**
- * The jobs that move rows, end to end; unitTests/security/authn/jwtProviders/identityProviders.test.js covers
+ * Local export, load and delete jobs, end to end; unitTests/security/authn/jwtProviders/identityProviders.test.js covers
  * the refusal of every job operation.
  *
  * Run: npm run build && npm run test:integration -- "integrationTests/security/provider-principal-jobs.test.ts"
@@ -161,7 +161,9 @@ suite('jobs started for an identity-provider principal', { skip: skipSuite }, (c
 			roles: { default: ROLE },
 		});
 		const deadline = Date.now() + 30_000;
-		while ((await getNotes(aliceToken)).status !== 200 && Date.now() < deadline) await sleep(100);
+		let status: number;
+		while ((status = (await getNotes(aliceToken)).status) !== 200 && Date.now() < deadline) await sleep(100);
+		strictEqual(status, 200, 'the provider is accepted');
 	});
 
 	after(async () => {
