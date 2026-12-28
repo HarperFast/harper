@@ -7527,6 +7527,8 @@ export function makeTable(options): TableResourceClass {
 				// `_writeUpdate` may return a promise when an `@embed` directive
 				// requires running an embedder before the per-write `commit(...)`
 				// closure. `when()` passes through synchronous returns.
+				// the write stamps times on the object it is given, and the caller gets that object back
+				record = plainPayload(record);
 				return when(this._writeUpdate(id, record, true), () => record);
 			}) as any;
 		}
@@ -12782,7 +12784,7 @@ export function makeTable(options): TableResourceClass {
 							for (let i = 0, l = properties.length; i < l; i++) {
 								const attribute = properties[i];
 								if (attribute.relationship || attribute.computed) {
-									fields ??= assignedFields(value); // what a tracked object only holds as stored was not assigned
+									fields ??= assignedFields(value);
 									if (Object.hasOwn(fields, attribute.name)) {
 										addError(
 											`${name}.${attribute.name}`,

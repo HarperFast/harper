@@ -315,7 +315,6 @@ describe('Nested objects of a tracked record behave like the plain objects they 
 					plain(saved),
 					plain({ ...stored(), inner, wrapped: { again: { ...stored().inner }, all: [inner, { a: 1 }, 2] } })
 				);
-				// the stored children are not tied to the write that stored them
 				await transaction(async (context) => {
 					const record = await NestedTable.update(id, context);
 					surface.read(record).inner.deep = 10;
@@ -490,6 +489,44 @@ describe('Nested objects of a tracked record behave like the plain objects they 
 		for (const id of ['payload-create', 'payload-update', 'payload-patch'])
 			assert.deepStrictEqual(plain((await NestedTable.get(id)).anyMeta), edited, id);
 		assert.strictEqual((await NestedTable.get('payload-patch')).title, 'p');
+	});
+
+	it('returns the record it wrote from create, and saves a declared property named like an Object member', async () => {
+		const Timed = table({
+			table: 'NestedTimed',
+			database: 'test_nested_tracked',
+			attributes: [
+				{ name: 'id', isPrimaryKey: true },
+				{ name: 'constructor', type: 'String' },
+				{ name: 'meta', type: 'Any' },
+				{ name: 'createdAt', type: 'Date', assignCreatedTime: true },
+				{ name: 'updatedAt', type: 'Date', assignUpdatedTime: true },
+			],
+		});
+		class Returning extends Timed {
+			static loadAsInstance = false;
+		}
+		await Timed.put('timed', { constructor: 'c', meta: stored() });
+		let created;
+		await transaction(async (context) => {
+			const record = await Timed.update('timed', context);
+			created = await Returning.create(
+				{ id: 'timed-create', constructor: 'c', meta: { ...record.meta, note: 'n' } },
+				context
+			);
+		});
+		assert.ok(created.createdAt);
+		assert.ok(created.updatedAt);
+		assert.strictEqual(containsTracked(created), false);
+		assert.strictEqual(created.id, 'timed-create');
+		assert.deepStrictEqual(plain((await Timed.get('timed-create')).meta), plain({ ...stored(), note: 'n' }));
+
+		await transaction(async (context) => {
+			const record = await Timed.update('timed', context);
+			record.meta = { ...record.meta, note: 'n' };
+			await record.put();
+		});
+		assert.deepStrictEqual(plain((await Timed.get('timed')).meta), plain({ ...stored(), note: 'n' }));
 	});
 
 	it('does not tie an instance to the nested object it was updated from', async () => {

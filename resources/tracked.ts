@@ -518,13 +518,14 @@ export class GenericTrackedObject<T extends object = any> {
 		ownKeys(target) {
 			const record = target.#record;
 			const changes = target.#changes;
-			let names: (string | symbol)[] = record ? Object.keys(record) : [];
+			let listed: any = record;
 			for (const name in changes) {
 				if (record && Object.hasOwn(record, name)) continue;
 				// a key was added: let an object order them, since integer keys come first
-				names = Object.keys({ ...record, ...changes });
+				listed = { ...record, ...changes };
 				break;
 			}
+			const names: (string | symbol)[] = listed ? Object.keys(listed) : [];
 			const symbols = Object.getOwnPropertySymbols(target);
 			return symbols.length > 0 ? names.concat(symbols) : names;
 		},
@@ -697,7 +698,9 @@ function withoutTracked(value, depth: number) {
 			const child = value[key];
 			if (child === null || typeof child !== 'object') continue;
 			const data = withoutTracked(child, depth + 1);
-			if (data !== child) (copy ??= { ...value })[key] = data;
+			if (data === child) continue;
+			copy ??= prototype === ChangeSet.prototype ? Object.assign(new ChangeSet(), value) : { ...value };
+			copy[key] = data;
 		}
 	}
 	return copy ?? value;
