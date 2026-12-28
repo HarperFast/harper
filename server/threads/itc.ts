@@ -83,7 +83,6 @@ function sendItcEventStrict(event, timeout, includeJobWorkers: boolean | 'active
 	return broadcastWithStrictAcknowledgement(event, timeout, includeJobWorkers);
 }
 
-/** Rejects unless every other thread, including one started meanwhile, acknowledges the event or exits. */
 function sendItcEventToEveryThread(event, timeout) {
 	if (event.message) event.message.originator = threadId;
 	return broadcastToEveryThread(event, timeout);
