@@ -213,6 +213,7 @@ for (const { name, from, to, distance = 'cosine' } of CASES) {
 			test('every row stays searchable and writable', async () => {
 				let deploying = true;
 				const acknowledged = { rest: 0, operations: 0 };
+				const serverErrors: string[] = [];
 				const writer = async (via: 'rest' | 'operations', offset: number) => {
 					for (let revision = 1; deploying; revision++) {
 						for (let row = offset; row < ROWS && deploying; row += 7) {
@@ -220,12 +221,16 @@ for (const { name, from, to, distance = 'cosine' } of CASES) {
 							const embedding = vectorOf(row, revision);
 							let succeeded = false;
 							try {
-								if (via === 'rest') succeeded = (await rest('PATCH', `/OptionChange/${id}`, { embedding })).ok;
-								else {
+								if (via === 'rest') {
+									const response = await rest('PATCH', `/OptionChange/${id}`, { embedding });
+									succeeded = response.ok;
+									if (response.status === 500) serverErrors.push(`PATCH ${id}: ${await response.text()}`);
+								} else {
 									const response = await client
 										.req()
 										.send({ operation: 'update', table: 'OptionChange', records: [{ id, embedding }] });
 									succeeded = response.status === 200 && response.body.update_hashes?.length === 1;
+									if (response.status === 500) serverErrors.push(`update ${id}: ${response.text}`);
 								}
 							} catch {
 								// a worker's listener closes under a rolling restart
@@ -250,6 +255,7 @@ for (const { name, from, to, distance = 'cosine' } of CASES) {
 					await Promise.all(writers);
 				}
 				ok(acknowledged.rest > 0 && acknowledged.operations > 0, `acknowledged ${JSON.stringify(acknowledged)}`);
+				deepStrictEqual(serverErrors.slice(0, 5), [], `${serverErrors.length} writes answered 500 during the change`);
 				for (const id of unsettled) {
 					const response = await rest('GET', `/OptionChange/${id}`);
 					strictEqual(response.status, 200, `GET ${id}`);

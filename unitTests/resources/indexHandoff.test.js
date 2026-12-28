@@ -149,10 +149,11 @@ describe('an index build that starts from nothing', function () {
 					/non-finite/,
 					'a vector the build could not index is refused, not stored'
 				);
-				assert.throws(
-					() => Held.indices.vec.customIndex.validateWrite('invalid', {}),
-					(error) => error.statusCode === 400 && /not an array of numbers/.test(error.message)
-				);
+				for (const vector of [{}, new Set([1])])
+					assert.throws(
+						() => Held.indices.vec.customIndex.validateWrite('invalid', vector),
+						(error) => error.statusCode === 400 && /not an array of numbers/.test(error.message)
+					);
 				Held.indices.vec.customIndex.validateWrite('no vector', false);
 			});
 			await waitFor(() => !Changed.indices.vec.awaitingClear, 20000);
