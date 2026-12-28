@@ -166,7 +166,7 @@ A `PUT` to a record needs the role's `update` permission on the table, whether i
 
 <VersionBadge type="changed" version="v5.5.0" />
 
-A `PUT` to the table with an array body creates or replaces each record by its primary key. It needs both `insert` and `update`, whichever records already exist, and answers `403` without writing any record if the role lacks either. A role with attribute permissions on the table cannot use an array `PUT`; it can write the records one at a time.
+A `PUT` to the table with an array body creates or replaces each record by its primary key. It needs both `insert` and `update`, whichever records already exist, and answers `403` without writing any record if the role lacks either. On a table class that sets `static loadAsInstance = false`, it needs only `update`, like a `PUT` to a record. A role with attribute permissions on the table cannot use an array `PUT`; it can write the records one at a time.
 
 ### POST
 

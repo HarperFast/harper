@@ -68,7 +68,6 @@ import {
 	registerPrimitiveIdGet,
 	LoadingResource,
 	NOT_HANDLED,
-	allowArrayPut,
 } from './Resource.ts';
 import { settleBeforeDeadline, when, promiseNormalize } from '../utility/when.ts';
 import { CHECKS_BUDGET, EventLoopBudget, observePending } from '../utility/eventLoopBudget.ts';
@@ -7438,10 +7437,7 @@ export function makeTable(options): TableResourceClass {
 				if ((target as any).checkPermission) {
 					// requesting authorization verification
 					try {
-						allowed =
-							this.isCollection && Array.isArray(record)
-								? allowArrayPut(this, (context as any).user, record, context)
-								: this.allowUpdate((context as any).user, record, context);
+						allowed = this.allowUpdate((context as any).user, record, context);
 					} catch {
 						throw new AccessViolation((context as any).user);
 					}
