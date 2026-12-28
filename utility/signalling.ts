@@ -83,7 +83,6 @@ export async function signalSchemaChangeToPeers(message: any): Promise<void> {
 	}
 }
 
-/** Runs `adoptIndexBuilds` for the message's `indexBuilds` on this and every other thread; rejects if one fails. */
 export async function signalIndexBuilds(message: any, timeout: number): Promise<void> {
 	const itcEventSchema = new ITCEventObject(hdbTerms.ITC_EVENT_TYPES.SCHEMA, message);
 	await getServerItcHandlers().default.schema(itcEventSchema);

@@ -3,7 +3,7 @@ import { RocksDatabase } from '@harperfast/rocksdb-js';
 /**
  * What an index store handle knows about the contents of its store (index-build-handoff.md). Each field is this thread's own; only `clearedBuild` is shared.
  */
-export interface IndexHandleState {
+interface IndexHandleState {
 	/** The structural options the handle was opened under; a store written under others must not reach it. */
 	definition?: string;
 	indexFormat?: string;
@@ -50,16 +50,15 @@ export function indexHandleSuperseded(index: IndexHandleState, definition: strin
 	);
 }
 
-/** Brings a handle in line with its catalog row. `previous` is the handle it takes over from on this thread. */
+/** `previous` is the handle this one takes over from on this thread. */
 export function adoptIndexDescriptor(
 	index: IndexHandleState,
 	descriptor: any,
-	previous: IndexHandleState | undefined = index
+	previous: IndexHandleState = index
 ): void {
 	const awaitingClear = awaitsClear(index, descriptor);
-	const buildId = descriptor.indexingBuildId ?? previous?.buildId;
+	const buildId = descriptor.indexingBuildId ?? previous.buildId;
 	const changed =
-		!previous ||
 		indexHandleSuperseded(previous, index.definition, index.indexFormat) ||
 		Boolean(previous.awaitingClear) !== awaitingClear ||
 		previous.buildId !== buildId;
@@ -69,7 +68,6 @@ export function adoptIndexDescriptor(
 	index.isIndexing = Boolean(descriptor.indexingPID);
 }
 
-/** Whether `store`'s table has an index whose entries a transaction from `epoch` staged for other contents. */
 export function indexesChangedSince(store: any, epoch: number): boolean {
 	const indexStores: Record<string, IndexHandleState> | undefined = store?.indexStores;
 	for (const name in indexStores) if (indexStores[name].changedAt > epoch) return true;

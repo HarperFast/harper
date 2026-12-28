@@ -3,12 +3,13 @@ const assert = require('node:assert');
 const { existsSync } = require('node:fs');
 const { setupTestDBPath } = require('../testUtils');
 const { waitFor } = require('../waitFor.js');
-const { setIndexHandoffTimeout } = require('#src/resources/databases');
+const { resetDatabases, setIndexHandoffTimeout, table } = require('#src/resources/databases');
 const { settleCommitsStagedBefore, trackOutstandingCommit } = require('#src/resources/DatabaseTransaction');
 const { transaction } = require('#src/resources/transaction');
 const { setMainIsWorker } = require('#src/server/threads/manageThreads');
 
 const {
+	DATABASE,
 	ROWS,
 	COSINE,
 	EUCLIDEAN,
@@ -55,6 +56,25 @@ describe('an index build that starts from nothing', function () {
 			assert.strictEqual(customIndex.efConstructionSearch, 50, 'a removed option returns to its default');
 			assert.strictEqual(customIndex.efSearchConfigured, false);
 			await assertFindsEveryRow(Reloaded);
+		});
+
+		it('indexes nulls as the rebuilt index does', async () => {
+			const declarePlain = (indexNulls) =>
+				table({
+					table: 'ReloadNulls',
+					database: DATABASE,
+					attributes: [
+						{ name: 'id', isPrimaryKey: true },
+						{ name: 'a', indexed: true, indexNulls },
+					],
+				});
+			const Table = declarePlain(false);
+			const previous = Table.indices.a;
+			assert.strictEqual(previous.indexNulls, false);
+			Table.dbisDB.putSync('ReloadNulls/a', { ...Table.dbisDB.getSync('ReloadNulls/a'), indexNulls: true });
+			resetDatabases();
+			assert.strictEqual(Table.indices.a, previous);
+			assert.strictEqual(previous.indexNulls, true);
 		});
 
 		it('leaves the contents another thread is about to clear alone', async () => {
@@ -191,6 +211,37 @@ describe('an index build that starts from nothing', function () {
 			const Retried = declare('HeldTimeout', EUCLIDEAN);
 			await Retried.indexingOperation;
 			await assertFindsEveryRow(Retried);
+		});
+
+		// A write without a log entry whose commit keeps conflicting is between attempts for longer each time.
+		it('waits for a write that is backing off from a conflict', async () => {
+			const Table = await populate('HeldBackoff', COSINE, 5, undefined, false);
+			const { Transaction } = require('../rocksdbBindings.mts').rocksdbBindings();
+			const { commit } = Transaction.prototype;
+			const { db } = Table.primaryStore.store;
+			let conflicts = 0;
+			let resolveBackingOff;
+			const backingOff = new Promise((resolve) => (resolveBackingOff = resolve));
+			// a real conflict, which leaves the handle on a new snapshot, reported as an uncoordinated handle reports it
+			Transaction.prototype.commit = async function (...args) {
+				if (this.store?.db !== db || conflicts === 17) return commit.apply(this, args);
+				Table.primaryStore.removeSync('conflicted');
+				await commit.apply(this, args);
+				if (++conflicts === 17) resolveBackingOff();
+				throw Object.assign(new Error('conflict'), { code: 'ERR_BUSY' });
+			};
+			let Changed;
+			try {
+				const write = Table.put({ id: 'conflicted', vec: vectorOf(900) });
+				await backingOff;
+				Changed = declare('HeldBackoff', EUCLIDEAN, undefined, false);
+				await Changed.indexingOperation;
+				await write;
+			} finally {
+				Transaction.prototype.commit = commit;
+			}
+			await assertFindsEveryRow(Changed);
+			assert.strictEqual((await search(Changed, vectorOf(900), 5))[0], 'conflicted');
 		});
 
 		it('stops feeding an index that a later change has claimed', async () => {
