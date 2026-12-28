@@ -23,6 +23,7 @@ import { CONFIG_PARAMS, SYSTEM_SCHEMA_NAME } from '../utility/hdbTerms.ts';
 import { onStartup } from '../utility/lifecycle.ts';
 import { convertToMS } from '../utility/common_utils.ts';
 import { settleBeforeDeadline, when } from '../utility/when.ts';
+import { indexEpoch, indexesChangedSince } from './indexHandoff.ts';
 import { setTimeout as delay } from 'node:timers/promises';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import {
@@ -195,6 +196,8 @@ export function trackOutstandingCommit(
 	// Promise, but an unguarded link here would leave a node permanently wedged in the list (503ing
 	// every write on this thread) with no settlement to ever unlink it.
 	if (typeof commitResolution?.then !== 'function') return;
+	// a raw handle is staged and submitted in one turn
+	if (nativeTransaction) nativeTransaction.indexEpoch ??= indexEpoch;
 	const outstanding: OutstandingCommit = {
 		start: performance.now(),
 		prev: newestOutstandingCommit,
@@ -354,6 +357,30 @@ export function suspendDatabaseCommits(rootStores: Iterable<object>): {
 			}
 		},
 	};
+}
+
+/**
+ * Resolves once no commit staged before `epoch` is outstanding for this root. A conflict retry keeps its
+ * transaction's epoch until an attempt submitted since has failed, so a retry chain is waited for as a whole.
+ */
+export async function settleCommitsStagedBefore(rootStore: any, epoch: number): Promise<void> {
+	const timeoutMilliseconds = databaseCommitDrainTimeoutMilliseconds;
+	const deadline = Date.now() + timeoutMilliseconds;
+	for (;;) {
+		const pending: Promise<number | void>[] = [];
+		for (let outstanding = oldestOutstandingCommit; outstanding; outstanding = outstanding.next) {
+			if (outstanding.rootStore === rootStore && !(outstanding.nativeTransaction?.indexEpoch >= epoch))
+				pending.push(outstanding.commitResolution);
+		}
+		if (pending.length === 0) return;
+		await settleBeforeDeadline(
+			pending,
+			deadline,
+			() => new DatabaseDrainTimeoutError(rootStore.databaseName ?? rootStore.path ?? 'unknown', timeoutMilliseconds)
+		);
+		// a retry is submitted from its predecessor's settlement
+		await new Promise(setImmediate);
+	}
 }
 
 /**
@@ -999,6 +1026,9 @@ type RocksTransactionWithRetry = RocksTransaction & {
 	lockConfirmation?: number;
 	nodeLocalByStore?: Map<object, boolean>;
 	blobsAwaitingSize?: Blob[];
+	/** `indexEpoch` no later than the handle's snapshot. */
+	indexEpoch?: number;
+	submittedAtIndexEpoch?: number;
 };
 
 function lockConfirmationOf(transaction: RocksTransaction | undefined): number {
@@ -1483,6 +1513,7 @@ export class DatabaseTransaction implements Transaction {
 				disableSnapshot: disableSnapshot || this.snapshotFree,
 			})
 		);
+		(this.transaction as RocksTransactionWithRetry).indexEpoch = indexEpoch;
 		this.readTxnRefCount = 1;
 		if (disableSnapshot || this.snapshotFree) (this.transaction as any).snapshotDisabled = true;
 
@@ -2932,6 +2963,7 @@ export class DatabaseTransaction implements Transaction {
 				operation.store.store as RocksStore,
 				this.snapshotFree ? SNAPSHOT_FREE : undefined
 			);
+			(transaction as RocksTransactionWithRetry).indexEpoch = indexEpoch;
 			if (operation.store.rootStore !== this.db.rootStore) {
 				harperLogger.warn?.('Created new transaction in save, but the store does match existing store', transaction.id);
 			}
@@ -3564,6 +3596,7 @@ export class DatabaseTransaction implements Transaction {
 		const replayTransaction = new RocksTransaction((this.writes[0].store.store ?? this.db.store) as RocksStore, {
 			coordinatedRetry: true,
 		}) as RocksTransactionWithRetry;
+		replayTransaction.indexEpoch = indexEpoch;
 		if (original?.immediateCommit) replayTransaction.immediateCommit = true;
 		if (original?.blobsAwaitingSize) replayTransaction.blobsAwaitingSize = original.blobsAwaitingSize;
 		if (timestamp) replayTransaction.setTimestamp(timestamp);
@@ -3614,7 +3647,13 @@ export class DatabaseTransaction implements Transaction {
 		return awaiting !== undefined && !hasDurableLog(transaction) && awaiting.some((blob) => blob.size != null);
 	}
 
-	private restageForBlobSizes(
+	private stagedBeforeIndexChange(transaction: RocksTransaction): boolean {
+		const stagedAt = (transaction as RocksTransactionWithRetry).indexEpoch;
+		if (stagedAt === indexEpoch || hasDurableLog(transaction)) return false;
+		return this.writes.some((write) => write?.saved && indexesChangedSince(write.store, stagedAt));
+	}
+
+	private restageOntoReplay(
 		original: RocksTransaction,
 		replayTransaction: RocksTransactionWithRetry,
 		options: CommitOptions,
@@ -3632,7 +3671,7 @@ export class DatabaseTransaction implements Transaction {
 		} finally {
 			abortNativeTransaction(
 				original,
-				'releasing a transaction re-staged once its blob sizes were known',
+				'releasing a transaction whose writes were re-staged before submission',
 				this.writes[0]?.store ?? this.db,
 				this.startedFrom
 			);
@@ -3702,6 +3741,14 @@ export class DatabaseTransaction implements Transaction {
 				: this.writes.length;
 		}
 		const completions = this.takeCompletions(transaction);
+		// A retry has a durable log entry, so it is never re-staged; settleCommitsStagedBefore() waits for it here too.
+		if (retryRound && completions.length > 0)
+			trackOutstandingCommit(
+				Promise.all(completions).then(() => undefined),
+				this.writes[0]?.store ?? this.db,
+				this.startedFrom,
+				transaction
+			);
 		const stagedWrites = this.writes.length;
 		let inCommitPhase = false;
 		if (completions.length > 0 && !isImmediateCommit) {
@@ -3796,6 +3843,7 @@ export class DatabaseTransaction implements Transaction {
 						this.refuseUnconfirmable(transaction);
 						this.assertDatabaseCommitAllowed(transaction);
 						this.markNativeCommitSubmitted();
+						(transaction as RocksTransactionWithRetry).submittedAtIndexEpoch = indexEpoch;
 						commitResolution = transaction.commit() as Promise<void>;
 						this.setHandleCommitInFlight(transaction, true);
 						if (this.hasLeaseProtectedWrite) {
@@ -3825,10 +3873,13 @@ export class DatabaseTransaction implements Transaction {
 					if (transaction) {
 						this.writes = this.writes.filter((write) => write); // filter out removed entries
 						if (this.hasSavedWriteForHandle(transaction, isImmediateCommit) || hasDurableLog(transaction)) {
-							if (!retryRound && this.stagedBeforeBlobSizes(transaction)) {
+							if (
+								!retryRound &&
+								(this.stagedBeforeBlobSizes(transaction) || this.stagedBeforeIndexChange(transaction))
+							) {
 								const original = transaction;
 								transaction = this.openReplayTransaction(original, original.getTimestamp());
-								this.restageForBlobSizes(original, transaction, options, isImmediateCommit);
+								this.restageOntoReplay(original, transaction, options, isImmediateCommit);
 							}
 							// Commit retries can construct fresh ranges on this live handle after read ownership ends.
 							(transaction as OwnedHandle)[READ_OWNER] = undefined;
@@ -3874,6 +3925,7 @@ export class DatabaseTransaction implements Transaction {
 							// Promise<number | void>; it is handled in the resolve callback below.
 							this.assertDatabaseCommitAllowed(transaction);
 							this.markNativeCommitSubmitted();
+							(transaction as RocksTransactionWithRetry).submittedAtIndexEpoch = indexEpoch;
 							commitResolution = transaction.commit();
 							this.setHandleCommitInFlight(transaction, true);
 							if (this.hasLeaseProtectedWrite) {
@@ -3923,6 +3975,8 @@ export class DatabaseTransaction implements Transaction {
 								// Mark this specific native transaction as a retry so RocksTransactionLogStore
 								// skips re-writing its already-staged txn-log entries (#2).
 								txnWithRetry.isRetry = true;
+								// the failed attempt left a snapshot taken after it was submitted
+								txnWithRetry.indexEpoch = txnWithRetry.submittedAtIndexEpoch;
 								const cappedRetries = this.noteRetryBoundary(transaction);
 								const logged = hasDurableLog(transaction);
 								const mustRetry = this.mustRetryLoggedCommit(transaction);
@@ -4133,6 +4187,7 @@ export class DatabaseTransaction implements Transaction {
 								// premature publish, and no fresh-transaction replay that would drop the entry.
 								// Mark the native transaction as a retry so RocksTransactionLogStore skips re-staging entries.
 								txnWithRetry.isRetry = true;
+								txnWithRetry.indexEpoch = txnWithRetry.submittedAtIndexEpoch;
 								if ((error as any)?.hasLog === true) {
 									txnWithRetry.hasStagedLog = true;
 								}

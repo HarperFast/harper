@@ -1,8 +1,8 @@
 /**
  * Changing a structural HNSW option on a populated table with a rolling restart (harper#5724).
  *
- * The redeploy declares the new options on the main thread and starts the rebuild while the outgoing
- * HTTP workers still serve and still hold the index they opened under the old options.
+ * The outgoing HTTP workers keep serving writes, and hold the index they opened under the old options, while
+ * the rebuild under the new options runs.
  */
 import { suite, test, before, after } from 'node:test';
 import { deepStrictEqual, ok, strictEqual } from 'node:assert';
@@ -30,7 +30,11 @@ const RESTART_TIMEOUT_MS = 120_000;
 const CONVERGE_TIMEOUT_MS = 60_000;
 const START_OPTIONS = { config: { threads: { count: WORKERS } }, env: {} };
 
-type Case = { name: string; from: string; to: string };
+// One HTTP worker on Windows, so nothing overlaps; see rolling-restart.test.ts for Bun.
+const skip = process.platform === 'win32' || process.env.HARPER_RUNTIME === 'bun';
+
+type Distance = 'cosine' | 'euclidean';
+type Case = { name: string; from: string; to: string; distance?: Distance };
 const CASES: Case[] = [
 	{ name: 'native plane to JS graph', from: 'nativePlane: true', to: 'nativePlane: false' },
 	{ name: 'JS graph to native plane', from: 'nativePlane: false', to: 'nativePlane: true' },
@@ -38,6 +42,7 @@ const CASES: Case[] = [
 		name: 'distance',
 		from: 'nativePlane: false, distance: "cosine"',
 		to: 'nativePlane: false, distance: "euclidean"',
+		distance: 'euclidean',
 	},
 	{
 		name: 'quantization',
@@ -64,9 +69,15 @@ function vectorOf(row: number, revision: number): number[] {
 	});
 }
 
-for (const { name, from, to } of CASES) {
+const DISTANCES: Record<Distance, (a: number[], b: number[]) => number> = {
+	euclidean: (a, b) => Math.hypot(...a.map((component, i) => component - b[i])),
+	cosine: (a, b) =>
+		1 - a.reduce((sum, component, i) => sum + component * b[i], 0) / (Math.hypot(...a) * Math.hypot(...b)),
+};
+
+for (const { name, from, to, distance = 'cosine' } of CASES) {
 	for (let round = 0; round < ROUNDS; round++) {
-		suite(`HNSW option change with a rolling restart: ${name} (round ${round})`, (ctx: ContextWithHarper) => {
+		suite(`HNSW option change with a rolling restart: ${name} (round ${round})`, { skip }, (ctx: ContextWithHarper) => {
 			let client: any;
 			// what each row's last acknowledged write left; a row is absent once deleted
 			const expected = new Map<string, number[]>();
@@ -145,6 +156,25 @@ for (const { name, from, to } of CASES) {
 				}
 			}
 
+			/** Queries whose nearest row is another one under the other distance, by a margin quantization cannot blur. */
+			async function assertRankedBy(ranking: Distance, when: string): Promise<void> {
+				const rankedRows = (target: number[], by: Distance) =>
+					[...expected]
+						.map(([id, embedding]) => ({ id, distance: DISTANCES[by](target, embedding) }))
+						.sort((a, b) => a.distance - b.distance);
+				const other = ranking === 'cosine' ? 'euclidean' : 'cosine';
+				let compared = 0;
+				for (let seed = ROWS; seed < ROWS + 200 && compared < 5; seed++) {
+					const target = vectorOf(seed, 0);
+					const [first, second] = rankedRows(target, ranking);
+					if (first.distance > second.distance * 0.9 || rankedRows(target, other)[0].id === first.id) continue;
+					const [nearest] = await search(target, 50);
+					strictEqual(nearest?.id, first.id, `${when}: the row nearest to query ${seed} by ${ranking} distance`);
+					compared++;
+				}
+				ok(compared > 0, 'no query tells the distances apart');
+			}
+
 			async function patchAndDelete(when: string, revision: number): Promise<void> {
 				const rows = [...expected.keys()].map((id) => Number(id.slice(4)));
 				const failures: string[] = [];
@@ -173,6 +203,7 @@ for (const { name, from, to } of CASES) {
 				strictEqual(response.status, 200, response.text);
 				for (const { id, embedding } of records) expected.set(id, embedding);
 				await assertEveryRowFound('before the change');
+				await assertRankedBy('cosine', 'before the change');
 			});
 
 			after(async () => {
@@ -181,7 +212,7 @@ for (const { name, from, to } of CASES) {
 
 			test('every row stays searchable and writable', async () => {
 				let deploying = true;
-				let acknowledged = 0;
+				const acknowledged = { rest: 0, operations: 0 };
 				const writer = async (via: 'rest' | 'operations', offset: number) => {
 					for (let revision = 1; deploying; revision++) {
 						for (let row = offset; row < ROWS && deploying; row += 7) {
@@ -201,9 +232,9 @@ for (const { name, from, to } of CASES) {
 							}
 							if (succeeded) {
 								expected.set(id, embedding);
-								acknowledged++;
+								acknowledged[via]++;
 							} else {
-								// an unanswered write may or may not have committed: read the row back
+								// it may have committed all the same
 								unsettled.add(id);
 							}
 							await sleep(2);
@@ -218,13 +249,14 @@ for (const { name, from, to } of CASES) {
 					deploying = false;
 					await Promise.all(writers);
 				}
-				ok(acknowledged > 0, 'no write was acknowledged during the restart');
+				ok(acknowledged.rest > 0 && acknowledged.operations > 0, `acknowledged ${JSON.stringify(acknowledged)}`);
 				for (const id of unsettled) {
 					const response = await rest('GET', `/OptionChange/${id}`);
 					strictEqual(response.status, 200, `GET ${id}`);
 					expected.set(id, ((await response.json()) as any).embedding);
 				}
 				await assertEveryRowFound('after the change');
+				await assertRankedBy(distance, 'after the change');
 				await patchAndDelete('after the change', 1001);
 				await assertEveryRowFound('after writes');
 
@@ -232,6 +264,7 @@ for (const { name, from, to } of CASES) {
 				await startHarper(ctx, START_OPTIONS);
 				client = createApiClient(ctx.harper);
 				await assertEveryRowFound('after a cold restart');
+				await assertRankedBy(distance, 'after a cold restart');
 				await patchAndDelete('after a cold restart', 1002);
 				await assertEveryRowFound('after writes following a cold restart');
 			});

@@ -255,6 +255,7 @@ export {
 	broadcast,
 	broadcastWithAcknowledgement,
 	broadcastWithStrictAcknowledgement,
+	broadcastToEveryThread,
 	getWorkerIndex,
 	getWorkerCount,
 	getEligibleBroadcastRecipientThreadIds,
@@ -2637,6 +2638,8 @@ async function broadcast(message?: any, includeSelf?: any) {
 }
 
 const awaitingResponses: any = new Map();
+// Threads whose port has closed here, or was reported closed by a peer, until main reports their exit.
+const exitingPorts: Map<number, any> = new Map();
 let nextId = 1;
 // Backstop so a wedged-but-alive worker (one whose event loop is blocked and never acks, yet
 // whose port hasn't closed) can't hang a mutating admin/DDL op forever. Ordinary broadcasts happen
@@ -2645,6 +2648,10 @@ const DEFAULT_ACK_TIMEOUT_MS = 30000;
 function settleAcknowledgementsForClosedWorker(matches?: any, jobCleanupComplete?: any, exitConfirmed?: any) {
 	for (const [, ackHandler] of awaitingResponses) {
 		if (!matches(ackHandler.port)) continue;
+		if (ackHandler.exitAcknowledges) {
+			if (jobCleanupComplete || exitConfirmed) ackHandler();
+			continue;
+		}
 		if (ackHandler.allowNormalJobExit && !jobCleanupComplete && !exitConfirmed) continue;
 		ackHandler(ackHandler.allowNormalJobExit && jobCleanupComplete ? undefined : ackHandler.closeResponse);
 	}
@@ -2671,7 +2678,9 @@ function broadcastWithAcknowledgement(
 	message?: any,
 	timeout: any = DEFAULT_ACK_TIMEOUT_MS,
 	strict: any = false,
-	includeJobWorkers: any = false
+	includeJobWorkers: any = false,
+	recipients: any[] = connectedPorts,
+	exitAcknowledges = false
 ) {
 	return new Promise<any>((resolve, reject) => {
 		let waitingCount = 0;
@@ -2704,7 +2713,7 @@ function broadcastWithAcknowledgement(
 				reject(error);
 			} else resolve(undefined);
 		};
-		for (let port of connectedPorts) {
+		for (let port of recipients) {
 			// Ordinary schema gossip excludes job workers to avoid re-entrant waits. Destructive
 			// preparation opts them in because every native handle must be closed before deletion.
 			if (
@@ -2737,6 +2746,7 @@ function broadcastWithAcknowledgement(
 					}
 				};
 				ackHandler.port = port;
+				ackHandler.exitAcknowledges = exitAcknowledges;
 				ackHandler.allowNormalJobExit = strict && includeJobWorkers && port.isJobWorker;
 				ackHandler.closeResponse = strict
 					? {
@@ -2762,6 +2772,7 @@ function broadcastWithAcknowledgement(
 				postingToRecipient = true;
 				port.postMessage(message);
 			} catch (error) {
+				if (exitAcknowledges && postingToRecipient) continue; // its exit, or the timeout, settles this
 				harperLogger.error(`Unable to send message to worker`, error);
 				ackHandler?.({
 					error: {
@@ -2813,6 +2824,22 @@ function broadcastWithStrictAcknowledgement(
 	includeJobWorkers: any = false
 ) {
 	return broadcastWithAcknowledgement(message, timeout, true, includeJobWorkers);
+}
+
+/**
+ * Resolves once every other thread that can hold an open database has acknowledged the message. Main posts a new
+ * worker's port to its peers before it acknowledges anything itself, so a pass that finds no new port has
+ * reached every worker started before main's acknowledgement. A worker that exits counts only once main has
+ * seen the thread end: a sibling's port closes while the exiting thread's native commits can still be running.
+ */
+async function broadcastToEveryThread(message?: any, timeout: any = DEFAULT_ACK_TIMEOUT_MS) {
+	const reached = new Set();
+	for (;;) {
+		const recipients = [...connectedPorts, ...exitingPorts.values()].filter((port) => !reached.has(port));
+		if (recipients.length === 0) return;
+		await broadcastWithAcknowledgement(message, timeout, true, 'active', recipients, true);
+		for (const port of recipients) reached.add(port);
+	}
 }
 
 // Linux only: /proc/thread-self resolves to <pid>/task/<tid> for the calling thread.
@@ -3599,6 +3626,7 @@ function removePort(port?: any, deadThreadId?: any) {
 	const idx = connectedPorts.indexOf(port);
 	if (idx === -1) return;
 	connectedPorts.splice(idx, 1);
+	if (deadThreadId != null && !exitConfirmed) exitingPorts.set(deadThreadId, port);
 	if (deadThreadId != null) notifyThreadExit(deadThreadId);
 	// Notify remaining peers to remove this dead sibling port. In Bun, sibling
 	// MessagePorts don't emit 'close' when a peer worker exits, so we broadcast
@@ -3661,7 +3689,9 @@ function addPort(port?: any, keepRef?: any, isJobWorker?: any) {
 					if (message.jobCleanupComplete) removedPort.jobCleanupComplete = true;
 					settleAcknowledgementsForClosedPort(removedPort, removedPort.jobCleanupComplete === true);
 					connectedPorts.splice(connectedPorts.indexOf(removedPort), 1);
+					exitingPorts.set(message.threadId, removedPort);
 				}
+				if (message.exitConfirmed) exitingPorts.delete(message.threadId);
 				// A sibling's port-to-the-dead-worker can close (and broadcast this) before this
 				// thread's OWN port to that worker fires its 'close'/'exit' — at which point
 				// removePort() would no-op (already spliced) and threadExitListeners would never

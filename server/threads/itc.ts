@@ -8,6 +8,7 @@ import {
 	onMessageFromWorkers,
 	broadcastWithAcknowledgement as _broadcastWithAcknowledgement,
 	broadcastWithStrictAcknowledgement as _broadcastWithStrictAcknowledgement,
+	broadcastToEveryThread,
 } from './manageThreads.ts';
 let broadcastWithAcknowledgement = _broadcastWithAcknowledgement;
 const broadcastWithStrictAcknowledgement = _broadcastWithStrictAcknowledgement;
@@ -15,6 +16,7 @@ const broadcastWithStrictAcknowledgement = _broadcastWithStrictAcknowledgement;
 export {
 	sendItcEvent,
 	sendItcEventStrict,
+	sendItcEventToEveryThread,
 	validateEvent,
 	SchemaEventMsg,
 	getServerItcHandlers,
@@ -101,6 +103,12 @@ function sendItcEvent(event, includeJobWorkers: boolean | 'active' = false) {
 function sendItcEventStrict(event, timeout, includeJobWorkers: boolean | 'active' = false) {
 	if (event.message) event.message.originator = threadId;
 	return broadcastWithStrictAcknowledgement(event, timeout, includeJobWorkers);
+}
+
+/** Rejects unless every other thread, including one started meanwhile, acknowledges the event or exits. */
+function sendItcEventToEveryThread(event, timeout) {
+	if (event.message) event.message.originator = threadId;
+	return broadcastToEveryThread(event, timeout);
 }
 
 /**
