@@ -54,7 +54,7 @@ jobs:
             lmdb-resources-o-z,
             lmdb-other,
           ]
-        # harper#3349: LMDB segfaults intermittently on Node 24, and every leg gates `Unit Test`.
+        # harper#3349: LMDB segfaults intermittently in these shards, and every leg gates `Unit Test`.
         exclude: ${{ fromJSON(github.event_name == 'pull_request' && '[{"shard":"lmdb-resources-a-n","node-version":24},{"shard":"lmdb-resources-o-z","node-version":24},{"shard":"lmdb-other","node-version":24}]' || '[]') }}
         # `.mocharc.json` sets `timeout: 0`, so nothing inside a suite can time out on its own —
         # each shard's test-step cap is what turns a wedged suite into a reported failure

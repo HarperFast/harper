@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 // CI runs the full unitTests/resources tree through three shard scripts on both engines; other
-// jobs run only named files, so a glob or LMDB shard edit that drops a file silently loses coverage.
+// jobs run only named files, so a glob, LMDB script or LMDB matrix edit that drops a file silently
+// loses coverage.
+import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 
@@ -8,6 +10,7 @@ const repo = path.resolve(import.meta.dirname, '..');
 const require = createRequire(path.join(repo, 'package.json'));
 const { loadOptions } = require('mocha/lib/cli/options.cjs');
 const collectFiles = require('mocha/lib/cli/collect-files.cjs');
+const { parse } = require('yaml');
 const { scripts } = require('./package.json');
 
 process.chdir(repo);
@@ -65,9 +68,7 @@ for (const [index, [shard, compiled]] of sets['test:unit'].entries()) {
 		);
 }
 
-const lmdbNonResources = chainedCommands('test:unit:lmdb:non-resources');
-if (lmdbNonResources.length === 0) errors.push('test:unit:lmdb:non-resources selects no commands');
-for (const part of lmdbNonResources) {
+for (const part of chainedCommands('test:unit:lmdb:non-resources')) {
 	if (!part.startsWith('HARPER_STORAGE_ENGINE=lmdb '))
 		errors.push(`test:unit:lmdb:non-resources command must start with "HARPER_STORAGE_ENGINE=lmdb ": ${part}`);
 }
@@ -96,14 +97,18 @@ const lmdbShardExpected = new Set([
 	'npm run test:unit:lmdb:non-resources',
 ]);
 const lmdbShardOwners = new Map();
+const { jobs } = parse(readFileSync('.github/workflows/unit-test.yml', 'utf8'));
+const { matrix } = jobs['unit-test'].strategy;
+const matrixScripts = new Set(
+	matrix.include.filter((row) => matrix.shard.includes(row.shard)).map((row) => row.script)
+);
 for (const shard of [
 	'test:unit:lmdb:resources:core:a-n',
 	'test:unit:lmdb:resources:core:o-z',
 	'test:unit:lmdb:other',
 ]) {
-	const parts = chainedCommands(shard);
-	if (parts.length === 0) errors.push(`${shard} selects no commands`);
-	for (const part of parts) {
+	if (!matrixScripts.has(shard)) errors.push(`no unit-test.yml matrix shard runs ${shard}`);
+	for (const part of chainedCommands(shard)) {
 		if (!lmdbShardExpected.has(part))
 			errors.push(
 				`unexpected command in ${shard}: ${part} (if intentional, update lmdbShardExpected in build-tools/check-unit-partition.mjs)`
