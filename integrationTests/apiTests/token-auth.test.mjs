@@ -17,9 +17,6 @@
  * default). The legacy test branched on `isDevEnv()` to handle both
  * configurations; we preserve that branching since the framework's
  * default config controls which mode applies.
- *
- * `refresh_operation_token` is skipped on Bun: the operation hangs
- * indefinitely under Harper-on-Bun. Tracked in issue #697.
  */
 import { suite, test, before, after } from 'node:test';
 import assert from 'node:assert';
@@ -30,9 +27,6 @@ import { createApiClient } from './utils/client.mjs';
 const SCHEMA = 'northnwd';
 const TABLE = 'employees';
 const PRIMARY_KEY = 'employeeid';
-
-// refresh_operation_token hangs indefinitely on Harper-on-Bun (issue #697)
-const skipOnBun = process.env.HARPER_RUNTIME === 'bun';
 
 suite('Token authentication', (ctx) => {
 	let client;
@@ -163,28 +157,26 @@ suite('Token authentication', (ctx) => {
 			.expect(401);
 	});
 
-	test(
-		'refresh_operation_token with valid refresh token mints a new operation token',
-		{ skip: skipOnBun },
-		async () => {
-			const response = await request(client.operationsURL)
-				.post('')
-				.set('Content-Type', 'application/json')
-				.set('Authorization', `Bearer ${refreshToken}`)
-				.send({ operation: 'refresh_operation_token' })
-				.expect(200);
+	test('refresh_operation_token with valid refresh token mints a new operation token', async () => {
+		const response = await request(client.operationsURL)
+			.post('')
+			.set('Content-Type', 'application/json')
+			.set('Authorization', `Bearer ${refreshToken}`)
+			.send({ operation: 'refresh_operation_token' })
+			.timeout(15_000)
+			.expect(200);
 
-			assert.notStrictEqual(response.body.operation_token, undefined, response.text);
-			operationToken = response.body.operation_token;
-		}
-	);
+		assert.notStrictEqual(response.body.operation_token, undefined, response.text);
+		operationToken = response.body.operation_token;
+	});
 
-	test('refresh_operation_token with invalid token returns 401', { skip: skipOnBun }, async () => {
+	test('refresh_operation_token with invalid token returns 401', async () => {
 		await request(client.operationsURL)
 			.post('')
 			.set('Content-Type', 'application/json')
 			.set('Authorization', 'Bearer bad token')
 			.send({ operation: 'refresh_operation_token' })
+			.timeout(15_000)
 			.expect((r) => assert.ok(r.text.includes('invalid token'), r.text))
 			.expect(401);
 	});
