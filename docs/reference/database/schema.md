@@ -402,7 +402,7 @@ On LMDB, and in v5.4.4 to v5.4.6, two cases are outside the guarantee:
 Removing `@indexed` from an attribute and adding it back builds the index again from the table's records. Use this to repair an index whose entries do not match its records:
 
 - An index built before v5.4.4 while its table was taking writes.
-- An `HNSW` index whose structural parameters were changed on a release before v5.4.7 while its table was taking writes. Records can be missing from vector search, or updates and deletes can fail with a 500. A restart or an upgrade does not repair it.
+- An `HNSW` index that was built, or whose structural parameters were changed, on a release before v5.4.7 while its table was taking writes. Records can be missing from vector search, or updates and deletes can fail with a 500. A restart or an upgrade does not repair it.
 - An index with `null` entries left wrong by a release before v5.4.0. A record that stores `null` can be missing from `attribute=null` queries, or a record with a value can be returned by them. Writing the record again with the same value does not repair either.
 
 To rebuild:

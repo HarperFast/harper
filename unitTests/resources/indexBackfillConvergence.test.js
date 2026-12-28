@@ -701,8 +701,9 @@ describe('index backfill convergence (#2536)', () => {
 	});
 
 	// Stamps 2 and 3 certified checkpoints of builds that could index a row a writer had since replaced
-	// (harper#2099), so the entries below such a checkpoint are not trusted either.
-	for (const stamp of [2, 3])
+	// (harper#2099), and 4 and 5 those of builds that could lose a row of a custom index to a concurrent write
+	// (harper#5724), so the entries below such a checkpoint are not trusted either.
+	for (const stamp of [2, 3, 4, 5])
 		it(`rebuilds instead of resuming a checkpoint stamped ${stamp}, by a build that could race writers`, async () => {
 			const TABLE = 'BackfillUnguardedStamp' + stamp;
 			setupTestDBPath();

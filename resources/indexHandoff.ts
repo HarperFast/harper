@@ -60,7 +60,8 @@ export function adoptIndexDescriptor(
 	const changed =
 		indexHandleSuperseded(previous, index.definition, index.indexFormat) ||
 		Boolean(previous.awaitingClear) !== awaitingClear ||
-		previous.buildId !== buildId;
+		// a build that resumes keeps the entries before its checkpoint, a retried write's included
+		(previous.buildId !== buildId && descriptor.lastIndexedKey == null);
 	index.changedAt = changed ? ++indexEpoch : previous.changedAt;
 	index.awaitingClear = awaitingClear;
 	index.buildId = buildId;

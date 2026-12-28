@@ -5,7 +5,7 @@ const {
 	table,
 	CHECKPOINT_ALGORITHM,
 	RESOLVED_CHECKPOINT_ALGORITHM,
-	UNGUARDED_RESOLVED_CHECKPOINT_ALGORITHM,
+	EARLIER_RESOLVED_CHECKPOINT_ALGORITHMS,
 	databaseEventsEmitter,
 	__setReadOnlyModeForTest,
 } = require('#src/resources/databases');
@@ -203,9 +203,7 @@ describe('re-declaring a table reports and rebuilds only a real computed change 
 	}
 
 	async function populate(Table, count = 5) {
-		let lastPut;
-		for (let i = 0; i < count; i++) lastPut = Table.put({ id: 'k-' + i, name: 'n' + i });
-		await lastPut;
+		await Promise.all(Array.from({ length: count }, (_, i) => Table.put({ id: 'k-' + i, name: 'n' + i })));
 	}
 
 	async function idsWithScore(Table, value) {
@@ -366,28 +364,30 @@ describe('re-declaring a table reports and rebuilds only a real computed change 
 		assert.strictEqual(Restarted.dbisDB.getSync(key).checkpointAlgorithm, RESOLVED_CHECKPOINT_ALGORITHM);
 	});
 
-	it('does not rebuild a completed index stamped resolved by a build before harper#2099', async () => {
-		const Computed = declare('ComputedUnguardedStamp', { computed: true });
-		Computed.setComputedAttribute('score', (record) => 'u-' + record.name);
-		await populate(Computed);
-		await Computed.indexingOperation;
-		await catalogFlushed(Computed);
-		const key = 'ComputedUnguardedStamp/score';
-		const written = Computed.dbisDB.put(key, {
-			...Computed.dbisDB.getSync(key),
-			checkpointAlgorithm: UNGUARDED_RESOLVED_CHECKPOINT_ALGORITHM,
-		});
-		if (written?.then) await written;
+	for (const stamp of EARLIER_RESOLVED_CHECKPOINT_ALGORITHMS)
+		it(`does not rebuild a completed index stamped resolved (${stamp}) by an earlier build`, async () => {
+			const name = 'ComputedEarlierStamp' + stamp;
+			const Computed = declare(name, { computed: true });
+			Computed.setComputedAttribute('score', (record) => 'u-' + record.name);
+			await populate(Computed);
+			await Computed.indexingOperation;
+			await catalogFlushed(Computed);
+			const key = name + '/score';
+			const written = Computed.dbisDB.put(key, {
+				...Computed.dbisDB.getSync(key),
+				checkpointAlgorithm: stamp,
+			});
+			if (written?.then) await written;
 
-		delete Computed.userResolvers.score;
-		const Restarted = declare('ComputedUnguardedStamp', { computed: true });
-		const declared = Restarted.indexingOperation;
-		Restarted.setComputedAttribute('score', (record) => 'u-' + record.name);
-		assert.strictEqual(Restarted.indexingOperation, declared, 'an index a resolver already covered was rebuilt');
-		await catalogFlushed(Restarted);
-		await assertScores(Restarted, (name) => 'u-' + name);
-		assert.strictEqual(Restarted.dbisDB.getSync(key).checkpointAlgorithm, UNGUARDED_RESOLVED_CHECKPOINT_ALGORITHM);
-	});
+			delete Computed.userResolvers.score;
+			const Restarted = declare(name, { computed: true });
+			const declared = Restarted.indexingOperation;
+			Restarted.setComputedAttribute('score', (record) => 'u-' + record.name);
+			assert.strictEqual(Restarted.indexingOperation, declared, 'an index a resolver already covered was rebuilt');
+			await catalogFlushed(Restarted);
+			await assertScores(Restarted, (name) => 'u-' + name);
+			assert.strictEqual(Restarted.dbisDB.getSync(key).checkpointAlgorithm, stamp);
+		});
 
 	it("keeps an application resolver that is also another table's function `from`", async () => {
 		const shared = (record) => 's-' + record.name;

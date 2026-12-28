@@ -18,7 +18,8 @@ What must hold:
 
 - **No answer is never an answer.** A thread that exits counts once main has seen it end, because a sibling's port closes while the exiting thread's native commits may still run (`broadcastToEveryThread`). A thread that is still silent at the handoff's deadline fails the build; the store is never cleared without its answer.
 - **A conflict retry is never re-staged**, because its native transaction can hold a durable log entry. So `settleCommitsStagedBefore` waits for the whole retry chain, and every backoff is tracked, logged or not. A first submission staged before the change is re-staged through the current handles.
-- **Each clear has a build id of its own**, a restart of the scan included, since threads admit writes by that id.
+- **Each clear has a build id of its own**, a restart of the scan included, since threads admit writes by that id. A build that resumes from a checkpoint clears nothing, so its new id must not make a retried write skip the index (`adoptIndexDescriptor`).
+- **Completion is a strict round too.** It is what lifts the fence on a native index, which has no second round.
 - **Only its runner resets a native index.** The builder removes the durable cursor, and flushes that, before the row stops saying that a build is running, so a crash leaves either the claim or a missing cursor, and both rebuild.
 - **The build inserts each custom-index row in its own optimistic transaction**, and reads the row again when it is refused. A blind write would replace the entry point or a neighbour list that a writer had just committed, and cut rows off from search.
 
