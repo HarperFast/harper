@@ -23,9 +23,11 @@ async function holdFirstCall(id) {
 	}
 }
 const origin = {
-	async get(id) {
+	async get(id, context) {
 		await holdFirstCall(id);
-		const response = await fetch(`http://127.0.0.1:${process.env.ORIGIN_FAILURE_PORT}/item/${encodeURIComponent(id)}`);
+		const response = await fetch(`http://127.0.0.1:${process.env.ORIGIN_FAILURE_PORT}/item/${encodeURIComponent(id)}`, {
+			headers: { 'x-origin-user': context.requestContext.headers.get('x-origin-user') ?? '' },
+		});
 		if (!response.ok) {
 			const body = await response.text();
 			const error = Object.assign(new Error(`The origin answered ${response.status}: ${body}`), {

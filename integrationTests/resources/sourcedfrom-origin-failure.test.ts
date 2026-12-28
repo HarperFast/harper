@@ -1,6 +1,7 @@
 // one worker thread, since requests on different threads share no fill
 import { suite, test, before, after } from 'node:test';
 import { deepStrictEqual, ok, strictEqual } from 'node:assert';
+import { setTimeout as delay } from 'node:timers/promises';
 import { resolve } from 'node:path';
 import * as http from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -14,6 +15,8 @@ const TIMEOUT_SECONDS = 2;
 
 suite('sourcedFrom origin failures over REST', (ctx: ContextWithHarper) => {
 	const originRequests = new Map<string, number>();
+	let releaseVisitor: () => void;
+	const visitorHeld = new Promise<void>((release) => (releaseVisitor = release));
 	let origin: http.Server;
 	let restURL: string;
 	let headers: Record<string, string>;
@@ -23,7 +26,9 @@ suite('sourcedFrom origin failures over REST', (ctx: ContextWithHarper) => {
 			const id = decodeURIComponent(/^\/item\/(.+)$/.exec(req.url ?? '')?.[1] ?? '');
 			originRequests.set(id, (originRequests.get(id) ?? 0) + 1);
 			if (id.includes('hang')) return;
-			if (id.includes('fail')) res.writeHead(500, { 'content-type': 'text/plain' }).end('origin broke');
+			if (id === 'members-only' && req.headers['x-origin-user'] !== 'member')
+				visitorHeld.then(() => res.writeHead(403, { 'content-type': 'text/plain' }).end('members only'));
+			else if (id.includes('fail')) res.writeHead(500, { 'content-type': 'text/plain' }).end('origin broke');
 			else if (id.includes('not-allowed')) res.writeHead(405, { 'content-type': 'text/plain' }).end('not here');
 			else res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ id, name: 'from origin' }));
 		});
@@ -52,9 +57,12 @@ suite('sourcedFrom origin failures over REST', (ctx: ContextWithHarper) => {
 		}
 	});
 
-	const get = async (table: string, id: string) => {
+	const get = async (table: string, id: string, extraHeaders?: Record<string, string>) => {
 		const started = performance.now();
-		const response = await fetch(`${restURL}/${table}/${id}`, { headers, signal: AbortSignal.timeout(20_000) });
+		const response = await fetch(`${restURL}/${table}/${id}`, {
+			headers: { ...headers, ...extraHeaders },
+			signal: AbortSignal.timeout(20_000),
+		});
 		const body = await response.text();
 		const finished = performance.now();
 		return {
@@ -116,6 +124,20 @@ suite('sourcedFrom origin failures over REST', (ctx: ContextWithHarper) => {
 			ok(titleOf(body).endsWith(' for OriginCache to handle HTTP method GET'), titleOf(body));
 			strictEqual(allow, 'GET, PUT, TRACE, HEAD, OPTIONS');
 		}
+	});
+
+	test('a read whose credentials the origin accepts gets the record after waiting on a read the origin refused', async () => {
+		const visitor = get('OriginCache', 'members-only', { 'x-origin-user': 'visitor' });
+		while (originRequests.get('members-only') !== 1) await delay(5);
+		const member = get('OriginCache', 'members-only', { 'x-origin-user': 'member' });
+		await delay(200); // for the second read to wait on the first
+		strictEqual(originRequests.get('members-only'), 1, 'the second read waits');
+		releaseVisitor();
+		strictEqual((await visitor).status, 403);
+		const { status, body } = await member;
+		strictEqual(status, 200, body);
+		strictEqual(JSON.parse(body).name, 'from origin');
+		strictEqual(originRequests.get('members-only'), 2);
 	});
 
 	test('concurrent cold reads of a working origin make one origin call', async () => {
