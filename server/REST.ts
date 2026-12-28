@@ -79,6 +79,13 @@ function serializationTarget(method: string, target: RequestTarget | undefined, 
 	return (method === 'GET' || method === 'HEAD') && !(status >= 400) ? target : undefined;
 }
 
+function copyHeaders(headers) {
+	if (headers.constructor === Map) return new Map(headers);
+	if (headers[Symbol.iterator]) return mergeHeaders(new Headers(), headers);
+	// an instance hands out a plain object in a wrapper that hides its fields from enumeration
+	return new Headers(headers.toJSON?.() ?? headers);
+}
+
 /**
  * Finalize a Response (or a response-like envelope carrying a `headers` field) into the response object
  * handed to the HTTP layer: merge in the accumulated headers, serialize a body from `data` or the object
@@ -119,11 +126,15 @@ function finalizeResponse(
 	}
 	// a Map or Headers is merged into in place, so the one a row, a table instance (never copied) or a frozen object
 	// still holds is replaced first; defined, as an attribute's accessor can refuse the assignment
-	if (keepsHeaders && typeof responseData.headers?.set === 'function' && responseData.headers[Symbol.iterator])
-		Reflect.defineProperty(responseData, 'headers', {
-			value: mergeHeaders(new Headers(), responseData.headers),
-			writable: true,
-		});
+	if (keepsHeaders) {
+		const held = responseData.headers;
+		if (typeof held?.set === 'function')
+			Reflect.defineProperty(responseData, 'headers', {
+				value: copyHeaders(held),
+				writable: true,
+				configurable: true,
+			});
+	}
 	// merge headers from response
 	const responseHeaders = mergeHeaders(responseData.headers, headers);
 	if (responseData.headers !== responseHeaders)

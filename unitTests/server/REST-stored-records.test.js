@@ -210,6 +210,27 @@ describe('REST serves stored records as data', () => {
 		}
 	});
 
+	it('returns a stored object that code reads from the instance', async () => {
+		const meta = { headers: { 'x-stored': 'yes' }, status: 418, constructor: 'text' };
+		await Records.put({ id: 'own', meta });
+		const send = serve({
+			Own: class extends Records {
+				get() {
+					return this.meta;
+				}
+			},
+		});
+		for (const [id, expected] of [
+			['nested', { headers: { 'x-stored': 'yes' }, status: 418, body: 'raw' }],
+			['own', meta],
+		]) {
+			const response = await send('GET', `/Own/${id}`);
+			assert.strictEqual(response.status, 200, id);
+			assert.strictEqual(response.headers.get('x-stored') ?? null, null, id);
+			assert.deepStrictEqual(await jsonOf(response), expected, id);
+		}
+	});
+
 	it('serves a select that resolves asynchronously', async () => {
 		const Computed = makeTable('Computed', [{ name: 'headers', computed: true }]);
 		Computed.setComputedAttribute('headers', async () => ({ 'x-stored': 'yes' }));
@@ -674,6 +695,8 @@ describe('REST reads of tables with a source', () => {
 			const { value } = await Cache.primaryStore.getEntry('one');
 			assert.deepStrictEqual([...value.headers], [['x-source', 'yes']], url);
 		}
+		const replayed = decode(await bytesOf(await request('GET', '/Cache/one', { accept: 'application/cbor' })));
+		assert.ok(replayed.headers instanceof Map);
 		for (const url of ['/Getter/one', '/Computed/one']) {
 			const response = await request('GET', url);
 			assert.strictEqual(response.status, 200, url);
@@ -681,7 +704,7 @@ describe('REST reads of tables with a source', () => {
 			assert.ok(response.headers.get('Vary'), url);
 			assert.deepStrictEqual([...built], [['x-built', 'yes']], url);
 			const cbor = decode(await bytesOf(await request('GET', url, { accept: 'application/cbor' })));
-			assert.ok(!cbor.headers.has('Vary'), url);
+			assert.ok(cbor.headers instanceof Map && !cbor.headers.has('Vary'), url);
 		}
 	});
 
@@ -731,6 +754,7 @@ describe('REST reads of tables with a source', () => {
 			for (const read of ['filled', 'cached']) {
 				const response = await request('GET', `/${name}/${name}`);
 				assert.strictEqual(response.status, 203, `${name} ${read}`);
+				assert.strictEqual(response.headers.get('x-source'), 'yes', `${name} ${read}`);
 				assert.deepStrictEqual(await jsonOf(response), { from: 'source' }, `${name} ${read}`);
 				await committed(Base, name);
 			}

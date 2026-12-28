@@ -2,7 +2,7 @@ import { ClientError } from '../utility/errors/hdbError.ts';
 import * as crdtOperations from './crdt.ts';
 import { Blob } from './blob.ts';
 import * as harperLogger from '../utility/logging/harper_logger.ts';
-import { STORED_DATA } from './storedData.ts';
+import { STORED_DATA, isPlainObject } from './storedData.ts';
 import { isDeepStrictEqual } from 'node:util';
 
 export const ASSERT_TRACKED_WRITABLE = Symbol('assert-tracked-writable');
@@ -392,7 +392,7 @@ function readCopy(owner: any, name: string, sourceValue: any) {
 function trackObject(sourceObject: any, typeDef?: any, writableOwner?: any) {
 	// lazily instantiate in case of recursive structures
 	let TrackedObject;
-	switch (sourceObject.constructor) {
+	switch (isPlainObject(sourceObject) ? Object : sourceObject.constructor) {
 		case Object:
 			if (typeDef) {
 				TrackedObject = typeDef.TrackedObject;
