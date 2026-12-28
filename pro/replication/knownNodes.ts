@@ -503,9 +503,8 @@ function notifyNodeListener(
 
 let publishedRows = new Map<string, any>();
 
-/** The peers with a row: `server.nodes`, or a scan while the main thread has yet to publish it at startup. */
 export function peersWithRows(): any[] {
-	// a job thread runs no other node watcher
+	// a job thread runs no other node watcher; the main thread starts its own after it first asks
 	if (server.nodes === UNPUBLISHED_NODES && !isMainThread) trackConfirmations();
 	if (server.nodes !== UNPUBLISHED_NODES) return server.nodes;
 	const thisNodeName = getThisNodeName();
@@ -1292,8 +1291,10 @@ replicationConfirmation(
 // callback and hang. Keep one watcher per node and replace it on each node update so the
 // callback closes over the latest nodeRecord rather than a stale one.
 const confirmationWatchersByNode = new Map<string, { remove: () => void }>();
+let confirmationsTracked = false;
 function trackConfirmations() {
-	if (commitsAwaitingReplication) return;
+	if (confirmationsTracked) return;
+	commitsAwaitingReplication ??= new Map();
 	subscribeToNodeUpdates((nodeRecord, nodeId) => {
 		// keyed 'replication-confirmation' so it runs concurrently with the subscription-manager
 		// watcher and supersedes only a prior confirmation watcher on re-invocation (harper-pro#460).
@@ -1313,7 +1314,7 @@ function trackConfirmations() {
 		watchConfirmationsFrom(nodeNameAtUpdate);
 	}, 'replication-confirmation');
 	// last, so a first scan that throws is tried again
-	commitsAwaitingReplication = new Map();
+	confirmationsTracked = true;
 }
 
 function watchConfirmationsFrom(nodeName: string) {
@@ -1428,11 +1429,13 @@ export function getExcludedTablesForRouteEntries(
  * direction. A string entry names the peer directly; an object entry matches by `target`/`source`
  * (absent = any) and `database` (absent = any). Mirrors getExcludedTablesForRouteEntries' matching
  * so authorization and table-exclusion agree on what an entry covers. harper-pro#498.
+ * `mustName` leaves out the entries that cover any peer.
  */
 export function routeEntriesIncludePeer(
 	entries: (RouteEntry | string)[] | undefined,
 	peerName: string,
-	databaseName: string
+	databaseName: string,
+	mustName = false
 ): boolean {
 	if (!Array.isArray(entries)) return false;
 	for (const entry of entries) {
@@ -1442,7 +1445,8 @@ export function routeEntriesIncludePeer(
 			continue;
 		}
 		const entryPeer = entry.target ?? entry.source;
-		if ((!entryPeer || entryPeer === peerName) && (!entry.database || entry.database === databaseName)) return true;
+		if ((entryPeer ? entryPeer === peerName : !mustName) && (!entry.database || entry.database === databaseName))
+			return true;
 	}
 	return false;
 }

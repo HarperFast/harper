@@ -143,7 +143,10 @@ function isSuperUser(request: any): boolean {
 
 function authorize(request: any, operation: string): void {
 	if (!isSuperUser(request) && !principalNodeName(request))
-		throw new ClientError(`${operation} is accepted from cluster nodes and super users only`, 403);
+		throw new ClientError(
+			`${operation} is accepted from cluster nodes and super users only; to remove a node that does not know this caller, run remove_node on that node`,
+			403
+		);
 }
 
 /** Every native root of each database other than `system`: a database can keep tables in more than one. */
@@ -519,7 +522,7 @@ export async function liftFenceForOwnRecovery(): Promise<void> {
  * operation envelope owns its top-level keys (`requestId`, `error`, `statusCode`, `results`) and a database can bear any of them.
  */
 export async function getReceivedOriginFloors(request: any): Promise<{ databases: Record<string, ReceivedFloor> }> {
-	// it only reads, so a peer known here only by its route may ask; the fence stays with nodes that have a row
+	// unlike the fence, it changes nothing about membership, so a peer known here only by its route may ask
 	if (!routeOnlyPeer(request?.hdb_user?.name)) authorize(request, RECEIPT_OPERATION);
 	const { origin } = request;
 	if (typeof origin !== 'string' || !origin) throw new ClientError('origin is required', 400);

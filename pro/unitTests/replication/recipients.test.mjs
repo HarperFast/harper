@@ -282,6 +282,18 @@ describe('getReplicationRecipients', () => {
 		assert.deepStrictEqual(recipients(route({ database }), database), ['recipient-partial']);
 		assert.deepStrictEqual(recipients(route({ database, excludeTables: ['Raw'] }), database), []);
 		assert.deepStrictEqual(getDrainPeers(database), { peers: ['recipient-partial'], notReceiving: [] });
+		assert.deepStrictEqual(getRecoveryPeers(database), []);
+		configure({
+			databases: '*',
+			routes: [
+				{
+					hostname: 'recipient-partial',
+					replicates: { sendsTo: [{ database, excludeTables: ['Raw'] }], receivesFrom: [{ database }] },
+				},
+			],
+			nodes: [],
+		});
+		assert.deepStrictEqual(getRecoveryPeers(database), ['recipient-partial']);
 	});
 
 	it("lets a removal ask a peer that this node's own row does not name", () => {
