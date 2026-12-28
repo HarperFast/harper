@@ -7528,8 +7528,7 @@ export function makeTable(options): TableResourceClass {
 				// requires running an embedder before the per-write `commit(...)`
 				// closure. `when()` passes through synchronous returns.
 				const staged = this._writeUpdate(id, record, true);
-				// the write stamps times on its own record, a copy when this one held tracked objects
-				const write = this.#savingOperation;
+				const write = this.#savingOperation; // holds a copy when the record held tracked objects
 				return when(staged, () => write?.pendingChanges ?? record);
 			}) as any;
 		}
@@ -7650,9 +7649,8 @@ export function makeTable(options): TableResourceClass {
 			// validation is picked up
 			const usesInstanceChanges = recordUpdate === undefined || recordUpdate === this.#changes;
 			const tracksInstance = !fullUpdate && usesInstanceChanges;
-			// a full update of the instance can be given tracked objects until validate runs, so it is made plain there
+			// an instance can be given tracked objects until validate runs, so its full update is made plain there
 			let instanceUpdate, plainUpdate;
-			// a replicated or replayed one was decoded, so it holds none
 			if (!usesInstanceChanges && !transaction.isReplay && !isReplicationApply(transaction))
 				recordUpdate = plainPayload(recordUpdate);
 			let instanceChanges = tracksInstance ? recordUpdate : undefined;

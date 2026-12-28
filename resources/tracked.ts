@@ -734,7 +734,7 @@ export function plainRoot(payload) {
 	return payload?.[TRACKED_STATE] ? plainData(payload) : payload;
 }
 const hasOwnProperty = Object.prototype.hasOwnProperty;
-// a data member named getRecord (JSON can carry one, but not a function) does not make a value a tracked wrapper
+// a data member named getRecord (JSON can carry one) does not make a value a tracked wrapper
 function isTracked(value) {
 	return value?.[TRACKED_STATE] !== undefined || typeof value?.getRecord === 'function';
 }
