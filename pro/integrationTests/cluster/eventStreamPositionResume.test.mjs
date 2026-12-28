@@ -332,7 +332,8 @@ suite('Event stream position resume across nodes (harper#4676)', { timeout: 900_
 		);
 		const reloadedAt = await copyEnded(ctx.nodeC);
 		// A takes a copy back from C as well, which ends A's open position streams: retry until a stream outlives it
-		let issued, lastError;
+		let issued;
+		const failures = [];
 		for (let attempt = 0; !issued && attempt < 6; attempt++) {
 			const later = await connect(ctx.nodeA);
 			const [first, second] = [`g3-${attempt}`, `g4-${attempt}`];
@@ -346,13 +347,13 @@ suite('Event stream position resume across nodes (harper#4676)', { timeout: 900_
 				ok(PORTABLE_ID.test(await later.idOf(second)), `an id for ${second}`);
 				issued = { id, first, second };
 			} catch (error) {
-				lastError = error;
+				failures.push(error.message);
 				await delay(2_000);
 			} finally {
 				later.close();
 			}
 		}
-		ok(issued, `a stream on A issued two ids after the copies; last failure: ${lastError?.message}`);
+		ok(issued, `a stream on A issued two ids after the copies; attempts failed with: ${failures.join('; ')}`);
 		const { id: after, first, second } = issued;
 		await until((signal) => holds(ctx.nodeC, second, signal), `${second} on C`);
 		async function expectFenced(when) {
