@@ -3807,6 +3807,19 @@ export function collectRetainedFileIds(record: any): Set<string> | undefined {
 }
 
 const copyingUnpacker = new Packr({ copyBuffers: true, mapsAsObjects: true });
+const requestBlobUnpacker = new Packr({ copyBuffers: true, mapsAsObjects: true, structuredClone: false });
+let blobUnpacker = copyingUnpacker;
+
+/** Decode a request: a blob in it is refused shared references, as the rest of the message is by its own unpacker. */
+export function decodeRequestBlobs<T>(decode: () => T): T {
+	blobUnpacker = requestBlobUnpacker;
+	try {
+		return decode();
+	} finally {
+		blobUnpacker = copyingUnpacker;
+	}
+}
+
 // Extension 11's `pack()` runs inside an outer Packr.pack() call — including msgpackr's
 // module-level `pack()` singleton used by the public `application/x-msgpack` serializer.
 // Calling that singleton here would re-enter `defaultPackr.pack()` and reset its closure
@@ -3817,7 +3830,7 @@ addExtension({
 	Class: Blob,
 	type: 11,
 	unpack: function (buffer) {
-		const blobInfo = copyingUnpacker.unpack(buffer);
+		const blobInfo = blobUnpacker.unpack(buffer);
 		const blob = new FileBackedBlob();
 		// Bun's inherited name setter would hide this stored property from the next encoding.
 		if (blobNameHasSetter && blobInfo[0] && Object.hasOwn(blobInfo[0], 'name'))
@@ -3840,7 +3853,7 @@ addExtension({
 				throw new Error('No store specified, cannot load blob from storage');
 			}
 		} else {
-			// contentBuffer is a *copy* (copyingUnpacker uses copyBuffers), so it stays valid for the
+			// contentBuffer is a *copy* (blobUnpacker uses copyBuffers), so it stays valid for the
 			// lifetime of the blob. Do not retain the raw ext-body `buffer` here: it is a view into the
 			// store's read buffer, which is recycled by later reads. Keeping it and re-emitting it on
 			// re-encode (e.g. a read-modify-write / REST PATCH) serialized whatever foreign bytes had

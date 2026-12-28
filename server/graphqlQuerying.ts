@@ -563,7 +563,12 @@ async function graphqlQueryingHandler(request: Request) {
 			const requestBodyDeserialize = getDeserializer(request.headers.get('content-type'), true);
 			// Read the body through request.body (as REST.ts does): it is a Readable-compatible
 			// body stream on every adapter, whereas _nodeRequest is null on the Bun/uWS adapters.
-			const requestParams = await requestBodyDeserialize(request.body as any);
+			let requestParams;
+			try {
+				requestParams = await requestBodyDeserialize(request.body as any);
+			} catch (error) {
+				throw error?.statusCode ? new HTTPError(error.message, error.statusCode) : error;
+			}
 			assertRequestParams(requestParams);
 			return resolver(requestParams, request);
 		}

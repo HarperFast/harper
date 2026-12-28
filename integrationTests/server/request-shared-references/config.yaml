@@ -1,0 +1,7 @@
+graphqlSchema:
+  files: 'schema.graphql'
+jsResource:
+  files: 'resources.js'
+rest: true
+mqtt: true
+graphql: true
