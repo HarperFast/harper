@@ -864,6 +864,15 @@ suite(
 					`the position passes the key the peer uses next: ${JSON.stringify(record)}`
 				);
 				await end(first.mqttClient);
+				// only the closing save keeps the receipts at or below the position, and it can follow the client's close
+				ok(
+					await waitFor(async () => {
+						record = await storedSession(clientId);
+						const { received = [], receivedRuns = [] } = record.subscriptions[0];
+						return received.length + receivedRuns.length >= 2;
+					}),
+					`the closing save keeps both receipts: ${JSON.stringify(record)}`
+				);
 				const response = await fetch(`${ctx.harper.httpURL}/MovedSession/`, {
 					method: 'POST',
 					headers: { ...client.headers, 'Content-Type': 'application/json' },
