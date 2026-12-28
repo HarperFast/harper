@@ -14717,7 +14717,8 @@ export function makeTable(options): TableResourceClass {
 			}
 			// The build that clears this store reads the record afterwards, or the commit re-stages it.
 			if (index.awaitingClear || index.changedAt > options?.transaction?.indexEpoch) {
-				index.customIndex?.validateWrite?.(id, value, existingValue);
+				// a retry was validated when it was first staged, and its log entry may be durable
+				if (!options?.transaction?.isRetry) index.customIndex?.validateWrite?.(id, value, existingValue);
 				continue;
 			}
 			if (index.customIndex) {

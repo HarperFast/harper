@@ -1,16 +1,25 @@
 require('../testUtils');
 const assert = require('node:assert');
 const { existsSync } = require('node:fs');
+const { dirname } = require('node:path');
 const { setupTestDBPath } = require('../testUtils');
 const { waitFor } = require('../waitFor.js');
-const { resetDatabases, setIndexHandoffTimeout, table } = require('#src/resources/databases');
+const {
+	adoptIndexBuilds,
+	databases,
+	resetDatabases,
+	setIndexHandoffTimeout,
+	table,
+} = require('#src/resources/databases');
+const env = require('#src/utility/environment/environmentManager');
+const { CONFIG_PARAMS } = require('#src/utility/hdbTerms');
 const {
 	getTransactionQueueDepths,
 	settleCommitsStagedBefore,
 	trackOutstandingCommit,
 } = require('#src/resources/DatabaseTransaction');
 const { transaction } = require('#src/resources/transaction');
-const { setMainIsWorker } = require('#src/server/threads/manageThreads');
+const manageThreads = require('#src/server/threads/manageThreads');
 
 const {
 	DATABASE,
@@ -37,7 +46,7 @@ describe('an index build that starts from nothing', function () {
 
 	before(() => {
 		setupTestDBPath();
-		setMainIsWorker(true);
+		manageThreads.setMainIsWorker(true);
 	});
 
 	describe('a thread that only reloads the catalog', () => {
@@ -102,6 +111,63 @@ describe('an index build that starts from nothing', function () {
 			}
 			assert.notStrictEqual(Table.indices.vec.getSync('conflicted'), undefined);
 		});
+
+		it('keeps a logged write that is retried under options that refuse its vector', async () => {
+			const Table = await populate('ReloadRefused', COSINE, 5);
+			const conflicts = conflictCommits(Table, 'conflicted', 17);
+			const vec = [1e300, 0, 0, 0];
+			let Reloaded;
+			try {
+				const write = Table.put({ id: 'conflicted', vec });
+				await waitFor(() => conflicts.count() === 17, 20000, 1);
+				Reloaded = reloadAsDeclaredElsewhere(Table, NATIVE);
+				await write;
+			} finally {
+				conflicts.restore();
+			}
+			assert.deepStrictEqual((await Reloaded.get('conflicted')).vec, vec);
+			await assert.rejects(async () => Reloaded.put({ id: 'new', vec }), { statusCode: 400 });
+		});
+
+		for (const known of [true, false]) {
+			it(`waits for a commit made under another name of the database, ${known ? 'also' : 'only'} loaded here`, async () => {
+				const name = `ReloadAlias${known}`;
+				const alias = 'index_handoff_alias';
+				const Table = await populate(name, COSINE, 5);
+				const configured = env.get(CONFIG_PARAMS.DATABASES);
+				env.setProperty(CONFIG_PARAMS.DATABASES, { [alias]: { path: dirname(Table.primaryStore.rootStore.path) } });
+				let conflicts;
+				try {
+					const Alias = resetDatabases()[alias][name];
+					assert.strictEqual(Alias.primaryStore.rootStore, Table.primaryStore.rootStore);
+					const key = `${name}/vec`;
+					const build = {
+						indexingPID: process.pid,
+						indexingIncarnation: manageThreads.processIncarnation,
+						indexingBuildId: '0123456789abcdef',
+					};
+					const indexed = { type: 'HNSW', ...EUCLIDEAN };
+					Table.dbisDB.putSync(key, { ...Table.dbisDB.getSync(key), indexed, ...build });
+					// this thread's own declaration replaces the handle of one name only
+					if (known) declare(name, EUCLIDEAN);
+					assert.strictEqual(databases[DATABASE][name].indices.vec.buildId === build.indexingBuildId, known);
+					assert.notStrictEqual(Alias.indices.vec.buildId, build.indexingBuildId);
+					conflicts = conflictCommits(Alias, 'conflicted', 17);
+					let written = false;
+					const write = Alias.put({ id: 'conflicted', vec: vectorOf(900) }).then(() => (written = true));
+					await waitFor(() => conflicts.count() === 17, 20000, 1);
+					assert.strictEqual(written, false);
+					const schema = known ? DATABASE : 'index_handoff_elsewhere';
+					const rootPath = Table.primaryStore.rootStore.path;
+					await adoptIndexBuilds({ schema, table: name, rootPath, indexBuilds: { vec: build.indexingBuildId } });
+					assert.strictEqual(written, true);
+					await write;
+				} finally {
+					conflicts?.restore();
+					env.setProperty(CONFIG_PARAMS.DATABASES, configured);
+				}
+			});
+		}
 
 		it('leaves the contents another thread is about to clear alone', async () => {
 			const Table = await populate('ReloadWrites', COSINE);

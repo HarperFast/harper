@@ -234,6 +234,36 @@ describe('an index build that starts from nothing, with other threads holding th
 		}
 	});
 
+	it('tells the other threads about the index it finished when it cannot record the next one', async () => {
+		const worker = await start();
+		const declareTagged = (options, tag) =>
+			table({
+				table: 'PartlyFinished',
+				database: DATABASE,
+				attributes: [
+					{ name: 'id', isPrimaryKey: true },
+					{ name: 'vec', type: 'Array', indexed: { type: 'HNSW', ...options } },
+					{ name: 'tag', type: 'String', ...tag },
+				],
+			});
+		const Table = declareTagged(COSINE);
+		for (let i = 0; i < ROWS; i++) await Table.put({ id: rowId(i), tag: 'kept', vec: vectorOf(i) });
+		await worker.call('open', { table: 'PartlyFinished' });
+		const { dbisDB } = Table;
+		const { putSync } = dbisDB;
+		dbisDB.putSync = function (key, row, ...rest) {
+			if (key !== 'PartlyFinished/tag' || row.indexingPID) return putSync.call(this, key, row, ...rest);
+			delete dbisDB.putSync;
+			throw new Error('row write failed for the test');
+		};
+		const Changed = declareTagged(EUCLIDEAN, { indexed: true });
+		await Changed.indexingOperation;
+		assert.strictEqual(Changed.dbisDB, dbisDB);
+		assert.strictEqual(dbisDB.getSync('PartlyFinished/tag').indexingFailed, true);
+		assert.strictEqual(dbisDB.getSync('PartlyFinished/vec').indexingPID, undefined);
+		assert.strictEqual((await worker.call('searchOpened', { table: 'PartlyFinished', seed: 3 })).length, ROWS);
+	});
+
 	it('counts a thread that never answers only once it has ended, whichever thread asks', async () => {
 		const silent = await start();
 		const asking = await start();
