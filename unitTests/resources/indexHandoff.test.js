@@ -112,41 +112,28 @@ describe('an index build that starts from nothing', function () {
 			assert.notStrictEqual(Table.indices.vec.getSync('conflicted'), undefined);
 		});
 
-		it('keeps a logged write that is retried under options that refuse its vector', async () => {
-			const Table = await populate('ReloadRefused', COSINE, 5);
-			const conflicts = conflictCommits(Table, 'conflicted', 17);
-			const vec = [1e300, 0, 0, 0];
-			let Reloaded;
-			try {
-				const write = Table.put({ id: 'conflicted', vec });
-				await waitFor(() => conflicts.count() === 17, 20000, 1);
-				Reloaded = reloadAsDeclaredElsewhere(Table, NATIVE);
-				await write;
-			} finally {
-				conflicts.restore();
+		it('refuses a write that is retried under options that cannot index its vector, and leaves no trace of it', async () => {
+			for (const [phase, build] of Object.entries({ held: undefined, ready: {} })) {
+				const Table = await populate(`ReloadRefused${phase}`, COSINE, 5);
+				const conflicts = conflictCommits(Table, 'conflicted', 24);
+				let Reloaded;
+				try {
+					const refused = assert.rejects(async () => Table.put({ id: 'conflicted', vec: [1e300, 0, 0, 0] }), {
+						statusCode: 400,
+					});
+					await waitFor(() => conflicts.count() === 17, 20000, 1);
+					Reloaded = reloadAsDeclaredElsewhere(Table, NATIVE, build);
+					assert.strictEqual(Reloaded.indices.vec.awaitingClear, phase === 'held');
+					await refused;
+				} finally {
+					conflicts.restore();
+				}
+				assert.equal(await Reloaded.get('conflicted'), null);
+				const logged = [];
+				for await (const { id } of Reloaded.getHistory()) logged.push(id);
+				assert.strictEqual(logged.includes(rowId(4)), true);
+				assert.strictEqual(logged.includes('conflicted'), false);
 			}
-			assert.deepStrictEqual((await Reloaded.get('conflicted')).vec, vec);
-			await assert.rejects(async () => Reloaded.put({ id: 'new', vec }), { statusCode: 400 });
-		});
-
-		it('keeps such a write when it is still retried after the build has finished', async () => {
-			const Table = await populate('ReloadRefusedLate', COSINE, 5);
-			const conflicts = conflictCommits(Table, 'conflicted', 24);
-			const vec = [1e300, 0, 0, 0];
-			let Reloaded;
-			let retriedSince;
-			try {
-				const write = Table.put({ id: 'conflicted', vec });
-				await waitFor(() => conflicts.count() === 17, 20000, 1);
-				Reloaded = reloadAsDeclaredElsewhere(Table, NATIVE, {});
-				assert.strictEqual(Reloaded.indices.vec.awaitingClear, false);
-				await write;
-				retriedSince = conflicts.count() - 17;
-			} finally {
-				conflicts.restore();
-			}
-			assert.strictEqual(retriedSince, 7);
-			assert.deepStrictEqual((await Reloaded.get('conflicted')).vec, vec);
 		});
 
 		for (const known of [true, false]) {
