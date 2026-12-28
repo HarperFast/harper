@@ -12419,7 +12419,6 @@ export function makeTable(options): TableResourceClass {
 		}
 		_writePublish(id: Id, message, options?: any): void | Promise<void> {
 			const transaction = txnForContext(this.getContext());
-			if (!transaction.isReplay && !isReplicationApply(transaction)) message = plainPayload(message);
 			id ??= null;
 			if (id !== null) checkValidId(id); // note that we allow the null id for publishing so that you can publish to the root topic
 			const context = this.getContext();
@@ -12434,6 +12433,7 @@ export function makeTable(options): TableResourceClass {
 					: undefined;
 			if (rowWriteCheck && !keyed) throw new AccessViolation((context as any)?.user);
 			if (rowWriteCheck) refuseScopedSourceWrite(this.constructor, context);
+			if (!transaction.isReplay && !isReplicationApply(transaction)) message = plainPayload(message);
 			const write: any = {
 				key: id,
 				store: primaryStore,
@@ -12778,10 +12778,12 @@ export function makeTable(options): TableResourceClass {
 							);
 						} else {
 							const properties = attribute.properties;
+							let fields;
 							for (let i = 0, l = properties.length; i < l; i++) {
 								const attribute = properties[i];
 								if (attribute.relationship || attribute.computed) {
-									if (Object.hasOwn(assignedFields(value), attribute.name)) {
+									fields ??= assignedFields(value); // a tracked object also holds what is stored
+									if (Object.hasOwn(fields, attribute.name)) {
 										addError(
 											`${name}.${attribute.name}`,
 											'computed',

@@ -402,7 +402,6 @@ function readCopy(owner: any, name: string, sourceValue: any) {
 	copies.set(name, { source: sourceValue, copy });
 	return copy;
 }
-/** A Date or Bytes value can be edited in place, so a copy of one; any other value as it is */
 function detached(value) {
 	if (value instanceof Date) return new Date(value.getTime());
 	if (value instanceof Uint8Array) return Uint8Array.prototype.slice.call(value);
@@ -534,7 +533,7 @@ export class GenericTrackedObject<T extends object = any> {
 			if (typeof name === 'symbol') return Reflect.getOwnPropertyDescriptor(target, name);
 			if (!target.#holds(name)) return undefined;
 			let value = GenericTrackedObject.#proxyHandler.get(target, name, target.#proxy);
-			// a read copies what is stored, but hands out an assigned Date or Bytes itself
+			// an assigned Date or Bytes must not be editable through its descriptor
 			if (target.#changes?.[name] === value) value = detached(value);
 			return { value, writable: true, enumerable: true, configurable: true };
 		},
@@ -619,8 +618,10 @@ export function collapseData(target) {
 		let value = changes[key];
 		if (value && typeof value === 'object') {
 			if (isOperation(value)) value = resolveOperation(value, copiedSource[key]);
-			// binary data stays as it is; copying its enumerable keys would make an object of its bytes
-			else if (!ArrayBuffer.isView(value)) value = collapseData(isTracked(value) ? value : plainData(value));
+			else if (isTracked(value)) value = collapseData(value);
+			else if (Array.isArray(value)) value = plainData(value).slice();
+			// copying the enumerable keys of binary data would make an object of its bytes
+			else if (!ArrayBuffer.isView(value)) value = collapseData(plainData(value));
 		}
 		copiedSource[key] = value;
 	}
@@ -706,7 +707,6 @@ function editableData(value) {
 	return copy;
 }
 export { plainData as plainPayload };
-/** The fields a nested value assigns: a tracked object also holds what is stored */
 export function assignedFields(value) {
 	const state = value[TRACKED_STATE];
 	return state ? (state.getChanges() ?? {}) : value;

@@ -396,11 +396,13 @@ describe('Nested objects of a tracked record behave like the plain objects they 
 			const record = await NestedTable.update('buffer', context);
 			record.anyMeta.bytes = Buffer.from([7, 8]);
 			record.anyMeta.when = new Date(WHEN);
+			record.anyMeta.list = vm.runInNewContext('[1, { a: 2 }]');
 			const descriptors = Object.getOwnPropertyDescriptors(record.anyMeta);
 			descriptors.bytes.value[0] = 0;
 			descriptors.when.value.setTime(0);
 		});
-		const { bytes, when } = (await NestedTable.get('buffer')).anyMeta;
+		const { bytes, when, list } = (await NestedTable.get('buffer')).anyMeta;
+		assert.deepStrictEqual(plain(list), [1, { a: 2 }]);
 		assert.strictEqual(when.getTime(), WHEN);
 		assert.ok(bytes instanceof Uint8Array);
 		assert.deepStrictEqual(Array.from(bytes), [7, 8]);
