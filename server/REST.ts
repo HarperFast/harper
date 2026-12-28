@@ -100,7 +100,7 @@ function finalizeResponse(
 	const keepsHeaders = frozen || storedRow || responseData[STORED_DATA] !== undefined;
 	if (frozen) {
 		// make a copy if it is a frozen record
-		responseData = Object.assign({}, responseData);
+		responseData = { ...responseData };
 	} else if (storedRow) {
 		// A table/cache record handed to us for the response is also the live object that the
 		// resolving read queued for its store commit (see getFromSource in Table.ts, which shares
