@@ -4,12 +4,14 @@ const { setTimeout: delay } = require('node:timers/promises');
 const { setupTestDBPath } = require('../testUtils');
 const { THREAD_TYPES } = require('#src/utility/hdbTerms');
 const { broadcastToEveryThread, onMessageByType, setMainIsWorker } = require('#src/server/threads/manageThreads');
+const { waitFor } = require('../waitFor');
 const { MESSAGE_TYPE, startHandoffWorker } = require('./indexHandoffWorkers.js');
 const {
 	COSINE,
 	EUCLIDEAN,
 	NATIVE,
 	ROWS,
+	rowId,
 	vectorOf,
 	declare,
 	search,
@@ -54,6 +56,7 @@ describe('an index build that starts from nothing, with other threads holding th
 			for (let round = 0; round < ROUNDS; round++) {
 				const name = `Writers${Object.keys(CHANGES).indexOf(change)}x${round}`;
 				await populate(name, from);
+				await Promise.all(workers.map((worker) => worker.call('open', { table: name })));
 				await Promise.all(
 					workers.map((worker, part) =>
 						worker.call('startWriting', { table: name, part, parts: workers.length, rows: ROWS })
@@ -63,6 +66,9 @@ describe('an index build that starts from nothing, with other threads holding th
 				await Changed.indexingOperation;
 				const finished = await Promise.all(workers.map((worker) => worker.call('stopWriting')));
 				for (const { writes } of finished) assert.ok(writes > 0);
+				await Promise.all(
+					workers.map((worker, part) => worker.call('putOpened', { table: name, id: rowId(part), seed: 9000 + part }))
+				);
 				await assertFindsEveryRow(Changed);
 				if (change === 'quantization')
 					for (const { value: node } of Changed.indices.vec.getRange({ start: 0, end: Infinity }))
@@ -128,16 +134,17 @@ describe('an index build that starts from nothing, with other threads holding th
 		});
 	}
 
-	it('tells a thread again that its rebuild has finished when its reload failed', async () => {
+	it('tells a thread that its rebuild has finished until its reload succeeds', async () => {
 		const worker = await start();
 		await populate('FailedFinish', COSINE);
 		await worker.call('open', { table: 'FailedFinish' });
-		await worker.call('failFinishedReload', { table: 'FailedFinish' });
+		await worker.call('failFinishedReloads', { table: 'FailedFinish', times: 4 });
 		const Changed = declare('FailedFinish', NATIVE);
 		await Changed.indexingOperation;
-		assert.strictEqual(worker.events.length, 1);
 		await assertFindsEveryRow(Changed);
-		assert.strictEqual((await worker.call('searchOpened', { table: 'FailedFinish', seed: 3 })).length, ROWS);
+		await waitFor(() => worker.events.length === 4);
+		const found = () => worker.call('searchOpened', { table: 'FailedFinish', seed: 3 });
+		await waitFor(async () => (await found().catch(() => [])).length === ROWS);
 	});
 
 	it('tells the other threads that a rebuild has finished when its own reload fails', async () => {
@@ -146,11 +153,15 @@ describe('an index build that starts from nothing, with other threads holding th
 		await worker.call('open', { table: 'OwnReloadFailed' });
 		const Changed = declare('OwnReloadFailed', NATIVE);
 		let failed = 0;
-		failFinishedReloads(Changed, 3, () => failed++);
-		await Changed.indexingOperation;
-		assert.strictEqual(failed, 3);
-		await assertFindsEveryRow(Changed);
-		assert.strictEqual((await worker.call('searchOpened', { table: 'OwnReloadFailed', seed: 3 })).length, ROWS);
+		const restore = failFinishedReloads(Changed, Infinity, () => failed++);
+		try {
+			await Changed.indexingOperation;
+			await assertFindsEveryRow(Changed);
+			assert.strictEqual((await worker.call('searchOpened', { table: 'OwnReloadFailed', seed: 3 })).length, ROWS);
+			assert.ok(failed > 0);
+		} finally {
+			restore();
+		}
 	});
 
 	it('counts a thread that never answers only once it has ended, whichever thread asks', async () => {

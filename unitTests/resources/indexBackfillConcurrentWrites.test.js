@@ -551,8 +551,7 @@ describe('an index build whose row another thread rewrites at a chosen point', f
 		assert.deepStrictEqual(rawIndexEntries(Mixed, 'a'), expectedIndexEntries(Mixed, 'a'));
 	});
 
-	// Starts building a JS graph over 20 rows and has the writer thread commit `write` during the first insert,
-	// once that has read the graph as empty: an insert draws its level after it finds no entry point.
+	// An insert draws its level once it has found no entry point, so `write` commits after that read.
 	async function buildGraphWhileWriting(name, write) {
 		const schemaOf = (indexed) =>
 			`type ${name} @table(database: "${DATABASE}") { id: ID @primaryKey v: [Float]${indexed ? ' @indexed(type: "HNSW", nativePlane: false)' : ''} }`;
