@@ -220,20 +220,20 @@ describe('an index build that starts from nothing', function () {
 			const { commit } = Transaction.prototype;
 			const { db } = Table.primaryStore.store;
 			let conflicts = 0;
-			let resolveBackingOff;
-			const backingOff = new Promise((resolve) => (resolveBackingOff = resolve));
 			// a real conflict, which leaves the handle on a new snapshot, reported as an uncoordinated handle reports it
 			Transaction.prototype.commit = async function (...args) {
 				if (this.store?.db !== db || conflicts === 17) return commit.apply(this, args);
 				Table.primaryStore.removeSync('conflicted');
 				await commit.apply(this, args);
-				if (++conflicts === 17) resolveBackingOff();
+				conflicts++;
 				throw Object.assign(new Error('conflict'), { code: 'ERR_BUSY' });
 			};
 			let Changed;
 			try {
-				const write = Table.put({ id: 'conflicted', vec: vectorOf(900) });
-				await backingOff;
+				let written = false;
+				const write = Table.put({ id: 'conflicted', vec: vectorOf(900) }).then(() => (written = true));
+				await waitFor(() => conflicts === 17, 20000, 1);
+				assert.strictEqual(written, false, 'the write is still backing off when the build starts');
 				Changed = declare('HeldBackoff', EUCLIDEAN, undefined, false);
 				await Changed.indexingOperation;
 				await write;
