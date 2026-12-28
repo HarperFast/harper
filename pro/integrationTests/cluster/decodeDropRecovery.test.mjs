@@ -28,7 +28,7 @@ import { ok, equal } from 'node:assert/strict';
 import { setTimeout as delay } from 'node:timers/promises';
 import { startHarper, teardownHarper, getNextAvailableLoopbackAddress, targz } from '@harperfast/integration-testing';
 import { join } from 'node:path';
-import { sendOperation, readLog, stopNodeProcess } from './clusterShared.mjs';
+import { sendOperation, readLog, restartNode, stopNodeProcess, pollHealth } from './clusterShared.mjs';
 
 process.env.HARPER_INTEGRATION_TEST_INSTALL_SCRIPT = join(
 	import.meta.dirname ?? new URL('.', import.meta.url).pathname,
@@ -115,10 +115,15 @@ suite('Decode-drop recovery (harper-pro#537/#545)', { skip: !STRESS, timeout: 30
 
 		const payload = await targz(FIXTURE_PATH);
 		await Promise.all([
-			sendOperation(ctx.nodeA, { operation: 'deploy_component', project: 'decode-drop', payload, restart: true }),
-			sendOperation(ctx.nodeB, { operation: 'deploy_component', project: 'decode-drop', payload, restart: true }),
+			sendOperation(ctx.nodeA, { operation: 'deploy_component', project: 'decode-drop', payload }),
+			sendOperation(ctx.nodeB, { operation: 'deploy_component', project: 'decode-drop', payload }),
 		]);
-		await delay(10_000);
+		// deploy_component restart:true answers before the old process exits; restart explicitly and
+		// wait for the pid change + health so the steps below can't race the outgoing process.
+		for (const node of [ctx.nodeA, ctx.nodeB]) {
+			await restartNode(node);
+			await pollHealth(node);
+		}
 
 		// Seed clean rows + poison rows on A, interleaved so a starved leg (poison stops progress)
 		// is distinguishable from a healthy skip (clean rows keep flowing past the poison).
@@ -132,7 +137,9 @@ suite('Decode-drop recovery (harper-pro#537/#545)', { skip: !STRESS, timeout: 30
 	});
 
 	after(async () => {
-		// teardownHarper's argument must be a context: it early-returns on a falsy `ctx.harper`.
+		// Nodes restart during setup, so teardownHarper's spawned-child handle is stale — stop the
+		// live process first (see clusterShared.stopNodeProcess), and pass the { harper } shape:
+		// a bare node has no .harper, so teardownHarper silently no-ops and leaks the node.
 		await Promise.all(
 			[ctx.nodeA, ctx.nodeB].filter(Boolean).map(async (node) => {
 				await stopNodeProcess(node).catch(() => {});

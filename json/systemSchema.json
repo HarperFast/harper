@@ -99,6 +99,9 @@
 				"attribute": "deferred_to"
 			},
 			{
+				"attribute": "staging_id"
+			},
+			{
 				"attribute": "__createdtime__"
 			},
 			{

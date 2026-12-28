@@ -2197,6 +2197,18 @@ describe('deploy by reference (by_ref)', () => {
 			assert.strictEqual(refFromArgv('ref=1234567'), '1234567');
 		});
 
+		it('keeps a rollbackVersion exactly as typed, since 5.10 is not 5.1', () => {
+			process.argv = ['node', 'harper', 'set_configuration', 'rollbackVersion=5.10'];
+			assert.strictEqual(buildRequest().rollbackVersion, '5.10');
+		});
+
+		it('reads rollbackVersion=null as null, the value that clears the setting', () => {
+			for (const typed of ['null', ' null ']) {
+				process.argv = ['node', 'harper', 'set_configuration', `rollbackVersion=${typed}`];
+				assert.strictEqual(buildRequest().rollbackVersion, null);
+			}
+		});
+
 		it('leaves ordinary refs and other fields alone', () => {
 			assert.strictEqual(refFromArgv('ref=v1.2.3'), 'v1.2.3');
 			process.argv = ['node', 'harper', 'deploy', 'by_ref=true'];

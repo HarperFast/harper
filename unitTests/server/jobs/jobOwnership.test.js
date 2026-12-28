@@ -250,19 +250,20 @@ describe('jobOwnership', function () {
 		});
 
 		it('get_job does not expose the internal owner bookkeeping', async function () {
-			const id = await seedJob({ owner_instance: JOB_OWNER_INSTANCE_ID, owner_pid: process.pid });
+			const id = await seedJob({ owner_instance: JOB_OWNER_INSTANCE_ID, owner_pid: process.pid, staging_id: 'staged' });
 			seeded.push(id);
 
 			const [job] = await jobs.handleGetJob({ id });
 			for (const attribute of JOB_OWNER_ATTRIBUTES) {
 				assert.ok(!(attribute in job), `${attribute} must not be returned to clients`);
 			}
+			assert.ok(!('staging_id' in job), 'a staging id begins with the process incarnation');
 			assert.strictEqual(job.id, id);
 		});
 
 		it('get_jobs_by_start_date does not expose it either', async function () {
 			const start = Date.now();
-			const id = await seedJob({ owner_instance: JOB_OWNER_INSTANCE_ID, owner_pid: process.pid });
+			const id = await seedJob({ owner_instance: JOB_OWNER_INSTANCE_ID, owner_pid: process.pid, staging_id: 'staged' });
 			seeded.push(id);
 
 			const result = await jobs.handleGetJobsByStartDate({

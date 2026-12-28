@@ -10,7 +10,8 @@
  * Setup: Harper's HTTP/operations/MQTT listeners are bound to a non-loopback address of this host
  * (HARPER_TEST_NON_LOOPBACK_ADDRESS, else the first external IPv4 interface; the suite is skipped when there
  * is none). A "loopback" request is sent to that address with localAddress = the harness 127.0.0.x address
- * (the peer then reads as 127.0.0.x); a "remote" one with localAddress = the same non-loopback address.
+ * (the peer then reads as 127.0.0.x); a "remote" one with localAddress = the same non-loopback address. Both name
+ * loopback in Host, as local trust requires, so only the peer address tells them apart.
  *
  * Run:
  *   npm run test:integration -- "integrationTests/security/local-principal-isolation.test.ts"
@@ -98,6 +99,8 @@ function startConfig(ports: Ports, requireAuthentication: boolean) {
 	};
 }
 
+const loopbackHost = (ctx: ContextWithHarper, port: number) => `${ctx.harper.hostname}:${port}`;
+
 /** One HTTP exchange on a fresh connection, from a chosen source address. */
 function send(
 	ctx: ContextWithHarper,
@@ -108,7 +111,11 @@ function send(
 ): Promise<Reply> {
 	const localAddress = source === 'remote' ? REMOTE_ADDRESS : ctx.harper.hostname;
 	const payload = options.body === undefined ? undefined : JSON.stringify(options.body);
-	const headers: Record<string, string> = { Connection: 'close', ...options.headers };
+	const headers: Record<string, string> = {
+		Connection: 'close',
+		Host: loopbackHost(ctx, port),
+		...options.headers,
+	};
 	if (payload !== undefined) {
 		headers['Content-Type'] = 'application/json';
 		headers['Content-Length'] = String(Buffer.byteLength(payload));
@@ -156,7 +163,8 @@ function sessionIdOf(reply: Reply): string | undefined {
 }
 
 /** The cookie a client holding session `id` sends to the listener on `port`. */
-const cookieFor = (id: string, port: number) => `${REMOTE_ADDRESS.replace(/\W/, '_')}:${port}-hdb-session=${id}`;
+const cookieFor = (ctx: ContextWithHarper, id: string, port: number) =>
+	`${loopbackHost(ctx, port).replace(/\W/, '_')}-hdb-session=${id}`;
 
 async function repeated<T>(count: number, run: () => Promise<T>): Promise<T[]> {
 	const out: T[] = [];
@@ -252,7 +260,10 @@ function openMqtt(kind: 'tcp' | 'ws', source: Source, ctx: ContextWithHarper, po
 				resolvePromise(client);
 			});
 		} else {
-			const socket = new WebSocket(`ws://${REMOTE_ADDRESS}:${ports.http}/`, 'mqtt', { localAddress });
+			const socket = new WebSocket(`ws://${REMOTE_ADDRESS}:${ports.http}/`, 'mqtt', {
+				localAddress,
+				headers: { Host: loopbackHost(ctx, ports.http) },
+			});
 			client.link = { write: (buffer) => socket.send(buffer), close: () => socket.terminate() };
 			socket.on('message', (data: any) => client.feed(Buffer.isBuffer(data) ? data : Buffer.from(data)));
 			socket.on('close', () => client.markClosed());
@@ -601,9 +612,9 @@ suite('local trust is a principal, not a stored user', { skip: skipReason }, (ct
 		for (const [name, id] of Object.entries(sessionIds)) {
 			const outcomes = new Set<string>();
 			for (const reply of await repeated(REPEAT, async () => ({
-				whoAmI: await rest('remote', '/WhoAmI/', { Cookie: cookieFor(id, ports.http) }),
-				info: await ops('remote', { operation: 'user_info' }, { Cookie: cookieFor(id, ports.ops) }),
-				item: await rest('remote', '/LocalPrincipalItem/', { Cookie: cookieFor(id, ports.http) }),
+				whoAmI: await rest('remote', '/WhoAmI/', { Cookie: cookieFor(ctx, id, ports.http) }),
+				info: await ops('remote', { operation: 'user_info' }, { Cookie: cookieFor(ctx, id, ports.ops) }),
+				item: await rest('remote', '/LocalPrincipalItem/', { Cookie: cookieFor(ctx, id, ports.http) }),
 			}))) {
 				outcomes.add(
 					`whoAmI=${reply.whoAmI.status}/${reply.whoAmI.json?.username ?? null}/${reply.whoAmI.json?.superUser ?? null} ops=${reply.info.status} item=${reply.item.status}`
@@ -627,8 +638,8 @@ suite('local trust is a principal, not a stored user', { skip: skipReason }, (ct
 		ok(loginId, 'login set no cookie');
 		await sessionRowFor(loginId, (row) => row.user === username);
 		for (const reply of await repeated(REPEAT, async () => ({
-			whoAmI: await rest('remote', '/WhoAmI/', { Cookie: cookieFor(loginId!, ports.http) }),
-			info: await ops('remote', { operation: 'user_info' }, { Cookie: cookieFor(loginId!, ports.ops) }),
+			whoAmI: await rest('remote', '/WhoAmI/', { Cookie: cookieFor(ctx, loginId!, ports.http) }),
+			info: await ops('remote', { operation: 'user_info' }, { Cookie: cookieFor(ctx, loginId!, ports.ops) }),
 		}))) {
 			strictEqual(reply.whoAmI.json?.username, username, reply.whoAmI.text);
 			strictEqual(reply.whoAmI.json?.superUser, true);

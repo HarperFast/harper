@@ -21,6 +21,28 @@ describe('throttle test', () => {
 			return a + b;
 		}
 	});
+	it("runs each queued call in its own caller's async context", async () => {
+		const { AsyncLocalStorage } = require('node:async_hooks');
+		const storage = new AsyncLocalStorage();
+		const throttled = throttle(async (label) => {
+			const before = storage.getStore();
+			await Promise.resolve();
+			const after = storage.getStore();
+			return { label, before, after };
+		});
+		const results = await Promise.all([
+			storage.run('caller-1', () => throttled('first')),
+			storage.run('caller-2', () => throttled('second')),
+			throttled('uncontexted'),
+			storage.run('caller-3', () => throttled('third')),
+		]);
+		assert.deepStrictEqual(results, [
+			{ label: 'first', before: 'caller-1', after: 'caller-1' },
+			{ label: 'second', before: 'caller-2', after: 'caller-2' },
+			{ label: 'uncontexted', before: undefined, after: undefined },
+			{ label: 'third', before: 'caller-3', after: 'caller-3' },
+		]);
+	});
 	it('will limit the queue length of throttled functions', async () => {
 		let limitReached = false;
 		let throttledFunction = throttle(

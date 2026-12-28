@@ -808,6 +808,84 @@ describe('install storage.engine resolution', () => {
 		assert.strictEqual(env_manager.getConfigOverrides()?.storage_engine, undefined);
 	});
 
+	describe('version-gated features at the first open of a new root', () => {
+		const {
+			registerGatedFeature,
+			getFeatureActivationStatus,
+			resetFeatureActivationForTests,
+		} = require('#js/upgrade/featureActivation');
+		const { databaseEventsEmitter } = require('#js/resources/databases');
+		const { packageJson } = require('#js/utility/packageUtils');
+		const [major, minor] = packageJson.version.split('.').map(Number);
+		const installedMinor = `${major}.${minor}`;
+		const previousMinor = minor > 0 ? `${major}.${minor - 1}` : `${major - 1}.0`;
+		let openTimeFeature;
+
+		beforeEach(() => {
+			resetFeatureActivationForTests();
+			openTimeFeature = registerGatedFeature({
+				name: 'installerOpenTimeFeature',
+				version: installedMinor,
+				description: 'resolves once, as a database-open default does',
+				restartRequired: true,
+			});
+		});
+
+		afterEach(() => {
+			openTimeFeature.unregister();
+		});
+
+		// after the outer hook has composed the unit root's configuration again
+		after(() => resetFeatureActivationForTests());
+
+		async function installWatchingTables() {
+			const seenAtTableCreation = [];
+			const onTable = () => seenAtTableCreation.push(openTimeFeature.enabled());
+			databaseEventsEmitter.on('updateTable', onTable);
+			try {
+				await runInstall();
+			} finally {
+				databaseEventsEmitter.off('updateTable', onTable);
+			}
+			assert.ok(seenAtTableCreation.length > 0, 'the install must have created tables while this listened');
+			return seenAtTableCreation;
+		}
+
+		it('are on from before the first table is created when the install has no rollbackVersion', async () => {
+			const seen = await installWatchingTables();
+
+			assert.ok(!seen.includes(false), 'every table was created with the feature already on');
+			assert.strictEqual(openTimeFeature.enabled(), true, 'the installing process serves with the feature on');
+			assert.strictEqual(getFeatureActivationStatus().rollbackVersion, null);
+		});
+
+		for (const [source, configure] of [
+			['HARPER_SET_CONFIG', () => (process.env.HARPER_SET_CONFIG = JSON.stringify({ rollbackVersion: previousMinor }))],
+			[
+				'an HDB_CONFIG template',
+				() => {
+					const templatePath = path.join(tempBaseDir, 'template-harper-config.yaml');
+					fs.writeFileSync(templatePath, `rollbackVersion: '${previousMinor}'\n`, 'utf8');
+					process.env.HDB_CONFIG = templatePath;
+				},
+			],
+		]) {
+			it(`are held from before the first table is created when ${source} sets rollbackVersion`, async () => {
+				configure();
+
+				const seen = await installWatchingTables();
+
+				assert.ok(!seen.includes(true), 'no table was created with the feature on');
+				assert.strictEqual(openTimeFeature.enabled(), false);
+				assert.strictEqual(getFeatureActivationStatus().rollbackVersion, previousMinor);
+				const installed = YAML.parse(
+					fs.readFileSync(path.join(tempBaseDir, 'hdb', hdbTerms.HARPER_CONFIG_FILE), 'utf8')
+				);
+				assert.strictEqual(installed.rollbackVersion, previousMinor, 'and the installed file carries it');
+			});
+		}
+	});
+
 	it('honours HARPER_SET_CONFIG={"storage":{"engine":"lmdb"}} during install', async () => {
 		process.env.HARPER_SET_CONFIG = JSON.stringify({ storage: { engine: 'lmdb' } });
 		const rootPath = await runInstall();

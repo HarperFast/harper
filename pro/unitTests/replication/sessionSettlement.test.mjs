@@ -107,7 +107,15 @@ describe('NodeReplicationConnection session settlement (harper-pro#1189)', () =>
 			const connection = subscribedConnection();
 			await connection.connect();
 			assert.deepStrictEqual(reports, [
-				{ name: 'peer', database: 'db', url: null, finished: false, closeCode: 0, assignment: undefined },
+				{
+					name: 'peer',
+					database: 'db',
+					url: null,
+					subscriptionUrl: undefined,
+					finished: false,
+					closeCode: 0,
+					assignment: undefined,
+				},
 			]);
 			assert.strictEqual(connection.sharedStatus[CONNECTION_STATE_POSITION], CONNECTION_STATE_DOWN);
 			assert.strictEqual(connection.sharedStatus[LAST_ERROR_CODE_POSITION], 0);
@@ -127,6 +135,7 @@ describe('NodeReplicationConnection session settlement (harper-pro#1189)', () =>
 					name: 'peer',
 					database: 'db',
 					url: null,
+					subscriptionUrl: undefined,
 					finished: true,
 					closeCode: 1008,
 					closeReason: 'No longer subscribed',

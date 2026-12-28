@@ -64,6 +64,8 @@ Vary: Authorization
 
 When cookie-based sessions are in use, `Cookie` is appended to `Vary`.
 
+Where [`authentication.authorizeLocal`](../security/configuration.md#which-loopback-requests-are-covered) is on, REST responses to loopback requests also name `Origin`, `Sec-Fetch-Site`, `Sec-Fetch-Mode` and `Sec-Fetch-Dest` in `Vary`.
+
 An app may explicitly set a `public` or `s-maxage` directive in a resource handler to opt an authenticated response into shared caching (per RFC 9111). The opt-in is trusted, except on `401` responses: a rejected request always receives `private, no-cache`.
 
 ### CORS responses

@@ -48,26 +48,27 @@ describe('full-text scoring contract', () => {
 	});
 
 	it('explicitly rejects scoring on old runtimes', () => {
-		validateFullTextScoringRuntime(8);
-		assert.throws(
-			() => validateFullTextScoringRuntime(7),
-			(error) =>
-				error.statusCode === 503 &&
-				error.code === 'FULL_TEXT_SCORING_UNSUPPORTED' &&
-				error.retryable === false &&
-				/query API 8/.test(error.message)
-		);
+		for (const queryApiVersion of [8, 10]) validateFullTextScoringRuntime(queryApiVersion);
+		for (const queryApiVersion of [7, undefined, NaN, '10'])
+			assert.throws(
+				() => validateFullTextScoringRuntime(queryApiVersion),
+				(error) =>
+					error.statusCode === 503 &&
+					error.code === 'FULL_TEXT_SCORING_UNSUPPORTED' &&
+					error.retryable === false &&
+					/query API 8 or later/.test(error.message)
+			);
 	});
 
 	it('accepts only supported ABI and query API pairs', () => {
 		const stable = { lifecycleApiVersion: 1, mutationBatchApiVersion: 5 };
-		validateFullTextRuntimeVersions({ ...stable, nativeAbiVersion: 14, queryApiVersion: 8 });
+		validateFullTextRuntimeVersions({ ...stable, nativeAbiVersion: 17, queryApiVersion: 10 });
 		for (const [nativeAbiVersion, queryApiVersion] of [
-			[13, 7],
-			[13, 8],
-			[14, 7],
-			[15, 8],
-			[12, 7],
+			[14, 8],
+			[14, 10],
+			[17, 8],
+			[18, 10],
+			[17, 11],
 		])
 			assert.throws(
 				() => validateFullTextRuntimeVersions({ ...stable, nativeAbiVersion, queryApiVersion }),
@@ -77,8 +78,8 @@ describe('full-text scoring contract', () => {
 			() =>
 				validateFullTextRuntimeVersions({
 					...stable,
-					nativeAbiVersion: 14,
-					queryApiVersion: 8,
+					nativeAbiVersion: 17,
+					queryApiVersion: 10,
 					lifecycleApiVersion: 2,
 				}),
 			/incompatible/

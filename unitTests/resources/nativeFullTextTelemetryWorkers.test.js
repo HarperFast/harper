@@ -7,7 +7,6 @@ const { setRootConfigEntry, readRootConfig } = require('../rootConfigFixture');
 const { waitFor } = require('../waitFor');
 const { getConfigFilePath } = require('#src/config/configUtils');
 const { getSharedRootConfigWatcher } = require('#src/config/RootConfigWatcher');
-const { getDatabases } = require('#src/resources/databases');
 const { startWorker } = require('#src/server/threads/manageThreads');
 const { supportsPublishedFullTextBinding } = require('./fullTextNativePlatform');
 const { loadFullTextNativeBinding } = require('#src/resources/indexes/fullTextNativeBinding');
@@ -17,7 +16,7 @@ const {
 } = require('#src/resources/analytics/fullTextTelemetryRuntime');
 const analytics = require('#src/resources/analytics/write');
 
-it('persists an actual managed-worker sample produced before main applies the same enabled policy', async function () {
+it('records an actual managed-worker sample produced before main applies the same enabled policy', async function () {
 	this.timeout(30_000);
 	if (process.env.HARPER_STORAGE_ENGINE === 'lmdb' || !(await supportsPublishedFullTextBinding())) this.skip();
 	const directory = setupTestDBPath();
@@ -28,6 +27,9 @@ it('persists an actual managed-worker sample produced before main applies the sa
 	const wasEnabled = analytics.checkAnalyticsEnabled();
 	const barrier = new Int32Array(new SharedArrayBuffer(4));
 	const label = `worker-telemetry-${process.pid}`;
+	// Every report the main thread recorded, after its own full-text policy filtered it.
+	const receivedReports = [];
+	const stopReceiving = analytics.onAnalyticsReport((threadId, metrics) => receivedReports.push({ threadId, metrics }));
 	const pending = new Map();
 	let sequence = 0;
 	let worker;
@@ -116,14 +118,12 @@ it('persists an actual managed-worker sample produced before main applies the sa
 		Atomics.notify(barrier, 0);
 		await producer;
 		const findRow = () => {
-			const store = getDatabases().system?.hdb_raw_analytics?.primaryStore;
-			if (!store) return;
-			for (const { value } of store.getRange({ start: false, end: Infinity })) {
-				if (value.threadId !== worker.threadId) continue;
-				const row = value.metrics.find(
+			for (const report of receivedReports) {
+				if (report.threadId !== worker.threadId) continue;
+				const row = report.metrics.find(
 					(entry) => entry.metric === 'fulltext' && entry.path === label && entry.sampledAt === produced.sampledAt
 				);
-				if (row) return { report: value, row };
+				if (row) return { report, row };
 			}
 		};
 		await waitFor(findRow, 5000);
@@ -135,6 +135,7 @@ it('persists an actual managed-worker sample produced before main applies the sa
 		assert.ok(row.sampledAt < mainEnabledAt);
 		assert.deepStrictEqual(await request('close'), { closed: true });
 	} finally {
+		stopReceiving();
 		Atomics.store(barrier, 0, 1);
 		Atomics.notify(barrier, 0);
 		await producer?.catch(() => {});

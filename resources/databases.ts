@@ -179,6 +179,7 @@ import {
 	releaseDatabaseDropPreparations,
 	trackDatabaseDropPreparationTask,
 } from './databaseDropPreparation.ts';
+import { analyticsReplicates } from './analytics/metadata.ts';
 
 function createOpenDBIObject(dupSort = false, isPrimary = false) {
 	return new OpenDBIObject(dupSort, isPrimary);
@@ -1687,7 +1688,7 @@ function loadDatabaseCatalogs(): Databases {
 		}
 	}
 	hydrateCatalogRelationships();
-	if (envGet(CONFIG_PARAMS.ANALYTICS_REPLICATE) === false) {
+	if (!analyticsReplicates()) {
 		if (!NON_REPLICATING_SYSTEM_TABLES.includes('hdb_analytics')) NON_REPLICATING_SYSTEM_TABLES.push('hdb_analytics');
 	} else {
 		// auditing must be enabled for replication

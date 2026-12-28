@@ -159,12 +159,13 @@ describe('Reads of a write target', () => {
 		// LMDB diffs this write's index against the entry the eviction mutated (harper#2937)
 		if (isLMDB) this.skip();
 		const Target = freshTable();
-		// no cleanup scan and no eviction write: the stored row stays, and only ensureLoaded() sees it as expired
-		Target.setTTLExpiration({ expiration: 0.005, scanInterval: 3600 });
+		// a cleanup scan can run at any time; the eviction grace keeps it from removing the row, so only
+		// ensureLoaded() sees it as expired
+		Target.setTTLExpiration({ expiration: 0.005, eviction: 3600 });
 		Target.evict = () => Promise.resolve();
 		await Target.put('expired', { value: 1 });
 		await new Promise((resolve) => setTimeout(resolve, 20));
-		Target.setTTLExpiration({ expiration: 0 });
+		Target.setTTLExpiration({ expiration: 0, eviction: 3600 });
 		assert.ok(Target.primaryStore.getSync('expired'), 'the expired row is still stored');
 		class LoadsFirst extends Target {
 			async put(data, target) {

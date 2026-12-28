@@ -39,8 +39,14 @@ async function createTokens(ctx: ContextWithHarper, username: string, password: 
 	return sendOperation(ctx.harper, { operation: 'create_authentication_tokens', username, password });
 }
 
-// refresh_operation_token hangs on Harper-on-Bun (#697)
-const skipOnBun = process.env.HARPER_RUNTIME === 'bun';
+function refreshOperationToken(ctx: ContextWithHarper, headers: Record<string, string>, payload = {}) {
+	return fetch(ctx.harper.operationsAPIURL, {
+		method: 'POST',
+		headers: { 'Content-Type': 'application/json', ...headers },
+		body: JSON.stringify({ operation: 'refresh_operation_token', ...payload }),
+		signal: AbortSignal.timeout(15_000),
+	});
+}
 
 async function assertSupersededRefreshTokenRejected(ctx: ContextWithHarper) {
 	const { username, password } = ctx.harper.admin;
@@ -49,15 +55,9 @@ async function assertSupersededRefreshTokenRejected(ctx: ContextWithHarper) {
 	await new Promise((resolve) => setTimeout(resolve, 1100));
 	const { refresh_token: current } = await createTokens(ctx, username, password);
 	notEqual(current, superseded);
-	const refreshWith = (refreshToken: string) =>
-		fetch(ctx.harper.operationsAPIURL, {
-			method: 'POST',
-			headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${refreshToken}` },
-			body: JSON.stringify({ operation: 'refresh_operation_token' }),
-		});
-	const rejected = await refreshWith(superseded);
+	const rejected = await refreshOperationToken(ctx, { Authorization: `Bearer ${superseded}` });
 	equal(rejected.status, 401, await rejected.text());
-	const accepted = await refreshWith(current);
+	const accepted = await refreshOperationToken(ctx, { Authorization: `Bearer ${current}` });
 	equal(accepted.status, 200, await accepted.text());
 }
 
@@ -90,17 +90,17 @@ suite('authentication config on the first boot', (ctx: ContextWithHarper) => {
 
 	test(
 		'tokens are minted with the configured lifetimes, and the refresh token refreshes',
-		{ skip: skipOnBun },
+		{ timeout: 30_000 },
 		async () => {
-			const { operation_token, refresh_token } = await createTokens(
-				ctx,
-				ctx.harper.admin.username,
-				ctx.harper.admin.password
-			);
+			const { username, password } = ctx.harper.admin;
+			const { operation_token, refresh_token } = await createTokens(ctx, username, password);
 			equal(tokenLifetimeSeconds(operation_token), OPERATION_TOKEN_SECONDS);
 			equal(tokenLifetimeSeconds(refresh_token), REFRESH_TOKEN_SECONDS);
-			const refreshed = await sendOperation(ctx.harper, { operation: 'refresh_operation_token', refresh_token });
-			equal(tokenLifetimeSeconds(refreshed.operation_token), OPERATION_TOKEN_SECONDS);
+			const Authorization = `Basic ${Buffer.from(`${username}:${password}`).toString('base64')}`;
+			const refreshed = await refreshOperationToken(ctx, { Authorization }, { refresh_token });
+			const body = await refreshed.text();
+			equal(refreshed.status, 200, body);
+			equal(tokenLifetimeSeconds(JSON.parse(body).operation_token), OPERATION_TOKEN_SECONDS);
 			const scoped = await sendOperation(ctx.harper, {
 				operation: 'create_authentication_tokens',
 				username: 'firstboot_scoped',
@@ -110,9 +110,7 @@ suite('authentication config on the first boot', (ctx: ContextWithHarper) => {
 		}
 	);
 
-	test('a refresh token replaced by a newer one is rejected', { skip: skipOnBun }, () =>
-		assertSupersededRefreshTokenRejected(ctx)
-	);
+	test('a refresh token replaced by a newer one is rejected', () => assertSupersededRefreshTokenRejected(ctx));
 
 	suite('after a restart', () => {
 		before(async () => {
@@ -138,8 +136,6 @@ suite('authentication config on the first boot', (ctx: ContextWithHarper) => {
 			equal(await storedHashFunction(ctx, 'restart_added'), 'argon2id');
 		});
 
-		test('a refresh token replaced by a newer one is rejected', { skip: skipOnBun }, () =>
-			assertSupersededRefreshTokenRejected(ctx)
-		);
+		test('a refresh token replaced by a newer one is rejected', () => assertSupersededRefreshTokenRejected(ctx));
 	});
 });

@@ -176,7 +176,7 @@ authentication:
   refreshTokenTimeout: 30d
 ```
 
-- `authorizeLocal` — Auto-authorize loopback requests as superuser; _Default_: `false` (`harper install` writes `true` in dev mode and `false` in prod mode; `harper dev` turns it on when the setting is absent). From v5.4.0, these requests run as the built-in [`local` user](../security/configuration.md#local-request-identity).
+- `authorizeLocal` — Auto-authorize loopback requests as superuser; _Default_: `false` (`harper install` writes `true` in dev mode and `false` in prod mode; `harper dev` turns it on when the setting is absent). From v5.4.0, these requests run as the built-in [`local` user](../security/configuration.md#local-request-identity). From v5.5.0, a request whose headers show it was sent for another host or site is [not covered](../security/configuration.md#which-loopback-requests-are-covered).
 - `cacheTTL` — Session cache duration (ms); _Default_: `30000`
 - `enableSessions` — Cookie-based sessions; _Default_: `true`
 - `operationTokenTimeout` — Access token lifetime; _Default_: `1d`
@@ -416,9 +416,16 @@ analytics:
   replicate: false
 ```
 
-- `aggregatePeriod` — Aggregation interval (seconds); _Default_: `60` (Added in: v4.5.0)
+- `aggregatePeriod` — Aggregation interval (seconds); `0` collects analytics without aggregating or storing them; _Default_: `60` (Added in: v4.5.0)
+- `rawRetentionMs` <VersionBadge type="changed" version="v5.5.0" /> — Ignored: per-thread reports are no longer stored. See [Per-thread reports](../analytics/overview.md#per-thread-reports)
 - `storageInterval` — Aggregation cycles between storage-volume measurements (`0` disables); _Default_: `10`
-- `replicate` — Replicate analytics data across cluster; _Default_: `false`
+- `replicate` — Replicate analytics data across cluster; _Default_: `false` (before v5.5.0, a configuration without the key replicated)
+- `history` <VersionBadge version="v5.5.0" /> — Keep analytics history in the node's own tiered store, in place of new `hdb_analytics` rows, and answer the analytics read operations from it. See [`analytics.history`](../analytics/overview.md#analyticshistory); _Default_: on, or off while [`rollbackVersion`](./upgrades.md#feature-activation) names a version before 5.5
+- `historyFinestPeriod` <VersionBadge version="v5.5.0" /> — Window length (seconds) of the finest history tier, which tier 1 is rolled up from; must divide `aggregatePeriod`. See [`analytics.historyFinestPeriod`](../analytics/overview.md#analyticshistoryfinestperiod); _Default_: `5`
+- `historyFinestRetention` <VersionBadge version="v5.5.0" /> — How long the finest history tier keeps its records; at least twice `aggregatePeriod`. See [`analytics.historyFinestRetention`](../analytics/overview.md#analyticshistoryfinestretention); _Default_: `'1h'`
+- `historyTiers` <VersionBadge version="v5.5.0" /> — Retention and bucket length of the history tiers. See [`analytics.historyTiers`](../analytics/overview.md#analyticshistorytiers)
+- `metricsPort` <VersionBadge version="v5.5.0" /> — Port (1 to 65535) of a plain HTTP listener that serves `GET /metrics` without authentication. Unset opens no listener. Read at startup. See [Scraping without credentials](../analytics/overview.md#scraping-without-credentials); _Default_: unset
+- `metricsHost` <VersionBadge version="v5.5.0" /> — Hostname or IP address that listener binds. Anyone who can reach it can read the metrics, so use an address only your collector can reach. Read at startup; _Default_: `127.0.0.1` (IPv4 loopback only)
 - `logging` — Per-subsystem logger override for analytics writes. See [Logging Configuration](../logging/configuration.md#analyticslogging)
 - `fullText` <VersionBadge version="v5.4.0" /> — Optional full-text telemetry collection and export; defaults to omitted/off. See [Full-text analytics](../analytics/overview.md#full-text-analytics).
 - `profiling` <VersionBadge type="changed" version="v5.4.0" /> — Harper Pro only. Run the CPU profiler that records `cpu-usage`; it samples only in short windows and flags the `utilization` samples it affects. See [`analytics.profiling`](../analytics/overview.md#analyticsprofiling); _Default_: `true`
@@ -546,6 +553,27 @@ Root directory for all Harper persistent data, config, logs, and components.
 ```yaml
 rootPath: /var/lib/harper
 ```
+
+---
+
+## `rollbackVersion`
+
+<VersionBadge version="v5.5.0" />
+
+Type: `string` (a quoted `major.minor`)
+
+Default: unset
+
+The version this node must stay able to roll back to. While it is set, a feature that arrives in a later version and cannot be rolled back stays off, unless that feature's own setting turns it on. Set it on the version you are running, before you upgrade; see [Feature Activation](./upgrades.md#feature-activation) for the steps.
+
+```yaml
+rollbackVersion: '5.4'
+```
+
+- **Quote the value.** Unquoted, `5.10` is the number 5.1. A value that is not a string naming a version is invalid, and an invalid value holds every such feature off until it is corrected or removed; Harper still starts, and logs an error at each start. From a configuration variable, an empty map is ignored instead and a malformed `$union` stops the start ([Limits](./upgrades.md#limits)).
+- **Read at startup only.** Set it in the configuration file, through `set_configuration` (which refuses an invalid value), or through `HARPER_SET_CONFIG`, `HARPER_CONFIG` or `HARPER_DEFAULT_CONFIG`. There is no `ROLLBACKVERSION` environment variable or CLI flag.
+- **Removed by [`activate_features`](../operations-api/operations.md#activate_features)**, which also turns the held features on in the running process.
+- **Per node.** A cloned node does not copy it. `rollbackVersion` is a reserved component name.
 
 ---
 
@@ -789,7 +817,7 @@ applications:
   # allowedBuiltInModules: [] # if omitted, all Node.js built-ins are allowed
 ```
 
-- `lockdown` <VersionBadge type="changed" version="v5.4.0" /> — Whether and when Harper locks the JavaScript intrinsics (see [What is locked](../components/module-loading.md#what-is-locked)), which makes prototype pollution attacks harder. The default for new installs is `seal-after-load` (since v5.4.0), which seals them once all components have loaded, so component initialization can still extend them. Sealing blocks adding or deleting a property, but still allows assigning to an existing writable one. This can also be set to `seal` (seal before any application code loads; added in v5.4.0), `freeze-after-load` (the default from v5.0.2 through v5.3; freezes once all components have loaded, so existing properties cannot be changed either), `freeze` (freeze before any application code loads), `ses` (lockdown provided by the `ses` package, which is more strict), or `none`. An upgrade keeps the value already in `harper-config.yaml`, and with no value there Harper does not lock the intrinsics. Before downgrading an instance that uses a seal mode to v5.0.1 through v5.3, set `freeze-after-load`: those releases treat the seal modes as `freeze`. See [Intrinsic Lockdown](../components/module-loading.md#intrinsic-lockdown).
+- `lockdown` <VersionBadge type="changed" version="v5.4.0" /> — Whether and when Harper locks the JavaScript intrinsics (see [What is locked](../components/module-loading.md#what-is-locked)), which makes prototype pollution attacks harder. The default for new installs is `seal-after-load` (since v5.4.0; since v5.5.0 in Harper Pro), which seals them once all components have loaded, so component initialization can still extend them. Sealing blocks adding or deleting a property, but still allows assigning to an existing writable one. This can also be set to `seal` (seal before any application code loads; added in v5.4.0), `freeze-after-load` (the default from v5.0.2 through v5.3, and through v5.4 in Harper Pro; freezes once all components have loaded, so existing properties cannot be changed either), `freeze` (freeze before any application code loads), `ses` (lockdown provided by the `ses` package, which is more strict), or `none`. An upgrade keeps the value already in `harper-config.yaml`, and with no value there Harper does not lock the intrinsics. Before downgrading an instance that uses a seal mode to v5.0.1 through v5.3, set `freeze-after-load`: those releases treat the seal modes as `freeze`. See [Intrinsic Lockdown](../components/module-loading.md#intrinsic-lockdown).
 - `moduleLoader` — The method used to load modules (and isolate the application). The default is `vm-current-context` (since v5.1.0; v5.0.x defaulted to `vm`), which uses Node's VM module loader in Harper's own context so applications share JavaScript intrinsics. This can also be set to `vm` (VM loader with a separate context and its own intrinsics per application), `native` (standard Node module loader), or `compartment`, which uses the `ses` implementation of the proposed `Compartment` functionality. See [Module Loader Modes](../components/module-loading.md#module-loader-modes).
 - `dependencyLoader` — The application module loader can be used to load packages/dependencies (installed as `dependencies` from the package.json). The default is 'auto', which only use the VM module loader if the package specifies `harper` as a dependency. This can also be set to `app` to always use the application module loader or `native` to always native module loader for packages. See [Dependency Loading](../components/module-loading.md#dependency-loading).
 - `allowedDirectory` — Added in v5.0.4. Restricts where an application may load modules from. The default is `app`, which permits only modules within the application's own directory tree; loading from outside it throws. Set to `any` to remove the restriction. Dev-mode installs default to `any`. Applies to imports the application module loader handles, so treat it as a configuration guardrail rather than a security boundary. See [Allowed Directory](../components/module-loading.md#allowed-directory).

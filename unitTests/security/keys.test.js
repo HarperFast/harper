@@ -35,8 +35,14 @@ describe('Test keys module', () => {
 	let savedCerts = null;
 	let root_path;
 
+	const testTlsTimings = { rebuildDebounce: 100 };
+	let previousTlsTimings;
+	let previousSourceTlsTimings;
+
 	before(async function () {
 		this.timeout(10000);
+		previousTlsTimings = keys.setTlsTimingsForTests(testTlsTimings);
+		previousSourceTlsTimings = require('#src/security/keys').setTlsTimingsForTests(testTlsTimings);
 		const uniqueOrg = 'Harper-Test-' + Date.now();
 		const ca = await mkcert.createCA({
 			organization: uniqueOrg + '-CA',
@@ -127,6 +133,8 @@ describe('Test keys module', () => {
 
 	after(async () => {
 		sandbox.restore();
+		if (previousSourceTlsTimings) require('#src/security/keys').setTlsTimingsForTests(previousSourceTlsTimings);
+		if (previousTlsTimings) keys.setTlsTimingsForTests(previousTlsTimings);
 		await fs.remove(test_dir);
 		if (savedCerts !== null) {
 			const { databases: dbs } = require('#src/resources/databases');
@@ -1488,7 +1496,7 @@ describe('Test keys module', () => {
 					message: 'no pass published after the corrupt row was removed',
 				});
 				const errorsAfterRecovery = corruptErrors();
-				await new Promise((resolve) => setTimeout(resolve, 2000));
+				await new Promise((resolve) => setTimeout(resolve, 10 * testTlsTimings.rebuildDebounce));
 				assert.strictEqual(corruptErrors(), errorsAfterRecovery, 'a removed corrupt row must stop being reported');
 			} finally {
 				tlsLogger.error = originalError;

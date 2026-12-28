@@ -137,6 +137,8 @@ export async function startHTTPThreads(threadCount = 2, dynamicThreads?: boolean
 			}
 			await loadRootComponents();
 			if (isProcessShuttingDown()) return [];
+			const { finishLockdown } = await import('../../security/jsLoader.ts');
+			await finishLockdown();
 			const { listenOnPorts } = await import('./threadServer.ts');
 			if (isProcessShuttingDown()) return [];
 			await listenOnPorts();
@@ -452,6 +454,7 @@ function startWorkerSlot(
 		rejectReady(error);
 	};
 	const slotLabel = type === hdbTerms.THREAD_TYPES.HTTP ? 'HTTP' : type;
+	let shutdownPromise: Promise<void> | undefined;
 	const workerOptions = {
 		name: type,
 		workerIndex: index,
@@ -459,8 +462,9 @@ function startWorkerSlot(
 		threadCount,
 		application,
 		heapShareCount,
+		// A slot being shut down is not refilled either, so a pending replacement retry cannot start a worker for it.
 		shouldAutoRestart: application
-			? () => isolatedSlot !== undefined && isolatedSlots.get(application) === isolatedSlot
+			? () => isolatedSlot !== undefined && isolatedSlots.get(application) === isolatedSlot && !shutdownPromise
 			: undefined,
 		onStarted(worker) {
 			const attempt = ++startupAttempts;
@@ -537,7 +541,6 @@ function startWorkerSlot(
 	startWorker(join(RUNTIME_SRC_ROOT, `server/threads/threadServer${RUNTIME_FILE_EXT}`), workerOptions);
 	// Stop of a dedicated worker whose application is gone: every worker carrying the application,
 	// a crashed one's replacement still booting included, so none is left running the removed app.
-	let shutdownPromise: Promise<void> | undefined;
 	const shutdown = (): Promise<void> => {
 		if (!application) return Promise.resolve();
 		if (shutdownPromise) return shutdownPromise;

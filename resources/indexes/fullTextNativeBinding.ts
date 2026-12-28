@@ -9,10 +9,10 @@ import {
 import { getFullTextRuntimeConfiguration, FullTextWorkerInitializationError } from './fullTextRuntimeConfiguration.ts';
 import { loggerWithTag } from '../../utility/logging/logger.ts';
 
-const FULLTEXT_NATIVE_ABI_VERSION = 14;
+const FULLTEXT_NATIVE_ABI_VERSION = 17;
 const FULLTEXT_LIFECYCLE_API_VERSION = 1;
 const FULLTEXT_MUTATION_BATCH_API_VERSION = 5;
-const FULLTEXT_QUERY_API_VERSION = 8;
+const FULLTEXT_QUERY_API_VERSION = 10;
 const FULLTEXT_TELEMETRY_API_VERSION = 1;
 const logger = loggerWithTag('fulltext-derived-index');
 

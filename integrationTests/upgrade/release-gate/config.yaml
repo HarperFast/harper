@@ -1,0 +1,8 @@
+graphqlSchema:
+  files: '*.graphql'
+jsResource:
+  files: resources.js
+rest: true
+# Loaded only by a start that names it in HARPER_BUILTIN_COMPONENTS (release-gate.test.ts sets that for
+# this build alone); the key has to be here for the component loader to load it.
+releaseGateFeature: true

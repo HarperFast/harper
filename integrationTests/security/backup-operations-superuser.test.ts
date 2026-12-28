@@ -45,6 +45,8 @@ const ROLE_REFUSAL = /restricted to super_user roles|not authorized due to role 
 const OPTIONS = {
 	config: {
 		threads: { count: 2 },
+		// its store opens on its own schedule, between two directory listings
+		analytics: { history: false },
 		authentication: { authorizeLocal: false },
 		// an explicit allow puts the backup tools on the MCP surface; without it every call is an unknown tool
 		mcp: { operations: { mountPath: '/mcp', allow: [...BACKUP_OPERATIONS, 'get_configuration'] } },

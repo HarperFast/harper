@@ -27,6 +27,13 @@ export function replicationWorkers(liveWorkers: any[] = workers): any[] {
  */
 export const WORKER_SILENCE_THRESHOLD_MS = 30_000;
 
+/**
+ * A sole replication worker silent this long is recycled (harper#5189): no responsive sibling can take its
+ * subscriptions, so nothing else recovers them short of a restart. Four times the detection threshold, so a
+ * long synchronous stretch that does end is not mistaken for a wedge.
+ */
+export const WORKER_RECYCLE_SILENCE_MS = 120_000;
+
 export function isWorkerSilent(worker: any, now = Date.now()): boolean {
 	const silence = sinceLastWorkerReport(worker, now);
 	return silence !== undefined && silence >= WORKER_SILENCE_THRESHOLD_MS;

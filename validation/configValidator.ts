@@ -29,6 +29,79 @@ function restorePullDuration(bounds: { min: number; max: number }) {
 	return Joi.alternatives([number.custom(check), string.custom(check)]).optional();
 }
 
+// a century: past it a retention is a typo, and its milliseconds would leave the integer range RocksDB takes
+const MAX_HISTORY_RETENTION_MS = 100 * 365 * 86400000;
+function isHistoryRetention(value: unknown): boolean {
+	const ms = hdbUtils.parseDurationMs(value);
+	return Number.isFinite(ms) && ms >= 1000 && ms <= MAX_HISTORY_RETENTION_MS;
+}
+function checkHistoryRetention(value: unknown, helpers: any) {
+	return isHistoryRetention(value) ? value : helpers.error('any.invalid');
+}
+
+// Tier 1 holds one entry per aggregation cycle, so only tiers 2 and 3 have a period, and tier 3 folds whole tier-2 buckets.
+const historyTiersConstraints = array
+	.items(
+		Joi.object({
+			// `convert: false`: validateConfig() does not write the coerced number back, and the store ignores a quoted one
+			period: number.integer().min(1).optional().prefs({ convert: false }),
+			retention: Joi.alternatives([
+				number.custom(checkHistoryRetention),
+				string.custom(checkHistoryRetention),
+			]).optional(),
+		}).unknown(false)
+	)
+	.max(3)
+	.custom((tiers: { period?: number; retention?: number | string }[], helpers: any) => {
+		if (tiers[0]?.period !== undefined)
+			return helpers.message('analytics.historyTiers[0] takes no period: tier 1 holds one entry per aggregation cycle');
+		const second = tiers[1]?.period ?? 600;
+		const third = tiers[2]?.period ?? 3600;
+		if (third <= second || third % second !== 0)
+			return helpers.message('analytics.historyTiers[2].period must be a larger whole multiple of the tier 2 period');
+		// a tier must keep a bucket's cycles until the next tier has rolled the bucket up
+		const retentions = [0, 1].map((i) => hdbUtils.parseDurationMs(tiers[i]?.retention ?? ['48h', '30d'][i]));
+		const periods = [second * 1000, third * 1000];
+		for (const i of [0, 1]) {
+			if (retentions[i] < 2 * periods[i])
+				return helpers.message(
+					`analytics.historyTiers[${i}].retention must be at least twice the tier ${i + 2} period`
+				);
+		}
+		return tiers;
+	})
+	.optional()
+	.empty(null);
+
+// The finest window divides the aggregation period, so every period, and every coarser bucket, is whole windows.
+function checkHistoryFinest(analytics: Record<string, any>, helpers: any) {
+	// config keys are matched without case, as the configuration is applied; the schema checks one spelling
+	const setting = (name: string) =>
+		analytics?.[
+			Object.keys(analytics ?? {})
+				.filter((key) => key.toLowerCase() === name.toLowerCase())
+				.pop() ?? name
+		];
+	const finest = setting('historyFinestPeriod');
+	if (finest != null && !(Number.isInteger(finest) && finest >= 1))
+		return helpers.message('analytics.historyFinestPeriod must be a whole number of seconds, at least 1');
+	const retention = setting('historyFinestRetention');
+	if (retention != null && !isHistoryRetention(retention))
+		return helpers.message("analytics.historyFinestRetention must be a duration such as '1h', or seconds");
+	const period = setting('aggregatePeriod');
+	if (!(typeof period === 'number' && period > 0)) return analytics;
+	// as the scheduler takes it, so what passes here is what runs
+	const periodMs = period * 1000;
+	if (finest != null && periodMs % (finest * 1000) !== 0)
+		return helpers.message(
+			`analytics.historyFinestPeriod (${finest}) must divide analytics.aggregatePeriod (${period}) into whole windows`
+		);
+	const finestMs = finest != null ? finest * 1000 : periodMs % 5000 === 0 ? 5000 : periodMs;
+	if (retention != null && finestMs < periodMs && hdbUtils.parseDurationMs(retention) < 2 * periodMs)
+		return helpers.message('analytics.historyFinestRetention must be at least twice analytics.aggregatePeriod');
+	return analytics;
+}
+
 const DEFAULT_LOG_FOLDER = 'log';
 const DEFAULT_COMPONENTS_FOLDER = 'components';
 const INVALID_SIZE_UNIT_MSG = 'Invalid logging.rotation.maxSize unit. Available units are G, M or K';
@@ -111,6 +184,7 @@ const portConstraints = Joi.alternatives([number.min(0), string])
 // node.hostname / replication.hostname must be a bare host, not a URL (utility/nodeIdentity.ts).
 // `Joi.any` (not `string`) so validateBareHost reports a non-string with its own reason.
 const bareHostConstraints = Joi.any().custom(validateBareHost).optional().empty(null);
+const bindHostConstraints = Joi.any().custom(validateBindHost).optional().empty(null);
 const nodeUrlConstraints = string.custom(validateNodeUrl).optional().empty(null);
 // Peers identify a TLS dialer by its certificate; a plain-ws dialer by its source address, which a private
 // network changes. The URL reaches hdb_nodes and cluster_status, so it must not carry credentials (userinfo or a query).
@@ -507,6 +581,18 @@ export function configValidator(configJson, skipFsValidation = false) {
 		analytics: Joi.object({
 			aggregatePeriod: number,
 			replicate: boolean.optional(),
+			history: boolean.optional(),
+			// whole seconds, at least the one-second report cadence; `convert: false`, as for a tier period
+			historyFinestPeriod: number.integer().min(1).optional().empty(null).prefs({ convert: false }),
+			historyFinestRetention: Joi.alternatives([
+				number.custom(checkHistoryRetention),
+				string.custom(checkHistoryRetention),
+			])
+				.optional()
+				.empty(null),
+			historyTiers: historyTiersConstraints,
+			metricsPort: number.integer().min(1).max(65535).optional().empty(null),
+			metricsHost: bindHostConstraints,
 			fullText: Joi.object({
 				enabled: boolean.optional(),
 				intervalMilliseconds: number.integer().min(1000).max(2147483647).optional(),
@@ -516,7 +602,7 @@ export function configValidator(configJson, skipFsValidation = false) {
 				.unknown(false)
 				.strict()
 				.optional(),
-		}),
+		}).custom(checkHistoryFinest),
 		replication: Joi.object({
 			hostname: bareHostConstraints,
 			url: nodeUrlConstraints,
@@ -790,6 +876,14 @@ function validateBareHost(value, helpers) {
 			`{{#label}} ${violation}; it must be a bare hostname or IP literal (no scheme, port, or path) because it is this node's identity`
 		);
 	}
+	return value;
+}
+
+// An empty listen() address binds every interface, so a bind host refuses one rather than treating it as unset.
+function validateBindHost(value, helpers) {
+	const violation = value === '' ? 'must not be empty' : bareHostViolation(value);
+	if (violation)
+		return helpers.message(`{{#label}} ${violation}; it must be a bare hostname or IP address to listen on`);
 	return value;
 }
 

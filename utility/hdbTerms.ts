@@ -378,6 +378,7 @@ export const OPERATIONS_ENUM = {
 	GET_STATUS: 'get_status',
 	SET_STATUS: 'set_status',
 	CLEAR_STATUS: 'clear_status',
+	ACTIVATE_FEATURES: 'activate_features',
 	LIST_DEPLOYMENTS: 'list_deployments',
 	GET_DEPLOYMENT: 'get_deployment',
 	LIST_RELEASES: 'list_releases',
@@ -565,6 +566,12 @@ export const CONFIG_PARAMS = {
 	ANALYTICS_FULL_TEXT_HISTOGRAMS: 'analytics_fullText_histograms',
 	ANALYTICS_FULL_TEXT_SNAPSHOT_BYTES: 'analytics_fullText_snapshotBytes',
 	ANALYTICS_AGGREGATERETENTIONMS: 'analytics_aggregateRetentionMs',
+	ANALYTICS_HISTORY: 'analytics_history',
+	ANALYTICS_HISTORYFINESTPERIOD: 'analytics_historyFinestPeriod',
+	ANALYTICS_HISTORYFINESTRETENTION: 'analytics_historyFinestRetention',
+	ANALYTICS_HISTORYTIERS: 'analytics_historyTiers',
+	ANALYTICS_METRICSHOST: 'analytics_metricsHost',
+	ANALYTICS_METRICSPORT: 'analytics_metricsPort',
 	ANALYTICS_RAWRETENTIONMS: 'analytics_rawRetentionMs',
 	ANALYTICS_REPLICATE: 'analytics_replicate',
 	ANALYTICS_STORAGEINTERVAL: 'analytics_storageInterval',
@@ -951,6 +958,13 @@ export const STUDIO_CONFIG_PARAMS = {
 	NAVIGATION: 'studio_navigation',
 	LANDING: 'studio_landing',
 } as const;
+
+/**
+ * The root config key naming the `major.minor` a node must stay able to roll back to
+ * (upgrade/featureActivation.ts). Kept out of CONFIG_PARAMS: a bare env var or CLI arg is applied after stores can
+ * open, and the argument parser reads `5.10` as the number 5.1.
+ */
+export const ROLLBACK_VERSION_CONFIG_KEY = 'rollbackVersion';
 
 // storage.restorePull's durations, in ms; the config validator holds a configured value to these bounds
 export const RESTORE_PULL_TIMEOUTS = {

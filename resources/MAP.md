@@ -1,6 +1,6 @@
 # resources/ — map
 
-Where things are in `resources/`. The rules live in [DESIGN.md](DESIGN.md): read the note before you change code it names. To list the symbols in a file, run `npm run outline -- <file>` or the LSP tool's symbol lookup. `grep -n '#section:' resources/Table.ts` lists the sections of the `makeTable()` factory.
+Read [DESIGN.md](DESIGN.md) before changing code it names. List symbols with `npm run outline -- <file>` or LSP. For sections, `grep -n '#section:' resources/Table.ts`.
 
 ## Files
 
@@ -72,4 +72,5 @@ Where things are in `resources/`. The rules live in [DESIGN.md](DESIGN.md): read
 - a vector sort by text → `embedSortTexts`, `#searchAfterEmbedding` in Table.ts; `embedQueryTexts` in models/embedHook.ts
 - a vector threshold that filters rather than leads → `vectorDistanceFilter` in search.ts; `thresholdFilter` in indexes/HierarchicalNavigableSmallWorld.ts
 - HNSW connectivity after a delete → `repairSeveredNeighbors` in indexes/HierarchicalNavigableSmallWorld.ts
+- `/metrics` → `scrapeMetrics`, `describeAnalytics` in analytics/write.ts; series in analytics/metrics.ts; units in analytics/declarations.ts
 - tests → `unitTests/resources/`

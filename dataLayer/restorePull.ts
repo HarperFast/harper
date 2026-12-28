@@ -16,6 +16,7 @@ import { ArchiveAcquisition } from './archiveSources/scope.ts';
 import type { TransientCredential } from './archiveSources/types.ts';
 import { archiveTarget, assertTargetAdmitsArchive, readArchiveRestoreOptions, stageArchive } from './restoreArchive.ts';
 import { requireSuperUser } from './rocksdbBackup.ts';
+import { recordJobStaging } from '../server/jobs/jobOwnership.ts';
 
 // server/jobs/jobRunner.ts registers it under the same name
 const ARCHIVE_CREDENTIAL_WORKER_DATA = 'archiveCredential';
@@ -106,6 +107,8 @@ export async function stagePulledArchive(
 			allowEngineOnly: options.allowEngineOnly,
 			sha256: options.sha256,
 			restoredFrom: adapter.describe(spec),
+			online: { onRestart: options.onRestart },
+			handOff: ({ record }) => recordJobStaging(record.staging_id),
 		}
 	);
 	return basename(stagingDir);

@@ -549,6 +549,7 @@ describe('NodeReplicationConnection against a real peer', () => {
 				name: 'peer.example.com',
 				database: 'db',
 				url,
+				subscriptionUrl: undefined,
 				finished: false,
 				closeCode: 1008,
 				closeReason: 'Unauthorized',

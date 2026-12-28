@@ -3,6 +3,7 @@ import {
 	TransactionLogUntilUnreachedError,
 	RocksDatabase,
 	type TransactionEntry,
+	type TransactionLogIterator as LogQueryIterator,
 } from '@harperfast/rocksdb-js';
 import { isReservedForLocalAppend } from './originClosedFloor.ts';
 import { ExtendedIterable } from '@harperfast/extended-iterable';
@@ -15,6 +16,7 @@ import {
 	ENTRY_DATAVIEW,
 	type AuditRecord,
 	createAuditEntry,
+	recordCreatedLog,
 } from './auditStore.ts';
 import { HAS_STRUCTURE_UPDATE } from './RecordEncoder.ts';
 import {
@@ -50,7 +52,7 @@ type TrackedIterator = IterableIterator<TransactionEntry> & {
 	peek(): IteratorResult<TransactionEntry>;
 	close(): void;
 	/** The log's own iterator, the only thing rocksdb-js accepts as another reader's `until`. */
-	source: IterableIterator<TransactionEntry>;
+	source: LogQueryIterator;
 };
 type NamedTransactionEntry = TransactionEntry & { logName?: string };
 export type ExactStartFailure = 'missing' | 'incomplete' | 'duplicate';
@@ -347,6 +349,7 @@ export class RocksTransactionLogStore extends EventEmitter {
 	ensureLogExists(logName: string) {
 		if (this.logByName.has(logName)) return;
 		const log = this.rootStore.useLog(logName);
+		recordCreatedLog(this, logName, log);
 		return this.addLogToMaps(logName, log);
 	}
 
@@ -369,6 +372,8 @@ export class RocksTransactionLogStore extends EventEmitter {
 		readUncommitted?: boolean;
 		/** Include the source transaction-log name on each returned audit record. */
 		includeLogName?: boolean;
+		/** Include where each entry ends in its log, as `logPosition`; with one `log` only. */
+		includeLogPosition?: boolean;
 		/** Validate and consume one complete exact-start transaction per entry in `startByLog`. */
 		resumeAfterExactStart?: boolean;
 		/**
@@ -394,6 +399,7 @@ export class RocksTransactionLogStore extends EventEmitter {
 		let aggregateIterator: TransactionLogIterator;
 		let singleLogIterator: TrackedIterator;
 		const attributeCorruption = options.trackCorruptTransactions === true;
+		const includeLogPosition = options.includeLogPosition === true;
 		const peekAhead = options.peekAhead === true;
 		const bounded = options.until !== undefined;
 		const corruptFrameStop: CorruptFrameStop = { breaks: 0, truncatedVersions: new Set(), midLogBreak: false };
@@ -485,7 +491,11 @@ export class RocksTransactionLogStore extends EventEmitter {
 			log = this.logByName.get(options.log);
 			if (!log) {
 				this.loadLogs();
-				log = this.logByName.get(options.log) ?? this.rootStore.useLog(options.log);
+				log = this.logByName.get(options.log);
+				if (!log) {
+					log = this.rootStore.useLog(options.log);
+					recordCreatedLog(this, options.log, log);
+				}
 			}
 		}
 		if (log) {
@@ -760,6 +770,8 @@ export class RocksTransactionLogStore extends EventEmitter {
 				}
 				const auditRecord = readAuditEntry(data, position, undefined);
 				if (options.includeLogName) auditRecord.logName = logName;
+				// mapped per pull, so the iterator's position is still the end of this entry
+				if (includeLogPosition) auditRecord.logPosition = singleLogIterator?.source.position;
 				auditRecord.txnLogKey = timestamp;
 				auditRecord.endTxn = endTxn;
 				auditRecord.previousResidencyId = previousResidencyId;
