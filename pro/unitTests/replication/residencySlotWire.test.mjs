@@ -167,6 +167,7 @@ describe('Sharding wire headers', () => {
 			'previousVersion',
 			'extendedType',
 			'logName',
+			'logPosition',
 			'txnLogKey',
 			'endTxn',
 			'structureVersion',
