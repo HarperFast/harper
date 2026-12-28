@@ -58,6 +58,9 @@ jobs:
         # processes on the type-stripped sources run up to 2.7x slower on 22.18.0 than on 26. The
         # `resources-core` halves are not balanced by size, so size each from its own runs.
         #
+        # `main`, `components`, `server` and `dataLayer` split `test:unit:main` by directory, and
+        # `check:unit-partition` in the lint job holds them to it.
+        #
         # The resources shards partition the suite by file name, so a file added later lands in
         # exactly one of them; AGENTS.md carries the pattern. They are the only default-engine run
         # of that tree as a whole — `hnsw-plane` below and the Windows gate each run one file out

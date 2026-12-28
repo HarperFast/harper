@@ -1,7 +1,6 @@
 #!/usr/bin/env node
-// CI runs `test:unit:main` as four shard scripts (main:core, components, server, dataLayer) and
-// unitTests/resources as three (core:a-n, core:o-z, indexes). Nothing in CI runs either selection
-// whole on the default engine, so a file the globs stop selecting silently loses its coverage.
+// CI runs `test:unit:main` and unitTests/resources only as shards on the default engine, so a file
+// the shard globs stop selecting silently loses its coverage.
 import { createRequire } from 'node:module';
 import path from 'node:path';
 
@@ -15,7 +14,7 @@ process.chdir(repo);
 
 function commandOf(name) {
 	const command = scripts[name];
-	const delegated = /^npm run (\S+) -- (.+)$/.exec(command ?? '');
+	const delegated = /^npm run (\S+) -- ([^&|;]+)$/.exec(command ?? '');
 	return delegated ? `${commandOf(delegated[1])} ${delegated[2]}` : command;
 }
 
