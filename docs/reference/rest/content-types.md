@@ -58,9 +58,9 @@ A `select(*)` header starts with the table's declared attributes, so an optional
 
 <VersionBadge type="changed" version="v5.5.0" />
 
-A request body that cannot be decoded answers `400`. Before v5.5.0, the application port answered `500`; the Operations API already answered `400`.
+A request body that Harper cannot decode answers `400`. Before v5.5.0, the application port answered `500`; the Operations API already answered `400`. A resource that never reads its body still answers for itself, and a [handler you register](#custom-content-types) chooses its own status by throwing an error with a `statusCode`.
 
-MessagePack encoders can write a value once and refer to it from several places, or from inside itself. In [msgpackr](https://github.com/kriszyp/msgpackr) this is the `structuredClone` option. Harper refuses a request that contains such a reference and stores nothing from it:
+MessagePack encoders can write a value once and refer to it from several places, or from inside itself. In [msgpackr](https://github.com/kriszyp/msgpackr) this is the `structuredClone` option. Harper refuses a MessagePack request that contains such a reference and stores nothing from it. CBOR requests are decoded as before.
 
 | Sent over                                        | Harper answers                          |
 | ------------------------------------------------ | --------------------------------------- |
@@ -68,6 +68,8 @@ MessagePack encoders can write a value once and refer to it from several places,
 | WebSocket                                        | Closes that connection with code `1007` |
 | MQTT, in a publish                               | Sends that client a DISCONNECT          |
 | MQTT, in a will                                  | Refuses the connection in the CONNACK   |
+
+A WebSocket or MQTT connection sends MessagePack when it was opened with `Content-Type: application/x-msgpack`.
 
 Send each value in full instead. Record structures (`useRecords`) are not references and still work, and so does `structuredClone` when no value repeats. Responses are encoded as before.
 

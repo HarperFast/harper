@@ -1,7 +1,3 @@
-/**
- * MessagePack lets one value be referenced from several places, and a stored record writes each reference out in full,
- * so a request that contains one is refused on every transport and stores nothing.
- */
 import { suite, test, before, after } from 'node:test';
 import { deepStrictEqual, ok, rejects, strictEqual } from 'node:assert';
 import { once } from 'node:events';

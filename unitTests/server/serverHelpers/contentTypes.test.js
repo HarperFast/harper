@@ -5,6 +5,7 @@ const http = require('node:http');
 const { Readable } = require('node:stream');
 const { generate } = require('mqtt-packet');
 const testUtils = require('../../testUtils.js');
+const { packageBindings } = require('../../packageBindings.mts');
 testUtils.preTestPrep();
 
 const {
@@ -1205,7 +1206,7 @@ describe('contentTypes – toCsvStream wildcard columns', function () {
 });
 
 describe('contentTypes – request decoding', function () {
-	const { pack, Packr } = require('msgpackr');
+	const { addExtension, pack, Packr } = packageBindings('msgpackr');
 	const { encode: encodeCbor } = require('cbor-x');
 	const MSGPACK = 'application/x-msgpack';
 	const sharing = new Packr({ structuredClone: true, useRecords: false });
@@ -1230,6 +1231,32 @@ describe('contentTypes – request decoding', function () {
 	it('refuses shared references in the descriptor of a blob', function () {
 		const body = inlineBlob({ note: [shared, shared] }, sharing);
 		assert.throws(() => getDeserializer(MSGPACK)(body), /Structured clone extension is disabled/);
+	});
+
+	it('keeps refusing references in a later blob when an extension decodes a request of its own', function () {
+		class Nested {}
+		addExtension({
+			Class: Nested,
+			type: 99,
+			pack: () => pack([1]),
+			unpack: (data) => getDeserializer(MSGPACK)(data),
+		});
+		const nested = pack(new Nested());
+		const body = Buffer.concat([Buffer.from([0x92]), nested, inlineBlob({ note: [shared, shared] }, sharing)]);
+		assert.throws(() => getDeserializer(MSGPACK)(body), /Structured clone extension is disabled/);
+	});
+
+	it('keeps no record definition from one blob for the next', function () {
+		const blobWith = (descriptor) => {
+			const content = Buffer.from('92' + descriptor + 'c40178', 'hex');
+			return Buffer.concat([Buffer.from([0xc7, content.length, 11]), content]);
+		};
+		// msgpackr keeps two-byte record ids below 32 under negative keys, which resetting an array's length leaves
+		const definesRecord = blobWith('d5724002' + '91a6736563726574' + '01');
+		const refersToIt = blobWith('d5724000' + '91a161' + '400205');
+		const deserialize = getDeserializer(MSGPACK);
+		assert.strictEqual(deserialize(definesRecord).secret, 1);
+		assert.throws(() => deserialize(refersToIt));
 	});
 
 	it('decodes ordinary messages after a refusal', async function () {
@@ -1276,16 +1303,22 @@ describe('contentTypes – request decoding', function () {
 		});
 	}
 
-	it('keeps a status the deserializer chose', async function () {
-		contentTypes.set('application/x-refusing', {
-			deserialize() {
-				throw Object.assign(new Error('not acceptable'), { statusCode: 422 });
-			},
+	for (const [name, properties] of [
+		['with a status', { statusCode: 422 }],
+		['without one', {}],
+	]) {
+		it(`leaves an error ${name} from an application's deserializer as it is`, async function () {
+			const thrown = Object.freeze(Object.assign(new Error('from the application'), properties));
+			contentTypes.set('application/x-refusing', {
+				deserialize() {
+					throw thrown;
+				},
+			});
+			try {
+				await assert.rejects(readBody('application/x-refusing', Buffer.from('x')), (error) => error === thrown);
+			} finally {
+				contentTypes.delete('application/x-refusing');
+			}
 		});
-		try {
-			await assert.rejects(readBody('application/x-refusing', Buffer.from('x')), { statusCode: 422 });
-		} finally {
-			contentTypes.delete('application/x-refusing');
-		}
-	});
+	}
 });

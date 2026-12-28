@@ -11,7 +11,7 @@
  *   - Note that for compressed data, the size is the uncompressed size, and the compressed size in the file
  */
 
-import { addExtension, Packr } from 'msgpackr';
+import { addExtension, Packr, type Unpackr } from 'msgpackr';
 import {
 	readFile,
 	rename,
@@ -3807,16 +3807,16 @@ export function collectRetainedFileIds(record: any): Set<string> | undefined {
 }
 
 const copyingUnpacker = new Packr({ copyBuffers: true, mapsAsObjects: true });
-const requestBlobUnpacker = new Packr({ copyBuffers: true, mapsAsObjects: true, structuredClone: false });
+const requestBlobUnpacker = new Packr({ copyBuffers: true, useRecords: false, structuredClone: false });
 let blobUnpacker = copyingUnpacker;
 
-/** Decode a request: a blob in it is refused shared references, as the rest of the message is by its own unpacker. */
-export function decodeRequestBlobs<T>(decode: () => T): T {
+export function unpackWithRequestBlobs(unpacker: Unpackr, data: Buffer): unknown {
+	const outerUnpacker = blobUnpacker;
 	blobUnpacker = requestBlobUnpacker;
 	try {
-		return decode();
+		return unpacker.unpack(data);
 	} finally {
-		blobUnpacker = copyingUnpacker;
+		blobUnpacker = outerUnpacker;
 	}
 }
 

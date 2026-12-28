@@ -17,7 +17,7 @@ import {
 	errorToString as harperErrorToString,
 	errorForLog as harperErrorForLog,
 } from '../../utility/logging/harper_logger.ts';
-import { Blob, decodeRequestBlobs } from '../../resources/blob.ts';
+import { Blob, unpackWithRequestBlobs } from '../../resources/blob.ts';
 // TODO: Only load this if fastify is loaded
 import fp from 'fastify-plugin';
 import { parseMultipartRequest, releaseUnreadUpload } from './multipartParser.ts';
@@ -186,7 +186,7 @@ mediaTypes.set('application/x-msgpack', {
 // not the registered handler, which also decodes source responses and an application's own data
 const requestUnpackr = new Unpackr({ useRecords: false, structuredClone: false });
 function unpackRequest(data: Buffer): unknown {
-	return decodeRequestBlobs(() => requestUnpackr.unpack(data));
+	return unpackWithRequestBlobs(requestUnpackr, data);
 }
 function csvColumns(data: any, target: any, resource: any) {
 	if (typeof data?.getColumns === 'function') return { columns: data.getColumns() };
@@ -392,6 +392,19 @@ const genericHandler = {
 };
 mediaTypes.set('*/*', genericHandler);
 mediaTypes.set('', genericHandler);
+// a failure in a handler that an application registered can be its own, so only these answer 400
+const builtInBodyDeserializers = new Map<Deserialize, Deserialize>();
+for (const { deserialize } of mediaTypes.values()) {
+	if (!deserialize) continue;
+	const decodeRequest = deserialize === unpack ? unpackRequest : deserialize;
+	builtInBodyDeserializers.set(deserialize, (data) => {
+		try {
+			return decodeRequest(data);
+		} catch (error) {
+			throw new ClientError(error, 400);
+		}
+	});
+}
 function initializeSerialization() {
 	const previousStringify = JSONStringify;
 	const useBigInt = envMgr.get(CONFIG_PARAMS.SERIALIZATION_BIGINT) !== false;
@@ -946,26 +959,19 @@ export function getDeserializer(
 		? mediaTypes.get(contentType.rawType) || mediaTypes.get(contentType.type)
 		: undefined;
 	const multipart = !handler?.deserialize && contentType.type === 'multipart/form-data';
-	const deserialize =
-		handler?.deserialize === unpack ? unpackRequest : handler?.deserialize || deserializerUnknownType(contentType);
+	const deserialize = handler?.deserialize || deserializerUnknownType(contentType);
 	if (streaming && streamValues && multipart)
 		return (stream, source) => deserializeMultipartStream(stream, contentTypeString, signalOf(source));
-	if (!streaming) return deserialize;
+	if (!streaming) return deserialize === unpack ? unpackRequest : deserialize;
 	return (stream: RequestBodyStream) => {
-		const body = streamToBuffer(stream).then((data) =>
-			multipart ? deserializeMultipartForm(data, contentTypeString) : decodeBody(deserialize, data)
+		const body = streamToBuffer(stream).then(
+			multipart
+				? (data) => deserializeMultipartForm(data, contentTypeString)
+				: (builtInBodyDeserializers.get(deserialize) ?? deserialize)
 		);
 		if (multipart) body.catch(() => {});
 		return body;
 	};
-}
-
-function decodeBody(deserialize: Deserialize, data: Buffer): unknown {
-	try {
-		return deserialize(data);
-	} catch (error) {
-		throw (error?.statusCode ?? error?.status) ? error : new ClientError(error, 400);
-	}
 }
 
 function deserializerUnknownType(contentType: ContentType): Deserialize {
