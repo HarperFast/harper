@@ -14,6 +14,7 @@ require('#src/server/serverHelpers/serverUtilities');
 
 const admin = { role: { permission: { super_user: true } } };
 const JSON_ONLY = { accept: 'application/json' };
+const isRocksDB = process.env.HARPER_STORAGE_ENGINE !== 'lmdb';
 let sequence = 0;
 
 function rest(resources, options = {}) {
@@ -277,6 +278,59 @@ describe('REST serves stored records as data', () => {
 		}
 	});
 
+	it('serves a record read back after a write to it', async () => {
+		const meta = { headers: { 'x-stored': 'yes' }, status: 418 };
+		// the arguments are (data, target), or (target, data) without an instance
+		const readBack = (Base, target) =>
+			class extends Base {
+				async patch(...args) {
+					await super.patch(...args);
+					return super.get(args[target]);
+				}
+				async put(...args) {
+					await super.put(...args);
+					return super.get(args[target]);
+				}
+			};
+		const modes = {
+			Default: readBack(Records, 1),
+			False: readBack(classes.False, 0),
+			True: readBack(classes.True, 1),
+			Static: class extends Records {
+				static async patch(target, data) {
+					await super.patch(target, data);
+					return super.get(target);
+				}
+				static async put(target, data) {
+					await super.put(target, data);
+					return super.get(target);
+				}
+			},
+		};
+		await Records.put({ id: 'written', headers: { 'x-stored': 'yes' }, status: 418, meta });
+		const send = serve(modes);
+		for (const name in modes) {
+			for (const method of ['PUT', 'PATCH']) {
+				for (const headers of [{ 'x-stored': 'yes' }, 'plain text']) {
+					// loadAsInstance = true applies a select to reads only
+					for (const query of name === 'True' ? [''] : ['', '?select(id,headers,status)', '?select(meta)']) {
+						const label = `${name} ${method} ${JSON.stringify(headers)} ${query}`;
+						const data = { id: 'written', name: 'kept', headers, status: 418, meta };
+						const response = await send(method, `/${name}/written${query}`, JSON_ONLY, { data });
+						assert.strictEqual(response.headers.get('x-stored') ?? null, null, label);
+						// LMDB does not show the write inside its own transaction, so there can be nothing to select
+						if (!isRocksDB && response.status === 204) continue;
+						assert.strictEqual(response.status, 200, label);
+						if (!isRocksDB) continue;
+						const body = await jsonOf(response);
+						if (query === '?select(meta)') assert.deepStrictEqual(body, meta, label);
+						else assert.deepStrictEqual(body.headers, headers, label);
+					}
+				}
+			}
+		}
+	});
+
 	it('delivers the record in an event-stream snapshot', async () => {
 		const response = await request('GET', '/Default/data', { accept: 'text/event-stream' });
 		assert.strictEqual(response.status, 200);
@@ -454,6 +508,33 @@ describe('REST reads of tables with a source', () => {
 			}
 		}
 		assert.strictEqual(calls, 2);
+	});
+
+	it('replays it from an instance that code returns', async () => {
+		const Base = makeTable('InstanceCache', [
+			{ name: 'headers', type: 'Any' },
+			{ name: 'data', type: 'Any' },
+		]);
+		Base.sourcedFrom({ get: () => sourceResponse({ from: 'source' }, 'yes', 203) });
+		const request = serve({
+			Returned: class extends Base {
+				get() {
+					return this;
+				}
+			},
+			Mutable: class extends Base {
+				static loadAsInstance = true;
+				static getReturnMutable = true;
+			},
+		});
+		for (const name of ['Returned', 'Mutable']) {
+			for (const read of ['filled', 'cached']) {
+				const response = await request('GET', `/${name}/${name}`);
+				assert.strictEqual(response.status, 203, `${name} ${read}`);
+				assert.deepStrictEqual(await jsonOf(response), { from: 'source' }, `${name} ${read}`);
+				await committed(Base, name);
+			}
+		}
 	});
 
 	it('replays it for each class that gives one store a source of its own', async () => {

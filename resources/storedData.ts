@@ -1,8 +1,4 @@
-/**
- * Whether a value came out of a table, so that what its attributes are called means nothing to HTTP. Tables define it
- * on the prototypes of the records they hand out; `marks` answers for a value that has no such prototype. A spread or
- * `Object.assign` copy has neither.
- */
+/** On the prototypes of the records a table hands out; `marks` answers for a value without one. A copy has neither. */
 export const STORED_DATA = Symbol('storedData');
 const marks = new WeakMap<object, boolean>();
 
@@ -12,6 +8,11 @@ export function storedDataMark(value: any): boolean | undefined {
 
 export function isResponseObject(value: any): boolean {
 	return Boolean(value?.headers && storedDataMark(value) !== true);
+}
+
+/** Whether `value` itself was marked, as opposed to inheriting its table's answer. */
+export function isMarkedStoredData(value: any): boolean {
+	return marks.has(value);
 }
 
 /** `value` must not be shared with a reader that could return it as a response: the mark stays on it. */

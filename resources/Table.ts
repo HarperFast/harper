@@ -221,7 +221,14 @@ import {
 } from './search.ts';
 import { logger } from '../utility/logging/logger.ts';
 import { isStaticResourceInstance } from './staticResourceDispatch.ts';
-import { STORED_DATA, isPlainObject, isResponseObject, markStoredData, storedAttributeValue } from './storedData.ts';
+import {
+	STORED_DATA,
+	isPlainObject,
+	isResponseObject,
+	markStoredData,
+	storedAttributeValue,
+	storedDataMark,
+} from './storedData.ts';
 import {
 	addToChanges,
 	mergeUpdateChanges,
@@ -5827,8 +5834,9 @@ export function makeTable(options): TableResourceClass {
 			}
 			if (!constructor.getReturnMutable) {
 				// if we are not explicitly using getReturnMutable, return the frozen record
-				const record = this.#record;
+				let record: any = this.#record;
 				const select = target?.select;
+				if (record && (select || record.headers)) record = markStoredRecord(record);
 				if (select && record != null && constructor.loadAsInstance !== true) {
 					TableResource._refuseScopedRelationships(select, this.getContext());
 					const transform = transformForSelect(select, this.constructor);
@@ -15011,6 +15019,12 @@ export function makeTable(options): TableResourceClass {
 		} finally {
 			resolvingStoredData = false;
 		}
+	}
+	/** After a write, an instance holds the object that was stored. The caller can hold it too, so a copy is marked. */
+	function markStoredRecord(record: any) {
+		return typeof record === 'object' && storedDataMark(record) === undefined
+			? markStoredData({ ...record }, rowsAreStoredData())
+			: record;
 	}
 	/** Another node's record arrives without this table's record prototype. */
 	function markResidentRecord(loaded: Entry | undefined) {

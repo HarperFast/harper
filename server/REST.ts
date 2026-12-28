@@ -61,7 +61,7 @@ import {
 import { Request } from '../server/serverHelpers/Request.ts';
 import { RequestTarget } from '../resources/RequestTarget.ts';
 import { entryMap } from '../resources/RecordEncoder.ts';
-import { isResponseObject, storedDataMark } from '../resources/storedData.ts';
+import { isMarkedStoredData, isResponseObject } from '../resources/storedData.ts';
 import {
 	evaluatePreconditions,
 	hasPreconditions,
@@ -98,7 +98,7 @@ function finalizeResponse(
 	if (Object.isFrozen(responseData)) {
 		// make a copy if it is a frozen record
 		responseData = Object.assign({}, responseData);
-	} else if (entryMap.has(responseData) || storedDataMark(responseData) !== undefined) {
+	} else if (entryMap.has(responseData) || isMarkedStoredData(responseData)) {
 		// A table/cache record handed to us for the response is also the live object that the
 		// resolving read queued for its store commit (see getFromSource in Table.ts, which shares
 		// one object so the response reflects commit-stamped timestamps). Mutating it below —
