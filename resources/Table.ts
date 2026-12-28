@@ -232,6 +232,7 @@ import {
 	hasChanges,
 	plainPayload,
 	plainRoot,
+	assignedFields,
 	ASSERT_TRACKED_WRITABLE,
 	GET_TRACKED_WRITE_GENERATION,
 } from './tracked.ts';
@@ -7646,8 +7647,7 @@ export function makeTable(options): TableResourceClass {
 			// validation is picked up
 			const usesInstanceChanges = recordUpdate === undefined || recordUpdate === this.#changes;
 			const tracksInstance = !fullUpdate && usesInstanceChanges;
-			// a payload can carry tracked objects, as a spread of one does; a full update of the instance can be given
-			// them until validate runs
+			// a full update of the instance can be given tracked objects until validate runs, so it is made plain there
 			let instanceUpdate, plainUpdate;
 			// a replicated or replayed one was decoded, so it holds none
 			if (!usesInstanceChanges && !transaction.isReplay && !isReplicationApply(transaction))
@@ -12778,13 +12778,10 @@ export function makeTable(options): TableResourceClass {
 							);
 						} else {
 							const properties = attribute.properties;
-							let changes;
 							for (let i = 0, l = properties.length; i < l; i++) {
 								const attribute = properties[i];
 								if (attribute.relationship || attribute.computed) {
-									// a tracked sub-object also holds what is stored; its pending changes are what is assigned
-									changes ??= typeof value.getChanges === 'function' ? (value.getChanges() ?? {}) : value;
-									if (Object.hasOwn(changes, attribute.name)) {
+									if (Object.hasOwn(assignedFields(value), attribute.name)) {
 										addError(
 											`${name}.${attribute.name}`,
 											'computed',

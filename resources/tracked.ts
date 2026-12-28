@@ -29,7 +29,7 @@ function assertWritable(target, generation?) {
 
 // like Object.create(null), but V8 keeps its instances in fast mode
 function ChangeSet() {}
-ChangeSet.prototype = Object.create(null);
+ChangeSet.prototype = Object.freeze(Object.create(null));
 
 function getChanges(target) {
 	target = stateOf(target);
@@ -402,6 +402,12 @@ function readCopy(owner: any, name: string, sourceValue: any) {
 	copies.set(name, { source: sourceValue, copy });
 	return copy;
 }
+/** A Date or Bytes value can be edited in place, so a copy of one; any other value as it is */
+function detached(value) {
+	if (value instanceof Date) return new Date(value.getTime());
+	if (value instanceof Uint8Array) return Uint8Array.prototype.slice.call(value);
+	return value;
+}
 function trackObject(sourceObject: any, typeDef?: any, writableOwner?: any) {
 	// lazily instantiate in case of recursive structures
 	let TrackedObject;
@@ -528,10 +534,8 @@ export class GenericTrackedObject<T extends object = any> {
 			if (typeof name === 'symbol') return Reflect.getOwnPropertyDescriptor(target, name);
 			if (!target.#holds(name)) return undefined;
 			let value = GenericTrackedObject.#proxyHandler.get(target, name, target.#proxy);
-			// a read hands out an assigned Date or Bytes itself
-			if (value instanceof Date) value = new Date(value.getTime());
-			else if (value instanceof Uint8Array && target.#changes?.[name] === value)
-				value = Uint8Array.prototype.slice.call(value);
+			// a read copies what is stored, but hands out an assigned Date or Bytes itself
+			if (target.#changes?.[name] === value) value = detached(value);
 			return { value, writable: true, enumerable: true, configurable: true };
 		},
 		defineProperty(target, name, descriptor) {
@@ -651,27 +655,27 @@ let hasTrackedValues = false;
 const TOO_DEEP = Symbol('too-deep');
 const MAX_DEPTH = 1000;
 /**
- * The value with each nested tracked object and array in it, as a spread carries along, replaced by its data. Only plain
- * objects and arrays are walked; a value that holds none, or is deeper than MAX_DEPTH (it may refer to itself), is
- * returned as it is.
+ * The value with each nested tracked object and array in it, as a spread carries along, replaced by a copy of its data,
+ * since validation converts values in place and a stored record is frozen. Only plain objects and arrays are walked; a
+ * value that holds none, or is deeper than MAX_DEPTH (it may refer to itself), is returned as it is.
  */
-function plainData(value, dataOf = collapseData) {
+function plainData(value) {
 	if (!hasTrackedValues) return value;
 	try {
-		return withoutTracked(value, dataOf, 0);
+		return withoutTracked(value, 0);
 	} catch (error) {
 		if (error === TOO_DEEP) return value;
 		throw error;
 	}
 }
-function withoutTracked(value, dataOf, depth: number) {
+function withoutTracked(value, depth: number) {
 	if (value === null || typeof value !== 'object') return value;
 	const prototype = Object.getPrototypeOf(value);
 	let isArray = prototype === Array.prototype;
 	if (!isArray && prototype !== ObjectPrototype) {
-		if (value[TRACKED_STATE] || value instanceof TrackedArray) return dataOf(value);
+		if (value[TRACKED_STATE] || value instanceof TrackedArray) return editableData(value);
 		isArray = Array.isArray(value);
-		if (!isArray && !isPlainObject(value)) return value;
+		if (!isArray && prototype !== ChangeSet.prototype && !isPlainObject(value)) return value;
 	}
 	if (depth === MAX_DEPTH) throw TOO_DEEP;
 	let copy;
@@ -679,31 +683,33 @@ function withoutTracked(value, dataOf, depth: number) {
 		for (let i = 0, l = value.length; i < l; i++) {
 			const element = value[i];
 			if (element === null || typeof element !== 'object') continue;
-			const data = withoutTracked(element, dataOf, depth + 1);
+			const data = withoutTracked(element, depth + 1);
 			if (data !== element) (copy ??= value.slice())[i] = data;
 		}
 	} else {
 		for (const key in value) {
 			const child = value[key];
 			if (child === null || typeof child !== 'object') continue;
-			const data = withoutTracked(child, dataOf, depth + 1);
+			const data = withoutTracked(child, depth + 1);
 			if (data !== child) (copy ??= { ...value })[key] = data;
 		}
 	}
 	return copy ?? value;
 }
-// validation converts values in place, and a stored record is frozen
 function editableData(value) {
 	if (value === null || typeof value !== 'object') return value;
 	const data = isTracked(value) ? collapseData(value) : value;
 	if (Array.isArray(data)) return data.map((element) => editableData(element));
-	if (!isPlainObject(data)) return data;
+	if (!isPlainObject(data)) return detached(data);
 	const copy = { ...data };
 	for (const key in copy) copy[key] = editableData(copy[key]);
 	return copy;
 }
-export function plainPayload(payload) {
-	return plainData(payload, editableData);
+export { plainData as plainPayload };
+/** The fields a nested value assigns: a tracked object also holds what is stored */
+export function assignedFields(value) {
+	const state = value[TRACKED_STATE];
+	return state ? (state.getChanges() ?? {}) : value;
 }
 export function plainRoot(payload) {
 	return payload?.[TRACKED_STATE] ? editableData(payload) : payload;
@@ -950,7 +956,7 @@ export function collapseChanges(target, changes, includeOwnProperties: boolean |
 			const state = stateOf(value);
 			if (source && state.getRecord() === source[key] && !hasChanges(state)) committed = OMITTED;
 			else committed = state.constructor === Array ? materializeArray(state) : collapseData(state);
-		} else committed = plainData(value, editableData);
+		} else committed = plainData(value);
 		if (committed !== value && patch === changes) {
 			patch = Object.create(null);
 			for (const priorKey in changes) {

@@ -491,18 +491,22 @@ describe('Nested objects of a tracked record behave like the plain objects they 
 	});
 
 	it('does not tie an instance to the nested object it was updated from', async () => {
-		await NestedTable.put('tie', { anyMeta: { a: 1 } });
+		await NestedTable.put('tie', { anyMeta: { a: 1, when: new Date(WHEN), bytes: Buffer.from([1]) } });
 		await NestedTable.put('tie-target', { title: 't' });
 		await transaction(async (context) => {
 			const record = await NestedTable.update('tie', context);
 			const target = await NestedTable.update('tie-target', record.anyMeta, context);
 			target.title = 'edited';
-			assert.deepStrictEqual({ ...record.anyMeta }, { a: 1 });
+			target.when.setTime(0);
+			target.bytes[0] = 0;
 		});
 		const target = await NestedTable.get('tie-target');
 		assert.strictEqual(target.title, 'edited');
 		assert.strictEqual(target.a, 1);
-		assert.deepStrictEqual(plain((await NestedTable.get('tie')).anyMeta), { a: 1 });
+		assert.deepStrictEqual(
+			plain((await NestedTable.get('tie')).anyMeta),
+			plain({ a: 1, when: new Date(WHEN), bytes: Buffer.from([1]) })
+		);
 	});
 
 	it('gives a caching source plain data, and stores plain data the source returns', async () => {
@@ -627,33 +631,68 @@ describe('Nested objects of a tracked record behave like the plain objects they 
 		assert.deepStrictEqual((await NestedTable.get('converted')).typedMeta.when, new Date(WHEN));
 	});
 
-	it('converts a stored value in an array that is reassigned from its own elements', async () => {
+	it('converts stored values in a branch that is rebuilt from its own parts', async () => {
 		const text = new Date(WHEN).toISOString();
-		const Items = table({
-			table: 'NestedItems',
+		const when = new Date(WHEN);
+		const child = { name: 'child', type: 'Child', properties: [{ name: 'when', type: 'Date' }] };
+		const Rebuilt = table({
+			table: 'NestedRebuilt',
 			database: 'test_nested_tracked',
 			attributes: [
 				{ name: 'id', isPrimaryKey: true },
-				{ name: 'items', type: 'array', elements: { type: 'NestedMeta', properties: nestedProperties } },
+				{
+					name: 'items',
+					type: 'array',
+					elements: { type: 'Item', properties: [{ name: 'when', type: 'Date' }, child] },
+				},
+				{ name: 'outer', type: 'Outer', properties: [{ name: 'meta', type: 'Meta', properties: [child] }] },
 			],
 		});
 		// a source's record is stored without validation, so its dates can be text
-		Items.sourcedFrom({
-			get: () => ({ items: [{ name: 'a', when: text }, { name: 'b' }, { name: 'c', when: text }] }),
+		const item = (name) => ({ name, when: text, child: { when: text } });
+		Rebuilt.sourcedFrom({
+			get: () => ({ items: [item('a'), item('b'), item('c')], outer: { meta: { child: { when: text } } } }),
 		});
-		await Items.get('one');
-		await waitFor(() => Items.primaryStore.getEntry('one')?.value, { message: 'the fill to commit' });
+		const edit = async (id, change) => {
+			await Rebuilt.get(id);
+			await waitFor(() => Rebuilt.primaryStore.getEntry(id)?.value, { message: 'the fill to commit' });
+			await transaction(async (context) => change(await Rebuilt.update(id, context)));
+			return Rebuilt.primaryStore.getEntry(id).value;
+		};
+		const filtered = await edit('filter', (record) => {
+			record.items = record.items.filter((element) => element.name !== 'b');
+		});
+		const converted = (name) => ({ name, when, child: { when } });
+		assert.deepStrictEqual(plain(filtered.items), plain([converted('a'), converted('c')]));
+		const element = await edit('element', (record) => {
+			const { child } = record.items[0];
+			record.items = [{ name: 'a', child, age: 4 }];
+		});
+		assert.deepStrictEqual(plain(element.items), plain([{ name: 'a', child: { when }, age: 4 }]));
+		const nested = await edit('nested', (record) => {
+			record.outer.meta = { child: record.outer.meta.child, note: 'x' };
+		});
+		assert.deepStrictEqual(plain(nested.outer.meta), plain({ child: { when }, note: 'x' }));
+	});
+
+	it('gives the source plain data when the instance itself is put', async () => {
+		const received = [];
+		const Put = table({
+			table: 'NestedPut',
+			database: 'test_nested_tracked',
+			attributes: [{ name: 'id', isPrimaryKey: true }, { name: 'anyMeta' }],
+		});
+		Put.sourcedFrom({ get: () => ({ anyMeta: stored() }), put: (id, data) => void received.push(data) });
+		await Put.get('one');
+		await waitFor(() => Put.primaryStore.getEntry('one')?.value, { message: 'the fill to commit' });
 		await transaction(async (context) => {
-			const record = await Items.update('one', context);
-			record.items = record.items.filter((item) => item.name !== 'b');
+			const record = await Put.update('one', context);
+			record.anyMeta = { ...record.anyMeta, note: 'x' };
+			await record.put();
 		});
-		assert.deepStrictEqual(
-			plain(Items.primaryStore.getEntry('one').value.items),
-			plain([
-				{ name: 'a', when: new Date(WHEN) },
-				{ name: 'c', when: new Date(WHEN) },
-			])
-		);
+		assert.strictEqual(received.length, 1);
+		assert.strictEqual(containsTracked(received), false);
+		assert.deepStrictEqual(plain(received[0].anyMeta), plain({ ...stored(), note: 'x' }));
 	});
 
 	it('applies the rules of a sealed type with a computed attribute to a spread and a delete', async () => {
