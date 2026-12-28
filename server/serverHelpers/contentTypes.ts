@@ -391,7 +391,6 @@ const genericHandler = {
 };
 mediaTypes.set('*/*', genericHandler);
 mediaTypes.set('', genericHandler);
-// an application's own handler can fail for reasons of its own, so it answers 500 unless it sets a status
 const builtInBodyDeserializers = new Map<Deserialize, Deserialize>();
 for (const { deserialize } of mediaTypes.values()) {
 	if (deserialize)
@@ -983,11 +982,11 @@ function deserializerUnknownType(contentType: ContentType): Deserialize {
 		// convert the data to a string since it is text (using the provided charset if specified)
 		let charset = contentType.parameters?.charset;
 		if (charset) {
-			if (charset[0] === '"') charset = charset.replace(/^"(.*)"$/, '$1');
+			if (charset[0] === '"' && charset.at(-1) === '"') charset = charset.slice(1, -1);
 			if (!isBufferEncoding(charset)) {
-				const error = Object.assign(new TypeError(`Unknown encoding: ${charset}`), { code: 'ERR_UNKNOWN_ENCODING' });
 				return () => {
-					throw new ClientError(error, 400);
+					const error = new TypeError(`Unknown encoding: ${charset}`);
+					throw new ClientError(Object.assign(error, { code: 'ERR_UNKNOWN_ENCODING' }), 400);
 				};
 			}
 		} else charset = 'utf-8';
