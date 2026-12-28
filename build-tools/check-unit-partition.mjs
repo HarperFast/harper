@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // CI runs the full unitTests/resources tree through three shard scripts on both engines; other
-// jobs run only named files, so a glob, LMDB script or LMDB matrix edit that drops a file silently
-// loses coverage.
+// jobs run only named files, so a glob, LMDB script or matrix edit that drops a file silently loses
+// coverage.
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
@@ -97,17 +97,11 @@ const lmdbShardExpected = new Set([
 	'npm run test:unit:lmdb:non-resources',
 ]);
 const lmdbShardOwners = new Map();
-const { jobs } = parse(readFileSync('.github/workflows/unit-test.yml', 'utf8'));
-const { matrix } = jobs['unit-test'].strategy;
-const matrixScripts = new Set(
-	matrix.include.filter((row) => matrix.shard.includes(row.shard)).map((row) => row.script)
-);
 for (const shard of [
 	'test:unit:lmdb:resources:core:a-n',
 	'test:unit:lmdb:resources:core:o-z',
 	'test:unit:lmdb:other',
 ]) {
-	if (!matrixScripts.has(shard)) errors.push(`no unit-test.yml matrix shard runs ${shard}`);
 	for (const part of chainedCommands(shard)) {
 		if (!lmdbShardExpected.has(part))
 			errors.push(
@@ -119,6 +113,32 @@ for (const shard of [
 }
 for (const expected of lmdbShardExpected) {
 	if (!lmdbShardOwners.has(expected)) errors.push(`${expected} is in no LMDB CI shard`);
+}
+
+const shardScripts = {
+	'unit-test': {
+		'resources-core-a-n': 'test:unit:resources:core:a-n',
+		'resources-core-o-z': 'test:unit:resources:core:o-z',
+		'resources-indexes': 'test:unit:resources:indexes',
+		'lmdb-resources-a-n': 'test:unit:lmdb:resources:core:a-n',
+		'lmdb-resources-o-z': 'test:unit:lmdb:resources:core:o-z',
+		'lmdb-other': 'test:unit:lmdb:other',
+	},
+	'unit-test-source': {
+		'resources-core-a-n': 'test:unit:typestrip:resources:core:a-n',
+		'resources-core-o-z': 'test:unit:typestrip:resources:core:o-z',
+		'resources-indexes': 'test:unit:typestrip:resources:indexes',
+	},
+};
+const { jobs } = parse(readFileSync('.github/workflows/unit-test.yml', 'utf8'));
+for (const [job, expected] of Object.entries(shardScripts)) {
+	const { shard: shards, include } = jobs[job].strategy.matrix;
+	// A later include row for the same shard overrides an earlier one, as in GitHub Actions.
+	const scriptOf = new Map(include.map((row) => [row.shard, row.script]));
+	for (const [shard, script] of Object.entries(expected)) {
+		if (!shards.includes(shard) || scriptOf.get(shard) !== script)
+			errors.push(`unit-test.yml job ${job} must run ${script} as shard ${shard}`);
+	}
 }
 
 if (errors.length) {
