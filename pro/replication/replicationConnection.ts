@@ -15152,32 +15152,31 @@ export function replicateOverWS(
 			}
 			if (!localBlob) {
 				if (sweepDelivery && !stream.blob) sweepMinted = true;
-				else if (!sweepDelivery && stream.blob) sweepMintedBlobs?.delete(stream.blob);
-				if (stream.blob) {
-					localBlob = stream.blob;
-					skippedBlobReclaimer?.claim(localBlob);
-				} else {
-					// the receiver's own compression config does not apply to a stored-codec transfer (no recompress)
-					localBlob = stream.codec
+				// A sweep commits no reference, so the first live delivery to take its file starts the file's claims.
+				const firstClaim = !stream.blob || (!sweepDelivery && sweepMintedBlobs?.delete(stream.blob));
+				// the receiver's own compression config does not apply to a stored-codec transfer (no recompress)
+				localBlob =
+					stream.blob ??
+					(stream.codec
 						? createBlobFromStoredBody(stream, {
 								type: (remoteBlob as { type?: string }).type,
 								size: (remoteBlob as { size?: number }).size,
 								codec: stream.codec,
 							})
-						: createBlob(stream, remoteBlob);
-					if (LEADING_DUP_SKIP_ENABLED && originId !== undefined && leadingDupCursorByNode.has(originId))
-						(skippedBlobReclaimer ??= createSkippedBlobReclaimer(
-							deleteUncommittedBlob,
-							(blob, error) =>
-								logger.debug?.(connectionId, 'could not reclaim a fast-skipped blob', getFileId(blob), error),
-							(stream, streamKey) => blobsInFlight.get(streamKey) !== stream
-						)).track(
-							localBlob,
-							stream,
-							streamKey,
-							blobRestoreGeneration(tableSubscriptionToReplicator.auditStore?.rootStore)
-						);
-				}
+						: createBlob(stream, remoteBlob));
+				if (!firstClaim) skippedBlobReclaimer?.claim(localBlob);
+				else if (LEADING_DUP_SKIP_ENABLED && originId !== undefined && leadingDupCursorByNode.has(originId))
+					(skippedBlobReclaimer ??= createSkippedBlobReclaimer(
+						deleteUncommittedBlob,
+						(blob, error) =>
+							logger.debug?.(connectionId, 'could not reclaim a fast-skipped blob', getFileId(blob), error),
+						(stream, streamKey) => blobsInFlight.get(streamKey) !== stream
+					)).track(
+						localBlob,
+						stream,
+						streamKey,
+						blobRestoreGeneration(tableSubscriptionToReplicator.auditStore?.rootStore)
+					);
 				// start the save immediately. TODO: If we could add support for blobs to directly pass on a stream to the consumer
 				// we would skip this
 				finished = decodeFromDatabase(
