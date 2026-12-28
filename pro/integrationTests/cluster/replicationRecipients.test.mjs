@@ -70,8 +70,12 @@ const createTable = (node, database, table = TABLE) =>
 	ensureTableExists(node, { database, table, primary_key: 'id', attributes: [{ name: 'id', type: 'ID' }] });
 
 /** `replicatedConfirmation` left out takes the configured default, 1. */
-const write = (node, id, options) =>
-	postOperation(node, { operation: 'upsert', database: 'data', table: TABLE, records: [{ id }], ...options });
+const write = (node, id, options, signal) =>
+	postOperation(
+		node,
+		{ operation: 'upsert', database: 'data', table: TABLE, records: [{ id }], ...options },
+		{ signal }
+	);
 
 const holds = (node, id) =>
 	waitForCondition(
@@ -305,11 +309,9 @@ suite('replication recipients: a routed peer that leaves out a table', { timeout
 	let sender, receiver;
 
 	before(async () => {
-		// it sends nothing, so the sender does not learn of the receiver's tables
 		[sender, receiver] = await startPair(started, ['data'], {
 			directions: [undefined, { sends: false, receivesFrom: [{ database: 'data', excludeTables: [LEFT_OUT] }] }],
 		});
-		await createTable(receiver, 'data', LEFT_OUT);
 		await createTable(receiver, 'data');
 		await createTable(sender, 'data');
 		await write(sender, 'from-sender', { replicatedConfirmation: 0 });
@@ -324,8 +326,8 @@ suite('replication recipients: a routed peer that leaves out a table', { timeout
 		await createTable(sender, 'data', LEFT_OUT);
 		const confirmed = [];
 		const refused = await waitForCondition(
-			async () => {
-				const response = await write(sender, 'left-out', { table: LEFT_OUT, replicatedConfirmation: 1 });
+			async (signal) => {
+				const response = await write(sender, 'left-out', { table: LEFT_OUT, replicatedConfirmation: 1 }, signal);
 				if (response.status === 200) confirmed.push(response.body);
 				return response.status === 400 && response;
 			},
@@ -333,6 +335,16 @@ suite('replication recipients: a routed peer that leaves out a table', { timeout
 		);
 		assertRefused(refused, 1, 0);
 		assert.deepStrictEqual(confirmed, [], 'no write the receiver never gets is confirmed');
+	});
+
+	test('counts again once the sender drops the table', async () => {
+		await sendOperation(sender, { operation: 'drop_table', database: 'data', table: LEFT_OUT });
+		await waitForCondition(async (signal) => (await write(sender, 'after', {}, signal)).status === 200, {
+			timeoutMs: 60_000,
+			pollMs: 250,
+			description: 'the sender to count the receiver again',
+		});
+		await holds(receiver, 'after');
 	});
 });
 

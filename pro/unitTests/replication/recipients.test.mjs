@@ -6,8 +6,10 @@ import { table } from '#src/resources/databases';
 import { getIdOfRemoteNode } from '#src/resources/nodeIdMapping';
 import { getThisNodeName } from '#src/server/nodeName';
 import { getHDBNodeTable, getNodeURL, getReplicationSharedStatus } from '#src/pro/replication/knownNodes';
-import { SENDS_PARTIAL_POSITION } from '#src/pro/replication/sharedStatusSlots';
+import { fullSendCoverage, setSendCoverage } from '#src/pro/replication/sharedStatusSlots';
 import {
+	checkedPeers,
+	dropRemovedPeers,
 	getDrainPeers,
 	getRecoveryPeers,
 	getReplicationRecipients,
@@ -17,7 +19,6 @@ import {
 	routeOnlyPeerReturnsWrites,
 	rowAuthorizesSend,
 	sendsDatabaseTo,
-	stillPeers,
 } from '#src/pro/replication/recipients';
 
 const SELF = 'self';
@@ -271,6 +272,7 @@ describe('getReplicationRecipients', () => {
 			return recovery;
 		};
 		assert.deepStrictEqual(peers(undefined), ['recipient-one', 'recipient-routed']);
+		assert.deepStrictEqual(peers(null), ['recipient-one', 'recipient-routed'], 'a key left empty in YAML');
 		assert.deepStrictEqual(peers({ sends: true, receives: true }), ['recipient-one', 'recipient-routed']);
 		assert.deepStrictEqual(peers({ sends: true, receives: false }), ['recipient-one']);
 		assert.deepStrictEqual(peers({ sends: true, receivesFrom: [{ database: 'other' }] }), ['recipient-one']);
@@ -320,8 +322,11 @@ describe('getReplicationRecipients', () => {
 		const settings = { databases: '*', routes: [{ hostname: 'recipient-narrow' }], nodes: [] };
 		const status = getReplicationSharedStatus(auditStore, database, 'recipient-narrow');
 		assert.deepStrictEqual(recipients(settings, database), ['recipient-narrow']);
-		status[SENDS_PARTIAL_POSITION] = 1;
+		const counted = getReplicationRecipients(database);
+		assert.deepStrictEqual([...checkedPeers(counted, database)], [['recipient-narrow', fullSendCoverage(status)]]);
+		setSendCoverage(status, false);
 		assert.deepStrictEqual(recipients(settings, database), []);
+		assert.notStrictEqual(checkedPeers(counted, database).get('recipient-narrow'), undefined);
 		assert.deepStrictEqual(getDrainPeers(database).peers, ['recipient-narrow']);
 		const row = { name: 'recipient-narrow', replicates: true };
 		assert.deepStrictEqual(recipients({ ...settings, nodes: [row] }, database), ['recipient-narrow']);
@@ -329,10 +334,10 @@ describe('getReplicationRecipients', () => {
 
 	it('leaves out a peer removed between the check and the wait', () => {
 		configure({ databases: '*', nodes });
-		const checked = getReplicationRecipients(DB);
-		assert.deepStrictEqual([...stillPeers(checked).keys()], ['recipient-one', 'recipient-two']);
+		const checked = checkedPeers(getReplicationRecipients(DB), DB);
+		assert.deepStrictEqual([...dropRemovedPeers(checked).keys()], ['recipient-one', 'recipient-two']);
 		server.nodes = [{ ...nodes[1] }];
-		assert.deepStrictEqual([...stillPeers(checked).keys()], ['recipient-two']);
+		assert.deepStrictEqual([...dropRemovedPeers(checked).keys()], ['recipient-two']);
 	});
 
 	it("lets a removal ask a peer that this node's own row does not name", () => {

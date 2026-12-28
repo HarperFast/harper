@@ -49,7 +49,9 @@ import {
 	CONFIRMATION_STATUS_POSITION,
 	PEER_CONFIRMATION_MARKERS_POSITION,
 	REPLICATION_SHARED_STATUS_SLOTS,
-	SENDS_PARTIAL_POSITION,
+	fullSendCoverage,
+	noteUnknownTableSkipped,
+	setSendCoverage,
 } from '#src/pro/replication/sharedStatusSlots';
 
 function keyStatus(confirmed) {
@@ -398,7 +400,7 @@ describe('createConfirmationWaiter', () => {
 });
 
 describe('a peer the write was not checked against', () => {
-	const recipients = new Map([['recipient', { name: 'recipient', row: {} }]]);
+	const recipients = new Map([['recipient', undefined]]);
 
 	it('is not credited by its status when the wait starts', () => {
 		const confirmationsByNode = new Map([
@@ -433,25 +435,33 @@ describe('a peer the write was not checked against', () => {
 	});
 });
 
-describe('a peer whose sender skips a table', () => {
-	const partialStatus = (confirmed) => {
-		const status = keyStatus(confirmed);
-		status[SENDS_PARTIAL_POSITION] = 1;
-		return status;
-	};
-	const creditable = (peer) => new Map([['peer', { name: 'peer', ...peer }]]);
-	const credited = (status, peer) =>
-		countAlreadyConfirmedPeers(new Map([['peer', new Map([['data', status]])]]), 'data', 100, 0, creditable(peer)).size;
+describe('a peer whose sender may have skipped a table since the check', () => {
+	const credited = (status, coverage) =>
+		countAlreadyConfirmedPeers(
+			new Map([['peer', new Map([['data', status]])]]),
+			'data',
+			100,
+			0,
+			new Map([['peer', coverage]])
+		).size;
 
-	it('is credited only while it has a row', () => {
-		expect(credited(partialStatus(100), { row: {} })).to.equal(1);
-		expect(credited(partialStatus(100), { route: {} })).to.equal(0);
-		expect(credited(keyStatus(100), { route: {} })).to.equal(1);
+	it('is credited only if it has a row or its coverage has not moved', () => {
+		const status = keyStatus(100);
+		const before = fullSendCoverage(status);
+		expect(credited(status, before)).to.equal(1);
+		setSendCoverage(status, false);
+		expect(credited(status, before)).to.equal(0);
+		expect(credited(status, undefined)).to.equal(1);
+		// a table left out for part of the wait, and nothing left out any more
+		setSendCoverage(status, true);
+		expect(credited(status, before)).to.equal(0);
+		expect(credited(status, fullSendCoverage(status))).to.equal(1);
 	});
 
-	it('is not credited later in the wait, though a new subscription takes every table', async () => {
+	it('is not credited after a record of an unknown table was skipped', async () => {
 		const awaiting = new Set();
-		const peers = creditable({ route: {} });
+		const status = keyStatus(100);
+		const checked = new Map([['peer', fullSendCoverage(status)]]);
 		const wait = createConfirmationWaiter(
 			awaiting,
 			'data',
@@ -463,15 +473,16 @@ describe('a peer whose sender skips a table', () => {
 			undefined,
 			0,
 			undefined,
-			peers
+			checked
 		);
-		notifyConfirmedWaiters(awaiting, 'peer', partialStatus(0));
-		notifyConfirmedWaiters(awaiting, 'peer', keyStatus(100));
+		noteUnknownTableSkipped(status);
+		notifyConfirmedWaiters(awaiting, 'peer', status);
 		const error = await wait.then(
 			() => undefined,
 			(error) => error
 		);
 		expect(error?.statusCode).to.equal(504);
+		expect(fullSendCoverage(status), 'the next write counts the peer').to.not.equal(undefined);
 	});
 });
 

@@ -16,7 +16,7 @@ import {
 	type NodeRecord,
 } from './knownNodes.ts';
 import { isReplicatedDatabase } from './replicatedDatabases.ts';
-import { SENDS_PARTIAL_POSITION } from './sharedStatusSlots.ts';
+import { fullSendCoverage } from './sharedStatusSlots.ts';
 
 export interface ReplicationPeer {
 	name: string;
@@ -142,9 +142,10 @@ export function routeOnlyPeer(name: unknown): any {
 	return knownPeers().byName.get(name)?.route;
 }
 
+const statusesOfIdentified = new WeakMap<object, Map<string, Float64Array>>();
 // another worker can record an id at any time, so a name without one is looked up again after this long
 const MISSING_ID_RECHECK_MS = 50;
-const identified = new WeakMap<object, Map<string, Float64Array | number>>();
+const missingSince = new WeakMap<object, Map<string, number>>();
 
 /**
  * The replication status of a peer that has an origin id here. A route can name a node by an address its row does not
@@ -152,25 +153,32 @@ const identified = new WeakMap<object, Map<string, Float64Array | number>>();
  * would wait forever.
  */
 function identifiedStatus(name: string, databaseName: string): Float64Array | undefined {
+	const tables = databases[databaseName];
+	if (!tables) return;
+	let missing = missingSince.get(tables);
+	if (performance.now() - (missing?.get(name) ?? -Infinity) < MISSING_ID_RECHECK_MS) return;
 	let previous: any;
-	for (const tableName in databases[databaseName]) {
-		const auditStore = databases[databaseName][tableName]?.auditStore;
+	for (const tableName in tables) {
+		const auditStore = tables[tableName]?.auditStore;
 		if (!auditStore || auditStore === previous) continue;
 		previous = auditStore;
-		let names = identified.get(auditStore);
-		if (!names) identified.set(auditStore, (names = new Map()));
-		const found = names.get(name);
-		if (typeof found === 'object') return found;
-		const now = performance.now();
-		if (found !== undefined && now - found < MISSING_ID_RECHECK_MS) continue;
+		let statuses = statusesOfIdentified.get(auditStore);
+		let status = statuses?.get(name);
+		if (status) return status;
 		if (Object.hasOwn(exportIdMapping(auditStore), name)) {
-			const status = getReplicationSharedStatus(auditStore, databaseName, name);
-			names.set(name, status);
+			if (!statuses) statusesOfIdentified.set(auditStore, (statuses = new Map()));
+			statuses.set(name, (status = getReplicationSharedStatus(auditStore, databaseName, name)));
 			return status;
 		}
-		names.set(name, now);
 	}
+	if (!missing) missingSince.set(tables, (missing = new Map()));
+	missing.set(name, performance.now());
 }
+
+const sendCoverage = (name: string, databaseName: string): number | undefined => {
+	const status = identifiedStatus(name, databaseName);
+	return status && fullSendCoverage(status);
+};
 
 const isIdentified = (peer: ReplicationPeer, databaseName: string) =>
 	!!peer.row || !!identifiedStatus(peer.name, databaseName);
@@ -206,15 +214,25 @@ export function getReplicationRecipients(databaseName: string): ReplicationPeer[
 		({ name, row, route }) =>
 			row ||
 			(!getExcludedTablesForRouteEntries(route.replicates?.sendsTo, name, databaseName) &&
-				identifiedStatus(name, databaseName)?.[SENDS_PARTIAL_POSITION] !== 1)
+				sendCoverage(name, databaseName) !== undefined)
 	);
 }
 
-export function stillPeers(checked: Iterable<ReplicationPeer>): Map<string, ReplicationPeer> {
+/** The peers one write was checked against. One known only by a route has the coverage count it had then. */
+export type CheckedPeers = Map<string, number | undefined>;
+const LEAVES_OUT_A_TABLE = -1;
+
+export function checkedPeers(recipients: ReplicationPeer[], databaseName: string): CheckedPeers {
+	const checked: CheckedPeers = new Map();
+	for (const { name, row } of recipients)
+		checked.set(name, row ? undefined : (sendCoverage(name, databaseName) ?? LEAVES_OUT_A_TABLE));
+	return checked;
+}
+
+export function dropRemovedPeers(checked: CheckedPeers): CheckedPeers {
 	const { byName } = knownPeers();
-	const still = new Map<string, ReplicationPeer>();
-	for (const peer of checked) if (byName.has(peer.name)) still.set(peer.name, peer);
-	return still;
+	for (const name of checked.keys()) if (!byName.has(name)) checked.delete(name);
+	return checked;
 }
 
 const routeReceives = (replicates: any, name: string, databaseName: string): boolean =>

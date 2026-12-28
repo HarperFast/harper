@@ -70,8 +70,9 @@ export const CONFIRMATION_MARKERS_UNKNOWN = 0;
 export const CONFIRMATION_MARKERS_UNSUPPORTED = 1;
 export const CONFIRMATION_MARKERS_SUPPORTED = 2;
 export const RECORD_LOCK_HOMES_DIGEST_CHANGES_POSITION = allocate();
-// Written with PEER_CONFIRMATION_MARKERS_POSITION: 1 while that connection skips a replicating table.
-export const SENDS_PARTIAL_POSITION = allocate();
+// One Int32, written by that same connection: a count that only rises until the peer is removed, odd while the
+// connection leaves out a replicating table.
+export const SEND_COVERAGE_POSITION = allocate();
 
 export const REPLICATION_SHARED_STATUS_SLOTS = 64;
 export const ALLOCATED_SLOTS = cursor;
@@ -93,6 +94,32 @@ export const HOMES_DIGEST_WRITERS = HOMES_DIGEST_CHANGE - 1;
 
 export function homesDigestChangeWords(status: Float64Array): Int32Array {
 	return new Int32Array(status.buffer, status.byteOffset, status.length * 2);
+}
+
+const SEND_COVERAGE_WORD = SEND_COVERAGE_POSITION * 2;
+const coverageWords = (status: Float64Array) => new Int32Array(status.buffer, status.byteOffset, status.length * 2);
+
+/**
+ * The count, or undefined while a table is left out. A count that moved during a wait means a write may have been
+ * skipped, even if nothing is left out any more.
+ */
+export function fullSendCoverage(status: Float64Array): number | undefined {
+	const count = Atomics.load(coverageWords(status), SEND_COVERAGE_WORD);
+	return count & 1 ? undefined : count;
+}
+
+export function setSendCoverage(status: Float64Array, full: boolean): void {
+	const words = coverageWords(status);
+	for (;;) {
+		const count = Atomics.load(words, SEND_COVERAGE_WORD);
+		if (!(count & 1) === full) return;
+		if (Atomics.compareExchange(words, SEND_COVERAGE_WORD, count, count + 1) === count) return;
+	}
+}
+
+/** For a skipped record of a table the sending thread does not know, or not yet. */
+export function noteUnknownTableSkipped(status: Float64Array): void {
+	Atomics.add(coverageWords(status), SEND_COVERAGE_WORD, 2);
 }
 
 /**

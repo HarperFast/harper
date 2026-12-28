@@ -166,7 +166,8 @@ import {
 	LAST_SEND_LOG_BREAK_RECONNECT_TIME_POSITION,
 	ACKED_CONFIRMATION_MARKER_POSITION,
 	PEER_CONFIRMATION_MARKERS_POSITION,
-	SENDS_PARTIAL_POSITION,
+	noteUnknownTableSkipped,
+	setSendCoverage,
 	CONFIRMATION_MARKERS_SUPPORTED,
 	CONFIRMATION_MARKERS_UNKNOWN,
 	CONFIRMATION_MARKERS_UNSUPPORTED,
@@ -7674,8 +7675,9 @@ export function replicateOverWS(
 	// Sender: the highest marker sent on this socket, the bound on an acknowledgement it accepts. Receiver: a marker
 	// whose acknowledgement waits for blobs.
 	let lastConfirmationMarkerSent = 0;
-	/** Set while a subscription sends this node's own log. */
+	// both set only while a subscription sends this node's own log
 	let publishSendCoverage: (() => void) | undefined;
+	let sendCoverageStatus: Float64Array | undefined;
 	let heldConfirmationMarkerAck = 0;
 	let lastPostedPeerCapabilities: ResolvedPeerCapabilities | undefined;
 	let peerSupportsSubscriptionSetupAck = false;
@@ -11309,8 +11311,10 @@ export function replicateOverWS(
 							const tableId = auditRecord.tableId;
 							let tableEntry = tableById[tableId];
 							if (!tableEntry) {
-								tableEntry = tableById[tableId] = tableToTableEntry(tableSubscriptionToReplicator.tableById[tableId]);
+								const known = tableSubscriptionToReplicator.tableById[tableId];
+								tableEntry = tableById[tableId] = tableToTableEntry(known);
 								if (!tableEntry) {
+									if (!known && sendCoverageStatus) noteUnknownTableSkipped(sendCoverageStatus);
 									logger.debug?.('Not subscribed to table', tableId);
 									return skipAuditRecord();
 								}
@@ -11980,7 +11984,6 @@ export function replicateOverWS(
 								if (!schemaUpdateListener) {
 									schemaUpdateListener = onUpdatedTable((table) => {
 										if (table.databaseName === databaseName) {
-											publishSendCoverage?.();
 											sendDBSchema(databaseName);
 										}
 									});
@@ -12034,7 +12037,9 @@ export function replicateOverWS(
 									: undefined;
 								lastConfirmationMarkerSent = 0;
 								publishSendCoverage = undefined;
+								sendCoverageStatus = undefined;
 								if (sendsOwnLog && confirmationStatus) {
+									sendCoverageStatus = confirmationStatus;
 									const alwaysPartial = !!sendExcludedTables || !firstNode.replicateByDefault;
 									// a table the peer left out by name can be created, or begin to replicate, later
 									const replicatesHere = (name: string) => {
@@ -12042,11 +12047,8 @@ export function replicateOverWS(
 										return table && tableReplicates(liveDeclaration(table, name));
 									};
 									publishSendCoverage = () => {
-										if (supersededOrClosed()) return;
-										const partial = alwaysPartial || firstNode.tables.some(replicatesHere) ? 1 : 0;
-										if (confirmationStatus[SENDS_PARTIAL_POSITION] === partial) return;
-										confirmationStatus[SENDS_PARTIAL_POSITION] = partial;
-										(confirmationStatus.buffer as any).notify();
+										if (closed || supersededOrClosed()) return;
+										setSendCoverage(confirmationStatus, !alwaysPartial && !firstNode.tables.some(replicatesHere));
 									};
 									publishSendCoverage();
 									confirmationStatus[PEER_CONFIRMATION_MARKERS_POSITION] = !peerCapabilitiesLearned
@@ -15607,13 +15609,12 @@ export function replicateOverWS(
 					}
 					replicateByDefault = false; // now turn off the default replication because it was an explicit list of subscriptions
 				} else {
-					// note that if replicateByDefault is enabled, we are listing the *excluded* tables
+					// note that if replicateByDefault is enabled, we are listing the *excluded* tables. The route's own are
+					// named before they exist here: the sender cannot see this route, and this request is not sent again.
+					if (replicateByDefault && receiverExcludedTables) tableSubs.push(...receiverExcludedTables);
 					for (const tableName in tables) {
-						if (
-							replicateByDefault
-								? !tableReplicates(tables[tableName]) || receiverExcludedTables?.has(tableName)
-								: tables[tableName].replicate && !receiverExcludedTables?.has(tableName)
-						) {
+						if (receiverExcludedTables?.has(tableName)) continue;
+						if (replicateByDefault ? !tableReplicates(tables[tableName]) : tables[tableName].replicate) {
 							tableSubs.push(tableName);
 						}
 					}
@@ -16375,6 +16376,7 @@ export function replicateOverWS(
 		if (digest && ws.readyState === WebSocket.OPEN) ws.send(encode([RECORD_LOCK_HOMES_DIGEST, digest, databaseName]));
 	}
 	function sendDBSchema(databaseName, subscriptionSetupRequestId?) {
+		publishSendCoverage?.();
 		const database = getDatabases()?.[databaseName];
 		const tableDefinitions = tableDefinitionsForPeer(databaseName, tableSentToPeer);
 		// The stamp rides only the DB_SCHEMA frame, not the shared NODE_NAME[3] definitions, so it is

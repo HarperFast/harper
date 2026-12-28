@@ -13,7 +13,13 @@ import * as env from '../../utility/environment/environmentManager.js';
 import { CONFIG_PARAMS } from '../../utility/hdbTerms.ts';
 import { logger } from '../../utility/logging/logger.ts';
 import { isExplicitDatabaseSubscription, isReplicatedDatabase } from './replicatedDatabases.ts';
-import { getReplicationRecipients, routeOnlyPeerNames, stillPeers, type ReplicationPeer } from './recipients.ts';
+import {
+	checkedPeers,
+	dropRemovedPeers,
+	getReplicationRecipients,
+	routeOnlyPeerNames,
+	type CheckedPeers,
+} from './recipients.ts';
 import {
 	ACKED_CONFIRMATION_MARKER_POSITION,
 	CONFIRMATION_MARKERS_SUPPORTED,
@@ -22,7 +28,7 @@ import {
 	PEER_CONFIRMATION_MARKERS_POSITION,
 	REPLICATION_SHARED_STATUS_SLOTS,
 	resetReplicationSharedStatus,
-	SENDS_PARTIAL_POSITION,
+	fullSendCoverage,
 } from './sharedStatusSlots.ts';
 import { createBackoff } from './backoff.ts';
 import { countSendingTo } from './residencyTopology.ts';
@@ -786,21 +792,14 @@ type AwaitingReplication = {
 	marker: number;
 	onConfirm: (nodeName: string) => void;
 	settled: boolean;
-	creditable?: CreditablePeers;
+	checked?: CheckedPeers;
 };
-/**
- * The peers a write was checked against: another can acknowledge without having been sent every table. One known only
- * by a route is dropped for the rest of the wait once its sender skips a table.
- */
-type CreditablePeers = Map<string, ReplicationPeer>;
 
-function credits(peers: CreditablePeers | undefined, nodeName: string, status: Float64Array): boolean {
-	if (!peers) return true;
-	const peer = peers.get(nodeName);
-	if (!peer) return false;
-	if (peer.row || status[SENDS_PARTIAL_POSITION] !== 1) return true;
-	peers.delete(nodeName);
-	return false;
+/** An acknowledgment does not say which tables the sender skipped, so ask this only once the peer has confirmed. */
+function credits(checked: CheckedPeers | undefined, nodeName: string, status: Float64Array): boolean {
+	if (!checked) return true;
+	const coverage = checked.get(nodeName);
+	return coverage === undefined ? checked.has(nodeName) : fullSendCoverage(status) === coverage;
 }
 
 /**
@@ -861,13 +860,17 @@ export function countAlreadyConfirmedPeers(
 	databaseName: string,
 	txnTime: number,
 	marker = 0,
-	creditable?: CreditablePeers
+	checked?: CheckedPeers
 ): Set<string> {
 	const confirmedPeers = new Set<string>();
 	for (const [nodeName, confirmationsForNode] of confirmationsByNode) {
 		const replicatedTime = confirmationsForNode.get(databaseName);
-		if (!replicatedTime || !credits(creditable, nodeName, replicatedTime)) continue;
-		if (peerConfirms(replicatedTime, { txnTime, marker })) confirmedPeers.add(nodeName);
+		if (
+			replicatedTime &&
+			peerConfirms(replicatedTime, { txnTime, marker }) &&
+			credits(checked, nodeName, replicatedTime)
+		)
+			confirmedPeers.add(nodeName);
 	}
 	return confirmedPeers;
 }
@@ -926,7 +929,7 @@ export function notifyConfirmedWaiters(
 	status: Float64Array
 ): void {
 	for (const waiter of awaiting)
-		if (credits(waiter.creditable, nodeName, status) && peerConfirms(status, waiter)) waiter.onConfirm(nodeName);
+		if (peerConfirms(status, waiter) && credits(waiter.checked, nodeName, status)) waiter.onConfirm(nodeName);
 }
 
 /**
@@ -949,7 +952,7 @@ export function createConfirmationWaiter(
 	peersGone?: PeersGoneWatch,
 	marker = 0,
 	onSettled?: () => void,
-	creditable?: CreditablePeers
+	checked?: CheckedPeers
 ): Promise<void> {
 	const residentGroups = residentPeerLists?.length ? residentPeerLists : undefined;
 	const isConfirmed = (confirmed: Set<string>) => {
@@ -993,7 +996,7 @@ export function createConfirmationWaiter(
 			txnTime,
 			marker,
 			settled: false,
-			creditable,
+			checked,
 			onConfirm: (nodeName) => {
 				if (entry.settled) return; // a peer that acks after we've already timed out is a no-op, not a double-resolve
 				if (confirmed.has(nodeName)) return;
@@ -1155,7 +1158,7 @@ function assertConfirmationFeasible(
 	confirmationCount: number,
 	residentPeerLists?: string[][],
 	lockGoverned = false
-): ReplicationPeer[] {
+): CheckedPeers {
 	const recipients = getReplicationRecipients(databaseName);
 	if (confirmationCount > recipients.length) {
 		const names = recipients.map((node) => node.name).join(', ');
@@ -1164,7 +1167,7 @@ function assertConfirmationFeasible(
 		);
 	}
 	if (residentPeerLists) assertResidentsReachable(residentPeerLists, recipients, confirmationCount, databaseName);
-	if (!lockGoverned) return recipients;
+	if (!lockGoverned) return checkedPeers(recipients, databaseName);
 	let connected = countSendingTo(databaseName, recipients);
 	let of = recipients.length;
 	if (connected >= confirmationCount && residentPeerLists)
@@ -1179,7 +1182,7 @@ function assertConfirmationFeasible(
 			`Cannot commit a write made under a cluster record lock: it needs confirmation from ${confirmationCount} peer(s) for database "${databaseName}", and this node is sending it to ${connected} of ${of} right now. This database's writes were not committed, though another database's in the same transaction may have been; retry once a peer reconnects. ${LOCK_OPT_OUT}`,
 			503
 		);
-	return recipients;
+	return checkedPeers(recipients, databaseName);
 }
 
 // keyed by store, not name: a database dropped and created again has a new store, which its senders read
@@ -1240,7 +1243,7 @@ replicationConfirmation(
 		residentPeerLists?: string[][],
 		automatic = false,
 		lockGoverned = false,
-		checkedPeers?: ReplicationPeer[]
+		checkedBefore?: CheckedPeers
 	): Promise<void> => {
 		trackConfirmations();
 		// no hdb_nodes event announces these peers
@@ -1250,7 +1253,9 @@ replicationConfirmation(
 			awaiting = new Set();
 			commitsAwaitingReplication.set(databaseName, awaiting);
 		}
-		const creditable = stillPeers(checkedPeers ?? getReplicationRecipients(databaseName));
+		const checked = dropRemovedPeers(
+			checkedBefore ?? checkedPeers(getReplicationRecipients(databaseName), databaseName)
+		);
 		const demand = demandFor(databaseName);
 		let marker = 0;
 		let onSettled: (() => void) | undefined;
@@ -1268,20 +1273,24 @@ replicationConfirmation(
 			txnTime,
 			confirmationCount,
 			replicationConfirmationTimeout(automatic),
-			countAlreadyConfirmedPeers(replicationConfirmationFloat64s, databaseName, txnTime, marker, creditable),
+			countAlreadyConfirmedPeers(replicationConfirmationFloat64s, databaseName, txnTime, marker, checked),
 			residentPeerLists,
 			lockGoverned
 				? {
 						reachable: (confirmed) =>
-							lockConfirmersReachable(databaseName, confirmationCount, confirmed, residentPeerLists, [
-								...stillPeers(creditable.values()).values(),
-							]),
+							lockConfirmersReachable(
+								databaseName,
+								confirmationCount,
+								confirmed,
+								residentPeerLists,
+								getReplicationRecipients(databaseName).filter(({ name }) => checked.has(name))
+							),
 						graceMs: PING_TIMEOUT,
 					}
 				: undefined,
 			marker,
 			onSettled,
-			creditable
+			checked
 		);
 	},
 	assertConfirmationFeasible
@@ -1536,7 +1545,7 @@ export function* iterateRoutes(options: { routes: (Route | any)[] }) {
 
 		// Support sendsTo/receivesFrom either nested under replicates: or as top-level route keys
 		let replicates = route.replicates;
-		if (replicates === undefined) {
+		if (replicates == null) {
 			if (route.sendsTo || route.receivesFrom) {
 				replicates = { sendsTo: route.sendsTo, receivesFrom: route.receivesFrom };
 			} else {
