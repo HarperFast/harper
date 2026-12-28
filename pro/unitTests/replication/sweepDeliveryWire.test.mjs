@@ -407,6 +407,28 @@ describe('repair_blob_data sweep deliveries on a live replication link', functio
 		assert.equal(await isBlobComplete(adopted), true);
 	});
 
+	it("holds the cursor when a save a live fetch adopted from a sweep's fresh save fails", async () => {
+		const { answer, fileId } = await servedAnswer();
+		const sweep = session.getRecord({
+			table: Images,
+			id: 'img',
+			blobRepairOnly: true,
+			repairTargets: [await storedBlob()],
+			repairVersion: answer.version,
+			repairOrigin: 'some-other-origin',
+		});
+		reply(answer, []);
+		const live = session.getRecord({ table: Images, id: 'img', blobRepairOnly: true });
+		reply(answer, []);
+		await live;
+		socket.emit('message', encode(failingChunk(fileId)));
+		await (
+			await sweep
+		).blobsSettled;
+		await until(() => session.blobGapStateForTest().outstandingBlobs === 0, 'the adopted save to settle');
+		assert.equal(session.blobGapStateForTest().hasBlobGap, true);
+	});
+
 	it('does not write an answer into a file the stored row stopped referencing while it was in flight', async () => {
 		const { answer, chunks } = await servedAnswer();
 		const target = await storedBlob();
