@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798455234617,
+  "lastUpdate": 1798455239583,
   "repoUrl": "https://github.com/HarperFast/harper",
   "entries": {
     "YCSB Throughput (single-node)": [
@@ -45283,6 +45283,53 @@ window.BENCHMARK_DATA = {
           {
             "name": "concurrent-rw read p99",
             "value": 2167.4,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "harperfastbot[bot]",
+            "username": "harperfastbot[bot]",
+            "email": "260521749+harperfastbot[bot]@users.noreply.github.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "09edcb37d43dfd72c4255cf082a37bb6dd9db1ec",
+          "message": "chore(deps): Update rocksdb-js to 2.18.0 (#5643)\n\nCo-authored-by: cb1kenobi <97262+cb1kenobi@users.noreply.github.com>",
+          "timestamp": "2026-12-28T10:37:55Z",
+          "url": "https://github.com/HarperFast/harper/commit/09edcb37d43dfd72c4255cf082a37bb6dd9db1ec"
+        },
+        "date": 1798455238292,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "ttl-churn peak size",
+            "value": 23598.47,
+            "unit": "MB"
+          },
+          {
+            "name": "ttl-churn final size",
+            "value": 23598.47,
+            "unit": "MB"
+          },
+          {
+            "name": "concurrent-rw read p50",
+            "value": 170.9,
+            "unit": "ms"
+          },
+          {
+            "name": "concurrent-rw read p95",
+            "value": 554.2,
+            "unit": "ms"
+          },
+          {
+            "name": "concurrent-rw read p99",
+            "value": 683.5,
             "unit": "ms"
           }
         ]
