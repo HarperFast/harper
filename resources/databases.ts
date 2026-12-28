@@ -6766,7 +6766,7 @@ async function reloadUntilLoaded(schema: string, tableName: string, branchPath?:
 	}
 }
 
-/** The handoff of index-build-handoff.md; returns the attributes left to scan. */
+/** Returns the attributes left to scan. See index-build-handoff.md. */
 async function handOffIndexStores(Table, attributes, buildIds: Map<any, string>, branchPath?: string): Promise<any[]> {
 	const { rootStore } = Table.primaryStore;
 	const deadline = Date.now() + indexHandoffTimeoutMs;

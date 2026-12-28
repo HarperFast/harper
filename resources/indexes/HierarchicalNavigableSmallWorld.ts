@@ -1394,7 +1394,7 @@ export class HierarchicalNavigableSmallWorld {
 						end: Infinity,
 						transaction: options.transaction,
 					})) {
-						// skip the node being removed; a composite or bigint key's mapping in this range has no level
+						// skip the node being removed, and mappings
 						if (key === nodeId) continue;
 						if (!value || value.level === undefined) continue;
 						if (value.level > highestLevel) {
