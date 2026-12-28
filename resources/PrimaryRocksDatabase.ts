@@ -5,6 +5,7 @@ const FRESH_VERSION_FLAG = constants.FRESH_VERSION_FLAG;
 import { LRFUExpirer, WeakLRUCache } from 'weak-lru-cache';
 import { when } from '../utility/when.ts';
 import { assignStoredFields, entryMap, METADATA, VERSION_REUSED, type Entry } from './RecordEncoder.ts';
+import { isPlainObject } from './storedData.ts';
 import { get as envGet } from '../utility/environment/environmentManager.ts';
 import { CONFIG_PARAMS } from '../utility/hdbTerms.ts';
 import { resolveRecordCacheSize } from '../utility/rocksMemoryConfig.ts';
@@ -101,7 +102,7 @@ export class PrimaryRocksDatabase extends RocksDatabase {
 
 	#withEntry(entry: Entry, id: any): Entry {
 		if (entry.value) {
-			if (entry.value.constructor === Object && this.#enc.structPrototype) {
+			if (isPlainObject(entry.value) && this.#enc.structPrototype) {
 				const originalValue = entry.value;
 				entry.value = new this.#enc.structPrototype.constructor();
 				assignStoredFields(entry.value, originalValue, this.#enc);
@@ -219,7 +220,7 @@ export class PrimaryRocksDatabase extends RocksDatabase {
 				entry.metadataFlags = entry.value[METADATA];
 				Object.assign(entry, entry.value);
 			}
-			if (entry.value?.constructor === Object && enc.structPrototype) {
+			if (isPlainObject(entry.value) && enc.structPrototype) {
 				const originalValue = entry.value;
 				entry.value = new enc.structPrototype.constructor();
 				assignStoredFields(entry.value, originalValue, enc);

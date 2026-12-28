@@ -1086,7 +1086,8 @@ One pattern looks like it should work but does not:
   object is ignored (the response is 200) unless the object also carries a
   `headers` field. `status` collides with ordinary record attributes, so
   `headers` is the disambiguator. Return a `Response`, or set
-  `context.response.status`, instead.
+  `context.response.status`, instead. A record read from a table is
+  [always data](#returning-a-stored-record), even with a `headers` attribute.
 
 Note that an unhandled throw currently surfaces its message in the response
 body, so avoid putting sensitive detail in thrown error messages.
@@ -1525,6 +1526,25 @@ return { status: 200, headers: { 'X-Custom-Header': 'value' }, data: { message: 
 ```
 
 `body` must be a string, `Buffer`, Node.js stream, or `ReadableStream`. `data` is an object that will be serialized.
+
+### Returning a Stored Record
+
+<VersionBadge type="changed" version="v5.5.0" />
+
+A record read from a table is data, whatever its attributes are called. A record with attributes named `headers`, `status`, `data` or `body` is returned whole, and none of them affects the response's headers or status. This also holds when your method returns what `super.get(target)` gave it, with or without a `select`.
+
+An object you build is your own value, so `headers` marks it as a response, also when you copied it from a record:
+
+```javascript
+static async get(target) {
+	const record = await super.get(target);
+	return { ...record, headers: { 'X-Custom-Header': 'value' } }; // a response: `headers` is sent as HTTP headers
+}
+```
+
+To send response headers with a record, wrap it: `{ status: 200, headers: { 'X-Custom-Header': 'value' }, data: record }`, or set them with `context.responseHeaders.set(name, value)`. Wrap an object of your own that has a `headers` field in the same way, with empty `headers`, to return it as data. A row you take out of a `search()` whose `select` names `headers` is such an object.
+
+A [caching table](#sourcedfromresource-options) is different when its source is your own code. The source can return a response, and Harper replays the cached headers and status, so a row of that table with a `headers` attribute is served as a response, including a row a client wrote to it. A caching table whose source is another table returns its rows as data.
 
 <VersionBadge version="v4.4.0" />
 

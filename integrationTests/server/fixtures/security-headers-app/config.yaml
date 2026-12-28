@@ -1,7 +1,9 @@
 # Fixture for http.securityHeaders integration tests: a REST resource (200 path), a
 # resource that sets its own X-Frame-Options (app-wins precedence), a resource that throws
-# (error path), and static files (handlesHeaders path).
+# (error path), an exported table, and static files (handlesHeaders path).
 rest: true
+graphqlSchema:
+  files: schema.graphql
 jsResource:
   files: resources.js
 static:

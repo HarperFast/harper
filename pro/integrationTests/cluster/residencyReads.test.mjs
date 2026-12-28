@@ -158,7 +158,8 @@ suite('partial replication reads and placement', { timeout: 600_000 }, (ctx) => 
 	}
 
 	test('count placement stores writer plus one full replica, and a non-resident read returns the payload', async () => {
-		await put(nodes[0], 'count', { name: 'count', body: 'complete' });
+		const stored = { headers: { 'x-stored': 'yes' }, status: 418 };
+		await put(nodes[0], 'count', { name: 'count', body: 'complete', ...stored });
 		const states = await placed('count');
 		const full = states.flatMap((entry, index) => (entry.invalidated ? [] : [index]));
 		assert.equal(full.length, 2);
@@ -171,6 +172,8 @@ suite('partial replication reads and placement', { timeout: 600_000 }, (ctx) => 
 		const response = await request(nodes[reader], 'Open/count');
 		assert.equal(response.status, 200, JSON.stringify(response));
 		assert.equal(response.body.body, 'complete');
+		assert.deepEqual(response.body.headers, stored.headers);
+		assert.equal(response.body.status, stored.status);
 	});
 
 	test('a non-resident collection read loads non-indexed fields', async () => {

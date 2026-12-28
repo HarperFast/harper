@@ -59,6 +59,7 @@ import {
 	SEARCH_OPENING,
 	WRITE_CONDITION,
 	transformForSelect,
+	projectRecord,
 	nestedSelectTransform,
 	defaultAllowReads,
 	convertToComparableKeys,
@@ -220,6 +221,7 @@ import {
 } from './search.ts';
 import { logger } from '../utility/logging/logger.ts';
 import { isStaticResourceInstance } from './staticResourceDispatch.ts';
+import { STORED_DATA, isPlainObject, isResponseObject, markStoredData, storedAttributeValue } from './storedData.ts';
 import {
 	addToChanges,
 	mergeUpdateChanges,
@@ -366,7 +368,6 @@ import {
 	isScalarSelect,
 	isTupleSelect,
 	buildSelectColumns,
-	recordAppliedSelect,
 	type ColumnsList,
 } from '../server/serverHelpers/contentTypes.ts';
 import {
@@ -2737,6 +2738,7 @@ export function makeTable(options): TableResourceClass {
 	let lastIssuanceFailureWarn = -Infinity;
 	let lastSourceFillWaitersWarn = -Infinity;
 	let sourceLoad: any; // if a source has a load function (replicator), record it here
+	const recordSources: any[] = []; // the caching sources of every class over this store
 	let hasSourceGet: any;
 	let sourceFills: Map<unknown, SourceFill> | undefined;
 	let primaryKeyAttribute: Attribute | undefined;
@@ -3865,7 +3867,9 @@ export function makeTable(options): TableResourceClass {
 				}
 				this.source = source;
 			}
-			hasSourceGet = hasSourceGet || (source.get && (!source.get.reliesOnPrototype || source.prototype.get));
+			const canGet = source.get && (!source.get.reliesOnPrototype || source.prototype.get);
+			if (canGet && !options?.intermediateSource) recordSources.push(source);
+			hasSourceGet = hasSourceGet || canGet;
 			sourceLoad = sourceLoad || source.load;
 			// Revalidation down-converts incoming put/patch events to invalidate so a cache re-fetches
 			// from its source on next read. It must apply ONLY to events from the canonical caching
@@ -5799,11 +5803,11 @@ export function makeTable(options): TableResourceClass {
 							if (select && record != null) {
 								TableResource._refuseScopedRelationships(select, context);
 								const transform = transformForSelect(select, this.constructor);
-								return recordAppliedSelect(this.getContext(), select, false, transform(record));
+								return projectRecord(this.getContext(), select, transform, record);
 							}
 							if (target?.property) {
 								TableResource._refuseScopedRelationships(target.property, context);
-								return record?.[target.property];
+								return when(record?.[target.property], storedAttributeValue);
 							}
 							return record;
 						}
@@ -5818,7 +5822,7 @@ export function makeTable(options): TableResourceClass {
 			}
 			if (target?.property) {
 				TableResource._refuseScopedRelationships(target.property, this.getContext());
-				return this.getProperty(target.property);
+				return when(this.getProperty(target.property), storedAttributeValue);
 			}
 			if (!constructor.getReturnMutable) {
 				// if we are not explicitly using getReturnMutable, return the frozen record
@@ -5827,7 +5831,7 @@ export function makeTable(options): TableResourceClass {
 				if (select && record != null && constructor.loadAsInstance !== true) {
 					TableResource._refuseScopedRelationships(select, this.getContext());
 					const transform = transformForSelect(select, this.constructor);
-					return promiseNormalize(recordAppliedSelect(this.getContext(), select, false, transform(record)), target);
+					return promiseNormalize(projectRecord(this.getContext(), select, transform, record), target);
 				}
 				return promiseNormalize(record, target);
 			}
@@ -14101,6 +14105,15 @@ export function makeTable(options): TableResourceClass {
 		AssertTrue<ExactlyEqual<TableResourceClass['prototype'], TableResourceInstance>>,
 	];
 	const tablePrototype = TableResource.prototype;
+	// A source's rows are stored like any other, so one that may answer with responses leaves every row of the store
+	// open to being one. Read on demand: a source that is a table can get a source of its own later.
+	for (const prototype of [primaryStore.encoder.structPrototype, tablePrototype, Updatable.prototype]) {
+		if (prototype)
+			Object.defineProperty(prototype, STORED_DATA, {
+				get: () => recordSources.every(answersStoredData),
+				configurable: true,
+			});
+	}
 	// see resources/DESIGN.md before adding a hook
 	const tableGetResource = TableResource.getResource;
 	const updateResource = TableResource._updateResource;
@@ -14197,6 +14210,7 @@ export function makeTable(options): TableResourceClass {
 	}
 	registerStoreTable(primaryStore, () => isNodeLocalTable(TableResource));
 	tableSubscribeMethods.add(TableResource.prototype.subscribe);
+	tableGetMethods.add(tableGet);
 	return TableResource;
 	/**
 	 * Every subscription's live listener, one function for the table: the commit broadcast calls it with
@@ -14984,10 +14998,21 @@ export function makeTable(options): TableResourceClass {
 		if (entry?.then) return entry.then((entry) => withLocalEntry(entry, id, context, options, withEntry));
 		return withLocalEntry(entry, id, context, options, withEntry);
 	}
+	/** Another node's record arrives frozen and without this table's record prototype. */
+	function loadFromResident(entry): Promise<Entry> {
+		return sourceLoad(entry).then((loaded: Entry) =>
+			loaded?.value && !Array.isArray(loaded.value) && !ArrayBuffer.isView(loaded.value)
+				? {
+						...loaded,
+						value: Object.freeze(markStoredData({ ...loaded.value }, TableResource.prototype[STORED_DATA])),
+					}
+				: loaded
+		);
+	}
 	function loadResidentRecord(entry, id, options, withEntry) {
 		// Capture the owner before yielding: abort releases the context, and RocksDB handles do not expose isDone.
 		const checkActive = options.transaction && getReadTransactionGuard(options.transaction);
-		return sourceLoad(entry).then((loaded) => {
+		return loadFromResident(entry).then((loaded) => {
 			checkActive?.();
 			return withEntry(options.transaction?.isDone ? null : loaded, id, true);
 		});
@@ -15704,7 +15729,7 @@ export function makeTable(options): TableResourceClass {
 			return;
 		}
 		if (residentRoute ?? needsResidentLoad(entry, context))
-			return sourceLoad(entry).then((loaded) => {
+			return loadFromResident(entry).then((loaded) => {
 				if (context && loaded?.version > (context.lastModified || 0)) context.lastModified = loaded.version;
 				return loaded;
 			});
@@ -17068,7 +17093,7 @@ export function makeTable(options): TableResourceClass {
 					if (expirationMs && sourceContext.expiresAt == undefined) sourceContext.expiresAt = Date.now() + expirationMs;
 					if (updatedRecord) {
 						if (typeof updatedRecord !== 'object') throw new Error('Only objects can be cached and stored in tables');
-						if (updatedRecord.status > 0 && updatedRecord.headers) {
+						if (updatedRecord.status > 0 && isResponseObject(updatedRecord)) {
 							// if the source has a status code and headers, treat it as a response
 							const status = updatedRecord.status;
 							if (status === 304) {
@@ -17198,7 +17223,7 @@ export function makeTable(options): TableResourceClass {
 					} as any;
 					// Give the plain object the RecordObject prototype so getExpiresAt/getUpdatedTime
 					// are available on the immediately-resolved entry.
-					if (updatedRecord && updatedRecord.constructor === Object) {
+					if (isPlainObject(updatedRecord)) {
 						Object.setPrototypeOf(updatedRecord, primaryStore.encoder.structPrototype);
 						entryMap.set(updatedRecord, resolvedEntry);
 					}
@@ -18843,6 +18868,13 @@ const tableSubscribeMethods = new WeakSet<Function>();
 /** Whether this is a table's own `subscribe`, rather than an application's override of it. */
 export function isTableSubscribe(method: unknown): boolean {
 	return typeof method === 'function' && tableSubscribeMethods.has(method);
+}
+const tableGetMethods = new WeakSet<Function>();
+/** Whether all a caching source can answer with is another table's records. */
+function answersStoredData(source: any): boolean {
+	return (
+		source.get === Resource.get && tableGetMethods.has(source.prototype?.get) && source.prototype[STORED_DATA] === true
+	);
 }
 /**
  * Recreate a computed "from" function from a stored expression string. This is used when a table

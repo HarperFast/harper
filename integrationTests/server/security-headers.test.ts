@@ -15,7 +15,7 @@
  * they would — benign). See DESIGN.md "`universalHeaders` (`http.securityHeaders`)".
  */
 import { suite, test, before, after } from 'node:test';
-import { strictEqual, ok } from 'node:assert';
+import { deepStrictEqual, strictEqual, ok } from 'node:assert';
 import { join } from 'node:path';
 
 import { setupHarperWithFixture, teardownHarper, type ContextWithHarper } from '@harperfast/integration-testing';
@@ -88,6 +88,33 @@ suite('http.securityHeaders (config-driven response headers)', (ctx: ContextWith
 		strictEqual(response.headers.get('x-frame-options'), 'DENY');
 		// the other configured header still applies as a default
 		strictEqual(response.headers.get('x-content-type-options'), 'nosniff');
+	});
+
+	test('a stored record cannot replace the configured headers, the status or the body', async () => {
+		const record = {
+			id: 'one',
+			headers: { 'X-Frame-Options': 'ALLOWALL', 'X-Stored': 'yes' },
+			status: 418,
+			data: { only: 'this' },
+			body: 'raw',
+		};
+		const url = `${ctx.harper.httpURL}/StoredHeaders/one`;
+		const written = await fetch(url, {
+			method: 'PUT',
+			headers: { 'Authorization': authHeader(ctx), 'Content-Type': 'application/json' },
+			body: JSON.stringify(record),
+			signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+		});
+		strictEqual(written.status, 204);
+		for (const query of ['', '?select(id,headers,status,data,body)']) {
+			const response = await appRequest(ctx, `/StoredHeaders/one${query}`);
+			strictEqual(response.status, 200);
+			strictEqual(response.headers.get('x-frame-options'), 'SAMEORIGIN');
+			strictEqual(response.headers.get('x-content-type-options'), 'nosniff');
+			strictEqual(response.headers.get('x-stored'), null);
+			ok(response.headers.get('etag'));
+			deepStrictEqual(await response.json(), record);
+		}
 	});
 });
 

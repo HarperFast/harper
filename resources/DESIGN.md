@@ -100,6 +100,8 @@ The operations thread loads no schema; `table()` stores `@relationship` targets 
 
 Each encoder has its own `StoreRecordObject` prototype, so getters stay per table; LMDB promotes before lmdb-js caches (`lmdbPrefetchComputed.test.js`). Test `instanceof RecordObject`, never `entryMap.has`; never copy a record others mutate.
 
+Those prototypes also carry `STORED_DATA`: REST reads `headers` as a response only on a value without it (`isResponseObject`). Whatever hands out part of a record, or a record without its prototype, marks it (`storedData.ts`). It is false for a whole store once an application source is attached, as its rows can be responses to replay (`REST-stored-records.test.js`).
+
 ## Struct mode is gated to primary DBIs (downgrade compatibility)
 
 v4 reads struct headers `0x20-0x3f` as integers, so structs in `__dbis__` break a v5→v4 downgrade; `OpenDBIObject` allows them only on primary stores. `RecordEncoder` bails the write hook, **never clears it**: that moves the fixint boundary and the read hook misreads (`recordEncoder.test.js`).

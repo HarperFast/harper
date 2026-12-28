@@ -31,8 +31,9 @@ import type { JsonSchemaFragment } from './jsonSchemaTypes.ts';
 import { makeSchemaClass, type Contract, type SchemaClass } from './defineResource.ts';
 import { markStaticResourceInstance } from './staticResourceDispatch.ts';
 import { isFormDataIterable, resolveBody } from './resolveBody.ts';
+import { STORED_DATA, isResponseObject, markStoredData, storedAttributeValue } from './storedData.ts';
 import { compareKeys } from 'ordered-binary';
-import { recordAppliedSelect } from '../server/serverHelpers/contentTypes.ts';
+import { isScalarSelect, recordAppliedSelect } from '../server/serverHelpers/contentTypes.ts';
 
 // Only table-backed classes are refused here: a custom resource's put/post/delete may be a non-storage call that a
 // read-only server must still answer. post, publish, copy and move are left to the transaction's write admission.
@@ -53,10 +54,11 @@ export const WRITE_CONDITION = Symbol('writeCondition');
 // a result that can not take a property keeps its opening here; created on first use, so other reads skip it
 let sealedOpenings: WeakMap<object, any> | undefined;
 export function searchOpening(result: any): (Promise<unknown> & { release?: () => unknown }) | undefined {
+	const enveloped = isResponseObject(result);
 	return (
 		result?.[SEARCH_OPENING] ??
-		(result?.headers ? result.data?.[SEARCH_OPENING] : undefined) ??
-		sealedOpenings?.get(result?.headers ? result.data : result)
+		(enveloped ? result.data?.[SEARCH_OPENING] : undefined) ??
+		sealedOpenings?.get(enveloped ? result.data : result)
 	);
 }
 
@@ -200,7 +202,7 @@ export class Resource<Record extends object = any> implements ResourceInterface<
 					} else if (typeof result?.map === 'function') {
 						return recordAppliedSelect(request, select, true, result.map(transform));
 					} else {
-						return recordAppliedSelect(request, select, false, transform(result));
+						return projectRecord(request, select, transform, result);
 					}
 				}
 				return result;
@@ -1167,7 +1169,8 @@ function transactional(
 }
 
 function authorizeSearchResult(result: any, user: any) {
-	const authorization = result?.[SEARCH_AUTHORIZATION] ?? (result?.headers && result.data?.[SEARCH_AUTHORIZATION]);
+	const enveloped = isResponseObject(result);
+	const authorization = result?.[SEARCH_AUTHORIZATION] ?? (enveloped && result.data?.[SEARCH_AUTHORIZATION]);
 	return authorization
 		? when(authorization, (state: any) => {
 				if (state && typeof state === 'object') {
@@ -1177,12 +1180,12 @@ function authorizeSearchResult(result: any, user: any) {
 					const { gate } = state;
 					if (gate) {
 						if (result === gate) return state.results;
-						if (result.headers && result.data === gate) {
+						if (enveloped && result.data === gate) {
 							if (Object.isFrozen(result)) return { ...result, data: state.results };
 							result.data = state.results;
 						} else {
 							const opening = searchOpening(state.results);
-							const derived = result.headers ? result.data : result;
+							const derived = enveloped ? result.data : result;
 							if (opening && derived && typeof derived === 'object') {
 								if (Object.isExtensible(derived)) derived[SEARCH_OPENING] ??= opening;
 								else if (!derived[SEARCH_OPENING]) (sealedOpenings ??= new WeakMap()).set(derived, opening);
@@ -1661,6 +1664,25 @@ export function transformForSelect(select, resource) {
 			} else return property;
 		};
 	}
+}
+
+/** Applies a select's transform to one record; what comes out is stored data where the record is. */
+export function projectRecord(context: any, select: any, transform: (record: any) => any, record: any): any {
+	const projected = transform(record);
+	return recordAppliedSelect(
+		context,
+		select,
+		false,
+		typeof projected?.then === 'function'
+			? projected.then((projected: any) => markProjection(select, record, projected))
+			: markProjection(select, record, projected)
+	);
+}
+function markProjection(select: any, record: any, projected: any) {
+	if (!projected?.headers || projected[STORED_DATA] !== undefined || record[STORED_DATA] === undefined)
+		return projected;
+	if (isScalarSelect(select)) return storedAttributeValue(projected);
+	return record[STORED_DATA] ? markStoredData(projected) : projected;
 }
 
 /** The transform for a `{ name, select?, sort?, offset?, limit? }` selector's value; `targetResource` supplies resolvers. */

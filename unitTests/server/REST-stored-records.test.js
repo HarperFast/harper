@@ -1,0 +1,461 @@
+const assert = require('node:assert');
+const { decode } = require('cbor-x');
+const { setupTestDBPath } = require('../testUtils.js');
+const { waitFor } = require('../waitFor.js');
+const { table } = require('#src/resources/databases');
+const { Resource } = require('#src/resources/Resource');
+const { Resources } = require('#src/resources/Resources');
+const { setMainIsWorker } = require('#js/server/threads/manageThreads');
+const { handleApplication } = require('#src/server/REST');
+const { Headers: HarperHeaders } = require('#src/server/serverHelpers/Headers');
+require('#src/server/serverHelpers/serverUtilities');
+
+const admin = { role: { permission: { super_user: true } } };
+const JSON_ONLY = { accept: 'application/json' };
+let sequence = 0;
+
+function rest(resources, options = {}) {
+	let handler;
+	handleApplication({
+		resources,
+		appName: 'stored-records',
+		options: { getAll: () => ({ webSocket: false, lastModified: true, ...options }) },
+		routeFor: () => ({ urlPath: `/stored-records-${sequence++}` }),
+		server: { http: (listener) => (handler = listener) },
+	});
+	return async (method, url, headers = JSON_ONLY, { user = admin, data } = {}) => {
+		const request = { method, url, user, headers: new HarperHeaders(headers), data };
+		request.headers.asObject = headers;
+		return handler(request, () => ({ status: 404, headers: new HarperHeaders() }));
+	};
+}
+
+async function bytesOf(response) {
+	if (typeof response.body === 'string') return Buffer.from(response.body);
+	if (Buffer.isBuffer(response.body)) return response.body;
+	const chunks = [];
+	if (response.body) for await (const chunk of response.body) chunks.push(Buffer.from(chunk));
+	return Buffer.concat(chunks);
+}
+const jsonOf = async (response) => JSON.parse(await bytesOf(response));
+
+function makeTable(name, attributes = [], database = 'stored_records') {
+	return table({
+		table: `${name}${++sequence}`,
+		database,
+		attributes: [{ name: 'id', isPrimaryKey: true }, ...attributes],
+	});
+}
+
+function serve(classes, options) {
+	const resources = new Resources();
+	for (const name in classes) resources.set(name, classes[name], { rest: true, sse: true });
+	return rest(resources, options);
+}
+
+const RECORDS = {
+	object: { headers: { 'x-stored': 'yes', 'ETag': '"stored"', 'Cache-Control': 'public', 'Vary': 'Stored' } },
+	string: { headers: 'plain text' },
+	array: { headers: ['a', 'b'] },
+	pairs: { headers: [['x-stored', 'yes']] },
+	status: { headers: { 'x-stored': 'yes' }, status: 418 },
+	textStatus: { headers: { 'x-stored': 'yes' }, status: 'open' },
+	data: { headers: { 'x-stored': 'yes' }, status: 500, data: { only: 'this' } },
+	body: { headers: { 'x-stored': 'yes' }, status: 404, body: 'raw body' },
+	noHeaders: { status: 418, data: { only: 'this' }, body: 'raw body' },
+	constructorAttribute: { headers: { 'x-stored': 'yes' }, status: 418, constructor: 'text' },
+};
+
+function assertServedAsData(response, label = 'response') {
+	assert.strictEqual(response.status, 200, label);
+	assert.strictEqual(response.headers.get('x-stored') ?? null, null, label);
+	assert.ok(response.headers.get('ETag'), label);
+	assert.notStrictEqual(response.headers.get('ETag'), '"stored"', label);
+	assert.strictEqual(response.headers.get('Vary'), 'Accept, Accept-Encoding', label);
+	assert.strictEqual(response.headers.get('Cache-Control') ?? null, null, label);
+}
+
+describe('REST serves stored records as data', () => {
+	let Records, classes, request;
+	before(async () => {
+		setupTestDBPath();
+		setMainIsWorker(true);
+		Records = makeTable('Records', [{ name: 'name' }, { name: 'meta', type: 'Any' }]);
+		classes = {
+			Default: Records,
+			False: class extends Records {
+				static loadAsInstance = false;
+			},
+			True: class extends Records {
+				static loadAsInstance = true;
+			},
+			Mutable: class extends Records {
+				static loadAsInstance = true;
+				static getReturnMutable = true;
+			},
+			PassThrough: class extends Records {
+				static async get(target) {
+					return await super.get(target);
+				}
+			},
+			InstancePassThrough: class extends Records {
+				static loadAsInstance = false;
+				async get(target) {
+					return await super.get(target);
+				}
+			},
+			Unrelated: class extends Resource {
+				static get(target) {
+					return Records.get(target.id);
+				}
+			},
+		};
+		request = serve(classes);
+		for (const id in RECORDS) await Records.put({ id, name: 'kept', ...RECORDS[id] });
+		await Records.put({
+			id: 'nested',
+			name: 'kept',
+			meta: { headers: { 'x-stored': 'yes' }, status: 418, body: 'raw' },
+		});
+	});
+
+	it('returns the whole record, with its own validators, for GET', async () => {
+		for (const name in classes) {
+			for (const id in RECORDS) {
+				const response = await request('GET', `/${name}/${id}`);
+				assertServedAsData(response, `${name} ${id}`);
+				assert.deepStrictEqual(await jsonOf(response), { id, name: 'kept', ...RECORDS[id] }, `${name} ${id}`);
+			}
+		}
+	});
+
+	it('answers HEAD and conditional reads from the record', async () => {
+		for (const name in classes) {
+			for (const id in RECORDS) {
+				const label = `${name} ${id}`;
+				const etag = (await request('GET', `/${name}/${id}`)).headers.get('ETag');
+				const head = await request('HEAD', `/${name}/${id}`);
+				assertServedAsData(head, label);
+				assert.strictEqual(head.headers.get('ETag'), etag, label);
+				assert.strictEqual(head.body, undefined, label);
+				const unchanged = await request('GET', `/${name}/${id}`, { ...JSON_ONLY, 'if-none-match': etag });
+				assert.strictEqual(unchanged.status, 304, label);
+				assert.strictEqual(unchanged.headers.get('x-stored') ?? null, null, label);
+				const failed = await request('GET', `/${name}/${id}`, { ...JSON_ONLY, 'if-match': '"other"' });
+				assert.strictEqual(failed.status, 412, label);
+			}
+		}
+	});
+
+	it('serializes the record as CBOR and CSV', async () => {
+		for (const id in RECORDS) {
+			const cbor = await request('GET', `/Default/${id}`, { accept: 'application/cbor' });
+			assertServedAsData(cbor, id);
+			assert.deepStrictEqual(decode(await bytesOf(cbor)), { id, name: 'kept', ...RECORDS[id] }, id);
+			const csv = await request('GET', `/Default/${id}`, { accept: 'text/csv' });
+			assertServedAsData(csv, id);
+			const [columns, row] = (await bytesOf(csv)).toString().split('\n');
+			for (const column of ['id', 'name', ...Object.keys(RECORDS[id])]) assert.ok(columns.includes(column), columns);
+			assert.ok(row.includes('kept'), row);
+		}
+	});
+
+	it('emits the declared Cache-Control on an anonymous read', async () => {
+		class Public extends Records {
+			static cacheControl = 'public, max-age=60';
+			static loadAsInstance = false;
+			allowRead() {
+				return true;
+			}
+		}
+		const response = await serve({ Public })('GET', '/Public/object', JSON_ONLY, { user: null });
+		assert.strictEqual(response.status, 200);
+		assert.strictEqual(response.headers.get('Cache-Control'), 'public, max-age=60');
+	});
+
+	it('returns the selected attributes for every form of select', async () => {
+		for (const name of ['Default', 'False', 'True', 'Mutable', 'PassThrough', 'InstancePassThrough']) {
+			for (const id in RECORDS) {
+				const record = { id, name: 'kept', ...RECORDS[id] };
+				const keyed = await request('GET', `/${name}/${id}?select(id,headers,status,data,body)`);
+				assertServedAsData(keyed, `${name} ${id}`);
+				const { headers, status, data, body } = record;
+				assert.deepStrictEqual(await jsonOf(keyed), JSON.parse(JSON.stringify({ id, headers, status, data, body })));
+				const all = await request('GET', `/${name}/${id}?select(*)`);
+				assertServedAsData(all, `${name} ${id}`);
+				assert.deepStrictEqual(await jsonOf(all), record);
+				const tuple = await request('GET', `/${name}/${id}?select([headers,name])`);
+				assertServedAsData(tuple, `${name} ${id}`);
+			}
+			for (const url of [`/${name}/nested?select(meta)`, `/${name}/nested.meta`]) {
+				const nested = await request('GET', url);
+				assertServedAsData(nested, url);
+				assert.deepStrictEqual(await jsonOf(nested), { headers: { 'x-stored': 'yes' }, status: 418, body: 'raw' }, url);
+			}
+		}
+	});
+
+	it('serves a select that resolves asynchronously', async () => {
+		const Computed = makeTable('Computed', [{ name: 'headers', computed: true }]);
+		Computed.setComputedAttribute('headers', async () => ({ 'x-stored': 'yes' }));
+		await Computed.put({ id: 'one', status: 418 });
+		const response = await serve({ Computed })('GET', '/Computed/one?select(id,headers,status)');
+		assertServedAsData(response);
+		assert.deepStrictEqual(await jsonOf(response), { id: 'one', headers: { 'x-stored': 'yes' }, status: 418 });
+	});
+
+	it('returns every record of a collection read whole', async () => {
+		for (const name of ['Default', 'False', 'True']) {
+			for (const query of ['', '?select(*)']) {
+				const response = await request('GET', `/${name}/${query}`);
+				assert.strictEqual(response.status, 200);
+				assert.strictEqual(response.headers.get('x-stored') ?? null, null);
+				const rows = await jsonOf(response);
+				for (const id in RECORDS)
+					assert.deepStrictEqual(
+						rows.find((row) => row.id === id),
+						{ id, name: 'kept', ...RECORDS[id] }
+					);
+			}
+		}
+	});
+
+	it('delivers the record in an event-stream snapshot', async () => {
+		const response = await request('GET', '/Default/data', { accept: 'text/event-stream' });
+		assert.strictEqual(response.status, 200);
+		assert.strictEqual(response.headers.get('x-stored') ?? null, null);
+		let text = '';
+		response.body.on('data', (chunk) => (text += chunk));
+		try {
+			await waitFor(() => text.includes('\n\n'));
+		} finally {
+			response.body.destroy();
+		}
+		const data = text.split('\n').find((line) => line.startsWith('data: '));
+		assert.deepStrictEqual(JSON.parse(data.slice(6)).value, { id: 'data', name: 'kept', ...RECORDS.data });
+	});
+
+	it('keeps serving a stored contentType and data pair as that content', async () => {
+		await Records.put({ id: 'asset', headers: { 'x-stored': 'yes' }, contentType: 'text/x-custom', data: 'plain' });
+		const response = await request('GET', '/Default/asset');
+		assert.strictEqual(response.status, 200);
+		assert.strictEqual(response.headers.get('x-stored') ?? null, null);
+		assert.strictEqual(response.headers.get('Content-Type'), 'text/x-custom');
+		assert.strictEqual((await bytesOf(response)).toString(), 'plain');
+	});
+
+	it('does not take the status of a returned record for that of a conditional write', async () => {
+		class ReturnsRecord extends Records {
+			static async put() {
+				return Records.get('data');
+			}
+		}
+		class Required extends Records {
+			static loadAsInstance = false;
+			async put() {
+				return Records.get('data');
+			}
+		}
+		const send = serve({ ReturnsRecord, Required });
+		const optional = await send('PUT', '/ReturnsRecord/data', { ...JSON_ONLY, 'if-match': '*' }, { data: {} });
+		assert.strictEqual(optional.status, 200);
+		assert.deepStrictEqual(await jsonOf(optional), { id: 'data', name: 'kept', ...RECORDS.data });
+		// the stored 500 must not pass for a refusal that explains why the precondition was not applied
+		const required = await send('PUT', '/Required/data', { ...JSON_ONLY, 'if-match': '*' }, { data: {} });
+		assert.strictEqual(required.status, 501);
+	});
+});
+
+describe('REST serves what code built as a response', () => {
+	let Records, request;
+	before(async () => {
+		setupTestDBPath();
+		setMainIsWorker(true);
+		Records = makeTable('Responses', [{ name: 'name' }, { name: 'saved', type: 'Any' }]);
+		const envelope = (data) => ({ status: 202, headers: { 'x-built': 'yes' }, data });
+		request = serve({
+			Default: class extends Records {
+				async get(target) {
+					return envelope(await super.get(target));
+				}
+			},
+			False: class extends Records {
+				static loadAsInstance = false;
+				async get(target) {
+					return envelope(await super.get(target));
+				}
+			},
+			Static: class extends Records {
+				static async get(target) {
+					return envelope(await super.get(target));
+				}
+			},
+			Copied: class extends Records {
+				static async get(target) {
+					return { ...(await super.get(target)), headers: { 'x-built': 'yes' }, status: 202 };
+				}
+			},
+			Plain: Records,
+			Saved: class extends Records {
+				static async get(target) {
+					return (await Records.get(target.id)).saved;
+				}
+			},
+		});
+		await Records.put({
+			id: 'one',
+			name: 'kept',
+			headers: { 'x-stored': 'yes' },
+			status: 418,
+			saved: { headers: { 'x-built': 'yes' }, status: 202, data: { from: 'saved' } },
+		});
+	});
+
+	it('honors { status, headers, data } from a table subclass, with and without a select', async () => {
+		for (const name of ['Default', 'False', 'Static']) {
+			for (const query of ['', '?select(id,name,headers)', '?select(*)']) {
+				const response = await request('GET', `/${name}/one${query}`);
+				assert.strictEqual(response.status, 202, name + query);
+				assert.strictEqual(response.headers.get('x-built'), 'yes', name + query);
+				assert.strictEqual(response.headers.get('x-stored') ?? null, null, name + query);
+				const body = await jsonOf(response);
+				assert.strictEqual(body.name, 'kept', name + query);
+				assert.deepStrictEqual(body.headers, { 'x-stored': 'yes' }, name + query);
+			}
+		}
+	});
+
+	it('honors headers on an object built from a record', async () => {
+		for (const query of ['', '?select(id,name,headers)']) {
+			const response = await request('GET', `/Copied/one${query}`);
+			assert.strictEqual(response.status, 202);
+			assert.strictEqual(response.headers.get('x-built'), 'yes');
+		}
+	});
+
+	it('does not let a select of a stored value change what code returning that value means', async () => {
+		for (const url of ['/Plain/one?select(saved)', '/Plain/one.saved'])
+			assert.strictEqual((await request('GET', url)).status, 200);
+		const response = await request('GET', '/Saved/one');
+		assert.strictEqual(response.status, 202);
+		assert.strictEqual(response.headers.get('x-built'), 'yes');
+		assert.deepStrictEqual(await jsonOf(response), { from: 'saved' });
+	});
+});
+
+describe('REST reads of tables with a source', () => {
+	const committed = (Table, id) => waitFor(() => Table.primaryStore.getEntry(id)?.value);
+	const sourceResponse = (data, source = 'yes', status = 200) =>
+		new Response(JSON.stringify(data), {
+			status,
+			headers: { 'x-source': source, 'content-type': 'application/json' },
+		});
+	before(() => {
+		setupTestDBPath();
+		setMainIsWorker(true);
+	});
+
+	it('replays the response an application source built from the cached row', async () => {
+		const Cache = makeTable('Cache', [
+			{ name: 'headers', type: 'Any' },
+			{ name: 'data', type: 'Any' },
+			{ name: 'body', type: 'Blob' },
+		]);
+		let calls = 0;
+		Cache.sourcedFrom({
+			get(id) {
+				calls++;
+				if (id === 'sibling') return { headers: { 'x-source': 'yes' }, name: 'sibling' };
+				return sourceResponse({ from: 'source' }, 'yes', 203);
+			},
+		});
+		const request = serve({ Cache });
+		for (const [id, status, body] of [
+			['response', 203, { from: 'source' }],
+			['sibling', 200, { name: 'sibling' }],
+		]) {
+			for (const read of ['filled', 'cached']) {
+				const response = await request('GET', `/Cache/${id}`);
+				assert.strictEqual(response.status, status, `${id} ${read}`);
+				assert.strictEqual(response.headers.get('x-source'), 'yes', `${id} ${read}`);
+				const received = await jsonOf(response);
+				for (const key in body) assert.deepStrictEqual(received[key], body[key], `${id} ${read}`);
+				await committed(Cache, id);
+			}
+		}
+		assert.strictEqual(calls, 2);
+	});
+
+	it('replays it for each class that gives one store a source of its own', async () => {
+		const Base = makeTable('SharedStore', [
+			{ name: 'headers', type: 'Any' },
+			{ name: 'data', type: 'Any' },
+		]);
+		const sourced = (name) => {
+			class Sourced extends Base {}
+			Sourced.sourcedFrom({
+				name,
+				get: () => sourceResponse({ name }, name),
+			});
+			return Sourced;
+		};
+		const classes = { First: sourced('first'), Second: sourced('second') };
+		const request = serve(classes);
+		for (const name in classes) {
+			for (let read = 0; read < 2; read++) {
+				const response = await request('GET', `/${name}/${name}`);
+				assert.strictEqual(response.headers.get('x-source'), name.toLowerCase());
+				await committed(Base, name);
+			}
+		}
+	});
+
+	it('serves rows cached from another table as data, until that table has an application source', async () => {
+		// in one RocksDB database, chained fills of the same key wait on each other's record lock
+		const Origin = makeTable('Origin', [], 'stored_records_origin');
+		const Cache = makeTable('CacheOfOrigin');
+		Cache.sourcedFrom(Origin);
+		const request = serve({ Cache });
+		for (const id of ['status', 'data', 'constructorAttribute']) {
+			await Origin.put({ id, ...RECORDS[id] });
+			for (const read of ['filled', 'cached']) {
+				const response = await request('GET', `/Cache/${id}`);
+				assertServedAsData(response, `${id} ${read}`);
+				assert.deepStrictEqual(await jsonOf(response), { id, ...RECORDS[id] }, `${id} ${read}`);
+				await committed(Cache, id);
+			}
+		}
+		Origin.sourcedFrom({ get: () => sourceResponse({ from: 'source' }) });
+		const response = await request('GET', '/Cache/replayed');
+		assert.strictEqual(response.headers.get('x-source'), 'yes');
+		assert.deepStrictEqual(await jsonOf(response), { from: 'source' });
+	});
+
+	it('serves a row loaded from another node as data', async () => {
+		const Remote = makeTable('Remote', [{ name: 'meta', type: 'Any' }]);
+		const stored = (id) => ({ id, ...RECORDS.data, meta: { headers: { 'x-stored': 'yes' }, status: 418 } });
+		Remote.getResidencyById = () => ['another-node'];
+		Remote.sourcedFrom(
+			{ load: async ({ key }) => ({ key, version: Date.now(), value: Object.freeze(stored(key)) }) },
+			{ intermediateSource: true }
+		);
+		class False extends Remote {
+			static loadAsInstance = false;
+		}
+		class True extends Remote {
+			static loadAsInstance = true;
+		}
+		const request = serve({ Remote, False, True });
+		for (const name of ['Remote', 'False', 'True']) {
+			const response = await request('GET', `/${name}/far`);
+			assert.strictEqual(response.status, 200, name);
+			assert.strictEqual(response.headers.get('x-stored') ?? null, null, name);
+			assert.deepStrictEqual(await jsonOf(response), stored('far'), name);
+			for (const url of [`/${name}/far?select(meta)`, `/${name}/far?select(id,headers,status)`]) {
+				const selected = await request('GET', url);
+				assert.strictEqual(selected.status, 200, url);
+				assert.strictEqual(selected.headers.get('x-stored') ?? null, null, url);
+			}
+		}
+	});
+});

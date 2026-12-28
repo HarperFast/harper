@@ -2,6 +2,7 @@ import { ClientError } from '../utility/errors/hdbError.ts';
 import * as crdtOperations from './crdt.ts';
 import { Blob } from './blob.ts';
 import * as harperLogger from '../utility/logging/harper_logger.ts';
+import { STORED_DATA } from './storedData.ts';
 import { isDeepStrictEqual } from 'node:util';
 
 export const ASSERT_TRACKED_WRITABLE = Symbol('assert-tracked-writable');
@@ -476,6 +477,8 @@ export class GenericTrackedObject<T extends object = any> {
 	}
 }
 assignTrackedAccessors(GenericTrackedObject, {}, true);
+// Table.ts redefines it for the class that tracks a whole record
+Object.defineProperty(GenericTrackedObject.prototype, STORED_DATA, { value: true });
 /**
  * Collapse the changed and transitive and source/record data into single object that
  * can be directly serialized. Performed recursively

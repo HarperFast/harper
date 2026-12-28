@@ -61,6 +61,7 @@ import {
 import { Request } from '../server/serverHelpers/Request.ts';
 import { RequestTarget } from '../resources/RequestTarget.ts';
 import { entryMap } from '../resources/RecordEncoder.ts';
+import { isResponseObject } from '../resources/storedData.ts';
 import {
 	evaluatePreconditions,
 	hasPreconditions,
@@ -325,17 +326,17 @@ function discardReadResponse(response, sourceData) {
 }
 
 function readSource(value) {
-	return value?.headers && 'data' in value ? value.data : value;
+	return isResponseObject(value) && 'data' in value ? value.data : value;
 }
 
 const NO_BODY = Object.freeze({ body: undefined });
 
-// Never throws: a failure to release must not replace the response or error it runs for. A value without headers
-// is not a response, so its own `body` field is left alone.
+// Never throws: a failure to release must not replace the response or error it runs for. A value that is not a
+// response keeps its own `body` field.
 function discardUnsent(response, value, source?) {
 	let target = response === value ? NO_BODY : response;
 	try {
-		if (target === NO_BODY && value?.headers) target = value;
+		if (target === NO_BODY && isResponseObject(value)) target = value;
 		source ??= readSource(value);
 	} catch (error) {
 		logDiscardError(error);
@@ -711,7 +712,7 @@ async function http(request: Request, nextHandler, resources: Resources, httpOpt
 						try {
 							const result = await dispatch();
 							// The status finalizeResponse will send.
-							const replyStatus = result?.headers
+							const replyStatus = isResponseObject(result)
 								? (result.status ?? request.response.status)
 								: request.response.status;
 							if (unapplied(writeCondition) && !(replyStatus >= 400)) {
@@ -745,7 +746,7 @@ async function http(request: Request, nextHandler, resources: Resources, httpOpt
 			// deleted entries can have a timestamp of when they were deleted
 			if ((httpOptions as any).lastModified && isFinite(lastModification))
 				headers.setIfNone('Last-Modified', new Date(lastModification).toUTCString());
-		} else if (responseData.headers) {
+		} else if (isResponseObject(responseData)) {
 			// if response is a Response object (or response-like envelope with headers), use it as the response
 			const data = 'data' in responseData ? responseData.data : responseData;
 			unsentSource = data;
