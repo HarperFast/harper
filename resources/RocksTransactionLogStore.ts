@@ -806,7 +806,7 @@ export class RocksTransactionLogStore extends EventEmitter {
 					let lowest: number | undefined;
 					let steps = 0;
 					return () => {
-						if (steps > limit || failedLogs.size > 0) return -Infinity;
+						if (steps >= limit || failedLogs.size > 0) return -Infinity;
 						syncLogs();
 						let covered = false;
 						// another thread can append to a log already read while a later one is, so another pass reads what was logged
@@ -832,6 +832,11 @@ export class RocksTransactionLogStore extends EventEmitter {
 									}
 									readTo.set(logs[i], unread.position);
 									grew = true;
+								} catch (error) {
+									// a read that skips an aborted newest batch goes on past `end`, into a frame another thread can
+									// still be writing
+									if (error instanceof RangeError) return -Infinity;
+									throw error;
 								} finally {
 									(unread as any).close?.();
 								}

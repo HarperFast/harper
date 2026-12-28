@@ -50,9 +50,9 @@ export function closeReasonForError(error: any, declared = declaredStatus(error)
 	const status = Number.isInteger(declared) && declared >= 400 && declared <= 599 ? declared : 500;
 	let name = 'Error';
 	try {
-		exposed = Boolean(error?.expose ?? error instanceof ClientError);
 		const constructorName = typeof error === 'object' ? error?.constructor?.name : undefined;
 		if (typeof constructorName === 'string' && constructorName) name = constructorName;
+		exposed = Boolean(error?.expose ?? error instanceof ClientError);
 	} catch {
 		exposed = false;
 	}

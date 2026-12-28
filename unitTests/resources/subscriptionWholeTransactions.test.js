@@ -814,6 +814,49 @@ describe('wholeTransactions subscriptions', () => {
 			}
 		});
 
+		it('bounds nothing by a tail read that meets a frame still being written, and passes any other failure on', async () => {
+			const T = freshTable();
+			const peerId = getIdOfRemoteNode('whole-transactions-tail-frame', T.auditStore);
+			const opening = await T.subscribe({ isCollection: true, omitCurrent: true });
+			opened.push(opening);
+			const registry = opening.subscriptions.tables.envs;
+			let log;
+			try {
+				registry.passYielded = registry.notifyScheduled = true;
+				await applyFromOrigin(T, 'peer', { name: 'peer' }, peerId, Date.now());
+				log = registry.auditStore.logById(peerId);
+				const { query } = log;
+				let failure;
+				let closed = 0;
+				Object.defineProperty(log, 'query', {
+					configurable: true,
+					value(options) {
+						const read = query.call(log, options);
+						if (!options?.readUncommitted) return read;
+						return {
+							position: read.position,
+							next() {
+								throw failure;
+							},
+							close() {
+								closed++;
+								read.close();
+							},
+						};
+					},
+				});
+				const { unreturnedTail } = registry.auditStore.subscriptionLogRange;
+				failure = new RangeError('Transaction log frame is incomplete');
+				assert.strictEqual(unreturnedTail()(), -Infinity);
+				failure = new Error('the log is closed');
+				assert.throws(unreturnedTail(), failure);
+				assert.strictEqual(closed, 2);
+			} finally {
+				if (log) delete log.query;
+				registry.passYielded = registry.notifyScheduled = false;
+			}
+		});
+
 		it('takes the position of each owed replayed after the listeners called before it', async () => {
 			const T = freshTable();
 			const startTime = Date.now();

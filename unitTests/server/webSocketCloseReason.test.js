@@ -123,6 +123,12 @@ describe('closeReasonForError', () => {
 		assert.strictEqual(closeReasonForError(null), 'Error: Internal Server Error');
 		assert.strictEqual(closeReasonForError({ toString: () => 42 }), 'Object: Internal Server Error');
 		assert.strictEqual(closeReasonForError({ statusCode: Symbol('s') }), 'Object: Internal Server Error');
+		const hidden = Object.defineProperty(new TypeError('x'), 'expose', {
+			get() {
+				throw new Error('unreadable');
+			},
+		});
+		assert.strictEqual(closeReasonForError(hidden), 'TypeError: Internal Server Error');
 		let reads = 0;
 		const changingName = {
 			constructor: {

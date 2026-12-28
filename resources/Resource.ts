@@ -1408,7 +1408,9 @@ function registerLiveSubscriptionForContext(
 	// Admitted by records that changed before it registered, so the notification for that change may already
 	// have run without it: recheck before any delivery.
 	return handle.verify().then((outcome) => {
-		if (outcome === 'revoked') throw new AccessViolation(user);
+		// a whole-transactions one was closed with the reason, which tells its caller whether it can resume
+		if (outcome === 'revoked')
+			throw (subscription.wholeTransactions && subscription.closedWith) || new AccessViolation(user);
 		// closed by its owner meanwhile, perhaps with a terminal error the caller acts on
 		return subscription;
 	});

@@ -1174,33 +1174,43 @@ describe('identity providers (#5166)', function () {
 				});
 			}
 
-			it('ends one whose table changed its @rowAccess rules while it was opening', async () => {
-				applyProviderRows([{ id: 'acme', ...providerDefinition() }], { prefetch: false });
-				const user = await verify(sign());
-				let bound = false;
-				let release;
-				const gate = new Promise((resolve) => (release = resolve));
-				// a resource whose subscribe awaits its own setup after the table bound the scope
-				const subscribe = Notes.prototype.subscribe;
-				Notes.prototype.subscribe = async function (query) {
-					const subscription = await subscribe.call(this, query);
-					bound = true;
-					await gate;
-					return subscription;
-				};
-				try {
-					const opening = Notes.subscribe({ omitCurrent: true }, undefined, { user, authorize: true });
-					await waitFor(() => bound, { message: 'the subscription never bound its scope' });
-					Notes.setRowAccess({ read: 'id==$user.id' });
-					release();
-					// refused as it registers, since the scope it bound is the old one
-					await assert.rejects(opening, (error) => error.statusCode === 403);
-				} finally {
-					Notes.prototype.subscribe = subscribe;
-					release();
-					Notes.setRowAccess(undefined);
-				}
-			});
+			const wholeTransactions = { isCollection: true, wholeTransactions: true };
+			for (const [kind, request, statusCode] of [
+				['one', { omitCurrent: true }, 403],
+				['a wholeTransactions one', wholeTransactions, 409],
+			]) {
+				it(`refuses ${kind} whose table changed its @rowAccess rules while it was opening with ${statusCode}`, async function () {
+					if (request === wholeTransactions && process.env.HARPER_STORAGE_ENGINE === 'lmdb') this.skip();
+					applyProviderRows([{ id: 'acme', ...providerDefinition() }], { prefetch: false });
+					const user = await verify(sign());
+					let bound = false;
+					let release;
+					const gate = new Promise((resolve) => (release = resolve));
+					// a resource whose subscribe awaits its own setup after the table bound the scope
+					const subscribe = Notes.prototype.subscribe;
+					Notes.prototype.subscribe = async function (query) {
+						const subscription = await subscribe.call(this, query);
+						bound = true;
+						await gate;
+						return subscription;
+					};
+					try {
+						const opening = Notes.subscribe({ ...request, startTime: Date.now() }, undefined, {
+							user,
+							authorize: true,
+						});
+						await waitFor(() => bound, { message: 'the subscription never bound its scope' });
+						Notes.setRowAccess({ read: 'id==$user.id' });
+						release();
+						// refused as it registers, since the scope it bound is the old one
+						await assert.rejects(opening, { statusCode });
+					} finally {
+						Notes.prototype.subscribe = subscribe;
+						release();
+						Notes.setRowAccess(undefined);
+					}
+				});
+			}
 		});
 
 		describe('over MQTT', () => {
