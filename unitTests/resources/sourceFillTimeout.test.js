@@ -580,13 +580,13 @@ describe('Source fill timeout', function () {
 					performance.now = now;
 				}
 			};
-			const setUp = () => {
+			const setUp = (answer) => {
 				const Table = freshTable();
 				getDatabases();
 				const source = {
-					get() {
+					get(id) {
 						sourceCalls++;
-						return new Promise((resolve, reject) => pendingCalls.push({ resolve, reject }));
+						return answer(id);
 					},
 				};
 				if (options) Table.sourcedFrom(source, options);
@@ -596,7 +596,7 @@ describe('Source fill timeout', function () {
 			const [inTime, late] = seconds ? [seconds - 5, seconds + 1] : [5, 3600];
 
 			it(`gives a fetch ${limit} under ${label}`, async function () {
-				const Table = setUp();
+				const Table = setUp(() => new Promise((resolve, reject) => pendingCalls.push({ resolve, reject })));
 				const answeredAfter = async (id, elapsedSeconds) => {
 					const reading = settled(read(id, undefined, Table));
 					await waitFor(() => pendingCalls.length === 1);
@@ -617,7 +617,7 @@ describe('Source fill timeout', function () {
 
 			it(`gives a wait on another thread's fetch ${limit} under ${label}`, async function () {
 				if (isLmdb) this.skip();
-				const Table = setUp();
+				const Table = setUp((id) => ({ id, name: 'answered' }));
 				const store = Table.primaryStore;
 				const tryLock = store.tryLock;
 				store.tryLock = function (key, onUnlocked) {
@@ -630,12 +630,8 @@ describe('Source fill timeout', function () {
 					assert.equal(otherThread.tryLock('elsewhere'), true);
 					const reading = settled(read('elsewhere', undefined, Table));
 					await waitFor(() => parked === 1);
-					const outcome = await atElapsed(late, async () => {
+					const outcome = await atElapsed(late, () => {
 						otherThread.unlock('elsewhere');
-						if (!seconds) {
-							await waitFor(() => pendingCalls.length === 1);
-							pendingCalls.pop().resolve({ id: 'elsewhere', name: 'answered' });
-						}
 						return reading;
 					});
 					if (seconds) assert.equal(outcome.reason?.statusCode, 504);

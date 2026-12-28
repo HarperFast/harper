@@ -12,15 +12,18 @@ for (const Table of [OriginCache, HangingOriginCache]) {
 		return acquired;
 	};
 }
+async function readsParked(id, count) {
+	const deadline = Date.now() + 5_000;
+	while ((parked.get(id) ?? 0) < count) {
+		if (Date.now() > deadline)
+			throw new Error(`only ${parked.get(id) ?? 0} of ${count} reads parked on the record lock`);
+		await new Promise((resolve) => setTimeout(resolve, 5));
+	}
+}
 async function holdFirstCall(id) {
 	if (!id.startsWith('burst-') || held.has(id)) return;
 	held.add(id);
-	const deadline = Date.now() + 5_000;
-	while ((parked.get(id) ?? 0) < burstWaiters) {
-		if (Date.now() > deadline)
-			throw new Error(`only ${parked.get(id) ?? 0} of ${burstWaiters} reads parked on the record lock`);
-		await new Promise((resolve) => setTimeout(resolve, 5));
-	}
+	await readsParked(id, burstWaiters);
 }
 const origin = {
 	async get(id, context) {
@@ -30,6 +33,7 @@ const origin = {
 		});
 		if (!response.ok) {
 			const body = await response.text();
+			if (response.status === 403) await readsParked(id, 1);
 			const error = Object.assign(new Error(`The origin answered ${response.status}: ${body}`), {
 				statusCode: response.status,
 			});
