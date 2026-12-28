@@ -403,7 +403,8 @@ function refusingWith400(deserialize: Deserialize): Deserialize {
 			return deserialize(data);
 		} catch (error) {
 			if (error?.statusCode ?? error?.status) throw error;
-			throw new ClientError(Object.isExtensible(error) ? error : String(error?.message ?? error), 400);
+			const reusable = error instanceof Error && Object.isExtensible(error);
+			throw new ClientError(reusable ? error : String(error?.message ?? error), 400);
 		}
 	};
 }
@@ -980,13 +981,14 @@ function deserializerUnknownType(contentType: ContentType): Deserialize {
 
 	if (contentType.type.startsWith('text/')) {
 		// convert the data to a string since it is text (using the provided charset if specified)
-		const charset = contentType.parameters?.charset?.replace(/^"(.*)"$/, '$1') || 'utf-8';
+		const declaredCharset = contentType.parameters?.charset;
+		const charset = declaredCharset ? declaredCharset.replace(/^"(.*)"$/, '$1') : 'utf-8';
 		const deserializeText: Deserialize = (data) => ({
 			contentType: contentType.type,
 			// @ts-expect-error We are okay with passing whatever the user has specified as the encoding to the `toString` method
 			data: data.toString(charset),
 		});
-		if (!isBufferEncoding(charset)) {
+		if (declaredCharset && !isBufferEncoding(charset)) {
 			logger.info?.(`Unknown Buffer encoding ${charset} in content-type. Proceeding anyways.`);
 			return refusingWith400(deserializeText);
 		}

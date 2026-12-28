@@ -378,6 +378,11 @@ export function parse(json) {
 	if (typeof json !== 'string') json = json.toString(); // make sure we just do this once
 	// we use JSONbig if there is a big number in the JSON, otherwise we use the native JSON parser
 	// because JSONbig is much slower (about 4x slower)
-	if (HAS_BIG_NUMBER.test(json)) return JSONbigint.parse(json);
-	else return JSON.parse(json);
+	if (!HAS_BIG_NUMBER.test(json)) return JSON.parse(json);
+	try {
+		return JSONbigint.parse(json);
+	} catch (error) {
+		// JSONbig throws a plain object that also holds the whole text
+		throw error instanceof Error ? error : new SyntaxError(error.message);
+	}
 }

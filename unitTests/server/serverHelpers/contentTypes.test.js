@@ -1293,6 +1293,7 @@ describe('contentTypes – request decoding', function () {
 		['truncated MessagePack', MSGPACK, pack([1, 2, 3]).subarray(0, 3), 'Error'],
 		['truncated CBOR', 'application/cbor', encodeCbor([1, 2, 3]).subarray(0, 3), 'Error'],
 		['malformed JSON', 'application/json', Buffer.from('{"a":'), 'SyntaxError'],
+		['malformed JSON with a long integer', 'application/json', Buffer.from('{"a":1234567890123456,'), 'SyntaxError'],
 		['text in an unsupported charset', 'text/xml; charset=windows-1252', Buffer.from('<a/>'), 'TypeError'],
 	]) {
 		it(`gives ${name} in a body the status 400 and keeps the error class`, async function () {
