@@ -6758,7 +6758,6 @@ async function handOffIndexStores(Table, attributes, buildIds: Map<any, string>,
 	return adoptOnEveryThread(cleared);
 }
 
-/** Returns false when every attribute has since been claimed by another build. */
 async function completeIndexBuilds(
 	Table,
 	attributes,
@@ -6917,7 +6916,6 @@ async function runIndexing(Table, attributes, buildIds: Map<any, string>, branch
 			// Its store belongs to another build once this thread has reloaded that build's claim.
 			const isSuperseded = (i: number) =>
 				isRocks && Table.indices[attributes[i].name]?.buildId !== buildIds.get(attributes[i]);
-			// a custom index (e.g. HNSW) is fed after a chunk's plain entries have committed
 			const plainIndexes: number[] = [];
 			const customIndexes: number[] = [];
 			for (let i = 0; i < attributesLength; i++) (attributes[i].dbi.customIndex ? customIndexes : plainIndexes).push(i);

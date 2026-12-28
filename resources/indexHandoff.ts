@@ -50,7 +50,6 @@ export function indexHandleSuperseded(index: IndexHandleState, definition: strin
 	);
 }
 
-/** `previous` is the handle this one takes over from on this thread. */
 export function adoptIndexDescriptor(
 	index: IndexHandleState,
 	descriptor: any,
