@@ -895,7 +895,7 @@ const BUFFER_ENCODINGS = [
 	'hex',
 ];
 function isBufferEncoding(value: string): value is NodeJS.BufferEncoding {
-	return BUFFER_ENCODINGS.includes(value);
+	return BUFFER_ENCODINGS.includes(value.toLowerCase());
 }
 
 /**

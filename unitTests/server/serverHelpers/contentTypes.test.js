@@ -1304,6 +1304,11 @@ describe('contentTypes – request decoding', function () {
 		});
 	}
 
+	it('decodes text in a charset whatever its case', async function () {
+		const { data } = await readBody('text/xml; charset=UTF-8', Buffer.from('é'));
+		assert.strictEqual(data, 'é');
+	});
+
 	it('keeps a status that a MessagePack extension chose, and gives its other errors 400', async function () {
 		addExtension({
 			type: 100,
