@@ -12132,7 +12132,7 @@ export function makeTable(options): TableResourceClass {
 								let through = subscription.replayedThrough ?? startTime;
 								if (through < startTime) subscription.replayedThrough = through = startTime;
 								const settle = settleResume;
-								const sendReplayed = (leftToLive: number | undefined) => {
+								const sendReplayed = (leftToLive: number) => {
 									// and below what is left to live delivery as this is sent: a log read only to the broadcast's
 									// position can hold a lower key than another log read further
 									if (leftToLive <= through) {
@@ -12161,9 +12161,10 @@ export function makeTable(options): TableResourceClass {
 									subscription.settleUnverified = () => settle?.(false);
 									return;
 								}
-								let leftToLive: number | undefined;
+								// at the start already, nothing left to live delivery lowers it
+								let leftToLive = Infinity;
 								try {
-									leftToLive = unsentTail(liveRange)();
+									if (through > startTime) leftToLive = unsentTail(auditStore, liveRange)();
 								} catch (error) {
 									logger.error?.(`Subscription replay on ${tableName} could not read the transaction log`, error);
 									return void refuseReplay(

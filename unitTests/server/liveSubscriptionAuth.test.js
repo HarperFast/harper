@@ -321,24 +321,30 @@ describe('liveSubscriptionAuth.ts registerLiveSubscription', () => {
 				const request = { isCollection: true, startTime: Date.now(), listener: (event) => events.push(event) };
 				const whole = await Whole.subscribe({ ...request, wholeTransactions: true });
 				const plain = await Whole.subscribe({ isCollection: true, omitCurrent: true });
-				assert.deepStrictEqual(
-					events.map(({ type }) => type),
-					['replayed']
-				);
+				assert.strictEqual(events.at(-1).type, 'replayed');
+				const sent = events.length; // the start can be in the same millisecond as a write before it
 				for (const subscription of [whole, plain]) register({ subscription, username: 'whole_user', ...options });
 				await _sweepNow();
 				await waitFor(() => whole.closed && plain.closed);
 				assert.strictEqual(plain.closedWith, undefined);
 				const last = events.at(-1);
-				assert.strictEqual(events.length, 2);
+				assert.strictEqual(events.length, sent + 1);
 				assert.strictEqual(last.constructor.name, className);
 				assert.strictEqual(last.statusCode, statusCode);
 				assert.ok(!last.message.includes('/srv/app'), last.message);
 				await Whole.put({ id: 'after' });
 				await turn();
-				assert.strictEqual(events.length, 2, 'it was sent something after its error');
+				assert.strictEqual(events.length, sent + 1, 'it was sent something after its error');
 			});
 		}
+
+		it("ends a resource's own stream that carries the option as it ends any other", async () => {
+			let ended = 0;
+			const subscription = { wholeTransactions: true, end: () => ended++ };
+			register({ subscription, username: 'whole_user', recheck: async () => false });
+			await _sweepNow();
+			await waitFor(() => ended === 1);
+		});
 	});
 
 	describe('revoke supplied (new seam)', () => {

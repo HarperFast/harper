@@ -816,29 +816,29 @@ export class RocksTransactionLogStore extends EventEmitter {
 							for (let i = 0; i < iterators.length; i++) {
 								if (++steps > limit) break passes;
 								const from: TransactionLogPosition = readTo.get(logs[i]) ?? (iterators[i].source as any).position;
-								// read to the end the log has now, not to where a read ends: past it another thread can be writing a frame
-								const end: TransactionLogPosition = logs[i].getStats().nextLogPosition;
-								if (!positionPrecedes(from, end)) continue;
-								// every unread entry, not the first: a log is in append order, so a lower key can follow it; and past
-								// the committed-read watermark, where a commit behind one still in flight waits unseen
-								const unread = logs[i].query({ startPosition: from, readUncommitted: true } as any);
+								// opened at the log's end, uncommitted and aborted batches included: past it another thread can be writing
+								const end = logs[i].query({ readUncommitted: true } as any) as any;
+								const endPosition: TransactionLogPosition = end.position;
+								let unread: any;
 								try {
-									while (positionPrecedes(unread.position, end)) {
-										const { done, value: entry } = unread.next();
-										// a successor segment the read could not map ends it as quietly as the log's end does
-										if (done) return -Infinity;
+									if (!positionPrecedes(from, endPosition)) continue;
+									// every unread entry, not the first: a log is in append order, so a lower key can follow it; and past
+									// the committed-read watermark, where a commit behind one still in flight waits unseen
+									unread = logs[i].query({ startPosition: from, readUncommitted: true, until: end } as any);
+									for (let entry; !(entry = unread.next()).done;) {
 										if (++steps > limit) break passes;
-										if (!(lowest <= entry.timestamp)) lowest = entry.timestamp;
+										const { timestamp } = entry.value;
+										if (!(lowest <= timestamp)) lowest = timestamp;
 									}
-									readTo.set(logs[i], unread.position);
+									readTo.set(logs[i], endPosition);
 									grew = true;
 								} catch (error) {
-									// a read that skips an aborted newest batch goes on past `end`, into a frame another thread can
-									// still be writing
-									if (error instanceof RangeError) return -Infinity;
+									// a segment the read could not map: what it holds is not known
+									if (error instanceof TransactionLogUntilUnreachedError) return -Infinity;
 									throw error;
 								} finally {
-									(unread as any).close?.();
+									unread?.close?.();
+									end.close?.();
 								}
 							}
 							covered = true;

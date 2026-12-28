@@ -7,7 +7,7 @@ import {
 	ServerError,
 } from '../utility/errors/hdbError.ts';
 import { IterableEventQueue, CLOSES_WHEN_ENDED } from './IterableEventQueue.ts';
-import { ORIGIN_FLOOR_TICK_MS, localStartBound, threadStartBound } from './originClosedFloor.ts';
+import { ORIGIN_FLOOR_TICK_MS, localStartBound, threadStartBound, timestampAbove } from './originClosedFloor.ts';
 import {
 	captureCertifiedFloors,
 	positionBefore,
@@ -516,7 +516,7 @@ const INCOMPLETE_TRANSACTION = 'A transaction in the transaction log is incomple
 export function fenceWholeTransactions(
 	subscription: any,
 	open: OpenTransaction[],
-	deliverReplayed: (leftToLive: number | undefined) => void
+	deliverReplayed: (leftToLive: number) => void
 ): boolean {
 	const subscriptions = subscription.subscriptions?.tables?.envs;
 	const range = subscriptions?.auditStore?.subscriptionLogRange;
@@ -559,14 +559,21 @@ export function fenceWholeTransactions(
 // replay's start
 const UNREAD_TAIL_LIMIT = 10_000;
 /**
- * A reader of the lowest key the broadcast has still to send: `nextKey`, of an entry it has read, or that of any it has
- * not read, as `unreturnedTail` reads it.
+ * A reader of the lowest key the broadcast has still to send: `nextKey`, of an entry it has read, that of any it has not
+ * read, as `unreturnedTail` reads it, or the lowest this node's transactions can still commit at.
  */
-export function unsentTail(range: TransactionLogIterable | undefined, nextKey?: number): () => number | undefined {
+export function unsentTail(
+	auditStore: any,
+	range: TransactionLogIterable | undefined,
+	nextKey = Infinity
+): () => number {
 	const lowestUnread = range?.unreturnedTail?.(UNREAD_TAIL_LIMIT);
 	return () => {
-		const unread = lowestUnread?.();
-		return unread === undefined || nextKey < unread ? nextKey : unread;
+		// before the logs are read: a transaction that has committed by now is in its log
+		const bound = localStartBound(auditStore.rootStore);
+		if (bound === undefined) return -Infinity;
+		const uncommitted = 'above' in bound ? timestampAbove(bound.above) : bound.atOrAbove;
+		return Math.min(nextKey, uncommitted, lowestUnread?.() ?? Infinity);
 	};
 }
 
@@ -666,8 +673,8 @@ function leaveTransaction(
 		if (!endTxn) return failAllWholeTransactions(subscriptions, incompleteTransaction);
 		// first: each ends its split transaction here, and its cleared txnInProgress keeps the loop below from ending it again
 		const owed:
-			| Map<Subscription, { key: number; logName: string; deliverReplayed: (leftToLive: number | undefined) => void }>
-			| undefined = subscriptions.owedReplays;
+			Map<Subscription, { key: number; logName: string; deliverReplayed: (leftToLive: number) => void }> | undefined =
+			subscriptions.owedReplays;
 		const owedKey: number | undefined = subscriptions.owedKey;
 		// while every debt is for one transaction, the end of another visits none of them
 		const owedHere =
@@ -676,7 +683,7 @@ function leaveTransaction(
 			(owedKey === key && (logName === undefined || subscriptions.owedLogName === logName));
 		if (owed !== undefined && owedHere) {
 			// one reader for all of them: any number can be owed the same transaction
-			let lowestUnsent: (() => number | undefined) | undefined;
+			let lowestUnsent: (() => number) | undefined;
 			for (const [subscription, { key: owedKey, logName: owedLog, deliverReplayed }] of owed) {
 				if (owedKey !== key || (logName !== undefined && owedLog !== logName)) continue;
 				owed.delete(subscription);
@@ -685,10 +692,10 @@ function leaveTransaction(
 				try {
 					subscription.listener(null, { type: 'end_txn' }, key, true);
 					if (!subscription.subscriptions) continue;
-					let leftToLive: number | undefined;
+					let leftToLive: number;
 					try {
 						// after the listeners before it, which can run while another thread commits
-						leftToLive = (lowestUnsent ??= unsentTail(range, nextKey))();
+						leftToLive = (lowestUnsent ??= unsentTail(subscriptions.auditStore, range, nextKey))();
 					} catch (error) {
 						warn('A transaction log could not be read past a replayed transaction', error);
 						return failAllWholeTransactions(subscriptions, unreadableLog);

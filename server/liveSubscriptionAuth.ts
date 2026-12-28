@@ -360,7 +360,7 @@ function untrackOnClose(this: any) {
 }
 function endSubscription(subscription: any, reasonFor: () => Error) {
 	// a plain end reads as complete to a consumer that applies whole transactions, so that one is told why instead
-	if (subscription.wholeTransactions) return failWholeTransactions(subscription, reasonFor());
+	if (subscription.wholeTransactions && subscription.detach) return failWholeTransactions(subscription, reasonFor());
 	// end() removes the subscription from the broadcast loop and closes its iterable queue.
 	if (subscription.end) subscription.end();
 	else if (subscription.close) subscription.close();
