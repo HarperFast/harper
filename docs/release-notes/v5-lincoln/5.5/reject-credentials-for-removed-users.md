@@ -12,4 +12,4 @@ Sign-in keeps working with that cookie attached. The Operations API `login`, the
 
 Recreating the same username can make an unexpired token usable again. The same applies to a session cookie, unless a later sign-in replaced it.
 
-With `logging.auditAuthEvents.logFailed`, a cookie that keeps arriving after its user is gone is logged once per worker in each `authentication.cacheTTL` period, not once per request. The count also restarts when a component calls `server.invalidateUser()`. Authentication audit events omit session IDs, which are credentials. [#4124](https://github.com/HarperFast/harper/issues/4124)
+With `logging.auditAuthEvents.logFailed`, a cookie that keeps arriving after its user is gone is logged about once per worker in each `authentication.cacheTTL` period, not once per request. Authentication audit events omit session IDs, which are credentials. [#4124](https://github.com/HarperFast/harper/issues/4124)
