@@ -139,6 +139,7 @@ jobs:
             resources/databases.ts
             resources/derivedIndexes.ts
             resources/derivedIndexRuntime.ts
+            resources/indexHandoff.ts
             resources/indexes/HierarchicalNavigableSmallWorld.ts
             resources/longLivedTransactions.ts
             resources/nodeIdMapping.ts
