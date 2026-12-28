@@ -6,7 +6,6 @@ interface IndexHandleState {
 	definition?: string;
 	indexFormat?: string;
 	buildId?: string;
-	/** The store still holds what the claimed build is about to clear. */
 	awaitingClear?: boolean;
 	/** The `indexEpoch` from which a transaction may use this handle. */
 	changedAt?: number;
