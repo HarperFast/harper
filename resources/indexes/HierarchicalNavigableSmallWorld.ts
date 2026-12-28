@@ -14,6 +14,7 @@ import { derivedIndexTime, type DerivedIndexReadiness, type DerivedIndexCoverage
 import { SKIP } from '@harperfast/extended-iterable';
 import { RocksDatabase } from '@harperfast/rocksdb-js';
 import { createHash } from 'node:crypto';
+import { types } from 'node:util';
 import {
 	getPlaneBinding,
 	invalidatePlaneFile as invalidateHnswPlaneFile,
@@ -969,7 +970,7 @@ export class HierarchicalNavigableSmallWorld {
 	validateWrite(primaryKey: Id, vector: number[], existingVector?: number[]): void {
 		if (this.filePrimary) this.prepareCommitted(primaryKey, vector, existingVector);
 		else {
-			if (vector && !Array.isArray(vector) && !ArrayBuffer.isView(vector))
+			if (vector && !Array.isArray(vector) && !types.isTypedArray(vector))
 				throw new ClientError(`Vector for attribute "${String(primaryKey)}" is not an array of numbers`);
 			this.assertFiniteVector(primaryKey, vector);
 		}

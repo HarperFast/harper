@@ -149,7 +149,7 @@ describe('an index build that starts from nothing', function () {
 					/non-finite/,
 					'a vector the build could not index is refused, not stored'
 				);
-				for (const vector of [{}, new Set([1])])
+				for (const vector of [{}, new Set([1]), new DataView(new ArrayBuffer(8))])
 					assert.throws(
 						() => Held.indices.vec.customIndex.validateWrite('invalid', vector),
 						(error) => error.statusCode === 400 && /not an array of numbers/.test(error.message)
