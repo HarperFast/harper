@@ -6877,23 +6877,29 @@ async function completeIndexBuilds(
 		branchPath
 	);
 	if (Table.primaryStore.rootStore instanceof RocksDatabase) {
-		// Strict, since a thread that misses this keeps refusing queries, and its fence on a native index.
 		message.indexBuilds = {};
-		for (let attempt = 1; ; attempt++) {
-			try {
-				await signalling.signalIndexBuilds(message);
-				break;
-			} catch (error) {
-				if (attempt < 3) await delay(attempt * 100);
-				if (attempt === 3 || generationSuperseded(Table)) {
-					logger.error(`Not every thread learned that indexing ${Table.tableName} has finished`, error);
-					break;
-				}
-			}
+		try {
+			await signalling.signalIndexBuilds(message);
+		} catch (error) {
+			logger.warn(`Not every thread learned that indexing ${Table.tableName} has finished, telling them again`, error);
+			void repeatFinishedBuild(Table, message);
 		}
 	} else await signalling.signalSchemaChange(message);
 	logger.info(`Finished indexing ${Table.tableName} attributes`, attributes);
 	return true;
+}
+
+// Until every thread has it, since one that misses it keeps refusing queries, and its fence on a native index.
+async function repeatFinishedBuild(Table, message): Promise<void> {
+	for (let retryDelay = 100; ; retryDelay = Math.min(retryDelay * 2, 30_000)) {
+		await new Promise((resolve) => setTimeout(resolve, retryDelay).unref());
+		if (generationSuperseded(Table)) return;
+		try {
+			return await signalling.signalIndexBuilds(message);
+		} catch (error) {
+			logger.debug(`Not every thread learned that indexing ${Table.tableName} has finished`, error);
+		}
+	}
 }
 
 async function runIndexing(Table, attributes, buildIds: Map<any, string>, branchPath?: string) {
@@ -7052,8 +7058,8 @@ async function runIndexing(Table, attributes, buildIds: Map<any, string>, branch
 					}
 				}
 			};
-			// A graph insert rewrites nodes that writers on other threads are rewriting too, so on RocksDB it reads and
-			// inserts the row in one optimistic transaction.
+			// Writers can replace the row once the chunk that read it has committed, and a graph insert rewrites nodes
+			// that they rewrite too. So on RocksDB one optimistic transaction reads and inserts the row.
 			const commitCustomIndexes = async (key, writtenKey) => {
 				for (const i of customIndexes) {
 					for (let refusals = 0; ;) {
@@ -7275,8 +7281,6 @@ async function runIndexing(Table, attributes, buildIds: Map<any, string>, branch
 					refusalsOfOneRow = 0;
 					chunkLimit = Math.min(chunkLimit << 1, INDEXING_YIELD_INTERVAL);
 					for (let i = 0; i < chunk.errors.length; i += 2) onIndexingThrew(chunk.errors[i], chunk.errors[i + 1]);
-					// A custom index is fed the row as it is now: once the chunk commits, the writers it excluded can
-					// replace the row.
 					let fedEveryKey = true;
 					for (let i = 0; i < chunk.customKeys.length; i += 2) {
 						if (isRocks) await commitCustomIndexes(chunk.customKeys[i], chunk.customKeys[i + 1]);

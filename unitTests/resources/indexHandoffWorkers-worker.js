@@ -28,6 +28,7 @@ function run() {
 			return ids;
 		},
 		put: ({ table, id, seed }) => tableNamed(table).put({ id, vec: vectorOf(seed) }),
+		putOpened: ({ table, id, seed }) => opened.get(table).put({ id, vec: vectorOf(seed) }),
 		async startWriting({ table, part, parts, rows }) {
 			const Table = tableNamed(table);
 			writing = true;
@@ -70,10 +71,10 @@ function run() {
 				throw new Error('reload failed for the test');
 			};
 		},
-		failFinishedReload: ({ table }) =>
-			failFinishedReloads(opened.get(table), 1, () =>
-				parentPort.postMessage({ type: MESSAGE_TYPE, event: 'reload-failed' })
-			),
+		failFinishedReloads({ table, times }) {
+			const onFailure = () => parentPort.postMessage({ type: MESSAGE_TYPE, event: 'reload-failed' });
+			failFinishedReloads(opened.get(table), times, onFailure);
+		},
 		block: () => void Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0),
 		broadcast: ({ timeout }) => broadcastToEveryThread({ type: 'schema', message: { originator: threadId } }, timeout),
 	};
