@@ -88,10 +88,10 @@ export type TransactionLogIterable = Iterable<AuditRecord> & {
 	nextKeyOf?(logName: string): number | undefined;
 	/**
 	 * On a `peekAhead` range: a reader of the lowest key of an entry any log holds that this range has not returned,
-	 * committed or still in flight, as of one moment for every log. It returns `-Infinity` past `limit` entries read
-	 * and logs looked at, when a log's read cannot reach that log's end, or while a log is not mapped on this thread.
-	 * Called again before the range returns more, it reads only what was logged since. It throws when a log's unread
-	 * entries cannot be read.
+	 * committed or still in flight, as of one moment for every log, after the call began. It returns `-Infinity` when
+	 * `limit` entries read and logs looked at, over all its calls, do not cover every log once, when a log's read cannot
+	 * reach that log's end, or while a log is not mapped on this thread. Called again before the range returns more, it
+	 * reads only what was logged since. It throws when a log's unread entries cannot be read.
 	 */
 	unreturnedTail?(limit?: number): () => number | undefined;
 	/** On a range over every log with `includeLogName: 'range'`: the log of the entry it returned last. */
@@ -99,6 +99,10 @@ export type TransactionLogIterable = Iterable<AuditRecord> & {
 };
 
 const reportCorruptFrame = createCorruptFrameReporter(harperLogger);
+
+// each pass over the unread tails reads only what was logged during the one before, so a few leave little uncounted,
+// and logs that are always being written never let one find nothing
+const TAIL_PASSES = 4;
 
 function positionPrecedes(a: TransactionLogPosition, b: TransactionLogPosition): boolean {
 	return a.sequence < b.sequence || (a.sequence === b.sequence && a.offset < b.offset);
@@ -800,38 +804,42 @@ export class RocksTransactionLogStore extends EventEmitter {
 				unreturnedTail: (limit = Infinity) => {
 					const readTo = new Map<TransactionLog, TransactionLogPosition>();
 					let lowest: number | undefined;
+					let steps = 0;
 					return () => {
 						syncLogs();
-						let steps = 0;
-						// another thread can append to a log already read while a later one is, so this ends only on a pass that
-						// finds every log's end already read: when that pass began, no log held an entry not counted here
-						for (let grew = lowest !== -Infinity; grew;) {
+						let covered = false;
+						// another thread can append to a log already read while a later one is, so another pass reads what was logged
+						// during the last. No log held an entry not counted here when the last pass to finish began
+						passes: for (let pass = 0, grew = true; grew && pass < TAIL_PASSES; pass++) {
 							grew = false;
 							for (let i = 0; i < iterators.length; i++) {
 								if (failedIterators.has(iterators[i])) continue;
-								// each look at a log counts, so one that keeps growing cannot hold the turn by restarting the pass
-								if (++steps > limit) return (lowest = -Infinity);
+								if (++steps > limit) break passes;
 								const from: TransactionLogPosition = readTo.get(logs[i]) ?? (iterators[i].source as any).position;
-								if (!positionPrecedes(from, logs[i].getStats().nextLogPosition)) continue;
+								// read to the end the log has now, not to where a read ends: past it another thread can be writing a frame
+								const end: TransactionLogPosition = logs[i].getStats().nextLogPosition;
+								if (!positionPrecedes(from, end)) continue;
 								// every unread entry, not the first: a log is in append order, so a lower key can follow it; and past
 								// the committed-read watermark, where a commit behind one still in flight waits unseen
 								const unread = logs[i].query({ startPosition: from, readUncommitted: true } as any);
 								try {
-									for (const entry of unread) {
-										if (++steps > limit) return (lowest = -Infinity);
+									while (positionPrecedes(unread.position, end)) {
+										const { done, value: entry } = unread.next();
+										// a successor segment the read could not map ends it as quietly as the log's end does
+										if (done) return -Infinity;
+										if (++steps > limit) break passes;
 										if (!(lowest <= entry.timestamp)) lowest = entry.timestamp;
 									}
-									// a successor segment the read could not map ends it as quietly as the log's end does
-									if (!positionPrecedes(from, unread.position)) return (lowest = -Infinity);
 									readTo.set(logs[i], unread.position);
 									grew = true;
 								} finally {
 									(unread as any).close?.();
 								}
 							}
+							covered = true;
 						}
 						// one another thread created is mapped here only once its event is handled
-						if (this.rootStore.listLogs().some((logName) => !this.logByName.has(logName))) return -Infinity;
+						if (!covered || this.rootStore.listLogs().some((logName) => !this.logByName.has(logName))) return -Infinity;
 						return lowest;
 					};
 				},

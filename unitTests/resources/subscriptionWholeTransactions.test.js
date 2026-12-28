@@ -647,21 +647,15 @@ describe('wholeTransactions subscriptions', () => {
 									[Symbol.iterator]() {
 										return this;
 									},
-									next: () => {
-										const result =
-											log !== tail || precedes(read.position, endBefore)
-												? read.next()
-												: { value: undefined, done: true };
-										if (result.done) {
-											if (log === tail) tailRead = true;
-											if (log === readLast) appended = tailRead;
-										}
-										return result;
-									},
+									next: () => read.next(),
 									get position() {
 										return read.position;
 									},
-									close: () => read.close(),
+									close: () => {
+										if (log === tail) tailRead = true;
+										if (log === readLast) appended = tailRead;
+										read.close();
+									},
 								};
 							},
 						});
@@ -744,7 +738,7 @@ describe('wholeTransactions subscriptions', () => {
 			});
 		}
 
-		it('reads on from its last read of the unread tails, and gives up on ones that keep growing', async () => {
+		it('reads on from its last read of the unread tails, in a few passes when one keeps growing', async () => {
 			const T = freshTable();
 			const ids = ['a', 'b', 'c'].map((name) => getIdOfRemoteNode(`whole-transactions-tail-${name}`, T.auditStore));
 			const opening = await T.subscribe({ isCollection: true, omitCurrent: true });
@@ -786,16 +780,27 @@ describe('wholeTransactions subscriptions', () => {
 				});
 				Object.defineProperty(growing, 'query', {
 					configurable: true,
-					value: () =>
-						Object.assign([{ timestamp: key }], { position: { sequence: 1_000, offset }, close: () => queries++ }),
+					value: () => {
+						const read = { position: { sequence: 1_000, offset: offset - 1 }, close() {} };
+						read.next = () => {
+							read.position = { sequence: 1_000, offset };
+							return { done: false, value: { timestamp: key } };
+						};
+						return read;
+					},
 				});
 				looks = 0;
-				const never = range.unreturnedTail(200);
-				assert.strictEqual(never(), -Infinity);
-				assert.ok(looks <= 200, `${looks} looks at ${logs.length} logs`);
+				assert.strictEqual(range.unreturnedTail()(), key - 1, 'a log that keeps growing hid what every pass covered');
+				assert.ok(looks <= 4 * logs.length, `${looks} looks at ${logs.length} logs`);
+				// its limit covers all its calls, and one that ends the first pass leaves nothing covered
+				const limited = range.unreturnedTail(6 * logs.length);
+				assert.strictEqual(limited(), key - 1);
+				for (let calls = 0; limited() !== -Infinity; calls++)
+					assert.ok(calls < 6, 'its limit starts afresh at each call');
 				looks = 0;
-				assert.strictEqual(never(), -Infinity);
-				assert.strictEqual(looks, 0, 'it read again after giving up');
+				assert.strictEqual(limited(), -Infinity);
+				assert.strictEqual(looks, 0, 'it read again past its limit');
+				assert.strictEqual(range.unreturnedTail(logs.length)(), -Infinity);
 			} finally {
 				for (const restore of restores) restore();
 				registry.passYielded = registry.notifyScheduled = false;
