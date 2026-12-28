@@ -1,9 +1,6 @@
 /**
- * An identity-provider principal cannot start a job, even from application code that calls
- * `server.operation()` without `authorize`: a job process loads no application schema, so a table's
- * `@rowAccess` rules do not exist there. Database users start the same jobs as before.
- *
- * The principal is a real one: a token signed here, verified against a key set served over HTTPS.
+ * A job process loads no application schema, so it has no `@rowAccess` rules to apply: an identity-provider
+ * principal must not get one started, even by application code that skips authorization.
  *
  * Run: npm run build && npm run test:integration -- "integrationTests/security/provider-principal-jobs.test.ts"
  */
@@ -171,8 +168,8 @@ suite('jobs started for an identity-provider principal', { skip: skipSuite }, (c
 	});
 
 	after(async () => {
-		await teardownHarper(ctx);
 		keyServer?.close();
+		await teardownHarper(ctx);
 		if (workDir) rmSync(workDir, { recursive: true, force: true });
 	});
 
