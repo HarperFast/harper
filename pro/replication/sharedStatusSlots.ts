@@ -70,8 +70,8 @@ export const CONFIRMATION_MARKERS_UNKNOWN = 0;
 export const CONFIRMATION_MARKERS_UNSUPPORTED = 1;
 export const CONFIRMATION_MARKERS_SUPPORTED = 2;
 export const RECORD_LOCK_HOMES_DIGEST_CHANGES_POSITION = allocate();
-// One Int32, written by that same connection: a count that only rises until the peer is removed, odd while the
-// connection leaves out a replicating table.
+// One Int32, written by that same connection: a count that only rises, odd while the connection leaves out a
+// replicating table.
 export const SEND_COVERAGE_POSITION = allocate();
 
 export const REPLICATION_SHARED_STATUS_SLOTS = 64;
@@ -117,7 +117,7 @@ export function setSendCoverage(status: Float64Array, full: boolean): void {
 	}
 }
 
-/** No count saved before this is trusted again: the sending thread skipped a record of a table it does not know. */
+/** No count saved before this is trusted again: the sending thread skipped a record of a table it has not loaded. */
 export function noteSendCoverageLost(status: Float64Array): void {
 	Atomics.add(coverageWords(status), SEND_COVERAGE_WORD, 2);
 }

@@ -11221,17 +11221,17 @@ export function replicateOverWS(
 								return { table };
 							}
 						};
-						// a table that does not replicate never joins the subscription's `tableById`, so there its id looks unknown
-						const localOnlyNames = new Map<number, string>();
-						const isLocalOnlyTable = (tableId: number) => {
-							const live = getDatabases()[databaseName] ?? {};
-							let name = localOnlyNames.get(tableId);
-							if (live[name]?.tableId !== tableId) {
-								name = Object.keys(live).find((candidate) => live[candidate].tableId === tableId);
-								if (name === undefined) return false;
-								localOnlyNames.set(tableId, name);
-							}
-							return !tableReplicates(live[name]);
+						const neverOwed = new Set<number>();
+						// Only a table that replicates joins the subscription's `tableById`. The records of an id missing there may be
+						// owed to the peer, unless its table is declared local or was dropped. Ids only rise, and a thread loads all
+						// live tables at once, so one that is not loaded and is below a loaded one belongs to a dropped table.
+						const mayBeOwed = (tableId: number) => {
+							if (neverOwed.has(tableId)) return false;
+							const live: any[] = Object.values(getDatabases()[databaseName] ?? {});
+							const table = live.find((candidate) => candidate.tableId === tableId);
+							if (table ? tableReplicates(table) : !live.some((other) => other.tableId > tableId)) return true;
+							neverOwed.add(tableId);
+							return false;
 						};
 						const liveTableSet = (included: (table: any) => unknown) => {
 							const live = getDatabases()[databaseName] ?? {};
@@ -11330,8 +11330,12 @@ export function replicateOverWS(
 								const known = tableSubscriptionToReplicator.tableById[tableId];
 								tableEntry = tableById[tableId] = tableToTableEntry(known);
 								if (!tableEntry) {
-									if (known) publishSendCoverage?.();
-									else if (sendCoverageStatus && !isLocalOnlyTable(tableId)) noteSendCoverageLost(sendCoverageStatus);
+									if (sendCoverageStatus) {
+										if (!known) {
+											if (mayBeOwed(tableId)) noteSendCoverageLost(sendCoverageStatus);
+										} else if (tableReplicates(liveDeclaration(known, known.tableName)))
+											setSendCoverage(sendCoverageStatus, false);
+									}
 									logger.debug?.('Not subscribed to table', tableId);
 									return skipAuditRecord();
 								}
@@ -13329,7 +13333,6 @@ export function replicateOverWS(
 												stopMarkers();
 											markersProven = !markersUnproven;
 											if (markersProven && passMarker > lastConfirmationMarkerSent && !closed && !wsClosed) {
-												publishSendCoverage?.(); // before the acknowledgment this asks for
 												ws.send(encode([CONFIRMATION_MARKER, passMarker]));
 												lastConfirmationMarkerSent = passMarker;
 											}

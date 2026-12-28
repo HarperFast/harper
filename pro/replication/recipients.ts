@@ -169,6 +169,7 @@ function identifiedStatus(name: string, databaseName: string): Float64Array | un
 		if (Object.hasOwn(exportIdMapping(auditStore), name)) {
 			if (!statuses) statusesOfIdentified.set(auditStore, (statuses = new Map()));
 			statuses.set(name, (status = getReplicationSharedStatus(auditStore, databaseName, name)));
+			missing?.delete(name);
 			return status;
 		}
 	}
@@ -243,7 +244,6 @@ export function credits(checked: CheckedPeers | undefined, name: string, status:
 	return coverage === undefined ? checked.has(name) : !!status && fullSendCoverage(status) === coverage;
 }
 
-/** The recipients whose acknowledgment can still count for a write checked against `checked`. */
 export const creditableRecipients = (checked: CheckedPeers, databaseName: string): ReplicationPeer[] =>
 	getReplicationRecipients(databaseName).filter(({ name }) =>
 		credits(checked, name, identifiedStatus(name, databaseName))
