@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-// CI runs unitTests/resources only through three shard scripts, on both engines, so a file their
-// globs miss or an LMDB shard script edit that drops a subcommand would silently lose coverage.
+// CI runs the full unitTests/resources tree through three shard scripts on both engines; other
+// jobs run only named files, so a glob or LMDB shard edit that drops a file silently loses coverage.
 import { createRequire } from 'node:module';
 import path from 'node:path';
 
@@ -69,7 +69,7 @@ const lmdbNonResources = chainedCommands('test:unit:lmdb:non-resources');
 if (lmdbNonResources.length === 0) errors.push('test:unit:lmdb:non-resources selects no commands');
 for (const part of lmdbNonResources) {
 	if (!part.startsWith('HARPER_STORAGE_ENGINE=lmdb '))
-		errors.push(`test:unit:lmdb:non-resources command does not set HARPER_STORAGE_ENGINE=lmdb: ${part}`);
+		errors.push(`test:unit:lmdb:non-resources command must start with "HARPER_STORAGE_ENGINE=lmdb ": ${part}`);
 }
 
 const lmdbFullExpected = new Set([
