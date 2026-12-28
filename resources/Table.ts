@@ -17358,7 +17358,7 @@ export function makeTable(options): TableResourceClass {
 								presetNoCacheStore ||
 								sourceContext.noCacheStore ||
 								isRequestAborted(context) ||
-								DENIED_STATUSES.has((error as any).statusCode ?? (error as any).status)
+								DENIED_STATUSES.has(Number((error as any).statusCode ?? (error as any).status))
 							)
 								unsharedFailures.set(error, performance.now());
 							else if (TableResource.getResource !== unavailableResource && !(unsharedFailures.get(error) >= start)) {

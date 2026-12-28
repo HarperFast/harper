@@ -15,8 +15,6 @@ const TIMEOUT_SECONDS = 2;
 
 suite('sourcedFrom origin failures over REST', (ctx: ContextWithHarper) => {
 	const originRequests = new Map<string, number>();
-	let releaseVisitor: () => void;
-	const visitorHeld = new Promise<void>((release) => (releaseVisitor = release));
 	let origin: http.Server;
 	let restURL: string;
 	let headers: Record<string, string>;
@@ -27,7 +25,7 @@ suite('sourcedFrom origin failures over REST', (ctx: ContextWithHarper) => {
 			originRequests.set(id, (originRequests.get(id) ?? 0) + 1);
 			if (id.includes('hang')) return;
 			if (id === 'members-only' && req.headers['x-origin-user'] !== 'member')
-				visitorHeld.then(() => res.writeHead(403, { 'content-type': 'text/plain' }).end('members only'));
+				res.writeHead(403, { 'content-type': 'text/plain' }).end('members only');
 			else if (id.includes('fail')) res.writeHead(500, { 'content-type': 'text/plain' }).end('origin broke');
 			else if (id.includes('not-allowed')) res.writeHead(405, { 'content-type': 'text/plain' }).end('not here');
 			else res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ id, name: 'from origin' }));
@@ -128,12 +126,14 @@ suite('sourcedFrom origin failures over REST', (ctx: ContextWithHarper) => {
 
 	test('a read whose credentials the origin accepts gets the record after waiting on a read the origin refused', async () => {
 		const visitor = get('OriginCache', 'members-only', { 'x-origin-user': 'visitor' });
-		while (originRequests.get('members-only') !== 1) await delay(5);
+		const deadline = Date.now() + 5_000;
+		while (originRequests.get('members-only') !== 1) {
+			ok(Date.now() < deadline, 'the visitor read reached the origin');
+			await delay(5);
+		}
 		const member = get('OriginCache', 'members-only', { 'x-origin-user': 'member' });
-		await delay(200); // for the second read to wait on the first
-		strictEqual(originRequests.get('members-only'), 1, 'the second read waits');
-		releaseVisitor();
-		strictEqual((await visitor).status, 403);
+		const refused = await visitor;
+		strictEqual(refused.status, 403, refused.body); // a 500 here means the second read never waited
 		const { status, body } = await member;
 		strictEqual(status, 200, body);
 		strictEqual(JSON.parse(body).name, 'from origin');

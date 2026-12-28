@@ -214,12 +214,13 @@ describe('Concurrent source misses on one key', function () {
 		[401, 'statusCode'],
 		[403, 'statusCode'],
 		[403, 'status'],
+		['403', 'statusCode'],
 	]) {
-		it(`do not share a thrown ${statusCode} (${property}), which can depend on who asked`, async function () {
+		it(`do not share a thrown ${typeof statusCode} ${statusCode} (${property}), which can depend on who asked`, async function () {
 			respond = () => {
 				throw Object.assign(new OriginError(`origin answered ${statusCode}`), { [property]: statusCode });
 			};
-			const results = await concurrentGets(CoalescingTable, `denied-${property}-${statusCode}`);
+			const results = await concurrentGets(CoalescingTable, `denied-${property}-${typeof statusCode}-${statusCode}`);
 			assert.equal(sourceCalls, 20);
 			assert.ok(results.every(({ reason }) => reason?.[property] === statusCode));
 			assert.equal(new Set(results.map(({ reason }) => reason)).size, 20);
