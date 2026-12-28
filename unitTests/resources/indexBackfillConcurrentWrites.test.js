@@ -403,7 +403,9 @@ describe('an index build whose row another thread rewrites at a chosen point', f
 	// thread commit its next write before the scan goes on: after the build read the row, and before the
 	// build's own index entries for it are committed. Returns how often the scan opened a range.
 	async function buildWhileWriting(name, heldId, writes, holding = (visits) => visits === 1) {
-		const writeFromOtherThread = startWriter(name, writes);
+		// a thread terminated while it opens the database keeps the lock that dropping the database needs, so a
+		// build with nothing to write starts no writer
+		const writeFromOtherThread = writes.length > 0 ? startWriter(name, writes) : undefined;
 		const Table = await declare(name, true);
 		assert.ok(Table.indexingOperation, 'declaring the index starts a backfill');
 		const store = Table.primaryStore;
@@ -434,22 +436,20 @@ describe('an index build whose row another thread rewrites at a chosen point', f
 		} finally {
 			store.getRange = original;
 		}
-		writeFromOtherThread.assertSucceeded();
+		writeFromOtherThread?.assertSucceeded();
 		return observed;
 	}
 
-	// LMDB reads and writes a chunk inside one exclusive transaction, so no write can land inside it
+	// LMDB reads and writes a chunk inside one exclusive transaction, so no write can land inside it. It inserts
+	// into a graph outside any transaction, so the graph tests below do not hold there.
 	const rocksOnly = process.env.HARPER_STORAGE_ENGINE === 'lmdb' ? it.skip : it;
 
 	// how often a build of these rows opens a range when no chunk is read again
 	let quietOpens;
 	async function chunksOfQuietBuild() {
 		if (quietOpens === undefined) {
-			const active = worker;
 			await populated('HeldQuiet');
 			quietOpens = (await buildWhileWriting('HeldQuiet', rowId(120), [], () => false)).opens;
-			await worker.terminate();
-			worker = active;
 		}
 		return quietOpens;
 	}
@@ -552,9 +552,6 @@ describe('an index build whose row another thread rewrites at a chosen point', f
 		assert.deepStrictEqual(rawIndexEntries(Mixed, 'a'), expectedIndexEntries(Mixed, 'a'));
 	});
 
-	// On LMDB the build still inserts into the graph outside a transaction.
-	const itOnRocksDB = process.env.HARPER_STORAGE_ENGINE === 'lmdb' ? it.skip : it;
-
 	// Starts building a JS graph over 20 rows and has the writer thread commit `write` during the first insert,
 	// once that has read the graph as empty: an insert draws its level after it finds no entry point.
 	async function buildGraphWhileWriting(name, write) {
@@ -584,7 +581,7 @@ describe('an index build whose row another thread rewrites at a chosen point', f
 	}
 
 	// A build that overwrites the writer's entry point cuts the written row off, and the scan is already past it.
-	itOnRocksDB('links its rows to the graph that a writer started while the build read it as empty', async () => {
+	rocksOnly('links its rows to the graph that a writer started while the build read it as empty', async () => {
 		const Graph = await buildGraphWhileWriting('HeldGraph', { put: { id: 'before-row-0', v: [-1, -1, -1, -1] } });
 		const found = [];
 		for await (const { id } of Graph.search({ sort: { attribute: 'v', target: [1, 1, 1, 1] }, limit: 50 }))
@@ -592,8 +589,8 @@ describe('an index build whose row another thread rewrites at a chosen point', f
 		assert.deepStrictEqual(found.sort(), ['before-row-0', ...Array.from({ length: 20 }, (_, i) => rowId(i))]);
 	});
 
-	itOnRocksDB('leaves out a row that a writer deletes while the build inserts it', async () => {
-		const Graph = await buildGraphWhileWriting('HeldDelete', { delete: rowId(0) });
+	rocksOnly('leaves out a row that a writer deletes while the build inserts it', async () => {
+		const Graph = await buildGraphWhileWriting('HeldGraphDelete', { delete: rowId(0) });
 		assert.strictEqual(Graph.indices.v.getSync(rowId(0)), undefined);
 		assert.notStrictEqual(Graph.indices.v.getSync(rowId(1)), undefined);
 	});

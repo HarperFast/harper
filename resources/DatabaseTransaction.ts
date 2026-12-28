@@ -359,19 +359,29 @@ export function suspendDatabaseCommits(rootStores: Iterable<object>): {
 	};
 }
 
+// Apart from the outstanding commits, which measure the native write queue and can refuse other writes.
+const unloggedBackoffs = new Set<{ backoff: Promise<void>; rootStore: any; nativeTransaction: any }>();
+function trackUnloggedBackoff(backoff: Promise<void>, rootStore: any, nativeTransaction: any): void {
+	const waiting = { backoff, rootStore, nativeTransaction };
+	unloggedBackoffs.add(waiting);
+	backoff.then(() => unloggedBackoffs.delete(waiting));
+}
+
 /**
  * Resolves once no commit staged before `epoch` is outstanding for this root. A conflict retry keeps its
  * transaction's epoch until an attempt submitted since has failed, so a retry chain is waited for as a whole.
  */
 export async function settleCommitsStagedBefore(rootStore: any, epoch: number): Promise<void> {
+	const isPending = (entry: { rootStore?: any; nativeTransaction?: any }) =>
+		entry.rootStore === rootStore && !(entry.nativeTransaction?.indexEpoch >= epoch);
 	const timeoutMilliseconds = databaseCommitDrainTimeoutMilliseconds;
 	const deadline = Date.now() + timeoutMilliseconds;
 	for (;;) {
 		const pending: Promise<number | void>[] = [];
 		for (let outstanding = oldestOutstandingCommit; outstanding; outstanding = outstanding.next) {
-			if (outstanding.rootStore === rootStore && !(outstanding.nativeTransaction?.indexEpoch >= epoch))
-				pending.push(outstanding.commitResolution);
+			if (isPending(outstanding)) pending.push(outstanding.commitResolution);
 		}
+		for (const waiting of unloggedBackoffs) if (isPending(waiting)) pending.push(waiting.backoff);
 		if (pending.length === 0) return;
 		await settleBeforeDeadline(
 			pending,
@@ -4227,8 +4237,10 @@ export class DatabaseTransaction implements Transaction {
 									}
 									// start delaying, back off to try to space out transactions and avoid excessive conflicts
 									const backoff = delay(Math.min(retries * retries, MAX_RETRY_DELAY_MS));
-									// waitForDrain() and settleCommitsStagedBefore() must outlast the backoff too
-									trackOutstandingCommit(backoff, this.writes[0]?.store ?? this.db, this.startedFrom, transaction);
+									// waitForDrain() must outlast a logged backoff too, and settleCommitsStagedBefore() either kind
+									if (hasDurableLog(transaction, error as any))
+										trackOutstandingCommit(backoff, this.writes[0]?.store ?? this.db, this.startedFrom, transaction);
+									else trackUnloggedBackoff(backoff, (this.writes[0]?.store ?? this.db)?.rootStore, transaction);
 									return backoff.then(() => this.commit({ ...options, transaction }));
 								}
 								return this.commit({ ...options, transaction }); // try again

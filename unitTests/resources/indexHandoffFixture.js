@@ -106,7 +106,25 @@ async function changeWhileHeld(Table, options, during, vector) {
 	return Changed;
 }
 
+/** Makes the first `times` native commits of a write to `id` conflict for real; `count()` is how many have. */
+function conflictCommits(Table, id, times) {
+	const { Transaction } = require('../rocksdbBindings.mts').rocksdbBindings();
+	const { commit } = Transaction.prototype;
+	const { db } = Table.primaryStore.store;
+	let conflicts = 0;
+	Transaction.prototype.commit = async function (...args) {
+		if (this.store?.db !== db || conflicts === times) return commit.apply(this, args);
+		Table.primaryStore.removeSync(id);
+		await commit.apply(this, args);
+		conflicts++;
+		// what a handle without coordinated retry reports, which backs off longer after each conflict
+		throw Object.assign(new Error('conflict'), { code: 'ERR_BUSY' });
+	};
+	return { count: () => conflicts, restore: () => (Transaction.prototype.commit = commit) };
+}
+
 module.exports = {
+	conflictCommits,
 	DATABASE,
 	ROWS,
 	COSINE,

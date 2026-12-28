@@ -5890,13 +5890,15 @@ function declareTable<TableResourceType>(target: TableTarget, tableDefinition: T
 						// an index left unregistered while records changed still holds their old entries, and only a
 						// build clears them
 						if (!hasExistingData) for (const _key of dbi.getKeys({ limit: 1 })) hasExistingData = true;
+						const indexOptionsChanged =
+							structuralIndexKey(attributeDescriptor?.indexed) !== structuralIndexKey(attribute.indexed);
 						// until its reload, another thread writes the first records under the previous options
 						const previousType = attributeDescriptor?.indexed?.type;
 						const definitionChanged =
 							rootStore instanceof RocksDatabase &&
 							Boolean(attributeDescriptor?.indexed) &&
 							Boolean(indexType || previousType) &&
-							structuralIndexKey(attributeDescriptor.indexed) !== structuralIndexKey(attribute.indexed);
+							indexOptionsChanged;
 						if (hasExistingData || definitionChanged) {
 							// When the index definition itself has structurally changed (different distance
 							// metric, M, quantization, etc.), any
@@ -5906,8 +5908,6 @@ function declareTable<TableResourceType>(target: TableTarget, tableDefinition: T
 							// For pure crash-recovery (same options, different PID/restartNumber) — including a
 							// representation-only option difference — preserve the checkpoint so the backfill
 							// resumes rather than restarts. Canonicalized to match structurallyChanged above.
-							const indexOptionsChanged =
-								structuralIndexKey(attributeDescriptor?.indexed) !== structuralIndexKey(attribute.indexed);
 							// Only a checkpoint runIndexing stamped with its own key resumes: earlier releases advanced
 							// lastIndexedKey past failed and unflushed index writes, so any other is a full rebuild.
 							const uncertifiedCheckpoint =
@@ -6388,19 +6388,19 @@ export function canonicalizeIndexOptions(value: any, coerceZero = false): any {
 // Bumped when a change alters which keys a checkpoint may certify. A descriptor stamped by any other
 // version resumes as uncertified (full rebuild) rather than being trusted, and a completed index keeps
 // the stamp of the build that wrote it.
-export const CHECKPOINT_ALGORITHM = 4;
+export const CHECKPOINT_ALGORITHM = 6;
 // CHECKPOINT_ALGORITHM's certification, plus: every row it covers of an application-computed attribute was
 // computed by a registered resolver. An unresolved stamp on such an attribute is rebuilt once a resolver registers.
-export const RESOLVED_CHECKPOINT_ALGORITHM = 5;
-// The resolved stamp of builds that could write an entry from a row a writer had since replaced (harper#2099).
-// Their rows were still computed by a resolver, so a completed index is not rebuilt for one; their checkpoints
-// are not resumed.
-export const UNGUARDED_RESOLVED_CHECKPOINT_ALGORITHM = 3;
+export const RESOLVED_CHECKPOINT_ALGORITHM = 7;
+// The resolved stamps of builds that could write an entry from a row a writer had since replaced (3, harper#2099),
+// and that could lose a custom index's row to a concurrent write (5, harper#5724). Their rows were still computed
+// by a resolver, so a completed index is not rebuilt for one; their checkpoints are not resumed.
+export const EARLIER_RESOLVED_CHECKPOINT_ALGORITHMS: readonly unknown[] = [3, 5];
 function isCertifiedCheckpointAlgorithm(algorithm: unknown): boolean {
 	return algorithm === CHECKPOINT_ALGORITHM || algorithm === RESOLVED_CHECKPOINT_ALGORITHM;
 }
 function isResolvedCheckpointAlgorithm(algorithm: unknown): boolean {
-	return algorithm === RESOLVED_CHECKPOINT_ALGORITHM || algorithm === UNGUARDED_RESOLVED_CHECKPOINT_ALGORITHM;
+	return algorithm === RESOLVED_CHECKPOINT_ALGORITHM || EARLIER_RESOLVED_CHECKPOINT_ALGORITHMS.includes(algorithm);
 }
 // Computed by code the catalog does not hold (a function `from` or a setComputedAttribute resolver), so a
 // thread without that code builds its index with undefined values.
@@ -6749,7 +6749,7 @@ export async function adoptIndexBuilds(message: {
 			throw new Error(`Index ${schema}.${tableName}.${name} could not be reopened for its rebuild`);
 		changedAt = Math.max(changedAt, index.changedAt);
 	}
-	await settleCommitsStagedBefore(Table.primaryStore.rootStore, changedAt);
+	if (changedAt > 0) await settleCommitsStagedBefore(Table.primaryStore.rootStore, changedAt);
 }
 
 /**
@@ -6870,11 +6870,30 @@ async function completeIndexBuilds(
 		if (activeDbi) activeDbi.isIndexing = false;
 	}
 	if (!completedAny) return false;
-	// now notify all the threads that we are done and the index is ready to use
-	await signalling.signalSchemaChange(
-		new SchemaEventMsg(process.pid, 'indexing-finished', Table.databaseName, Table.tableName, undefined, branchPath),
-		{ includeJobWorkers: 'active' }
+	const message = new SchemaEventMsg(
+		process.pid,
+		'indexing-finished',
+		Table.databaseName,
+		Table.tableName,
+		undefined,
+		branchPath
 	);
+	if (Table.primaryStore.rootStore instanceof RocksDatabase) {
+		// Strict, since a thread that misses this keeps refusing queries, and its fence on a native index.
+		message.indexBuilds = {};
+		for (let attempt = 1; ; attempt++) {
+			try {
+				await signalling.signalIndexBuilds(message);
+				break;
+			} catch (error) {
+				if (attempt === 3 || generationSuperseded(Table)) {
+					logger.error(`Not every thread learned that indexing ${Table.tableName} has finished`, error);
+					break;
+				}
+				await delay(attempt * 100);
+			}
+		}
+	} else await signalling.signalSchemaChange(message);
 	logger.info(`Finished indexing ${Table.tableName} attributes`, attributes);
 	return true;
 }
@@ -7036,8 +7055,8 @@ async function runIndexing(Table, attributes, buildIds: Map<any, string>, branch
 					}
 				}
 			};
-			// A graph insert rewrites nodes that writers on other threads are rewriting too, so on RocksDB the row
-			// is read and inserted in one optimistic transaction, as a writer's own insert is.
+			// A graph insert rewrites nodes that writers on other threads are rewriting too, so on RocksDB it reads and
+			// inserts the row in one optimistic transaction.
 			const commitCustomIndexes = async (key, writtenKey) => {
 				for (const i of customIndexes) {
 					for (let refusals = 0; ;) {
