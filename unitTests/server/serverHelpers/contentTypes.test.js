@@ -1293,6 +1293,7 @@ describe('contentTypes – request decoding', function () {
 		['truncated MessagePack', MSGPACK, pack([1, 2, 3]).subarray(0, 3), 'Error'],
 		['truncated CBOR', 'application/cbor', encodeCbor([1, 2, 3]).subarray(0, 3), 'Error'],
 		['malformed JSON', 'application/json', Buffer.from('{"a":'), 'SyntaxError'],
+		['text in an unsupported charset', 'text/xml; charset=windows-1252', Buffer.from('<a/>'), 'TypeError'],
 	]) {
 		it(`gives ${name} in a body the status 400 and keeps the error class`, async function () {
 			await assert.rejects(readBody(contentType, body), (error) => {
@@ -1302,6 +1303,16 @@ describe('contentTypes – request decoding', function () {
 			});
 		});
 	}
+
+	it('keeps a status that a MessagePack extension chose', async function () {
+		addExtension({
+			type: 98,
+			unpack() {
+				throw Object.assign(new Error('from an extension'), { statusCode: 422 });
+			},
+		});
+		await assert.rejects(readBody(MSGPACK, Buffer.from([0xd4, 98, 0])), { statusCode: 422 });
+	});
 
 	for (const [name, properties] of [
 		['with a status', { statusCode: 422 }],

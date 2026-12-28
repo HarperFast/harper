@@ -392,18 +392,20 @@ const genericHandler = {
 };
 mediaTypes.set('*/*', genericHandler);
 mediaTypes.set('', genericHandler);
-// a failure in a handler that an application registered can be its own, so only these answer 400
+// a failure in a handler that an application registered can be its own, so only Harper's decoders answer 400 by default
 const builtInBodyDeserializers = new Map<Deserialize, Deserialize>();
 for (const { deserialize } of mediaTypes.values()) {
-	if (!deserialize) continue;
-	const decodeRequest = deserialize === unpack ? unpackRequest : deserialize;
-	builtInBodyDeserializers.set(deserialize, (data) => {
+	if (deserialize)
+		builtInBodyDeserializers.set(deserialize, refusingWith400(deserialize === unpack ? unpackRequest : deserialize));
+}
+function refusingWith400(deserialize: Deserialize): Deserialize {
+	return (data) => {
 		try {
-			return decodeRequest(data);
+			return deserialize(data);
 		} catch (error) {
-			throw new ClientError(error, 400);
+			throw (error?.statusCode ?? error?.status) ? error : new ClientError(error, 400);
 		}
-	});
+	};
 }
 function initializeSerialization() {
 	const previousStringify = JSONStringify;
@@ -963,12 +965,13 @@ export function getDeserializer(
 	if (streaming && streamValues && multipart)
 		return (stream, source) => deserializeMultipartStream(stream, contentTypeString, signalOf(source));
 	if (!streaming) return deserialize === unpack ? unpackRequest : deserialize;
+	const deserializeBody: Deserialize = multipart
+		? (data) => deserializeMultipartForm(data, contentTypeString)
+		: handler?.deserialize
+			? (builtInBodyDeserializers.get(deserialize) ?? deserialize)
+			: refusingWith400(deserialize);
 	return (stream: RequestBodyStream) => {
-		const body = streamToBuffer(stream).then(
-			multipart
-				? (data) => deserializeMultipartForm(data, contentTypeString)
-				: (builtInBodyDeserializers.get(deserialize) ?? deserialize)
-		);
+		const body = streamToBuffer(stream).then(deserializeBody);
 		if (multipart) body.catch(() => {});
 		return body;
 	};
