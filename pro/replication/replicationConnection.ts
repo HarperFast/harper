@@ -15320,10 +15320,10 @@ export function replicateOverWS(
 					// While this repair runs, a peer asking for the target must retry, not be told it was never
 					// received (harper#5527). Not on a route that would itself skip a never-received answer:
 					// two nodes that hold the same placeholder repair it from each other at once, and each
-					// would answer the other 503 on every cycle. Registered before the repair takes the writer
-					// lock: see placeholderIsAbandoned.
+					// would answer the other 503 on every cycle. A sweep asks each peer once, so it always counts.
+					// Registered before the repair takes the writer lock: see placeholderIsAbandoned.
 					try {
-						if (repairCountsAsInFlight(copyFrameIndex !== undefined, originId)) {
+						if (sweepDelivery || repairCountsAsInFlight(copyFrameIndex !== undefined, originId)) {
 							const key = localBlobReceiveKey(databaseName, getFileId(repairTarget));
 							const rootStore = auditStore?.rootStore;
 							registerBlobReceiveInFlight(key, rootStore);
@@ -15584,10 +15584,21 @@ export function replicateOverWS(
 					}
 				})
 				.finally(() => {
-					if (sweepDelivery) {
+					// A throw here (a store closed mid-receive) would skip the settlement below and leave this
+					// blob outstanding for good.
+					try {
 						unregisterBlobReceiveInFlight(blobId, auditStore?.rootStore);
-						return;
+					} catch (error) {
+						logger.warn?.(`Could not release the receive registration for blob ${blobId}`, error);
 					}
+					if (repairInFlightKey) {
+						try {
+							unregisterBlobReceiveInFlight(repairInFlightKey, repairInFlightStore);
+						} catch (error) {
+							logger.warn?.(`Could not release the repair registration for blob ${blobId}`, error);
+						}
+					}
+					if (sweepDelivery) return;
 					if (saveFailed && !copyBlobGapped && copyCertification) {
 						try {
 							const table = getDatabases()[databaseName]?.[tableName];
@@ -15603,20 +15614,6 @@ export function replicateOverWS(
 						}
 					}
 					logger.debug?.(`Finished receiving blob stream ${blobId}`);
-					// A throw here (a store closed mid-receive) would skip the settlement below and leave this
-					// blob outstanding for good.
-					try {
-						unregisterBlobReceiveInFlight(blobId, auditStore?.rootStore);
-					} catch (error) {
-						logger.warn?.(`Could not release the receive registration for blob ${blobId}`, error);
-					}
-					if (repairInFlightKey) {
-						try {
-							unregisterBlobReceiveInFlight(repairInFlightKey, repairInFlightStore);
-						} catch (error) {
-							logger.warn?.(`Could not release the repair registration for blob ${blobId}`, error);
-						}
-					}
 					if (!saveFailed) {
 						try {
 							settleBlobGapBudget(blobId, id, tableName);

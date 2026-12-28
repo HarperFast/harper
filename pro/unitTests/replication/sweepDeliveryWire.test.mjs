@@ -1,6 +1,6 @@
 import assert from 'node:assert';
 import { EventEmitter } from 'node:events';
-import { existsSync, unlinkSync } from 'node:fs';
+import { existsSync, unlinkSync, writeFileSync } from 'node:fs';
 import { decode, encode } from 'msgpackr';
 import { setHdbBasePath } from '#src/utility/environment/environmentManager';
 import { repairBlobs } from '#src/pro/replication/blobRepair';
@@ -23,6 +23,7 @@ import {
 import { buildLocalCapabilities } from '#src/pro/replication/protocolCapabilities';
 import {
 	databaseSubscriptions,
+	localBlobReceiveKey,
 	replicateOverWS,
 	scheduleNotKeptCleanupForTest,
 } from '#src/pro/replication/replicationConnection';
@@ -618,6 +619,41 @@ describe('repair_blob_data sweep deliveries on a live replication link', functio
 		assert.ok(Buffer.from(await adopted.bytes()).equals(expected), 'the live delivery got different bytes');
 		const queued = getBlobHoldStateForTesting(Images.primaryStore.rootStore, getFileId(adopted)).pendingReclamation;
 		assert.equal(queued, false, "the late answer's cleanup queued a file a live delivery adopted");
+	});
+
+	it('tells a peer to retry a placeholder a sweep is filling, and calls it never received once the sweep gives up', async () => {
+		const { answer, chunks, fileId } = await servedAnswer();
+		const target = await storedBlob();
+		const PENDING_HEADER = Buffer.from([0, 0xfe, 0, 0, 0, 0, 0, 0]);
+		const sweeping = () =>
+			isBlobReceiveInFlight(localBlobReceiveKey(DATABASE, getFileId(target)), Images.primaryStore.rootStore);
+		const peerIsTold = async () => {
+			const from = socket.sent.length;
+			const failed = () => socket.sent.slice(from).find((frame) => frame[0] === BLOB_CHUNK && frame[1].error);
+			socket.emit('message', encode([GET_RECORD, ++requestId, Images.tableId, 'img', Images.tableName]));
+			await until(failed, 'the placeholder answer');
+			const { errorStatus, sourceNeverReceived } = failed()[1];
+			return { errorStatus, neverReceived: sourceNeverReceived === true };
+		};
+		writeFileSync(getFilePathForBlob(target), PENDING_HEADER);
+
+		let sweep = session.getRecord(repairOf(target, answer));
+		reply(answer, []);
+		await until(sweeping, 'the sweep to start its in-place write');
+		assert.deepEqual(await peerIsTold(), { errorStatus: 503, neverReceived: false });
+		socket.emit('message', encode(failingChunk(fileId)));
+		await (
+			await sweep
+		).blobsSettled;
+		assert.deepEqual(await peerIsTold(), { errorStatus: 503, neverReceived: true });
+
+		sweep = session.getRecord(repairOf(target, answer));
+		reply(answer, chunks);
+		await (
+			await sweep
+		).blobsSettled;
+		assert.equal(await isBlobComplete(target), true);
+		assert.equal(sweeping(), false, 'a finished sweep repair left its file registered as being received');
 	});
 
 	it("starts a late answer's cleanup delay only once its bytes are in", async () => {
