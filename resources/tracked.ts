@@ -504,7 +504,7 @@ Object.defineProperty(GenericTrackedObject.prototype, STORED_DATA, { value: true
  * @returns
  */
 export function collapseData(target) {
-	if (target.constructor === Array) return collapseArray(target);
+	if (Array.isArray(target)) return collapseArray(target);
 	const changes = target.getChanges?.();
 	let copiedSource;
 	for (const key in changes) {
@@ -557,7 +557,7 @@ function isTracked(value) {
 export function updateAndFreeze(target, changes = target.getChanges?.(), mergeOwnProperties = true) {
 	let mergedUpdatedObject: any;
 	if (!target) return changes;
-	if (isTracked(target) && target.constructor === Array && !Object.isFrozen(target)) {
+	if (isTracked(target) && Array.isArray(target) && !Object.isFrozen(target)) {
 		if (!hasChanges(target)) return (target as any).getRecord();
 		// Materialize a plain array so the stored value retains neither the mutation proxy nor its owner.
 		mergedUpdatedObject = new Array(target.length);
@@ -612,7 +612,7 @@ export function updateAndFreeze(target, changes = target.getChanges?.(), mergeOw
 export function hasChanges(target) {
 	const source = target.getRecord?.();
 	if (source === undefined) return true; // if no original source then it is always a change
-	if (target.constructor === Array) {
+	if (Array.isArray(target)) {
 		if (!source) return true;
 		if (target[HAS_ARRAY_CHANGES]) return true;
 		if (target.length !== source.length) return true;
@@ -771,7 +771,7 @@ export function collapseChanges(target, changes, includeOwnProperties: boolean |
 		if (ownKeys.length > 0 && hasOwnChange(target, key)) committed = OMITTED;
 		else if (isTracked(value)) {
 			if (source && value.getRecord() === source[key] && !hasChanges(value)) committed = OMITTED;
-			else committed = value.constructor === Array ? materializeArray(value) : collapseData(value);
+			else committed = Array.isArray(value) ? materializeArray(value) : collapseData(value);
 		}
 		if (committed !== value && patch === changes) {
 			patch = Object.create(null);

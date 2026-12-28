@@ -278,7 +278,7 @@ describe('REST serves stored records as data', () => {
 		});
 		const { meta } = await Records.get('renamed');
 		assert.strictEqual(meta.kept, 1);
-		assert.notStrictEqual(meta.constructor, 'set');
+		assert.strictEqual(Object.getOwnPropertyDescriptor(meta, 'constructor')?.value, undefined);
 	});
 
 	it('serves a select that resolves asynchronously', async () => {
