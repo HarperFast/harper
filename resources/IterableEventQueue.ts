@@ -100,8 +100,8 @@ export class IterableEventQueue<Event extends object = any> extends EventEmitter
 		let closeFailed = false;
 		try {
 			this.closedWith = finalMessage;
-			if (finalMessage instanceof Error) closingErrors.add(finalMessage);
 			try {
+				if (finalMessage instanceof Error) closingErrors.add(finalMessage);
 				if (finalMessage !== undefined) this.send(finalMessage);
 			} finally {
 				// a listener handling the final message may already have closed the queue

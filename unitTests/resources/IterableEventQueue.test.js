@@ -392,4 +392,15 @@ describe('IterableEventQueue', () => {
 			assert.equal(await drained, false);
 		});
 	});
+
+	it('closes when its final message cannot be inspected', () => {
+		const queue = new IterableEventQueue();
+		const { proxy, revoke } = Proxy.revocable({}, {});
+		revoke();
+		let closes = 0;
+		queue.on('close', () => closes++);
+		assert.throws(() => queue.close(proxy), TypeError);
+		assert.strictEqual(queue.closed, true);
+		assert.strictEqual(closes, 1);
+	});
 });
