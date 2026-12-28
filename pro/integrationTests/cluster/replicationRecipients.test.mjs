@@ -1,7 +1,9 @@
 // The peers a confirmed write counts and `remove_node` waits for are the ones the database is sent to (harper#5726).
 import { suite, test, before, after } from 'node:test';
 import assert from 'node:assert';
-import { join } from 'node:path';
+import { cp, mkdtemp } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { basename, join } from 'node:path';
 import { startHarper, getNextAvailableLoopbackAddress } from '@harperfast/integration-testing';
 import {
 	ensureTableExists,
@@ -29,7 +31,7 @@ const LOCAL_ONLY = 'local_only';
 // a write counted on a peer that can never confirm it answers 504 after this long
 const CONFIRMATION_TIMEOUT_MS = 15_000;
 
-async function startPair(started, databases, { directions = [], shards = [] } = {}) {
+async function startPair(started, databases, { directions = [], shards = [], fixture } = {}) {
 	const hostnames = [await getNextAvailableLoopbackAddress(), await getNextAvailableLoopbackAddress()];
 	// together, so neither waits on a peer that is not up; settled, so a failed start leaves no node behind
 	const starts = await Promise.allSettled(
@@ -57,6 +59,12 @@ async function startPair(started, databases, { directions = [], shards = [] } = 
 					},
 				},
 			};
+			if (fixture && i === 0) {
+				// setupHarperWithFixture would take an address of its own, which the other node's route does not name
+				const parent = process.env.HARPER_INTEGRATION_TEST_INSTALL_PARENT_DIR || tmpdir();
+				context.harper.dataRootDir = await mkdtemp(join(parent, 'harper-integration-test-'));
+				await cp(fixture, join(context.harper.dataRootDir, 'components', basename(fixture)), { recursive: true });
+			}
 			await startHarper(context, context.options);
 			return context.harper;
 		})
@@ -233,6 +241,7 @@ suite('replication recipients: a peer known only through a static route', { time
 				{ sends: true, receives: false },
 				{ sends: false, receives: true },
 			],
+			fixture: join(import.meta.dirname, 'fixture-replicate-false'),
 		});
 		await createTable(edge, 'data');
 		await createTable(core, 'data');
@@ -248,6 +257,16 @@ suite('replication recipients: a peer known only through a static route', { time
 		assert.strictEqual(confirmed.status, 200, JSON.stringify(confirmed.body));
 		await holds(core, 'confirmed');
 		assertRefused(await write(edge, 'two-peers', { replicatedConfirmation: 2 }), 2, 1);
+	});
+
+	test('confirms a write made beside writes to a table that does not replicate', async () => {
+		for (let round = 0; round < 5; round++) {
+			const [confirmed, ...local] = await Promise.all([
+				write(edge, `beside-${round}`, { replicatedConfirmation: 1 }),
+				...Array.from({ length: 10 }, (_, i) => write(edge, `${round}-${i}`, { table: 'LocalKeyspace' })),
+			]);
+			for (const { status, body } of [confirmed, ...local]) assert.strictEqual(status, 200, JSON.stringify(body));
+		}
 	});
 
 	test('is not counted in the direction its route does not send', async () => {

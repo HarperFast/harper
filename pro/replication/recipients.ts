@@ -156,7 +156,8 @@ function identifiedStatus(name: string, databaseName: string): Float64Array | un
 	const tables = databases[databaseName];
 	if (!tables) return;
 	let missing = missingSince.get(tables);
-	if (performance.now() - (missing?.get(name) ?? -Infinity) < MISSING_ID_RECHECK_MS) return;
+	const missed = missing?.get(name);
+	if (missed !== undefined && performance.now() - missed < MISSING_ID_RECHECK_MS) return;
 	let previous: any;
 	for (const tableName in tables) {
 		const auditStore = tables[tableName]?.auditStore;
@@ -234,6 +235,19 @@ export function dropRemovedPeers(checked: CheckedPeers): CheckedPeers {
 	for (const name of checked.keys()) if (!byName.has(name)) checked.delete(name);
 	return checked;
 }
+
+/** An acknowledgment does not say which tables the sender skipped, so ask this only once the peer has confirmed. */
+export function credits(checked: CheckedPeers | undefined, name: string, status: Float64Array | undefined): boolean {
+	if (!checked) return true;
+	const coverage = checked.get(name);
+	return coverage === undefined ? checked.has(name) : !!status && fullSendCoverage(status) === coverage;
+}
+
+/** The recipients whose acknowledgment can still count for a write checked against `checked`. */
+export const creditableRecipients = (checked: CheckedPeers, databaseName: string): ReplicationPeer[] =>
+	getReplicationRecipients(databaseName).filter(({ name }) =>
+		credits(checked, name, identifiedStatus(name, databaseName))
+	);
 
 const routeReceives = (replicates: any, name: string, databaseName: string): boolean =>
 	replicates === true ||

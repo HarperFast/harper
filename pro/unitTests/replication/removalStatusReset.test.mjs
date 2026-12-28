@@ -5,13 +5,19 @@
  * close code and fire counters, and reads healthy before it has connected once.
  *
  * The reset covers the whole buffer, not just the truth slots, because every field in it — progress
- * watermarks, blob-failure counts, recovery-fire counts — describes the membership that just left. The one
- * exception is the record-lock digest change count, which must only increase.
+ * watermarks, blob-failure counts, recovery-fire counts — describes the membership that just left. The two
+ * exceptions, the record-lock digest change count and the send coverage count, must only increase.
  */
 
 import { expect } from 'chai';
 import { clearReplicationSharedStatus, REPLICATION_SHARED_STATUS_SLOTS } from '#src/pro/replication/knownNodes';
-import { HOMES_DIGEST_CHANGE, RECORD_LOCK_HOMES_DIGEST_CHANGES_POSITION } from '#src/pro/replication/sharedStatusSlots';
+import {
+	HOMES_DIGEST_CHANGE,
+	RECORD_LOCK_HOMES_DIGEST_CHANGES_POSITION,
+	SEND_COVERAGE_POSITION,
+	fullSendCoverage,
+	setSendCoverage,
+} from '#src/pro/replication/sharedStatusSlots';
 import {
 	CONNECTION_STATE_POSITION,
 	LAST_LIVENESS_TIME_POSITION,
@@ -53,18 +59,26 @@ function seed(auditStore, database, nodeName) {
 }
 
 describe('clearReplicationSharedStatus', () => {
-	it('zeroes every slot but the digest change count, which moves on, so a same-process re-add starts from nothing', () => {
+	it('zeroes every slot but the two counts that move on, so a same-process re-add starts from nothing', () => {
 		const auditStore = makeAuditStore();
 		const status = seed(auditStore, 'data', 'peer');
 		status.fill(7);
 		const changes = () => new Int32Array(status.buffer)[RECORD_LOCK_HOMES_DIGEST_CHANGES_POSITION * 2];
 		const before = changes();
+		const coverage = () => new Int32Array(status.buffer)[SEND_COVERAGE_POSITION * 2];
+		setSendCoverage(status, false);
+		const coverageBefore = coverage();
 
 		expect(clearReplicationSharedStatus(auditStore, 'data', 'peer')).to.equal(true);
 		const after = Array.from(statusFor(auditStore, 'data', 'peer'));
 		expect(
-			after.every((slot, position) => slot === 0 || position === RECORD_LOCK_HOMES_DIGEST_CHANGES_POSITION)
+			after.every(
+				(slot, position) =>
+					slot === 0 || position === RECORD_LOCK_HOMES_DIGEST_CHANGES_POSITION || position === SEND_COVERAGE_POSITION
+			)
 		).to.equal(true);
+		expect(coverage()).to.be.greaterThan(coverageBefore);
+		expect(fullSendCoverage(status), 'no table is left out for the new membership').to.equal(coverage());
 		expect(changes()).to.equal(before + HOMES_DIGEST_CHANGE);
 	});
 

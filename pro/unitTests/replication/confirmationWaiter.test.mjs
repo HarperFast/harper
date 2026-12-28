@@ -50,7 +50,8 @@ import {
 	PEER_CONFIRMATION_MARKERS_POSITION,
 	REPLICATION_SHARED_STATUS_SLOTS,
 	fullSendCoverage,
-	noteUnknownTableSkipped,
+	noteSendCoverageLost,
+	resetReplicationSharedStatus,
 	setSendCoverage,
 } from '#src/pro/replication/sharedStatusSlots';
 
@@ -475,7 +476,7 @@ describe('a peer whose sender may have skipped a table since the check', () => {
 			undefined,
 			checked
 		);
-		noteUnknownTableSkipped(status);
+		noteSendCoverageLost(status);
 		notifyConfirmedWaiters(awaiting, 'peer', status);
 		const error = await wait.then(
 			() => undefined,
@@ -483,6 +484,19 @@ describe('a peer whose sender may have skipped a table since the check', () => {
 		);
 		expect(error?.statusCode).to.equal(504);
 		expect(fullSendCoverage(status), 'the next write counts the peer').to.not.equal(undefined);
+	});
+
+	it('is not credited after its name was removed and added again', () => {
+		const status = keyStatus(100);
+		const before = fullSendCoverage(status);
+		noteSendCoverageLost(status);
+		expect(resetReplicationSharedStatus(status)).to.equal(true);
+		status[CONFIRMATION_STATUS_POSITION] = 100;
+		expect(credited(status, before)).to.equal(0);
+		setSendCoverage(status, false);
+		expect(resetReplicationSharedStatus(status)).to.equal(true);
+		expect(fullSendCoverage(status), 'nothing is left out for the peer that joins').to.be.greaterThan(before);
+		expect(resetReplicationSharedStatus(status), 'nothing left to clear').to.equal(false);
 	});
 });
 

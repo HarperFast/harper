@@ -117,19 +117,21 @@ export function setSendCoverage(status: Float64Array, full: boolean): void {
 	}
 }
 
-/** For a skipped record of a table the sending thread does not know, or not yet. */
-export function noteUnknownTableSkipped(status: Float64Array): void {
+/** No count saved before this is trusted again: the sending thread skipped a record of a table it does not know. */
+export function noteSendCoverageLost(status: Float64Array): void {
 	Atomics.add(coverageWords(status), SEND_COVERAGE_WORD, 2);
 }
 
 /**
- * Zeroes every slot but the digest change word, whose count moves on instead: threads cache the digest
- * against it (`peerHomesDigestReader`), so a count set back could match a cache taken before the reset.
+ * Zeroes every slot but two counts, which move on instead, since a count set back could match one saved before the
+ * reset: the digest change word (`peerHomesDigestReader`) and the send coverage a confirmed write was checked with.
  */
 export function resetReplicationSharedStatus(status: Float64Array): boolean {
-	// Object.is: a digest prefix can read as -0 through the Float64 view.
-	if (status.every((slot, position) => position === RECORD_LOCK_HOMES_DIGEST_CHANGES_POSITION || Object.is(slot, 0)))
-		return false;
+	const isClear = (slot: number, position: number) =>
+		position === RECORD_LOCK_HOMES_DIGEST_CHANGES_POSITION ||
+		(position === SEND_COVERAGE_POSITION && fullSendCoverage(status) !== undefined) ||
+		Object.is(slot, 0); // a digest prefix can read as -0 through the Float64 view
+	if (status.every(isClear)) return false;
 	const words = homesDigestChangeWords(status);
 	const changeWord = RECORD_LOCK_HOMES_DIGEST_CHANGES_POSITION * 2;
 	// In flight like a writer, so no reader trusts a cached digest while the reset runs.
@@ -139,12 +141,16 @@ export function resetReplicationSharedStatus(status: Float64Array): boolean {
 		if (
 			position === RECORD_LOCK_HOMES_DIGEST_CHANGES_POSITION ||
 			position === RECORD_LOCK_HOMES_DIGEST_POSITION ||
+			position === SEND_COVERAGE_POSITION ||
 			status[position] === 0
 		)
 			continue;
 		status[position] = 0;
 		cleared = true;
 	}
+	if (fullSendCoverage(status) === undefined) cleared = true;
+	noteSendCoverageLost(status);
+	setSendCoverage(status, true);
 	// After the capability slot, so homeMap() refuses during the reset, and a publish before this exchange is cleared.
 	const record = new BigInt64Array(status.buffer, status.byteOffset, status.length);
 	if (Atomics.exchange(record, RECORD_LOCK_HOMES_DIGEST_POSITION, 0n) !== 0n) cleared = true;

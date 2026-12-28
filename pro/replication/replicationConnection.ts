@@ -166,7 +166,7 @@ import {
 	LAST_SEND_LOG_BREAK_RECONNECT_TIME_POSITION,
 	ACKED_CONFIRMATION_MARKER_POSITION,
 	PEER_CONFIRMATION_MARKERS_POSITION,
-	noteUnknownTableSkipped,
+	noteSendCoverageLost,
 	setSendCoverage,
 	CONFIRMATION_MARKERS_SUPPORTED,
 	CONFIRMATION_MARKERS_UNKNOWN,
@@ -8083,7 +8083,11 @@ export function replicateOverWS(
 			lastBackPressureCheck = now;
 		}
 	}
-	const backPressureInterval = setInterval(updateBackPressureRatio, BACK_PRESSURE_INTERVAL).unref();
+	const backPressureInterval = setInterval(() => {
+		updateBackPressureRatio();
+		// no event tells this thread that a left-out table is gone from its catalog, or that a dying subscription wrote last
+		publishSendCoverage?.();
+	}, BACK_PRESSURE_INTERVAL).unref();
 	function getSharedStatus() {
 		if (!remoteNodeName || !databaseName || !auditStore) {
 			return;
@@ -11217,6 +11221,18 @@ export function replicateOverWS(
 								return { table };
 							}
 						};
+						// a table that does not replicate never joins the subscription's `tableById`, so there its id looks unknown
+						const localOnlyNames = new Map<number, string>();
+						const isLocalOnlyTable = (tableId: number) => {
+							const live = getDatabases()[databaseName] ?? {};
+							let name = localOnlyNames.get(tableId);
+							if (live[name]?.tableId !== tableId) {
+								name = Object.keys(live).find((candidate) => live[candidate].tableId === tableId);
+								if (name === undefined) return false;
+								localOnlyNames.set(tableId, name);
+							}
+							return !tableReplicates(live[name]);
+						};
 						const liveTableSet = (included: (table: any) => unknown) => {
 							const live = getDatabases()[databaseName] ?? {};
 							return Object.keys(live)
@@ -11314,7 +11330,8 @@ export function replicateOverWS(
 								const known = tableSubscriptionToReplicator.tableById[tableId];
 								tableEntry = tableById[tableId] = tableToTableEntry(known);
 								if (!tableEntry) {
-									if (!known && sendCoverageStatus) noteUnknownTableSkipped(sendCoverageStatus);
+									if (known) publishSendCoverage?.();
+									else if (sendCoverageStatus && !isLocalOnlyTable(tableId)) noteSendCoverageLost(sendCoverageStatus);
 									logger.debug?.('Not subscribed to table', tableId);
 									return skipAuditRecord();
 								}

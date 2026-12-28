@@ -15,6 +15,8 @@ import { logger } from '../../utility/logging/logger.ts';
 import { isExplicitDatabaseSubscription, isReplicatedDatabase } from './replicatedDatabases.ts';
 import {
 	checkedPeers,
+	creditableRecipients,
+	credits,
 	dropRemovedPeers,
 	getReplicationRecipients,
 	routeOnlyPeerNames,
@@ -28,7 +30,6 @@ import {
 	PEER_CONFIRMATION_MARKERS_POSITION,
 	REPLICATION_SHARED_STATUS_SLOTS,
 	resetReplicationSharedStatus,
-	fullSendCoverage,
 } from './sharedStatusSlots.ts';
 import { createBackoff } from './backoff.ts';
 import { countSendingTo } from './residencyTopology.ts';
@@ -795,13 +796,6 @@ type AwaitingReplication = {
 	checked?: CheckedPeers;
 };
 
-/** An acknowledgment does not say which tables the sender skipped, so ask this only once the peer has confirmed. */
-function credits(checked: CheckedPeers | undefined, nodeName: string, status: Float64Array): boolean {
-	if (!checked) return true;
-	const coverage = checked.get(nodeName);
-	return coverage === undefined ? checked.has(nodeName) : fullSendCoverage(status) === coverage;
-}
-
 /**
  * Per database: `[latest marker, waiters]`. A marker taken after a write commits is acknowledged by a capable peer
  * only once that peer has committed every frame its sender sent before a pass that began after the marker was
@@ -1283,7 +1277,7 @@ replicationConfirmation(
 								confirmationCount,
 								confirmed,
 								residentPeerLists,
-								getReplicationRecipients(databaseName).filter(({ name }) => checked.has(name))
+								creditableRecipients(checked, databaseName)
 							),
 						graceMs: PING_TIMEOUT,
 					}
