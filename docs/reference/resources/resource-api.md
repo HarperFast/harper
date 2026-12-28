@@ -545,6 +545,10 @@ class MySource extends Resource {
 
 Harper waits for the source to confirm the write before committing to the local cache (two-phase write).
 
+<VersionBadge type="changed" version="v5.5.0" />
+
+When a partial update (`PATCH`, `patch()`, or a tracked `update()`/`save()`) falls back to `source.put` (the source defines `get` and `put`, without `patch`) on a table or entry with a residency (`@sharded`, `setResidency`, `setResidencyById`, database `replicateTo`, per-request `replicateTo`, or an entry carrying a residency), Harper reads the current record from `source.get` without storing it in the local cache, merges the update onto that source record, and sends the complete record to `source.put`. Each such partial update costs one `source.get` call in addition to `source.put`, fails if `source.get` fails or is unavailable, and fails with `504` before contacting the source when `Cache-Control: only-if-cached` (`context.onlyIfCached`) is set. Concurrent writes (`PATCH`, `PUT`, `DELETE`) to the same key serialize per node for the duration of the source call; cross-node concurrent writes still require source-side preconditions. Sources that implement `patch`, ordinary `PUT` requests, and tables without residency do not perform this read.
+
 <VersionBadge type="changed" version="v5.4.0" />
 
 On RocksDB, a source method that writes the record being written must do so after its first `await`, by when the cached write has been applied; that write then follows it. One made before that is refused with `409`, since the cached write would overwrite it. When the cached write goes through a `lock()` holder, the source method can not save that record through the holder (`409`, the lock stays usable), and before its first `await` it can not change the holder either. Outside `transaction()` an `update()` through the holder is refused too; inside `transaction()` one left unsaved is committed after the cached write. Await (or catch) every write a source method makes: a refused one is otherwise an unhandled rejection, and the cached write still commits.

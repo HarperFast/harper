@@ -20,3 +20,10 @@ type CacheRO @table(expiration: 3600) @export {
 	value: String
 	fetchedAt: Float
 }
+
+type CacheResidencyPutOnly @table(expiration: 3600) @export {
+	id: ID @primaryKey
+	title: String
+	price: Float
+	sku: String
+}

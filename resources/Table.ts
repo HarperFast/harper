@@ -27,6 +27,7 @@ import {
 	ResidencyPlacementError,
 } from './residencyMaps.ts';
 import { isDeepStrictEqual, types as utilTypes } from 'node:util';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { SOURCE_SYMBOL } from 'structon';
 import { createHash, randomUUID } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
@@ -96,6 +97,7 @@ import {
 	commitHooksRunning,
 	registerStoreTable,
 	requestAbortedError,
+	transactionOpenTooLongError,
 } from './DatabaseTransaction.ts';
 import { readOnlyModeError } from './readOnlyMode.ts';
 import {
@@ -798,6 +800,84 @@ function isServableToWaiter(entry: Entry | undefined): boolean {
 	);
 }
 const NOT_FOUND_STATUSES = new Set([404, 410]);
+// Distinct from getFromSource's bare-id fill lock so source writes never invert with cache-fill commits.
+const SOURCE_WRITE_LOCK_KEY = Symbol.for('source-write');
+type SourceWriteLockFrame = { store: any; keyId: unknown; parent: SourceWriteLockFrame | undefined };
+const sourceWriteLockScope = new AsyncLocalStorage<SourceWriteLockFrame>();
+function holdsSourceWriteLock(store: any, keyId: unknown): boolean {
+	for (let frame = sourceWriteLockScope.getStore(); frame; frame = frame.parent) {
+		if (frame.store === store && frame.keyId === keyId) return true;
+	}
+	return false;
+}
+function sourceImplements(source: any, verb: string): boolean {
+	const handler = source?.[verb];
+	return Boolean(handler && (!handler.reliesOnPrototype || source.prototype?.[verb]));
+}
+function sourceUsesPutFallback(source: any): boolean {
+	return Boolean(
+		source && sourceImplements(source, 'put') && sourceImplements(source, 'get') && !sourceImplements(source, 'patch')
+	);
+}
+function clonePatchValue(value: any): any {
+	if (!value || typeof value !== 'object') return value;
+	if (value.__op__) return { ...value };
+	if (value instanceof Date) return new Date(value.getTime());
+	if (Array.isArray(value)) return value.map(clonePatchValue);
+	const proto = Object.getPrototypeOf(value);
+	if (proto === Object.prototype || proto === null) {
+		const copy: any = {};
+		for (const key in value) {
+			if (Object.hasOwn(value, key)) copy[key] = clonePatchValue(value[key]);
+		}
+		return copy;
+	}
+	return value;
+}
+function snapshotPatchForSource(instance: any, changes: any, mergeOwn: boolean): any {
+	const merged = mergeOwn ? (collapseChanges(instance, changes, true) ?? changes) : changes;
+	const snapshot: any = {};
+	if (merged && typeof merged === 'object') {
+		for (const key in merged) {
+			if (Object.hasOwn(merged, key)) snapshot[key] = clonePatchValue(merged[key]);
+		}
+	}
+	return snapshot;
+}
+async function deserializeSourceResponseBody(response: any, sourceHeaders: any): Promise<any> {
+	const contentType = sourceHeaders.get?.('Content-Type');
+	if (contentType === 'application/json' && response.json) {
+		return response.json();
+	}
+	const contentTypeHandler = contentType && contentTypes.get(contentType);
+	if (contentTypeHandler?.deserialize) {
+		return contentTypeHandler.deserialize(await (contentType.startsWith('text/') ? response.text() : response.bytes()));
+	}
+	return undefined;
+}
+function afterPriorSourceWrite(
+	write: any,
+	writeToSource: () => any,
+	assertWanted: (transaction: any, context: any, write: any) => void,
+	transaction: any,
+	context: any
+) {
+	let pending: Promise<unknown> | null | undefined;
+	for (let prior = write.priorWrite; prior; prior = prior.priorWrite) {
+		if (prior.sourceWritten !== undefined) {
+			pending = prior.sourceWritten;
+			break;
+		}
+	}
+	const written = pending
+		? pending.then(() => {
+				assertWanted(transaction, context, write);
+				return writeToSource();
+			})
+		: writeToSource();
+	if (typeof written?.then === 'function') write.sourceWritten = written;
+	return written;
+}
 // Not a thrown Response: REST serves it as the response, reading its body once and merging into its headers.
 function isNotFoundFailure(error: unknown): boolean {
 	return utilTypes.isNativeError(error) && NOT_FOUND_STATUSES.has((error as any).statusCode ?? (error as any).status);
@@ -7675,24 +7755,73 @@ export function makeTable(options): TableResourceClass {
 			const entry = entryBeforeWrite(this.#entry, id, transaction, reloadsCommitBase);
 			const baseReadTxn = this.#commitBaseTxn(id);
 			const writeToSource = () => {
-				if (!(this.constructor as any).source || (context as any)?.source) return;
+				const source = (this.constructor as any).source;
+				if (!source || (context as any)?.source) return;
 				if (fullUpdate) {
 					// full update is a put
-					if ((this.constructor as any).source.put) {
-						return () => (this.constructor as any).source.put(id, recordUpdate, context);
+					if (source.put) {
+						return () => {
+							const runPut = () =>
+								sourceUsesPutFallback(source) && writeHasResidency(write, loadedEntry, context)
+									? withSourceWriteLock(id, write, transaction, context, () => source.put(id, recordUpdate, context))
+									: source.put(id, recordUpdate, context);
+							if (write.priorWrite)
+								return afterPriorSourceWrite(write, runPut, assertSourceWriteWanted, transaction, context);
+							const written = runPut();
+							if (typeof written?.then === 'function') write.sourceWritten = written;
+							return written;
+						};
 					}
 				} else {
 					// incremental update
-					const source = (this.constructor as any).source;
 					if (
 						source.patch &&
 						(options !== RESTRICTED_REPLACEMENT || !source.patch.reliesOnPrototype || source.prototype?.patch)
 					) {
-						return () => (this.constructor as any).source.patch(id, recordUpdate, context);
-					} else if ((this.constructor as any).source.put) {
-						// if this is incremental, but only have put, we can use that by generating the full record (at least the expected one)
-						return () =>
-							(this.constructor as any).source.put(id, updateAndFreeze(this, recordUpdate, !tracksInstance), context);
+						return () => {
+							const runPatch = () => source.patch(id, recordUpdate, context);
+							if (write.priorWrite)
+								return afterPriorSourceWrite(write, runPatch, assertSourceWriteWanted, transaction, context);
+							const written = runPatch();
+							if (typeof written?.then === 'function') write.sourceWritten = written;
+							return written;
+						};
+					} else if (source.put) {
+						const canReadSource = sourceImplements(source, 'get');
+						const mergeOwn = !tracksInstance && (this.constructor as any).loadAsInstance !== false;
+						return () => {
+							if (canReadSource && writeHasResidency(write, loadedEntry, context)) {
+								if ((context as any)?.onlyIfCached) {
+									neutralizeWrite(write);
+									throw new ServerError('Entry is not cached', 504);
+								}
+								if (residencyPolicy && !residencyPolicy.byAttribute && localShardingWrite) {
+									try {
+										assertLocalShardWrite(
+											residencyOwners(databaseName, calculateResidencySlot(id), residencyPolicy.slots)
+										);
+									} catch (error) {
+										neutralizeWrite(write);
+										throw error;
+									}
+								}
+								const patchSnapshot = snapshotPatchForSource(this, recordUpdate, mergeOwn);
+								const runFallback = () =>
+									putMergedToSource(source, id, patchSnapshot, context, write, transaction, localShardingWrite);
+								if (write.priorWrite)
+									return afterPriorSourceWrite(write, runFallback, assertSourceWriteWanted, transaction, context);
+								const written = runFallback();
+								if (typeof written?.then === 'function') write.sourceWritten = written;
+								return written;
+							}
+							const merged = updateAndFreeze(this, recordUpdate, !tracksInstance);
+							const runPut = () => source.put(id, merged, context);
+							if (write.priorWrite)
+								return afterPriorSourceWrite(write, runPut, assertSourceWriteWanted, transaction, context);
+							const written = runPut();
+							if (typeof written?.then === 'function') write.sourceWritten = written;
+							return written;
+						};
 					}
 				}
 			};
@@ -9417,7 +9546,8 @@ export function makeTable(options): TableResourceClass {
 			assertDerivedIndexAdmission(options, transaction);
 			const writerNodeId = options?.nodeId ?? getThisNodeId(auditStore);
 			checkValidId(id);
-			const entry = entryBeforeWrite(this.#entry, id, transaction, true);
+			const loadedEntry = this.#entry;
+			const entry = entryBeforeWrite(loadedEntry, id, transaction, true);
 			const baseReadTxn = this.#commitBaseTxn(id);
 			const isCopyApply = isRocksDB && options?.isCopyApply === true;
 			const rowWriteCheck =
@@ -9425,6 +9555,7 @@ export function makeTable(options): TableResourceClass {
 					? TableResource._rowWriteCheck(context)
 					: undefined;
 			if (rowWriteCheck) refuseScopedSourceWrite(this.constructor, context);
+			const deleteSource = (this.constructor as any).source;
 
 			const write: any = {
 				key: id,
@@ -9440,8 +9571,20 @@ export function makeTable(options): TableResourceClass {
 				recordVersion: options?.version,
 				lockHandle: undefined,
 				before:
-					(this.constructor as any).source?.delete && !(context as any)?.source
-						? (this.constructor as any).source.delete.bind((this.constructor as any).source, id, undefined, context)
+					deleteSource?.delete && !(context as any)?.source
+						? () => {
+								const runDelete = () =>
+									sourceUsesPutFallback(deleteSource) && writeHasResidency(write, loadedEntry, context)
+										? withSourceWriteLock(id, write, transaction, context, () =>
+												deleteSource.delete(id, undefined, context)
+											)
+										: deleteSource.delete(id, undefined, context);
+								if (write.priorWrite)
+									return afterPriorSourceWrite(write, runDelete, assertSourceWriteWanted, transaction, context);
+								const written = runDelete();
+								if (typeof written?.then === 'function') write.sourceWritten = written;
+								return written;
+							}
 						: undefined,
 				commit: (txnTime, existingEntry, retry, transaction: any, committedBy?: DatabaseTransaction) => {
 					write.stagedEntry = undefined; // reset per round; set below once the removal is applied
@@ -16874,6 +17017,191 @@ export function makeTable(options): TableResourceClass {
 		return 1;
 	}
 
+	function neutralizeWrite(write: any): void {
+		write.skipped = true;
+		write.commit = () => {
+			write.skipped = true;
+		};
+	}
+	function writeHasResidency(write: any, loadedEntry: Entry | undefined, context: Context | undefined): boolean {
+		if (TableResource.residesOnSubset()) return true;
+		const replicateTo = (context as any)?.replicateTo;
+		if (Array.isArray(replicateTo) || (typeof replicateTo === 'number' && replicateTo >= 0)) return true;
+		if (write.entry?.residencyId || loadedEntry?.residencyId) return true;
+		for (let prior = write.priorWrite; prior; prior = prior.priorWrite) {
+			if (prior.stagedEntry?.residencyId || prior.entry?.residencyId) return true;
+		}
+		return !isRocksDB && Boolean(primaryStore.getEntry(write.key)?.residencyId);
+	}
+	function assertSourceWriteWanted(transaction: any, context: Context | undefined, write?: any): void {
+		if (!transaction.poisonedMidCommit) {
+			if (transaction.timedOut) throw transactionOpenTooLongError();
+			if (transaction.disconnected || (context as any)?.signal?.aborted) throw requestAbortedError();
+			if (databaseCommitsSuspended(tableRootStore, true))
+				throw new DatabaseClosingError(databaseName, !transaction.root && !transaction.snapshotFree);
+		}
+		if (droppingTable) throw new ServerError(`Table ${tableName} is being dropped`, 503);
+		if (transaction.open === TRANSACTION_STATE.CLOSED && transaction.writes?.length === 0)
+			throw new ServerError('Transaction was aborted while a write to its source was waiting', 500);
+		if (
+			write &&
+			transaction.ownedWrites &&
+			!transaction.ownedWrites.has(write) &&
+			transaction.open !== TRANSACTION_STATE.LINGERING
+		)
+			throw new ServerError('Transaction was aborted while a write to its source was waiting', 500);
+	}
+	async function withSourceWriteLock<T>(
+		id: Id,
+		write: any,
+		transaction: any,
+		context: Context | undefined,
+		fn: () => T | Promise<T>
+	): Promise<T> {
+		const keyId = write.keyId ?? writeKeyId(id);
+		if (holdsSourceWriteLock(primaryStore, keyId)) {
+			assertSourceWriteWanted(transaction, context, write);
+			return await fn();
+		}
+		const lockKey = [SOURCE_WRITE_LOCK_KEY, tableName, id];
+		const deadline = performance.now() + sourceFillLockTimeout;
+		while (true) {
+			assertSourceWriteWanted(transaction, context, write);
+			let wake: (() => void) | undefined;
+			if (primaryStore.tryLock(lockKey, () => wake?.())) break;
+			const remaining = deadline - performance.now();
+			if (remaining <= 0) {
+				throw new ServerError(`Timed out waiting to write record ${id} of ${tableName} to its source`, 503);
+			}
+			await new Promise<void>((resolve) => {
+				let timer: ReturnType<typeof setTimeout>;
+				let done = false;
+				const finish = () => {
+					if (done) return;
+					done = true;
+					clearTimeout(timer);
+					resolve();
+				};
+				wake = finish;
+				const recheck = () => {
+					if (done) return;
+					const left = deadline - performance.now();
+					if (left <= 0 || !recordLockHeld(lockKey)) finish();
+					else {
+						timer = setTimeout(recheck, Math.min(left, sourceFillLockTimeout));
+						timer.unref?.();
+					}
+				};
+				timer = setTimeout(recheck, Math.min(remaining, sourceFillLockTimeout));
+				timer.unref?.();
+			});
+		}
+		const frame: SourceWriteLockFrame = { store: primaryStore, keyId, parent: sourceWriteLockScope.getStore() };
+		try {
+			assertSourceWriteWanted(transaction, context, write);
+			return await sourceWriteLockScope.run(frame, fn);
+		} finally {
+			releaseRecordLock(lockKey);
+		}
+	}
+	async function readFreshSourceRecord(source: any, id: Id, context: Context | undefined): Promise<any> {
+		const sourceContext: any = {
+			requestContext: context,
+			replacingRecord: undefined,
+			replacingEntry: undefined,
+			replacingVersion: undefined,
+			noCacheStore: true,
+			source: null,
+			transaction: undefined,
+			expiresAt: undefined,
+			lastModified: undefined,
+			replicatedConfirmation: 0,
+		};
+		let raw: any;
+		try {
+			raw = await throttledCallToSource(source, id, sourceContext, undefined);
+		} catch (error) {
+			if (sourceContext.source === source && isNotFoundFailure(error)) return undefined;
+			if (utilTypes.isNativeError(error)) {
+				appendErrorContext(error, ` while resolving record ${id} for ${tableName}`);
+				throw error;
+			}
+			throw new ServerError(`The source failed to supply record ${id} of ${tableName} for a write`, 502);
+		}
+		if (sourceContext.source !== source) {
+			throw new ServerError(`The source of ${tableName} is not available to supply record ${id} for a write`, 503);
+		}
+		if (raw == null) return undefined;
+		if (typeof raw !== 'object') {
+			throw new ServerError(`The source answered a read of record ${id} of ${tableName} with a non-object value`, 502);
+		}
+		if (raw.status > 0 && raw.headers) {
+			const status = raw.status;
+			if (NOT_FOUND_STATUSES.has(status)) {
+				try {
+					await raw.body?.cancel?.();
+				} catch {}
+				return undefined;
+			}
+			if (status !== 200 && status !== 203) {
+				try {
+					await raw.body?.cancel?.();
+				} catch {}
+				const code = status >= 400 && !CACHEABLE_STATUS_CODES.has(status) ? status : 502;
+				throw new ServerError(
+					`The source answered ${status} to a read of record ${id} of ${tableName} for a write`,
+					code
+				);
+			}
+			const data = await deserializeSourceResponseBody(raw, raw.headers);
+			if (!data || typeof data !== 'object' || Array.isArray(data) || ArrayBuffer.isView(data)) {
+				throw new ServerError(
+					`The source answered a read of record ${id} of ${tableName} with a body that is not a record`,
+					502
+				);
+			}
+			raw = data;
+		}
+		if (typeof raw.toJSON === 'function') raw = raw.toJSON();
+		if (!raw || typeof raw !== 'object' || Array.isArray(raw) || ArrayBuffer.isView(raw)) {
+			throw new ServerError(
+				`The source answered a read of record ${id} of ${tableName} with a value that is not a record`,
+				502
+			);
+		}
+		return raw;
+	}
+	function putMergedToSource(
+		source: any,
+		id: Id,
+		patchSnapshot: any,
+		context: Context | undefined,
+		write: any,
+		transaction: any,
+		localShardingWrite: boolean
+	): Promise<any> {
+		return withSourceWriteLock(id, write, transaction, context, async () => {
+			const baseRecord = await readFreshSourceRecord(source, id, context);
+			assertSourceWriteWanted(transaction, context, write);
+			let merged = updateAndFreeze(baseRecord ?? {}, patchSnapshot, false);
+			const created = createdTimeProperty?.name;
+			const restoreCreated = Boolean(
+				created && baseRecord?.[created] != null && merged[created] !== baseRecord[created]
+			);
+			const missingPrimaryKey = Boolean(primaryKey && merged?.[primaryKey] === undefined);
+			if (restoreCreated || missingPrimaryKey || merged === baseRecord || !Object.isFrozen(merged)) {
+				merged = Object.freeze({
+					...(missingPrimaryKey ? { [primaryKey]: id } : undefined),
+					...merged,
+					...(restoreCreated ? { [created]: baseRecord[created] } : undefined),
+				});
+			}
+			if (residencyPolicy?.byAttribute && localShardingWrite) {
+				assertLocalShardWrite(residencyOwners(databaseName, calculateResidencySlot(id, merged), residencyPolicy.slots));
+			}
+			return await source.put(id, merged, context);
+		});
+	}
 	/**
 	 * This is used to record that a retrieve a record from source
 	 */
@@ -17083,19 +17411,7 @@ export function makeTable(options): TableResourceClass {
 								} else {
 									headers = sourceHeaders; // just a plain object
 								}
-								const contentType = sourceHeaders.get?.('Content-Type');
-								let data: any;
-								if (contentType === 'application/json' && updatedRecord.json) {
-									// use native .json() if possible
-									data = await updatedRecord.json();
-								} else {
-									const contentTypeHandler = contentType && contentTypes.get(contentType);
-									if (contentTypeHandler?.deserialize) {
-										data = contentTypeHandler.deserialize(
-											await (contentType.startsWith('text/') ? updatedRecord.text() : updatedRecord.bytes())
-										);
-									}
-								}
+								const data = await deserializeSourceResponseBody(updatedRecord, sourceHeaders);
 								if (data !== undefined) {
 									// we have structured data that we have parsed
 									delete headers['content-type']; // don't store the content type if we have already parsed it

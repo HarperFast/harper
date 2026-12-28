@@ -253,6 +253,9 @@ export class LMDBTransaction extends DatabaseTransaction {
 								const before = write[phase === 0 ? 'before' : 'beforeIntermediate'];
 								if (before) {
 									const nextCompletion = before();
+									// a later hook can throw synchronously before the await below observes this one
+									if (typeof (nextCompletion as Promise<void> | undefined)?.then === 'function')
+										(nextCompletion as Promise<void>).then(undefined, () => {});
 									if (completion) {
 										if (completion.push) completion.push(nextCompletion);
 										else completion = [completion, nextCompletion];
