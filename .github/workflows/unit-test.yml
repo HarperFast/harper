@@ -42,13 +42,24 @@ jobs:
       fail-fast: false
       matrix:
         node-version: ${{ fromJSON((github.event_name == 'schedule' || github.event.inputs.node-version == 'all' || github.event_name == 'push' && github.ref_name != 'main') && '[22, 24, 26]' || github.event.inputs.node-version && format('[{0}]', github.event.inputs.node-version) || '[24, 26]') }}
-        shard: [main, components, server, resources-core-a-n, resources-core-o-z, resources-indexes, lmdb]
-        # harper#3349: LMDB segfaults intermittently in this shard, and every leg gates `Unit Test`.
-        exclude: ${{ fromJSON(github.event_name == 'pull_request' && '[{"shard":"lmdb","node-version":24}]' || '[]') }}
+        shard:
+          [
+            main,
+            components,
+            server,
+            resources-core-a-n,
+            resources-core-o-z,
+            resources-indexes,
+            lmdb-resources-a-n,
+            lmdb-resources-o-z,
+            lmdb-other,
+          ]
+        # harper#3349: LMDB segfaults intermittently on Node 24, and every leg gates `Unit Test`.
+        exclude: ${{ fromJSON(github.event_name == 'pull_request' && '[{"shard":"lmdb-resources-a-n","node-version":24},{"shard":"lmdb-resources-o-z","node-version":24},{"shard":"lmdb-other","node-version":24}]' || '[]') }}
         # `.mocharc.json` sets `timeout: 0`, so nothing inside a suite can time out on its own —
         # each shard's test-step cap is what turns a wedged suite into a reported failure
-        # (harper#2587, harper#2017). `test:unit:lmdb` chains its own resources/apitests/bin runs
-        # with `&&`, so a failure there stops at the first of those three.
+        # (harper#2587, harper#2017). `test:unit:lmdb:other` chains its own resources:indexes and
+        # server/apitests/bin runs with `&&`, so a failure there stops at the first failing suite.
         #
         # Size a cap at roughly 1.5x that suite's slowest run which REACHED mocha's epilogue,
         # pooling all Node legs since none is reliably the slowest, and re-derive it from the
@@ -59,9 +70,9 @@ jobs:
         # `resources-core` halves are not balanced by size, so size each from its own runs.
         #
         # The resources shards partition the suite by file name, so a file added later lands in
-        # exactly one of them; AGENTS.md carries the pattern. They are the only default-engine run
-        # of that tree as a whole — `hnsw-plane` below and the Windows gate each run one file out
-        # of it — so `check:unit-partition` in the lint job fails a glob edit that drops or doubles a file.
+        # exactly one of them; AGENTS.md carries the pattern. Both the default-engine and LMDB
+        # CI shards delegate to them — `hnsw-plane` below and the Windows gate each run one file out
+        # of it — so `check:unit-partition` in the lint job fails an edit that drops or doubles a file.
         include:
           - shard: main
             script: test:unit:main:core
@@ -81,9 +92,15 @@ jobs:
           - shard: resources-indexes
             script: test:unit:resources:indexes
             timeout: 8
-          - shard: lmdb
-            script: test:unit:lmdb
-            timeout: 15
+          - shard: lmdb-resources-a-n
+            script: test:unit:lmdb:resources:core:a-n
+            timeout: 10
+          - shard: lmdb-resources-o-z
+            script: test:unit:lmdb:resources:core:o-z
+            timeout: 13
+          - shard: lmdb-other
+            script: test:unit:lmdb:other
+            timeout: 6
 
     steps:
       - name: Checkout code
