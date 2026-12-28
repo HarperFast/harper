@@ -453,6 +453,8 @@ const unsharedFailures = new WeakMap<object, number>();
 // request holding the error would show it
 const annotatedFailures = new WeakMap<object, number>();
 const STALE_IF_ERROR_STATUSES = new Set([500, 502, 503, 504]);
+// can depend on whose credentials the source forwarded, so each waiting request asks with its own
+const DENIED_STATUSES = new Set([401, 403]);
 // Cap on eviction-batch commits in flight at once, so commit I/O overlaps scan/staging without
 // letting an unbounded number of open transactions (and their snapshots) accumulate.
 const MAX_INFLIGHT_EVICTION_BATCHES = 4;
@@ -509,7 +511,7 @@ try {
 }
 const LMDB_PREFETCH_WRITES = envMngr.get(CONFIG_PARAMS.STORAGE_PREFETCHWRITES);
 const LOCK_TIMEOUT = 10000;
-const DEFAULT_SOURCE_TIMEOUT = 30_000;
+const DEFAULT_SOURCE_TIMEOUT = 30_000; // 0 on the v5.4 branch, where only a timeout that is set applies
 let sourceFillLockTimeout = LOCK_TIMEOUT;
 /**
  * Tests only: how often a waiter rechecks a source fill's record lock, and how long a fill without a deadline
@@ -3468,7 +3470,7 @@ export function makeTable(options): TableResourceClass {
 		 * source of data (or source of truth) is provided here in the Resource argument. Additional options
 		 * can be provided to indicate how the caching should be handled.
 		 * @param source
-		 * @param options Caching options (`expiration`, `eviction`, `scanInterval`, `timeout` in seconds: default 30, 0 for no limit)
+		 * @param options Caching options (`expiration`, `eviction`, `scanInterval`, `timeout` in seconds, 0 for no limit)
 		 * @returns
 		 */
 		// #section: resource-registry
@@ -15957,7 +15959,12 @@ export function makeTable(options): TableResourceClass {
 						const annotate = !(annotatedFailures.get(error) >= start);
 						// Not a thrown Response: REST serves it as the response, reading its body once and merging into its headers.
 						if (utilTypes.isNativeError(error)) {
-							if (presetNoCacheStore || sourceContext.noCacheStore || isRequestAborted(context))
+							if (
+								presetNoCacheStore ||
+								sourceContext.noCacheStore ||
+								isRequestAborted(context) ||
+								DENIED_STATUSES.has((error as any).statusCode ?? (error as any).status)
+							)
 								unsharedFailures.set(error, performance.now());
 							else if (TableResource.getResource !== unavailableResource && !(unsharedFailures.get(error) >= start)) {
 								fill.failure = error;

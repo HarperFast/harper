@@ -194,7 +194,7 @@ describe('Concurrent source misses on one key', function () {
 	const sourceError = (statusCode) =>
 		Object.assign(new OriginError(`origin answered ${statusCode}`), { statusCode, code: 'ORIGIN_' + statusCode });
 
-	for (const statusCode of [404, 410, 500, 503, 403]) {
+	for (const statusCode of [404, 410, 500, 503]) {
 		it(`share a ${statusCode} the source throws with the reads queued behind it`, async function () {
 			respond = () => {
 				throw sourceError(statusCode);
@@ -209,6 +209,42 @@ describe('Concurrent source misses on one key', function () {
 			assert.match(reasons[0].message, new RegExp(`^origin answered ${statusCode} while resolving record`));
 		});
 	}
+
+	for (const [statusCode, property] of [
+		[401, 'statusCode'],
+		[403, 'statusCode'],
+		[403, 'status'],
+	]) {
+		it(`do not share a thrown ${statusCode} (${property}), which can depend on who asked`, async function () {
+			respond = () => {
+				throw Object.assign(new OriginError(`origin answered ${statusCode}`), { [property]: statusCode });
+			};
+			const results = await concurrentGets(CoalescingTable, `denied-${property}-${statusCode}`);
+			assert.equal(sourceCalls, 20);
+			assert.ok(results.every(({ reason }) => reason?.[property] === statusCode));
+			assert.equal(new Set(results.map(({ reason }) => reason)).size, 20);
+		});
+	}
+
+	it('serve the record to a read with valid credentials that waited on a fetch ending in a 403', async function () {
+		const askedFor = [];
+		respond = (id, attempt, sourceContext) => {
+			const { user } = sourceContext.requestContext;
+			askedFor.push(user);
+			if (user !== 'member') throw sourceError(403);
+			return { id, name: 'members only' };
+		};
+		holdFirstCall('members-only', 1);
+		const target = Object.assign(new RequestTarget(), { id: 'members-only' });
+		const [visitor, member] = await Promise.allSettled([
+			CoalescingTable.get('members-only', { user: 'visitor' }),
+			CoalescingTable.get(target, { user: 'member' }),
+		]);
+		assert.equal(visitor.reason?.statusCode, 403);
+		assert.equal(member.value?.name, 'members only');
+		assert.deepEqual(askedFor, ['visitor', 'member']);
+		assert.equal(target.loadedFromSource, true);
+	});
 
 	it('clears a reused waiter target disposition when sharing a thrown 404', async function () {
 		respond = () => {
@@ -473,45 +509,51 @@ describe('Concurrent source misses on one key', function () {
 		await assert.rejects(OtherTable.get('second-report'), / while resolving record second-report for /);
 	});
 
-	it('do not share a nested source failure that the nested source kept to its own request', async function () {
-		const OuterTable = table({
-			table: 'SourceFillCoalescingPrivateOuterTable',
-			database: 'test',
-			attributes: [{ name: 'id', isPrimaryKey: true }, { name: 'name' }],
+	for (const [statusCode, optOut] of [
+		[500, true],
+		[403, false],
+	]) {
+		it(`do not share a nested ${statusCode} that the nested fetch kept to its own request${optOut ? ' by noCacheStore' : ''}`, async function () {
+			const id = `nested-private-${statusCode}`;
+			const OuterTable = table({
+				table: `SourceFillCoalescingPrivateOuterTable${statusCode}`,
+				database: 'test',
+				attributes: [{ name: 'id', isPrimaryKey: true }, { name: 'name' }],
+			});
+			OuterTable.sourcedFrom({
+				get: () => CoalescingTable.get(id),
+			});
+			let outerParked = 0;
+			const outerTryLock = OuterTable.primaryStore.tryLock;
+			OuterTable.primaryStore.tryLock = function (key, onUnlocked) {
+				const acquired = outerTryLock.call(this, key, onUnlocked);
+				if (!acquired) outerParked++;
+				return acquired;
+			};
+			let releaseFirst;
+			const firstHeld = new Promise((resolve) => (releaseFirst = resolve));
+			respond = async (_id, attempt, context) => {
+				if (optOut) context.noCacheStore = true;
+				if (attempt === 1) await firstHeld;
+				throw sourceError(statusCode);
+			};
+			try {
+				const reading = Promise.allSettled([OuterTable.get('outer'), OuterTable.get('outer')]);
+				await waitFor(() => outerParked >= 1);
+				releaseFirst();
+				const [first, second] = await reading;
+				assert.equal(sourceCalls, 2);
+				assert.equal(first.reason.statusCode, statusCode);
+				assert.notEqual(first.reason, second.reason);
+				assert.equal(
+					first.reason.message,
+					`origin answered ${statusCode} while resolving record ${id} for SourceFillCoalescingTable`
+				);
+			} finally {
+				OuterTable.primaryStore.tryLock = outerTryLock;
+			}
 		});
-		OuterTable.sourcedFrom({
-			get: () => CoalescingTable.get('nested-private'),
-		});
-		let outerParked = 0;
-		const outerTryLock = OuterTable.primaryStore.tryLock;
-		OuterTable.primaryStore.tryLock = function (key, onUnlocked) {
-			const acquired = outerTryLock.call(this, key, onUnlocked);
-			if (!acquired) outerParked++;
-			return acquired;
-		};
-		let releaseFirst;
-		const firstHeld = new Promise((resolve) => (releaseFirst = resolve));
-		respond = async (id, attempt, context) => {
-			context.noCacheStore = true;
-			if (attempt === 1) await firstHeld;
-			throw sourceError(403);
-		};
-		try {
-			const reading = Promise.allSettled([OuterTable.get('outer'), OuterTable.get('outer')]);
-			await waitFor(() => outerParked >= 1);
-			releaseFirst();
-			const [first, second] = await reading;
-			assert.equal(sourceCalls, 2);
-			assert.equal(first.reason.statusCode, 403);
-			assert.notEqual(first.reason, second.reason);
-			assert.equal(
-				first.reason.message,
-				'origin answered 403 while resolving record nested-private for SourceFillCoalescingTable'
-			);
-		} finally {
-			OuterTable.primaryStore.tryLock = outerTryLock;
-		}
-	});
+	}
 
 	it('share a reused error once a fill that kept it private is over', async function () {
 		const reused = sourceError(404);
@@ -599,7 +641,7 @@ describe('Concurrent source misses on one key', function () {
 		assert.equal(sourceCalls, 2);
 	});
 
-	for (const statusCode of [404, 403]) {
+	for (const statusCode of [404, 500]) {
 		it(`do not share a thrown ${statusCode} from a source that opted out of the cache`, async function () {
 			respond = (id, attempt, context) => {
 				context.noCacheStore = true;

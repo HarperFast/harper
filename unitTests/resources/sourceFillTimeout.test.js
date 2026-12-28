@@ -10,6 +10,7 @@ const { setSourceFillLockTimeoutForTesting } = require('#src/resources/Table');
 const { setMainIsWorker } = require('#js/server/threads/manageThreads');
 const { logger } = require('#src/utility/logging/logger');
 const { RocksDatabase } = require('@harperfast/rocksdb-js');
+const { version } = require('../../package.json');
 
 describe('Source fill timeout', function () {
 	const TIMEOUT = 300;
@@ -559,6 +560,93 @@ describe('Source fill timeout', function () {
 			assert.equal(Table.sourceOptions, undefined);
 			freshTable().sourcedFrom({ get() {} }, { timeout: '1e13' });
 		});
+
+		// v5.4 adds no limit unless one is set, so a port that keeps the later default fails here
+		const [major, minor] = version.split('.').map(Number);
+		const DEFAULT_TIMEOUT = major > 5 || minor >= 5 ? 30 : 0;
+		for (const [label, options, seconds] of [
+			['no options', undefined, DEFAULT_TIMEOUT],
+			['options without one', { expiration: 60 }, DEFAULT_TIMEOUT],
+			['a timeout of 45', { timeout: 45 }, 45],
+			['a timeout of 0', { timeout: 0 }, 0],
+		]) {
+			const limit = seconds ? `${seconds} seconds` : 'no limit';
+			const { now } = performance;
+			const atElapsed = async (elapsedSeconds, act) => {
+				performance.now = () => now.call(performance) + elapsedSeconds * 1000;
+				try {
+					return await act();
+				} finally {
+					performance.now = now;
+				}
+			};
+			const setUp = () => {
+				const Table = freshTable();
+				getDatabases();
+				const source = {
+					get() {
+						sourceCalls++;
+						return new Promise((resolve, reject) => pendingCalls.push({ resolve, reject }));
+					},
+				};
+				if (options) Table.sourcedFrom(source, options);
+				else Table.sourcedFrom(source);
+				return Table;
+			};
+			const [inTime, late] = seconds ? [seconds - 5, seconds + 1] : [5, 3600];
+
+			it(`gives a fetch ${limit} under ${label}`, async function () {
+				const Table = setUp();
+				const answeredAfter = async (id, elapsedSeconds) => {
+					const reading = settled(read(id, undefined, Table));
+					await waitFor(() => pendingCalls.length === 1);
+					const outcome = await atElapsed(elapsedSeconds, () => {
+						pendingCalls.pop().resolve({ id, name: 'answered' });
+						return reading;
+					});
+					await waitFor(() => !Table.primaryStore.hasLock(id));
+					return outcome;
+				};
+				assert.equal((await answeredAfter('in-time', inTime)).value?.name, 'answered');
+				const outcome = await answeredAfter('late', late);
+				if (seconds) {
+					assert.equal(outcome.reason?.statusCode, 504);
+					assert.match(outcome.reason.message, new RegExp(`^Timed out after ${seconds} seconds `));
+				} else assert.equal(outcome.value?.name, 'answered');
+			});
+
+			it(`gives a wait on another thread's fetch ${limit} under ${label}`, async function () {
+				if (isLmdb) this.skip();
+				const Table = setUp();
+				const store = Table.primaryStore;
+				const tryLock = store.tryLock;
+				store.tryLock = function (key, onUnlocked) {
+					const acquired = tryLock.call(this, key, onUnlocked);
+					if (!acquired) parked++;
+					return acquired;
+				};
+				const otherThread = new RocksDatabase(store.rootStore.path).open();
+				try {
+					assert.equal(otherThread.tryLock('elsewhere'), true);
+					const reading = settled(read('elsewhere', undefined, Table));
+					await waitFor(() => parked === 1);
+					const outcome = await atElapsed(late, async () => {
+						otherThread.unlock('elsewhere');
+						if (!seconds) {
+							await waitFor(() => pendingCalls.length === 1);
+							pendingCalls.pop().resolve({ id: 'elsewhere', name: 'answered' });
+						}
+						return reading;
+					});
+					if (seconds) assert.equal(outcome.reason?.statusCode, 504);
+					else assert.equal(outcome.value?.name, 'answered');
+					assert.equal(sourceCalls, seconds ? 0 : 1);
+				} finally {
+					otherThread.close();
+				}
+				await waitFor(() => !store.hasLock('elsewhere'));
+			});
+		}
 
 		it('bounds a read queued on a fill that started under a longer timeout by the current one', async function () {
 			const Table = freshTable();
