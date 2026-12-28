@@ -12148,7 +12148,7 @@ export function makeTable(options): TableResourceClass {
 								let open: OpenTransaction[];
 								try {
 									open = replayRange.openTransactions();
-									owed = fenceWholeTransactions(subscription, open, sendReplayed);
+									owed = fenceWholeTransactions(subscription, open, sendReplayed, through === startTime);
 								} catch (refusal) {
 									return void refuseReplay(subscription, tableName, refusal);
 								}

@@ -1174,6 +1174,41 @@ describe('identity providers (#5166)', function () {
 				});
 			}
 
+			it('ends a wholeTransactions one with 409 when the rules change while its access is rechecked', async function () {
+				if (process.env.HARPER_STORAGE_ENGINE === 'lmdb') this.skip();
+				applyProviderRows([{ id: 'acme', ...providerDefinition() }], { prefetch: false });
+				const user = await verify(sign());
+				const { allowRead } = Notes.prototype;
+				let opened = false;
+				let rechecking = false;
+				// a check that awaits a read of its own, of a row the new rules hide
+				Notes.prototype.allowRead = async function () {
+					if (!opened) return true;
+					if (!rechecking) {
+						rechecking = true;
+						Notes.setRowAccess({ read: 'id==$user.id' });
+					}
+					return false;
+				};
+				let subscription;
+				try {
+					subscription = await Notes.subscribe(
+						{ isCollection: true, wholeTransactions: true, startTime: Date.now() },
+						undefined,
+						{ user, authorize: true }
+					);
+					opened = true;
+					await _sweepNow();
+					await waitFor(() => subscription.closed, { message: 'the subscription stayed open' });
+					assert.ok(rechecking);
+					assert.strictEqual(subscription.closedWith?.statusCode, 409);
+				} finally {
+					Notes.prototype.allowRead = allowRead;
+					Notes.setRowAccess(undefined);
+					subscription?.end();
+				}
+			});
+
 			const wholeTransactions = { isCollection: true, wholeTransactions: true };
 			for (const [kind, request, statusCode] of [
 				['one', { omitCurrent: true }, 403],

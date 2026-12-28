@@ -918,6 +918,37 @@ describe('wholeTransactions subscriptions', () => {
 			}
 		});
 
+		it('reads no unread tail for an owed replayed that is still at its start', async () => {
+			const database = ownDatabase();
+			const Busy = freshTable(database);
+			const Idle = freshTable(database);
+			const startTime = Date.now();
+			await delay(3);
+			const opening = await Idle.subscribe({ isCollection: true, omitCurrent: true });
+			opened.push(opening);
+			const registry = opening.subscriptions.tables.envs;
+			const range = registry.auditStore.subscriptionLogRange;
+			const { unreturnedTail } = range;
+			let readers = 0;
+			try {
+				registry.passYielded = registry.notifyScheduled = true;
+				await writeTransaction(Busy, [0, 1, 2, 3, 4, 5, 6, 7]);
+				const broadcast = range[Symbol.iterator]();
+				for (let read = 0; read < 4;) if (broadcast.next().value.tableId === Busy.tableId) read++;
+				range.unreturnedTail = (limit) => (readers++, unreturnedTail(limit));
+				const { events } = await subscribe(Idle, { startTime });
+				assert.deepEqual(shape(events), [], 'precondition: replayed is owed');
+				registry.passYielded = registry.notifyScheduled = false;
+				await Idle.put('next', { name: 'next' });
+				await waitFor(() => events.some((event) => event.type === 'replayed'));
+				assert.strictEqual(events.find((event) => event.type === 'replayed').through, startTime);
+				assert.strictEqual(readers, 0);
+			} finally {
+				range.unreturnedTail = unreturnedTail;
+				registry.passYielded = registry.notifyScheduled = false;
+			}
+		});
+
 		it('takes the position of each owed replayed after the listeners called before it', async () => {
 			const T = freshTable();
 			const startTime = Date.now();

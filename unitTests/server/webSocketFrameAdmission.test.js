@@ -1,4 +1,5 @@
 const assert = require('node:assert');
+const { Readable } = require('node:stream');
 const crypto = require('node:crypto');
 const net = require('node:net');
 const { EventEmitter } = require('node:events');
@@ -884,6 +885,37 @@ describe('WebSocket frames from a connection the server has not admitted', () =>
 			assert.deepStrictEqual(client.messages, [{ id: 1 }]);
 			assert.deepStrictEqual(closed, { code: 1011, reason: 'ClientError: The resume position is no longer retained' });
 		});
+
+		for (const [how, forward] of [
+			[
+				'with yield*',
+				async function* (queue) {
+					yield* queue;
+				},
+			],
+			['through Readable.from', (queue) => Readable.from(queue)],
+		]) {
+			it(`fails the connection when a subscription a resource forwards ${how} ends with an error`, async () => {
+				const { listener } = restListener({
+					respond: () => {
+						const queue = new IterableEventQueue();
+						setImmediate(() => {
+							queue.send({ id: 1 });
+							setImmediate(() => queue.close(new ClientError('The resume position is no longer retained', 410)));
+						});
+						return forward(queue);
+					},
+				});
+				accept = (ws, request) => listener(ws, request, Promise.resolve());
+				const client = await connectClient();
+				const closed = await client.closed;
+				assert.deepStrictEqual(client.messages, [{ id: 1 }]);
+				assert.deepStrictEqual(closed, {
+					code: 1011,
+					reason: 'ClientError: The resume position is no longer retained',
+				});
+			});
+		}
 
 		it('sends an Error a resource yields as a message, and keeps the connection', async () => {
 			const { listener } = restListener({

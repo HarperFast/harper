@@ -503,6 +503,12 @@ function wholeTransactionsUnavailable(): ServerError {
 		503
 	);
 }
+type OwedReplay = {
+	key: number;
+	logName: string;
+	deliverReplayed: (leftToLive: number) => void;
+	atStart: boolean;
+};
 const INCOMPLETE_TRANSACTION = 'A transaction in the transaction log is incomplete; resubscribe to resynchronize';
 
 /**
@@ -510,13 +516,14 @@ const INCOMPLETE_TRANSACTION = 'A transaction in the transaction log is incomple
  * replay returned in part: the transaction the bound split, whose rest the broadcast reads next in that log. With
  * none, the caller sends `replayed` itself and this returns false. With one, the broadcast owes `replayed`: it
  * calls `deliverReplayed` after the split transaction's `end_txn`, when it leaves the key, with what its `unsentTail`
- * reads then, and this returns true.
+ * reads then, or `Infinity` if `atStart`, since a position at the replay's start is not lowered. Then this returns true.
  * Throws the refusal for a transaction the bound did not split but tore, or one it cannot tell from another log's.
  */
 export function fenceWholeTransactions(
 	subscription: any,
 	open: OpenTransaction[],
-	deliverReplayed: (leftToLive: number) => void
+	deliverReplayed: (leftToLive: number) => void,
+	atStart = false
 ): boolean {
 	const subscriptions = subscription.subscriptions?.tables?.envs;
 	const range = subscriptions?.auditStore?.subscriptionLogRange;
@@ -546,7 +553,7 @@ export function fenceWholeTransactions(
 		// owed the rest of two transactions: each entry is checked against each debt
 		subscriptions.owedKey = NaN;
 	}
-	owed.set(subscription, { key: split.key, logName: split.logName, deliverReplayed });
+	owed.set(subscription, { key: split.key, logName: split.logName, deliverReplayed, atStart });
 	if (!subscriptions.notifyScheduled && !subscriptions.passYielded && !subscriptions.dispatching) {
 		subscriptions.notifyScheduled = true;
 		// the range in place when it runs: an idle registry replaces it
@@ -672,9 +679,7 @@ function leaveTransaction(
 		if (rangeFailures(range) > 0) return failAllWholeTransactions(subscriptions, unreadableLog);
 		if (!endTxn) return failAllWholeTransactions(subscriptions, incompleteTransaction);
 		// first: each ends its split transaction here, and its cleared txnInProgress keeps the loop below from ending it again
-		const owed:
-			Map<Subscription, { key: number; logName: string; deliverReplayed: (leftToLive: number) => void }> | undefined =
-			subscriptions.owedReplays;
+		const owed: Map<Subscription, OwedReplay> | undefined = subscriptions.owedReplays;
 		const owedKey: number | undefined = subscriptions.owedKey;
 		// while every debt is for one transaction, the end of another visits none of them
 		const owedHere =
@@ -684,7 +689,7 @@ function leaveTransaction(
 		if (owed !== undefined && owedHere) {
 			// one reader for all of them: any number can be owed the same transaction
 			let lowestUnsent: (() => number) | undefined;
-			for (const [subscription, { key: owedKey, logName: owedLog, deliverReplayed }] of owed) {
+			for (const [subscription, { key: owedKey, logName: owedLog, deliverReplayed, atStart }] of owed) {
 				if (owedKey !== key || (logName !== undefined && owedLog !== logName)) continue;
 				owed.delete(subscription);
 				subscription.txnInProgress = null;
@@ -692,10 +697,10 @@ function leaveTransaction(
 				try {
 					subscription.listener(null, { type: 'end_txn' }, key, true);
 					if (!subscription.subscriptions) continue;
-					let leftToLive: number;
+					let leftToLive = Infinity;
 					try {
 						// after the listeners before it, which can run while another thread commits
-						leftToLive = (lowestUnsent ??= unsentTail(subscriptions.auditStore, range, nextKey))();
+						if (!atStart) leftToLive = (lowestUnsent ??= unsentTail(subscriptions.auditStore, range, nextKey))();
 					} catch (error) {
 						warn('A transaction log could not be read past a replayed transaction', error);
 						return failAllWholeTransactions(subscriptions, unreadableLog);

@@ -24,7 +24,7 @@ import {
 	searchOpening,
 	releaseSearchOpening,
 } from '../resources/Resource.ts';
-import { BoundedEventQueue, IterableEventQueue } from '../resources/IterableEventQueue.ts';
+import { BoundedEventQueue, IterableEventQueue, closedAQueue } from '../resources/IterableEventQueue.ts';
 import { transaction } from '../resources/transaction.ts';
 import { Headers, mergeHeaders, addVaryHeader } from '../server/serverHelpers/Headers.ts';
 import { generateJsonApi } from '../resources/openApi.ts';
@@ -1246,8 +1246,8 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 								closeForOverflow(result.value);
 								break;
 							}
-							// a closed queue's error is its last value; an Error a resource yields is a message
-							if (result.value === sourceFailure()) throw result.value;
+							// the error a subscription ended with, also through a stream that forwards it; any other Error is a message
+							if (closedAQueue(result.value)) throw result.value;
 						}
 						const messageBinary = await serializeMessage(result.value, request);
 						if (closed || refused) break;

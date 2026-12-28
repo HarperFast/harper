@@ -1383,7 +1383,12 @@ function registerLiveSubscriptionForContext(
 				if (context) (context as any).user = viewer;
 			}
 			// Re-run the same operation-level allowRead that granted the subscription.
-			if (!(await (sharedDecision ? pass.memo(fresh, resourceClass, evaluate) : evaluate(viewer)))) return false;
+			if (!(await (sharedDecision ? pass.memo(fresh, resourceClass, evaluate) : evaluate(viewer)))) {
+				// it can have read a row that rules declared since hide
+				if (user._identityProvider === true && rowAccessRulesVersion() !== rulesAtAdmission)
+					throw new RowAccessRulesChangedError();
+				return false;
+			}
 			if (admittedAttributes === UNWATCHED_ATTRIBUTES) return true;
 			const current: ReadonlySet<string> | null | undefined = resourceClass._readableAttributes(fresh);
 			if (current !== verifiedAttributes) {

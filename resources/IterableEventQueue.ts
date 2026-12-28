@@ -6,6 +6,9 @@ import { SubscriptionOverflowError } from '../utility/errors/hdbError.ts';
  * 'close' need not also wrap end().
  */
 export const CLOSES_WHEN_ENDED = Symbol('closesWhenEnded');
+const closingErrors = new WeakSet<Error>();
+/** Whether a queue closed with `error`, as told of one that reaches a reader through a stream wrapped around the queue. */
+export const closedAQueue = (error: Error): boolean => closingErrors.has(error);
 
 /**
  * Holds an emitter's listeners by event name, as Node's `_events` does. Node creates that as a
@@ -97,6 +100,7 @@ export class IterableEventQueue<Event extends object = any> extends EventEmitter
 		let closeFailed = false;
 		try {
 			this.closedWith = finalMessage;
+			if (finalMessage instanceof Error) closingErrors.add(finalMessage);
 			try {
 				if (finalMessage !== undefined) this.send(finalMessage);
 			} finally {
