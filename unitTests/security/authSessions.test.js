@@ -336,27 +336,33 @@ describe('authentication session helpers', function () {
 		await databases.system.hdb_session.delete(sessionIdOf(cookie));
 	});
 
-	for (const [where, happens] of Object.entries({
+	const COOKIE_CANNOT_GO_OUT = Object.entries({
 		'over a WebSocket, whose upgrade sends no cookie back': (request) => (request.isWebSocket = true),
 		'once the browser has left': (request) => (request.isAborted = true),
 		'once the browser has cancelled an HTTP/2 request': (request) =>
 			(request._nodeResponse = { stream: { aborted: true } }),
 		'once the server has sent the head': (request) => request._sessionHeaders.take(),
 		'once the application has sent the head itself': (request) => (request._nodeResponse = { headersSent: true }),
-	})) {
+	});
+	for (const [where, happens, copied] of [
+		...COOKIE_CANNOT_GO_OUT,
+		...COOKIE_CANNOT_GO_OUT.map(([where, happens]) => [`${where}, also with a copy of the request`, happens, true]),
+	]) {
 		it(`signs in only the connection ${where}`, async () => {
 			const sessions = databases.system.hdb_session;
 			const earlier = { id: randomUUID(), cart: ['widget'] };
 			await sessions.put(earlier);
-			const cookie = `example.com-hdb-session=${earlier.id}`;
-			const { response } = await authenticate(remoteRequest({ cookie }), async (request) => {
-				happens(request);
+			const own = remoteRequest({ cookie: `example.com-hdb-session=${earlier.id}` });
+			own._sessionHeaders = new SessionHeaders(own);
+			await auth.authentication(copied ? { ...own } : own, async (request) => {
+				happens(own);
 				await assert.rejects(request.session.update({ user: 'admin' }), { statusCode: 400, message: /WebSocket/ });
 				await request.login('admin', 'password');
 				assert.strictEqual(request.user.username, 'admin');
 				await request.session.update({ ...request.session, step: 2 });
+				return { status: 200, headers: new Headers() };
 			});
-			assert.strictEqual(response.headers.get('Set-Cookie'), undefined);
+			assert.strictEqual(own._sessionHeaders.headers?.get('Set-Cookie'), undefined);
 			await waitFor(async () => (await sessions.get(earlier.id))?.step === 2);
 			const { cart, user } = await sessions.get(earlier.id);
 			assert.deepStrictEqual({ cart, user }, { cart: ['widget'], user: undefined });

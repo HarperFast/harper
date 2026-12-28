@@ -74,7 +74,12 @@ export class SessionHeaders {
 	headers: Headers | undefined;
 	sent = false;
 	// private, because the request holds this object, and an application can pass its request to JSON.stringify()
-	#request: { readonly isAborted: boolean; readonly protocol: string };
+	#request: {
+		readonly isAborted: boolean;
+		readonly protocol: string;
+		isWebSocket?: boolean;
+		_nodeResponse?: { headersSent: boolean; stream?: { aborted: boolean } } | null;
+	};
 
 	constructor(request: SessionHeaders['request']) {
 		this.#request = request;

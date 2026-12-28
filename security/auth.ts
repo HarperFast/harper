@@ -734,10 +734,11 @@ interface SessionState {
  * Whether the response can still bring the browser a new session. That of a WebSocket never can, and code in a stream
  * runs on after its response has started: a sign-in there would end the session whose cookie the browser keeps.
  */
-function canSendCookie({ request, sessionHeaders }: SessionState): boolean {
+function canSendCookie({ sessionHeaders }: SessionState): boolean {
+	const request = sessionHeaders?.request;
 	return (
 		sessionHeaders?.sent === false &&
-		!sessionHeaders.request.isAborted &&
+		!request.isAborted &&
 		!request._nodeResponse?.stream?.aborted && // over HTTP/2, where isAborted stays false
 		!request.isWebSocket &&
 		!request._nodeResponse?.headersSent

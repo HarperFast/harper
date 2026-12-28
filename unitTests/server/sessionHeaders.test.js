@@ -3,6 +3,7 @@
 require('../testUtils.js').preTestPrep();
 const assert = require('node:assert');
 const { once } = require('node:events');
+const { rmSync } = require('node:fs');
 const http = require('node:http');
 const { tmpdir } = require('node:os');
 const { join } = require('node:path');
@@ -137,6 +138,7 @@ for (const [name, listen] of Object.entries(SERVERS)) {
 		});
 		after(async () => {
 			server?.close();
+			if (address?.socketPath) rmSync(address.socketPath, { force: true });
 			await fastify?.close();
 		});
 
