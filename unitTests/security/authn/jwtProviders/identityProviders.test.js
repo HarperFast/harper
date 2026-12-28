@@ -1486,6 +1486,64 @@ describe('identity providers (#5166)', function () {
 				(error) => error.statusCode === 403 && /identity-provider principals/.test(error.message)
 			);
 		});
+
+		it('refuses every job operation to a provider principal, whatever authorize is', async () => {
+			const {
+				operation,
+				isJobOperation,
+				OPERATION_FUNCTION_MAP,
+			} = require('#src/server/serverHelpers/serverUtilities');
+			const user = await verify(sign());
+			const jobOperations = [...OPERATION_FUNCTION_MAP.keys()].filter(isJobOperation);
+			for (const name of [
+				'export_local',
+				'export_to_s3',
+				'csv_data_load',
+				'csv_file_load',
+				'csv_url_load',
+				'import_from_s3',
+				'delete_records_before',
+				'delete_files_before',
+			]) {
+				assert.ok(jobOperations.includes(name), `${name} is a job operation`);
+			}
+			const jobIds = async () => {
+				const ids = [];
+				for await (const { id } of databases.system.hdb_job.search([])) ids.push(id);
+				return ids.sort();
+			};
+			const jobsBefore = await jobIds();
+			for (const name of jobOperations) {
+				for (const authorize of [undefined, false, true]) {
+					await assert.rejects(
+						async () => operation({ operation: name }, { user }, authorize),
+						(error) => {
+							assert.strictEqual(error.message, `Operation '${name}' is not available to identity-provider principals`);
+							assert.strictEqual(error.constructor.name, 'ClientError');
+							assert.strictEqual(error.statusCode, 403);
+							return true;
+						},
+						`${name} with authorize ${authorize}`
+					);
+				}
+			}
+			assert.deepStrictEqual(await jobIds(), jobsBefore, 'no job was created');
+		});
+
+		it('leaves other operations run without authorization, and other principals, as they were', async () => {
+			const { chooseOperation } = require('#src/server/serverHelpers/serverUtilities');
+			const principal = await verify(sign());
+			const databaseUser = { username: 'someone', role: { permission: { super_user: false } } };
+			const superUser = { username: 'admin', role: { permission: { super_user: true } } };
+			assert.strictEqual(
+				typeof chooseOperation({ operation: 'search_by_value', hdb_user: principal }, true),
+				'function'
+			);
+			for (const hdb_user of [databaseUser, superUser, undefined]) {
+				assert.strictEqual(typeof chooseOperation({ operation: 'csv_data_load', hdb_user }, true), 'function');
+			}
+			assert.strictEqual(typeof chooseOperation({ operation: 'export_local', hdb_user: superUser }), 'function');
+		});
 	});
 
 	describe('operations', () => {

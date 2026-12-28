@@ -442,6 +442,8 @@ server.operation(operation: object, context?: { username: string }, authorize?: 
 | `context`   | `{ username: string }` | Optional: execute as this user                       |
 | `authorize` | boolean                | Whether to apply authorization. Defaults to `false`. |
 
+An operation that runs as a job is refused with `403` for a `context` user from an [external identity provider](../security/identity-providers.md#the-provider-principal), whatever `authorize` is.
+
 An operation runs on the thread that registered it. Built-in operations run on the calling thread. An operation registered only on the main thread, such as the [built-in agent's](../operations-api/operations.md#agent), is sent there from a worker thread and its result is returned to the caller, so application code can call it in-process. The main thread applies the operation's permission check to the `context` user when `authorize` is `true`.
 
 A call that runs on another thread differs from a local one in these ways:
