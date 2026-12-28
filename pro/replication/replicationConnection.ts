@@ -15456,7 +15456,10 @@ export function replicateOverWS(
 			!blockedBySweep &&
 			!adoptingSweptBlob &&
 			sharedBlob &&
-			(!repairTarget || getFileId(sharedBlob) === getFileId(repairTarget))
+			(repairTarget
+				? getFileId(sharedBlob) === getFileId(repairTarget)
+				: // The copy cursor banks by walk position, so a copied row also tracks a fresh save it joins.
+					copyFrameIndex === undefined || inPlaceRepairedBlobs.has(sharedBlob))
 		) {
 			if (!sweepDelivery && stream.sweepSettled) holdForSweepRepair(stream, copyFrameIndex);
 			return sharedBlob;
