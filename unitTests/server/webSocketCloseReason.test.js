@@ -122,7 +122,7 @@ describe('closeReasonForError', () => {
 		assert.strictEqual(closeReasonForError(undefined), 'Error: Internal Server Error');
 		assert.strictEqual(closeReasonForError(null), 'Error: Internal Server Error');
 		assert.strictEqual(closeReasonForError({ toString: () => 42 }), 'Object: Internal Server Error');
-		assert.strictEqual(closeReasonForError({ statusCode: Symbol('s') }), 'Error: Internal Server Error');
+		assert.strictEqual(closeReasonForError({ statusCode: Symbol('s') }), 'Object: Internal Server Error');
 		let reads = 0;
 		const changingName = {
 			constructor: {

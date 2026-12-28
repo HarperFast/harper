@@ -802,6 +802,12 @@ describe('wholeTransactions subscriptions', () => {
 				assert.strictEqual(limited(), -Infinity);
 				assert.strictEqual(looks, 0, 'it read again past its limit');
 				assert.strictEqual(range.unreturnedTail(logs.length)(), -Infinity);
+				range.failedLogs.add('unreadable');
+				try {
+					assert.strictEqual(range.unreturnedTail()(), -Infinity, 'a failed log bounds nothing');
+				} finally {
+					range.failedLogs.delete('unreadable');
+				}
 			} finally {
 				for (const restore of restores) restore();
 				registry.passYielded = registry.notifyScheduled = false;

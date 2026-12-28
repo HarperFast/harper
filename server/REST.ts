@@ -37,7 +37,7 @@ import {
 	assertNoDeferredCredentialRejection,
 	settleDeferredCredentialRejection,
 } from '../security/deferredAuthentication.ts';
-import { closeReasonForError, toCloseReason } from './serverHelpers/webSocketCloseReason.ts';
+import { closeReasonForError, declaredStatus, toCloseReason } from './serverHelpers/webSocketCloseReason.ts';
 import {
 	PRE_VERDICT_LIMIT_REASON,
 	PRE_VERDICT_MAX_BYTES,
@@ -1269,13 +1269,12 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 				}
 			} catch (error) {
 				let overflow = false;
-				let statusCode = 0;
 				try {
 					overflow = error instanceof SubscriptionOverflowError;
-					statusCode = Number(error?.statusCode ?? error?.status) || 0;
 				} catch {
 					// a resource can throw any object, and one whose reads throw is failed as an internal error
 				}
+				const statusCode = declaredStatus(error);
 				if (overflow) closeForOverflow(error);
 				else if (statusCode) {
 					if (statusCode === 500) harperLogger.warn(errorForLog(error));
@@ -1285,7 +1284,7 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 					refuse(
 						HTTP_TO_WEBSOCKET_CLOSE_CODES[statusCode] || // try to return a helpful code
 							1011, // otherwise generic internal error
-						closeReasonForError(error)
+						closeReasonForError(error, statusCode)
 					);
 			}
 			if (!refused && !closed) refuse();

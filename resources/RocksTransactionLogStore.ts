@@ -806,6 +806,7 @@ export class RocksTransactionLogStore extends EventEmitter {
 					let lowest: number | undefined;
 					let steps = 0;
 					return () => {
+						if (steps > limit || failedLogs.size > 0) return -Infinity;
 						syncLogs();
 						let covered = false;
 						// another thread can append to a log already read while a later one is, so another pass reads what was logged
@@ -813,7 +814,6 @@ export class RocksTransactionLogStore extends EventEmitter {
 						passes: for (let pass = 0, grew = true; grew && pass < TAIL_PASSES; pass++) {
 							grew = false;
 							for (let i = 0; i < iterators.length; i++) {
-								if (failedIterators.has(iterators[i])) continue;
 								if (++steps > limit) break passes;
 								const from: TransactionLogPosition = readTo.get(logs[i]) ?? (iterators[i].source as any).position;
 								// read to the end the log has now, not to where a read ends: past it another thread can be writing a frame

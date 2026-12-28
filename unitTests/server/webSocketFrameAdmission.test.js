@@ -844,6 +844,29 @@ describe('WebSocket frames from a connection the server has not admitted', () =>
 			});
 		}
 
+		it('closes with a code and a reason from one read of the status', async () => {
+			class FlakyStatusError extends Error {}
+			const failure = new FlakyStatusError('failed at /srv/app');
+			let reads = 0;
+			Object.defineProperty(failure, 'statusCode', {
+				get() {
+					if (reads++ === 0) throw new Error('not ready');
+					return 403;
+				},
+			});
+			const { listener } = restListener({
+				respond: () => {
+					throw failure;
+				},
+			});
+			accept = (ws, request) => listener(ws, request, Promise.resolve());
+			const client = await connectClient();
+			assert.deepStrictEqual(await client.closed, {
+				code: 1011,
+				reason: 'FlakyStatusError: Internal Server Error',
+			});
+		});
+
 		it('fails the connection, after rows it sent, when the subscription ends with an error', async () => {
 			const { listener } = restListener({
 				respond: () => {
