@@ -389,21 +389,20 @@ function readCopy(owner: any, name: string, sourceValue: any) {
 	copies.set(name, { source: sourceValue, copy });
 	return copy;
 }
-function trackObject(sourceObject: any, typeDef?: any, writableOwner?: any) {
+function trackPlainObject(sourceObject: any, typeDef?: any, writableOwner?: any) {
+	if (!typeDef) return new GenericTrackedObject(sourceObject, writableOwner);
 	// lazily instantiate in case of recursive structures
-	let TrackedObject;
-	switch (isPlainObject(sourceObject) ? Object : sourceObject.constructor) {
+	let TrackedObject = typeDef.TrackedObject;
+	if (!TrackedObject) {
+		typeDef.TrackedObject = TrackedObject = class extends GenericTrackedObject {};
+		assignTrackedAccessors(TrackedObject, typeDef);
+	}
+	return new TrackedObject(sourceObject, writableOwner);
+}
+function trackObject(sourceObject: any, typeDef?: any, writableOwner?: any) {
+	switch (sourceObject.constructor) {
 		case Object:
-			if (typeDef) {
-				TrackedObject = typeDef.TrackedObject;
-				if (!TrackedObject) {
-					typeDef.TrackedObject = TrackedObject = class extends GenericTrackedObject {};
-					assignTrackedAccessors(TrackedObject, typeDef);
-				}
-				return new TrackedObject(sourceObject, writableOwner);
-			} else {
-				return new GenericTrackedObject(sourceObject, writableOwner);
-			}
+			return trackPlainObject(sourceObject, typeDef, writableOwner);
 		case Array:
 			const trackedArray = new TrackedArray(sourceObject.length, sourceObject, writableOwner);
 			for (let i = 0, l = sourceObject.length; i < l; i++) {
@@ -440,9 +439,14 @@ function trackObject(sourceObject: any, typeDef?: any, writableOwner?: any) {
 					return Reflect.deleteProperty(target, name);
 				},
 			});
-		// any other objects (like Date) are left unchanged
 		default:
-			return sourceObject;
+			// any other objects (like Date) are left unchanged
+			if (!isPlainObject(sourceObject)) return sourceObject;
+			// an attribute named constructor, which the class of the wrapper would hide
+			return Object.defineProperty(trackPlainObject(sourceObject, typeDef, writableOwner), 'constructor', {
+				value: sourceObject.constructor,
+				configurable: true,
+			});
 	}
 }
 export class GenericTrackedObject<T extends object = any> {

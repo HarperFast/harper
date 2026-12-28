@@ -215,7 +215,8 @@ describe('REST serves stored records as data', () => {
 		await Records.put({ id: 'own', meta });
 		const send = serve({
 			Own: class extends Records {
-				get() {
+				get(target) {
+					if (target.id === 'own') assert.strictEqual(this.meta.constructor, 'text');
 					return this.meta;
 				}
 			},
@@ -749,6 +750,12 @@ describe('REST reads of tables with a source', () => {
 				static loadAsInstance = true;
 				static getReturnMutable = true;
 			},
+			Removed: class extends Base {
+				get() {
+					this.headers.delete('x-source');
+					return this;
+				}
+			},
 		});
 		for (const name of ['Returned', 'Mutable']) {
 			for (const read of ['filled', 'cached']) {
@@ -759,6 +766,9 @@ describe('REST reads of tables with a source', () => {
 				await committed(Base, name);
 			}
 		}
+		const removed = await request('GET', '/Removed/Returned');
+		assert.strictEqual(removed.status, 203);
+		assert.strictEqual(removed.headers.get('x-source') ?? null, null);
 	});
 
 	it('replays it for each class that gives one store a source of its own', async () => {

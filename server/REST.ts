@@ -83,7 +83,10 @@ function copyHeaders(headers) {
 	if (headers.constructor === Map) return new Map(headers);
 	if (headers[Symbol.iterator]) return mergeHeaders(new Headers(), headers);
 	// an instance hands out a plain object in a wrapper that hides its fields from enumeration
-	return new Headers(headers.toJSON?.() ?? headers);
+	const fields = typeof headers.toJSON === 'function' ? headers.toJSON() : headers;
+	const copy = new Headers();
+	for (const name in fields) if (fields[name] !== undefined) copy.set(name, fields[name]);
+	return copy;
 }
 
 /**
