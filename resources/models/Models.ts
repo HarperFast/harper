@@ -627,7 +627,7 @@ export class Models implements ModelsContract {
 		const id = this.#analyticsWriter.write(
 			buildRecord(backend, method, model, accounting, opts, usage, startedAt, true)
 		);
-		// Also emit aggregate analytics into hdb_raw_analytics so model usage rolls up
+		// Also record the call as an analytics metric so model usage rolls up
 		// into the same per-period analytics that license enforcement and admin
 		// dashboards consume — mirrors the `db-read` pattern in Table.ts. The detailed
 		// per-call row in hdb_model_calls (above) is for forensics; this is for billing.

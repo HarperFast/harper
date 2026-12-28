@@ -1,0 +1,8 @@
+{
+	"name": "harper-previous-minor-5-4",
+	"version": "1.0.0",
+	"private": true,
+	"dependencies": {
+		"harper": "5.4.6"
+	}
+}

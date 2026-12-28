@@ -61,6 +61,12 @@
 			"matchManagers": ["npm"],
 			"matchFileNames": ["unitTests/resources/fixtures/fulltext-upgrade/**"],
 			"enabled": false
+		},
+		{
+			"description": "The release gate's previous-minor install stays on the minor before package.json's; re-pin it by hand when that minor advances.",
+			"matchManagers": ["npm"],
+			"matchFileNames": ["integrationTests/upgrade/previous-minor/**"],
+			"enabled": false
 		}
 	]
 }

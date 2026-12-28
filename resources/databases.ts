@@ -84,6 +84,7 @@ import {
 	HAS_BLOBS,
 	type AuditRecord,
 } from './auditStore.ts';
+import { assertStoredOwnNodeId } from './nodeIdMapping.ts';
 import { handleLocalTimeForGets } from './RecordEncoder.ts';
 import {
 	databasePaths,
@@ -178,6 +179,7 @@ import {
 	releaseDatabaseDropPreparations,
 	trackDatabaseDropPreparationTask,
 } from './databaseDropPreparation.ts';
+import { analyticsReplicates } from './analytics/metadata.ts';
 
 function createOpenDBIObject(dupSort = false, isPrimary = false) {
 	return new OpenDBIObject(dupSort, isPrimary);
@@ -1686,7 +1688,7 @@ function loadDatabaseCatalogs(): Databases {
 		}
 	}
 	hydrateCatalogRelationships();
-	if (envGet(CONFIG_PARAMS.ANALYTICS_REPLICATE) === false) {
+	if (!analyticsReplicates()) {
 		if (!NON_REPLICATING_SYSTEM_TABLES.includes('hdb_analytics')) NON_REPLICATING_SYSTEM_TABLES.push('hdb_analytics');
 	} else {
 		// auditing must be enabled for replication
@@ -1970,6 +1972,17 @@ export function readMetaDb(
 	}
 }
 
+function openRocksRoot(path: string) {
+	const rootStore = openRocksDatabase(path, { disableWAL: false, enableStats: true });
+	try {
+		assertStoredOwnNodeId(rootStore);
+	} catch (error) {
+		rootStore.close();
+		throw error;
+	}
+	return rootStore;
+}
+
 function readRocksMetaDb(
 	path: string,
 	defaultTable?: string,
@@ -1990,7 +2003,7 @@ function readRocksMetaDb(
 		if (rootStore) {
 			initStores(path, rootStore, databaseName, { defaultTable, destination, storeName, openedStores });
 		} else {
-			rootStore = openRocksDatabase(path, { disableWAL: false, enableStats: true }) as any;
+			rootStore = openRocksRoot(path) as any;
 			rocksdbDatabaseEnvs.set(path, rootStore);
 			if (!destination) residencyRootsToValidate.add(databaseName);
 			initStores(path, rootStore, databaseName, { defaultTable, destination, storeName, openedStores });
@@ -2062,6 +2075,15 @@ function catalogPrimary({ primary, attributes }: CatalogTable): any {
 	return primary ?? attributes.find((attribute) => attribute.isPrimaryKey);
 }
 
+export function nonReplicatingCatalogTables(attributesDbi: any): string[] {
+	const names: string[] = [];
+	for (const [tableName, tableDef] of collectCatalogTables(attributesDbi)) {
+		if ((tableDef.tombstone ?? tableDef.primary)?.dropping) continue;
+		if (catalogPrimary(tableDef)?.replicate === false) names.push(tableName);
+	}
+	return names;
+}
+
 /**
  * Every column family `initStores` opens for this catalogue, by the same rules it opens them with:
  * a table mid-drop or without a primary-key row is never loaded, and only indexed attributes have a
@@ -2101,7 +2123,7 @@ interface InitStoresOptions {
 	openedStores?: StoreOwner;
 }
 
-function openCatalogStore(rootStore: RootDatabaseKind, openedStores?: StoreOwner) {
+export function openCatalogStore(rootStore: RootDatabaseKind, openedStores?: StoreOwner) {
 	let attributesDbi = rootStore.dbisDb;
 	if (!attributesDbi) {
 		const internalDbiInit = createOpenDBIObject(false);
@@ -3267,6 +3289,12 @@ export function resolveDatabasePath(databaseName: string): string {
 	return join(resolveDatabaseStorageRoot(databaseName), databaseName);
 }
 
+/** Whether a database has storage on disk, loaded on this thread or not (RocksDB directory or LMDB file). */
+export function databaseStorageExists(databaseName: string): boolean {
+	const databasePath = resolveDatabasePath(databaseName);
+	return existsSync(databasePath) || existsSync(databasePath + '.mdb');
+}
+
 /**
  * Get root store for a database
  * @param options
@@ -3355,10 +3383,7 @@ function openDatabaseRoot(
 				() => {
 					// re-read under the lock: the pre-check above may no longer hold
 					if (databaseDropMarkerPresent(path)) throwBlockedByDrop(databaseName);
-					return openRocksDatabase(path, {
-						disableWAL: false,
-						enableStats: true,
-					}) as any;
+					return openRocksRoot(path) as any;
 				},
 				(state) => {
 					throwBlockedByRestore(databaseName, state);

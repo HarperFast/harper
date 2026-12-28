@@ -135,6 +135,8 @@ suite('Clone Node - resume after mid-copy disconnect', (ctx) => {
 				HDB_LEADER_TOKEN: token,
 				ALLOW_SELF_SIGNED: true,
 				HARPER_NO_FLUSH_ON_EXIT: true,
+				// this suite interrupts the row copy, which a snapshot restore would replace
+				CLONE_SKIP_SNAPSHOT: 'true',
 				// throttle the copy so it is still running when we interrupt it
 				REPLICATION_COPYCHECKPOINTRECORDS: 25,
 				REPLICATION_RECEIVEEVENTHIGHWATERMARK: 5,

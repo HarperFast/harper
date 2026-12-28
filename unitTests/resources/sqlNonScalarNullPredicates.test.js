@@ -40,7 +40,8 @@ const TAGGED = ['emptyArray', 'one', 'other', 'two'];
 const IDS = { null: null, absent: undefined, one: 'a', two: ['a', 'b'] };
 
 const without = (ids, ...dropped) => ids.filter((id) => !dropped.includes(id));
-// [predicate, the rows it selects, rows legacy selects besides]: to legacy's NOT IN an array is never one of the values
+// [predicate, the rows it selects, rows legacy selects besides, rows only v2 selects]: to legacy's NOT IN an array is
+// never one of the values, and a quoted 'true' is the boolean; v2 reads an IN item as written, as its residual does
 const MIXED_CASES = [
 	[`val != 'x'`, without(NOT_NULL, 'text', 'oneTextArray'), []],
 	[`val <> 'x'`, without(NOT_NULL, 'text', 'oneTextArray'), []],
@@ -48,7 +49,7 @@ const MIXED_CASES = [
 	[`val NOT IN ('x', 'y')`, without(NOT_NULL, 'text', 'otherText', 'oneTextArray'), ['oneTextArray']],
 	[`val NOT IN ('x')`, without(NOT_NULL, 'text', 'oneTextArray'), ['oneTextArray']],
 	[`val != 'true'`, without(NOT_NULL, 'flag'), []],
-	[`val NOT IN ('true', 'x')`, without(NOT_NULL, 'flag', 'text', 'oneTextArray'), ['oneTextArray']],
+	[`val NOT IN ('true', 'x')`, without(NOT_NULL, 'text', 'oneTextArray'), ['oneTextArray'], ['flag']],
 	[`val != 5`, without(NOT_NULL, 'number'), []],
 ];
 const LIST_CASES = [
@@ -230,11 +231,14 @@ describe('SQL null and negation predicates on an indexed column that can hold ar
 						assert.deepStrictEqual(await selected(Table, `grp = 'g' AND val IS NOT NULL`, 'legacy'), column.notNull);
 					});
 
-					for (const [predicate, expected, legacyOnly] of column.cases) {
+					for (const [predicate, expected, legacyOnly, newOnly = []] of column.cases) {
 						it(`${predicate} selects every non-null row that differs`, async () => {
 							const where = `grp = 'g' AND ${predicate}`;
 							assert.deepStrictEqual(await selected(Table, where, engine), expected);
-							assert.deepStrictEqual(await selected(Table, where, 'legacy'), sorted([...expected, ...legacyOnly]));
+							assert.deepStrictEqual(
+								await selected(Table, where, 'legacy'),
+								sorted([...without(expected, ...newOnly), ...legacyOnly])
+							);
 						});
 
 						it(`val IS NULL OR ${predicate} adds the null rows`, async () => {

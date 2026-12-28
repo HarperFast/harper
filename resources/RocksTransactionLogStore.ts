@@ -3,13 +3,21 @@ import {
 	TransactionLogUntilUnreachedError,
 	RocksDatabase,
 	type TransactionEntry,
+	type TransactionLogIterator as LogQueryIterator,
 	type TransactionLogPosition,
 } from '@harperfast/rocksdb-js';
 import { isReservedForLocalAppend } from './originClosedFloor.ts';
 import { ExtendedIterable } from '@harperfast/extended-iterable';
 import { toBufferKey } from 'ordered-binary';
-import { exportIdMapping, getIdOfRemoteNode, getNodeNameForId } from './nodeIdMapping.ts';
-import { Decoder, readAuditEntry, ENTRY_DATAVIEW, type AuditRecord, createAuditEntry } from './auditStore.ts';
+import { exportIdMapping, getIdOfRemoteNode, getNodeNameForId, getThisNodeId } from './nodeIdMapping.ts';
+import {
+	Decoder,
+	readAuditEntry,
+	ENTRY_DATAVIEW,
+	type AuditRecord,
+	createAuditEntry,
+	recordCreatedLog,
+} from './auditStore.ts';
 import { HAS_STRUCTURE_UPDATE } from './RecordEncoder.ts';
 import {
 	createCorruptFrameReporter,
@@ -50,7 +58,7 @@ type TrackedIterator = IterableIterator<TransactionEntry> & {
 	peek(): IteratorResult<TransactionEntry>;
 	close(): void;
 	/** The log's own iterator, the only thing rocksdb-js accepts as another reader's `until`. */
-	source: IterableIterator<TransactionEntry>;
+	source: LogQueryIterator;
 };
 type NamedTransactionEntry = TransactionEntry & { logName?: string };
 export type ExactStartFailure = 'missing' | 'incomplete' | 'duplicate';
@@ -103,6 +111,7 @@ function positionPrecedes(a: TransactionLogPosition, b: TransactionLogPosition):
 export class RocksTransactionLogStore extends EventEmitter {
 	log: TransactionLog;
 	nodeLogs?: TransactionLog[]; // whatever the type of the read logger
+	listeningForLogs?: boolean;
 	logByName: Map<string, TransactionLog> = new Map();
 	updates = 0; // the number of updates to the list of logs that have occurred
 	rootStore: RocksDatabase;
@@ -139,9 +148,13 @@ export class RocksTransactionLogStore extends EventEmitter {
 		const log =
 			options.nodeId === undefined
 				? this.log
-				: options.nodeId === 0
-					? (this.logById(0) ?? this.log)
-					: this.logForOrigin(options.nodeId, options.viaNodeId !== undefined && options.viaNodeId !== options.nodeId);
+				: (this.logById(options.nodeId) ??
+					(options.nodeId === getThisNodeId(this)
+						? this.log
+						: this.logForOrigin(
+								options.nodeId,
+								options.viaNodeId !== undefined && options.viaNodeId !== options.nodeId
+							)));
 		// An unreserved writer could append below an advertised floor, which nothing can repair.
 		if (log === this.log && !isReservedForLocalAppend(options.transaction))
 			throw new Error(
@@ -227,7 +240,7 @@ export class RocksTransactionLogStore extends EventEmitter {
 	}
 
 	isLocalOrigin(nodeId: number | undefined, relayed = false): boolean {
-		if (nodeId === undefined || nodeId === 0) return true;
+		if (nodeId == null || nodeId === getThisNodeId(this)) return true;
 		if (this.logById(nodeId)) return false;
 		if (getNodeNameForId(this, nodeId, true) !== undefined) return false;
 		return !relayed;
@@ -277,7 +290,7 @@ export class RocksTransactionLogStore extends EventEmitter {
 				throw new Error('recordId must be provided');
 			}
 			// this is a request for a transaction log entry by a timestamp
-			const sharedLog = typeof nodeId === 'number' && nodeId !== 0 && !this.logById(nodeId);
+			const sharedLog = typeof nodeId === 'number' && !this.logById(nodeId) && nodeId !== getThisNodeId(this);
 			// decoding builds a new array on each read, so a composite id matches by its stored bytes
 			const recordBytes = typeof recordId === 'object' && recordId !== null ? toBufferKey(recordId) : undefined;
 			for (const entry of this.getRange({
@@ -311,10 +324,12 @@ export class RocksTransactionLogStore extends EventEmitter {
 		throw new Error('Not implemented');
 	}
 	addLogToMaps(logName: string, log: TransactionLog) {
-		// 'local' is always the local node's log, which maps to nodeId 0
-		const nodeId = (logName === 'local' ? 0 : getIdOfRemoteNode(logName, this)) as number;
+		// 'local' is always the local node's log, whatever id this database gives the node
+		const nodeId = (logName === 'local' ? getThisNodeId(this) : getIdOfRemoteNode(logName, this)) as number;
 		if (this.nodeLogs) {
-			this.nodeLogs![nodeId] ??= log;
+			// `local` owns this node's slot even when a log named for this host was listed first
+			if (logName === 'local') this.nodeLogs[nodeId] = log;
+			else this.nodeLogs[nodeId] ??= log;
 		}
 		this.updates++;
 		this.logByName.set(logName, log);
@@ -327,22 +342,36 @@ export class RocksTransactionLogStore extends EventEmitter {
 			return this.nodeLogs;
 		}
 		this.nodeLogs = [];
-		for (const logName of this.rootStore.listLogs()) {
-			const log = this.rootStore.useLog(logName);
-			this.addLogToMaps(logName, log);
+		try {
+			for (const logName of this.rootStore.listLogs()) {
+				const log = this.rootStore.useLog(logName);
+				this.addLogToMaps(logName, log);
+			}
+			if (!this.listeningForLogs) {
+				this.rootStore.on('new-transaction-log', (logName) => {
+					if (!this.nodeLogs || this.logByName.has(logName)) return; // already added, or the next call lists it
+					try {
+						this.addLogToMaps(logName, this.rootStore.useLog(logName));
+					} catch (error) {
+						this.nodeLogs = undefined;
+						this.updates++;
+						harperLogger.error?.(`Could not map transaction log ${logName}`, error);
+					}
+				});
+				this.listeningForLogs = true;
+			}
+		} catch (error) {
+			// a partial list, or one nothing keeps current, would be served as complete from here on
+			this.nodeLogs = undefined;
+			throw error;
 		}
-		this.rootStore.on('new-transaction-log', (logName) => {
-			if (this.logByName.has(logName)) return; // already added
-			// Add this to our logs
-			const log = this.rootStore.useLog(logName);
-			this.addLogToMaps(logName, log);
-		});
 		return this.nodeLogs;
 	}
 
 	ensureLogExists(logName: string) {
 		if (this.logByName.has(logName)) return;
 		const log = this.rootStore.useLog(logName);
+		recordCreatedLog(this, logName, log);
 		return this.addLogToMaps(logName, log);
 	}
 
@@ -368,6 +397,8 @@ export class RocksTransactionLogStore extends EventEmitter {
 		 * it returned last on its `lastReturned`, so the entries keep one layout; read each turn, so it can change.
 		 */
 		includeLogName?: boolean | 'range';
+		/** Include where each entry ends in its log, as `logPosition`; with one `log` only. */
+		includeLogPosition?: boolean;
 		/** Validate and consume one complete exact-start transaction per entry in `startByLog`. */
 		resumeAfterExactStart?: boolean;
 		/**
@@ -393,6 +424,7 @@ export class RocksTransactionLogStore extends EventEmitter {
 		let aggregateIterator: TransactionLogIterator;
 		let singleLogIterator: TrackedIterator;
 		const attributeCorruption = options.trackCorruptTransactions === true;
+		const includeLogPosition = options.includeLogPosition === true;
 		const peekAhead = options.peekAhead === true;
 		const bounded = options.until !== undefined;
 		const corruptFrameStop: CorruptFrameStop = { breaks: 0, truncatedVersions: new Set(), midLogBreak: false };
@@ -484,7 +516,11 @@ export class RocksTransactionLogStore extends EventEmitter {
 			log = this.logByName.get(options.log);
 			if (!log) {
 				this.loadLogs();
-				log = this.logByName.get(options.log) ?? this.rootStore.useLog(options.log);
+				log = this.logByName.get(options.log);
+				if (!log) {
+					log = this.rootStore.useLog(options.log);
+					recordCreatedLog(this, options.log, log);
+				}
 			}
 		}
 		if (log) {
@@ -823,6 +859,8 @@ export class RocksTransactionLogStore extends EventEmitter {
 				}
 				const auditRecord = readAuditEntry(data, position, undefined);
 				if (options.includeLogName === true) auditRecord.logName = logName;
+				// mapped per pull, so the iterator's position is still the end of this entry
+				if (includeLogPosition) auditRecord.logPosition = singleLogIterator?.source.position;
 				auditRecord.txnLogKey = timestamp;
 				auditRecord.endTxn = endTxn;
 				auditRecord.previousResidencyId = previousResidencyId;

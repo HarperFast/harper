@@ -21,7 +21,10 @@ export async function sendOperation(node, operation, options) {
 export async function postOperation(node, operation, options) {
 	const response = await fetch(node.operationsAPIURL, {
 		method: 'POST',
-		headers: { 'Content-Type': 'application/json' },
+		headers: {
+			'Content-Type': 'application/json',
+			...(node.operationsAuthorization && { Authorization: node.operationsAuthorization }),
+		},
 		body: JSON.stringify(operation),
 		signal: options?.signal,
 	});
@@ -261,6 +264,16 @@ export function workerFaultInjectorThreads(threads) {
 }
 
 /**
+ * `threads` config that preloads workerStallInjector.mjs on every worker thread so a test can block (and
+ * later release) a chosen worker's event loop. Armed by HARPER_TEST_WORKER_STALL=1; see that module.
+ *
+ * @param {Object} [threads] - other `threads` config to keep
+ */
+export function workerStallInjectorThreads(threads) {
+	return { ...threads, preload: [...(threads?.preload ?? []), join(import.meta.dirname, 'workerStallInjector.mjs')] };
+}
+
+/**
  * Wait until a node's main process is no longer `previousPid` — for a caller that issues `restart`
  * itself because it must act inside the shutdown window (`restartNode` otherwise).
  *
@@ -330,6 +343,30 @@ export async function stopNodeProcess(node, { timeoutMs = 15000 } = {}) {
 	} catch {
 		/* raced with its own exit */
 	}
+}
+
+/**
+ * Poll `cluster_status` until the node answers, tolerating the connection errors of a
+ * node that is mid-restart.
+ *
+ * @param {Object} node
+ * @param {Object} [opts]
+ * @param {number} [opts.retries=60]
+ * @param {number} [opts.intervalMs=2000]
+ * @returns {Promise<Object>} the first successful cluster_status response
+ */
+export async function pollHealth(node, { retries = 60, intervalMs = 2000 } = {}) {
+	let lastError;
+	for (let i = 0; i < retries; i++) {
+		try {
+			const status = await sendOperation(node, { operation: 'cluster_status' });
+			if (status) return status;
+		} catch (error) {
+			lastError = error; // transient during restart; kept so a persistent fault isn't swallowed
+		}
+		await delay(intervalMs);
+	}
+	throw new Error(`node ${node.hostname} did not come healthy in time`, { cause: lastError });
 }
 
 /**

@@ -39,6 +39,7 @@ interface AttributeInfo {
 	 * search.ts rejects null-valued searches on an index without indexNulls,
 	 * and the primary key never indexes nulls. */
 	indexNulls: boolean;
+	elementType?: string;
 }
 
 export interface BoundTable {
@@ -171,7 +172,13 @@ function bindTableRef(ref: TableRefNode, databases: Record<string, Record<string
 	}
 	const r = resource as {
 		primaryKey?: string;
-		attributes?: { name: string; type?: string; indexed?: boolean; indexNulls?: boolean }[];
+		attributes?: {
+			name: string;
+			type?: string;
+			elements?: { type?: string };
+			indexed?: boolean;
+			indexNulls?: boolean;
+		}[];
 		indices?: Record<string, { indexNulls?: boolean } | unknown>;
 	};
 	const primaryKey = r.primaryKey;
@@ -186,6 +193,7 @@ function bindTableRef(ref: TableRefNode, databases: Record<string, Record<string
 		indexNulls:
 			a.name !== primaryKey &&
 			(!!a.indexNulls || !!(indices[a.name] as { indexNulls?: boolean } | undefined)?.indexNulls),
+		elementType: a.elements?.type,
 	}));
 
 	return {

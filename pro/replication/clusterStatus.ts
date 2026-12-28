@@ -19,11 +19,13 @@ import {
 	LAST_BLOB_FAILURE_TIME_POSITION,
 	readConnectionTruth,
 	readFireCounters,
+	type ConnectionTruth,
 } from './replicationConnection.ts';
 import { readStuckCopy } from './copyStall.ts';
 import { PATH_NAMES } from './privatePaths.ts';
 import { CONNECTION_PATH_POSITION } from './sharedStatusSlots.ts';
 import '../../server/serverHelpers/serverUtilities.ts';
+import { redactUrlCredentials } from '../../utility/urlCredentials.ts';
 
 // Keyed by request id: the main thread's answer takes a bounded fan-out, so two cluster_status calls on
 // one worker can overlap, and a single resolver slot would leave the first caller pending forever.
@@ -59,6 +61,8 @@ export async function clusterStatus() {
 		const remoteNodeName = connection.name;
 		for (let socket of connection.database_sockets) {
 			const databaseName = socket.database;
+			const lastClose = socket.lastClose;
+			delete socket.lastClose;
 			let auditStore;
 			for (let table of Object.values(databases[databaseName] || {})) {
 				auditStore = table.auditStore;
@@ -66,6 +70,8 @@ export async function clusterStatus() {
 			}
 			if (!auditStore) {
 				if (!socket.connected) socket.peerCapabilities = undefined;
+				const lastConnectionError = describeLastConnectionError(NO_TRUTH, lastClose);
+				if (lastConnectionError) socket.lastConnectionError = lastConnectionError;
 				continue;
 			}
 			applySharedStatus(socket, getReplicationSharedStatus(auditStore, databaseName, remoteNodeName));
@@ -85,9 +91,8 @@ export async function clusterStatus() {
 				// watchdog-demotion soak (#431) — can see how fresh the truth behind `connected` is, and
 				// distinguish "connected, actively alive" from "connected, liveness nearing the stale window".
 				socket.lastLiveness = asDate(truth.lastLiveness);
-				if (truth.errorCode != null) {
-					socket.lastConnectionError = { code: truth.errorCode, time: asDate(truth.errorTime) };
-				}
+				const lastConnectionError = describeLastConnectionError(truth, lastClose);
+				if (lastConnectionError) socket.lastConnectionError = lastConnectionError;
 			}
 		}
 	}
@@ -108,6 +113,30 @@ export async function clusterStatus() {
 
 	response.sharding = residencyStatus();
 	return response;
+}
+// a database with no local tables yet has no shared status to read
+const NO_TRUTH: ConnectionTruth = { connected: false, state: 0, lastLiveness: 0 };
+// the mirror can lag the shared-memory truth, so a reason explains only the close whose code it matches; a link that
+// never opened has no shared status to stamp, and then the mirror is the only record
+export function describeLastConnectionError(
+	truth: ConnectionTruth,
+	lastClose?: { code: number; reason?: string; at?: number }
+): { code: number; time?: string; reason?: string } | undefined {
+	if (truth.errorCode == null) {
+		if (!lastClose) return;
+		const error: { code: number; time?: string; reason?: string } = {
+			code: lastClose.code,
+			time: asDate(lastClose.at),
+		};
+		if (lastClose.reason) error.reason = redactUrlCredentials(lastClose.reason);
+		return error;
+	}
+	const error: { code: number; time?: string; reason?: string } = {
+		code: truth.errorCode,
+		time: asDate(truth.errorTime),
+	};
+	if (lastClose?.reason && lastClose.code === truth.errorCode) error.reason = redactUrlCredentials(lastClose.reason);
+	return error;
 }
 export function applySharedStatus(socket, replicationSharedStatus: Float64Array) {
 	socket.lastCommitConfirmed = asDate(replicationSharedStatus[CONFIRMATION_STATUS_POSITION]);

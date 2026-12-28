@@ -13,14 +13,16 @@
  * Operations (all JSON bodies):
  * - add_waf_rule    { rule }         — validates and inserts a new rule
  * - alter_waf_rule  { id, ...patch } — merges the patch into an existing rule and re-validates
+ *   (both refuse a result the engine would compile out, except an alter that only disables it: see deferralReasons)
  * - drop_waf_rule   { id }
- * - list_waf_rules  {}
+ * - list_waf_rules  {}               — a stored rule the engine compiles out carries `deferred`
  * - set_waf_mode    { mode?, scoreThreshold? } — upserts the replicated control row (wave 2,
  *                    decision b); unspecified fields are preserved from the existing row
  */
 
 import { ClientError } from '../../utility/errors/hdbError.ts';
 import { type WafRule, validateRule } from './rules.ts';
+import { deferralReasons } from './matcher.ts';
 
 /**
  * Sentinel id of the replicated WAF control row (wave 2). It carries the global mode and is NOT a
@@ -62,10 +64,14 @@ function requireSuperUser(request: any) {
 	}
 }
 
-function validateOrThrow(rule: WafRule) {
+function validateOrThrow(rule: WafRule, alreadyDeferred: string[] = []) {
 	const problems = validateRule(rule);
 	if (problems.length > 0) {
 		throw new ClientError(`Invalid WAF rule: ${problems.join('; ')}`);
+	}
+	const deferred = deferralReasons(rule).filter((reason) => !alreadyDeferred.includes(reason));
+	if (deferred.length > 0) {
+		throw new ClientError(`WAF rule ${rule.id} would not be enforced: ${deferred.join('; ')}`);
 	}
 }
 
@@ -108,15 +114,18 @@ export function makeWafRuleOperations(table: WafRuleStore) {
 			// OWN enumerable keys — would drop every field. Copy explicitly through the getters via the
 			// PATCHABLE_FIELDS allowlist (also excludes the request metadata hdb_user/transport attaches),
 			// then overlay the patch. id stays immutable.
-			const updated: WafRule = { id: existing.id } as WafRule;
+			const stored: WafRule = { id: existing.id } as WafRule;
 			for (const field of PATCHABLE_FIELDS) {
 				const value = (existing as any)[field];
-				if (value !== undefined) (updated as any)[field] = value;
+				if (value !== undefined) (stored as any)[field] = value;
 			}
+			const updated: WafRule = { ...stored };
 			for (const field of PATCHABLE_FIELDS) {
 				if (field in request) (updated as any)[field] = request[field];
 			}
-			validateOrThrow(updated);
+			const patched = PATCHABLE_FIELDS.filter((field) => field in request);
+			const disableOnly = patched.length === 1 && patched[0] === 'enabled' && request.enabled === false;
+			validateOrThrow(updated, disableOnly ? deferralReasons(stored) : []);
 			await table.put(String(id), updated, { user: request.hdb_user }); // explicit audit user (harper#1592)
 			return { message: `Updated WAF rule ${id}` };
 		},
@@ -136,10 +145,19 @@ export function makeWafRuleOperations(table: WafRuleStore) {
 
 		async listWafRules(request: any) {
 			requireSuperUser(request);
-			const rules: WafRule[] = [];
+			const rules: (WafRule & { deferred?: string[] })[] = [];
 			for (const { value } of table.primaryStore.getRange({})) {
 				// the control row is not a rule — filter it out of the listing (wave 2)
-				if (value && value.id !== WAF_CONTROL_ID) rules.push(value);
+				if (!value || value.id === WAF_CONTROL_ID) continue;
+				// rule fields are getters on a stored record, not own keys
+				const listed: WafRule & { deferred?: string[] } = Object.assign({}, value, { id: value.id });
+				for (const field of PATCHABLE_FIELDS) {
+					if (value[field] !== undefined) (listed as any)[field] = value[field];
+				}
+				delete listed.deferred;
+				const deferred = deferralReasons(listed);
+				if (deferred.length > 0) listed.deferred = deferred;
+				rules.push(listed);
 			}
 			return rules;
 		},

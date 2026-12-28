@@ -2,6 +2,8 @@
 
 const { ensureSystemTables } = require('../../testUtils');
 const assert = require('node:assert');
+const { get: envGet, setProperty } = require('#src/utility/environment/environmentManager');
+const { CONFIG_PARAMS } = require('#src/utility/hdbTerms');
 const { databases } = require('#src/resources/databases');
 const { server } = require('#src/server/Server');
 const { stableNodeId } = require('#src/resources/analytics/hostnames');
@@ -25,10 +27,15 @@ async function collect(result) {
 describe('get_analytics bucket_ms over stored rows', function () {
 	let localNode;
 	const otherNode = 12345;
+	const savedHistory = envGet(CONFIG_PARAMS.ANALYTICS_HISTORY);
+
+	after(() => setProperty(CONFIG_PARAMS.ANALYTICS_HISTORY, savedHistory));
 
 	before(async function () {
 		this.timeout(60000);
 		await ensureSystemTables();
+		// table rows only, in the table's own scan order
+		setProperty(CONFIG_PARAMS.ANALYTICS_HISTORY, false);
 		server.hostname ||= 'bucketed-read-test';
 		localNode = stableNodeId(server.hostname);
 		const analyticsTable = databases.system.hdb_analytics;

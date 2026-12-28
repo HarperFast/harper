@@ -191,8 +191,8 @@ describe('Table.get by a primitive id', function () {
 				const [, fast, general] = reads;
 				assert.strictEqual(fast.count, 20);
 				assert.deepStrictEqual(
-					{ count: fast.count, mean: fast.mean, distribution: fast.distribution, method: fast.method },
-					{ count: general.count, mean: general.mean, distribution: general.distribution, method: general.method }
+					{ count: fast.count, mean: fast.mean, histogram: fast.histogram, method: fast.method },
+					{ count: general.count, mean: general.mean, histogram: general.histogram, method: general.method }
 				);
 				setAnalyticsEnabled(false);
 				await inTransaction(() => Records.get('a'));

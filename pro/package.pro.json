@@ -34,6 +34,10 @@
 		"nats-server": "2.10.11"
 	},
 	"homepage": "https://www.harper.fast/",
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/HarperFast/harper.git"
+	},
 	"bugs": "support@harperdb.io",
 	"author": {
 		"name": "HarperDB",

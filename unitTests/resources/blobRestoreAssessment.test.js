@@ -9,6 +9,7 @@ const { table } = require('#src/resources/databases');
 const { setMainIsWorker } = require('#src/server/threads/manageThreads');
 const {
 	assessBlobReferences,
+	BULK_SCAN_READAHEAD_BYTES,
 	classifyRestoredBlobFile,
 	createCaptureMarker,
 	databasePaths,
@@ -189,6 +190,25 @@ describe('restored blob assessment', function () {
 				failures: [],
 				highestFileId: Math.max(...paths.map(fileIdOf)),
 			});
+		});
+
+		it('reads each primary store with a bulk read-ahead', async function () {
+			const { name, Table } = newTable();
+			await Table.put({ id: 1 });
+			const store = Table.primaryStore;
+			const seen = [];
+			const getRange = store.getRange;
+			store.getRange = function (options) {
+				seen.push(options?.readaheadSize);
+				return getRange.call(this, options);
+			};
+			try {
+				const assessment = await assessBlobReferences({ [name]: Table });
+				assert.deepStrictEqual(assessment.recordsScanned, { [name]: 1 });
+			} finally {
+				store.getRange = getRange;
+			}
+			assert.deepStrictEqual(seen, [BULK_SCAN_READAHEAD_BYTES]);
 		});
 
 		it('reports unverified when a reference resolves to a capture marker', async function () {

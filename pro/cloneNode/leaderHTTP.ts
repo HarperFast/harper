@@ -5,9 +5,23 @@ import { decode as cborDecode } from 'cbor-x';
 
 export type LeaderHTTPTarget = {
 	url: string;
-	authorization: string;
+	authorization?: string;
+	cookie?: string;
 	rejectUnauthorized: boolean;
 };
+
+/**
+ * The leader refused this clone's credential or session: retrying or copying instead cannot succeed. A 403 is a
+ * refusal on permission, which a copy may still clear, so it is not one.
+ */
+export class LeaderAuthenticationError extends Error {
+	name = 'LeaderAuthenticationError';
+}
+
+export function isLeaderAuthFailure(error: unknown): boolean {
+	const statusCode = (error as { statusCode?: unknown } | undefined)?.statusCode;
+	return statusCode === 401;
+}
 
 /**
  * Socket inactivity, not total duration. A leader that predates streamed `package_component` sends
@@ -32,7 +46,12 @@ export function postToLeader(
 		headers: {
 			'Content-Type': 'application/json',
 			'Accept': 'application/cbor',
-			'Authorization': target.authorization,
+			// an expired bearer sent beside a live session would still be rejected
+			...(target.cookie
+				? { Cookie: target.cookie }
+				: target.authorization
+					? { Authorization: target.authorization }
+					: undefined),
 			'Content-Length': Buffer.byteLength(body),
 		},
 		signal,
@@ -72,7 +91,10 @@ export async function readLeaderResponse(response: IncomingMessage): Promise<any
 				(contentType.includes('cbor') ? cborDecode(responseBody) : JSON.parse(reason as string))?.error ?? reason;
 		} catch {}
 		reason = String(reason).replace(/\s+/g, ' ').trim().slice(0, 500);
-		throw new Error(`Leader request failed: ${statusCode} ${response.statusMessage}${reason ? `: ${reason}` : ''}`);
+		throw Object.assign(
+			new Error(`Leader request failed: ${statusCode} ${response.statusMessage}${reason ? `: ${reason}` : ''}`),
+			{ statusCode }
+		);
 	}
 
 	if (contentType.includes('application/cbor')) {
@@ -89,4 +111,25 @@ export async function readPackageResponse(response: IncomingMessage): Promise<st
 	const statusCode = response.statusCode ?? 0;
 	if (statusCode >= 200 && statusCode < 300 && /\bgzip\b/.test(response.headers['content-type'] ?? '')) return response;
 	return (await readLeaderResponse(response)).payload;
+}
+
+/**
+ * The leader URL with a ws(s) scheme and the given port, changing only the host's port: a userinfo or IPv6 host
+ * holding `:digits` is left as written. A URL without a port keeps none.
+ */
+export function withReplicationPort(url: string, port: number | string): string {
+	const scheme = url.replace(/^http:\/\//i, 'ws://').replace(/^https:\/\//i, 'wss://');
+	const authorityStart = scheme.indexOf('://') + 3;
+	if (authorityStart < 3) return scheme;
+	const rest = scheme.slice(authorityStart);
+	const authorityEnd = rest.search(/[/\\?#]/);
+	const authority = authorityEnd < 0 ? rest : rest.slice(0, authorityEnd);
+	const hostStart = authority.lastIndexOf('@') + 1;
+	const hostPort = authority.slice(hostStart).replace(/:(\d+)$/, `:${port}`);
+	return (
+		scheme.slice(0, authorityStart) +
+		authority.slice(0, hostStart) +
+		hostPort +
+		(authorityEnd < 0 ? '' : rest.slice(authorityEnd))
+	);
 }

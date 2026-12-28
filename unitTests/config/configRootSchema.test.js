@@ -4,7 +4,7 @@ const assert = require('node:assert');
 const { readFileSync } = require('node:fs');
 const { join } = require('node:path');
 const YAML = require('yaml');
-const { CONFIG_PARAM_MAP, STUDIO_CONFIG_PARAMS } = require('#src/utility/hdbTerms');
+const { CONFIG_PARAM_MAP, ROLLBACK_VERSION_CONFIG_KEY, STUDIO_CONFIG_PARAMS } = require('#src/utility/hdbTerms');
 const { getCachedCertificateVerificationConfig } = require('#src/security/certificateVerification/verificationConfig');
 const { configValidator } = require('#src/validation/configValidator');
 const { convertToMS } = require('#src/utility/common_utils');
@@ -15,7 +15,12 @@ const defaults = YAML.parse(readFileSync(join(__dirname, '../../static/defaultCo
 // Harper reads these straight from the YAML, but no config parameter names them (harper#4502).
 const UNREGISTERED_SETTINGS = new Set(['logging.path', 'logging.external.root', 'logging.external.stdStreams']);
 
-const WRITABLE_PARAMS = new Set([...Object.keys(CONFIG_PARAM_MAP), ...Object.values(STUDIO_CONFIG_PARAMS)]);
+// rollbackVersion is written by set_configuration under its exact name and is deliberately no config parameter.
+const WRITABLE_PARAMS = new Set([
+	...Object.keys(CONFIG_PARAM_MAP),
+	...Object.values(STUDIO_CONFIG_PARAMS),
+	ROLLBACK_VERSION_CONFIG_KEY.toLowerCase(),
+]);
 
 function resolveRef(node) {
 	return node.$ref ? schema.definitions[node.$ref.slice('#/definitions/'.length)] : node;

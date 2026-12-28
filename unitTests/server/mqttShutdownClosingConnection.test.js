@@ -10,7 +10,12 @@ const { setupTestDBPath } = require('../testUtils');
 const { table } = require('#src/resources/databases');
 const Resources = require('#src/resources/Resources');
 const { setMainIsWorker } = require('#src/server/threads/manageThreads');
-const { addAnalyticsListener, checkAnalyticsEnabled, setAnalyticsEnabled } = require('#src/resources/analytics/write');
+const {
+	addAnalyticsListener,
+	checkAnalyticsEnabled,
+	recordAction,
+	setAnalyticsEnabled,
+} = require('#src/resources/analytics/write');
 const { waitFor } = require('../waitFor');
 const { setTimeout: delay } = require('node:timers/promises');
 require('#src/server/serverHelpers/serverUtilities');
@@ -127,9 +132,12 @@ describe('MQTT shutdown with a connection that is already closing', function () 
 		);
 		await waitFor(() => packetsSentTo(newer).some((packet) => packet.cmd === 'suback'));
 
-		// what earlier connections on this thread ended with has been reported by then
-		const reported = reports.length;
-		await waitFor(() => reports.length > reported + 1, 10_000);
+		// What earlier connections on this thread ended with has been reported by then. A thread reports only while it
+		// has something recorded, so each of the two reports is asked for by name.
+		for (const marker of ['report-1', 'report-2']) {
+			recordAction(1, 'mqtt-shutdown-test', marker);
+			await waitFor(() => reports.some((metrics) => metrics.some((entry) => entry.path === marker)), 10_000);
+		}
 		const takeovers = disconnectsCounted('takeover');
 		const shutdowns = disconnectsCounted('shutdown');
 		await disconnectClientsForShutdown(Date.now() + 5000);

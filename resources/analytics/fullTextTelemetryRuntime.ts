@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { onStartup } from '../../utility/lifecycle.ts';
 import { loggerWithTag } from '../../utility/logging/logger.ts';
 import { watchFullTextTelemetryConfiguration } from '../../config/fullTextTelemetryConfiguration.ts';
-import { addAnalyticsListener, requestAnalyticsFlush, checkAnalyticsEnabled } from './write.ts';
+import { addAnalyticsListener, requestAnalyticsFlush, checkAnalyticsEnabled, clearFullTextMetrics } from './write.ts';
 import {
 	FullTextTelemetryCollector,
 	resolveFullTextTelemetryPolicy,
@@ -36,6 +36,7 @@ export const fullTextTelemetryCollector = new FullTextTelemetryCollector({
 
 export function setFullTextAnalyticsEnabled(enabled: boolean): void {
 	const next = operatorPolicy.enabled && enabled;
+	if (persistenceActive && !next) clearFullTextMetrics();
 	persistenceActive = next;
 	fullTextTelemetryCollector.setOperatorPolicy({ ...operatorPolicy, enabled: next });
 }

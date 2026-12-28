@@ -197,4 +197,24 @@ describe('test alaSQLExtension module', () => {
 			assert.deepStrictEqual(result, expected);
 		});
 	});
+
+	describe('test statistics aggregates', () => {
+		// stage 3 is the final pass: the aggregate is computed over the collected values
+		const run = (name, values) => alasql_extension[name](null, values, 3);
+
+		it('computes mad, mean, mode, prod and median', () => {
+			assert.strictEqual(run('mad', [0, 3, 6, 9, 12]), 3);
+			assert.strictEqual(run('mean', [2, 4, 4, 7]), 4.25);
+			assert.deepStrictEqual(run('mode', [1, 2, 2, 3, 3, 3]), [3]);
+			assert.strictEqual(run('prod', [2, 4, 4, 7]), 224);
+			assert.strictEqual(run('median', [2, 4, 4, 7]), 4);
+		});
+
+		it('returns null when no values were collected', () => {
+			for (const name of ['mad', 'mean', 'mode', 'prod', 'median']) {
+				assert.strictEqual(run(name, []), null);
+				assert.strictEqual(run(name, null), null);
+			}
+		});
+	});
 });

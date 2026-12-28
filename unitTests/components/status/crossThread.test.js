@@ -163,7 +163,9 @@ describe('CrossThread Module', function () {
 				assert.deepEqual(aggregated.lastChecked.workers, {});
 
 				sendItcEventStub.rejects(new Error('ITC failure'));
-				const fallback = await collector.collect(registry);
+				const report = await collector.collectReport(registry);
+				assert.equal(report.complete, false);
+				const fallback = report.statuses;
 				assert.equal(fallback.size, 1);
 				assert.equal(fallback.has('zeroWorkerComp@worker-0'), false);
 				assert.ok(fallback.has('zeroWorkerComp@main'));
@@ -191,9 +193,10 @@ describe('CrossThread Module', function () {
 			// Never send responses
 			onMessageByTypeStub.callsFake(() => {});
 
-			const collected = await shortTimeoutCollector.collect(registry);
+			const { statuses: collected, complete } = await shortTimeoutCollector.collectReport(registry);
 
 			// Should only have local status due to timeout
+			assert.equal(complete, false);
 			assert.equal(collected.size, 1);
 			assert.ok(collected.has('timeoutComp@main'));
 
@@ -219,9 +222,9 @@ describe('CrossThread Module', function () {
 			});
 
 			let settled = false;
-			const collectPromise = earlyCollector.collect(registry).then((collected) => {
+			const collectPromise = earlyCollector.collectReport(registry).then((report) => {
 				settled = true;
-				return collected;
+				return report;
 			});
 
 			handler({
@@ -255,10 +258,11 @@ describe('CrossThread Module', function () {
 				})
 			);
 
-			const collected = await collectPromise;
+			const { statuses: collected, complete } = await collectPromise;
 			assert.equal(sentinelFired, false, 'collect() should resolve before the setImmediate sentinel');
 			await sentinel;
 
+			assert.equal(complete, true);
 			assert.equal(collected.size, 3); // local + 2 workers
 			earlyCollector.cleanup();
 		});

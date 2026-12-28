@@ -855,6 +855,13 @@ function isReadMethod(method) {
 	return method === 'GET' || method === 'HEAD' || method === 'OPTIONS';
 }
 
+function markOperationsRequest(request: any) {
+	request.isOperationsServer = true;
+	// A credential refusal can precede Fastify. Metrics formats only apply to successful scrapes.
+	if ((request.method === 'GET' || request.method === 'HEAD') && request.pathname === '/metrics')
+		request.requestedContentType = 'application/json';
+}
+
 function readRejectionHeaders(isOperationsServer: boolean) {
 	const prefix = isOperationsServer ? 'operationsApi_network' : 'http';
 	const cors = env.get(prefix + '_cors');
@@ -998,7 +1005,7 @@ function getHTTPServer(port: number, secure: boolean, options: ServerOptions) {
 			let requestId = 0;
 			try {
 				const request = new Request(nodeRequest, nodeResponse);
-				if (isOperationsServer) request.isOperationsServer = true;
+				if (isOperationsServer) markOperationsRequest(request);
 				if (httpOptions.logging?.id) request.requestId = requestId = getRequestId();
 				// assign a more WHATWG compliant headers object, this is our real standard interface
 				let response = isolatedApplicationUnavailable(request, isOperationsServer) ?? (await httpChain[port](request));
@@ -1342,7 +1349,7 @@ export function makeUwsHandler(
 		const startTime = performance.now();
 		const receivedAt = request.receivedAt;
 		let requestId = 0;
-		if (isOperationsServer) request.isOperationsServer = true;
+		if (isOperationsServer) markOperationsRequest(request);
 		if (httpOptions.logging?.id) request.requestId = requestId = getRequestId();
 		let response = isolatedApplicationUnavailable(request, isOperationsServer) ?? (await httpChain[port](request));
 		if (!response) response = unhandled(request);
@@ -1378,14 +1385,7 @@ export function makeUwsHandler(
 				if (universalHeaders.length > 0) applyUniversalHeaders(respHeaders);
 				logHttpRequest(request, injectResult.statusCode, requestId, performance.now() - startTime);
 				const responseStream = injectResult.stream();
-				// Event-stream (SSE) responses must reach the client incrementally — stream the body and,
-				// on client disconnect, destroy the inject response so the Fastify reply's teardown runs
-				// (matches the Bun path). Finite responses buffer so Content-Length stays set.
-				if (String(injectResult.headers['content-type'] ?? '').includes('text/event-stream')) {
-					const injectResponse = injectResult.raw?.res;
-					if (injectResponse && typeof injectResponse.destroy === 'function') {
-						responseStream.once('close', () => injectResponse.destroy());
-					}
+				if (streamInjectedResponse(injectResult, responseStream, request)) {
 					return { status: injectResult.statusCode, headers: respHeaders, body: responseStream };
 				}
 				const chunks: Buffer[] = [];
@@ -1650,7 +1650,7 @@ function getBunHTTPServer(port: number, secure: boolean, options: ServerOptions)
 			let requestId = 0;
 			try {
 				const request = new BunRequest(webRequest, bunServer, secure) as any;
-				if (isOperationsServer) request.isOperationsServer = true;
+				if (isOperationsServer) markOperationsRequest(request);
 				if (httpOptions.logging?.id) request.requestId = requestId = getRequestId();
 				let response = isolatedApplicationUnavailable(request, isOperationsServer) ?? (await httpChain[port](request));
 				if (!response) {
@@ -1934,6 +1934,23 @@ function injectToFastify(
 	});
 }
 
+// A cancelled injected stream must close the synthetic reply too. Otherwise Fastify keeps
+// pulling the scrape or leaves the event-stream subscription alive after its client has gone.
+function streamInjectedResponse(result: any, stream: Readable, request: { signal?: AbortSignal }) {
+	const type = String(result.headers['content-type'] ?? '');
+	const metrics = type.startsWith('application/openmetrics-text;') || type.startsWith('text/plain; version=0.0.4');
+	if (!metrics && !type.includes('text/event-stream')) return false;
+	const signal = metrics ? request.signal : undefined;
+	const cancel = () => stream.destroy();
+	stream.once('close', () => {
+		signal?.removeEventListener('abort', cancel);
+		result.raw?.res?.destroy?.();
+	});
+	if (signal?.aborted) cancel();
+	else signal?.addEventListener('abort', cancel, { once: true });
+	return true;
+}
+
 export async function bunDelegateToNodeServer(
 	nodeServer: any,
 	webRequest: globalThis.Request,
@@ -1975,22 +1992,7 @@ export async function bunDelegateToNodeServer(
 			mergeChainHeadersIntoFallback(chainHeaders, webHeaders);
 			if (universalHeaders.length > 0) applyUniversalHeaders(webHeaders);
 			const responseStream = injectResult.stream();
-			// Event-stream responses (MCP SSE) must reach the client incrementally — return
-			// the body as a stream. Everything else keeps the prior buffered behavior:
-			// drain to a single payload so Content-Length stays set and callers see no change.
-			const contentType = String(injectResult.headers['content-type'] ?? '');
-			if (contentType.includes('text/event-stream')) {
-				// Propagate client disconnect back to the hijacked Fastify reply. When Bun
-				// cancels the response body it destroys this stream; destroying the inject
-				// response (the same object the SSE adapter listens on for 'close') runs the
-				// adapter's teardown, which unsubscribes the session's queue 'data' listener
-				// and drops the registry entry. Without this the inject bridge would never
-				// signal disconnect and the session would leak — its attached data listener
-				// keeps the registry's idle-prune backstop from ever reclaiming it.
-				const injectResponse = injectResult.raw?.res;
-				if (injectResponse && typeof injectResponse.destroy === 'function') {
-					responseStream.once('close', () => injectResponse.destroy());
-				}
+			if (streamInjectedResponse(injectResult, responseStream, webRequest)) {
 				return new Response(Readable.toWeb(responseStream) as unknown as BodyInit, {
 					status: injectResult.statusCode,
 					headers: webHeaders,

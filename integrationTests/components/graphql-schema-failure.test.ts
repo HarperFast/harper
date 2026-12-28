@@ -115,6 +115,7 @@ suite('a broken graphqlSchema does not gate the whole instance', (ctx: ContextWi
 
 	test('both broken components are reported failed while the valid one is loaded', async () => {
 		const status = await sendOperation(ctx.harper, { operation: 'get_status' });
+		strictEqual(status.componentStatusComplete, true, 'every thread must answer the collection');
 		ok(!('components' in status));
 		ok(!('hierarchy' in status));
 		const byName = new Map<string, string>(

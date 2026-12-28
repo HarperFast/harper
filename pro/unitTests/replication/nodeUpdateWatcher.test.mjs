@@ -15,7 +15,7 @@
  */
 
 import { expect } from 'chai';
-import { runNodeUpdateWatcher } from '#src/pro/replication/knownNodes';
+import { runNodeUpdateWatcher, stopNodeUpdateWatcher } from '#src/pro/replication/knownNodes';
 
 // The restart delay is awaited through a bare setTimeout inside the watcher, so the delays it asks for
 // are the only observable of its backoff.
@@ -24,8 +24,10 @@ function captureTimerDelays() {
 	const values = [];
 	let unrefCalls = 0;
 	globalThis.setTimeout = (fn, ms) => {
-		values.push(ms);
 		const timer = realSetTimeout(fn, ms);
+		// count only the watcher's own: the logger and analytics arm timers too, from its logging or an earlier test's writes
+		if (!/[\\/]knownNodes\.[jt]s:\d+:\d+\)?$/.test(new Error().stack.split('\n')[2])) return timer;
+		values.push(ms);
 		const unref = timer.unref.bind(timer);
 		timer.unref = () => {
 			unrefCalls++;
@@ -215,6 +217,42 @@ describe('runNodeUpdateWatcher restart loop', () => {
 		}
 
 		expect(delays.values, 'a slow failed acquire still escalates').to.deep.equal([3, 7, 15, 31]);
+	});
+
+	it('starts the replacement watcher when closing the superseded iterator throws synchronously', async () => {
+		const key = 'sync-close-test';
+		let firstSubscribed;
+		const subscribedOnce = new Promise((resolve) => (firstSubscribed = resolve));
+		runNodeUpdateWatcher(() => {}, {
+			key,
+			processEvent: () => {},
+			subscribe: async () => {
+				firstSubscribed();
+				return {
+					[Symbol.asyncIterator]: () => ({
+						next: () => new Promise(() => {}),
+						return() {
+							throw new Error('close failed');
+						},
+					}),
+				};
+			},
+		});
+		await subscribedOnce;
+		await new Promise((resolve) => setImmediate(resolve));
+
+		let replacementSubscribed = false;
+		await runNodeUpdateWatcher(() => {}, {
+			key,
+			processEvent: () => {},
+			maxRestarts: 1,
+			subscribe: async () => {
+				replacementSubscribed = true;
+				return makeAsyncIterableFromArray([]);
+			},
+		});
+		stopNodeUpdateWatcher(key);
+		expect(replacementSubscribed).to.equal(true);
 	});
 
 	it('forwards events to the listener via the default processEvent path', async () => {
