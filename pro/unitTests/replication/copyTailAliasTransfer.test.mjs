@@ -158,7 +158,7 @@ describe('retireFailedCopyTieTargets', () => {
 			],
 			['u', new Map([['k1', { version: 1, nodeId: 2, blob: failed }]])],
 		]);
-		retireFailedCopyTieTargets('f1', new Map(), queuedRows, fileIdOf);
+		assert.strictEqual(retireFailedCopyTieTargets('f1', new Map(), queuedRows, fileIdOf), false);
 		assert.deepStrictEqual([...queuedRows.keys()], ['t']);
 		assert.deepStrictEqual([...queuedRows.get('t').keys()], ['k2', 'k3']);
 	});
@@ -169,7 +169,7 @@ describe('retireFailedCopyTieTargets', () => {
 			['s2', { blob: { fileId: 'f2' } }],
 			['s3', { blob: { fileId: 'f1' } }],
 		]);
-		retireFailedCopyTieTargets('f1', aliases, new Map(), fileIdOf);
+		assert.strictEqual(retireFailedCopyTieTargets('f1', aliases, new Map(), fileIdOf), true);
 		assert.deepStrictEqual([...aliases.keys()], ['s2']);
 	});
 });

@@ -98,7 +98,7 @@ const sharedConfig = (host, level = 'warn') => ({
 const isLMDB = process.env.HARPER_STORAGE_ENGINE === 'lmdb';
 
 /** A with the deterministic blob source, B with the image reader and the blob fault injector. */
-async function startPair(ctx, { failSaves, slowMs, gapReconnectMs, blobRetentionA }) {
+async function startPair(ctx, { failSaves, slowMs, gapReconnectMs, blobRetentionA, holdFailures }) {
 	ctx.faultDir = await mkdtemp(join(tmpdir(), 'harper-copy-tail-'));
 	const nodeA = { name: ctx.name, harper: { hostname: await getNextAvailableLoopbackAddress() } };
 	const nodeB = { name: ctx.name, harper: { hostname: await getNextAvailableLoopbackAddress() } };
@@ -125,6 +125,7 @@ async function startPair(ctx, { failSaves, slowMs, gapReconnectMs, blobRetention
 			HARPER_TEST_BLOB_FAULT_DIR: ctx.faultDir,
 			HARPER_TEST_BLOB_FAIL_SAVES: failSaves.join(','),
 			HARPER_TEST_BLOB_SLOW_MS: String(slowMs),
+			HARPER_TEST_BLOB_HOLD_FAILURES: holdFailures ? '1' : '',
 		},
 	});
 	ctx.nodes.push(nodeB.harper);
@@ -490,6 +491,66 @@ suite('Copy tail re-delivery keeps the blob the walk copied (#936)', { timeout: 
 		);
 	});
 });
+
+// The walk's save fails after the tail re-delivery of its row was skipped, so only a reconnect sends the bytes again.
+// Both watchdogs that would force one are minutes away.
+const HEAL_MS = 30000;
+for (const rewritten of [false, true]) {
+	suite(
+		`A walk save that fails after its tail re-delivery was skipped is received again at once${rewritten ? ', under a later update of the row' : ''}`,
+		{ timeout: 600000, skip: isLMDB },
+		(ctx) => {
+			before(async () => {
+				await startPair(ctx, { failSaves: [`${HELD_ID}:1`], slowMs: 0, holdFailures: true });
+				const A = ctx.nodes[0];
+				let committed = 0;
+				for (let id = 0; id < HELD_ID; id++) await seedCommitted(A, id, ++committed);
+				const release = await holdWrite(ctx, A, HELD_ID);
+				await seedCommitted(A, BLOB_RECORDS - 1, ++committed);
+				await release();
+				await assertAppendedAfterAnchor(A, HELD_ID);
+			});
+			after(() => stopPair(ctx));
+
+			test('the row is readable again long before a watchdog reconnects', async () => {
+				const [A, B] = ctx.nodes;
+				await addB(ctx);
+				const skipped = new RegExp(`copy tail identity-tie skip id ${HELD_ID} `);
+				await waitForCondition(async () => skipped.test(await readLog(B)), {
+					timeoutMs: 120000,
+					pollMs: 200,
+					description: () => `B to skip the tail re-delivery of ${HELD_ID}`,
+				});
+				if (rewritten) {
+					const response = await fetch(A.httpURL + '/ShareLocationImage', {
+						signal: AbortSignal.timeout(60000),
+						method: 'POST',
+						headers: { 'Content-Type': 'application/json', 'Authorization': basicAuth(A) },
+						body: JSON.stringify({ from: HELD_ID, to: HELD_ID, name: 'rewritten' }),
+					});
+					ok(response.ok, `rewrite of ${HELD_ID} failed: HTTP ${response.status}`);
+					await waitForName(B, HELD_ID, 'rewritten');
+				}
+				// a cursor still being stored when the save fails reconnects by itself (harper-pro#699)
+				await delay(3000);
+				await writeFile(join(ctx.faultDir, 'release-failures'), '');
+				const failedAt = Date.now();
+				await waitForCondition(
+					async (signal) => (await imageHash(B, HELD_ID, signal)) === expectedPayloadHash(HELD_ID),
+					{ timeoutMs: HEAL_MS, pollMs: 200, description: () => `record ${HELD_ID}'s bytes on B after its save failed` }
+				);
+				console.log(`copy tail test: row readable ${Date.now() - failedAt} ms after its save failed`);
+				const injected = (await readdir(ctx.faultDir)).filter((name) => name.startsWith('failed-'));
+				ok(injected.length === 1, `expected exactly the walk's save to fail, got [${injected}]`);
+				await waitForCondition(async () => /base copy of data finished from/.test(await readLog(B)), {
+					timeoutMs: 60000,
+					pollMs: 500,
+					description: () => "B's base copy to finish",
+				});
+			});
+		}
+	);
+}
 
 // A newer write committed after the copy finished, keyed below the anchor: no reconnect re-sends it by key.
 const LATE_ID = 10;

@@ -722,18 +722,22 @@ export function sendFrameEndTxn(
  * still awaiting their commit, so no later re-delivery is skipped and aliased to a file that will never hold its
  * bytes. A committed row's re-delivery then repairs it in place; a row still queued heals only through the reconnect
  * the failed save holds, since core drops a re-delivery that ties behind it. A save still pending keeps its tie.
+ * Returns whether an alias was retired: its re-delivery was discarded, so only a reconnect sends the bytes again.
  */
 export function retireFailedCopyTieTargets(
 	failedFileId: string,
 	aliases: Map<string, { blob: any }>,
 	queuedRows: Map<string, Map<unknown, { blob: any }>>,
 	fileIdOf: (blob: any) => string
-): void {
-	for (const [key, alias] of aliases) if (fileIdOf(alias.blob) === failedFileId) aliases.delete(key);
+): boolean {
+	let aliasRetired = false;
+	for (const [key, alias] of aliases)
+		if (fileIdOf(alias.blob) === failedFileId) aliasRetired = aliases.delete(key) || aliasRetired;
 	for (const [table, rows] of queuedRows) {
 		for (const [key, queued] of rows) if (queued.blob && fileIdOf(queued.blob) === failedFileId) rows.delete(key);
 		if (rows.size === 0) queuedRows.delete(table);
 	}
+	return aliasRetired;
 }
 
 /**
@@ -5989,6 +5993,7 @@ export class NodeReplicationConnection extends EventEmitter implements PrivatePa
 	// socket's late blob settlements cannot charge or resolve the live one's budget.
 	blobGapBudget?: BlobGapEscalationBudget;
 	blobGapGeneration = 0;
+	discardedResendReconnectAt?: number; // see reconnectForDiscardedResend
 	copyStall = new CopyStallTracker(COPY_STALL_ATTEMPTS);
 	quietSessionTimer?: ReturnType<typeof setTimeout>;
 	// The current socket's frozen effective peer capabilities (harper-pro#440), replaced on every handshake.
@@ -7166,6 +7171,24 @@ export function replicateOverWS(
 			}
 		}
 	}
+	/**
+	 * Reconnects now when a failed save's bytes were discarded from the tail, since only a reconnect sends them again.
+	 * Waits until nothing else of the copy is pending, so it ends no transfer and the resume cursor is already stored.
+	 * Once per watchdog interval on the connection, so a save that keeps failing falls back to the watchdogs' pace.
+	 */
+	function reconnectForDiscardedResend() {
+		const { connection } = options;
+		if (!connection || pendingCopyCursor != null || !copyWatermark.isDrained || copyFlushInFlight) return;
+		discardedResendNeeded = false;
+		const now = performance.now();
+		if (now - connection.discardedResendReconnectAt < blobGapReconnectMs) return;
+		connection.discardedResendReconnectAt = now;
+		logger.warn?.(
+			connectionId,
+			`A blob save failed after its re-delivery from ${remoteNodeName} was skipped; reconnecting now to receive it again`
+		);
+		connection.forceReconnect();
+	}
 	function maybeFinishCopy() {
 		// The removal below targets the same [copyCursor, nodeId] key the ownership guards in
 		// persistCopyCursor protect: a superseded closure's late flush `.finally` reaching here would
@@ -7176,7 +7199,9 @@ export function replicateOverWS(
 		// since onCommit no longer awaits blobs (#426) — every copied blob durably saved with no held gap.
 		// Removing the cursor while a blob is still in flight or a transient gap is held would let a crash
 		// resume from the post-copy seqId and skip re-streaming the not-yet-durable blob, losing it.
-		if (copyCompleteReceived && outstandingCommits === 0 && outstandingBlobsToFinish.length === 0 && !hasBlobGap) {
+		const copySettled = copyCompleteReceived && outstandingCommits === 0 && outstandingBlobsToFinish.length === 0;
+		if (copySettled && inCopyMode && discardedResendNeeded) return reconnectForDiscardedResend();
+		if (copySettled && !hasBlobGap) {
 			// copy-apply rows are WAL-off with no transaction-log entry: the last copied rows must be durably
 			// flushed before the cursor is removed, or a crash after removal loses them (resume-from-seqId can't
 			// re-stream base-copy rows). Force the final flush, then finish on its completion. (harper-pro#480)
@@ -7920,6 +7945,8 @@ export function replicateOverWS(
 	const blobSaveInFlight = (blob: any) => blobSavesInFlight.has(getFileId(blob));
 	// a save can fail while the record loop still holds a tie resolved on it
 	const failedCopySaves = new Set<string>();
+	// the bytes of a failed save were discarded from the tail, so its rows stay unreadable until a reconnect
+	let discardedResendNeeded = false;
 	function releaseBlobSaveInFlight(fileId: string) {
 		const saves = blobSavesInFlight.get(fileId);
 		if (saves > 1) blobSavesInFlight.set(fileId, saves - 1);
@@ -15453,7 +15480,12 @@ export function replicateOverWS(
 						releaseBlobSaveInFlight(savingFileId);
 					}
 					if (savingFileId) failedCopySaves.add(savingFileId);
-					retireFailedCopyTieTargets(getFileId(localBlob), tiedLogBlobAliases, queuedCopyRows, getFileId);
+					const resendDiscarded = retireFailedCopyTieTargets(
+						getFileId(localBlob),
+						tiedLogBlobAliases,
+						queuedCopyRows,
+						getFileId
+					);
 					if (isReplicationConnectionClosedError(err)) {
 						// The connection closed mid-blob (e.g. a peer worker restart in the deploy_component
 						// lifecycle). Clamp like any transient gap so the reconnect re-requests it, but skip the
@@ -15552,6 +15584,7 @@ export function replicateOverWS(
 						// reconnect if none happens on its own (#683).
 						hasBlobGap = true;
 						copyBlobGapped = true;
+						if (resendDiscarded) discardedResendNeeded = true;
 						blobGapReconnectTimer?.arm();
 						await reportUnreplayableBlobSave(blobId, id, originId, tableName, logKey).catch((reportError) => {
 							markersWithheldRoutes.add(`${remoteNodeName}/${databaseName}`);
