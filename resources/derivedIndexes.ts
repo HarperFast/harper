@@ -372,7 +372,8 @@ export function attachDerivedIndexes(
 					() => indexStore.getSync(DERIVED_INDEX_CURSOR_KEY),
 					maxLagMilliseconds
 				),
-			requestRebuild: () => registered.runtime.requestRebuild(id),
+			// the id also names the index that replaced this one
+			requestRebuild: () => !closing && registered.runtime.requestRebuild(id),
 			waitForCoverage: (since, timeout, signal) => registered.runtime.waitForCoverage(id, since, timeout, signal),
 		});
 		const { settlePredecessor } = beginBackendHandoff(registered, id);
