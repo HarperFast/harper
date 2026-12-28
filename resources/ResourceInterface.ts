@@ -344,9 +344,9 @@ export interface SubscriptionRequest extends RequestTarget {
 	 * `{ type: 'replayed', through }` event once every transaction it began has completed, a transaction the
 	 * replay's bound split completes on its live suffix first, and every `replayed` or `end_txn` means each event
 	 * before it belongs to a complete transaction. The replay is one batch: nothing marks a boundary between its
-	 * transactions, and two can share a `localTime`. A record that cannot be read or routed, a failed log, or a
-	 * failed `listener` or filter ends the subscription with an error, and nothing follows; a `data` listener added
-	 * to the returned subscription is not watched. Implies `supportsTransactions`
+	 * transactions, and two can share a `localTime`. A record that cannot be read or routed, a failed log, a failed
+	 * `listener` or filter, or a change that ends its user's access ends the subscription with an error, and nothing
+	 * follows; a `data` listener added to the returned subscription is not watched. Implies `supportsTransactions`
 	 * and `includeSuperseded`; refused with `previousCount`, `reportProgress`, `resume`, `portablePositions` or
 	 * `crossThreads: false`.
 	 */

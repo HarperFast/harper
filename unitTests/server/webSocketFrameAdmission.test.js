@@ -776,13 +776,19 @@ describe('WebSocket frames from a connection the server has not admitted', () =>
 			});
 		}
 
-		for (const [what, thrown, expectedReason] of [
+		for (const [what, thrown, expectedReason, expectedCode = 1011] of [
 			[
 				'an error that declares no status',
 				new Error('ENOENT: open /srv/app/settings.json'),
 				'Error: Internal Server Error',
 			],
 			['an error written for the client', new ClientError('No such widget'), 'ClientError: No such widget'],
+			[
+				'one with only a status',
+				Object.assign(new Error('ENOENT: /srv/app'), { status: 403 }),
+				'Error: Forbidden',
+				3003,
+			],
 		]) {
 			it(`closes with a reason that keeps a server path out when connect() throws ${what}`, async () => {
 				const { listener } = restListener({
@@ -793,7 +799,7 @@ describe('WebSocket frames from a connection the server has not admitted', () =>
 				accept = (ws, request) => listener(ws, request, Promise.resolve());
 				const client = await connectClient();
 				const closed = await client.closed;
-				assert.strictEqual(closed.reason, expectedReason);
+				assert.deepStrictEqual(closed, { code: expectedCode, reason: expectedReason });
 			});
 		}
 

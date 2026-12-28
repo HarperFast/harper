@@ -164,6 +164,7 @@ import {
 	DatabaseDrainTimeoutError,
 	DatabaseGenerationChangedError,
 	ResumeHistoryUnavailableError,
+	RowAccessRulesChangedError,
 	handleHDBError,
 	ClientError,
 	ServerError,
@@ -2651,6 +2652,12 @@ function rulesMoved(state: SubscriberState, event: any): boolean {
 		event.type !== 'reload' &&
 		rowAccessRulesVersion() !== state.rulesAtBind
 	);
+}
+
+/** A plain end reads as complete to a consumer that applies whole transactions, so that one is told why instead. */
+function endForMovedRules(subscription: any): void {
+	if (subscription.wholeTransactions) failWholeTransactions(subscription, new RowAccessRulesChangedError());
+	else if (!subscription.closed) subscription.close();
 }
 
 function subscriptionEventFilter(
@@ -14478,10 +14485,7 @@ export function makeTable(options): TableResourceClass {
 					? sharedLiveEvent(state, id, auditRecord, txnLogKey, beginTxn)
 					: liveEventFor(state, id, auditRecord, txnLogKey, beginTxn);
 			if (!event) return;
-			if (rulesMoved(state, event)) {
-				if (!this.closed) this.close();
-				return;
-			}
+			if (rulesMoved(state, event)) return endForMovedRules(this);
 			// Filtered on arrival. An event held for after a replay is filtered again when the replay sends it, since what
 			// it sends can be refreshed to the record's current value.
 			if (state.allowsEvent && !state.allowsEvent(event)) return;
@@ -14834,7 +14838,7 @@ export function makeTable(options): TableResourceClass {
 		const { subscription, allowsEvent } = state;
 		if (!isSubscriptionActive(subscription)) return false;
 		if (rulesMoved(state, event)) {
-			if (!subscription.closed) subscription.close();
+			endForMovedRules(subscription);
 			return false;
 		}
 		// Covers the pendingRealTimeQueue drain and the reload re-snapshot (#495) delivery.

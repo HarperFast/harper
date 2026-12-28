@@ -6,6 +6,7 @@ const { setTimeout: delay } = require('node:timers/promises');
 const { setupTestDBPath } = require('../testUtils');
 const { waitFor } = require('../waitFor.js');
 const { table } = require('#src/resources/databases');
+const { RequestTarget } = require('#src/resources/RequestTarget');
 const { transaction, contextStorage } = require('#src/resources/transaction');
 const { raiseAuditFloor, getDatabaseGeneration } = require('#src/resources/auditStore');
 const { getIdOfRemoteNode } = require('#src/resources/nodeIdMapping');
@@ -849,6 +850,43 @@ describe('wholeTransactions subscriptions', () => {
 				registry.passYielded = registry.notifyScheduled = false;
 			}
 		});
+
+		for (const during of ['a live transaction', 'the replay']) {
+			it(`ends with an error, not a plain close, when a table's row rules change during ${during}`, async () => {
+				const T = freshTable();
+				const user = { username: 'acme:reader', id: 'reader', _identityProvider: true, role: {} };
+				// opened on the resource, past the static entry point, so no recheck ends it first
+				const target = new RequestTarget('/');
+				target.isCollection = true;
+				const open = async (request) => {
+					const events = [];
+					const resource = await T.getResource(target, { user }, { isCollection: true });
+					const subscription = await resource.subscribe({
+						isCollection: true,
+						...request,
+						listener(event) {
+							events.push(event);
+							if (event.id === 'changes rules') T.setRowAccess({ read: 'id==$user.id' });
+						},
+					});
+					opened.push(subscription);
+					return { events, subscription };
+				};
+				const startTime = Date.now() - 1;
+				const ids = ['before', 'changes rules', 'after'];
+				if (during === 'the replay') await writeTransaction(T, ids);
+				const whole = await open({ wholeTransactions: true, startTime });
+				// the first one's listener has changed them by now if it was replayed the rows
+				if (during === 'the replay') T.setRowAccess(undefined);
+				const plain = await open({ startTime, includeSuperseded: true, supportsTransactions: true });
+				if (during !== 'the replay') await writeTransaction(T, ids);
+				await waitFor(() => whole.subscription.closed && plain.subscription.closed);
+				const delivered = during === 'the replay' ? [] : ['replayed'];
+				assert.deepEqual(shape(whole.events), [...delivered, 'before', 'changes rules', 'error:409']);
+				assert.strictEqual(whole.events.at(-1).code, 'ROW_ACCESS_RULES_CHANGED');
+				assert.strictEqual(plain.subscription.closedWith, undefined, 'an ordinary subscription still just ends');
+			});
+		}
 
 		it('replays two commits one log made at one key as part of its single batch, with no signal between them', async () => {
 			const T = freshTable();

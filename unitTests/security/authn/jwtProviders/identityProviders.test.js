@@ -1145,6 +1145,35 @@ describe('identity providers (#5166)', function () {
 				}
 			});
 
+			for (const [change, make, statusCode] of [
+				['the rules of a table', () => Notes.setRowAccess({ read: 'id==$user.id' }), 409],
+				[
+					'its provider',
+					() => applyProviderRows([{ id: 'acme', ...providerDefinition({ clockTolerance: 9 }) }], { prefetch: false }),
+					403,
+				],
+			]) {
+				it(`ends a wholeTransactions one with an error once ${change} change`, async function () {
+					if (process.env.HARPER_STORAGE_ENGINE === 'lmdb') this.skip();
+					applyProviderRows([{ id: 'acme', ...providerDefinition() }], { prefetch: false });
+					const user = await verify(sign());
+					const subscription = await Notes.subscribe(
+						{ isCollection: true, wholeTransactions: true, startTime: Date.now() },
+						undefined,
+						{ user, authorize: true }
+					);
+					try {
+						assert.ok(!subscription.closed);
+						make();
+						await waitFor(() => subscription.closed, { message: 'the subscription stayed open' });
+						assert.strictEqual(subscription.closedWith?.statusCode, statusCode);
+					} finally {
+						Notes.setRowAccess(undefined);
+						subscription.end();
+					}
+				});
+			}
+
 			it('ends one whose table changed its @rowAccess rules while it was opening', async () => {
 				applyProviderRows([{ id: 'acme', ...providerDefinition() }], { prefetch: false });
 				const user = await verify(sign());

@@ -1272,7 +1272,7 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 				let statusCode = 0;
 				try {
 					overflow = error instanceof SubscriptionOverflowError;
-					statusCode = Number(error?.statusCode) || 0;
+					statusCode = Number(error?.statusCode ?? error?.status) || 0;
 				} catch {
 					// a resource can throw any object, and one whose reads throw is failed as an internal error
 				}

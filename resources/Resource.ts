@@ -20,7 +20,7 @@ import {
 import { isReadOnlyMode, readOnlyModeError } from './readOnlyMode.ts';
 import { IterableEventQueue } from './IterableEventQueue.ts';
 import { _assignPackageExport } from '../globals.js';
-import { ClientError, AccessViolation } from '../utility/errors/hdbError.ts';
+import { ClientError, AccessViolation, RowAccessRulesChangedError } from '../utility/errors/hdbError.ts';
 import { transaction, contextStorage } from './transaction.ts';
 import { parseQuery } from './search.ts';
 import { RequestTarget } from './RequestTarget.ts';
@@ -1342,7 +1342,7 @@ function registerLiveSubscriptionForContext(
 				// provider's change ends its principal's subscriptions as it does its requests, and its role is read again.
 				if (user._identityProvider === true) {
 					// the scope its subscription delivers under was bound from the rules it was admitted with
-					if (rowAccessRulesVersion() !== rulesAtAdmission) return false;
+					if (rowAccessRulesVersion() !== rulesAtAdmission) throw new RowAccessRulesChangedError();
 					providerTokens ??= await import('../security/authn/jwtProviders/providerTokens.ts');
 					const current = providerTokens.currentProviderPrincipal(providerPrincipal);
 					if (!current) return false;
