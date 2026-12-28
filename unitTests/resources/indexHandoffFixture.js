@@ -123,8 +123,21 @@ function conflictCommits(Table, id, times) {
 	return { count: () => conflicts, restore: () => (Transaction.prototype.commit = commit) };
 }
 
+/** Fails the first `times` catalog reloads that find the build of `Table` finished. */
+function failFinishedReloads(Table, times, onFailure) {
+	const { dbisDB, tableName } = Table;
+	const { getRange } = dbisDB;
+	dbisDB.getRange = function (...args) {
+		if (dbisDB.getSync(`${tableName}/vec`).indexingPID) return getRange.apply(this, args);
+		if (--times === 0) delete dbisDB.getRange;
+		onFailure();
+		throw new Error('reload failed for the test');
+	};
+}
+
 module.exports = {
 	conflictCommits,
+	failFinishedReloads,
 	DATABASE,
 	ROWS,
 	COSINE,

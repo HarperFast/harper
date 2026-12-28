@@ -17,6 +17,7 @@ const {
 	populate,
 	contentsOf,
 	changeWhileHeld,
+	failFinishedReloads,
 } = require('./indexHandoffFixture.js');
 
 const ROUNDS = 3;
@@ -137,6 +138,19 @@ describe('an index build that starts from nothing, with other threads holding th
 		assert.strictEqual(worker.events.length, 1);
 		await assertFindsEveryRow(Changed);
 		assert.strictEqual((await worker.call('searchOpened', { table: 'FailedFinish', seed: 3 })).length, ROWS);
+	});
+
+	it('tells the other threads that a rebuild has finished when its own reload fails', async () => {
+		const worker = await start();
+		await populate('OwnReloadFailed', COSINE);
+		await worker.call('open', { table: 'OwnReloadFailed' });
+		const Changed = declare('OwnReloadFailed', NATIVE);
+		let failed = 0;
+		failFinishedReloads(Changed, 3, () => failed++);
+		await Changed.indexingOperation;
+		assert.strictEqual(failed, 3);
+		await assertFindsEveryRow(Changed);
+		assert.strictEqual((await worker.call('searchOpened', { table: 'OwnReloadFailed', seed: 3 })).length, ROWS);
 	});
 
 	it('counts a thread that never answers only once it has ended, whichever thread asks', async () => {

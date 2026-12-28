@@ -85,8 +85,11 @@ export async function signalSchemaChangeToPeers(message: any): Promise<void> {
 
 export async function signalIndexBuilds(message: any, timeout?: number): Promise<void> {
 	const itcEventSchema = new ITCEventObject(hdbTerms.ITC_EVENT_TYPES.SCHEMA, message);
-	await getServerItcHandlers().default.schema(itcEventSchema);
-	await sendItcEventToEveryThread(itcEventSchema, timeout);
+	const legs = await Promise.allSettled([
+		settleable(() => getServerItcHandlers().default.schema(itcEventSchema)),
+		settleable(() => sendItcEventToEveryThread(itcEventSchema, timeout)),
+	]);
+	for (const leg of legs) if (leg.status === 'rejected') throw leg.reason;
 }
 
 /**

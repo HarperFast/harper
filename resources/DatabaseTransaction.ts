@@ -360,11 +360,12 @@ export function suspendDatabaseCommits(rootStores: Iterable<object>): {
 }
 
 // Apart from the outstanding commits, which measure the native write queue and can refuse other writes.
-const unloggedBackoffs = new Set<{ backoff: Promise<void>; rootStore: any; nativeTransaction: any }>();
-function trackUnloggedBackoff(backoff: Promise<void>, rootStore: any, nativeTransaction: any): void {
-	const waiting = { backoff, rootStore, nativeTransaction };
-	unloggedBackoffs.add(waiting);
-	backoff.then(() => unloggedBackoffs.delete(waiting));
+const retryWaits = new Set<{ wait: Promise<unknown>; rootStore: any; nativeTransaction: any }>();
+function trackRetryWait(wait: Promise<unknown>, rootStore: any, nativeTransaction: any): void {
+	const waiting = { wait, rootStore, nativeTransaction };
+	const untrack = () => retryWaits.delete(waiting);
+	retryWaits.add(waiting);
+	wait.then(untrack, untrack);
 }
 
 /**
@@ -377,11 +378,11 @@ export async function settleCommitsStagedBefore(rootStore: any, epoch: number): 
 	const timeoutMilliseconds = databaseCommitDrainTimeoutMilliseconds;
 	const deadline = Date.now() + timeoutMilliseconds;
 	for (;;) {
-		const pending: Promise<number | void>[] = [];
+		const pending: Promise<unknown>[] = [];
 		for (let outstanding = oldestOutstandingCommit; outstanding; outstanding = outstanding.next) {
 			if (isPending(outstanding)) pending.push(outstanding.commitResolution);
 		}
-		for (const waiting of unloggedBackoffs) if (isPending(waiting)) pending.push(waiting.backoff);
+		for (const waiting of retryWaits) if (isPending(waiting)) pending.push(waiting.wait);
 		if (pending.length === 0) return;
 		await settleBeforeDeadline(
 			pending,
@@ -3754,12 +3755,7 @@ export class DatabaseTransaction implements Transaction {
 		// A retry keeps its native transaction, which can hold a durable log entry, so it is not re-staged below:
 		// settleCommitsStagedBefore() has to wait for it here too.
 		if (retryRound && completions.length > 0)
-			trackOutstandingCommit(
-				Promise.all(completions).then(() => undefined),
-				this.writes[0]?.store ?? this.db,
-				this.startedFrom,
-				transaction
-			);
+			trackRetryWait(Promise.all(completions), (this.writes[0]?.store ?? this.db)?.rootStore, transaction);
 		const stagedWrites = this.writes.length;
 		let inCommitPhase = false;
 		if (completions.length > 0 && !isImmediateCommit) {
@@ -4240,7 +4236,7 @@ export class DatabaseTransaction implements Transaction {
 									// waitForDrain() must outlast a logged backoff too, and settleCommitsStagedBefore() either kind
 									if (hasDurableLog(transaction, error as any))
 										trackOutstandingCommit(backoff, this.writes[0]?.store ?? this.db, this.startedFrom, transaction);
-									else trackUnloggedBackoff(backoff, (this.writes[0]?.store ?? this.db)?.rootStore, transaction);
+									else trackRetryWait(backoff, (this.writes[0]?.store ?? this.db)?.rootStore, transaction);
 									return backoff.then(() => this.commit({ ...options, transaction }));
 								}
 								return this.commit({ ...options, transaction }); // try again

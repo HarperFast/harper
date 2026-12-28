@@ -5,7 +5,6 @@ const {
 	table,
 	CHECKPOINT_ALGORITHM,
 	RESOLVED_CHECKPOINT_ALGORITHM,
-	EARLIER_RESOLVED_CHECKPOINT_ALGORITHMS,
 	databaseEventsEmitter,
 	__setReadOnlyModeForTest,
 } = require('#src/resources/databases');
@@ -364,7 +363,7 @@ describe('re-declaring a table reports and rebuilds only a real computed change 
 		assert.strictEqual(Restarted.dbisDB.getSync(key).checkpointAlgorithm, RESOLVED_CHECKPOINT_ALGORITHM);
 	});
 
-	for (const stamp of EARLIER_RESOLVED_CHECKPOINT_ALGORITHMS)
+	for (const stamp of [3, 5])
 		it(`does not rebuild a completed index stamped resolved (${stamp}) by an earlier build`, async () => {
 			const name = 'ComputedEarlierStamp' + stamp;
 			const Computed = declare(name, { computed: true });
