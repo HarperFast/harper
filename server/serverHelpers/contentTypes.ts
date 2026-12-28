@@ -981,13 +981,16 @@ function deserializerUnknownType(contentType: ContentType): Deserialize {
 
 	if (contentType.type.startsWith('text/')) {
 		// convert the data to a string since it is text (using the provided charset if specified)
-		let charset = contentType.parameters?.charset || 'utf-8';
-		if (charset[0] === '"') charset = charset.replace(/^"(.*)"$/, '$1');
-		if (!isBufferEncoding(charset)) {
-			return () => {
-				throw new ClientError(new TypeError(`Unknown encoding: ${charset}`), 400);
-			};
-		}
+		let charset = contentType.parameters?.charset;
+		if (charset) {
+			if (charset[0] === '"') charset = charset.replace(/^"(.*)"$/, '$1');
+			if (!isBufferEncoding(charset)) {
+				const error = Object.assign(new TypeError(`Unknown encoding: ${charset}`), { code: 'ERR_UNKNOWN_ENCODING' });
+				return () => {
+					throw new ClientError(error, 400);
+				};
+			}
+		} else charset = 'utf-8';
 		return (data) => ({ contentType: contentType.type, data: data.toString(charset as NodeJS.BufferEncoding) });
 	} else if (contentType.type === 'application/octet-stream') {
 		// use this type as a way of directly transferring binary data (since that is what it means)

@@ -1295,12 +1295,13 @@ describe('contentTypes – request decoding', function () {
 		['malformed JSON', 'application/json', Buffer.from('{"a":'), 'SyntaxError'],
 		['malformed JSON with a long integer', 'application/json', Buffer.from('{"a":1234567890123456,'), 'SyntaxError'],
 		['text in an unsupported charset', 'text/xml; charset=windows-1252', Buffer.from('<a/>'), 'TypeError'],
-		['an empty text in an unsupported charset', 'text/xml; charset=windows-1252', Buffer.alloc(0), 'TypeError'],
+		['empty text in an unsupported charset', 'text/xml; charset=windows-1252', Buffer.alloc(0), 'TypeError'],
 	]) {
 		it(`gives ${name} in a body the status 400 and keeps the error class`, async function () {
 			await assert.rejects(readBody(contentType, body), (error) => {
 				assert.strictEqual(error.statusCode, 400);
 				assert.strictEqual(error.constructor.name, errorName);
+				if (errorName === 'TypeError') assert.strictEqual(error.code, 'ERR_UNKNOWN_ENCODING');
 				return true;
 			});
 		});

@@ -153,8 +153,11 @@ suite('Requests that contain shared references', (ctx: ContextWithHarper) => {
 			await disconnected;
 			strictEqual(await stored(id), undefined);
 			const bystanderId = `${id}-bystander`;
-			bystander.publish(`Item/${bystanderId}`, plain({ id: bystanderId, list: [1] }), { qos: 1, retain: true });
-			await once(bystander, 'packetreceive', { signal: AbortSignal.timeout(TIMEOUT) });
+			const refused = once(bystander, 'disconnect', { signal: AbortSignal.timeout(TIMEOUT) }).then(() => {
+				throw new Error('the bystander was disconnected');
+			});
+			const payload = plain({ id: bystanderId, list: [1] });
+			await Promise.race([bystander.publishAsync(`Item/${bystanderId}`, payload, { qos: 1, retain: true }), refused]);
 			ok(bystander.connected);
 			deepStrictEqual((await stored(bystanderId))?.list, [1]);
 		});
