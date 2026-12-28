@@ -28,7 +28,7 @@ function filesOf(name) {
 		: 'mocha ';
 	const rest = command.slice(runner.length);
 	// Only this form reaches the runner unchanged by the shell, so the files collected are the files run.
-	if (!command.startsWith(runner) || !/^(?:(?:--exclude )?"[^"$`\\]+"(?: |$))+$/.test(rest))
+	if (!command.startsWith(runner) || !/^(?:(?:--exclude )?"(?!-)[^"$`\\]+"(?: |$))+$/.test(rest))
 		throw new Error(`"${name}" must run ${runner.trim()} with only double-quoted globs and --exclude: ${command}`);
 	const args = rest.match(/"[^"]*"|\S+/g).map((arg) => arg.replaceAll('"', ''));
 	const options = loadOptions(args);
