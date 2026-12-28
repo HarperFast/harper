@@ -153,6 +153,7 @@ describe('an index build that starts from nothing', function () {
 					() => Held.indices.vec.customIndex.validateWrite('invalid', {}),
 					(error) => error.statusCode === 400 && /not an array of numbers/.test(error.message)
 				);
+				Held.indices.vec.customIndex.validateWrite('no vector', false);
 			});
 			await waitFor(() => !Changed.indices.vec.awaitingClear, 20000);
 			finishStraddling();

@@ -2,12 +2,10 @@ import { RocksDatabase } from '@harperfast/rocksdb-js';
 
 /** What this thread knows about an index store (index-build-handoff.md); only `clearedBuild` is shared. */
 interface IndexHandleState {
-	/** The structural options the handle was opened under; a store written under others must not reach it. */
 	definition?: string;
 	indexFormat?: string;
 	buildId?: string;
 	awaitingClear?: boolean;
-	/** The `indexEpoch` from which a transaction may use this handle. */
 	changedAt?: number;
 	isIndexing?: boolean;
 	name?: string;
