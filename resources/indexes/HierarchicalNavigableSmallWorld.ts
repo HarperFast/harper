@@ -579,7 +579,9 @@ export class HierarchicalNavigableSmallWorld {
 	}
 
 	*indexedPrimaryKeys(): Iterable<Id> {
-		for (const { value: node } of this.indexStore.getRange({ start: 0, end: Infinity })) yield node.primaryKey;
+		// the mapping of a composite or bigint primary key sorts between the nodes
+		for (const { value: node } of this.indexStore.getRange({ start: 0, end: Infinity }))
+			if (node?.level !== undefined) yield node.primaryKey;
 	}
 
 	applySearchOptions(options: any): void {
