@@ -7527,9 +7527,10 @@ export function makeTable(options): TableResourceClass {
 				// `_writeUpdate` may return a promise when an `@embed` directive
 				// requires running an embedder before the per-write `commit(...)`
 				// closure. `when()` passes through synchronous returns.
-				// the write stamps times on the object it is given, and the caller gets that object back
-				record = plainPayload(record);
-				return when(this._writeUpdate(id, record, true), () => record);
+				const staged = this._writeUpdate(id, record, true);
+				// the write stamps times on its own record, a copy when this one held tracked objects
+				const write = this.#savingOperation;
+				return when(staged, () => write?.pendingChanges ?? record);
 			}) as any;
 		}
 
