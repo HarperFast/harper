@@ -6709,8 +6709,6 @@ async function markAbandonedIndexBuild(Table, rootStore, buildIds: Map<any, stri
 		}
 	}
 }
-// The whole handoff's budget: past it the build fails and stays incomplete, rather than clear a store that
-// some thread may still write under the previous options.
 let indexHandoffTimeoutMs = 10 * 60_000;
 export function setIndexHandoffTimeout(ms: number): number {
 	const previous = indexHandoffTimeoutMs;
@@ -6768,7 +6766,7 @@ async function reloadUntilLoaded(schema: string, tableName: string, branchPath?:
 	}
 }
 
-/** Empties the stores of builds that start from nothing (index-build-handoff.md); returns the attributes left to scan. */
+/** The handoff of index-build-handoff.md; returns the attributes left to scan. */
 async function handOffIndexStores(Table, attributes, buildIds: Map<any, string>, branchPath?: string): Promise<any[]> {
 	const { rootStore } = Table.primaryStore;
 	const deadline = Date.now() + indexHandoffTimeoutMs;
@@ -6793,10 +6791,10 @@ async function handOffIndexStores(Table, attributes, buildIds: Map<any, string>,
 				await signalling.signalIndexBuilds(message, Math.max(1, Math.min(30_000, deadline - Date.now())));
 				return building.filter(isOwned);
 			} catch (error) {
+				if (!building.some(isOwned)) return [];
 				if (Date.now() + retryDelay >= deadline)
 					throw new Error(`Not every thread released the indexes of ${label} for their rebuild`, { cause: error });
-				if (building.some(isOwned))
-					logger.warn(`Waiting for every thread to release the indexes of ${label} before rebuilding them`, error);
+				logger.warn(`Waiting for every thread to release the indexes of ${label} before rebuilding them`, error);
 				await delay(retryDelay);
 				retryDelay = Math.min(retryDelay * 2, INDEX_HANDOFF_RETRY_MS);
 			}
@@ -7081,15 +7079,12 @@ async function runIndexing(Table, attributes, buildIds: Map<any, string>, branch
 			};
 			const readForCommit = (key, transaction: RocksTransaction) =>
 				primaryStore.getEntry(key, { transaction, uncachedRead: true })?.value;
-			// Writers can replace the row once the chunk that read it has committed, and a graph insert rewrites nodes
-			// that they rewrite too. So on RocksDB one optimistic transaction reads and inserts the row.
 			const commitCustomIndexes = async (key, writtenKey) => {
 				for (const i of customIndexes) {
 					const stage = (transaction) => feedCustomIndex(i, key, readForCommit(writtenKey, transaction), transaction);
 					if (!(await commitStaged(i, stage))) return;
 				}
 			};
-			// The scan only adds, so it cannot correct an entry that is no longer true (index-build-handoff.md).
 			const dropEarlierEntries = async () => {
 				for (let i = 0; i < attributesLength; i++) {
 					const { dbi } = attributes[i];
