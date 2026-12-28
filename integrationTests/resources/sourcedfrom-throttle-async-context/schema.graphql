@@ -1,0 +1,12 @@
+type CachedItem @table @export {
+	id: ID @primaryKey
+	value: String
+	contextUser: String
+	paramUser: String
+}
+
+type SideWrite @table @export {
+	id: ID @primaryKey
+	caller: String
+	ambientUser: String
+}
