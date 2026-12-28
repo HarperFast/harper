@@ -85,11 +85,11 @@ class FakeNativeModule {
 		return {
 			packageVersion: 'test',
 			tantivyVersion: 'test',
-			nativeAbiVersion: 14,
+			nativeAbiVersion: 17,
 			queryClassIsolationMinimumSearchThreads: 2,
 			lifecycleApiVersion: 1,
 			mutationBatchApiVersion: 5,
-			queryApiVersion: 8,
+			queryApiVersion: 10,
 			telemetryApiVersion: 1,
 			storageBackends: ['native'],
 			limits: {
@@ -215,10 +215,10 @@ describe('NativeFullTextDerivedIndexLifecycle', () => {
 		const runtime = await binding.runtimeInfo();
 		assert.strictEqual(runtime.packageVersion, fullTextPackageVersion);
 		assert.strictEqual(runtime.tantivyVersion, '0.27.0');
-		assert.strictEqual(runtime.nativeAbiVersion, 14);
+		assert.strictEqual(runtime.nativeAbiVersion, 17);
 		assert.strictEqual(runtime.lifecycleApiVersion, 1);
 		assert.strictEqual(runtime.mutationBatchApiVersion, 5);
-		assert.strictEqual(runtime.queryApiVersion, 8);
+		assert.strictEqual(runtime.queryApiVersion, 10);
 		assert.strictEqual(runtime.telemetryApiVersion, 1);
 		assert.strictEqual(runtime.queryClassIsolationMinimumSearchThreads, 2);
 		const compatibleBinding = {
@@ -557,11 +557,11 @@ describe('NativeFullTextDerivedIndexLifecycle', () => {
 		binding.runtimeInfo = async () => ({
 			packageVersion: 'test',
 			tantivyVersion: 'test',
-			nativeAbiVersion: 14,
+			nativeAbiVersion: 17,
 			queryClassIsolationMinimumSearchThreads: 2,
 			lifecycleApiVersion: 2,
 			mutationBatchApiVersion: 5,
-			queryApiVersion: 8,
+			queryApiVersion: 10,
 			telemetryApiVersion: 1,
 			storageBackends: ['native'],
 			limits: {
@@ -590,7 +590,7 @@ describe('NativeFullTextDerivedIndexLifecycle', () => {
 		binding.runtimeInfo = async () => ({
 			packageVersion: 'test',
 			tantivyVersion: 'test',
-			nativeAbiVersion: 14,
+			nativeAbiVersion: 17,
 			queryClassIsolationMinimumSearchThreads: 2,
 			lifecycleApiVersion: 1,
 			storageBackends: ['native'],
@@ -614,8 +614,10 @@ describe('NativeFullTextDerivedIndexLifecycle', () => {
 	});
 
 	for (const [capability, value] of [
-		['nativeAbiVersion', 13],
-		['queryApiVersion', 7],
+		['nativeAbiVersion', 14],
+		['nativeAbiVersion', 18],
+		['queryApiVersion', 8],
+		['queryApiVersion', 11],
 		['telemetryApiVersion', undefined],
 		['telemetryApiVersion', 2],
 	])
@@ -728,7 +730,7 @@ function upgradeNativeOptions(configuration, lifecycle) {
 	};
 }
 
-describe('published full-text 0.5.0, 0.7.0 and 0.8.0 to current migration', function () {
+describe('published full-text 0.5.0, 0.7.0, 0.8.0 and 0.9.0 to current migration', function () {
 	this.timeout(60_000);
 	let binding;
 	let rootPath;
@@ -741,7 +743,7 @@ describe('published full-text 0.5.0, 0.7.0 and 0.8.0 to current migration', func
 		assert.strictEqual((await binding.runtimeInfo()).packageVersion, fullTextPackageVersion);
 	});
 
-	for (const previousVersion of ['0.7.0', '0.8.0'])
+	for (const previousVersion of ['0.7.0', '0.8.0', '0.9.0'])
 		it(`reuses a genuine ${previousVersion} checkpoint through current writes and previous reopen`, async () => {
 			const configuration = options(path.join(rootPath, `native-${previousVersion}-upgrade`), binding, {
 				surfaceTerms: true,

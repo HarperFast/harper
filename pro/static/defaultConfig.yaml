@@ -25,7 +25,8 @@ analytics:
   profiling: true
   replicate: false
 applications:
-  lockdown: freeze-after-load
+  # v5.0.1 through v5.3 freeze eagerly on this value; set freeze-after-load before downgrading to them.
+  lockdown: seal-after-load
   moduleLoader: vm-current-context
   dependencyLoader: auto
   allowedSpawnCommands:

@@ -42,7 +42,7 @@ models:
 
 ## Authentication
 
-All three endpoints require a user with `super_user` permission. Credentials go through Harper's normal [authentication](../security/overview), so any method Harper accepts works. A request with no credentials receives a `401` OpenAI error envelope, and an authenticated user without `super_user` receives a `403`. The exception is a request that [`authorizeLocal`](../security/configuration#authorizelocal) trusts: with that option enabled, a request from a loopback address runs as a super user without credentials, and the gateway serves it. Harper rejects invalid credentials before the request reaches the gateway, so that response uses Harper's standard error format, not the OpenAI envelope.
+All three endpoints require a user with `super_user` permission. Credentials go through Harper's normal [authentication](../security/overview), so any method Harper accepts works. A request with no credentials receives a `401` OpenAI error envelope, and an authenticated user without `super_user` receives a `403`. The exception is a request that [`authorizeLocal`](../security/configuration#authorizelocal) trusts: with that option enabled, a [covered loopback request](../security/configuration#which-loopback-requests-are-covered) runs as a super user without credentials, and the gateway serves it. Harper rejects invalid credentials before the request reaches the gateway, so that response uses Harper's standard error format, not the OpenAI envelope.
 
 ## Using it with an OpenAI client
 

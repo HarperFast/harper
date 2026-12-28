@@ -646,7 +646,7 @@
 			"properties": {
 				"authorizeLocal": {
 					"type": "boolean",
-					"description": "Automatically authorize requests from loopback IP as superuser. Default: false; harper install writes true in dev mode and false in prod mode, and harper dev turns it on when the key is absent."
+					"description": "Automatically authorize requests from loopback IP as superuser, unless their Host, Origin or Sec-Fetch-Site header names another host or site. Default: false; harper install writes true in dev mode and false in prod mode, and harper dev turns it on when the key is absent."
 				},
 				"cacheTTL": { "type": "number", "description": "Milliseconds an authentication can be cached. Default: 30000" },
 				"enableSessions": { "type": "boolean", "description": "Enable cookie-based sessions. Default: true" },

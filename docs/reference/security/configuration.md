@@ -30,10 +30,26 @@ Automatically authorizes requests from a loopback IP address (such as `127.0.0.1
 Three things to know before relying on either setting:
 
 - **It is read once at startup.** Changing it does not affect a running instance; restart Harper for the new value to take effect.
-- **A same-host reverse proxy makes remote traffic look local.** If a proxy on the Harper node forwards to Harper, requests arrive from `127.0.0.1` however remote the original client was, so leaving this enabled authorizes those clients as superuser. Choosing a non-loopback target URL does not avoid this.
+- **A same-host reverse proxy makes remote traffic look local.** If a proxy on the Harper node forwards to Harper, requests arrive from `127.0.0.1` however remote the original client was, so leaving this enabled can authorize those clients as superuser. Choosing a non-loopback target URL does not avoid this. The [header checks below](#which-loopback-requests-are-covered) refuse them only if the proxy passes on a `Host` or an `Origin` that names another host, so do not rely on them.
 - **It does not gate the operations API domain socket.** A connection arriving on that socket is authorized as superuser regardless of this setting, which is what lets local `harper` CLI commands work without credentials. Disabling this option therefore does not protect a proxy whose upstream is the socket — do not expose the socket through a proxy, and treat filesystem permissions on it as the access control.
 
 For why this matters to a CI pipeline whose token has expired, see [Token credentials for CI/CD](../cli/authentication.md#token-credentials-for-cicd).
+
+#### Which loopback requests are covered
+
+<VersionBadge type="changed" version="v5.5.0" />
+
+An HTTP or WebSocket request from a loopback address, which is `127.0.0.x` or `::1`, is authorized automatically only when its headers are consistent with it being sent from this machine:
+
+- `Host`, or `:authority` in HTTP/2, names loopback when present: `localhost`, a name ending in `.localhost`, `127.x.x.x` or `[::1]`, on any port.
+- `Origin`, when present, is an `http` or `https` origin on one of those hosts, on any port. A frontend dev server on `http://localhost:5173` can call Harper without credentials.
+- Without an `Origin`, `Sec-Fetch-Site`, when present, is `same-origin`, `same-site` or `none`, unless the browser is following a link to a page. Browsers treat `localhost` and `127.0.0.1` as different sites, so a page that loads images, scripts or frames from Harper needs to use the same host name for both.
+
+Clients that are not browsers, such as `curl` and scripts, normally send only `Host`, so they are covered when they connect to a loopback name.
+
+Any other request is treated like one from a remote client: it can use public endpoints, and needs credentials for the rest. That includes a request that reaches a local Harper through any other name or address, such as `0.0.0.0`, the machine's own host name, a name in your hosts file, an application's configured `host`, `host.docker.internal`, or a tunnel that keeps its public host name. Send credentials with it, or use `localhost` or a name ending in `.localhost` instead. Harper logs a warning naming the header, once for each header and thread.
+
+The check goes by host names, so it covers every page served from `localhost`, including those of other local programs. Set `authorizeLocal` to `false` if this machine serves pages that you do not trust, or while it is on a network that you do not trust.
 
 #### Local request identity
 

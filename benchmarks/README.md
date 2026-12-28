@@ -85,7 +85,7 @@ outside the checkout or add a suitable ignore rule before running. Do not commit
 generated output or test databases.
 
 Compare throughput, API latency, CPU, event-loop delay, RSS and exported/persisted
-rows with identical settings on the same host. Both profiles use fulltext 0.9.0;
+rows with identical settings on the same host. Both profiles use the pinned fulltext;
 this does not measure the engine upgrade's always-on accounting cost. Histograms
 and snapshot-byte observations remain off. Short runs report
 `qualificationSufficient: false`; full-cadence runs require at least 60000 ms and

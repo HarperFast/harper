@@ -307,8 +307,8 @@ suite('deployed full-text fields and native search', (ctx: ContextWithHarper) =>
 		const packageJson = JSON.parse(await readFile(resolve(import.meta.dirname, '../..', 'package.json'), 'utf8'));
 		assert.strictEqual(info.packageVersion, packageJson.optionalDependencies['@harperfast/fulltext']);
 		assert.strictEqual(info.mutationBatchApiVersion, 5);
-		assert.strictEqual(info.nativeAbiVersion, 14);
-		assert.strictEqual(info.queryApiVersion, 8);
+		assert.strictEqual(info.nativeAbiVersion, 17);
+		assert.strictEqual(info.queryApiVersion, 10);
 		assert.strictEqual(info.telemetryApiVersion, 1);
 		assert.ok(info.queryClassIsolationMinimumSearchThreads > 0);
 		const description = await operation({ operation: 'describe_table', schema: 'data', table: 'Product' });

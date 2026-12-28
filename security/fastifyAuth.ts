@@ -12,6 +12,7 @@ import * as _tokenAuthentication from './tokenAuthentication.ts';
 const tokenAuthentication = _tokenAuthentication;
 import { AccessViolation } from '../utility/errors/hdbError.ts';
 import { authentication } from './auth.ts';
+import { clientAddressOf } from './networkAccess.ts';
 import {
 	bearerTokenRejection,
 	deferredCredentialRejectionError,
@@ -50,14 +51,15 @@ export function authorize(req: any, res: any, next: any) {
 	// bunDelegateToNodeServer strips it from real network requests before injecting into Fastify,
 	// so it is only safe to trust under Bun — on Node.js the raw socket path delivers headers
 	// directly to Fastify with no stripping, so a forged header could bypass auth.
-	if (typeof globalThis.Bun !== 'undefined') {
+	if (typeof globalThis.Bun !== 'undefined' && req.raw?.user === undefined) {
 		const preAuthUser = req.headers?.[INTERNAL_USER_HEADER];
 		if (preAuthUser) return next(null, JSON.parse(preAuthUser));
 		// No pre-auth header: auth.ts didn't run for this port (ops API). Mirror what Node.js does via
 		// baseRequest — build a shim request and call authentication() so AUTHORIZE_LOCAL can apply.
 		const shimRequest = {
 			headers: { asObject: Object.assign({}, req.headers) },
-			ip: req.socket?.remoteAddress ?? '',
+			// inject() gives the request a socket of its own
+			ip: clientAddressOf(req) ?? '',
 			isOperationsServer: true,
 			method: req.method,
 			url: req.url,
