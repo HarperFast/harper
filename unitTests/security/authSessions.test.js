@@ -206,6 +206,21 @@ describe('authentication session helpers', function () {
 			assert.strictEqual(response.headers.get('Set-Cookie'), undefined);
 			assert.strictEqual((await storedSession(cookie)).user, null);
 		});
+
+		it('retires the refused row when the sign-out follows another write in the same request', async () => {
+			const { response } = await authenticate(remoteRequest({ cookie }), async (request) => {
+				await request.session.update({ cart: ['gadget'] });
+				await request.session.update({ user: null });
+			});
+			const replacement = sessionCookie(response);
+			assert.notStrictEqual(replacement, cookie);
+			try {
+				assert.strictEqual((await storedSession(replacement)).user, null);
+				assert.ok(!(await storedSession(cookie)), 'restoring the user must not revive the signed-out cookie');
+			} finally {
+				await databases.system.hdb_session.delete(sessionIdOf(replacement));
+			}
+		});
 	});
 
 	it('accepts a session principal supplied by the override without a stored user', async () => {

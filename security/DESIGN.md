@@ -96,8 +96,8 @@ In `vm` and `vm-current-context`, all four entry points (ESM `linker`, both `imp
 
 - It is refused only where nothing can replace it. An upgrade keeps the rejection, or the socket would open as anonymous for a browser that believes it is signed in. The native Operations API defers to `authorize`, so `login`, `logout` and public assets stay reachable.
 - `isMissingUserView` knows the built-in username-only view by provenance, even through an override. A resolver that builds its own principal owns its revocation.
-- A sign-in deletes the refused row in the transaction that stores the new one, while it still names that user, so a recreated username cannot revive it. `user: null` on the presented ID overwrites it. Any other write takes a fresh ID and leaves it: a replica still waiting for the user record also reports a missing user, and reusing the row would erase fields the request cannot see.
-- `failedSessions` audits a retained cookie once per thread per cache TTL. Audit events omit session IDs, which are credentials.
+- A sign-in or sign-out deletes the refused row in the transaction that stores the new one, while it still names that user, so a recreated username cannot revive it; a sign-out on the presented ID overwrites it instead. Any other write takes a fresh ID and leaves it: a replica still waiting for the user record also reports a missing user, and reusing the row would erase fields the request cannot see.
+- `failedSessions` audits a retained cookie once per thread until the cache TTL or `invalidateUser` clears it. Audit events omit session IDs, which are credentials.
 
 ## A request's session helpers are bound module functions, never function literals assigned to a property (`security/auth.ts`)
 

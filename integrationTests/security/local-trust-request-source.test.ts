@@ -144,6 +144,37 @@ suite('authorizeLocal covers only requests sent from this machine', (ctx: Contex
 		}
 	});
 
+	test(
+		'a cache can tell an answer to a removed user from one to the local user',
+		{ skip: process.env.HARPER_RUNTIME === 'bun' && 'Bun Operations API does not provide the login session helper' },
+		async () => {
+			const username = 'removed_local_cookie';
+			const password = 'Local-trust-test!';
+			const operation = async (body: object, headers = {}) => {
+				const [status, result, responseHeaders] = await send(
+					operations,
+					'POST',
+					{ ...JSON_BODY, ...headers },
+					JSON.stringify(body)
+				);
+				strictEqual(status, 200, JSON.stringify(result));
+				return responseHeaders;
+			};
+			const Origin = new URL(whoAmI).origin;
+			await operation({ operation: 'add_role', role: username, permission: { super_user: false } });
+			await operation({ operation: 'add_user', username, password, role: username, active: true });
+			const login = await operation({ operation: 'login', username, password }, { Origin });
+			const Cookie = login['set-cookie']!.map((value) => value.split(';')[0]).join('; ');
+			strictEqual((await send(whoAmI, 'GET', { Origin, Cookie }))[1].username, username);
+			await operation({ operation: 'drop_user', username });
+
+			const [, refused, { vary }] = await send(whoAmI, 'GET', { Origin, Cookie });
+			strictEqual(refused.username, null);
+			ok(vary?.split(', ').includes('Cookie'), `${vary} without Cookie`);
+			strictEqual((await send(whoAmI, 'GET', { Origin }))[1].username, 'local');
+		}
+	);
+
 	// isLocalPeerAddress() accepts only 127.0.0.x, so on Linux the rest of 127.0.0.0/8 can stand in for another machine
 	test(
 		'a client on another machine that names localhost: no user',

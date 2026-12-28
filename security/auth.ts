@@ -208,6 +208,7 @@ export async function authentication(request, nextHandler) {
 	// a 401 that gets rewritten to a login-redirect 302 below must still be treated as
 	// identity-dependent by applyResponseHeaders
 	let wasUnauthorized = false;
+	let rejectedStoredSession = false;
 	let sessionState: SessionState | undefined;
 	try {
 		if (origin) {
@@ -243,7 +244,6 @@ export async function authentication(request, nextHandler) {
 			}
 		}
 		let sessionId;
-		let rejectedStoredSession = false;
 		let session;
 		let principalRow;
 		let principalFault;
@@ -632,15 +632,21 @@ export async function authentication(request, nextHandler) {
 				else response.headers.set('WWW-Authenticate', authenticationChallenge(authorization?.split(' ', 1)[0]));
 			}
 		}
-		return applyResponseHeaders(request, response, responseHeaders, wasUnauthorized);
+		return applyResponseHeaders(request, response, responseHeaders, wasUnauthorized, rejectedStoredSession);
 	} catch (error) {
-		throw applyResponseHeaders(request, error, responseHeaders, wasUnauthorized);
+		throw applyResponseHeaders(request, error, responseHeaders, wasUnauthorized, rejectedStoredSession);
 	} finally {
 		if (sessionState) sessionState.responseHeaders = null;
 	}
 }
 
-function applyResponseHeaders(request, response, responseHeaders: any[], wasUnauthorized: boolean) {
+function applyResponseHeaders(
+	request,
+	response,
+	responseHeaders: any[],
+	wasUnauthorized: boolean,
+	rejectedStoredSession = false
+) {
 	const l = responseHeaders.length;
 	// a response is identity-dependent if a principal was resolved (Authorization/session/mTLS) or
 	// if we are rejecting the credentials (401, possibly rewritten to a login redirect); such a
@@ -663,8 +669,11 @@ function applyResponseHeaders(request, response, responseHeaders: any[], wasUnau
 			headers.set(name, responseHeaders[i++]);
 		}
 		if (corsEnabled || sourceDependent) addVaryHeader(headers, 'Origin');
-		if (sourceDependent)
+		if (sourceDependent) {
 			for (const name of ['Sec-Fetch-Site', 'Sec-Fetch-Mode', 'Sec-Fetch-Dest']) addVaryHeader(headers, name);
+			// the same request without its refused cookie can be the local user
+			if (rejectedStoredSession) addVaryHeader(headers, 'Cookie');
+		}
 		// #1565: keep identity-dependent responses out of shared caches. An explicit
 		// `public`/`s-maxage` set by the app is RFC 9111's opt-in for shared-caching an
 		// authenticated response, so that is trusted as-is — but only for successfully
@@ -762,9 +771,12 @@ function prepareSessionChange(
 	const { request, headers, origin } = state;
 	let sessionId = options.nextSessionId || options.endingSession ? undefined : state.sessionId;
 	const refused = state.refusedSession;
+	const signOut = updatedSession.user === null;
 	// A write that sets no user leaves the refused row for a replica that still has its user.
-	if (refused && sessionId === refused.id && updatedSession.user !== null) sessionId = undefined;
-	const superseded = updatedSession.user != null || options.pendingPrincipal ? refused : undefined;
+	if (refused && sessionId === refused.id && !signOut) sessionId = undefined;
+	const signIn = updatedSession.user != null || options.pendingPrincipal;
+	// a sign-out on the refused ID overwrites that row, so it needs the delete only once the request has moved off it
+	const superseded = signIn || (signOut && sessionId !== refused?.id) ? refused : undefined;
 	const endingSession =
 		options.endingSession && options.endingSession !== superseded?.id ? options.endingSession : undefined;
 	const expires = env.get(CONFIG_PARAMS.AUTHENTICATION_COOKIE_EXPIRES);
