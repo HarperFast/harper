@@ -595,7 +595,7 @@ function setField(record, name: string, value) {
 		Object.defineProperty(record, name, { value, writable: true, enumerable: true, configurable: true });
 	else record[name] = value;
 }
-// after a delete, the object's record is a copy of its own that later deletes edit, so what is saved must not be it
+// later deletes edit this object's private record, so save a copy
 function copyWithoutDeletedKeys(state) {
 	return hasDeletedKeys(state) ? { ...state.getRecord() } : undefined;
 }
@@ -663,10 +663,7 @@ function withoutTracked(value, depth: number, visited?: Map<object, any>) {
 	const prototype = Object.getPrototypeOf(value);
 	let isArray = prototype === Array.prototype;
 	if (!isArray && prototype !== ObjectPrototype) {
-		if (isTracked(value)) {
-			const data = collapseData(value);
-			return depth === 0 ? data : editableCopy(data);
-		}
+		if (isTracked(value)) return collapseData(value);
 		isArray = Array.isArray(value);
 		if (!isArray && !isPlainObject(value)) return value;
 	}
@@ -692,18 +689,6 @@ function withoutTracked(value, depth: number, visited?: Map<object, any>) {
 	}
 	return copy ?? value;
 }
-// stored data that a plain object brings into a write: it is frozen or shared, and validation converts values in place
-function editableCopy(value) {
-	if (value === null || typeof value !== 'object') return value;
-	if (Array.isArray(value)) return value.map(editableCopy);
-	if (!isPlainObject(value)) return value;
-	const copy = { ...value };
-	for (const key in copy) {
-		const child = copy[key];
-		if (child !== null && typeof child === 'object') copy[key] = editableCopy(child);
-	}
-	return copy;
-}
 // copies a plain object or array itself too, so a later edit of the assigned one is not in what is saved
 function detachedData(value) {
 	const data = plainData(value);
@@ -721,16 +706,15 @@ export function plainPayload(payload) {
 	if (typeof payload.toJSON === 'function') return payload;
 	let copy;
 	for (const key of Object.keys(payload)) {
-		const value = payload[key];
-		const field = isTracked(value) ? editableCopy(collapseData(value)) : plainData(value);
-		if (field === value) continue;
+		const field = plainData(payload[key]);
+		if (field === payload[key]) continue;
 		copy ??= Object.setPrototypeOf({ ...payload }, Object.getPrototypeOf(payload));
 		copy[key] = field;
 	}
 	return copy ?? payload;
 }
 export function plainRoot(payload) {
-	return payload?.[TRACKED_STATE] ? editableCopy(collapseData(payload)) : payload;
+	return payload?.[TRACKED_STATE] ? { ...collapseData(payload) } : payload;
 }
 const hasOwnProperty = Object.prototype.hasOwnProperty;
 // a data member named getRecord (JSON can carry one) does not make a value a tracked wrapper
@@ -739,6 +723,11 @@ function isTracked(value) {
 }
 function pendingChanges(target) {
 	return isTracked(target) ? stateOf(target).getChanges?.() : undefined;
+}
+/** Where validation converts a field of a nested value: in place, or in a copy of a stored one, which is frozen */
+export function convertible(value) {
+	if (!Object.isFrozen(value)) return value;
+	return Array.isArray(value) ? value.slice() : isPlainObject(value) ? { ...value } : value;
 }
 /** Whether a write sets a field of a nested value, rather than carrying it in a stored object */
 export function assignsField(value, name: string): boolean {

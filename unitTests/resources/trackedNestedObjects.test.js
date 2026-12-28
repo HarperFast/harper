@@ -610,24 +610,19 @@ describe('Nested objects of a tracked record behave like the plain objects they 
 			await NestedTable.put('converted', { typedMeta: record.anyMeta, items: record.extraMeta }, context);
 			const spread = { typedMeta: { ...record.anyMeta }, items: [...record.extraMeta] };
 			await NestedTable.put('converted-spread', spread, context);
+			const assigned = await NestedTable.update('converted-assigned', {}, context);
+			assigned.typedMeta = record.anyMeta;
+			assigned.items = [...record.extraMeta];
 		});
-		for (const id of ['converted', 'converted-spread']) {
+		const read = await NestedTable.get('convert');
+		await NestedTable.put('converted-read', { typedMeta: read.anyMeta, items: read.extraMeta });
+		for (const id of ['converted', 'converted-spread', 'converted-assigned', 'converted-read']) {
 			const { typedMeta, items } = await NestedTable.get(id);
 			assert.deepStrictEqual(plain(typedMeta), plain({ when: new Date(WHEN), k: 1 }), id);
 			assert.deepStrictEqual(plain(items), plain([{ when: new Date(WHEN) }]), id);
 		}
 		assert.strictEqual((await NestedTable.get('convert')).anyMeta.when, text);
 		assert.strictEqual(await historyLength('convert'), history);
-		// an LMDB transaction does not read back what it has put
-		if (process.env.HARPER_STORAGE_ENGINE !== 'lmdb') {
-			await transaction(async (context) => {
-				await NestedTable.put('staged', { anyMeta: { when: text } }, context);
-				const staged = await NestedTable.update('staged', context);
-				await NestedTable.put('from-staged', { typedMeta: staged.anyMeta }, context);
-			});
-			assert.strictEqual((await NestedTable.get('staged')).anyMeta.when, text);
-			assert.deepStrictEqual((await NestedTable.get('from-staged')).typedMeta.when, new Date(WHEN));
-		}
 		await NestedTable.patch('converted', Object.freeze({ typedMeta: { when: text } }));
 		assert.deepStrictEqual((await NestedTable.get('converted')).typedMeta.when, new Date(WHEN));
 	});

@@ -233,6 +233,7 @@ import {
 	plainPayload,
 	plainRoot,
 	assignsField,
+	convertible,
 	ASSERT_TRACKED_WRITABLE,
 	GET_TRACKED_WRITE_GENERATION,
 } from './tracked.ts';
@@ -5960,7 +5961,7 @@ export function makeTable(options): TableResourceClass {
 					);
 				}
 				if (typeof updates === 'object' && updates) {
-					// these become the instance's changes, so a nested object of another record must not be them
+					// the instance edits these as its changes, so they must not be another record's nested object
 					updates = plainRoot(updates);
 					if (fullUpdate) {
 						// legacy full update where we need to update the entire record, but the instance needs to continue
@@ -12779,6 +12780,7 @@ export function makeTable(options): TableResourceClass {
 							);
 						} else {
 							const properties = attribute.properties;
+							let converted = value;
 							for (let i = 0, l = properties.length; i < l; i++) {
 								const attribute = properties[i];
 								if (attribute.relationship || attribute.computed) {
@@ -12792,7 +12794,9 @@ export function makeTable(options): TableResourceClass {
 									continue;
 								}
 								const updated = validateValue(value[attribute.name], attribute, name + '.' + attribute.name);
-								if (updated !== undefined) value[attribute.name] = updated;
+								if (updated === undefined) continue;
+								if (converted === value) converted = convertible(value);
+								converted[attribute.name] = updated;
 							}
 							if (attribute.sealed) {
 								for (const key in value) {
@@ -12805,6 +12809,7 @@ export function makeTable(options): TableResourceClass {
 									}
 								}
 							}
+							if (converted !== value) return converted;
 						}
 					} else {
 						switch (attribute.type) {
@@ -12886,11 +12891,15 @@ export function makeTable(options): TableResourceClass {
 							case 'array':
 								if (Array.isArray(value)) {
 									if (attribute.elements) {
+										let converted = value;
 										for (let i = 0, l = value.length; i < l; i++) {
 											const element = value[i];
 											const updated = validateValue(element, attribute.elements, name + '[*]');
-											if (updated !== undefined) value[i] = updated;
+											if (updated === undefined) continue;
+											if (converted === value) converted = convertible(value);
+											converted[i] = updated;
 										}
+										if (converted !== value) return converted;
 									}
 								} else addError(name, 'type', `Value ${stringify(value)} in property ${name} must be an Array`);
 
