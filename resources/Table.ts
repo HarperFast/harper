@@ -58,8 +58,6 @@ import {
 	SEARCH_AUTHORIZATION,
 	SEARCH_OPENING,
 	WRITE_CONDITION,
-	recordCreations,
-	BIND_ADMISSION,
 	transformForSelect,
 	nestedSelectTransform,
 	defaultAllowReads,
@@ -70,6 +68,7 @@ import {
 	registerPrimitiveIdGet,
 	LoadingResource,
 	NOT_HANDLED,
+	allowArrayPut,
 } from './Resource.ts';
 import { settleBeforeDeadline, when, promiseNormalize } from '../utility/when.ts';
 import { CHECKS_BUDGET, EventLoopBudget, observePending } from '../utility/eventLoopBudget.ts';
@@ -1597,7 +1596,6 @@ interface TableResourceInstance<Record extends object = any> {
 	getUpdatedTime(): number;
 	[ASSERT_TRACKED_WRITABLE](generation?: WriteGeneration): void;
 	[GET_TRACKED_WRITE_GENERATION](): WriteGeneration;
-	[BIND_ADMISSION](user: User, exists: boolean): void;
 	post(target: RequestTargetOrId, newRecord: Partial<Record & RecordObject>): Promise<Record & Partial<RecordObject>>;
 	get isCollection(): boolean;
 	connect(
@@ -5863,20 +5861,6 @@ export function makeTable(options): TableResourceClass {
 			}
 		}
 
-		[BIND_ADMISSION](user: User, exists: boolean): void {
-			if (this.isCollection || residencyPolicy) return;
-			const permission = getTablePermissions(user);
-			if (
-				permission?.insert &&
-				permission.update &&
-				!(permission.attribute_permissions?.length > 0) &&
-				this.allowCreate === TableResource.prototype.allowCreate &&
-				this.allowUpdate === TableResource.prototype.allowUpdate
-			)
-				return;
-			txnForContext(this.getContext())?.bindPresence(primaryStore, this.getId(), exists);
-		}
-
 		/**
 		 * Determine if the user is allowed to update data from the current resource
 		 * @deprecated Override the resource operation for application-specific authorization.
@@ -7454,7 +7438,10 @@ export function makeTable(options): TableResourceClass {
 				if ((target as any).checkPermission) {
 					// requesting authorization verification
 					try {
-						allowed = this.allowUpdate((context as any).user, record, context);
+						allowed =
+							this.isCollection && Array.isArray(record)
+								? allowArrayPut(this, (context as any).user, record, context)
+								: this.allowUpdate((context as any).user, record, context);
 					} catch {
 						throw new AccessViolation((context as any).user);
 					}
@@ -15088,16 +15075,15 @@ export function makeTable(options): TableResourceClass {
 		resource: TableResource<Record>,
 		user: User,
 		newData: Record | Promise<Record>,
-		context: Context,
-		createsRecord?: boolean
+		context: Context
 	): boolean | Promise<boolean> {
-		if (resource.isCollection || createsRecord || recordCreations.has(resource)) {
+		if (resource.isCollection) {
 			const tablePermission = getTablePermissions(user);
 			if (tablePermission?.insert) {
 				const attribute_permissions = tablePermission.attribute_permissions;
 				if (attribute_permissions?.length > 0) {
 					if (typeof (newData as any)?.then === 'function')
-						return (newData as any).then((data: Record) => allowTableCreate(resource, user, data, context, true));
+						return (newData as any).then((data: Record) => allowTableCreate(resource, user, data, context));
 					if (Array.isArray(newData)) return false;
 					const attrsForType = attributesAsObject(attribute_permissions, 'insert');
 					for (const key in materialized(newData)) {

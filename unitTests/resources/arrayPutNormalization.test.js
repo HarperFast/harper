@@ -45,17 +45,17 @@ describe('default-mode array put normalization', () => {
 		return (await recordsOf(kind)).map((record) => record.id).sort();
 	}
 
-	it('keeps one collection-entry allowCreate verdict for an array put', async function () {
+	it('asks allowCreate and allowUpdate once each, with the whole array, for an array put', async function () {
 		const createCalls = [];
-		let updateCalls = 0;
+		const updateCalls = [];
 		class InstancePut extends Docs {
 			allowCreate(_user, batch) {
 				createCalls.push({ batch, owner: this.owner });
 				return true;
 			}
-			allowUpdate() {
-				updateCalls++;
-				return false;
+			allowUpdate(_user, batch) {
+				updateCalls.push({ batch, owner: this.owner });
+				return true;
 			}
 		}
 		const batch = [
@@ -63,10 +63,11 @@ describe('default-mode array put normalization', () => {
 			{ id: 'instance-put-b', kind: 'instance-put' },
 		];
 		await InstancePut.put(batch, { user: alice, authorize: true });
-		assert.strictEqual(createCalls.length, 1);
-		assert.strictEqual(createCalls[0].batch, batch);
-		assert.strictEqual(createCalls[0].owner, undefined);
-		assert.strictEqual(updateCalls, 0);
+		for (const calls of [createCalls, updateCalls]) {
+			assert.strictEqual(calls.length, 1);
+			assert.strictEqual(calls[0].batch, batch);
+			assert.strictEqual(calls[0].owner, undefined);
+		}
 		assert.deepStrictEqual(await idsOf('instance-put'), ['instance-put-a', 'instance-put-b']);
 	});
 

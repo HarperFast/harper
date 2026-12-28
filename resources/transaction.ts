@@ -101,12 +101,10 @@ export function transaction<T>(
 		}
 	}
 	function onCommitError(error, result) {
-		const cleanupFailed = (cleanupError) => harperLogger.debug?.('closing results after a failed commit', cleanupError);
 		try {
-			const closing = typeof result?.onDone === 'function' ? result.onDone() : undefined;
-			if (typeof closing?.then === 'function') closing.then(undefined, cleanupFailed);
+			if (typeof result?.onDone === 'function') result.onDone();
 		} catch (cleanupError) {
-			cleanupFailed(cleanupError);
+			harperLogger.debug?.('closing results after a failed commit', cleanupError);
 		}
 		abortAndThrow(error, false);
 	}

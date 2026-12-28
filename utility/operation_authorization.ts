@@ -173,9 +173,8 @@ requiredPermissions.set(
 	write.upsert.name,
 	new permission(false, [INSERT_PERM, UPDATE_PERM], terms.OPERATIONS_ENUM.UPSERT)
 );
-// Same grants as `upsert`, and the same as REST `PUT` enforces: creating needs insert, replacing an
-// existing record needs update. A full replace can DROP attributes, which is why the
-// attribute-scoped denial below applies to it.
+// Same grants as `upsert` and a REST array `PUT`; a single-record REST `PUT` checks only update. A full
+// replace can DROP attributes, which is why the attribute-scoped denial below applies to it.
 requiredPermissions.set(write.put.name, new permission(false, [INSERT_PERM, UPDATE_PERM], terms.OPERATIONS_ENUM.PUT));
 requiredPermissions.set(
 	search.searchByConditions.name,

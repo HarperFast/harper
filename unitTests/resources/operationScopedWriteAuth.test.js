@@ -68,18 +68,18 @@ describe('operation-scoped write authorization', () => {
 	}
 
 	describe('loadAsInstance=false', () => {
-		it('authorizes an array put once with allowUpdate and the original batch', async function () {
-			const calls = [];
-			let createCalls = 0;
+		it('asks allowCreate and allowUpdate once each, with the original batch, for an array put', async function () {
+			const updateCalls = [];
+			const createCalls = [];
 			class CollectionPut extends Docs {
 				static loadAsInstance = false;
 				allowUpdate(_user, batch) {
-					calls.push({ batch, isCollection: this.isCollection, owner: this.owner });
+					updateCalls.push({ batch, isCollection: this.isCollection, owner: this.owner });
 					return true;
 				}
-				allowCreate() {
-					createCalls++;
-					return false;
+				allowCreate(_user, batch) {
+					createCalls.push({ batch, isCollection: this.isCollection, owner: this.owner });
+					return true;
 				}
 			}
 			const batch = [
@@ -87,11 +87,12 @@ describe('operation-scoped write authorization', () => {
 				{ id: 'false-put-b', owner: 'bob', kind: 'false-put', label: 'two' },
 			];
 			await CollectionPut.put(batch, { user: alice, authorize: true });
-			assert.strictEqual(calls.length, 1);
-			assert.strictEqual(calls[0].batch, batch);
-			assert.strictEqual(calls[0].isCollection, true);
-			assert.strictEqual(calls[0].owner, undefined);
-			assert.strictEqual(createCalls, 0);
+			for (const calls of [createCalls, updateCalls]) {
+				assert.strictEqual(calls.length, 1);
+				assert.strictEqual(calls[0].batch, batch);
+				assert.strictEqual(calls[0].isCollection, true);
+				assert.strictEqual(calls[0].owner, undefined);
+			}
 			assert.deepStrictEqual(await idsOf('false-put'), ['false-put-a', 'false-put-b']);
 		});
 
