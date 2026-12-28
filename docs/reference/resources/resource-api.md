@@ -251,7 +251,7 @@ As in any JavaScript, a spread is shallow: a sub-object it carries along is stil
 It differs from a plain object in three ways:
 
 - `structuredClone(product.details)` throws a `DataCloneError`. Clone the sub-object of a record read with `Product.get()` instead.
-- `Object.freeze(product.details)`, `Object.seal()` and `Object.preventExtensions()` throw a `TypeError`.
+- `Object.freeze(product.details)`, `Object.seal()` and `Object.preventExtensions()` throw a `TypeError`, and so does `Object.defineProperty()` for anything but an ordinary writable value.
 - A stored property hides a sub-object method of the same name, such as `set` or `getProperty`.
 
 The record itself is a Resource instance, not a sub-object, so `{ ...product }` does not copy its stored properties.

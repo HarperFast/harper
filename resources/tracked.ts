@@ -536,8 +536,7 @@ export class GenericTrackedObject<T extends object = any> {
 		},
 		defineProperty(target, name, descriptor) {
 			if (typeof name === 'symbol') return Reflect.defineProperty(target, name, descriptor);
-			// refused unless it is what an assignment makes, which is all a record can hold; an omitted flag keeps a held
-			// property as it is and is false for a new one
+			// refused unless it is what an assignment makes, which is all a record can hold
 			const held = target.#holds(name);
 			const { writable = held, enumerable = held, configurable = held } = descriptor;
 			if (!('value' in descriptor && writable && enumerable && configurable)) return false;
@@ -653,7 +652,8 @@ const TOO_DEEP = Symbol('too-deep');
 const MAX_DEPTH = 1000;
 /**
  * The value with each nested tracked object and array in it, as a spread carries along, replaced by its data. Only plain
- * objects and arrays are walked; a value that holds none, or that refers to itself, is returned as it is.
+ * objects and arrays are walked; a value that holds none, or is deeper than MAX_DEPTH (it may refer to itself), is
+ * returned as it is.
  */
 function plainData(value, dataOf = collapseData) {
 	if (!hasTrackedValues) return value;
@@ -692,7 +692,7 @@ function withoutTracked(value, dataOf, depth: number) {
 	}
 	return copy ?? value;
 }
-// validation converts values in place, as it could in the tracked object, and a stored record is frozen
+// validation converts values in place, and a stored record is frozen
 function editableData(value) {
 	if (value === null || typeof value !== 'object') return value;
 	const data = isTracked(value) ? collapseData(value) : value;
@@ -702,7 +702,6 @@ function editableData(value) {
 	for (const key in copy) copy[key] = editableData(copy[key]);
 	return copy;
 }
-/** What a write is given as its record, patch or message, with data of its own for each nested tracked object */
 export function plainPayload(payload) {
 	return plainData(payload, editableData);
 }
@@ -951,7 +950,7 @@ export function collapseChanges(target, changes, includeOwnProperties: boolean |
 			const state = stateOf(value);
 			if (source && state.getRecord() === source[key] && !hasChanges(state)) committed = OMITTED;
 			else committed = state.constructor === Array ? materializeArray(state) : collapseData(state);
-		} else committed = plainData(value);
+		} else committed = plainData(value, editableData);
 		if (committed !== value && patch === changes) {
 			patch = Object.create(null);
 			for (const priorKey in changes) {

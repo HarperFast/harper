@@ -627,6 +627,35 @@ describe('Nested objects of a tracked record behave like the plain objects they 
 		assert.deepStrictEqual((await NestedTable.get('converted')).typedMeta.when, new Date(WHEN));
 	});
 
+	it('converts a stored value in an array that is reassigned from its own elements', async () => {
+		const text = new Date(WHEN).toISOString();
+		const Items = table({
+			table: 'NestedItems',
+			database: 'test_nested_tracked',
+			attributes: [
+				{ name: 'id', isPrimaryKey: true },
+				{ name: 'items', type: 'array', elements: { type: 'NestedMeta', properties: nestedProperties } },
+			],
+		});
+		// a source's record is stored without validation, so its dates can be text
+		Items.sourcedFrom({
+			get: () => ({ items: [{ name: 'a', when: text }, { name: 'b' }, { name: 'c', when: text }] }),
+		});
+		await Items.get('one');
+		await waitFor(() => Items.primaryStore.getEntry('one')?.value, { message: 'the fill to commit' });
+		await transaction(async (context) => {
+			const record = await Items.update('one', context);
+			record.items = record.items.filter((item) => item.name !== 'b');
+		});
+		assert.deepStrictEqual(
+			plain(Items.primaryStore.getEntry('one').value.items),
+			plain([
+				{ name: 'a', when: new Date(WHEN) },
+				{ name: 'c', when: new Date(WHEN) },
+			])
+		);
+	});
+
 	it('applies the rules of a sealed type with a computed attribute to a spread and a delete', async () => {
 		const Strict = table({
 			table: 'NestedStrict',
