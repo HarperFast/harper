@@ -216,32 +216,30 @@ describe('getReplicationRecipients', () => {
 		expect(getDrainPeers(database).unidentified).to.deep.equal(['10.1.2.3']);
 	});
 
-	it("lets a removal ask a peer that this node's own row does not name", async () => {
+	const withStoredRow = (name, row, check) => {
 		const { primaryStore } = getHDBNodeTable();
-		const self = getThisNodeName();
-		const existing = primaryStore.getSync(self);
-		await primaryStore.put(self, { name: self, replicates: { sendsTo: [{ target: 'recipient-one' }] } });
+		const getSync = primaryStore.getSync;
+		primaryStore.getSync = (key, ...rest) => (key === name ? row : getSync.call(primaryStore, key, ...rest));
 		try {
+			check();
+		} finally {
+			primaryStore.getSync = getSync;
+		}
+	};
+
+	it("lets a removal ask a peer that this node's own row does not name", () => {
+		const name = getThisNodeName();
+		withStoredRow(name, { name, replicates: { sendsTo: [{ target: 'recipient-one' }] } }, () => {
 			expect(recipients({ databases: '*', nodes }, DB)).to.deep.equal(['recipient-one']);
 			expect(getDrainPeers(DB).peers).to.deep.equal(['recipient-one', 'recipient-two']);
-		} finally {
-			if (existing) await primaryStore.put(self, existing);
-			else await primaryStore.remove(self);
-		}
+		});
 	});
 
 	it('drops a route-only peer once its name is removed, before the peer list is republished', () => {
 		const name = 'recipient-routed';
-		const { primaryStore } = getHDBNodeTable();
 		recipients({ databases: '*', routes: [{ hostname: name }], nodes: [] }, DB);
 		expect(routeOnlyPeer(name)?.name).to.equal(name);
 		expect(routeOnlyPeer(undefined)).to.equal(undefined);
-		const getSync = primaryStore.getSync;
-		primaryStore.getSync = (key, ...rest) => (key === name ? null : getSync.call(primaryStore, key, ...rest));
-		try {
-			expect(routeOnlyPeer(name)).to.equal(undefined);
-		} finally {
-			primaryStore.getSync = getSync;
-		}
+		withStoredRow(name, null, () => expect(routeOnlyPeer(name)).to.equal(undefined));
 	});
 });
