@@ -17,8 +17,16 @@ function run() {
 	let releaseCommit;
 	// This thread never declares the table: it knows only what the catalog and the schema messages tell it.
 	const tableNamed = (name) => resetDatabases()[DATABASE][name];
+	const opened = new Map();
 	const commands = {
-		open: ({ table }) => void tableNamed(table),
+		open: ({ table }) => void opened.set(table, tableNamed(table)),
+		// through the handle this thread already holds, without a reload of its own
+		async searchOpened({ table, seed }) {
+			const ids = [];
+			const sort = { attribute: 'vec', target: vectorOf(seed) };
+			for await (const { id } of opened.get(table).search({ sort, select: ['id'], limit: 100 })) ids.push(id);
+			return ids;
+		},
 		put: ({ table, id, seed }) => tableNamed(table).put({ id, vec: vectorOf(seed) }),
 		async startWriting({ table, part, parts, rows }) {
 			const Table = tableNamed(table);

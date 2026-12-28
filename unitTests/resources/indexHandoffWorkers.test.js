@@ -110,6 +110,20 @@ describe('an index build that starts from nothing, with other threads holding th
 		assert.strictEqual((await search(Changed, vectorOf(901), 5))[0], 'job');
 	});
 
+	for (const [destination, options] of Object.entries({ 'JS graph': EUCLIDEAN, 'native plane': NATIVE })) {
+		it(`lets a job worker search the table it holds once its index is rebuilt as a ${destination}`, async () => {
+			const job = await start(THREAD_TYPES.JOB);
+			const name = `JobSearch${destination.slice(0, 2)}`;
+			await populate(name, COSINE);
+			await job.call('open', { table: name });
+			assert.strictEqual((await job.call('searchOpened', { table: name, seed: 3 })).length, ROWS);
+			const Changed = declare(name, options);
+			await Changed.indexingOperation;
+			await assertFindsEveryRow(Changed);
+			assert.strictEqual((await job.call('searchOpened', { table: name, seed: 3 })).length, ROWS);
+		});
+	}
+
 	it('counts a thread that never answers only once it has ended, whichever thread asks', async () => {
 		const silent = await start();
 		const asking = await start();

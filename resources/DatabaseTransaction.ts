@@ -3739,7 +3739,8 @@ export class DatabaseTransaction implements Transaction {
 				: this.writes.length;
 		}
 		const completions = this.takeCompletions(transaction);
-		// A retry has a durable log entry, so it is never re-staged; settleCommitsStagedBefore() waits for it here too.
+		// A retry keeps its native transaction, which can hold a durable log entry, so it is not re-staged below:
+		// settleCommitsStagedBefore() has to wait for it here too.
 		if (retryRound && completions.length > 0)
 			trackOutstandingCommit(
 				Promise.all(completions).then(() => undefined),
@@ -4225,10 +4226,8 @@ export class DatabaseTransaction implements Transaction {
 									}
 									// start delaying, back off to try to space out transactions and avoid excessive conflicts
 									const backoff = delay(Math.min(retries * retries, MAX_RETRY_DELAY_MS));
-									if (logged) {
-										// waitForDrain() must outlast the backoff too
-										trackOutstandingCommit(backoff, this.writes[0]?.store ?? this.db, this.startedFrom, transaction);
-									}
+									// waitForDrain() and settleCommitsStagedBefore() must outlast the backoff too
+									trackOutstandingCommit(backoff, this.writes[0]?.store ?? this.db, this.startedFrom, transaction);
 									return backoff.then(() => this.commit({ ...options, transaction }));
 								}
 								return this.commit({ ...options, transaction }); // try again

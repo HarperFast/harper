@@ -2402,9 +2402,9 @@ function initStores(
 							indexHandleSuperseded(current, indexDefinitionOf(attribute.indexed), attribute.indexFormat))
 					) {
 						index = openIndex(attribute.key, rootStore, attribute, primaryAttribute.generation, openedStores);
-						index.indexNulls = attribute.indexNulls;
 						indices[attribute.name] = index;
 					} else current.customIndex?.applySearchOptions?.(attribute.indexed);
+					index.indexNulls = attribute.indexNulls;
 					adoptIndexDescriptor(index, attribute, current);
 					const existingAttribute = existingAttributes.find(
 						(existingAttribute) => existingAttribute.name === attribute.name
@@ -6786,7 +6786,8 @@ async function completeIndexBuilds(
 	if (!completedAny) return false;
 	// now notify all the threads that we are done and the index is ready to use
 	await signalling.signalSchemaChange(
-		new SchemaEventMsg(process.pid, 'indexing-finished', Table.databaseName, Table.tableName, undefined, branchPath)
+		new SchemaEventMsg(process.pid, 'indexing-finished', Table.databaseName, Table.tableName, undefined, branchPath),
+		{ includeJobWorkers: 'active' }
 	);
 	logger.info(`Finished indexing ${Table.tableName} attributes`, attributes);
 	return true;
@@ -6916,7 +6917,7 @@ async function runIndexing(Table, attributes, buildIds: Map<any, string>, branch
 			// Its store belongs to another build once this thread has reloaded that build's claim.
 			const isSuperseded = (i: number) =>
 				isRocks && Table.indices[attributes[i].name]?.buildId !== buildIds.get(attributes[i]);
-			// a custom index (e.g. HNSW) maintains its own storage, outside the transactions below
+			// a custom index (e.g. HNSW) is fed after a chunk's plain entries have committed
 			const plainIndexes: number[] = [];
 			const customIndexes: number[] = [];
 			for (let i = 0; i < attributesLength; i++) (attributes[i].dbi.customIndex ? customIndexes : plainIndexes).push(i);
@@ -7173,8 +7174,8 @@ async function runIndexing(Table, attributes, buildIds: Map<any, string>, branch
 					refusalsOfOneRow = 0;
 					chunkLimit = Math.min(chunkLimit << 1, INDEXING_YIELD_INTERVAL);
 					for (let i = 0; i < chunk.errors.length; i += 2) onIndexingThrew(chunk.errors[i], chunk.errors[i + 1]);
-					// A custom index is fed each row once, so not inside a transaction that may be read again, and
-					// from the row as it is now: once the chunk commits, the writers it excluded can replace the row.
+					// A custom index is fed the row as it is now: once the chunk commits, the writers it excluded can
+					// replace the row.
 					let fedEveryKey = true;
 					for (let i = 0; i < chunk.customKeys.length; i += 2) {
 						if (isRocks) await commitCustomIndexes(chunk.customKeys[i], chunk.customKeys[i + 1]);
