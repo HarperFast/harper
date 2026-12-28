@@ -141,6 +141,7 @@ onStartup(() => {
 	_sessionTable = table<Table>({
 		table: 'hdb_session',
 		database: 'system',
+		trackDeletes: true, // without an audit log as well, so that no late update brings an ended session back
 		attributes: [{ name: 'id', isPrimaryKey: true }, { name: 'user' }],
 	});
 	server.onInvalidatedUser(() => {
@@ -893,10 +894,11 @@ async function storeSession(this: SessionState, updatedSession, values, { setsUs
 			delete values.user;
 			knownUser = sessionUser;
 			signedOut = stored?.user === null;
-		} else if (values.user || !sessionUser) {
-			// Dated just after the row it goes by: a sign-out stored since then is newer, so that storage drops this update.
-			// With one of the smallest steps for each millisecond since that row, the later of two overlapping updates wins. No
-			// more than one while the system clock is behind the versions: those of other writes move on by one as well then.
+		}
+		if (values.user || stored?.user === null) {
+			// Dated just after the row it goes by: a sign-out or sign-in stored since then is newer, so that storage drops this
+			// update. With one of the smallest steps for each millisecond since that row, the later of two overlapping updates
+			// wins. No more than one while the system clock is behind the versions: those of other writes do the same then.
 			const { lastModified } = read;
 			const step = timestampAbove(lastModified) - lastModified;
 			timestamp = lastModified + Math.max(Math.floor(startedAt - lastModified) + 1, 1) * step;

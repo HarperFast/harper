@@ -837,17 +837,32 @@ describe('authentication session helpers', function () {
 			await databases.system.hdb_session.delete(sessionIdOf(cookie));
 		});
 
+	it('keeps the end of a session by a new sign-in stored since the read of a save', async () => {
+		const cookie = sessionCookie((await authenticate(remoteRequest(), SIGN_INS['login()'])).response);
+		const request = remoteRequest({ cookie });
+		await authenticate(request);
+		const write = await holdBeforeWrite(() => save(1)(request.session));
+		const { response } = await authenticate(remoteRequest({ cookie }), SIGN_INS['login()']);
+		await write();
+		assert.strictEqual((await storedSession(cookie))?.user, undefined);
+		// storage knows of that end by what it keeps of a deleted row, without an audit log as well
+		assert.strictEqual(databases.system.hdb_session.dbisDB.getSync('hdb_session/').trackDeletes, true);
+		await databases.system.hdb_session.delete(sessionIdOf(sessionCookie(response)));
+	});
+
 	it('goes by a new sign-in, not by updates of the signed-out session that it ended', async () => {
 		const signIn = async (cookie) =>
 			sessionCookie((await authenticate(remoteRequest(cookie && { cookie }), SIGN_INS['login()'])).response);
 		const first = await signIn();
+		const [early, ...late] = [0, 1, 2, 3].map(() => remoteRequest({ cookie: first }));
+		await authenticate(early);
 		await authenticate(remoteRequest({ cookie: first }), ({ session }) => signOut(session));
-		const requests = [0, 1, 2].map(() => remoteRequest({ cookie: first }));
-		for (const request of requests) await authenticate(request);
-		const copy = { ...requests[0].session };
-		const write = await holdBeforeWrite(() => requests[0].session.update(copy)); // it has read the row
+		for (const request of late) await authenticate(request);
+		const copy = { ...late[0].session };
+		const writes = []; // of updates that have read the row
+		for (const { session } of [early, late[0]]) writes.push(await holdBeforeWrite(() => save(1)(session)));
 		const second = await signIn(first);
-		for (const update of [write, () => requests[1].session.update(copy), () => leaveOutUser(requests[2].session)]) {
+		for (const update of [...writes, () => late[1].session.update(copy), () => leaveOutUser(late[2].session)]) {
 			await update();
 			const { user } = await authenticate(remoteRequest({ cookie: `${first}; ${second}` }));
 			assert.strictEqual(user?.username, 'admin');
