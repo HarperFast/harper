@@ -32,6 +32,7 @@ const NOTES = [
 	{ id: 'bob-1', ownerId: 'bob', body: 'his' },
 ];
 const LONG_AFTER_THE_WRITES = '2099-01-01T00:00:00.000Z';
+const REQUEST_TIMEOUT_MS = 30_000;
 
 function selfSignedCertificate() {
 	const keys = forge.pki.rsa.generateKeyPair(2048);
@@ -67,15 +68,20 @@ suite('jobs started for an identity-provider principal', { skip: skipSuite }, (c
 	let workDir: string;
 
 	async function admin(operation: Record<string, unknown>) {
-		const { body } = await client.req().send(operation).expect(200);
+		const { body } = await client.req().timeout(REQUEST_TIMEOUT_MS).send(operation).expect(200);
 		return body;
 	}
-	const getNotes = (authorization: string) => fetch(`${ctx.harper.httpURL}/Note/`, { headers: { authorization } });
+	const getNotes = (authorization: string) =>
+		fetch(`${ctx.harper.httpURL}/Note/`, {
+			headers: { authorization },
+			signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+		});
 	async function runAs(authorization: string, operation: Record<string, unknown>, authorize?: boolean) {
 		const response = await fetch(`${ctx.harper.httpURL}/RunOperation/`, {
 			method: 'POST',
 			headers: { authorization, 'content-type': 'application/json' },
 			body: JSON.stringify({ operation, authorize }),
+			signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
 		});
 		return { status: response.status, text: await response.text() };
 	}
