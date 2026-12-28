@@ -1395,8 +1395,7 @@ export class HierarchicalNavigableSmallWorld {
 						end: Infinity,
 						transaction: options.transaction,
 					})) {
-						// skip the node being removed (safeKey mappings can't appear here: symbol-array
-						// and string keys sort outside the numeric 0..Infinity range)
+						// skip the node being removed; a composite or bigint key's mapping in this range has no level
 						if (key === nodeId) continue;
 						if (!value || value.level === undefined) continue;
 						if (value.level > highestLevel) {
