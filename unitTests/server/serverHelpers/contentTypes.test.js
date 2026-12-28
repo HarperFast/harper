@@ -1304,10 +1304,21 @@ describe('contentTypes – request decoding', function () {
 		});
 	}
 
-	it('decodes text in a charset whatever its case', async function () {
-		const { data } = await readBody('text/xml; charset=UTF-8', Buffer.from('é'));
-		assert.strictEqual(data, 'é');
-	});
+	for (const charset of ['UTF-8', '"utf-8"', '"UTF-8"']) {
+		it(`decodes text with charset=${charset} as a charset it knows`, async function () {
+			const contentType = `text/xml; charset=${charset}`;
+			assert.deepStrictEqual(await readBody(contentType, Buffer.from('é')), { contentType: 'text/xml', data: 'é' });
+			// an unknown charset's decoder gives an error the status 400; a known one's leaves it alone
+			const failure = new Error('from toString');
+			const failing = {
+				toString() {
+					throw failure;
+				},
+			};
+			assert.throws(() => getDeserializer(contentType)(failing), failure);
+			assert.strictEqual(failure.statusCode, undefined);
+		});
+	}
 
 	it('keeps a status that a MessagePack extension chose, and gives its other errors 400', async function () {
 		addExtension({
