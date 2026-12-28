@@ -7,6 +7,7 @@ const { waitFor } = require('../waitFor.js');
 const { table } = require('#src/resources/databases');
 const { Resource, searchOpening, SEARCH_OPENING } = require('#src/resources/Resource');
 const { Resources } = require('#src/resources/Resources');
+const { transaction } = require('#src/resources/transaction');
 const { setMainIsWorker } = require('#js/server/threads/manageThreads');
 const { handleApplication } = require('#src/server/REST');
 const { Headers: HarperHeaders } = require('#src/server/serverHelpers/Headers');
@@ -211,25 +212,52 @@ describe('REST serves stored records as data', () => {
 	});
 
 	it('returns a stored object that code reads from the instance', async () => {
-		const meta = { headers: { 'x-stored': 'yes' }, status: 418, constructor: 'text' };
+		const inner = { headers: { 'x-stored': 'yes' }, status: 418 };
+		const meta = { ...inner, constructor: 'text' };
 		await Records.put({ id: 'own', meta });
+		await Records.put({ id: 'ownObject', meta: { constructor: inner } });
 		const send = serve({
 			Own: class extends Records {
 				get(target) {
 					if (target.id === 'own') assert.strictEqual(this.meta.constructor, 'text');
-					return this.meta;
+					return target.id === 'ownObject' ? this.meta.constructor : this.meta;
 				}
 			},
 		});
 		for (const [id, expected] of [
 			['nested', { headers: { 'x-stored': 'yes' }, status: 418, body: 'raw' }],
 			['own', meta],
+			['ownObject', inner],
 		]) {
 			const response = await send('GET', `/Own/${id}`);
 			assert.strictEqual(response.status, 200, id);
 			assert.strictEqual(response.headers.get('x-stored') ?? null, null, id);
 			assert.deepStrictEqual(await jsonOf(response), expected, id);
 		}
+	});
+
+	it('saves a change to a stored attribute named constructor', async () => {
+		const update = (id, change) =>
+			transaction(async (context) => {
+				const record = await Records.update(id, {}, context);
+				change(record.meta);
+			});
+		await Records.put({ id: 'renamed', meta: { constructor: 'text', kept: 1 } });
+		await update('renamed', (meta) => {
+			meta.constructor = 'assigned';
+			assert.strictEqual(meta.constructor, 'assigned');
+		});
+		assert.deepStrictEqual((await Records.get('renamed')).meta, { constructor: 'assigned', kept: 1 });
+		await update('renamed', (meta) => {
+			meta.set('constructor', 'set');
+			assert.strictEqual(meta.constructor, 'set');
+		});
+		assert.deepStrictEqual((await Records.get('renamed')).meta, { constructor: 'set', kept: 1 });
+		await update('renamed', (meta) => {
+			meta.delete('constructor');
+			assert.strictEqual(meta.constructor, undefined);
+		});
+		assert.strictEqual((await Records.get('renamed')).meta.kept, 1);
 	});
 
 	it('serves a select that resolves asynchronously', async () => {

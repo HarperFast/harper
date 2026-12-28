@@ -359,7 +359,7 @@ function setProxiedProperty(target: any, name: string | symbol, value, receiver)
 		assertWritable(receiver);
 		let changes = receiver.getChanges?.();
 		if (!changes) {
-			changes = {};
+			changes = Object.create(null);
 			receiver._setChanges(changes);
 		}
 		changes[name] = value;
@@ -399,6 +399,17 @@ function trackPlainObject(sourceObject: any, typeDef?: any, writableOwner?: any)
 	}
 	return new TrackedObject(sourceObject, writableOwner);
 }
+// the class of a wrapper hides an attribute of this name
+const constructorAttribute = {
+	constructor: {
+		get() {
+			return getUndeclaredProperty(this, 'constructor');
+		},
+		set(value) {
+			this.set('constructor', value);
+		},
+	},
+};
 function trackObject(sourceObject: any, typeDef?: any, writableOwner?: any) {
 	switch (sourceObject.constructor) {
 		case Object:
@@ -442,11 +453,8 @@ function trackObject(sourceObject: any, typeDef?: any, writableOwner?: any) {
 		default:
 			// any other objects (like Date) are left unchanged
 			if (!isPlainObject(sourceObject)) return sourceObject;
-			// an attribute named constructor, which the class of the wrapper would hide
-			return Object.defineProperty(trackPlainObject(sourceObject, typeDef, writableOwner), 'constructor', {
-				value: sourceObject.constructor,
-				configurable: true,
-			});
+			const tracked = trackPlainObject(sourceObject, typeDef, writableOwner);
+			return Object.setPrototypeOf(tracked, Object.create(Object.getPrototypeOf(tracked), constructorAttribute));
 	}
 }
 export class GenericTrackedObject<T extends object = any> {
