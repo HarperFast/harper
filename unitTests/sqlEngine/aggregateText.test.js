@@ -275,7 +275,7 @@ describe('text in a numeric SQL aggregate', function () {
 		assert.deepStrictEqual(windowed([1, 2.5])[0], [1, 3.5, 1.75]);
 	});
 
-	it('legacy still hands a value that is not text to mathjs', async () => {
+	it('legacy still hands a value that is not text to statistics.ts', async () => {
 		const [row] = await sql(
 			`SELECT PROD(v) AS p FROM test.SqlTextAggregate WHERE code = ${codes.get('arrays')}`,
 			'legacy'

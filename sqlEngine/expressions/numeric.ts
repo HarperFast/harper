@@ -683,7 +683,7 @@ function medianRatio(sorted: Ratio[]): Ratio {
 	return { numerator: sum.numerator, denominator: sum.denominator * 2n };
 }
 
-/** MODE as legacy SQL's mathjs returns it, for values holding a BigInt: each value with the top count, in order. */
+/** MODE as legacy SQL returns it, for values holding a BigInt: each value with the top count, in order. */
 export function modeValues(values: unknown[]): unknown[] {
 	const counts = new Map<string, number>();
 	let modes: unknown[] = [];

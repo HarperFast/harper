@@ -361,7 +361,7 @@ describe('legacy SQL function library', function () {
 			assert.strictEqual(aggregate('STDEVP', ['x']), 0);
 		});
 
-		it('MEDIAN, MEAN, PROD and MAD read text the same way, and leave any other value to mathjs', function () {
+		it('MEDIAN, MEAN, PROD and MAD read text the same way, and leave any other value to statistics.ts', function () {
 			for (const values of [
 				[1, '2', 3],
 				[1, 3, '2'],
@@ -378,7 +378,7 @@ describe('legacy SQL function library', function () {
 			assert.strictEqual(aggregate('MAD', [1, 'x', 3]), 1);
 			for (const name of ['MEDIAN', 'MEAN', 'PROD', 'MAD']) assert.strictEqual(aggregate(name, ['x', 'y']), null);
 			assert.strictEqual(aggregate('MEDIAN', [1, 'x', 3n]), 2n);
-			// mathjs flattens an array and reads a boolean; a Date is still its error
+			// statistics.ts flattens an array and reads a boolean; a Date is still its error
 			assert.strictEqual(
 				aggregate('PROD', [
 					[2, 3],
