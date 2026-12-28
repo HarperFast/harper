@@ -946,11 +946,11 @@ class FakeNativeFullTextModule {
 		return {
 			packageVersion: 'test',
 			tantivyVersion: 'test',
-			nativeAbiVersion: 14,
+			nativeAbiVersion: 17,
 			queryClassIsolationMinimumSearchThreads: 2,
 			lifecycleApiVersion: 1,
 			mutationBatchApiVersion: 5,
-			queryApiVersion: 8,
+			queryApiVersion: 10,
 			telemetryApiVersion: 1,
 			storageBackends: ['native'],
 			limits: {

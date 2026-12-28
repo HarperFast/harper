@@ -2,7 +2,7 @@ import { getFullTextQueryPolicy } from './fullTextRuntimeConfiguration.ts';
 import { ClientError, ServerError } from '../../utility/errors/hdbError.ts';
 import type { NativeFullTextFuzzyOptions, NativeFullTextSearchMode } from './fullTextNativeBinding.ts';
 
-export const FULLTEXT_SCORING_QUERY_API_VERSION = 8;
+const FULLTEXT_SCORING_MINIMUM_QUERY_API_VERSION = 8;
 
 export const FULL_TEXT_QUERY_PAUSE_OPERATION = 'pause-full-text-query-readers';
 export const FULL_TEXT_QUERY_RESUME_OPERATION = 'resume-full-text-query-readers';
@@ -165,10 +165,10 @@ function validateFullTextBoost(boost: unknown): void {
 }
 
 export function validateFullTextScoringRuntime(queryApiVersion: number | undefined): void {
-	if (queryApiVersion !== FULLTEXT_SCORING_QUERY_API_VERSION)
+	if (!Number.isInteger(queryApiVersion) || queryApiVersion < FULLTEXT_SCORING_MINIMUM_QUERY_API_VERSION)
 		throw Object.assign(
 			new ServerError(
-				'Query scoring requires a full-text wrapper with query API 8; the installed wrapper does not support scoring controls',
+				'Query scoring requires a full-text wrapper with query API 8 or later; the installed wrapper does not support scoring controls',
 				503
 			),
 			{ code: 'FULL_TEXT_SCORING_UNSUPPORTED', retryable: false }
