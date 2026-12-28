@@ -217,4 +217,32 @@ describe('an index build that starts from nothing, with other threads holding th
 		await Promise.all(asked);
 		assert.deepStrictEqual(answered, [true, true]);
 	});
+
+	it('tells a thread that arrives while another one fails, and reports that failure', async () => {
+		const told = [];
+		const failingPort = (threadId, onMessage) => ({
+			threadId,
+			on() {},
+			ref() {},
+			unref() {},
+			postMessage() {
+				told.push(threadId);
+				onMessage?.();
+				throw new Error(`${threadId} failed`);
+			},
+		});
+		const late = failingPort('late');
+		const first = failingPort('first', () => global.threads.push(late));
+		global.threads.push(first);
+		try {
+			await assert.rejects(
+				broadcastToEveryThread({ type: 'schema', message: { originator: 0 } }, 20000),
+				(error) => error.errors.length === 1 && error.errors[0].message.endsWith('first failed')
+			);
+		} finally {
+			for (const port of [first, late])
+				if (global.threads.includes(port)) global.threads.splice(global.threads.indexOf(port), 1);
+		}
+		assert.deepStrictEqual(told, ['first', 'late']);
+	});
 });

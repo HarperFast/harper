@@ -2832,15 +2832,22 @@ function broadcastWithStrictAcknowledgement(
  * worker's port to its peers before it acknowledges anything itself, so a pass that finds no new port has
  * reached every worker started before main's acknowledgement. A worker that exits counts only once main has
  * seen the thread end: a sibling's port closes while the exiting thread's native commits can still be running.
+ * It rejects with the first failure, once the message has reached the other threads.
  */
 async function broadcastToEveryThread(message?: any, timeout: any = DEFAULT_ACK_TIMEOUT_MS) {
 	const reached = new Set();
+	let failure: unknown;
 	for (;;) {
 		const recipients = [...connectedPorts, ...exitingPorts.values()].filter((port) => !reached.has(port));
-		if (recipients.length === 0) return;
-		await broadcastWithAcknowledgement(message, timeout, true, 'active', recipients, true);
+		if (recipients.length === 0) break;
+		try {
+			await broadcastWithAcknowledgement(message, timeout, true, 'active', recipients, true);
+		} catch (error) {
+			failure ??= error;
+		}
 		for (const port of recipients) reached.add(port);
 	}
+	if (failure) throw failure;
 }
 
 // Linux only: /proc/thread-self resolves to <pid>/task/<tid> for the calling thread.
