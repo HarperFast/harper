@@ -1,7 +1,7 @@
 require('../testUtils');
 const assert = require('assert');
 const { setupTestDBPath } = require('../testUtils');
-const { table, getDatabases, dropDatabase } = require('#src/resources/databases');
+const { table, getDatabases, dropDatabase, closeDatabase } = require('#src/resources/databases');
 const { removeEntry } = require('#src/resources/RecordEncoder');
 const { Readable, PassThrough } = require('node:stream');
 const { EventEmitter } = require('node:events');
@@ -2350,6 +2350,21 @@ describe('Blob test', () => {
 			await waitFor(() => !failedState.pendingReclamation);
 			await delay(100);
 			for (const { path } of [saved, failed]) assert.strictEqual(readFileSync(path, 'utf8'), 'recreated bytes');
+			assert(!databasePaths.has(store), 'a closed store must not be kept for the life of the process');
+		});
+
+		it('keeps no path entry for a store whose blob path is looked up while it closes', async () => {
+			const store = declareRoot('uncommittedblobclose');
+			const saved = await savedStreamBlob('c', store);
+			const close = store.close;
+			let pathWhileClosing;
+			store.close = function () {
+				pathWhileClosing = getFilePathForBlob(saved.blob);
+				return close.call(this);
+			};
+			assert(await closeDatabase('uncommittedblobclose'));
+			assert.strictEqual(pathWhileClosing, saved.path);
+			assert.strictEqual(store.status, 'closed');
 			assert(!databasePaths.has(store), 'a closed store must not be kept for the life of the process');
 		});
 	});
