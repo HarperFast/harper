@@ -15021,7 +15021,7 @@ export function makeTable(options): TableResourceClass {
 			resolvingStoredData = false;
 		}
 	}
-	/** After a write, an instance holds the object it was given. The caller can hold it too, so a copy is marked. */
+	/** After a write, an instance holds the object it was given. A plain one is copied, as the caller can return it too. */
 	function markStoredRecord(record: any) {
 		if (storedDataMark(record) !== undefined) return record;
 		const stored = rowsAreStoredData();

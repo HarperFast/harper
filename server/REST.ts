@@ -61,7 +61,7 @@ import {
 import { Request } from '../server/serverHelpers/Request.ts';
 import { RequestTarget } from '../resources/RequestTarget.ts';
 import { entryMap } from '../resources/RecordEncoder.ts';
-import { isMarkedStoredData, isResponseObject, storedDataMark } from '../resources/storedData.ts';
+import { STORED_DATA, isMarkedStoredData, isResponseObject } from '../resources/storedData.ts';
 import {
 	evaluatePreconditions,
 	hasPreconditions,
@@ -95,18 +95,13 @@ function finalizeResponse(
 	target?: RequestTarget,
 	resource?: typeof Resource
 ) {
-	let ownHeaders = responseData.headers;
-	// headers are merged into a Map or Headers in place, and a stored row or a frozen object keeps its own
-	if (
-		typeof ownHeaders?.set === 'function' &&
-		ownHeaders[Symbol.iterator] &&
-		(storedDataMark(responseData) !== undefined || Object.isFrozen(responseData))
-	)
-		ownHeaders = mergeHeaders(new Headers(), ownHeaders);
-	if (Object.isFrozen(responseData)) {
+	const frozen = Object.isFrozen(responseData);
+	const storedRow = entryMap.has(responseData) || isMarkedStoredData(responseData);
+	const keepsHeaders = frozen || storedRow || responseData[STORED_DATA] !== undefined;
+	if (frozen) {
 		// make a copy if it is a frozen record
 		responseData = Object.assign({}, responseData);
-	} else if (entryMap.has(responseData) || isMarkedStoredData(responseData)) {
+	} else if (storedRow) {
 		// A table/cache record handed to us for the response is also the live object that the
 		// resolving read queued for its store commit (see getFromSource in Table.ts, which shares
 		// one object so the response reflects commit-stamped timestamps). Mutating it below —
@@ -123,8 +118,11 @@ function finalizeResponse(
 		// node has no entry, only the mark, and can still be waiting to be stored as a replica.
 		responseData = Object.assign(Object.create(Object.getPrototypeOf(responseData)), responseData);
 	}
+	// a Map or Headers is merged into in place, so the one a row or a frozen object still holds is replaced first
+	if (keepsHeaders && typeof responseData.headers?.set === 'function' && responseData.headers[Symbol.iterator])
+		Reflect.set(responseData, 'headers', mergeHeaders(new Headers(), responseData.headers));
 	// merge headers from response
-	const responseHeaders = mergeHeaders(ownHeaders, headers);
+	const responseHeaders = mergeHeaders(responseData.headers, headers);
 	if (responseData.headers !== responseHeaders)
 		// if we rebuilt the headers, reassign it, but we don't want to assign to a Response object (which should already
 		// have a valid Headers object) or it will throw an error

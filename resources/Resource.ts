@@ -1685,12 +1685,12 @@ export function projectRecord(context: any, select: any, transform: (record: any
 	);
 }
 function markProjection(select: any, record: any, projected: any) {
-	if (projected == null || projected[STORED_DATA] !== undefined || !projected.headers) return projected;
-	if (isMarkedStoredData(projected)) return projected;
+	if (projected == null || projected === record || projected[STORED_DATA] !== undefined) return projected;
+	if (!projected.headers || isMarkedStoredData(projected)) return projected;
 	const stored = storedDataMark(record);
 	if (stored === undefined) return projected;
 	if (isScalarSelect(select)) return storedAttributeValue(projected);
-	return stored ? markStoredData(projected) : projected;
+	return markStoredData(projected, stored);
 }
 
 /** The transform for a `{ name, select?, sort?, offset?, limit? }` selector's value; `targetResource` supplies resolvers. */

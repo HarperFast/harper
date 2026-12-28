@@ -15,7 +15,7 @@ export function isMarkedStoredData(value: any): boolean {
 	return marks.has(value);
 }
 
-/** `value` must not be shared with a reader that could return it as a response: the mark stays on it. */
+/** The mark stays on `value` for everyone who holds it, also for code that returns it as a response. */
 export function markStoredData<T extends object>(value: T, stored = true): T {
 	marks.set(value, stored);
 	return value;
