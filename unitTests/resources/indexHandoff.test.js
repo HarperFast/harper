@@ -136,6 +136,22 @@ describe('an index build that starts from nothing', function () {
 			}
 		});
 
+		it('refuses a patch whose vector is first invalid when a retry merges it with another patch', async () => {
+			const Table = declare('MergedVector', NATIVE, { computed: { from: ({ x, y }) => x && [x * y, 1, 0, 0] } });
+			await Table.put({ id: 'merged', x: 1, y: 1 });
+			let finish;
+			const patched = transaction(async (context) => {
+				await Table.patch('merged', { x: 1e12 }, context);
+				await new Promise((resolve) => (finish = resolve));
+			});
+			await waitFor(() => finish);
+			await Table.patch('merged', { y: 1e12 });
+			finish();
+			await assert.rejects(patched, { statusCode: 400 });
+			const { x, y } = await Table.get('merged');
+			assert.deepStrictEqual([x, y], [1, 1e12]);
+		});
+
 		for (const known of [true, false]) {
 			it(`waits for a commit made under another name of the database, ${known ? 'also' : 'only'} loaded here`, async () => {
 				const name = `ReloadAlias${known}`;
