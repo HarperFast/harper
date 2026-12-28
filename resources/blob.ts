@@ -150,12 +150,8 @@ export function isBlobReceiveInFlight(fileId: string | null | undefined, store: 
 	if (!fileId) return false;
 	const key = receiveLockKey(fileId);
 	if (receiveInFlight.has(key)) return true;
-	if (!store) return false;
-	if (store.tryLock(key)) {
-		store.unlock(key);
-		return false;
-	}
-	return true;
+	// not tryLock: a receive registering on another worker meanwhile would lose its shared claim to this look
+	return Boolean(store?.hasLock(key));
 }
 
 function pendingPlaceholderError(filePath: string): BlobReadError {

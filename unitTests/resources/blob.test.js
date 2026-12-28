@@ -2117,6 +2117,18 @@ describe('Blob test', () => {
 		assert.equal(isBlobReceiveInFlight('', store), false, 'empty fileId is ignored');
 		assert.equal(isBlobReceiveInFlight(fileId, undefined), false, 'no store falls through to false');
 	});
+	it('#5527: asking whether a receive is in flight sees another worker and never takes the lock', () => {
+		const store = BlobTest.primaryStore.rootStore;
+		const fileId = 'testfile-5527-look';
+		const key = fileId + ':blob:receive';
+		// held without this thread's registry entry, as a receive on another worker holds it
+		assert.ok(store.tryLock(key));
+		assert.equal(isBlobReceiveInFlight(fileId, store), true);
+		store.unlock(key);
+		assert.equal(isBlobReceiveInFlight(fileId, store), false);
+		const lookOnly = { hasLock: () => false, tryLock: () => assert.fail('the look took the receive lock') };
+		assert.equal(isBlobReceiveInFlight(fileId, lookOnly), false);
+	});
 	it('#481: an ENOENT during an in-flight replication receive returns 503, not 404', async () => {
 		// A peer asks for a blob whose receive has been announced but the file hasn't landed yet.
 		// Pre-fix returned 404 (permanent); the registry flips it to 503 so the requester retries.

@@ -19,8 +19,8 @@
 // HARPER_TEST_BLOB_PENDING_MODULUS=<positive int>: a blob is stamped when
 // parseInt(fileId, 16) % modulus === 0, for at most HARPER_TEST_BLOB_PENDING_COUNT files (0 = all).
 //
-// A placeholder no receive on the node is completing is reported to peers as never received, not as a
-// 503 (harper#5527). HARPER_TEST_BLOB_PENDING_IN_FLIGHT=1 holds core's receive-in-flight registration
+// A placeholder no receive on the node is completing is reported to peers as a 503 tagged never received
+// (harper#5527). HARPER_TEST_BLOB_PENDING_IN_FLIGHT=1 holds core's receive-in-flight registration
 // on each stamped file until it is healed, standing in for a receive that never ends: the 503-forever
 // source.
 import { createRequire } from 'node:module';
@@ -70,10 +70,12 @@ if (Number.isFinite(modulus) && modulus > 0) {
 	// stamps ids short enough that the file name is the whole file id.
 	const setInFlight = (p, held) => {
 		const database = path.basename(path.resolve(p, '../../..'));
-		const store = Object.values(databases[database] ?? {})[0]?.primaryStore;
+		// the root store, where the sender looks: an LMDB table store prefixes its lock keys
+		const store = Object.values(databases[database] ?? {})[0]?.primaryStore?.rootStore;
 		const key = 'local:' + database + ':' + path.basename(p) + ':blob:receive';
-		const done = held ? store?.tryLock(key) : store?.unlock(key);
-		console.log('[blob-pending-source] ' + (held ? 'in flight ' : 'ended ') + p + ': ' + done);
+		if (!held) store.unlock(key);
+		else if (!store?.tryLock(key)) throw new Error('could not register ' + p + ' as in flight');
+		console.log('[blob-pending-source] ' + (held ? 'in flight ' : 'ended ') + p);
 	};
 	const stampWhenFinalized = (p, attempt) => {
 		if (healed) return;
@@ -84,9 +86,9 @@ if (Number.isFinite(modulus) && modulus > 0) {
 				else console.log('[blob-pending-source] stamp skipped for ' + p + ': header never finalized');
 				return;
 			}
+			if (inFlight) setInFlight(p, true);
 			rewriteHeaderType(p, PENDING_HEADER_TYPE);
 			stamped.set(p, header.subarray(0, 2));
-			if (inFlight) setInFlight(p, true);
 			console.log('[blob-pending-source] stamped ' + p + ' as PENDING #' + stamped.size);
 		} catch (err) {
 			console.log('[blob-pending-source] stamp skipped for ' + p + ': ' + err.message);

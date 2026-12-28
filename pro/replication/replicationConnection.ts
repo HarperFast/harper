@@ -2479,9 +2479,10 @@ export function markSourceBlobUnavailable(error: Error, escalation?: BlobGapEsca
 /**
  * Whether a never-received blob (`BLOB_NEVER_RECEIVED_FRAME`) is skipped, or held as the 503 it is.
  * Skipped only for a base-copy row whose origin another route is known to deliver to this node: the
- * origin is in the connection's exclusion set, this connection does not itself carry it, and the direct
- * route has no start cutoff, below which it never delivers a row. A route that may be the only one
- * carrying the origin holds, this node's own rows included, and the escalation budget bounds it.
+ * origin is in the connection's exclusion set and still a cluster node (a removed one leaves that set
+ * late), this connection does not itself carry it, and the direct route has no start cutoff, below which
+ * it never delivers a row. A route that may be the only one carrying the origin holds, this node's own
+ * rows included, and the escalation budget bounds it.
  */
 export function skipsNeverReceivedBlob(route: {
 	copyFrame: boolean;
@@ -2490,9 +2491,11 @@ export function skipsNeverReceivedBlob(route: {
 	peer: string | undefined;
 	subscribedHere: boolean;
 	directOrigins: readonly string[];
+	originIsNode: boolean;
 	originHasCutoff: boolean;
 }): boolean {
-	if (!route.copyFrame || !route.origin || route.subscribedHere || route.originHasCutoff) return false;
+	if (!route.copyFrame || !route.origin || route.subscribedHere) return false;
+	if (!route.originIsNode || route.originHasCutoff) return false;
 	if (route.origin === route.thisNode || route.origin === route.peer) return false;
 	return route.directOrigins.includes(route.origin);
 }
@@ -15197,6 +15200,7 @@ export function replicateOverWS(
 		if (!copyFrame || originId === undefined) return false;
 		try {
 			const origin = getNodeNameForId(auditStore, originId, true);
+			const originRow = origin === undefined ? undefined : getHDBNodeTable().primaryStore.getSync(origin);
 			return skipsNeverReceivedBlob({
 				copyFrame,
 				origin,
@@ -15204,15 +15208,12 @@ export function replicateOverWS(
 				peer: remoteNodeName,
 				subscribedHere: receivingDataFromNodeIds.includes(originId),
 				directOrigins: options.connection?.exclusionOrigins ?? [],
+				originIsNode: Boolean(originRow),
 				// the system database ignores the cutoff, as the subscription does
 				originHasCutoff:
 					origin !== undefined &&
 					databaseName !== 'system' &&
-					directRouteHasCutoff(
-						origin,
-						getHDBNodeTable().primaryStore.getSync(origin),
-						env.get(CONFIG_PARAMS.REPLICATION_ROUTES)
-					),
+					directRouteHasCutoff(origin, originRow, env.get(CONFIG_PARAMS.REPLICATION_ROUTES)),
 			});
 		} catch (error) {
 			logger.debug?.('Could not resolve the route of a never-received blob', error);
