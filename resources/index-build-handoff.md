@@ -24,6 +24,6 @@ What must hold:
 - **Only its runner resets a native index.** The builder removes the durable cursor, and flushes that, before the row stops saying that a build is running, so a crash leaves either the claim or a missing cursor, and both rebuild.
 - **The build inserts each custom-index row in its own optimistic transaction**, and reads the row again when it is refused. A blind write would replace the entry point or a neighbour list that a writer had just committed, and cut rows off from search.
 
-Not covered: an index added to a table without records claims no build, since every first write of a new attribute would then answer 503, so a first insert that was already staged misses the index. Step 4 removes a plain entry by its decoded key, so it misses one whose id has a binary part that decodes to a string.
+Not covered: an index added to a table without records claims no build, since every first write of a new attribute would then answer 503, so a first insert that was already staged misses the index. Step 4 removes a plain entry by its decoded key, so it misses one whose id has a binary part that decodes to a string. A query that selects only the id and the indexed attribute can return such an entry, because it never loads the row.
 
 LMDB has none of this ([#4256](https://github.com/HarperFast/harper/issues/4256)): its build clears without waiting, and feeds a custom index outside a transaction.
