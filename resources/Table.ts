@@ -230,7 +230,9 @@ import {
 	releaseOwnBaseline,
 	updateAndFreeze,
 	hasChanges,
-	GenericTrackedObject,
+	plainPayload,
+	plainRoot,
+	untrackFields,
 	ASSERT_TRACKED_WRITABLE,
 	GET_TRACKED_WRITE_GENERATION,
 } from './tracked.ts';
@@ -2868,26 +2870,6 @@ export function makeTable(options): TableResourceClass {
 	};
 	let reclamationRegistered = onStorageReclamation(primaryStore.path, reclamationHandler);
 
-	class Updatable extends GenericTrackedObject implements RecordObject {
-		declare set: (property: string, value: any) => void;
-		declare getProperty: (property: string) => any;
-		getUpdatedTime(): number {
-			return entryMap.get(this.getRecord())?.version;
-		}
-		getExpiresAt(): number {
-			return entryMap.get(this.getRecord())?.expiresAt;
-		}
-		addTo(property: string, value: number | bigint) {
-			if (typeof value === 'number' || typeof value === 'bigint') {
-				addToChanges(this, property, value);
-			} else {
-				throw new Error('Can not add or subtract a non-numeric value');
-			}
-		}
-		subtractFrom(property: string, value: number | bigint) {
-			return this.addTo(property, -value);
-		}
-	}
 	// Install the struct `toJSON` for a table that has @enumerable getters. JSON.stringify only walks own
 	// enumerable props (it skips inherited getters), so without this the enumerable getters never appear.
 	// The bounded enumeration (own keys + the known enumerable names) replaces the old whole-prototype-chain
@@ -5978,6 +5960,8 @@ export function makeTable(options): TableResourceClass {
 					);
 				}
 				if (typeof updates === 'object' && updates) {
+					// these become the instance's changes, so a nested object of another record must not be them
+					updates = plainRoot(updates);
 					if (fullUpdate) {
 						// legacy full update where we need to update the entire record, but the instance needs to continue
 						// track any further changes
@@ -7661,7 +7645,12 @@ export function makeTable(options): TableResourceClass {
 			}
 			// validate derives the committed patch from these each time it runs, so a correction after a failed
 			// validation is picked up
-			const tracksInstance = !fullUpdate && (recordUpdate === undefined || recordUpdate === this.#changes);
+			const usesInstanceChanges = recordUpdate === undefined || recordUpdate === this.#changes;
+			const tracksInstance = !fullUpdate && usesInstanceChanges;
+			// a payload can carry tracked objects, as a spread of one does; a full update of the instance can be given
+			// them until validate runs
+			let instanceUpdate, plainUpdate;
+			if (!usesInstanceChanges) recordUpdate = plainPayload(recordUpdate);
 			let instanceChanges = tracksInstance ? recordUpdate : undefined;
 			let ownKeys: string[] | undefined;
 			let captureChanges, releaseChanges;
@@ -7772,6 +7761,9 @@ export function makeTable(options): TableResourceClass {
 						// the patch is final only now (blobs can be assigned after staging, or as own properties), so its
 						// blobs are found here; before/beforeIntermediate run after validate
 						write.beforeIntermediate = preCommitBlobsForRecordBefore(write, recordUpdate);
+					} else if (usesInstanceChanges) {
+						if (recordUpdate !== plainUpdate) instanceUpdate = recordUpdate;
+						recordUpdate = plainUpdate = plainPayload(instanceUpdate);
 					}
 					if ((context as any)?.source && !committedBy.isReplay) assertFullTextWrite(recordUpdate, true);
 					if (fullUpdate || (tracksInstance ? recordUpdate !== undefined : recordUpdate && hasChanges(recordUpdate))) {
@@ -12784,13 +12776,10 @@ export function makeTable(options): TableResourceClass {
 							);
 						} else {
 							const properties = attribute.properties;
-							let changes;
 							for (let i = 0, l = properties.length; i < l; i++) {
 								const attribute = properties[i];
 								if (attribute.relationship || attribute.computed) {
-									// a tracked sub-object holds assignments in its pending changes, not as own properties
-									changes ??= (typeof value.getChanges === 'function' && value.getChanges()) || false;
-									if (Object.hasOwn(value, attribute.name) || (changes && Object.hasOwn(changes, attribute.name))) {
+									if (Object.hasOwn(value, attribute.name)) {
 										addError(
 											`${name}.${attribute.name}`,
 											'computed',
@@ -13587,7 +13576,6 @@ export function makeTable(options): TableResourceClass {
 			this.createdTimeProperty = createdTimeProperty = nextCreatedTimeProperty;
 			this.updatedTimeProperty = updatedTimeProperty = nextUpdatedTimeProperty;
 			assignTrackedAccessors(this, this);
-			assignTrackedAccessors(Updatable, this, true);
 			// updatedAttributes() re-runs on every schema reload, so rebuild these from scratch rather than
 			// accumulating stale/duplicate entries across reloads.
 			enumerableAttributeNames = [];
@@ -17256,6 +17244,7 @@ export function makeTable(options): TableResourceClass {
 					sourceContext.transaction.abort();
 					return;
 				}
+				if (updatedRecord) untrackFields(updatedRecord);
 				const dbTxn = txnForContext(sourceContext);
 				// no validate hook: the source is the record's source of truth, so a schema it disagrees with is what is wrong
 				const sourceWrite: any = {

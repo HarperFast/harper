@@ -237,6 +237,23 @@ product.bytes = bytes;
 
 On a table that is not [`@sealed`](../database/schema.md#sealed), assigning a property the schema does not declare (`product.extra = 'x'`) saves it, even when nothing else changed.
 
+<VersionBadge type="changed" version="v5.4.7" />
+
+A sub-object, including one inside an array, works like the plain object it stands for: spread, `Object.keys()`, `Object.entries()`, `Object.assign()`, `Object.hasOwn()`, `in` and `delete` all act on its stored properties. Listing or copying them saves nothing; only an assignment or a `delete` does.
+
+```javascript
+product.details = { ...product.details, note: 'checked' }; // keeps the other properties
+delete product.details.draft; // removes the property from the stored record
+```
+
+It differs from a plain object in three ways:
+
+- `structuredClone(product.details)` throws a `DataCloneError`. Clone the sub-object of a record read with `Product.get()` instead.
+- `Object.freeze(product.details)`, `Object.seal()` and `Object.preventExtensions()` throw a `TypeError`.
+- A stored property hides a sub-object method of the same name, such as `set` or `getProperty`.
+
+The record itself is a Resource instance, not a sub-object, so `{ ...product }` does not copy its stored properties.
+
 ---
 
 ### `publish(target: RequestTarget | Id, message: object, context?: Resource | Context): Promise<void>`

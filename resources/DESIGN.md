@@ -199,7 +199,7 @@ No engine refreshes a staged base from a read, so `addWrite` chains same-key wri
 
 ## A tracked instance commits only what it changed, as plain data
 
-`validate` substitutes `collapseChanges(...)`. **A read never becomes a write**: it would beat an older out-of-order patch and, on retry, restore stale state. CRDT operations stay operations (`trackedUpdateCommit.test.js`).
+`validate` substitutes `collapseChanges(...)`. **A read never becomes a write**: it would beat an older out-of-order patch and, on retry, restore stale state. CRDT operations stay operations (`trackedUpdateCommit.test.js`). A nested object is a `Proxy`, since accessors cannot intercept `delete`: **reach its state through `stateOf`, never a method**, which a stored key can shadow, and pass a payload that can hold one through `plainPayload` (`trackedNestedObjects.test.js`).
 
 ## A delete re-delivered onto its own removal is a no-op
 
