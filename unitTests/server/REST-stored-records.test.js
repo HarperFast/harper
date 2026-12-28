@@ -252,6 +252,19 @@ describe('REST serves stored records as data', () => {
 		}
 	});
 
+	it('does not compute a headers attribute that nothing asked for', async () => {
+		const Computed = makeTable('ComputedHeaders', [{ name: 'headers', computed: true }]);
+		let calls = 0;
+		Computed.setComputedAttribute('headers', () => {
+			calls++;
+			return { 'x-stored': 'yes' };
+		});
+		await Computed.put({ id: 'one', name: 'kept' });
+		calls = 0;
+		assert.strictEqual((await Computed.get('one')).name, 'kept');
+		assert.strictEqual(calls, 0);
+	});
+
 	it('serves an attribute that code computed as it was built', async () => {
 		const Computed = makeTable('ComputedValues', [
 			{ name: 'bare', computed: true },
@@ -308,7 +321,18 @@ describe('REST serves stored records as data', () => {
 			},
 		};
 		await Records.put({ id: 'written', headers: { 'x-stored': 'yes' }, status: 418, meta });
+		await Records.put({ id: 'nestedOnly', name: 'kept', meta });
+		modes.WithoutTarget = class extends classes.True {
+			async get() {
+				await super.patch({ name: 'seen' });
+				return super.get();
+			}
+		};
 		const send = serve(modes);
+		delete modes.WithoutTarget;
+		const nested = await send('GET', '/WithoutTarget/nestedOnly?select(meta)');
+		assertServedAsData(nested);
+		assert.deepStrictEqual(await jsonOf(nested), meta);
 		for (const name in modes) {
 			for (const method of ['PUT', 'PATCH']) {
 				for (const headers of [{ 'x-stored': 'yes' }, 'plain text']) {
@@ -321,8 +345,11 @@ describe('REST serves stored records as data', () => {
 						// LMDB does not show the write inside its own transaction, so there can be nothing to select
 						if (!isRocksDB && response.status === 204) continue;
 						assert.strictEqual(response.status, 200, label);
-						if (!isRocksDB) continue;
 						const body = await jsonOf(response);
+						if (!isRocksDB) {
+							assert.ok(!body.id || body.headers, label);
+							continue;
+						}
 						if (query === '?select(meta)') assert.deepStrictEqual(body, meta, label);
 						else assert.deepStrictEqual(body.headers, headers, label);
 					}
@@ -508,6 +535,21 @@ describe('REST reads of tables with a source', () => {
 			}
 		}
 		assert.strictEqual(calls, 2);
+	});
+
+	it('keeps the headers of one response out of the cached row', async () => {
+		const Cache = makeTable('CacheOfMap', [{ name: 'headers', type: 'Any' }]);
+		Cache.sourcedFrom({ get: () => ({ headers: new Map([['x-source', 'yes']]), name: 'kept' }) });
+		const request = serve({ Cache });
+		await request('GET', '/Cache/one');
+		await committed(Cache, 'one');
+		for (let read = 0; read < 2; read++) {
+			const response = await request('GET', '/Cache/one');
+			assert.strictEqual(response.headers.get('x-source'), 'yes');
+			assert.ok(response.headers.get('Vary'));
+			const { value } = await Cache.primaryStore.getEntry('one');
+			assert.deepStrictEqual([...value.headers], [['x-source', 'yes']]);
+		}
 	});
 
 	it('replays it from an instance that code returns', async () => {

@@ -10,7 +10,7 @@ export function isResponseObject(value: any): boolean {
 	return Boolean(value?.headers && storedDataMark(value) !== true);
 }
 
-/** Whether `value` itself was marked, as opposed to inheriting its table's answer. */
+/** Unlike an instance, which inherits its table's answer, such a value can be copied. */
 export function isMarkedStoredData(value: any): boolean {
 	return marks.has(value);
 }
@@ -36,5 +36,9 @@ export function storedAttributeValue(value: any): any {
 	if (!value?.headers || storedDataMark(value) !== undefined) return value;
 	const prototype = Object.getPrototypeOf(value);
 	if (prototype !== null && !isPlainObject(value)) return value;
-	return markStoredData(Object.create(prototype, Object.getOwnPropertyDescriptors(value)));
+	return markStoredData(
+		prototype === null || typeof value.toJSON === 'function'
+			? Object.create(prototype, Object.getOwnPropertyDescriptors(value))
+			: { ...value }
+	);
 }

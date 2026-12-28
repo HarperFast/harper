@@ -115,6 +115,8 @@ function finalizeResponse(
 		// node has no entry, only the mark, and can still be waiting to be stored as a replica.
 		responseData = Object.assign(Object.create(Object.getPrototypeOf(responseData)), responseData);
 	}
+	// either copy still shares a stored Map with the record, and headers are merged into a Map in place
+	if (responseData.headers?.constructor === Map) responseData.headers = new Map(responseData.headers);
 	// merge headers from response
 	const responseHeaders = mergeHeaders(responseData.headers, headers);
 	if (responseData.headers !== responseHeaders)

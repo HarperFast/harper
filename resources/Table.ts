@@ -5836,7 +5836,7 @@ export function makeTable(options): TableResourceClass {
 				// if we are not explicitly using getReturnMutable, return the frozen record
 				let record: any = this.#record;
 				const select = target?.select;
-				if (record && (select || record.headers)) record = markStoredRecord(record);
+				if (record && typeof record === 'object' && !(STORED_DATA in record)) record = markStoredRecord(record);
 				if (select && record != null && constructor.loadAsInstance !== true) {
 					TableResource._refuseScopedRelationships(select, this.getContext());
 					const transform = transformForSelect(select, this.constructor);
@@ -15022,11 +15022,8 @@ export function makeTable(options): TableResourceClass {
 	}
 	/** After a write, an instance holds the object that was stored. The caller can hold it too, so a copy is marked. */
 	function markStoredRecord(record: any) {
-		return typeof record === 'object' && storedDataMark(record) === undefined
-			? markStoredData({ ...record }, rowsAreStoredData())
-			: record;
+		return storedDataMark(record) === undefined ? markStoredData({ ...record }, rowsAreStoredData()) : record;
 	}
-	/** Another node's record arrives without this table's record prototype. */
 	function markResidentRecord(loaded: Entry | undefined) {
 		if (loaded?.value && typeof loaded.value === 'object') markStoredData(loaded.value, rowsAreStoredData());
 	}
