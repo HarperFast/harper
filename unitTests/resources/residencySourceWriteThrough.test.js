@@ -3,9 +3,11 @@
 require('../testUtils');
 const assert = require('node:assert');
 const { setupTestDBPath } = require('../testUtils');
+const { waitFor } = require('../waitFor.js');
 const { table, databases } = require('#src/resources/databases');
 const { loadGQLSchema } = require('#src/resources/graphql');
 const { transaction } = require('#src/resources/transaction');
+const { RELEASED_TRANSACTION } = require('#src/resources/DatabaseTransaction');
 const { setSourceFillLockTimeoutForTesting } = require('#src/resources/Table');
 const { createBlob } = require('#src/resources/blob');
 const { setMainIsWorker } = require('#src/server/threads/manageThreads');
@@ -502,8 +504,9 @@ describe('Residency-backed partial writes in put-only source fallback (harper#57
 		assert.strictEqual(origin.records.get('k').sku, 's');
 
 		const releasePatchForPut = gate(origin.putGates);
+		const putsBeforePatch = origin.puts;
 		const patchBeforePut = Table.patch('k', { title: 'stale-patch' });
-		await new Promise((resolve) => setTimeout(resolve, 20));
+		await waitFor(() => origin.puts > putsBeforePatch);
 		const putsWhileHeld = origin.puts;
 		const putRun = Table.put('k', { id: 'k', title: 'full-replace', price: 99, sku: 'new-sku' });
 		await new Promise((resolve) => setTimeout(resolve, 20));
@@ -514,8 +517,9 @@ describe('Residency-backed partial writes in put-only source fallback (harper#57
 		assert.strictEqual(origin.records.get('k').sku, 'new-sku');
 
 		const releasePatchForDelete = gate(origin.putGates);
+		const putsBeforeDelete = origin.puts;
 		const patchRun = Table.patch('k', { title: 'before-delete' });
-		await new Promise((resolve) => setTimeout(resolve, 20));
+		await waitFor(() => origin.puts > putsBeforeDelete);
 		const deleteRun = Table.delete('k');
 		await new Promise((resolve) => setTimeout(resolve, 20));
 		assert.strictEqual(origin.deletes, 0, 'DELETE must wait for in-flight PATCH lock');
@@ -528,7 +532,9 @@ describe('Residency-backed partial writes in put-only source fallback (harper#57
 		origin.records.set('hung-get', { id: 'hung-get', title: 't', price: 1, sku: 's' });
 		const releaseHungGet = gate(origin.getGates);
 		const hungGetPatch = Table.patch('hung-get', { title: 'lapsed' });
-		await new Promise((resolve) => setTimeout(resolve, 120));
+		await waitFor(
+			() => !Table.primaryStore.hasLock([Symbol.for('source-write'), Table.tableName, 'hung-get']) && origin.gets > 0
+		);
 		await Table.patch('hung-get', { price: 50 });
 		assert.strictEqual(origin.records.get('hung-get').price, 50);
 		releaseHungGet();
@@ -540,12 +546,34 @@ describe('Residency-backed partial writes in put-only source fallback (harper#57
 
 		origin.records.set('hung-put', { id: 'hung-put', title: 't', price: 1, sku: 's' });
 		const releaseHungPut = gate(origin.putGates);
+		const putsBeforeHungPut = origin.puts;
 		const hungPutPatch = Table.patch('hung-put', { title: 'slow-put' });
-		await new Promise((resolve) => setTimeout(resolve, 120));
+		await waitFor(() => origin.puts > putsBeforeHungPut);
+		await waitFor(() => !Table.primaryStore.hasLock([Symbol.for('source-write'), Table.tableName, 'hung-put']));
 		await Table.patch('hung-put', { price: 60 });
 		assert.strictEqual(origin.records.get('hung-put').price, 60);
 		releaseHungPut();
 		await hungPutPatch;
+		assert.strictEqual(origin.records.get('hung-put').title, 'slow-put');
+	});
+
+	it('succeeds when a deferred tracked update is moved into a new transaction scope at save()', async () => {
+		const Table = makeTable();
+		const origin = makeOrigin({
+			moved: { id: 'moved', title: 'orig', price: 1, sku: 'keep-moved' },
+		});
+		Table.setResidencyById(() => undefined);
+		attachSource(Table, origin);
+
+		const ctx = { transaction: RELEASED_TRANSACTION };
+		const row = await Table.getResource({ id: 'moved' }, ctx, {});
+		row.update({ title: 'moved-patch' }, false);
+		await transaction(ctx, () => row.save());
+
+		assert.strictEqual(origin.gets, 1);
+		assert.strictEqual(origin.puts, 1);
+		assert.strictEqual(origin.records.get('moved').title, 'moved-patch');
+		assert.strictEqual(origin.records.get('moved').sku, 'keep-moved');
 	});
 
 	it('isolates the source read in its own aborted transaction for table-backed plain-object sources', async () => {
@@ -637,42 +665,52 @@ describe('Residency-backed partial writes in put-only source fallback (harper#57
 		}
 	});
 
-	it('allows a source put to read and patch its own record after an await and re-locks work after release', async () => {
-		const Table = makeTable();
+	it('allows nested re-entrant source writes without deadlocking and re-locks work after release', async () => {
+		setSourceFillLockTimeoutForTesting(500);
+		const Table = makeTable({ audit: false });
 		const records = new Map([['reent', { id: 'reent', title: 't', price: 1, sku: 's' }]]);
-		let reentered = false;
+		let depth = 0;
+		let nestedPutElapsedMs = Infinity;
 		let deferredWrite;
 		let releaseCompetingGet;
 		let holdNextGet = false;
+		const started = performance.now();
 		Table.setResidencyById(() => undefined);
 		Table.sourcedFrom({
 			get: async (id) => {
+				// Snapshot before awaiting the gate so an unlocked concurrent write would be overwritten.
+				const snapshot = { ...records.get(id) };
 				if (holdNextGet) {
 					holdNextGet = false;
 					await new Promise((resolve) => (releaseCompetingGet = resolve));
 				}
-				return { ...records.get(id) };
+				return snapshot;
 			},
 			put: async (id, record) => {
 				records.set(id, { ...record });
 				await new Promise((resolve) => setImmediate(resolve));
-				if (!reentered) {
-					reentered = true;
+				if (depth === 0) {
+					depth = 1;
 					const readBack = await Table.get(id);
 					assert.ok(readBack);
-					await Table.patch(id, { price: 77 });
-					// Work started inside source.put that runs after the outer lock releases must re-acquire exclusion.
+					await transaction({}, () => Table.patch(id, { price: 77 }));
 					deferredWrite = new Promise((resolve) => setTimeout(resolve, 25)).then(() => Table.patch(id, { count: 9 }));
+				} else if (depth === 1) {
+					depth = 2;
+					await transaction({}, () => Table.patch(id, { sku: 'nested-2' }));
+					nestedPutElapsedMs = performance.now() - started;
 				}
 			},
 		});
 
-		const started = performance.now();
 		await Table.patch('reent', { title: 'outer' });
-		assert.ok(performance.now() - started < 2000, 're-entrant source put deadlocked');
+		assert.ok(nestedPutElapsedMs < 400, `nested re-entrant writes stalled (${nestedPutElapsedMs}ms)`);
+		assert.strictEqual(records.get('reent').sku, 'nested-2');
 
+		setSourceFillLockTimeoutForTesting(undefined);
 		holdNextGet = true;
 		const competing = Table.patch('reent', { sku: 'updated-sku' });
+		await waitFor(() => Boolean(releaseCompetingGet));
 		await new Promise((resolve) => setTimeout(resolve, 40));
 		releaseCompetingGet();
 		await Promise.all([competing, deferredWrite]);

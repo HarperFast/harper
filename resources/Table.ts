@@ -806,6 +806,7 @@ type SourceWriteLockFrame = {
 	store: any;
 	keyId: unknown;
 	active: boolean;
+	refreshTenure: () => boolean;
 	reentrantTail?: Promise<unknown>;
 	parent: SourceWriteLockFrame | undefined;
 };
@@ -7778,17 +7779,19 @@ export function makeTable(options): TableResourceClass {
 				if (fullUpdate) {
 					// full update is a put
 					if (source.put) {
-						return () =>
-							afterPriorSourceWrite(
+						return () => {
+							const activeTxn = write.stagedIn ?? transaction;
+							return afterPriorSourceWrite(
 								write,
 								() =>
 									sourceUsesPutFallback(source) && writeHasResidency(write, loadedEntry, context)
-										? withSourceWriteLock(id, write, transaction, context, () => source.put(id, recordUpdate, context))
+										? withSourceWriteLock(id, write, activeTxn, context, () => source.put(id, recordUpdate, context))
 										: source.put(id, recordUpdate, context),
 								assertSourceWriteWanted,
-								transaction,
+								activeTxn,
 								context
 							);
+						};
 					}
 				} else {
 					// incremental update
@@ -7796,19 +7799,22 @@ export function makeTable(options): TableResourceClass {
 						source.patch &&
 						(options !== RESTRICTED_REPLACEMENT || !source.patch.reliesOnPrototype || source.prototype?.patch)
 					) {
-						return () =>
-							afterPriorSourceWrite(
+						return () => {
+							const activeTxn = write.stagedIn ?? transaction;
+							return afterPriorSourceWrite(
 								write,
 								() => source.patch(id, recordUpdate, context),
 								assertSourceWriteWanted,
-								transaction,
+								activeTxn,
 								context
 							);
+						};
 					} else if (source.put) {
 						const canReadSource = sourceImplements(source, 'get');
 						const mergeOwn = !tracksInstance && (this.constructor as any).loadAsInstance !== false;
 						const stagedOnlyIfCached = Boolean((context as any)?.onlyIfCached);
 						return () => {
+							const activeTxn = write.stagedIn ?? transaction;
 							if (canReadSource && writeHasResidency(write, loadedEntry, context)) {
 								if (stagedOnlyIfCached || (context as any)?.onlyIfCached) {
 									neutralizeWrite(write);
@@ -7827,9 +7833,9 @@ export function makeTable(options): TableResourceClass {
 								const patchSnapshot = snapshotPatchForSource(this, recordUpdate, mergeOwn);
 								return afterPriorSourceWrite(
 									write,
-									() => putMergedToSource(source, id, patchSnapshot, context, write, transaction, localShardingWrite),
+									() => putMergedToSource(source, id, patchSnapshot, context, write, activeTxn, localShardingWrite),
 									assertSourceWriteWanted,
-									transaction,
+									activeTxn,
 									context
 								);
 							}
@@ -7838,7 +7844,7 @@ export function makeTable(options): TableResourceClass {
 								write,
 								() => source.put(id, merged, context),
 								assertSourceWriteWanted,
-								transaction,
+								activeTxn,
 								context
 							);
 						};
@@ -9592,19 +9598,21 @@ export function makeTable(options): TableResourceClass {
 				lockHandle: undefined,
 				before:
 					deleteSource?.delete && !(context as any)?.source
-						? () =>
-								afterPriorSourceWrite(
+						? () => {
+								const activeTxn = write.stagedIn ?? transaction;
+								return afterPriorSourceWrite(
 									write,
 									() =>
 										sourceUsesPutFallback(deleteSource) && writeHasResidency(write, loadedEntry, context)
-											? withSourceWriteLock(id, write, transaction, context, () =>
+											? withSourceWriteLock(id, write, activeTxn, context, () =>
 													deleteSource.delete(id, undefined, context)
 												)
 											: deleteSource.delete(id, undefined, context),
 									assertSourceWriteWanted,
-									transaction,
+									activeTxn,
 									context
-								)
+								);
+							}
 						: undefined,
 				commit: (txnTime, existingEntry, retry, transaction: any, committedBy?: DatabaseTransaction) => {
 					write.stagedEntry = undefined; // reset per round; set below once the removal is applied
@@ -17088,13 +17096,38 @@ export function makeTable(options): TableResourceClass {
 			let releaseTail!: () => void;
 			const myTurn = new Promise<void>((resolve) => (releaseTail = resolve));
 			activeFrame.reentrantTail = myTurn;
+			const childFrame: SourceWriteLockFrame = {
+				store: primaryStore,
+				keyId,
+				active: true,
+				refreshTenure: activeFrame.refreshTenure,
+				parent: activeFrame,
+			};
 			try {
-				if (prior) await prior;
+				if (prior) {
+					let timedOut = false;
+					let timer: ReturnType<typeof setTimeout>;
+					await Promise.race([
+						prior,
+						new Promise<void>((resolve) => {
+							timer = setTimeout(() => {
+								timedOut = true;
+								resolve();
+							}, sourceFillLockTimeout);
+							timer.unref?.();
+						}),
+					]);
+					clearTimeout(timer);
+					if (timedOut) {
+						throw new ServerError(`Timed out waiting to write record ${id} of ${tableName} to its source`, 503);
+					}
+				}
 				if (activeFrame.active) {
 					assertSourceWriteWanted(transaction, context, write);
-					return await fn({ refreshTenure: () => activeFrame.active });
+					return await sourceWriteLockScope.run(childFrame, () => fn({ refreshTenure: activeFrame.refreshTenure }));
 				}
 			} finally {
+				childFrame.active = false;
 				releaseTail();
 				if (activeFrame.reentrantTail === myTurn) activeFrame.reentrantTail = undefined;
 			}
@@ -17132,14 +17165,24 @@ export function makeTable(options): TableResourceClass {
 				timer.unref?.();
 			});
 		}
+		let lockReleased = false;
+		let tenure: ReturnType<typeof setTimeout>;
+		const lockControl: SourceWriteLockControl = {
+			refreshTenure: () => {
+				if (lockReleased) return false;
+				clearTimeout(tenure);
+				tenure = setTimeout(onTenureExpired, sourceFillLockTimeout);
+				tenure.unref?.();
+				return true;
+			},
+		};
 		const frame: SourceWriteLockFrame = {
 			store: primaryStore,
 			keyId,
 			active: true,
+			refreshTenure: lockControl.refreshTenure,
 			parent: sourceWriteLockScope.getStore(),
 		};
-		let lockReleased = false;
-		let tenure: ReturnType<typeof setTimeout>;
 		const releaseLock = () => {
 			if (lockReleased) return;
 			lockReleased = true;
@@ -17147,21 +17190,31 @@ export function makeTable(options): TableResourceClass {
 			clearTimeout(tenure);
 			releaseRecordLock(lockKey);
 		};
-		tenure = setTimeout(releaseLock, sourceFillLockTimeout);
-		tenure.unref?.();
-		const lockControl: SourceWriteLockControl = {
-			refreshTenure: () => {
-				if (lockReleased) return false;
-				clearTimeout(tenure);
-				tenure = setTimeout(releaseLock, sourceFillLockTimeout);
-				tenure.unref?.();
-				return true;
-			},
+		const onTenureExpired = () => {
+			if (lockReleased) return;
+			logger.warn?.(
+				`Source write lock tenure expired for record ${inspectForLog(id, KEY_FOR_LOG)} of ${tableName}; releasing lock while source call is still in flight`
+			);
+			releaseLock();
 		};
+		tenure = setTimeout(onTenureExpired, sourceFillLockTimeout);
+		tenure.unref?.();
 		try {
 			assertSourceWriteWanted(transaction, context, write);
 			return await sourceWriteLockScope.run(frame, () => fn(lockControl));
 		} finally {
+			frame.active = false;
+			if (!lockReleased && frame.reentrantTail) {
+				let timer: ReturnType<typeof setTimeout>;
+				await Promise.race([
+					frame.reentrantTail,
+					new Promise<void>((resolve) => {
+						timer = setTimeout(resolve, sourceFillLockTimeout);
+						timer.unref?.();
+					}),
+				]);
+				clearTimeout(timer);
+			}
 			releaseLock();
 		}
 	}
