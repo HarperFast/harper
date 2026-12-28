@@ -311,12 +311,12 @@ Harper finds the other limits while the query runs:
 
 A REST collection read normally streams its results, so the response can already have started by then. The error is still a `ClientError` with status `400`, but the client does not get that status line. Depending on the format, it gets an error record in the body, a cut-off body or a closed connection:
 
-| Format           | `GET`                                                                                                                                                                  | `QUERY`                                                |
-| ---------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------ |
-| NDJSON           | `400` if Harper finds the problem within the stream's short startup window; otherwise `200` and a final `{"$harperStreamError": {...}}` line                           | `200` and a final `{"$harperStreamError": {...}}` line |
-| JSON             | `200`; the array has no closing `]`, usually ends at a best-effort `{"error": "ClientError: ..."}` element, and the connection closes                                  | Same as `GET`                                          |
-| CBOR             | `200`; the body is cut off                                                                                                                                             | Same as `GET`                                          |
-| CSV, MessagePack | If the failure comes before the first row, no status at all: over HTTP/1.1 the connection closes and the client reports a network error. Otherwise the body is cut off | Same as `GET`                                          |
+| Format           | `GET`                                                                                                                                                                               | `QUERY`                                                |
+| ---------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------ |
+| NDJSON           | `400` if Harper finds the problem within the stream's short startup window; otherwise `200` and a final `{"$harperStreamError": {...}}` line                                        | `200` and a final `{"$harperStreamError": {...}}` line |
+| JSON             | `200`; the array has no closing `]`, usually ends at a best-effort `{"error": "ClientError: ..."}` element, and the connection closes                                               | Same as `GET`                                          |
+| CBOR             | `200`; the body is cut off                                                                                                                                                          | Same as `GET`                                          |
+| CSV, MessagePack | No status at all: over HTTP/1.1 the connection closes and the client reports a network error (only a custom resource that emits rows before the search yields a cut-off `200` body) | Same as `GET`                                          |
 
 The table describes HTTP/1.1, where the `200` head goes out with the first body bytes. Over HTTP/2 the head is sent at once, so where the table says no status the client usually gets `200` and then a stream reset, though the reset can still arrive before the head. With response compression (`Accept-Encoding: br`), a JSON or CBOR failure before the first row can also end with no status, like the CSV row.
 
@@ -331,8 +331,9 @@ See [When a Streamed Response Fails](../rest/content-types.md#when-a-streamed-re
 
 When you send a full-text query, check for all of these:
 
-- Treat an HTTP `400`, an NDJSON `$harperStreamError` record with `status: 400`, and a JSON `error` element that begins `ClientError:` as the same result. The query is invalid or over the host policy. Do not retry it unchanged: shorten the text, reduce the conditions or fuzzy distance, or ask the operator to raise the policy.
+- Treat an HTTP `400`, an NDJSON `$harperStreamError` record with `status: 400`, and a JSON `error` element that begins `ClientError:` as a non-retryable client failure. Do not retry the query unchanged; read the message to choose the fix. For the `storage.fullText.query limits` and `maxFuzzyDistance` messages, shorten the text, reduce the conditions or fuzzy distance, or ask the operator to raise the policy. Other `ClientError` failures (such as a too-broad prefix, a `413` oversized result, or a work-budget overflow) need a different change; see [paging and prefix result windows](#paging-and-prefix-result-windows) and [full-text search work and paging](../resources/query-optimization.md#full-text-search-work-and-paging).
 - Do not treat `200` as success until the whole body has been read. A body that is cut off, fails to parse, or ends the read with a network error is a failed read. Discard its rows.
+<<<<<<< HEAD
 <<<<<<< HEAD
 <<<<<<< HEAD
 - The message for term and clause overflow is the same text, `Full-text query on '<index>' is invalid; check its syntax and storage.fullText.query limits`, and does not say which limit was exceeded. Count analyzed terms and Boolean branches before sending a query built from user text.
@@ -342,6 +343,9 @@ When you send a full-text query, check for all of these:
 =======
 - Only NDJSON gives a client that reads the whole body a parseable error. With JSON, CBOR, CSV or MessagePack the client usually sees only a failed read, which looks like a dropped connection. Request NDJSON when you need to tell a rejected query from a network failure. A rejected query fails the same way on every retry, so retry a failed read automatically only when you can tell it was a network failure, and only for a read-only request: a `POST` whose handler writes before it returns search results has already committed those writes, and [retrying it can apply them again](../rest/content-types.md#json).
 >>>>>>> 162c5e505 (Qualify the capacity-rejection table by HTTP version and compression, scope retries to read-only requests)
+=======
+- Only NDJSON gives a client that reads the whole body a parseable error. With JSON, CBOR, CSV or MessagePack the client usually sees only a failed read, which looks like a dropped connection. Request NDJSON when you need to tell a rejected query from a network failure. A rejected query fails the same way on every retry, so retry a failed read automatically only for a read-only request — a `POST` whose handler writes before it returns search results has already committed those writes, and [retrying it can apply them again](../rest/content-types.md#json) — and only when you can tell it was a network failure or a retryable `503` (such as an NDJSON `$harperStreamError` with `error: "DERIVED_INDEX_LAGGING"` or `"INDEX_REBUILDING"`, with backoff).
+>>>>>>> a3f1f9b14 (Scope full-text checklist remedies and retries, qualify Operations API 400s and CSV cell)
 - The message for term, clause and fixed fuzzy-limit overflow is the same text, `Full-text query on '<index>' is invalid; check its syntax and storage.fullText.query limits`, and does not say which limit was exceeded. Count analyzed terms and Boolean branches before sending a query built from user text.
 >>>>>>> 476bc8478 (Cover counted HEAD, the count limits and fixed fuzzy limits in the capacity section)
 
@@ -418,6 +422,6 @@ For v5.4 [query-time relevance controls](#query-time-relevance-controls), use th
 }
 ```
 
-If an index is `unknown`, `needs-rebuild`, or `rebuilding`, the query returns `503` with `code: "INDEX_REBUILDING"` and `retryable: true`. An index in terminal `unavailable` state returns a generic, non-retryable `503`; inspect readiness and logs instead of retrying it as a rebuild. Other busy paths can also return a generic `503`, so clients should branch on the code rather than the status alone. Unreadable source fields return `403`. Invalid declarations, unsupported match modes, incompatible combinations, and out-of-range options return `400` responses.
+If an index is `unknown`, `needs-rebuild`, or `rebuilding`, the query returns `503` with `code: "INDEX_REBUILDING"` and `retryable: true`. An index in terminal `unavailable` state returns a generic, non-retryable `503`; inspect readiness and logs instead of retrying it as a rebuild. Other busy paths can also return a generic `503`, so clients should branch on the code rather than the status alone. Unreadable source fields return `403`. Invalid declarations, unsupported match modes, incompatible combinations, and out-of-range options return `400` responses when found before the response starts; capacity limits checked during execution, including the configured `maxFuzzyDistance` cap, can instead arrive in the stream (see [how a capacity rejection reaches the client](#how-a-capacity-rejection-reaches-the-client)).
 
 For paging-budget and native response-envelope failures, see [paging and prefix result windows](#paging-and-prefix-result-windows).
