@@ -117,8 +117,8 @@ function finalizeResponse(
 		// the fields, so a stored `__proto__` attribute does not become the prototype.
 		responseData = { __proto__: Object.getPrototypeOf(responseData), ...responseData };
 	}
-	// a Map or Headers is merged into in place, so the one a row or a frozen object still holds is replaced first;
-	// defined, as an attribute's accessor can refuse the assignment
+	// a Map or Headers is merged into in place, so the one a row, a table instance (never copied) or a frozen object
+	// still holds is replaced first; defined, as an attribute's accessor can refuse the assignment
 	if (keepsHeaders && typeof responseData.headers?.set === 'function' && responseData.headers[Symbol.iterator])
 		Reflect.defineProperty(responseData, 'headers', {
 			value: mergeHeaders(new Headers(), responseData.headers),

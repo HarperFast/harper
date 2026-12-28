@@ -685,15 +685,22 @@ describe('REST reads of tables with a source', () => {
 		}
 	});
 
-	it('does not take response fields from a stored __proto__ attribute', async () => {
+	it('does not take response fields from a __proto__ attribute', async () => {
 		const Cache = makeTable('CacheOfProto', [{ name: 'headers', type: 'Any' }]);
 		const stored =
 			'{"headers":{"x-source":"yes"},"name":"kept","__proto__":{"status":418,"data":{"from":"prototype"}}}';
 		Cache.sourcedFrom({ get: () => JSON.parse(stored) });
-		const request = serve({ Cache });
+		const request = serve({
+			Cache,
+			Frozen: class extends Resource {
+				static get() {
+					return Object.freeze(JSON.parse(stored));
+				}
+			},
+		});
 		const { ['__proto__']: attribute } = JSON.parse(stored);
 		// storing the row renames the attribute, so only the first read of each id has it
-		for (const url of ['/Cache/one', '/Cache/two?select(id,name,headers,__proto__)']) {
+		for (const url of ['/Cache/one', '/Cache/two?select(id,name,headers,__proto__)', '/Frozen/one']) {
 			const response = await request('GET', url);
 			assert.strictEqual(response.status, 200, url);
 			assert.strictEqual(response.headers.get('x-source'), 'yes', url);
