@@ -15,6 +15,7 @@ function run() {
 
 	let writing = false;
 	let releaseCommit;
+	let releaseFence;
 	// This thread never declares the table: it knows only what the catalog and the schema messages tell it.
 	const tableNamed = (name) => resetDatabases()[DATABASE][name];
 	const opened = new Map();
@@ -28,7 +29,8 @@ function run() {
 			return ids;
 		},
 		put: ({ table, id, seed }) => tableNamed(table).put({ id, vec: vectorOf(seed) }),
-		putOpened: ({ table, id, seed }) => opened.get(table).put({ id, vec: vectorOf(seed) }),
+		putOpened: ({ table, id, seed, ...fields }) => opened.get(table).put({ id, vec: vectorOf(seed), ...fields }),
+		deleteOpened: ({ table, id }) => opened.get(table).delete(id),
 		async startWriting({ table, part, parts, rows }) {
 			const Table = tableNamed(table);
 			writing = true;
@@ -75,6 +77,20 @@ function run() {
 			const onFailure = () => parentPort.postMessage({ type: MESSAGE_TYPE, event: 'reload-failed' });
 			failFinishedReloads(opened.get(table), times, onFailure);
 		},
+		// fails every reload that would admit this thread to the cleared index, until `releaseFence`
+		holdFence({ table }) {
+			const { dbisDB, indices } = opened.get(table);
+			const { getRange } = dbisDB;
+			releaseFence = () => delete dbisDB.getRange;
+			dbisDB.getRange = function (...args) {
+				const { awaitingClear, clearedBuild, buildId } = indices.vec;
+				if (!awaitingClear || Atomics.load(clearedBuild, 0) !== BigInt(`0x${buildId}`))
+					return getRange.apply(this, args);
+				parentPort.postMessage({ type: MESSAGE_TYPE, event: 'fence-held' });
+				throw new Error('reload failed for the test');
+			};
+		},
+		releaseFence: () => void releaseFence(),
 		block: () => void Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0),
 		broadcast: ({ timeout }) => broadcastToEveryThread({ type: 'schema', message: { originator: threadId } }, timeout),
 	};

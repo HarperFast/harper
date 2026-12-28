@@ -578,6 +578,10 @@ export class HierarchicalNavigableSmallWorld {
 		}
 	}
 
+	*indexedPrimaryKeys(): Iterable<Id> {
+		for (const { value: node } of this.indexStore.getRange({ start: 0, end: Infinity })) yield node.primaryKey;
+	}
+
 	applySearchOptions(options: any): void {
 		// an explicitly-configured ef is respected (efConstruction seeds the search ef too); otherwise it auto-scales
 		// (a stored null counts as configured)

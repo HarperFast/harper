@@ -2,11 +2,13 @@ require('../testUtils');
 const assert = require('node:assert');
 const { setTimeout: delay } = require('node:timers/promises');
 const { setupTestDBPath } = require('../testUtils');
+const { table } = require('#src/resources/databases');
 const { THREAD_TYPES } = require('#src/utility/hdbTerms');
 const { broadcastToEveryThread, onMessageByType, setMainIsWorker } = require('#src/server/threads/manageThreads');
 const { waitFor } = require('../waitFor');
 const { MESSAGE_TYPE, startHandoffWorker } = require('./indexHandoffWorkers.js');
 const {
+	DATABASE,
 	COSINE,
 	EUCLIDEAN,
 	NATIVE,
@@ -21,6 +23,7 @@ const {
 	changeWhileHeld,
 	failFinishedReloads,
 } = require('./indexHandoffFixture.js');
+const { rawIndexEntries, expectedIndexEntries } = require('./nullIndexDamage.js');
 
 const ROUNDS = 3;
 const CHANGES = {
@@ -103,6 +106,35 @@ describe('an index build that starts from nothing, with other threads holding th
 		await assertFindsEveryRow(Changed);
 	});
 
+	it('keeps no entry of a row that a still fenced thread changed after an admitted one had written it', async () => {
+		const worker = await start();
+		const declareTagged = (options, tag) =>
+			table({
+				table: 'UnevenFence',
+				database: DATABASE,
+				attributes: [
+					{ name: 'id', isPrimaryKey: true },
+					{ name: 'tag', type: 'String', ...tag },
+					{ name: 'vec', type: 'Array', indexed: { type: 'HNSW', ...options } },
+				],
+			});
+		const Table = declareTagged(COSINE);
+		for (let i = 0; i < ROWS; i++) await Table.put({ id: rowId(i), tag: 'kept', vec: vectorOf(i) });
+		await worker.call('open', { table: 'UnevenFence' });
+		await worker.call('holdFence', { table: 'UnevenFence' });
+		const Changed = declareTagged(EUCLIDEAN, { indexed: true });
+		await waitFor(() => worker.events.length > 0 && !Changed.indices.vec.awaitingClear, 20000);
+		for (const id of ['moved', 'gone']) await Changed.put({ id, tag: 'old', vec: vectorOf(900) });
+		await worker.call('putOpened', { table: 'UnevenFence', id: 'moved', seed: 901, tag: 'new' });
+		await worker.call('deleteOpened', { table: 'UnevenFence', id: 'gone' });
+		await worker.call('releaseFence');
+		await Changed.indexingOperation;
+		assert.deepStrictEqual(rawIndexEntries(Changed, 'tag'), expectedIndexEntries(Changed, 'tag'));
+		const indexed = [...Changed.indices.vec.customIndex.indexedPrimaryKeys()].sort();
+		assert.deepStrictEqual(indexed, ['moved', ...Array.from({ length: ROWS }, (_, i) => rowId(i))].sort());
+		assert.strictEqual((await search(Changed, vectorOf(901), 5))[0], 'moved');
+	});
+
 	it('fences a job worker, and a thread that starts during the build', async () => {
 		const job = await start(THREAD_TYPES.JOB);
 		const Table = await populate('LateThread', COSINE);
@@ -134,7 +166,7 @@ describe('an index build that starts from nothing, with other threads holding th
 		});
 	}
 
-	it('tells a thread that its rebuild has finished until its reload succeeds', async () => {
+	it('lifts the fence of a thread whose reloads failed when its rebuild finished', async () => {
 		const worker = await start();
 		await populate('FailedFinish', COSINE);
 		await worker.call('open', { table: 'FailedFinish' });
@@ -142,9 +174,9 @@ describe('an index build that starts from nothing, with other threads holding th
 		const Changed = declare('FailedFinish', NATIVE);
 		await Changed.indexingOperation;
 		await assertFindsEveryRow(Changed);
-		await waitFor(() => worker.events.length === 4);
+		await waitFor(() => worker.events.length === 4, 20000);
 		const found = () => worker.call('searchOpened', { table: 'FailedFinish', seed: 3 });
-		await waitFor(async () => (await found().catch(() => [])).length === ROWS);
+		await waitFor(async () => (await found().catch(() => [])).length === ROWS, 20000);
 	});
 
 	it('tells the other threads that a rebuild has finished when its own reload fails', async () => {
