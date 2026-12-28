@@ -117,8 +117,8 @@ function connected(node, peers) {
 }
 
 /**
- * Resolves with the key of the reload marker once the copy into `node` has ended. The copied rows can be read before
- * that marker is written, and a resume from a position below it is refused.
+ * Copied rows can be read before the copy's reload marker is written, and a resume from below that marker is refused.
+ * A copy whose cursor is still there runs again after a restart and writes another marker.
  */
 function copyEnded(node) {
 	let seen;
@@ -127,8 +127,8 @@ function copyEnded(node) {
 			const response = await fetch(`${node.httpURL}/CopyState/`, { headers: { Authorization: authOf(node) }, signal });
 			seen = `${response.status} ${await response.text()}`;
 			if (response.status !== 200) return false;
-			const { markerKey, unsettled } = JSON.parse(seen.slice(4));
-			return unsettled.length === 0 && markerKey;
+			const { markerKey, resumable } = JSON.parse(seen.slice(4));
+			return !resumable && markerKey;
 		},
 		() => `the copy to ${node.hostname} to end; last state: ${seen}`
 	);
@@ -332,7 +332,7 @@ suite('Event stream position resume across nodes (harper#4676)', { timeout: 900_
 		);
 		const reloadedAt = await copyEnded(ctx.nodeC);
 		// A takes a copy back from C as well, which ends A's open position streams: retry until a stream outlives it
-		let issued;
+		let issued, lastError;
 		for (let attempt = 0; !issued && attempt < 6; attempt++) {
 			const later = await connect(ctx.nodeA);
 			const [first, second] = [`g3-${attempt}`, `g4-${attempt}`];
@@ -345,13 +345,14 @@ suite('Event stream position resume across nodes (harper#4676)', { timeout: 900_
 				await put(ctx.nodeA, second);
 				ok(PORTABLE_ID.test(await later.idOf(second)), `an id for ${second}`);
 				issued = { id, first, second };
-			} catch {
+			} catch (error) {
+				lastError = error;
 				await delay(2_000);
 			} finally {
 				later.close();
 			}
 		}
-		ok(issued, 'a stream on A issued two ids after the copies');
+		ok(issued, `a stream on A issued two ids after the copies; last failure: ${lastError?.message}`);
 		const { id: after, first, second } = issued;
 		await until((signal) => holds(ctx.nodeC, second, signal), `${second} on C`);
 		async function expectFenced(when) {
