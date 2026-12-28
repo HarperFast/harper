@@ -1,8 +1,7 @@
 import { RocksDatabase } from '@harperfast/rocksdb-js';
 
 /**
- * What an index store handle knows about the contents of its store (DESIGN.md in indexes/, "An index build
- * that starts from nothing"). Each field is this thread's own; only `clearedBuild` is shared.
+ * What an index store handle knows about the contents of its store (index-build-handoff.md). Each field is this thread's own; only `clearedBuild` is shared.
  */
 export interface IndexHandleState {
 	/** The structural options the handle was opened under; a store written under others must not reach it. */

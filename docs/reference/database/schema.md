@@ -440,7 +440,9 @@ A build that is interrupted, for example by a restart, continues from its last c
 
 From v5.4.4, a build of a plain `@indexed` index indexes every record as it was last written, including records written while the build runs. In earlier releases, a record written during a build could keep an index entry for a value it no longer had, so a query for the old value returned it, or lack the entry for its new value. [Rebuild](#rebuilding-an-index) an index that an earlier release built while its table was taking writes. On LMDB, a build now takes about twice as long.
 
-Two cases are outside that guarantee:
+<VersionBadge type="changed" version="v5.4.7" /> — On RocksDB, the guarantee also covers an `HNSW` index, and a write handled by a worker that had not loaded the schema change yet. Before a new build clears the index, Harper waits until every worker has loaded the change and finished the writes it had started. If a worker has not done so after 10 minutes, the build fails without clearing anything, the index stays unavailable, and the build is retried the next time the table loads.
+
+On LMDB, and in v5.4.4 to v5.4.6, two cases are outside the guarantee:
 
 - An index with a `type`, such as `HNSW`, is built by its own mechanism.
 - A write can miss the index when the worker handling it has not loaded the schema change yet. This is most likely for an operation that was already running when the index was added, such as an import job. Let such operations finish before adding or rebuilding an index, or rebuild it once they have.
@@ -450,6 +452,7 @@ Two cases are outside that guarantee:
 Removing `@indexed` from an attribute and adding it back builds the index again from the table's records. Use this to repair an index whose entries do not match its records:
 
 - An index built before v5.4.4 while its table was taking writes.
+- An `HNSW` index whose structural parameters were changed on a release before v5.4.7 while its table was taking writes. Records can be missing from vector search, or updates and deletes can fail with a 500. A restart or an upgrade does not repair it.
 - An index with `null` entries left wrong by a release before v5.4.0. A record that stores `null` can be missing from `attribute=null` queries, or a record with a value can be returned by them. Writing the record again with the same value does not repair either.
 
 To rebuild:
@@ -458,7 +461,7 @@ To rebuild:
 2. Add `@indexed` back and deploy the schema again. Harper clears the index and starts the build.
 3. Wait until a query on the attribute succeeds rather than returning `503` `INDEX_REBUILDING`, then check a query whose result you know, including `attribute=null` if the attribute holds nulls.
 
-From v5.4.4 the table can keep taking writes during these steps, with the limit of any build: a write can miss the index when the worker handling it has not loaded the schema change yet. To rule that out, stop writes to the table from step 2 until the build completes. On an earlier release, stop all writes to the table from step 2 until the build completes, or the rebuilt index can be wrong in the same way.
+From v5.4.7 on RocksDB, the table can keep taking writes during these steps. From v5.4.4, and on LMDB, it can too, with the limit of any build there: a write can miss the index when the worker handling it has not loaded the schema change yet. To rule that out, stop writes to the table from step 2 until the build completes. On an earlier release, stop all writes to the table from step 2 until the build completes, or the rebuilt index can be wrong in the same way.
 
 ### `@embed`
 
@@ -1061,6 +1064,8 @@ type Document @table {
 Note: this parameter was previously documented as `efSearchConstruction`; the option name Harper reads is `efConstructionSearch`.
 
 <VersionBadge type="changed" version="v5.1.0" /> — Changing `efConstructionSearch` on an existing index no longer triggers a rebuild; it only affects searches. Structural parameters (`distance`, `M`, `efConstruction`, `quantization`) still rebuild the index when changed.
+
+<VersionBadge type="changed" version="v5.4.7" /> — On RocksDB, a structural parameter can be changed while the table takes writes, including with a rolling restart. In earlier releases, workers that had not restarted yet kept writing to the index with the old parameters, which could lose records from vector search or make later updates and deletes fail. [Rebuild](#rebuilding-an-index) an index that was changed that way.
 
 ### Vector Quantization
 

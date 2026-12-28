@@ -6754,8 +6754,8 @@ export async function adoptIndexBuilds(message: {
 
 /**
  * Empties the stores of builds that start from nothing, so that no thread writes them through a handle opened
- * under other options or for the previous contents (DESIGN.md in indexes/, "An index build that starts from
- * nothing"). Returns the attributes left for this build to scan.
+ * under other options or for the previous contents (index-build-handoff.md). Returns the attributes left for
+ * this build to scan.
  */
 async function handOffIndexStores(Table, attributes, buildIds: Map<any, string>, branchPath?: string): Promise<any[]> {
 	const { rootStore } = Table.primaryStore;
