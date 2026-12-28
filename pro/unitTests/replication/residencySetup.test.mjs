@@ -1038,7 +1038,7 @@ describe('sharding setup authority', function () {
 		});
 		try {
 			await Nodes.put(server.hostname, { ...self, name: server.hostname, replicates: { receives: true } });
-			server.nodes = [{ name: peer }];
+			server.nodes = [{ name: peer, replicates: true }];
 			server.shards = new Map([[1, [{ name: peer }]]]);
 			assert.deepEqual(Records.getRecordResidency({ key: 'remote' }), [peer]);
 			const context = { sourceApply: true, [REPLICATION_APPLY]: true };

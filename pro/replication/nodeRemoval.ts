@@ -142,7 +142,7 @@ function isSuperUser(request: any): boolean {
 }
 
 function authorize(request: any, operation: string): void {
-	if (!isSuperUser(request) && !principalNodeName(request) && !routeOnlyPeer(request?.hdb_user?.name))
+	if (!isSuperUser(request) && !principalNodeName(request))
 		throw new ClientError(`${operation} is accepted from cluster nodes and super users only`, 403);
 }
 
@@ -182,7 +182,7 @@ function requiredPeers(
 	// writes to tables that do not replicate never leave this node
 	if (!Object.values(databases[database] ?? {}).some((table: any) => tableReplicates(table)))
 		return { peers: [], sharded: false };
-	const peers = getReplicationRecipients(database)
+	const peers = getReplicationRecipients(database, true)
 		.filter((node: any) => node?.name && node.name !== thisNode)
 		.map((node: any) => node.name)
 		.sort();
@@ -517,7 +517,8 @@ export async function liftFenceForOwnRecovery(): Promise<void> {
  * operation envelope owns its top-level keys (`requestId`, `error`, `statusCode`, `results`) and a database can bear any of them.
  */
 export async function getReceivedOriginFloors(request: any): Promise<{ databases: Record<string, ReceivedFloor> }> {
-	authorize(request, RECEIPT_OPERATION);
+	// it only reads, so a peer known here only by its route may ask; the fence stays with nodes that have a row
+	if (!routeOnlyPeer(request?.hdb_user?.name)) authorize(request, RECEIPT_OPERATION);
 	const { origin } = request;
 	if (typeof origin !== 'string' || !origin) throw new ClientError('origin is required', 400);
 	if (!Array.isArray(request.databases) || request.databases.some((name: unknown) => typeof name !== 'string'))

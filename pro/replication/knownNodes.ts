@@ -13,7 +13,7 @@ import * as env from '../../utility/environment/environmentManager.js';
 import { CONFIG_PARAMS } from '../../utility/hdbTerms.ts';
 import { logger } from '../../utility/logging/logger.ts';
 import { isExplicitDatabaseSubscription, isReplicatedDatabase } from './replicatedDatabases.ts';
-import { getReplicationRecipients } from './recipients.ts';
+import { getReplicationRecipients, routeOnlyPeerNames } from './recipients.ts';
 import {
 	ACKED_CONFIRMATION_MARKER_POSITION,
 	CONFIRMATION_MARKERS_SUPPORTED,
@@ -1232,8 +1232,8 @@ replicationConfirmation(
 		lockGoverned = false
 	): Promise<void> => {
 		trackConfirmations();
-		for (const { name } of getReplicationRecipients(databaseName))
-			if (!confirmationWatchersByNode.has(name)) watchConfirmationsFrom(name);
+		// no hdb_nodes event announces these peers
+		for (const name of routeOnlyPeerNames()) if (!confirmationWatchersByNode.has(name)) watchConfirmationsFrom(name);
 		let awaiting: Set<AwaitingReplication> = commitsAwaitingReplication.get(databaseName);
 		if (!awaiting) {
 			awaiting = new Set();
@@ -1304,7 +1304,7 @@ function trackConfirmations() {
 		watchConfirmationsFrom(nodeNameAtUpdate);
 	}, 'replication-confirmation');
 }
-/** Also called for a recipient known only by its route, which no `hdb_nodes` event announces. */
+
 function watchConfirmationsFrom(nodeName: string) {
 	const handle = forEachReplicatedDatabase({}, (database, databaseName) => {
 		let confirmationsForNode = replicationConfirmationFloat64s.get(nodeName);

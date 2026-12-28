@@ -1,11 +1,15 @@
-/**
- * The rule that decides which peers this node sends a database to. A confirmation count, `remove_node`'s drain,
- * acknowledgment tracking and the send gate all rely on it, so a peer it adds wrongly turns a 400 into a timeout,
- * and one it misses lets a removal finish without that peer's receipt.
- */
 import { expect } from 'chai';
-import { getNodeURL } from '#src/pro/replication/knownNodes';
-import { mergePeers, routeAuthorizesSend, rowAuthorizesSend, sendsDatabaseTo } from '#src/pro/replication/recipients';
+import { setupTestDBPath } from '../testUtils.js';
+import { get, setProperty } from '#src/utility/environment/environmentManager';
+import { getHDBNodeTable, getNodeURL } from '#src/pro/replication/knownNodes';
+import {
+	getReplicationRecipients,
+	mergePeers,
+	routeAuthorizesSend,
+	routeOnlyPeer,
+	rowAuthorizesSend,
+	sendsDatabaseTo,
+} from '#src/pro/replication/recipients';
 
 const SELF = 'self';
 const DB = 'data';
@@ -109,6 +113,13 @@ describe('mergePeers', () => {
 		]);
 	});
 
+	it('sends to a routed peer whose route gives no direction', () => {
+		for (const route of ['b', { hostname: 'b' }]) {
+			const [peer] = mergePeers([], [route], SELF, url(SELF), () => undefined);
+			expect(sendsDatabaseTo(peer, true, SELF, DB)).to.equal(true);
+		}
+	});
+
 	it('counts a peer with a row and a route once, keeping both', () => {
 		expect(merge([row('b')], [{ hostname: 'b', replicates: { sends: true } }])).to.deep.equal([['b', 'row', 'route']]);
 	});
@@ -128,5 +139,62 @@ describe('mergePeers', () => {
 
 	it('ignores a row without a name', () => {
 		expect(merge([{ url: url('x') }], [])).to.deep.equal([]);
+	});
+});
+
+describe('getReplicationRecipients', () => {
+	const settings = ['replication_databases', 'replication_shard', 'replication_routes'];
+	const previous = settings.map((name) => get(name));
+	const previousNodes = server.nodes;
+
+	const recipients = ({ databases, shard, routes, nodes }, ...args) => {
+		setProperty('replication_databases', databases);
+		setProperty('replication_shard', shard);
+		setProperty('replication_routes', routes);
+		server.nodes = nodes;
+		return getReplicationRecipients(...args).map((peer) => peer.name);
+	};
+	const nodes = [
+		{ name: 'recipient-one', replicates: true, shard: 1 },
+		{ name: 'recipient-two', replicates: true, shard: 2 },
+	];
+
+	before(() => setupTestDBPath());
+	after(() => {
+		settings.forEach((name, i) => setProperty(name, previous[i]));
+		server.nodes = previousNodes;
+	});
+
+	it('has no recipient for a database left out of replication.databases', () => {
+		const databases = [DB, { name: 'by-name' }];
+		expect(recipients({ databases, nodes }, DB)).to.deep.equal(['recipient-one', 'recipient-two']);
+		expect(recipients({ databases, nodes }, 'by-name')).to.deep.equal(['recipient-one', 'recipient-two']);
+		expect(recipients({ databases, nodes }, 'local-only')).to.deep.equal([]);
+	});
+
+	it('matches a databases setting given as one name', () => {
+		expect(recipients({ databases: DB, nodes }, DB)).to.have.length(2);
+		expect(recipients({ databases: DB, nodes }, 'local-only')).to.deep.equal([]);
+	});
+
+	it('counts only its own shard for a sharded entry, but lets a removal ask the others', () => {
+		const databases = [{ name: DB, sharded: true }];
+		expect(recipients({ databases, shard: 1, nodes }, DB)).to.deep.equal(['recipient-one']);
+		expect(recipients({ databases, shard: 3, nodes }, DB)).to.deep.equal([]);
+		expect(recipients({ databases, shard: 3, nodes }, DB, true)).to.deep.equal(['recipient-one', 'recipient-two']);
+	});
+
+	it('drops a route-only peer once its name is removed, before the peer list is republished', async () => {
+		const name = 'recipient-routed';
+		const { primaryStore } = getHDBNodeTable();
+		expect(recipients({ databases: '*', routes: [{ hostname: name }], nodes: [] }, DB)).to.deep.equal([name]);
+		expect(routeOnlyPeer(name)?.name).to.equal(name);
+		const getSync = primaryStore.getSync;
+		primaryStore.getSync = (key, ...rest) => (key === name ? null : getSync.call(primaryStore, key, ...rest));
+		try {
+			expect(routeOnlyPeer(name)).to.equal(undefined);
+		} finally {
+			primaryStore.getSync = getSync;
+		}
 	});
 });

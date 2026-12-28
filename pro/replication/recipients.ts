@@ -1,7 +1,6 @@
 /**
- * Which peers this node sends a database's writes to. Confirmation counts, acknowledgment tracking, `remove_node`
- * drains, own-origin recovery and sharding placement all ask here, and the send gate in replicationConnection.ts
- * shares `routeAuthorizesSend` and `rowAuthorizesSend`, so a counted peer is one the gate lets subscribe.
+ * Which peers this node sends a database to (DESIGN.md, non-obvious behavior 41). The send gate in
+ * replicationConnection.ts shares `routeAuthorizesSend` and `rowAuthorizesSend`, so a counted peer is one it accepts.
  */
 import * as env from '../../utility/environment/environmentManager.js';
 import { CONFIG_PARAMS } from '../../utility/hdbTerms.ts';
@@ -17,13 +16,13 @@ import {
 } from './knownNodes.ts';
 import { isReplicatedDatabase } from './replicatedDatabases.ts';
 
-export interface ReplicationPeer {
+interface ReplicationPeer {
 	name: string;
 	row?: Partial<NodeRecord>;
 	route?: any;
 }
 
-/** A directional config route decides alone; undefined when the route has no direction and the peer's row decides. */
+/** Undefined when the route gives no direction, which leaves the decision to the peer's row. */
 export function routeAuthorizesSend(routeReplicates: any, peerName: string, databaseName: string): boolean | undefined {
 	if (!routeReplicates || typeof routeReplicates !== 'object') return undefined;
 	return !!routeReplicates.sends || routeEntriesIncludePeer(routeReplicates.sendsTo, peerName, databaseName);
@@ -65,21 +64,18 @@ export function sendsDatabaseTo(
 	);
 }
 
-let cached: { nodes: unknown; routes: unknown; peers: ReplicationPeer[] } | undefined;
+let cached: { nodes: unknown; routes: unknown; peers: ReplicationPeer[]; routeOnly: string[] } | undefined;
 
-/** The peers with an `hdb_nodes` row, and those a configured route names that have none. */
-export function replicationPeers(): ReplicationPeer[] {
+function knownPeers() {
 	const nodes: any[] = peersWithRows();
 	const routes = env.get(CONFIG_PARAMS.REPLICATION_ROUTES);
-	if (cached?.nodes !== nodes || cached.routes !== routes)
-		cached = {
-			nodes,
-			routes,
-			peers: mergePeers(nodes, Array.isArray(routes) ? routes : [], getThisNodeName(), getThisNodeUrl(), (name) =>
-				getHDBNodeTable().primaryStore.getSync(name)
-			),
-		};
-	return cached.peers;
+	if (cached?.nodes !== nodes || cached.routes !== routes) {
+		const peers = mergePeers(nodes, Array.isArray(routes) ? routes : [], getThisNodeName(), getThisNodeUrl(), (name) =>
+			getHDBNodeTable().primaryStore.getSync(name)
+		);
+		cached = { nodes, routes, peers, routeOnly: peers.filter((peer) => !peer.row).map((peer) => peer.name) };
+	}
+	return cached;
 }
 
 export function mergePeers(
@@ -116,20 +112,31 @@ export function mergePeers(
 	return peers;
 }
 
-/** The configured route of a peer that has no `hdb_nodes` row. */
+/** The peers a configured route names that have no `hdb_nodes` row. */
+export const routeOnlyPeerNames = (): string[] => knownPeers().routeOnly;
+
 export function routeOnlyPeer(name: string): any {
-	const peer = replicationPeers().find((candidate) => candidate.name === name);
-	return peer && !peer.row ? peer.route : undefined;
+	// the peer list can trail a row written or deleted a moment ago
+	if (getHDBNodeTable().primaryStore.getSync(name) !== undefined) return undefined;
+	return knownPeers().peers.find((peer) => peer.name === name)?.route;
 }
 
-export function getReplicationRecipients(databaseName: string): ReplicationPeer[] {
+/**
+ * `anyShard` keeps the peers that a `sharded` database entry places on another shard. They normally receive nothing,
+ * but their own configuration decides, so a removal asks them instead of assuming it.
+ */
+export function getReplicationRecipients(databaseName: string, anyShard = false): ReplicationPeer[] {
 	const databases = env.get(CONFIG_PARAMS.REPLICATION_DATABASES);
 	const shard = env.get(CONFIG_PARAMS.REPLICATION_SHARD);
 	const thisNodeName = getThisNodeName();
 	const selfReplicates = selfNodeReplicates(getHDBNodeTable().primaryStore, thisNodeName);
-	return replicationPeers().filter(
+	return knownPeers().peers.filter(
 		(peer) =>
-			isReplicatedDatabase(databases, databaseName, () => (peer.row ?? peer.route).shard === shard, false) &&
-			sendsDatabaseTo(peer, selfReplicates, thisNodeName, databaseName)
+			isReplicatedDatabase(
+				databases,
+				databaseName,
+				() => anyShard || (peer.row ?? peer.route).shard === shard,
+				databases === databaseName
+			) && sendsDatabaseTo(peer, selfReplicates, thisNodeName, databaseName)
 	);
 }

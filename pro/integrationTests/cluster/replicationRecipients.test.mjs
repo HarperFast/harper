@@ -33,8 +33,8 @@ const LOCAL_ONLY = 'local_only';
 // a write counted on a peer that can never confirm it answers 504 after this long
 const CONFIRMATION_TIMEOUT_MS = 15_000;
 
-/** Two nodes, each with a route to the other; `replicates` gives that route a direction. */
-async function startPair(started, databases, directions = []) {
+/** Two nodes, each with a route to the other, which `directions` can restrict. */
+async function startPair(started, databases, { directions = [], shards = [] } = {}) {
 	const hostnames = [await getNextAvailableLoopbackAddress(), await getNextAvailableLoopbackAddress()];
 	// together, so neither waits on a peer that is not up; settled, so a failed start leaves no node behind
 	const starts = await Promise.allSettled(
@@ -51,6 +51,7 @@ async function startPair(started, databases, directions = []) {
 						port: hostname + ':9933',
 						securePort: null,
 						databases,
+						...(shards[i] !== undefined && { shard: shards[i] }),
 						confirmation: 1,
 						confirmationTimeout: CONFIRMATION_TIMEOUT_MS,
 						routes: [{ hostname: hostnames[1 - i], port: 9933, ...(replicates && { replicates }) }],
@@ -184,7 +185,9 @@ suite('replication recipients: a peer that only sends', { timeout: 180_000 }, ()
 
 	before(async () => {
 		// the receiver's own route has no direction, so it learns this one from the sender's row
-		[receiver, sender] = await startPair(started, ['data', 'system'], [undefined, { sends: true, receives: false }]);
+		[receiver, sender] = await startPair(started, ['data', 'system'], {
+			directions: [undefined, { sends: true, receives: false }],
+		});
 		await createTable(receiver, 'data');
 		await createTable(sender, 'data');
 		await bothRowsOn(receiver, [receiver, sender]);
@@ -205,14 +208,12 @@ suite('replication recipients: a peer known only through a static route', { time
 
 	before(async () => {
 		// without the system database no hdb_nodes row reaches the other node
-		[edge, core] = await startPair(
-			started,
-			['data'],
-			[
+		[edge, core] = await startPair(started, ['data'], {
+			directions: [
 				{ sends: true, receives: false },
 				{ sends: false, receives: true },
-			]
-		);
+			],
+		});
 		await createTable(edge, 'data');
 		await createTable(core, 'data');
 		await write(edge, 'from-edge', { replicatedConfirmation: 0 });
@@ -231,5 +232,49 @@ suite('replication recipients: a peer known only through a static route', { time
 
 	test('is not counted in the direction its route does not send', async () => {
 		assertRefused(await write(core, 'downstream'), 1, 0);
+	});
+
+	test(
+		'is waited for by a removal, which it cannot satisfy without force',
+		{ skip: isLMDB && 'RocksDB floors' },
+		async () => {
+			const removal = await postOperation(edge, {
+				operation: 'remove_node',
+				hostname: edge.hostname,
+				timeout: 3_000,
+			});
+			assert.strictEqual(removal.status, 504, JSON.stringify(removal.body));
+			assert.ok(removal.body.error.includes(core.hostname), removal.body.error);
+			await sendOperation(edge, { operation: 'remove_node', hostname: edge.hostname, cancel: true });
+			const accepted = await write(edge, 'after-cancel');
+			assert.strictEqual(accepted.status, 200, JSON.stringify(accepted.body));
+		}
+	);
+});
+
+suite("replication recipients: a shard's only node", { timeout: 180_000, skip: isLMDB && 'RocksDB floors' }, () => {
+	const started = [];
+	let only, other;
+
+	before(async () => {
+		[only, other] = await startPair(started, [{ name: 'data', sharded: true }, 'system'], { shards: [1, 2] });
+		await createTable(only, 'data');
+		await createTable(other, 'data');
+		await Promise.all([bothRowsOn(only, [only, other]), bothRowsOn(other, [only, other])]);
+	});
+
+	after(() => stopAndTeardownNodes(started.map((context) => context.harper)));
+
+	test('counts no peer, and is not removed while its writes are nowhere else', async () => {
+		const local = await write(only, 'only-here', { replicatedConfirmation: 0 });
+		assert.strictEqual(local.status, 200, JSON.stringify(local.body));
+		assertRefused(await write(only, 'confirmed'), 1, 0);
+		const removal = await postOperation(other, {
+			operation: 'remove_node',
+			hostname: only.hostname,
+			timeout: 10_000,
+		});
+		assert.strictEqual(removal.status, 409, JSON.stringify(removal.body));
+		assert.deepStrictEqual(await knownNodes(other), [only.hostname, other.hostname].sort());
 	});
 });
