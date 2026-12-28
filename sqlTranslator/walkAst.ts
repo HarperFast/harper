@@ -1,8 +1,8 @@
 /**
  * Legacy SQL's walk over a statement: every value under `root`, depth first, with no depth limit. A node's children
- * are read only after the caller has seen the node, so a caller may replace them. The parser shares some
- * nodes between two fields (the argument of MEDIAN(x) is both `expression` and `args[0]`), so an object is yielded
- * once, by the first path that reaches it.
+ * are read only after the caller has seen the node, so a caller may replace them. The parser shares some nodes
+ * between two fields (the argument of MEDIAN(x) is both `expression` and `args[0]`), so an object is yielded once, by
+ * the first path that reaches it.
  */
 export interface AstStep {
 	node: any;
