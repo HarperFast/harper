@@ -1127,9 +1127,7 @@ export class HierarchicalNavigableSmallWorld {
 
 	index(primaryKey: Id, vector: number[], existingVector?: number[], options: any = {}) {
 		if (this.filePrimary) {
-			// a retry was validated when it was first staged, perhaps under other options
-			if (options.transaction && !options.transaction.isRetry)
-				this.prepareCommitted(primaryKey, vector, existingVector);
+			if (options.transaction) return this.prepareCommitted(primaryKey, vector, existingVector);
 			// The shared runtime owns the primary-record rebuild and the log replay; populating here would
 			// duplicate native construction and race the owner's generation reset.
 			return;
