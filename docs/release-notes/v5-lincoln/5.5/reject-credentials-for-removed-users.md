@@ -10,6 +10,6 @@ A request that carries the session cookie of a dropped or deactivated user is ha
 
 Sign-in keeps working with that cookie attached. The Operations API `login`, the built-in `login` component, and a Resource that calls [`context.login`](/reference/v5/resources/resource-api#session-and-login-from-a-resource) verify the new credentials, issue a new session ID, and remove the old session. `login` now returns after the session is stored.
 
-Recreating the same username can make an unexpired token usable again. The same applies to a session cookie, unless a later sign-in replaced it.
+Recreating the same username can make an unexpired token usable again. The same applies to a session cookie, unless a later sign-in replaced it. A request that was already running at that sign-in can still restore the old session by saving its own copy.
 
 With `logging.auditAuthEvents.logFailed`, a cookie that keeps arriving after its user is gone is logged about once per worker in each `authentication.cacheTTL` period, not once per request. Authentication audit events omit session IDs, which are credentials. [#4124](https://github.com/HarperFast/harper/issues/4124)
