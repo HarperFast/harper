@@ -116,6 +116,24 @@ function connected(node, peers) {
 	}, `${node.hostname} connected to ${peers} peer(s)`);
 }
 
+/**
+ * Resolves with the key of the reload marker once the copy into `node` has ended. The copied rows can be read before
+ * that marker is written, and a resume from a position below it is refused.
+ */
+function copyEnded(node) {
+	let seen;
+	return until(
+		async (signal) => {
+			const response = await fetch(`${node.httpURL}/CopyState/`, { headers: { Authorization: authOf(node) }, signal });
+			seen = `${response.status} ${await response.text()}`;
+			if (response.status !== 200) return false;
+			const { markerKey, unsettled } = JSON.parse(seen.slice(4));
+			return unsettled.length === 0 && markerKey;
+		},
+		() => `the copy to ${node.hostname} to end; last state: ${seen}`
+	);
+}
+
 /** An SSE stream of the table on `node`; a stream that is not refused starts with its first frame, so the table must hold a record. */
 async function connect(node, lastEventId) {
 	const controller = new AbortController();
@@ -312,6 +330,7 @@ suite('Event stream position resume across nodes (harper#4676)', { timeout: 900_
 				!(await holds(ctx.nodeC, 'g2', signal)),
 			'the copy to C'
 		);
+		const reloadedAt = await copyEnded(ctx.nodeC);
 		// A takes a copy back from C as well, which ends A's open position streams: retry until a stream outlives it
 		let issued;
 		for (let attempt = 0; !issued && attempt < 6; attempt++) {
@@ -322,6 +341,7 @@ suite('Event stream position resume across nodes (harper#4676)', { timeout: 900_
 				await put(ctx.nodeA, first);
 				const id = await later.idOf(first);
 				ok(PORTABLE_ID.test(id), `an id for ${first}: ${id}`);
+				ok(parseFloat(id) > reloadedAt, `${id} is keyed after C's reload marker ${reloadedAt}`);
 				await put(ctx.nodeA, second);
 				ok(PORTABLE_ID.test(await later.idOf(second)), `an id for ${second}`);
 				issued = { id, first, second };
