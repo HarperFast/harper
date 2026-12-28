@@ -14,7 +14,7 @@ Use full-text search when users need relevance-ranked matching across product na
 
 <VersionBadge type="changed" version="v5.4.0" /> Starting in Harper v5.4, the native engine is **`@harperfast/fulltext` 0.9.0, embedding Tantivy 0.27.0**. Existing fulltext 0.5.0 and prerelease 0.6 indexes require rebuilding. See [Upgrading existing indexes](#upgrading-existing-indexes) before upgrading a node. Existing text-only 0.7.0 and 0.8.0 checkpoints with compatible identities are reused by 0.9.0 without another rebuild.
 
-<VersionBadge type="changed" version="v5.5.0" /> Harper v5.5 ships `@harperfast/fulltext` 0.9.1, still on Tantivy 0.27.0. It reuses compatible checkpoints written by 0.9.0 without a rebuild; an index whose files are missing, corrupt or too far behind still rebuilds.
+<VersionBadge type="changed" version="v5.5.0" /> Harper v5.5 ships `@harperfast/fulltext` 0.9.1, still on Tantivy 0.27.0. It reuses compatible checkpoints written by 0.9.0 without a rebuild; an index still rebuilds when its files are missing or corrupt, or when the transaction log it must replay is no longer retained.
 
 Optional [full-text analytics](../analytics/overview.md#full-text-analytics) can report operation counters, queues and cached reader observations without reopening indexes. Collection is off by default.
 
@@ -90,6 +90,8 @@ See [freshness controls](./querying.md#freshness-controls) for the condition fie
 ### Recovering from a failed upgrade
 
 Keep full-text traffic drained, preserve authoritative data and logs, and correct the reported package, storage or coordination failure before restarting the same Harper version. An interrupted rebuild can recover from authoritative records. Do not force readiness or edit, move or delete native index files by hand.
+
+Returning to Harper v5.4 after v5.5 has written to an index is not a qualified rollback procedure.
 
 **Direct downgrade to fulltext 0.5.x is unsupported.** That engine refuses both opening and resetting the current index identity. If an older version has already been started, stop it and restore the Harper version you downgraded from before checking readiness and catch-up again. This is recovery with the current engine, not a supported operator downgrade procedure. If recovery also fails, keep traffic drained and investigate the readiness reason and node logs.
 
