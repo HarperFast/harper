@@ -4,7 +4,11 @@ const { existsSync } = require('node:fs');
 const { setupTestDBPath } = require('../testUtils');
 const { waitFor } = require('../waitFor.js');
 const { resetDatabases, setIndexHandoffTimeout, table } = require('#src/resources/databases');
-const { settleCommitsStagedBefore, trackOutstandingCommit } = require('#src/resources/DatabaseTransaction');
+const {
+	getTransactionQueueDepths,
+	settleCommitsStagedBefore,
+	trackOutstandingCommit,
+} = require('#src/resources/DatabaseTransaction');
 const { transaction } = require('#src/resources/transaction');
 const { setMainIsWorker } = require('#src/server/threads/manageThreads');
 
@@ -23,6 +27,7 @@ const {
 	contentsOf,
 	reloadAsDeclaredElsewhere,
 	changeWhileHeld,
+	conflictCommits,
 } = require('./indexHandoffFixture.js');
 
 describe('an index build that starts from nothing', function () {
@@ -75,6 +80,26 @@ describe('an index build that starts from nothing', function () {
 			resetDatabases();
 			assert.strictEqual(Table.indices.a, previous);
 			assert.strictEqual(previous.indexNulls, true);
+		});
+
+		// A build that resumes does not scan the rows before its checkpoint again.
+		it('indexes a retried write when another thread resumes a build', async () => {
+			const Table = await populate('ReloadResumed', COSINE, 5, undefined, false);
+			const conflicts = conflictCommits(Table, 'conflicted', 17);
+			try {
+				const write = Table.put({ id: 'conflicted', vec: vectorOf(900) });
+				await waitFor(() => conflicts.count() === 17, 20000, 1);
+				reloadAsDeclaredElsewhere(Table, COSINE, {
+					indexingPID: process.pid,
+					indexingBuildId: '0123456789abcdef',
+					lastIndexedKey: rowId(4),
+					checkpointCertified: rowId(4),
+				});
+				await write;
+			} finally {
+				conflicts.restore();
+			}
+			assert.notStrictEqual(Table.indices.vec.getSync('conflicted'), undefined);
 		});
 
 		it('leaves the contents another thread is about to clear alone', async () => {
@@ -213,32 +238,22 @@ describe('an index build that starts from nothing', function () {
 			await assertFindsEveryRow(Retried);
 		});
 
-		// A write without a log entry whose commit keeps conflicting is between attempts for longer each time.
-		it('waits for a write that is backing off from a conflict', async () => {
+		it('waits for a write without a log entry that is backing off from a conflict', async () => {
 			const Table = await populate('HeldBackoff', COSINE, 5, undefined, false);
-			const { Transaction } = require('../rocksdbBindings.mts').rocksdbBindings();
-			const { commit } = Transaction.prototype;
-			const { db } = Table.primaryStore.store;
-			let conflicts = 0;
-			// a real conflict, which leaves the handle on a new snapshot, reported as an uncoordinated handle reports it
-			Transaction.prototype.commit = async function (...args) {
-				if (this.store?.db !== db || conflicts === 17) return commit.apply(this, args);
-				Table.primaryStore.removeSync('conflicted');
-				await commit.apply(this, args);
-				conflicts++;
-				throw Object.assign(new Error('conflict'), { code: 'ERR_BUSY' });
-			};
+			const conflicts = conflictCommits(Table, 'conflicted', 17);
 			let Changed;
 			try {
 				let written = false;
 				const write = Table.put({ id: 'conflicted', vec: vectorOf(900) }).then(() => (written = true));
-				await waitFor(() => conflicts === 17, 20000, 1);
+				await waitFor(() => conflicts.count() === 17, 20000, 1);
 				assert.strictEqual(written, false, 'the write is still backing off when the build starts');
+				assert.strictEqual(getTransactionQueueDepths().writeDepth, 0, 'a backoff is not a queued native commit');
 				Changed = declare('HeldBackoff', EUCLIDEAN, undefined, false);
 				await Changed.indexingOperation;
+				assert.strictEqual(written, true, 'the build waited for the write');
 				await write;
 			} finally {
-				Transaction.prototype.commit = commit;
+				conflicts.restore();
 			}
 			await assertFindsEveryRow(Changed);
 			assert.strictEqual((await search(Changed, vectorOf(900), 5))[0], 'conflicted');

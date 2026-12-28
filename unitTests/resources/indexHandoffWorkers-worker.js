@@ -70,6 +70,17 @@ function run() {
 				throw new Error('reload failed for the test');
 			};
 		},
+		// fails the first catalog reload that finds the build finished
+		failFinishedReload({ table }) {
+			const { dbisDB } = opened.get(table);
+			const { getRange } = dbisDB;
+			dbisDB.getRange = function (...args) {
+				if (dbisDB.getSync(`${table}/vec`).indexingPID) return getRange.apply(this, args);
+				delete dbisDB.getRange;
+				parentPort.postMessage({ type: MESSAGE_TYPE, event: 'reload-failed' });
+				throw new Error('reload failed for the test');
+			};
+		},
 		block: () => void Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0),
 		broadcast: ({ timeout }) => broadcastToEveryThread({ type: 'schema', message: { originator: threadId } }, timeout),
 	};

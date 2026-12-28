@@ -580,11 +580,12 @@ export class HierarchicalNavigableSmallWorld {
 
 	applySearchOptions(options: any): void {
 		// an explicitly-configured ef is respected (efConstruction seeds the search ef too); otherwise it auto-scales
-		const configuredEf = options?.efConstructionSearch ?? options?.efConstruction;
-		this.efSearchConfigured = configuredEf !== undefined;
-		this.efConstructionSearch = configuredEf ?? DEFAULT_EF_CONSTRUCTION_SEARCH;
-		this.filterExpansionConfigured = options?.filterExpansion !== undefined;
-		this.filterExpansion = options?.filterExpansion ?? DEFAULT_FILTER_EXPANSION;
+		// (a stored null counts as configured, as it always has)
+		const { efConstructionSearch = options?.efConstruction, filterExpansion } = options ?? {};
+		this.efSearchConfigured = efConstructionSearch !== undefined;
+		this.efConstructionSearch = this.efSearchConfigured ? efConstructionSearch : DEFAULT_EF_CONSTRUCTION_SEARCH;
+		this.filterExpansionConfigured = filterExpansion !== undefined;
+		this.filterExpansion = this.filterExpansionConfigured ? filterExpansion : DEFAULT_FILTER_EXPANSION;
 	}
 
 	/** Remove derived native state after the option is disabled. The caller holds the index's runner lock. */

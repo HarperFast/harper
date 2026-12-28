@@ -63,6 +63,9 @@ describe('an index build that starts from nothing, with other threads holding th
 				const finished = await Promise.all(workers.map((worker) => worker.call('stopWriting')));
 				for (const { writes } of finished) assert.ok(writes > 0);
 				await assertFindsEveryRow(Changed);
+				if (change === 'quantization')
+					for (const { value: node } of Changed.indices.vec.getRange({ start: 0, end: Infinity }))
+						assert.strictEqual(node.scale, undefined, 'no node is stored quantized');
 				for await (const { id, vec } of Changed.search({ select: ['id', 'vec'] }))
 					assert.strictEqual((await search(Changed, vec, 5))[0], id, `round ${round}: nearest to the vector of ${id}`);
 			}
@@ -123,6 +126,18 @@ describe('an index build that starts from nothing, with other threads holding th
 			assert.strictEqual((await job.call('searchOpened', { table: name, seed: 3 })).length, ROWS);
 		});
 	}
+
+	it('tells a thread again that its rebuild has finished when its reload failed', async () => {
+		const worker = await start();
+		await populate('FailedFinish', COSINE);
+		await worker.call('open', { table: 'FailedFinish' });
+		await worker.call('failFinishedReload', { table: 'FailedFinish' });
+		const Changed = declare('FailedFinish', NATIVE);
+		await Changed.indexingOperation;
+		assert.strictEqual(worker.events.length, 1);
+		await assertFindsEveryRow(Changed);
+		assert.strictEqual((await worker.call('searchOpened', { table: 'FailedFinish', seed: 3 })).length, ROWS);
+	});
 
 	it('counts a thread that never answers only once it has ended, whichever thread asks', async () => {
 		const silent = await start();
