@@ -531,8 +531,16 @@ for (const rewritten of [false, true]) {
 					ok(response.ok, `rewrite of ${HELD_ID} failed: HTTP ${response.status}`);
 					await waitForName(B, HELD_ID, 'rewritten');
 				}
-				// a cursor still being stored when the save fails reconnects by itself (harper-pro#699)
-				await delay(3000);
+				// a save that fails while a cursor is still being stored already reconnected (harper-pro#699)
+				let cursorWrites = 0;
+				await waitForCondition(
+					async () => {
+						const before = cursorWrites;
+						cursorWrites = (await readLog(B)).split('copy cursor advanced').length - 1;
+						return cursorWrites > 0 && cursorWrites === before;
+					},
+					{ timeoutMs: 60000, pollMs: 2000, description: () => `B's copy cursor to settle (${cursorWrites} writes)` }
+				);
 				await writeFile(join(ctx.faultDir, 'release-failures'), '');
 				const failedAt = Date.now();
 				await waitForCondition(
@@ -540,6 +548,10 @@ for (const rewritten of [false, true]) {
 					{ timeoutMs: HEAL_MS, pollMs: 200, description: () => `record ${HELD_ID}'s bytes on B after its save failed` }
 				);
 				console.log(`copy tail test: row readable ${Date.now() - failedAt} ms after its save failed`);
+				ok(
+					/A blob save failed after its re-delivery from \S+ was skipped; reconnecting now/.test(await readLog(B)),
+					'the row was healed by another reconnect than the one under test'
+				);
 				const injected = (await readdir(ctx.faultDir)).filter((name) => name.startsWith('failed-'));
 				ok(injected.length === 1, `expected exactly the walk's save to fail, got [${injected}]`);
 				await waitForCondition(async () => /base copy of data finished from/.test(await readLog(B)), {

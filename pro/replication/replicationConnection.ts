@@ -7173,12 +7173,13 @@ export function replicateOverWS(
 	}
 	/**
 	 * Reconnects now when a failed save's bytes were discarded from the tail, since only a reconnect sends them again.
-	 * Waits until nothing else of the copy is pending, so it ends no transfer and the resume cursor is already stored.
+	 * Waits until no commit, save, cursor write or open frame is pending, so the resume cursor is already stored; the
+	 * last of them to finish calls maybeFinishCopy again.
 	 * Once per watchdog interval on the connection, so a save that keeps failing falls back to the watchdogs' pace.
 	 */
 	function reconnectForDiscardedResend() {
 		const { connection } = options;
-		if (!connection || pendingCopyCursor != null || !copyWatermark.isDrained || copyFlushInFlight) return;
+		if (!connection || frameOpen || pendingCopyCursor != null || !copyWatermark.isDrained || copyFlushInFlight) return;
 		discardedResendNeeded = false;
 		const now = performance.now();
 		if (now - connection.discardedResendReconnectAt < blobGapReconnectMs) return;
@@ -10601,7 +10602,7 @@ export function replicateOverWS(
 						copyProgressWatchdog?.stop();
 						copyCompleteAt = performance.now();
 						maybeFinishCopy();
-						if (inCopyMode) copyFinalizeWatchdog?.reset();
+						if (inCopyMode && !connectionSuperseded()) copyFinalizeWatchdog?.reset();
 						logger.debug?.(connectionId, 'bulk copy complete from', remoteNodeName);
 						break;
 					case CONFIRMATION_MARKER: {
