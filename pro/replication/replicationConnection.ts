@@ -7674,6 +7674,8 @@ export function replicateOverWS(
 	// Sender: the highest marker sent on this socket, the bound on an acknowledgement it accepts. Receiver: a marker
 	// whose acknowledgement waits for blobs.
 	let lastConfirmationMarkerSent = 0;
+	/** Set while a subscription sends this node's own log. */
+	let publishSendCoverage: (() => void) | undefined;
 	let heldConfirmationMarkerAck = 0;
 	let lastPostedPeerCapabilities: ResolvedPeerCapabilities | undefined;
 	let peerSupportsSubscriptionSetupAck = false;
@@ -11978,6 +11980,7 @@ export function replicateOverWS(
 								if (!schemaUpdateListener) {
 									schemaUpdateListener = onUpdatedTable((table) => {
 										if (table.databaseName === databaseName) {
+											publishSendCoverage?.();
 											sendDBSchema(databaseName);
 										}
 									});
@@ -12030,11 +12033,22 @@ export function replicateOverWS(
 									? confirmationDemand(auditStore, databaseName, () => wakeSender?.())
 									: undefined;
 								lastConfirmationMarkerSent = 0;
+								publishSendCoverage = undefined;
 								if (sendsOwnLog && confirmationStatus) {
-									confirmationStatus[SENDS_PARTIAL_POSITION] =
-										sendExcludedTables || !firstNode.replicateByDefault || sentTableSet() !== replicatingTableSet()
-											? 1
-											: 0;
+									const alwaysPartial = !!sendExcludedTables || !firstNode.replicateByDefault;
+									// a table the peer left out by name can be created, or begin to replicate, later
+									const replicatesHere = (name: string) => {
+										const table = getDatabases()[databaseName]?.[name];
+										return table && tableReplicates(liveDeclaration(table, name));
+									};
+									publishSendCoverage = () => {
+										if (supersededOrClosed()) return;
+										const partial = alwaysPartial || firstNode.tables.some(replicatesHere) ? 1 : 0;
+										if (confirmationStatus[SENDS_PARTIAL_POSITION] === partial) return;
+										confirmationStatus[SENDS_PARTIAL_POSITION] = partial;
+										(confirmationStatus.buffer as any).notify();
+									};
+									publishSendCoverage();
 									confirmationStatus[PEER_CONFIRMATION_MARKERS_POSITION] = !peerCapabilitiesLearned
 										? CONFIRMATION_MARKERS_UNKNOWN
 										: markersSupported
@@ -13296,6 +13310,7 @@ export function replicateOverWS(
 												stopMarkers();
 											markersProven = !markersUnproven;
 											if (markersProven && passMarker > lastConfirmationMarkerSent && !closed && !wsClosed) {
+												publishSendCoverage?.(); // before the acknowledgment this asks for
 												ws.send(encode([CONFIRMATION_MARKER, passMarker]));
 												lastConfirmationMarkerSent = passMarker;
 											}

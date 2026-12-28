@@ -522,7 +522,7 @@ export async function liftFenceForOwnRecovery(): Promise<void> {
  * operation envelope owns its top-level keys (`requestId`, `error`, `statusCode`, `results`) and a database can bear any of them.
  */
 export async function getReceivedOriginFloors(request: any): Promise<{ databases: Record<string, ReceivedFloor> }> {
-	// unlike the fence, it changes nothing about membership, so a peer known here only by its route may ask
+	// it reads, and syncs the WAL, but unlike the fence changes no membership: a peer known here only by its route may ask
 	if (!routeOnlyPeer(request?.hdb_user?.name)) authorize(request, RECEIPT_OPERATION);
 	const { origin } = request;
 	if (typeof origin !== 'string' || !origin) throw new ClientError('origin is required', 400);

@@ -305,33 +305,34 @@ suite('replication recipients: a routed peer that leaves out a table', { timeout
 	let sender, receiver;
 
 	before(async () => {
+		// it sends nothing, so the sender does not learn of the receiver's tables
 		[sender, receiver] = await startPair(started, ['data'], {
-			directions: [undefined, { sends: true, receivesFrom: [{ database: 'data', excludeTables: [LEFT_OUT] }] }],
+			directions: [undefined, { sends: false, receivesFrom: [{ database: 'data', excludeTables: [LEFT_OUT] }] }],
 		});
-		for (const node of [sender, receiver]) {
-			await createTable(node, 'data');
-			await createTable(node, 'data', LEFT_OUT);
-		}
+		await createTable(receiver, 'data', LEFT_OUT);
+		await createTable(receiver, 'data');
+		await createTable(sender, 'data');
 		await write(sender, 'from-sender', { replicatedConfirmation: 0 });
 		await holds(receiver, 'from-sender');
 	});
 
 	after(() => stopAndTeardownNodes(started.map((context) => context.harper)));
 
-	test('is not counted, though only its own route says so', async () => {
-		// it subscribes again once it has the table
+	test('stops counting once the sender has the table, though only the receiver leaves it out', async () => {
+		const counted = await write(sender, 'before', { replicatedConfirmation: 1 });
+		assert.strictEqual(counted.status, 200, JSON.stringify(counted.body));
+		await createTable(sender, 'data', LEFT_OUT);
+		const confirmed = [];
 		const refused = await waitForCondition(
-			async (signal) => {
-				const response = await postOperation(
-					sender,
-					{ operation: 'upsert', database: 'data', table: LEFT_OUT, records: [{ id: 'left-out' }] },
-					{ signal }
-				);
-				return response.status !== 200 && response;
+			async () => {
+				const response = await write(sender, 'left-out', { table: LEFT_OUT, replicatedConfirmation: 1 });
+				if (response.status === 200) confirmed.push(response.body);
+				return response.status === 400 && response;
 			},
 			{ timeoutMs: 60_000, pollMs: 250, description: 'the sender to stop counting the receiver' }
 		);
 		assertRefused(refused, 1, 0);
+		assert.deepStrictEqual(confirmed, [], 'no write the receiver never gets is confirmed');
 	});
 });
 

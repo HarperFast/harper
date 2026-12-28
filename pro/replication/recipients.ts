@@ -1,4 +1,4 @@
-/** Which peers this node sends a database to. DESIGN.md, non-obvious behavior 41, has the rule and who asks it. */
+/** The rule and who asks it: DESIGN.md, non-obvious behavior 41. */
 import * as env from '../../utility/environment/environmentManager.js';
 import { CONFIG_PARAMS } from '../../utility/hdbTerms.ts';
 import { getThisNodeName, getThisNodeUrl } from '../../server/nodeName.ts';
@@ -15,7 +15,7 @@ import {
 	selfNodeReplicates,
 	type NodeRecord,
 } from './knownNodes.ts';
-import { isExplicitDatabaseSubscription, isReplicatedDatabase } from './replicatedDatabases.ts';
+import { isReplicatedDatabase } from './replicatedDatabases.ts';
 import { SENDS_PARTIAL_POSITION } from './sharedStatusSlots.ts';
 
 export interface ReplicationPeer {
@@ -142,7 +142,9 @@ export function routeOnlyPeer(name: unknown): any {
 	return knownPeers().byName.get(name)?.route;
 }
 
-const statusesOfIdentified = new WeakMap<object, Map<string, Float64Array>>();
+// another worker can record an id at any time, so a name without one is looked up again after this long
+const MISSING_ID_RECHECK_MS = 50;
+const identified = new WeakMap<object, Map<string, Float64Array | number>>();
 
 /**
  * The replication status of a peer that has an origin id here. A route can name a node by an address its row does not
@@ -150,19 +152,23 @@ const statusesOfIdentified = new WeakMap<object, Map<string, Float64Array>>();
  * would wait forever.
  */
 function identifiedStatus(name: string, databaseName: string): Float64Array | undefined {
-	let without: Set<any> | undefined;
+	let previous: any;
 	for (const tableName in databases[databaseName]) {
 		const auditStore = databases[databaseName][tableName]?.auditStore;
-		if (!auditStore || without?.has(auditStore)) continue;
-		let statuses = statusesOfIdentified.get(auditStore);
-		let status = statuses?.get(name);
-		if (status) return status;
+		if (!auditStore || auditStore === previous) continue;
+		previous = auditStore;
+		let names = identified.get(auditStore);
+		if (!names) identified.set(auditStore, (names = new Map()));
+		const found = names.get(name);
+		if (typeof found === 'object') return found;
+		const now = performance.now();
+		if (found !== undefined && now - found < MISSING_ID_RECHECK_MS) continue;
 		if (Object.hasOwn(exportIdMapping(auditStore), name)) {
-			if (!statuses) statusesOfIdentified.set(auditStore, (statuses = new Map()));
-			statuses.set(name, (status = getReplicationSharedStatus(auditStore, databaseName, name)));
+			const status = getReplicationSharedStatus(auditStore, databaseName, name);
+			names.set(name, status);
 			return status;
 		}
-		(without ??= new Set()).add(auditStore);
+		names.set(name, now);
 	}
 }
 
@@ -204,26 +210,27 @@ export function getReplicationRecipients(databaseName: string): ReplicationPeer[
 	);
 }
 
-/** The peers a write was checked against, by name, without any removed since. */
-export function stillPeers(checked: ReplicationPeer[]): Map<string, ReplicationPeer> {
+export function stillPeers(checked: Iterable<ReplicationPeer>): Map<string, ReplicationPeer> {
 	const { byName } = knownPeers();
 	const still = new Map<string, ReplicationPeer>();
 	for (const peer of checked) if (byName.has(peer.name)) still.set(peer.name, peer);
 	return still;
 }
 
+const routeReceives = (replicates: any, name: string, databaseName: string): boolean =>
+	replicates === true ||
+	!!replicates?.receives ||
+	routeEntriesIncludePeer(replicates?.receivesFrom, name, databaseName);
+
 /** The recipients that can return this node's writes. A peer known only by a send-only route never does. */
 export function getRecoveryPeers(databaseName: string): string[] {
-	const returnsWrites = ({ name, row, route }: ReplicationPeer) => {
-		const replicates = route?.replicates;
-		if (row || replicates === true || replicates == null) return true;
-		if (replicates === false) return isExplicitDatabaseSubscription(route.subscriptions, databaseName);
-		return !!replicates.receives || routeEntriesIncludePeer(replicates.receivesFrom, name, databaseName);
-	};
 	return identifiedRecipients(databaseName)
-		.filter(returnsWrites)
+		.filter(({ name, row, route }) => row || routeReceives(route.replicates, name, databaseName))
 		.map((peer) => peer.name);
 }
+
+export const routeOnlyPeerReturnsWrites = (name: string, databaseName: string): boolean =>
+	routeReceives(routeOnlyPeer(name)?.replicates, name, databaseName);
 
 /**
  * The peers a removal has to ask: every one the send gate would accept. This node's own row and a `sharded` database

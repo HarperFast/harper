@@ -263,6 +263,26 @@ describe('Replication confirmation defaults', () => {
 			});
 		});
 
+		it('keeps what was checked for each of two overlapping commits', async function () {
+			if (isLMDB) this.skip();
+			const id = nextId();
+			await First.put({ id });
+			let checks = 0;
+			registerConfirmation(
+				() => {},
+				() => ++checks
+			);
+			const context = { replicatedConfirmation: 1 };
+			await transaction(context, async () => {
+				await First.put({ id, name: 'again' });
+				const [first, second] = [{}, {}];
+				context.transaction.refuseUnconfirmable(first);
+				context.transaction.refuseUnconfirmable(second);
+				assert.strictEqual(context.transaction.confirmationTarget(1, first).checkedPeers, 1);
+				assert.strictEqual(context.transaction.confirmationTarget(1, second).checkedPeers, 2);
+			});
+		});
+
 		it('refuses a default outside the non-negative integers', () => {
 			for (const value of [-1, 1.5, Number.NaN, '1'])
 				assert.throws(() => setReplicationConfirmationDefaults({ writes: value }), TypeError);

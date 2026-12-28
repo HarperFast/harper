@@ -1004,8 +1004,10 @@ type RocksTransactionWithRetry = RocksTransaction & {
 	// confirmation waiter starts, and a logged retry reuses the handle
 	lockConfirmation?: number;
 	nodeLocalByStore?: Map<object, boolean>;
+	checkedConfirmation?: CheckedConfirmation;
 	blobsAwaitingSize?: Blob[];
 };
+type CheckedConfirmation = { residentPeerLists?: string[][]; peers?: unknown };
 
 function lockConfirmationOf(transaction: RocksTransaction | undefined): number {
 	return (transaction as RocksTransactionWithRetry | undefined)?.lockConfirmation ?? 0;
@@ -1282,9 +1284,9 @@ export class DatabaseTransaction implements Transaction {
 				: 0
 		);
 	}
-	checkedConfirmation?: { transaction?: RocksTransaction; residentPeerLists?: string[][]; peers?: unknown };
-	// LMDB submits with no native handle, so its commit's classification lives here
+	// LMDB submits with no native handle, so what its commit classified and checked lives here
 	declare nodeLocalByStore?: Map<object, boolean>;
+	declare checkedConfirmation?: CheckedConfirmation;
 	classifiedStores(transaction?: RocksTransaction): Map<object, boolean> | undefined {
 		return (transaction as RocksTransactionWithRetry | undefined)?.nodeLocalByStore ?? this.nodeLocalByStore;
 	}
@@ -2521,10 +2523,10 @@ export class DatabaseTransaction implements Transaction {
 		committedLogKey?: number,
 		committedTransaction?: RocksTransaction
 	): { version: number; residentPeerLists?: string[][]; checkedPeers?: unknown } | undefined {
-		const checked =
-			this.checkedConfirmation?.transaction === committedTransaction ? this.checkedConfirmation : undefined;
+		const commit = (committedTransaction as RocksTransactionWithRetry | undefined) ?? this;
+		const checked = commit.checkedConfirmation;
+		commit.checkedConfirmation = undefined;
 		const residentPeerLists = checked ? checked.residentPeerLists : this.residentPeerLists(committedTransaction);
-		this.checkedConfirmation = undefined;
 		if (!this.requestedConfirmationFor(committedTransaction) && !residentPeerLists) return;
 		// writes that lost to newer entries appended nothing at the key, which peers would then pass only
 		// when some later write replicates
@@ -2586,7 +2588,8 @@ export class DatabaseTransaction implements Transaction {
 	refuseUnconfirmable(transaction?: RocksTransaction): void {
 		// a retry of a submitted attempt (the same handle) must reach its native outcome
 		if ((transaction as RocksTransactionWithRetry)?.isRetry) return;
-		this.checkedConfirmation = undefined;
+		const commit = (transaction as RocksTransactionWithRetry | undefined) ?? this;
+		commit.checkedConfirmation = undefined;
 		if (transaction) this.noteLockConfirmation(transaction);
 		try {
 			if (this.hasExclusiveWrites)
@@ -2614,7 +2617,7 @@ export class DatabaseTransaction implements Transaction {
 					throw new TypeError('A replication confirmation feasibility check must be synchronous');
 				}
 			}
-			this.checkedConfirmation = { transaction, residentPeerLists, peers };
+			commit.checkedConfirmation = { residentPeerLists, peers };
 		} catch (error) {
 			if (!transaction) throw error;
 			abortNativeTransaction(

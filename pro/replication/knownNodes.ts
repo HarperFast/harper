@@ -1149,7 +1149,6 @@ const LOCK_OPT_OUT =
  * Refuse, before the write is committed, a confirmation this node could never collect: more peers than it
  * replicates `databaseName` to, or than a written record's residents among them. A lock-governed count is
  * also refused while too few of them are connected, rather than left to wait for peers that are gone.
- * Returns the peers it counted, for the wait to credit.
  */
 function assertConfirmationFeasible(
 	databaseName: string,
@@ -1275,7 +1274,7 @@ replicationConfirmation(
 				? {
 						reachable: (confirmed) =>
 							lockConfirmersReachable(databaseName, confirmationCount, confirmed, residentPeerLists, [
-								...creditable.values(),
+								...stillPeers(creditable.values()).values(),
 							]),
 						graceMs: PING_TIMEOUT,
 					}
@@ -1436,7 +1435,6 @@ export function getExcludedTablesForRouteEntries(
  * direction. A string entry names the peer directly; an object entry matches by `target`/`source`
  * (absent = any) and `database` (absent = any). Mirrors getExcludedTablesForRouteEntries' matching
  * so authorization and table-exclusion agree on what an entry covers. harper-pro#498.
- * `mustName` leaves out the entries that cover any peer.
  */
 export function routeEntriesIncludePeer(
 	entries: (RouteEntry | string)[] | undefined,

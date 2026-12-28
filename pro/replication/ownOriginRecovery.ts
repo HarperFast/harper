@@ -23,7 +23,7 @@ import { isValidFloor, ORIGIN_FLOOR_TICK_MS } from '../../resources/originClosed
 import { isReadOnlyMode } from '../../resources/readOnlyMode.ts';
 import * as logger from '../../utility/logging/harper_logger.js';
 import { getHDBNodeTable, probeNodeRow } from './knownNodes.ts';
-import { routeOnlyPeer } from './recipients.ts';
+import { routeOnlyPeerReturnsWrites } from './recipients.ts';
 import { existingRow as existingHomesRow } from './recordLockHomes.ts';
 import { cursorBelowFloor, findLastCommittedLogKey, ORIGIN_CURSOR_OVERLAP_MS } from './replicationConnection.ts';
 
@@ -284,9 +284,12 @@ export function recoveryRangeFor(dbisDB: any, peer: string): { startTime: number
 	return { startTime: epoch.after, endTime: epoch.before };
 }
 
-function isMember(name: string): boolean {
+function isMember(database: string, name: string): boolean {
 	try {
-		return probeNodeRow(getHDBNodeTable().primaryStore, name).outcome !== 'deleted' || !!routeOnlyPeer(name);
+		return (
+			probeNodeRow(getHDBNodeTable().primaryStore, name).outcome !== 'deleted' ||
+			routeOnlyPeerReturnsWrites(name, database)
+		);
 	} catch {
 		return true;
 	}
@@ -330,7 +333,7 @@ async function recordReport(database: string, peer: string, report: OwnOriginRep
 		homes,
 		getThisNodeName(),
 		(name) => (name === peer ? report : readReport(dbisDB, name, epoch)),
-		isMember
+		(name) => isMember(database, name)
 	);
 	if (lineage.state !== 'intact') return;
 	await dbisDB.put(EPOCH, { ...epoch, finished: true });
@@ -365,7 +368,7 @@ export function ownLineage(
 	homes: readonly string[],
 	self: string,
 	table?: string,
-	memberCheck: (name: string) => boolean = isMember
+	memberCheck: (name: string) => boolean = (name) => isMember(database, name)
 ): OwnLineage {
 	if (failedDatabases.has(database))
 		return { state: 'unprovable', detail: 'its recovery epoch could not be recorded at startup' };

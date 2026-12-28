@@ -1,4 +1,5 @@
 import assert from 'node:assert';
+import { waitFor } from '../../../unitTests/waitFor.js';
 import { setupTestDBPath } from '../testUtils.js';
 import { get, setProperty } from '#src/utility/environment/environmentManager';
 import { table } from '#src/resources/databases';
@@ -13,6 +14,7 @@ import {
 	mergePeers,
 	routeAuthorizesSend,
 	routeOnlyPeer,
+	routeOnlyPeerReturnsWrites,
 	rowAuthorizesSend,
 	sendsDatabaseTo,
 	stillPeers,
@@ -231,7 +233,7 @@ describe('getReplicationRecipients', () => {
 		assert.deepStrictEqual(getDrainPeers(DB), { peers: ['recipient-one', 'recipient-two'], notReceiving: [] });
 	});
 
-	it('counts a route-only peer once it has connected under that name', () => {
+	it('counts a route-only peer once it has connected under that name', async () => {
 		const database = 'recipients-routed';
 		const { auditStore } = table({
 			database,
@@ -242,6 +244,7 @@ describe('getReplicationRecipients', () => {
 		const settings = { databases: '*', routes: [{ hostname: 'recipient-connected' }, '10.1.2.3'], nodes };
 		assert.deepStrictEqual(recipients(settings, database), ['recipient-one', 'recipient-two']);
 		getIdOfRemoteNode('recipient-connected', auditStore);
+		await waitFor(() => recipients(settings, database).length > 2);
 		assert.deepStrictEqual(recipients(settings, database), ['recipient-one', 'recipient-two', 'recipient-connected']);
 		assert.deepStrictEqual(getDrainPeers(database).notReceiving, ['10.1.2.3']);
 	});
@@ -260,11 +263,18 @@ describe('getReplicationRecipients', () => {
 			configure({ databases: '*', routes: [{ hostname: 'recipient-routed', replicates }], nodes: [nodes[0]] });
 			let recovery;
 			withStoredRow(self, { name: self, replicates: true }, () => (recovery = getRecoveryPeers(database)));
+			assert.strictEqual(
+				routeOnlyPeerReturnsWrites('recipient-routed', database),
+				recovery.includes('recipient-routed'),
+				'a peer left out of recovery is not one it stays pending for'
+			);
 			return recovery;
 		};
 		assert.deepStrictEqual(peers(undefined), ['recipient-one', 'recipient-routed']);
 		assert.deepStrictEqual(peers({ sends: true, receives: true }), ['recipient-one', 'recipient-routed']);
 		assert.deepStrictEqual(peers({ sends: true, receives: false }), ['recipient-one']);
+		assert.deepStrictEqual(peers({ sends: true, receivesFrom: [{ database: 'other' }] }), ['recipient-one']);
+		assert.strictEqual(routeOnlyPeerReturnsWrites('recipient-one', database), false);
 	});
 
 	it('does not count a route-only peer whose route withholds a table, but lets a removal ask it', () => {
