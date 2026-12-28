@@ -1877,6 +1877,7 @@ function runReclamation(): void {
 		if (pending.unlinking) continue;
 		if (pending.savedAt && !ownsUncommittedPath(pending.fileInfo.store, pending.savedAt)) {
 			dropReclamation(filePath, pending);
+			if (pendingReclamation.size === 0) resetDrainedQueue();
 			continue;
 		}
 		// Unlinking during a restore would delete bytes it just wrote at this path.

@@ -1,4 +1,4 @@
-/** Drives a resumed replication session over a fake socket: which files a fast-skipped record's blobs leave (DESIGN.md, non-obvious behavior 8). */
+/** Drives a resumed replication session over a fake socket: which files a fast-skipped record's blobs leave (pro/replication/DESIGN.md, non-obvious behavior 8). */
 import assert from 'node:assert';
 import { EventEmitter } from 'node:events';
 import { readdirSync } from 'node:fs';
@@ -142,8 +142,15 @@ describe('blob files of a record the leading-duplicate fast-skip drops', functio
 		frame.writeFloat64(recordVersion);
 		socket.emit('message', Buffer.from(frame.encodingBuffer.subarray(frame.encodingStart, frame.position)));
 	}
-	const sendBlob = () =>
-		socket.emit('message', encode([BLOB_CHUNK, { fileId, size: PAYLOAD.length, finished: true }, PAYLOAD]));
+	const half = PAYLOAD.length / 2;
+	const sendChunk = (bytes, finished) =>
+		socket.emit('message', encode([BLOB_CHUNK, { fileId, size: PAYLOAD.length, finished }, bytes]));
+	/** Finishes the transfer only once its file exists, so a later drop in the count is that file going. */
+	async function sendBlob(before) {
+		sendChunk(PAYLOAD.subarray(0, half), false);
+		await until(() => blobFiles().length === before + 1, 'the received file to be created');
+		sendChunk(PAYLOAD.subarray(half), true);
+	}
 	// Inbound frames are handled one at a time, so this answer proves every frame before it has been handled.
 	async function barrier() {
 		const id = `barrier-${++requestId}`;
@@ -154,8 +161,9 @@ describe('blob files of a record the leading-duplicate fast-skip drops', functio
 	/** Applies one blob record, then reconnects with its position persisted: resending it is a leading duplicate. */
 	async function resumeAfter(recordId) {
 		await connect();
+		const start = blobFiles().length;
 		sendRecord(recordId, (version += 10));
-		sendBlob();
+		await sendBlob(start);
 		const { auditStore, dbisDB } = databaseSubscriptions.get(DATABASE);
 		const peerId = getIdOfRemoteNode(PEER, auditStore);
 		await until(() => row(recordId)?.version === version, `${recordId} to apply`);
@@ -169,8 +177,7 @@ describe('blob files of a record the leading-duplicate fast-skip drops', functio
 		const { appliedVersion, before } = await resumeAfter('alone');
 		sendRecord('alone', appliedVersion);
 		await barrier();
-		sendBlob();
-		await barrier();
+		await sendBlob(before);
 		await until(() => blobFiles().length === before, "the skipped record's file to go");
 		assert.equal((await row('alone').value.payload.bytes()).length, PAYLOAD.length);
 	});
@@ -180,8 +187,7 @@ describe('blob files of a record the leading-duplicate fast-skip drops', functio
 		sendRecord('shared', appliedVersion);
 		sendRecord('sharer', (version += 10));
 		await barrier();
-		sendBlob();
-		await barrier();
+		await sendBlob(before);
 		await until(() => row('sharer'), 'the live record to apply');
 		assert.ok(Buffer.from(await row('sharer').value.payload.bytes()).equals(PAYLOAD));
 		assert.equal(blobFiles().length, before + 1, 'the two records did not share one received file');
@@ -205,7 +211,7 @@ describe('blob files of a record the leading-duplicate fast-skip drops', functio
 		const answer = await sweep;
 		sendRecord('swept', appliedVersion);
 		await barrier();
-		sendBlob();
+		await sendBlob(before);
 		await answer.blobsSettled;
 		await until(() => blobFiles().length === before, 'the file the sweep saved to go');
 		assert.equal((await row('swept').value.payload.bytes()).length, PAYLOAD.length);

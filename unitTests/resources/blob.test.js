@@ -2281,6 +2281,20 @@ describe('Blob test', () => {
 			unlinkSync(failed.path);
 		});
 
+		it('does not pass the deadline of an entry a restore cancelled on to the next deletion', async () => {
+			setDeletionDelay(60_000);
+			const failed = await failedStreamBlob();
+			deleteUncommittedBlob(failed.blob, failed.generation);
+			await blockBlobSavesForRestore(failed.store.databaseName, 'restore-cancels-entry');
+			resumeBlobSavesForRestore('restore-cancels-entry', false);
+			await waitFor(() => !isQueued(failed));
+			unlinkSync(failed.path);
+			setDeletionDelay(0);
+			const next = await savedStreamBlob('d');
+			deleteBlob(next.blob);
+			await waitFor(() => !existsSync(next.path), { timeout: 3000 });
+		});
+
 		const declareRoot = (database) =>
 			table({
 				table: 'DroppedBlob',
@@ -2292,17 +2306,17 @@ describe('Blob test', () => {
 			}).primaryStore.rootStore;
 
 		it('unlinks at once a file whose path a dropped database still has queued', async () => {
-			const retention = 5000;
-			setDeletionDelay(retention);
+			setDeletionDelay(30_000);
 			const old = await savedStreamBlob('o', declareRoot('uncommittedblobreuse'));
-			const queuedAt = Date.now();
 			deleteBlob(old.blob);
+			const oldState = getBlobHoldStateForTesting(old.store, getFileId(old.blob));
 			await dropDatabase('uncommittedblobreuse');
 			const fresh = await savedStreamBlob('n', declareRoot('uncommittedblobreuse'));
 			assert.strictEqual(fresh.path, old.path, 'the recreated database reuses the file id');
-			assert(Date.now() - queuedAt < retention, 'the old entry must not have come due');
+			assert.strictEqual(oldState.pendingReclamation, true, 'the old entry must not have come due');
 			deleteUncommittedBlob(fresh.blob, fresh.generation);
-			await waitFor(() => !existsSync(fresh.path), { timeout: 1500 });
+			assert.strictEqual(oldState.pendingReclamation, false, 'the old entry must not outlive the call');
+			await waitFor(() => !existsSync(fresh.path) && !isQueued(fresh), { timeout: 1500 });
 		});
 
 		it('leaves the files of a recreated database alone', async () => {
