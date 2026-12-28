@@ -3,8 +3,10 @@ import { setupTestDBPath } from '../testUtils.js';
 import { get, setProperty } from '#src/utility/environment/environmentManager';
 import { table } from '#src/resources/databases';
 import { getIdOfRemoteNode } from '#src/resources/nodeIdMapping';
+import { getThisNodeName } from '#src/server/nodeName';
 import { getHDBNodeTable, getNodeURL } from '#src/pro/replication/knownNodes';
 import {
+	getDrainPeers,
 	getReplicationRecipients,
 	mergePeers,
 	routeAuthorizesSend,
@@ -159,12 +161,15 @@ describe('getReplicationRecipients', () => {
 	const previous = settings.map((name) => get(name));
 	const previousNodes = server.nodes;
 
-	const recipients = ({ databases, shard, routes, nodes }, ...args) => {
+	const configure = ({ databases, shard, routes, nodes }) => {
 		setProperty('replication_databases', databases);
 		setProperty('replication_shard', shard);
 		setProperty('replication_routes', routes);
 		server.nodes = nodes;
-		return getReplicationRecipients(...args).map((peer) => peer.name);
+	};
+	const recipients = (settings, database) => {
+		configure(settings);
+		return getReplicationRecipients(database).map((peer) => peer.name);
 	};
 	const nodes = [
 		{ name: 'recipient-one', replicates: true, shard: 1 },
@@ -193,7 +198,7 @@ describe('getReplicationRecipients', () => {
 		const databases = [{ name: DB, sharded: true }];
 		expect(recipients({ databases, shard: 1, nodes }, DB)).to.deep.equal(['recipient-one']);
 		expect(recipients({ databases, shard: 3, nodes }, DB)).to.deep.equal([]);
-		expect(recipients({ databases, shard: 3, nodes }, DB, true)).to.deep.equal(['recipient-one', 'recipient-two']);
+		expect(getDrainPeers(DB)).to.deep.equal({ peers: ['recipient-one', 'recipient-two'], unidentified: [] });
 	});
 
 	it('counts a route-only peer once it has connected under that name', () => {
@@ -208,6 +213,21 @@ describe('getReplicationRecipients', () => {
 		expect(recipients(settings, database)).to.deep.equal(['recipient-one', 'recipient-two']);
 		getIdOfRemoteNode('recipient-connected', auditStore);
 		expect(recipients(settings, database)).to.deep.equal(['recipient-one', 'recipient-two', 'recipient-connected']);
+		expect(getDrainPeers(database).unidentified).to.deep.equal(['10.1.2.3']);
+	});
+
+	it("lets a removal ask a peer that this node's own row does not name", async () => {
+		const { primaryStore } = getHDBNodeTable();
+		const self = getThisNodeName();
+		const existing = primaryStore.getSync(self);
+		await primaryStore.put(self, { name: self, replicates: { sendsTo: [{ target: 'recipient-one' }] } });
+		try {
+			expect(recipients({ databases: '*', nodes }, DB)).to.deep.equal(['recipient-one']);
+			expect(getDrainPeers(DB).peers).to.deep.equal(['recipient-one', 'recipient-two']);
+		} finally {
+			if (existing) await primaryStore.put(self, existing);
+			else await primaryStore.remove(self);
+		}
 	});
 
 	it('drops a route-only peer once its name is removed, before the peer list is republished', () => {
@@ -215,6 +235,7 @@ describe('getReplicationRecipients', () => {
 		const { primaryStore } = getHDBNodeTable();
 		recipients({ databases: '*', routes: [{ hostname: name }], nodes: [] }, DB);
 		expect(routeOnlyPeer(name)?.name).to.equal(name);
+		expect(routeOnlyPeer(undefined)).to.equal(undefined);
 		const getSync = primaryStore.getSync;
 		primaryStore.getSync = (key, ...rest) => (key === name ? null : getSync.call(primaryStore, key, ...rest));
 		try {

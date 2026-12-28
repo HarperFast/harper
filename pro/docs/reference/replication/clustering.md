@@ -136,10 +136,11 @@ The wait has a limit (`timeout`, five minutes by default). When it runs out, the
 - the node is the only owner of a shard in a database's [shard map](./residency.md#installed-maps), so its records exist nowhere else,
 - a database is stored on LMDB, which keeps no origin floors to confirm delivery with,
 - a database keeps its tables in more than one storage root (per-table `path`),
-- the node's peers have yet to return its own writes after a start that could have lost the latest ones: one that followed an operating-system crash, power loss or reboot, or its first start on v5.5 ([cluster record locks](./overview.md#cluster-record-locks) wait for the same thing), or
+- the node's peers have yet to return its own writes after a start that could have lost the latest ones: one that followed an operating-system crash, power loss or reboot, or its first start on v5.5 ([cluster record locks](./overview.md#cluster-record-locks) wait for the same thing),
+- a database goes only to peers named by the node's routes, and none of them has ever connected to it, or
 - no peer the node sends a database to subscribes to it, or, for a sharded database, no owner of one of its shards receives it from the node, so some of its writes exist only on that node.
 
-In the last five cases the node accepts local writes again, even when an earlier `remove_node` that timed out left it fenced, unless that removal was finalized.
+In the last six cases the node accepts local writes again, even when an earlier `remove_node` that timed out left it fenced, unless that removal was finalized.
 
 A refusal returns `409` when the cluster has to change before the removal can proceed (a shard's only owner, writes the node's peers have yet to return, a database no peer receives) and `400` when the node's version, storage engine or storage layout cannot be drained. When another node receives the `remove_node` request, a refusal from the list above that the node being removed decided keeps that node's status. If that node runs a version that does not send its status, such a refusal returns `400`.
 

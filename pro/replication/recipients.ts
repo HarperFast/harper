@@ -115,45 +115,67 @@ export function mergePeers(
 	return peers;
 }
 
-/** The peers a configured route names that have no `hdb_nodes` row. */
 export const routeOnlyPeerNames = (): string[] => knownPeers().routeOnly;
 
-export function routeOnlyPeer(name: string): any {
+export function routeOnlyPeer(name: string | undefined): any {
 	// the peer list can trail a row written or deleted a moment ago
-	if (getHDBNodeTable().primaryStore.getSync(name) !== undefined) return undefined;
+	if (!name || getHDBNodeTable().primaryStore.getSync(name) !== undefined) return undefined;
 	return knownPeers().peers.find((peer) => peer.name === name)?.route;
 }
+
+const namesWithIds = new WeakMap<object, Set<string>>();
 
 /**
  * A route can name a node by an address its row does not have. The handshake refuses that name, so it never gets an
  * origin id, and a write, recovery or removal waiting for it would wait forever.
  */
-function hasConnectedAs(name: string, databaseName: string): boolean {
+function hasOriginId(name: string, databaseName: string): boolean {
 	for (const tableName in databases[databaseName]) {
 		const auditStore = databases[databaseName][tableName]?.auditStore;
-		if (auditStore) return !!exportIdMapping(auditStore)[name];
+		if (!auditStore) continue;
+		let names = namesWithIds.get(auditStore);
+		if (names?.has(name)) return true;
+		// decodes the stored map on every call
+		if (exportIdMapping(auditStore)[name] === undefined) return false;
+		if (!names) namesWithIds.set(auditStore, (names = new Set()));
+		names.add(name);
+		return true;
 	}
 	return false;
 }
 
-/**
- * `anyShard` keeps the peers that a `sharded` database entry places on another shard. They normally receive nothing,
- * but their own configuration decides, so a removal asks them instead of assuming it.
- */
-export function getReplicationRecipients(databaseName: string, anyShard = false): ReplicationPeer[] {
+function recipientsOf(databaseName: string, forDrain: boolean): ReplicationPeer[] {
 	const replicated = env.get(CONFIG_PARAMS.REPLICATION_DATABASES);
 	const shard = env.get(CONFIG_PARAMS.REPLICATION_SHARD);
 	const thisNodeName = getThisNodeName();
-	const selfReplicates = selfNodeReplicates(getHDBNodeTable().primaryStore, thisNodeName);
+	const selfReplicates = forDrain || selfNodeReplicates(getHDBNodeTable().primaryStore, thisNodeName);
 	return knownPeers().peers.filter(
 		(peer) =>
 			isReplicatedDatabase(
 				replicated,
 				databaseName,
-				() => anyShard || (peer.row ?? peer.route).shard === shard,
+				() => forDrain || (peer.row ?? peer.route).shard === shard,
 				replicated === databaseName
-			) &&
-			sendsDatabaseTo(peer, selfReplicates, thisNodeName, databaseName) &&
-			(!!peer.row || hasConnectedAs(peer.name, databaseName))
+			) && sendsDatabaseTo(peer, selfReplicates, thisNodeName, databaseName)
 	);
+}
+
+const isIdentified = (peer: ReplicationPeer, databaseName: string) =>
+	!!peer.row || hasOriginId(peer.name, databaseName);
+
+export function getReplicationRecipients(databaseName: string): ReplicationPeer[] {
+	return recipientsOf(databaseName, false).filter((peer) => isIdentified(peer, databaseName));
+}
+
+/**
+ * The peers a removal has to ask: every one the send gate would accept. This node's own row and a `sharded` database
+ * entry say who is expected to subscribe, but a peer's own configuration can differ, so it answers for itself.
+ * `unidentified` names routed peers that never connected under that name.
+ */
+export function getDrainPeers(databaseName: string): { peers: string[]; unidentified: string[] } {
+	const peers: string[] = [];
+	const unidentified: string[] = [];
+	for (const peer of recipientsOf(databaseName, true))
+		(isIdentified(peer, databaseName) ? peers : unidentified).push(peer.name);
+	return { peers: peers.sort(), unidentified };
 }

@@ -33,7 +33,7 @@ import { CONFIG_PARAMS } from '../../utility/hdbTerms.ts';
 import * as env from '../../utility/environment/environmentManager.js';
 import * as hdbLogger from '../../utility/logging/harper_logger.js';
 import { getHDBNodeTable } from './knownNodes.ts';
-import { getReplicationRecipients, routeOnlyPeer } from './recipients.ts';
+import { getDrainPeers, routeOnlyPeer } from './recipients.ts';
 import { ownLineage, recoveryEpochKeptPageCache, type OwnLineage } from './ownOriginRecovery.ts';
 import { receivesDirectlyFrom } from './subscriptionManager.ts';
 import { principalNodeName } from './recordLockRpc.ts';
@@ -182,10 +182,12 @@ function requiredPeers(
 	// writes to tables that do not replicate never leave this node
 	if (!Object.values(databases[database] ?? {}).some((table: any) => tableReplicates(table)))
 		return { peers: [], sharded: false };
-	const peers = getReplicationRecipients(database, true)
-		.filter((node: any) => node?.name && node.name !== thisNode)
-		.map((node: any) => node.name)
-		.sort();
+	const { peers, unidentified } = getDrainPeers(database);
+	if (peers.length === 0 && unidentified.length > 0)
+		throw new ClientError(
+			`${thisNode} sends database ${database} only to ${unidentified.join(', ')}, which has never connected to it, so its writes may exist only on it. Use force: true to remove it anyway`,
+			409
+		);
 	const map = readResidencyMap(database);
 	if (!map) return { peers, sharded: false };
 	const shardOwners: string[][] = [];

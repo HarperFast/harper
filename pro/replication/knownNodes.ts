@@ -1149,9 +1149,9 @@ function assertConfirmationFeasible(
 ) {
 	const recipients = getReplicationRecipients(databaseName);
 	if (confirmationCount > recipients.length) {
-		let nodesInTable = Array.from(databases.system.hdb_nodes.primaryStore.getKeys());
+		const names = recipients.map((node) => node.name).join(', ');
 		throw new ClientError(
-			`Cannot confirm replication to more nodes (${confirmationCount}) than this node replicates database "${databaseName}" to (${recipients.length} node(s): ${recipients.map((node) => node.name).join(', ')}, all in table ${nodesInTable.join(', ')})${lockGoverned ? '. ' + LOCK_OPT_OUT : ''}`
+			`Cannot confirm replication to more nodes (${confirmationCount}) than this node replicates database "${databaseName}" to (${recipients.length} node(s)${names && ': ' + names})${lockGoverned ? '. ' + LOCK_OPT_OUT : ''}`
 		);
 	}
 	if (residentPeerLists) assertResidentsReachable(residentPeerLists, recipients, confirmationCount, databaseName);

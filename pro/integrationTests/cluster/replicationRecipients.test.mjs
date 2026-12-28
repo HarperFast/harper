@@ -239,6 +239,7 @@ suite('replication recipients: a peer known only through a static route', { time
 			});
 			assert.strictEqual(removal.status, 504, JSON.stringify(removal.body));
 			assert.ok(removal.body.error.includes(core.hostname), removal.body.error);
+			assert.doesNotMatch(removal.body.error, /could not be asked/);
 			await sendOperation(edge, { operation: 'remove_node', hostname: edge.hostname, cancel: true });
 			const accepted = await write(edge, 'after-cancel');
 			assert.strictEqual(accepted.status, 200, JSON.stringify(accepted.body));
