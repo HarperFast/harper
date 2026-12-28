@@ -112,7 +112,6 @@ CacheRO.sourcedFrom(
 	}
 );
 
-// Plain-object { get, put } source with legacy residency for harper#5709 end-to-end PATCH verification.
 function recordOriginRequest(method, id, body) {
 	return new Promise((resolve, reject) => {
 		const data = body == null ? null : Buffer.from(JSON.stringify(body), 'utf8');

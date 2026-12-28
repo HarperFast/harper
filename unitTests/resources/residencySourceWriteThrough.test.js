@@ -53,6 +53,7 @@ describe('Residency-backed partial writes in put-only source fallback (harper#57
 			audit: extra.audit ?? true,
 			expiration: extra.expiration,
 			eviction: extra.eviction,
+			randomAccessFields: extra.randomAccessFields,
 		});
 	}
 
@@ -620,25 +621,95 @@ describe('Residency-backed partial writes in put-only source fallback (harper#57
 		assert.strictEqual(Side.primaryStore.getEntry('side-effect'), undefined);
 	});
 
-	it('does not pollute snapshot prototype on __proto__ keys and skips toJSON on table-backed RecordObjects', async () => {
+	it('preserves randomAccessFields RecordObjects, skips response toJSON, and keeps __proto__ as an own property', async () => {
 		const Origin = makeTable({
 			extraAttributes: [{ name: 'label', computed: true, enumerable: true }],
 		});
 		Origin.setComputedAttribute('label', (rec) => `lbl:${rec.title}`);
 		const Cache = makeTable();
+		const capturedPuts = [];
 		await Origin.put('rec1', { id: 'rec1', title: 'v1', price: 10, sku: 's1' });
 		Cache.setResidencyById(() => undefined);
 		Cache.sourcedFrom({
 			get: (id) => Origin.get(id),
-			put: (id, record) => transaction({}, () => Origin.put(id, record)),
+			put: (id, record) => {
+				capturedPuts.push({ id, record });
+				return transaction({}, () => Origin.put(id, record));
+			},
 		});
 
-		const protoPatch = JSON.parse('{"title":"v2","__proto__":{"price":"injected"}}');
+		const protoPatch = JSON.parse('{"title":"v2","__proto__":{"id":"other","price":"injected"}}');
 		await Cache.patch('rec1', protoPatch);
 		const updated = await Origin.get('rec1');
 		assert.strictEqual(updated.title, 'v2');
 		assert.strictEqual(updated.price, 10);
 		assert.strictEqual(updated.sku, 's1');
+
+		await Cache.patch('missing-proto', JSON.parse('{"title":"created","__proto__":{"id":"other","price":"injected"}}'));
+		const missingPut = capturedPuts.find((entry) => entry.id === 'missing-proto')?.record;
+		assert.ok(missingPut, 'expected source.put for missing-proto');
+		assert.strictEqual(Object.getPrototypeOf(missingPut), Object.prototype);
+		assert.strictEqual(missingPut.id, 'missing-proto');
+		assert.strictEqual(missingPut.title, 'created');
+		assert.strictEqual(missingPut.price, undefined);
+		assert.ok(Object.keys(missingPut).includes('id'));
+		assert.ok(Object.keys(missingPut).includes('__proto__'));
+
+		const RafOrigin = makeTable({ randomAccessFields: true });
+		const RafCache = makeTable();
+		await RafOrigin.put('raf1', { id: 'raf1', title: 'v1', price: 42, sku: 'raf-sku' });
+		RafCache.setResidencyById(() => undefined);
+		RafCache.sourcedFrom({
+			get: (id) => RafOrigin.get(id),
+			put: (id, record) => transaction({}, () => RafOrigin.put(id, record)),
+		});
+		await RafCache.patch('raf1', { title: 'v2' });
+		const rafUpdated = await RafOrigin.get('raf1');
+		assert.strictEqual(rafUpdated.title, 'v2');
+		assert.strictEqual(rafUpdated.price, 42);
+		assert.strictEqual(rafUpdated.sku, 'raf-sku');
+	});
+
+	it('isolates async context across same-tick queued throttled source reads', async () => {
+		const Origin = makeTable();
+		const Cache = makeTable();
+		await Origin.put('a', { id: 'a', title: 'orig-a', price: 1, sku: 'sa' });
+		await Origin.put('b', { id: 'b', title: 'orig-b', price: 10, sku: 'sb' });
+
+		let aPinned = false;
+		let releaseA;
+		const aGate = new Promise((resolve) => (releaseA = resolve));
+		let releaseB;
+		const bGate = new Promise((resolve) => (releaseB = resolve));
+		let bEntered = false;
+		Cache.setResidencyById(() => undefined);
+		Cache.sourcedFrom({
+			get: async (id) => {
+				if (id === 'a') {
+					const rec = await Origin.get(id);
+					aPinned = true;
+					await aGate;
+					return rec;
+				}
+				bEntered = true;
+				await bGate;
+				return await Origin.get(id);
+			},
+			put: (id, record) => transaction({}, () => Origin.put(id, record)),
+		});
+
+		const patchA = Cache.patch('a', { title: 'patched-a' });
+		const patchB = Cache.patch('b', { title: 'patched-b' });
+		await waitFor(() => aPinned && bEntered);
+		await Origin.put('b', { id: 'b', title: 'orig-b', price: 99, sku: 'sb-fresh' });
+		releaseB();
+		releaseA();
+		await Promise.all([patchA, patchB]);
+
+		const finalB = await Origin.get('b');
+		assert.strictEqual(finalB.title, 'patched-b');
+		assert.strictEqual(finalB.price, 99);
+		assert.strictEqual(finalB.sku, 'sb-fresh');
 	});
 
 	it('does not self-wait when a source hook awaits an instance save to its own record', async () => {
@@ -685,7 +756,7 @@ describe('Residency-backed partial writes in put-only source fallback (harper#57
 			await Table.patch('seq', { price: 20 });
 			await Table.patch('seq', { title: 'final' });
 		});
-		await new Promise((resolve) => setTimeout(resolve, 20));
+		await waitFor(() => origin.puts > 0);
 		releasePut();
 		await txn;
 

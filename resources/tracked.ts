@@ -784,14 +784,29 @@ export function updateAndFreeze(target, changes = target && stateOf(target).getC
 				continue;
 			} else if (isTracked(value)) value = updateAndFreeze(value);
 		}
-		mergedUpdatedObject[key] = value;
+		if (key === '__proto__') {
+			Object.defineProperty(mergedUpdatedObject, key, {
+				value,
+				enumerable: true,
+				writable: true,
+				configurable: true,
+			});
+		} else mergedUpdatedObject[key] = value;
 	}
 	// now copy any properties on the instances itself to the merged updated object
 	if (mergeOwnProperties && !Array.isArray(target) && isTracked(target)) {
 		for (const key of Object.keys(target)) {
 			if (!hasOwnChange(target, key)) continue;
 			if (!mergedUpdatedObject) mergedUpdatedObject = { ...target.getRecord() };
-			mergedUpdatedObject[key] = committedOwnValue(target[key]);
+			const ownValue = committedOwnValue(target[key]);
+			if (key === '__proto__') {
+				Object.defineProperty(mergedUpdatedObject, key, {
+					value: ownValue,
+					enumerable: true,
+					writable: true,
+					configurable: true,
+				});
+			} else mergedUpdatedObject[key] = ownValue;
 		}
 	}
 	return mergedUpdatedObject ? Object.freeze(mergedUpdatedObject) : isTracked(target) ? target.getRecord() : target;

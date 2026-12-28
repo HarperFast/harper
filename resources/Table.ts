@@ -887,6 +887,14 @@ async function deserializeSourceResponseBody(response: any, sourceHeaders: any, 
 	}
 	return undefined;
 }
+function pendingPriorSourceWrite(write: any): Promise<unknown> | undefined {
+	let pending: Promise<unknown> | undefined;
+	for (let prior = write.priorWrite; prior; prior = prior.priorWrite) {
+		if (isActiveSourceCall(prior)) return undefined;
+		if (pending === undefined && prior.sourceWritten !== undefined) pending = prior.sourceWritten;
+	}
+	return pending;
+}
 function afterPriorSourceWrite(
 	write: any,
 	writeToSource: () => any,
@@ -894,15 +902,7 @@ function afterPriorSourceWrite(
 	transaction: any,
 	context: any
 ) {
-	let pending: Promise<unknown> | undefined;
-	if (write.priorWrite) {
-		for (let prior = write.priorWrite; prior; prior = prior.priorWrite) {
-			if (prior.sourceWritten !== undefined && !isActiveSourceCall(prior)) {
-				pending = prior.sourceWritten;
-				break;
-			}
-		}
-	}
+	const pending = pendingPriorSourceWrite(write);
 	const runScoped = () => {
 		const frame: ActiveSourceCallFrame = { write, active: true, parent: sourceCallScope.getStore() };
 		let result: any;
@@ -913,7 +913,7 @@ function afterPriorSourceWrite(
 			throw error;
 		}
 		if (typeof result?.then === 'function') {
-			return result.finally(() => {
+			return Promise.resolve(result).finally(() => {
 				frame.active = false;
 			});
 		}
@@ -7813,12 +7813,20 @@ export function makeTable(options): TableResourceClass {
 					if (source.put) {
 						return () => {
 							const activeTxn = write.stagedIn ?? transaction;
+							const needsLock = sourceUsesPutFallback(source) && writeHasResidency(write, loadedEntry, context);
+							const payload =
+								(needsLock || pendingPriorSourceWrite(write)) &&
+								recordUpdate &&
+								typeof recordUpdate === 'object' &&
+								!Object.isFrozen(recordUpdate)
+									? clonePatchValue(recordUpdate)
+									: recordUpdate;
 							return afterPriorSourceWrite(
 								write,
 								() =>
-									sourceUsesPutFallback(source) && writeHasResidency(write, loadedEntry, context)
-										? withSourceWriteLock(id, write, activeTxn, context, () => source.put(id, recordUpdate, context))
-										: source.put(id, recordUpdate, context),
+									needsLock
+										? withSourceWriteLock(id, write, activeTxn, context, () => source.put(id, payload, context))
+										: source.put(id, payload, context),
 								assertSourceWriteWanted,
 								activeTxn,
 								context
@@ -7833,9 +7841,16 @@ export function makeTable(options): TableResourceClass {
 					) {
 						return () => {
 							const activeTxn = write.stagedIn ?? transaction;
+							const payload =
+								pendingPriorSourceWrite(write) &&
+								recordUpdate &&
+								typeof recordUpdate === 'object' &&
+								!Object.isFrozen(recordUpdate)
+									? clonePatchValue(recordUpdate)
+									: recordUpdate;
 							return afterPriorSourceWrite(
 								write,
-								() => source.patch(id, recordUpdate, context),
+								() => source.patch(id, payload, context),
 								assertSourceWriteWanted,
 								activeTxn,
 								context
@@ -14345,16 +14360,18 @@ export function makeTable(options): TableResourceClass {
 		return (entry as Entry)?.value ?? null;
 	});
 	const defaultGetResidency = TableResource.getResidency;
-	const throttledCallToSource = throttle(
-		async (source, id, sourceContext, existingEntry) => {
+	const rawThrottledCallToSource = throttle(
+		async (source, id, sourceContext, existingEntry, runInCallerScope: <T>(fn: () => T) => T) => {
 			// call the data source if it exists and will fulfill our request for data
-			if (source && source.get && (!source.get.reliesOnPrototype || source.prototype.get)) {
-				if (source.available?.(existingEntry) !== false) {
-					sourceContext.source = source;
-					const resolvedData = await source.get(id, sourceContext);
-					if (resolvedData) return resolvedData;
+			const resolvedData = await runInCallerScope(() => {
+				if (source && source.get && (!source.get.reliesOnPrototype || source.prototype.get)) {
+					if (source.available?.(existingEntry) !== false) {
+						sourceContext.source = source;
+						return source.get(id, sourceContext);
+					}
 				}
-			}
+			});
+			if (resolvedData) return resolvedData;
 		},
 		() => {
 			throw new ServerError('Service unavailable, exceeded request queue limit for resolving cache record', 503);
@@ -14362,6 +14379,8 @@ export function makeTable(options): TableResourceClass {
 		undefined,
 		`cache resolution for ${tableName}`
 	);
+	const throttledCallToSource = (source, id, sourceContext, existingEntry) =>
+		rawThrottledCallToSource(source, id, sourceContext, existingEntry, AsyncLocalStorage.snapshot());
 
 	defaultAllowReads.add(TableResource.prototype.allowRead);
 	try {
@@ -17101,15 +17120,32 @@ export function makeTable(options): TableResourceClass {
 				throw new DatabaseClosingError(databaseName, !transaction.root && !transaction.snapshotFree);
 		}
 		if (droppingTable) throw new ServerError(`Table ${tableName} is being dropped`, 503);
-		if (transaction.open === TRANSACTION_STATE.CLOSED && transaction.writes?.length === 0)
-			throw new ServerError('Transaction was aborted while a write to its source was waiting', 500);
-		if (
-			write &&
-			transaction.ownedWrites &&
-			!transaction.ownedWrites.has(write) &&
-			transaction.open !== TRANSACTION_STATE.LINGERING
-		)
-			throw new ServerError('Transaction was aborted while a write to its source was waiting', 500);
+		if (!write?.saved) {
+			if (transaction.open === TRANSACTION_STATE.CLOSED && transaction.writes?.length === 0)
+				throw new ServerError('Transaction was aborted while a write to its source was waiting', 500);
+			if (
+				write &&
+				transaction.ownedWrites &&
+				!transaction.ownedWrites.has(write) &&
+				transaction.open !== TRANSACTION_STATE.LINGERING
+			)
+				throw new ServerError('Transaction was aborted while a write to its source was waiting', 500);
+		}
+	}
+	async function drainReentrantTail(frame: SourceWriteLockFrame): Promise<void> {
+		while (frame.reentrantTail) {
+			const tail = frame.reentrantTail;
+			let timer: ReturnType<typeof setTimeout>;
+			await Promise.race([
+				tail,
+				new Promise<void>((resolve) => {
+					timer = setTimeout(resolve, sourceFillLockTimeout);
+					timer.unref?.();
+				}),
+			]);
+			clearTimeout(timer);
+			if (frame.reentrantTail === tail) break;
+		}
 	}
 	type SourceWriteLockControl = {
 		refreshTenure: () => boolean;
@@ -17160,6 +17196,7 @@ export function makeTable(options): TableResourceClass {
 				}
 			} finally {
 				childFrame.active = false;
+				if (childFrame.reentrantTail) await drainReentrantTail(childFrame);
 				releaseTail();
 				if (activeFrame.reentrantTail === myTurn) activeFrame.reentrantTail = undefined;
 			}
@@ -17236,17 +17273,7 @@ export function makeTable(options): TableResourceClass {
 			return await sourceWriteLockScope.run(frame, () => fn(lockControl));
 		} finally {
 			frame.active = false;
-			if (!lockReleased && frame.reentrantTail) {
-				let timer: ReturnType<typeof setTimeout>;
-				await Promise.race([
-					frame.reentrantTail,
-					new Promise<void>((resolve) => {
-						timer = setTimeout(resolve, sourceFillLockTimeout);
-						timer.unref?.();
-					}),
-				]);
-				clearTimeout(timer);
-			}
+			if (!lockReleased && frame.reentrantTail) await drainReentrantTail(frame);
 			releaseLock();
 		}
 	}
@@ -17314,7 +17341,8 @@ export function makeTable(options): TableResourceClass {
 			}
 			raw = data;
 		}
-		if (typeof raw.toJSON === 'function' && !(raw instanceof RecordObject)) raw = raw.toJSON();
+		if (raw instanceof RecordObject) raw = storedFields(raw);
+		else if (typeof raw.toJSON === 'function') raw = raw.toJSON();
 		if (!raw || typeof raw !== 'object' || Array.isArray(raw) || ArrayBuffer.isView(raw)) {
 			throw new ServerError(
 				`The source answered a read of record ${id} of ${tableName} with a value that is not a record`,
@@ -17343,7 +17371,9 @@ export function makeTable(options): TableResourceClass {
 			const restoreCreated = Boolean(
 				created && baseRecord?.[created] != null && merged[created] !== baseRecord[created]
 			);
-			const missingPrimaryKey = Boolean(primaryKey && merged?.[primaryKey] === undefined);
+			const missingPrimaryKey = Boolean(
+				primaryKey && (!Object.hasOwn(merged, primaryKey) || merged[primaryKey] === undefined)
+			);
 			if (restoreCreated || missingPrimaryKey || merged === baseRecord || !Object.isFrozen(merged)) {
 				merged = Object.freeze({
 					...(missingPrimaryKey ? { [primaryKey]: id } : undefined),
