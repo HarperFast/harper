@@ -1,6 +1,6 @@
 /**
- * A job process loads no application schema, so it has no `@rowAccess` rules to apply: an identity-provider
- * principal must not get one started, even by application code that skips authorization.
+ * The jobs that move rows, end to end; unitTests/security/authn/jwtProviders/identityProviders.test.js covers
+ * the refusal of every job operation.
  *
  * Run: npm run build && npm run test:integration -- "integrationTests/security/provider-principal-jobs.test.ts"
  */
@@ -70,10 +70,7 @@ suite('jobs started for an identity-provider principal', { skip: skipSuite }, (c
 		const { body } = await client.req().send(operation).expect(200);
 		return body;
 	}
-	async function readNotes(authorization: string) {
-		const response = await fetch(`${ctx.harper.httpURL}/Note/`, { headers: { authorization } });
-		return { status: response.status, body: await response.json() };
-	}
+	const getNotes = (authorization: string) => fetch(`${ctx.harper.httpURL}/Note/`, { headers: { authorization } });
 	async function runAs(authorization: string, operation: Record<string, unknown>, authorize?: boolean) {
 		const response = await fetch(`${ctx.harper.httpURL}/RunOperation/`, {
 			method: 'POST',
@@ -164,20 +161,24 @@ suite('jobs started for an identity-provider principal', { skip: skipSuite }, (c
 			roles: { default: ROLE },
 		});
 		const deadline = Date.now() + 30_000;
-		while ((await readNotes(aliceToken)).status !== 200 && Date.now() < deadline) await sleep(100);
+		while ((await getNotes(aliceToken)).status !== 200 && Date.now() < deadline) await sleep(100);
 	});
 
 	after(async () => {
 		keyServer?.close();
-		await teardownHarper(ctx);
-		if (workDir) rmSync(workDir, { recursive: true, force: true });
+		try {
+			await teardownHarper(ctx);
+		} finally {
+			if (workDir) rmSync(workDir, { recursive: true, force: true });
+		}
 	});
 
 	test('the principal reads only its own rows', async () => {
-		const { status, body } = await readNotes(aliceToken);
-		strictEqual(status, 200, JSON.stringify(body));
+		const response = await getNotes(aliceToken);
+		strictEqual(response.status, 200);
+		const notes = (await response.json()) as typeof NOTES;
 		deepStrictEqual(
-			body.map((note: { id: string }) => note.id),
+			notes.map(({ id }) => id),
 			['alice-1']
 		);
 	});
@@ -194,20 +195,11 @@ suite('jobs started for an identity-provider principal', { skip: skipSuite }, (c
 		const csvFile = join(workDir, 'notes.csv');
 		writeFileSync(csvFile, 'id,ownerId,body\nfrom-file,bob,loaded\n');
 		const load = { action: 'insert', database: 'data', table: 'Note' };
-		const s3 = {
-			aws_access_key_id: 'id',
-			aws_secret_access_key: 'secret',
-			bucket: 'notes',
-			key: 'notes.csv',
-			region: 'us-east-1',
-		};
 		const jobs = [
 			exportNotes('as-alice'),
-			{ ...exportNotes('as-alice'), operation: 'export_to_s3', s3 },
 			loadNotes('from-data'),
 			{ operation: 'csv_file_load', ...load, file_path: csvFile },
 			{ operation: 'csv_url_load', ...load, csv_url: 'https://127.0.0.1:1/notes.csv' },
-			{ operation: 'import_from_s3', ...load, s3 },
 			{ operation: 'delete_records_before', database: 'data', table: 'Note', date: LONG_AFTER_THE_WRITES },
 		];
 		for (const job of jobs) {

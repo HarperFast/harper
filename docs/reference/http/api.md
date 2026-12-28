@@ -436,11 +436,11 @@ Execute an [Operations API](../operations-api/overview.md) operation programmati
 server.operation(operation: object, context?: { user: object }, authorize?: boolean): Promise<any>
 ```
 
-| Parameter   | Type               | Description                                                                                                                |
-| ----------- | ------------------ | -------------------------------------------------------------------------------------------------------------------------- |
-| `operation` | object             | Operations API request body                                                                                                |
-| `context`   | `{ user: object }` | Optional: execute as `context.user`. In a resource, pass `this.getContext()`. Without it, the operation runs with no user. |
-| `authorize` | boolean            | Whether to apply authorization. Defaults to `false`.                                                                       |
+| Parameter   | Type               | Description                                                                   |
+| ----------- | ------------------ | ----------------------------------------------------------------------------- |
+| `operation` | object             | Operations API request body                                                   |
+| `context`   | `{ user: object }` | Optional: execute as `context.user`. In a resource, pass `this.getContext()`. |
+| `authorize` | boolean            | Whether to apply authorization. Defaults to `false`.                          |
 
 An operation that is a [job](../database/jobs.md) is refused with `403` when `context.user` comes from an [external identity provider](../security/identity-providers.md#the-provider-principal), whatever `authorize` is.
 
