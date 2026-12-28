@@ -1,0 +1,259 @@
+require('../testUtils');
+const assert = require('node:assert');
+const { existsSync } = require('node:fs');
+const { setupTestDBPath } = require('../testUtils');
+const { waitFor } = require('../waitFor.js');
+const { setIndexHandoffTimeout } = require('#src/resources/databases');
+const { settleCommitsStagedBefore, trackOutstandingCommit } = require('#src/resources/DatabaseTransaction');
+const { transaction } = require('#src/resources/transaction');
+const { setMainIsWorker } = require('#src/server/threads/manageThreads');
+
+const {
+	ROWS,
+	COSINE,
+	EUCLIDEAN,
+	NATIVE,
+	rowId,
+	vectorOf,
+	declare,
+	search,
+	assertFindsEveryRow,
+	populate,
+	contentsOf,
+	reloadAsDeclaredElsewhere,
+	changeWhileHeld,
+} = require('./indexHandoffFixture.js');
+
+describe('an index build that starts from nothing', function () {
+	if (process.env.HARPER_STORAGE_ENGINE === 'lmdb') return;
+	this.timeout(60000);
+
+	before(() => {
+		setupTestDBPath();
+		setMainIsWorker(true);
+	});
+
+	describe('a thread that only reloads the catalog', () => {
+		it('reopens an index whose structural options changed', async () => {
+			const Table = await populate('ReloadStructural', COSINE);
+			const previous = Table.indices.vec;
+			const Reloaded = reloadAsDeclaredElsewhere(Table, EUCLIDEAN);
+			assert.notStrictEqual(Reloaded.indices.vec, previous);
+			assert.notStrictEqual(Reloaded.indices.vec.customIndex.distance, previous.customIndex.distance);
+		});
+
+		it('keeps an index whose search options changed, and searches with the new ones', async () => {
+			const Table = await populate('ReloadSearchOnly', { ...COSINE, efConstructionSearch: 70 });
+			const previous = Table.indices.vec;
+			const customIndex = previous.customIndex;
+			let Reloaded = reloadAsDeclaredElsewhere(Table, { ...COSINE, efConstructionSearch: 90, filterExpansion: 5 }, {});
+			assert.strictEqual(Reloaded.indices.vec, previous);
+			assert.strictEqual(Reloaded.indices.vec.customIndex, customIndex);
+			assert.strictEqual(customIndex.efConstructionSearch, 90);
+			assert.strictEqual(customIndex.filterExpansion, 5);
+			Reloaded = reloadAsDeclaredElsewhere(Table, COSINE, {});
+			assert.strictEqual(customIndex.efConstructionSearch, 50, 'a removed option returns to its default');
+			assert.strictEqual(customIndex.efSearchConfigured, false);
+			await assertFindsEveryRow(Reloaded);
+		});
+
+		it('leaves the contents another thread is about to clear alone', async () => {
+			const Table = await populate('ReloadWrites', COSINE);
+			const Reloaded = reloadAsDeclaredElsewhere(Table, EUCLIDEAN);
+			const before = contentsOf(Reloaded.indices.vec);
+			await Reloaded.put({ id: 'new', vec: vectorOf(900) });
+			await Reloaded.put({ id: rowId(1), vec: vectorOf(901) });
+			await Reloaded.delete(rowId(2));
+			assert.deepStrictEqual(contentsOf(Reloaded.indices.vec), before);
+		});
+
+		it('keeps a write staged through the previous index out of the store', async () => {
+			const Table = await populate('ReloadStaged', COSINE);
+			const before = contentsOf(Table.indices.vec);
+			let Reloaded;
+			await transaction(async (context) => {
+				await Table.put({ id: 'staged', vec: vectorOf(900) }, context);
+				await Table.put({ id: rowId(1), vec: vectorOf(901) }, context);
+				Reloaded = reloadAsDeclaredElsewhere(Table, EUCLIDEAN);
+			});
+			assert.deepStrictEqual((await Reloaded.get('staged')).vec, vectorOf(900), 'the write itself commits');
+			assert.deepStrictEqual(contentsOf(Reloaded.indices.vec), before);
+		});
+	});
+
+	describe('the declaring thread', () => {
+		it('indexes what was written while the index was waiting to be cleared', async () => {
+			const Table = await populate('HeldWrites', COSINE);
+			let finishStraddling;
+			let straddling;
+			const Changed = await changeWhileHeld(Table, EUCLIDEAN, async (Held) => {
+				const before = contentsOf(Held.indices.vec);
+				assert.strictEqual(before.length > ROWS, true);
+				await Held.put({ id: 'new', vec: vectorOf(900) });
+				await Held.put({ id: rowId(1), vec: vectorOf(901) });
+				await Held.delete(rowId(2));
+				// its snapshot is older than the clear, and it commits after it
+				straddling = transaction(async (context) => {
+					await Held.put({ id: 'straddling', vec: vectorOf(902) }, context);
+					await new Promise((resolve) => (finishStraddling = resolve));
+				});
+				await waitFor(() => finishStraddling);
+				assert.deepStrictEqual(contentsOf(Held.indices.vec), before);
+				await assert.rejects(
+					async () => Held.put({ id: 'invalid', vec: [1, NaN, 0, 0] }),
+					/non-finite/,
+					'a vector the build could not index is refused, not stored'
+				);
+			});
+			await waitFor(() => !Changed.indices.vec.awaitingClear, 20000);
+			finishStraddling();
+			await straddling;
+			await Changed.indexingOperation;
+			await assertFindsEveryRow(Changed);
+			for (const seed of [900, 901, 902]) {
+				const [nearest] = await search(Changed, vectorOf(seed), 5);
+				assert.strictEqual(nearest, { 900: 'new', 901: rowId(1), 902: 'straddling' }[seed]);
+			}
+		});
+
+		it('removes the native file only once its runner has let go', async () => {
+			const Table = await populate('HeldPlane', NATIVE);
+			const planePath = Table.indices.vec.customIndex.planeFilePath();
+			await waitFor(() => existsSync(planePath), 20000);
+			// closes the runner, which owns the lock until then
+			const Reloaded = reloadAsDeclaredElsewhere(Table, COSINE);
+			assert.ok(existsSync(planePath), 'reloading under the new options removes nothing');
+			const Changed = await changeWhileHeld(Reloaded, COSINE, () => {
+				assert.ok(existsSync(planePath), 'nor does declaring them while a runner may still flush');
+			});
+			await Changed.indexingOperation;
+			assert.ok(!existsSync(planePath));
+			await assertFindsEveryRow(Changed);
+		});
+
+		it('leaves a native destination to its runner', async () => {
+			const Table = await populate('HeldNative', COSINE);
+			const Changed = await changeWhileHeld(Table, NATIVE, async (Held) => {
+				await Held.put({ id: 'new', vec: vectorOf(900) });
+				await assert.rejects(
+					() => search(Held, vectorOf(0)),
+					(error) => error.statusCode === 503
+				);
+			});
+			const index = Changed.indices.vec.customIndex;
+			await Changed.indexingOperation;
+			await assertFindsEveryRow(Changed);
+			assert.strictEqual(index, Changed.indices.vec.customIndex);
+			assert.deepStrictEqual(await search(Changed, vectorOf(900), 1), ['new']);
+		});
+
+		it('rebuilds a native index whose computation changed', async () => {
+			const computed = (version, sign) => ({
+				computed: { from: (record) => record.source?.map((component) => component * sign) },
+				version,
+			});
+			const Table = declare('ComputedNative', NATIVE, computed(1, 1));
+			for (let i = 0; i < ROWS; i++) await Table.put({ id: rowId(i), source: vectorOf(i) });
+			await assertFindsEveryRow(Table);
+			const Changed = declare('ComputedNative', NATIVE, computed(2, -1));
+			assert.ok(Changed.indexingOperation);
+			await Changed.indexingOperation;
+			await assertFindsEveryRow(Changed);
+			const target = vectorOf(3).map((component) => -component);
+			assert.deepStrictEqual(await search(Changed, target, 1), [rowId(3)]);
+		});
+
+		it('builds an empty index too, since another thread may be writing the first records', async () => {
+			const Table = await populate('HeldEmpty', COSINE, 0);
+			const Changed = await changeWhileHeld(Table, EUCLIDEAN, (Held) => Held.put({ id: 'first', vec: vectorOf(1) }));
+			await Changed.indexingOperation;
+			assert.deepStrictEqual(await search(Changed, vectorOf(1)), ['first']);
+		});
+
+		it('fails the build, and clears nothing, when a thread does not let go in time', async () => {
+			const Table = await populate('HeldTimeout', COSINE);
+			const previous = setIndexHandoffTimeout(300);
+			let Changed;
+			try {
+				Changed = await changeWhileHeld(Table, EUCLIDEAN, async (Held) => {
+					const before = contentsOf(Held.indices.vec);
+					await Held.indexingOperation;
+					assert.deepStrictEqual(contentsOf(Held.indices.vec), before);
+				});
+			} finally {
+				setIndexHandoffTimeout(previous);
+			}
+			assert.strictEqual(Changed.dbisDB.getSync('HeldTimeout/vec').indexingFailed, true);
+			await assert.rejects(
+				() => search(Changed, vectorOf(0)),
+				(error) => error.statusCode === 503
+			);
+			const Retried = declare('HeldTimeout', EUCLIDEAN);
+			await Retried.indexingOperation;
+			await assertFindsEveryRow(Retried);
+		});
+
+		it('stops feeding an index that a later change has claimed', async () => {
+			const Table = await populate('Superseded', COSINE);
+			const First = declare('Superseded', EUCLIDEAN);
+			const firstIndex = First.indices.vec.customIndex;
+			const { index } = firstIndex;
+			let fed = 0;
+			let fedAfter = 0;
+			let Second;
+			firstIndex.index = function (...args) {
+				if (Second) fedAfter++;
+				else if (++fed === 5) {
+					const result = index.apply(this, args);
+					Second = declare('Superseded', { ...COSINE, M: 8 });
+					return result;
+				}
+				return index.apply(this, args);
+			};
+			const firstBuild = First.indexingOperation;
+			await firstBuild;
+			assert.ok(Second, 'the first build fed rows');
+			await Second.indexingOperation;
+			assert.strictEqual(fedAfter, 0);
+			assert.strictEqual(Table.primaryStore, Second.primaryStore);
+			await assertFindsEveryRow(Second);
+		});
+	});
+
+	describe('settleCommitsStagedBefore', () => {
+		const settled = async (promise) => {
+			let done = false;
+			promise.then(() => (done = true));
+			for (let i = 0; i < 5; i++) await new Promise(setImmediate);
+			return done;
+		};
+
+		it('waits for a conflict retry as part of the commit it retries', async () => {
+			const { primaryStore } = await populate('Settle', COSINE, 0);
+			const { rootStore } = primaryStore;
+			const track = (nativeTransaction) => {
+				let settle;
+				trackOutstandingCommit(
+					new Promise((resolve) => (settle = resolve)),
+					primaryStore,
+					undefined,
+					nativeTransaction
+				);
+				return settle;
+			};
+			const settleLater = track({ indexEpoch: 1000 });
+			assert.strictEqual(await settled(settleCommitsStagedBefore(rootStore, 1000)), true, 'staged since the change');
+			const staged = { indexEpoch: 999 };
+			const settleFirst = track(staged);
+			const waiting = settleCommitsStagedBefore(rootStore, 1000);
+			assert.strictEqual(await settled(waiting), false);
+			const settleRetry = track(staged);
+			settleFirst();
+			assert.strictEqual(await settled(waiting), false, 'the retry is still outstanding');
+			staged.indexEpoch = 1000;
+			settleRetry();
+			await waiting;
+			settleLater();
+		});
+	});
+});
