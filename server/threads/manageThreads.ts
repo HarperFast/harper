@@ -2672,12 +2672,12 @@ function broadcastWithStrictAcknowledgement(
 }
 
 /**
- * Resolves once every other thread that can hold an open database has acknowledged the message. Two passes are
- * enough: main posts a new worker's port to its peers before it acknowledges anything itself, so the second pass
- * reaches every worker started before main's acknowledgement. A later one opens the catalog afterwards, so the
- * caller must have written what the message announces. A worker that exits counts only once main has seen the
- * thread end: a sibling's port closes while the exiting thread's native commits can still be running.
- * It rejects with the first failure, once the message has reached the other threads.
+ * Sends the message to the other threads that can hold an open database, in at most two passes, and resolves once
+ * they have acknowledged it. Main posts a new worker's port to its peers before it acknowledges anything itself,
+ * so the second pass reaches every worker started before main's acknowledgement. A later one is not told: it opens
+ * the catalog afterwards, so the caller must have written what the message announces. A worker that exits counts
+ * only once main has seen the thread end: a sibling's port closes while the exiting thread's native commits can
+ * still be running. It rejects with the first failure, once the message has reached the other threads.
  */
 async function broadcastToEveryThread(message?: any, timeout: any = DEFAULT_ACK_TIMEOUT_MS) {
 	const reached = new Set();
