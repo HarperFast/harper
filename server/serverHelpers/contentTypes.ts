@@ -183,7 +183,6 @@ mediaTypes.set('application/x-msgpack', {
 	deserialize: unpack,
 	q: 0.9,
 });
-// not the registered handler, which also decodes source responses and an application's own data
 const requestUnpackr = new Unpackr({ useRecords: false, structuredClone: false });
 function unpackRequest(data: Buffer): unknown {
 	return unpackWithRequestBlobs(requestUnpackr, data);
@@ -392,7 +391,7 @@ const genericHandler = {
 };
 mediaTypes.set('*/*', genericHandler);
 mediaTypes.set('', genericHandler);
-// a failure in a handler that an application registered can be its own, so only Harper's decoders answer 400 by default
+// an application's own handler can fail for reasons of its own, so it answers 500 unless it sets a status
 const builtInBodyDeserializers = new Map<Deserialize, Deserialize>();
 for (const { deserialize } of mediaTypes.values()) {
 	if (deserialize)
@@ -403,7 +402,8 @@ function refusingWith400(deserialize: Deserialize): Deserialize {
 		try {
 			return deserialize(data);
 		} catch (error) {
-			throw (error?.statusCode ?? error?.status) ? error : new ClientError(error, 400);
+			if (error?.statusCode ?? error?.status) throw error;
+			throw new ClientError(Object.isExtensible(error) ? error : (error?.message ?? error), 400);
 		}
 	};
 }
@@ -967,9 +967,7 @@ export function getDeserializer(
 	if (!streaming) return deserialize === unpack ? unpackRequest : deserialize;
 	const deserializeBody: Deserialize = multipart
 		? (data) => deserializeMultipartForm(data, contentTypeString)
-		: handler?.deserialize
-			? (builtInBodyDeserializers.get(deserialize) ?? deserialize)
-			: refusingWith400(deserialize);
+		: (builtInBodyDeserializers.get(deserialize) ?? deserialize);
 	return (stream: RequestBodyStream) => {
 		const body = streamToBuffer(stream).then(deserializeBody);
 		if (multipart) body.catch(() => {});
@@ -982,14 +980,16 @@ function deserializerUnknownType(contentType: ContentType): Deserialize {
 
 	if (contentType.type.startsWith('text/')) {
 		// convert the data to a string since it is text (using the provided charset if specified)
-		if (contentType.parameters?.charset && !isBufferEncoding(contentType.parameters.charset)) {
-			logger.info?.(`Unknown Buffer encoding ${contentType.parameters.charset} in content-type. Proceeding anyways.`);
-		}
-		return (data) => ({
+		const deserializeText: Deserialize = (data) => ({
 			contentType: contentType.type,
 			// @ts-expect-error We are okay with passing whatever the user has specified as the encoding to the `toString` method
 			data: data.toString(contentType.parameters?.charset || 'utf-8'),
 		});
+		if (contentType.parameters?.charset && !isBufferEncoding(contentType.parameters.charset)) {
+			logger.info?.(`Unknown Buffer encoding ${contentType.parameters.charset} in content-type. Proceeding anyways.`);
+			return refusingWith400(deserializeText);
+		}
+		return deserializeText;
 	} else if (contentType.type === 'application/octet-stream') {
 		// use this type as a way of directly transferring binary data (since that is what it means)
 		return (data) => data;

@@ -1304,14 +1304,18 @@ describe('contentTypes – request decoding', function () {
 		});
 	}
 
-	it('keeps a status that a MessagePack extension chose', async function () {
+	it('keeps a status that a MessagePack extension chose, and gives its other errors 400', async function () {
 		addExtension({
-			type: 98,
-			unpack() {
-				throw Object.assign(new Error('from an extension'), { statusCode: 422 });
+			type: 100,
+			unpack([statusCode]) {
+				throw Object.freeze(Object.assign(new Error('from an extension'), statusCode && { statusCode: 422 }));
 			},
 		});
-		await assert.rejects(readBody(MSGPACK, Buffer.from([0xd4, 98, 0])), { statusCode: 422 });
+		await assert.rejects(readBody(MSGPACK, Buffer.from([0xd4, 100, 1])), { statusCode: 422 });
+		await assert.rejects(readBody(MSGPACK, Buffer.from([0xd4, 100, 0])), {
+			statusCode: 400,
+			message: 'from an extension',
+		});
 	});
 
 	for (const [name, properties] of [

@@ -568,7 +568,7 @@ async function graphqlQueryingHandler(request: Request) {
 				requestParams = await requestBodyDeserialize(request.body as any);
 			} catch (error) {
 				const status = error?.statusCode ?? error?.status;
-				throw typeof status === 'number' ? new HTTPError(error.message, status) : error;
+				throw status >= 400 && status <= 599 ? new HTTPError(error.message, status) : error;
 			}
 			assertRequestParams(requestParams);
 			return resolver(requestParams, request);
