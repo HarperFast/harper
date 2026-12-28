@@ -28,7 +28,6 @@ function clearedBuildOf(index: IndexHandleState): BigUint64Array {
 	));
 }
 
-/** Admits the handles of `buildId`: every thread that reloads from here on finds the store ready. */
 export function publishClearedBuild(index: IndexHandleState, buildId: string): void {
 	Atomics.store(clearedBuildOf(index), 0, BigInt(`0x${buildId}`));
 }

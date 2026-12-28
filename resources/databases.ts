@@ -6645,7 +6645,14 @@ export async function adoptIndexBuilds(message: {
 	indexBuilds: Record<string, string>;
 }): Promise<void> {
 	const { schema, table: tableName, branchPath, indexBuilds } = message;
-	const Table: any = (branchPath ? reloadBranchAt(branchPath) : resetDatabases()[schema])?.[tableName];
+	let Table: any;
+	try {
+		Table = (branchPath ? reloadBranchAt(branchPath) : resetDatabases()[schema])?.[tableName];
+	} catch (error) {
+		// a finished build has no further round
+		if (Object.keys(indexBuilds).length === 0) void reloadUntilLoaded(schema, tableName, branchPath);
+		throw error;
+	}
 	if (!Table) return;
 	let changedAt = 0;
 	for (const name in indexBuilds) {
@@ -6661,6 +6668,21 @@ export async function adoptIndexBuilds(message: {
 		changedAt = Math.max(changedAt, index.changedAt);
 	}
 	if (changedAt > 0) await settleCommitsStagedBefore(Table.primaryStore.rootStore, changedAt);
+}
+
+async function reloadUntilLoaded(schema: string, tableName: string, branchPath?: string): Promise<void> {
+	const held: any = databases[schema]?.[tableName];
+	for (let retryDelay = 100; ; retryDelay = Math.min(retryDelay * 2, 30_000)) {
+		await new Promise((resolve) => setTimeout(resolve, retryDelay).unref());
+		if (held?.primaryStore.rootStore.status === 'closed') return;
+		try {
+			if (branchPath) reloadBranchAt(branchPath);
+			else getDatabases();
+			return;
+		} catch (error) {
+			logger.warn(`Could not reload ${schema}.${tableName} since an index build of it finished`, error);
+		}
+	}
 }
 
 /**
@@ -6794,25 +6816,11 @@ async function completeIndexBuilds(
 		try {
 			await signalling.signalIndexBuilds(message);
 		} catch (error) {
-			logger.warn(`Not every thread learned that indexing ${Table.tableName} has finished, telling them again`, error);
-			void repeatFinishedBuild(Table, message);
+			logger.warn(`Not every thread has reloaded since indexing ${Table.tableName} finished`, error);
 		}
 	} else await signalling.signalSchemaChange(message);
 	logger.info(`Finished indexing ${Table.tableName} attributes`, attributes);
 	return true;
-}
-
-// Until every thread has it, since one that misses it keeps refusing queries, and its fence on a native index.
-async function repeatFinishedBuild(Table, message): Promise<void> {
-	for (let retryDelay = 100; ; retryDelay = Math.min(retryDelay * 2, 30_000)) {
-		await new Promise((resolve) => setTimeout(resolve, retryDelay).unref());
-		if (generationSuperseded(Table)) return;
-		try {
-			return await signalling.signalIndexBuilds(message);
-		} catch (error) {
-			logger.debug(`Not every thread learned that indexing ${Table.tableName} has finished`, error);
-		}
-	}
 }
 
 async function runIndexing(Table, attributes, buildIds: Map<any, string>, branchPath?: string) {
@@ -6971,35 +6979,58 @@ async function runIndexing(Table, attributes, buildIds: Map<any, string>, branch
 					}
 				}
 			};
+			// Stages again on a fresh transaction when a writer's commit refuses it; false once this build has to stop.
+			const commitStaged = async (i: number, stage: (transaction: RocksTransaction) => void) => {
+				for (let refusals = 0; ;) {
+					const transaction = new RocksTransaction(primaryStore.store);
+					try {
+						stage(transaction);
+						transaction.commitSync();
+						return true;
+					} catch (error) {
+						try {
+							transaction.abort();
+						} catch {}
+						if (!isRefusal(error)) {
+							onIndexingThrew(attributes[i].name, error);
+							return true;
+						}
+					}
+					if (++refusals === INDEXING_REFUSALS_WARNING) warnOfRefusals();
+					await yieldEventTurn();
+					if (ownsNoRow() || restartSignalled()) return false;
+				}
+			};
+			const readForCommit = (key, transaction: RocksTransaction) =>
+				primaryStore.getEntry(key, { transaction, uncachedRead: true })?.value;
 			// Writers can replace the row once the chunk that read it has committed, and a graph insert rewrites nodes
 			// that they rewrite too. So on RocksDB one optimistic transaction reads and inserts the row.
 			const commitCustomIndexes = async (key, writtenKey) => {
 				for (const i of customIndexes) {
-					for (let refusals = 0; ;) {
-						const transaction = new RocksTransaction(primaryStore.store);
-						try {
-							feedCustomIndex(
-								i,
-								key,
-								primaryStore.getEntry(writtenKey, { transaction, uncachedRead: true })?.value,
-								transaction
-							);
-							transaction.commitSync();
-							break;
-						} catch (error) {
-							try {
-								transaction.abort();
-							} catch {}
-							if (!isRefusal(error)) {
-								onIndexingThrew(attributes[i].name, error);
-								break;
-							}
-						}
-						if (++refusals === INDEXING_REFUSALS_WARNING) warnOfRefusals();
-						await yieldEventTurn();
-						if (ownsNoRow() || restartSignalled()) return;
+					const stage = (transaction) => feedCustomIndex(i, key, readForCommit(writtenKey, transaction), transaction);
+					if (!(await commitStaged(i, stage))) return;
+				}
+			};
+			// Threads are admitted one after another, so one that was still fenced can have changed or deleted a row whose
+			// entry an admitted one had written. The scan adds what is true, and cannot find what no longer is.
+			const dropEarlierEntries = async () => {
+				for (let i = 0; i < attributesLength; i++) {
+					const { dbi } = attributes[i];
+					const { customIndex } = dbi;
+					const earlier = customIndex ? customIndex.indexedPrimaryKeys() : dbi.getRange({});
+					let visited = 0;
+					for (const entry of earlier) {
+						const committed = await commitStaged(i, (transaction) => {
+							if (isSuperseded(i)) return;
+							if (!customIndex) dbi.remove(entry.key, entry.value, { transaction });
+							else if (!readForCommit(entry, transaction))
+								customIndex.index(entry, undefined, undefined, { transaction });
+						});
+						if (!committed) return false;
+						if (++visited % INDEXING_YIELD_INTERVAL === 0) await yieldEventTurn();
 					}
 				}
+				return true;
 			};
 			const warnOfRefusals = () =>
 				logger.warn(
@@ -7157,6 +7188,7 @@ async function runIndexing(Table, attributes, buildIds: Map<any, string>, branch
 					await (attribute.dbi.clearAsync ? attribute.dbi.clearAsync() : attribute.dbi.clear());
 				}
 				if (restarted ? buildSuperseded(Table, attributes) : attributesToClear.length > 0 && ownsNoRow()) return;
+				if (isRocks && start === undefined && !(await dropEarlierEntries())) return;
 				let nextCheckpointAt = performance.now() + indexingCheckpointPeriodMs;
 				let nextCheckpointRecord = indexed + indexingCheckpointMinRecords;
 				let restart = false;
