@@ -21,6 +21,13 @@ describe('throttle test', () => {
 			return a + b;
 		}
 	});
+	it("runs a queued call in its caller's async context", async () => {
+		const { AsyncLocalStorage } = require('node:async_hooks');
+		const storage = new AsyncLocalStorage();
+		const throttled = throttle(() => storage.getStore());
+		const seen = await Promise.all([1, 2, 3].map((caller) => storage.run(caller, () => throttled())));
+		assert.deepStrictEqual(seen, [1, 2, 3]);
+	});
 	it('will limit the queue length of throttled functions', async () => {
 		let limitReached = false;
 		let throttledFunction = throttle(

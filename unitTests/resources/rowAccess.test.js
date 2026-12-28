@@ -1,9 +1,10 @@
 'use strict';
 
 const assert = require('node:assert');
+const { runInNewContext } = require('node:vm');
 const { setupTestDBPath } = require('../testUtils');
 const { waitFor } = require('../waitFor');
-const { databases } = require('#src/resources/databases');
+const { databases, resetDatabases } = require('#src/resources/databases');
 const { loadGQLSchema } = require('#src/resources/graphql');
 const { setMainIsWorker } = require('#src/server/threads/manageThreads');
 const { compileRowAccess, bindRowAccess, rowAccessPrincipalKey } = require('#src/resources/rowAccess');
@@ -277,6 +278,27 @@ describe('@rowAccess (#5166)', () => {
 				type RowAccessCached @table(database: "row_access_test") @rowAccess(read: "ownerId==$user.id") {
 					id: ID @primaryKey
 					ownerId: String @indexed
+				}
+				type RowAccessBoundSource @table(database: "row_access_test") @rowAccess(
+					read: "ownerId==$user.id",
+					write: "ownerId==$user.id"
+				) {
+					id: ID @primaryKey
+					ownerId: String @indexed
+				}
+				type RowAccessRanked @table(database: "row_access_test") @rowAccess(read: "rank==$user.claims.rank") {
+					id: ID @primaryKey
+					rank: Int @indexed
+					score: Float @indexed
+					since: String @indexed
+					tags: [String] @indexed
+				}
+				type RowAccessFilled @table(database: "row_access_test") @rowAccess(read: "ownerId==$user.id") {
+					id: ID @primaryKey
+					ownerId: String @indexed
+				}
+				type RowAccessAccount @table(database: "row_access_test") @rowAccess(read: "id==$user.claims.accountId") {
+					id: BigInt @primaryKey
 				}
 				type RowAccessLibrary @table(database: "row_access_test") {
 					id: ID @primaryKey
@@ -600,6 +622,303 @@ describe('@rowAccess (#5166)', () => {
 				matched.map((shelf) => shelf.id),
 				['alice']
 			);
+		});
+
+		describe('rowAccessFor', () => {
+			const rows = [
+				{ id: 'a1', ownerId: 'alice', shared: false },
+				{ id: 'a2', ownerId: 'alice', shared: true },
+				{ id: 'b1', ownerId: 'bob', shared: false },
+				{ id: 'c1', ownerId: 'carol', shared: true },
+			];
+
+			it('allows a read of the rows a scoped search returns, for every principal', async () => {
+				const nobody = { ...principal(undefined), id: undefined };
+				for (const user of [alice, bob, nobody, admin]) {
+					const searched = (await collect(Notes.search({ conditions: [] }, { user }))).map((row) => row.id).sort();
+					const allowed = (await collect(Notes.search({ conditions: [] }, { user: admin })))
+						.filter((row) => Notes.rowAccessFor({ user }).allows(row))
+						.map((row) => row.id)
+						.sort();
+					assert.deepStrictEqual(allowed, searched, user.username);
+				}
+				assert.strictEqual(Notes.rowAccessFor({ user: bob }).allows(null), false, 'no row to read');
+			});
+
+			it('allows a write from one image to the next only when both keep to the write rule, as a write does', async () => {
+				const writable = Notes.rowAccessFor({ user: bob }, 'write');
+				assert.deepStrictEqual(
+					[
+						writable.allows(null, rows[2]),
+						writable.allows(rows[2]),
+						writable.allows(rows[2], rows[2]),
+						writable.allows(null, rows[0]),
+						writable.allows(rows[2], rows[0]),
+						writable.allows(rows[0], rows[2]),
+						writable.allows(rows[1]),
+					],
+					[true, true, true, false, false, false, false]
+				);
+				await Notes.put('bw1', { ownerId: 'bob', shared: false }, { user: bob });
+				await assert.rejects(async () => Notes.put('bw2', { ownerId: 'alice' }, { user: bob }), { statusCode: 403 });
+				await assert.rejects(async () => Notes.put('bw1', { ownerId: 'alice' }, { user: bob }), { statusCode: 403 });
+				await Notes.delete('bw1', { user: admin });
+				for (const row of rows) assert.strictEqual(Notes.rowAccessFor({ user: admin }, 'write').allows(row, row), true);
+			});
+
+			it('keys a binding by the rows the principal is bound to, its kind and its table', () => {
+				const key = (table, user, kind) => table.rowAccessFor({ user }, kind).key;
+				const otherBob = { ...principal('bob', { tenant: 't9' }), provider: 'other' };
+				assert.strictEqual(key(Notes, otherBob), key(Notes, bob), 'bound to the same rows');
+				assert.notStrictEqual(key(Notes, alice), key(Notes, bob));
+				assert.notStrictEqual(key(Notes, bob, 'write'), key(Notes, bob, 'read'));
+				assert.strictEqual(key(Notes, admin), key(Notes, { username: 'other admin', role: {} }), 'neither is scoped');
+				assert.notStrictEqual(key(Notes, admin), key(Notes, bob));
+				const Bound = databases.row_access_test.RowAccessBoundSource;
+				assert.notStrictEqual(key(Bound, bob), key(Sourced, bob), 'the same rule on another table');
+				const before = key(Notes, bob);
+				Notes.setRowAccess({ read: 'ownerId==$user.id', write: 'ownerId==$user.id' });
+				try {
+					assert.notStrictEqual(key(Notes, bob), before, 'the rules changed');
+				} finally {
+					Notes.setRowAccess({ read: ['ownerId==$user.id', 'shared==true'], write: 'ownerId==$user.id' });
+				}
+				assert.strictEqual(key(Notes, bob), before);
+			});
+
+			it('keys a bound value as the attribute holds it, not as the claim spells it', () => {
+				const sharing = (shared) => ({ user: principal('dana', { shared }) });
+				Notes.setRowAccess({ read: 'shared==$user.claims.shared' });
+				try {
+					assert.strictEqual(Notes.rowAccessFor(sharing('true')).key, Notes.rowAccessFor(sharing(true)).key);
+					assert.notStrictEqual(Notes.rowAccessFor(sharing(false)).key, Notes.rowAccessFor(sharing(true)).key);
+				} finally {
+					Notes.setRowAccess({ read: ['ownerId==$user.id', 'shared==true'], write: 'ownerId==$user.id' });
+				}
+			});
+
+			it("defaults to the current request's principal and to read", () => {
+				const binding = contextStorage.run({ user: bob }, () => Notes.rowAccessFor());
+				assert.strictEqual(binding.key, Notes.rowAccessFor({ user: bob }, 'read').key);
+				assert.deepStrictEqual(
+					rows.map((row) => binding.allows(row)),
+					[false, true, true, true]
+				);
+				assert.strictEqual(Notes.rowAccessFor(undefined).allows(rows[0]), true, 'no principal is scoped by no rules');
+			});
+
+			it('refuses a kind other than read or write, and a principal or kind in place of the context', () => {
+				for (const call of [
+					() => Notes.rowAccessFor({ user: bob }, 'delete'),
+					() => Notes.rowAccessFor({ user: bob }, 1n),
+					() => Notes.rowAccessFor('write'),
+					() => Notes.rowAccessFor(bob),
+				])
+					assert.throws(call, { statusCode: 400 });
+			});
+
+			it('allows a scoped principal no write that names neither image', () => {
+				assert.strictEqual(Notes.rowAccessFor({ user: bob }, 'write').allows(null, null), false);
+				assert.strictEqual(Notes.rowAccessFor({ user: bob }, 'write').allows(), false);
+				assert.strictEqual(Notes.rowAccessFor({ user: admin }, 'write').allows(), true);
+			});
+
+			it('allows a scoped principal no write to a table with a source, as its writes are refused', async () => {
+				const Bound = databases.row_access_test.RowAccessBoundSource;
+				const row = { id: 'x1', ownerId: 'bob' };
+				assert.strictEqual(Bound.rowAccessFor({ user: bob }, 'write').allows(row, row), true);
+				Bound.sourcedFrom({ get: () => undefined, put() {} });
+				assert.strictEqual(Bound.rowAccessFor({ user: bob }, 'write').allows(row, row), false);
+				await assert.rejects(async () => Bound.put('x1', { ownerId: 'bob' }, { user: bob }), { statusCode: 403 });
+				assert.strictEqual(
+					Bound.rowAccessFor({ user: bob }, 'write').key,
+					Bound.rowAccessFor({ user: alice }, 'write').key
+				);
+				assert.strictEqual(Bound.rowAccessFor({ user: bob }).allows(row), true, 'its reads are scoped as before');
+				assert.strictEqual(Bound.rowAccessFor({ user: admin }, 'write').allows(row, row), true);
+			});
+
+			it('binds again after a catalog refresh retypes an attribute it compares, and refuses the claim unquoted', async () => {
+				const Ranked = databases.row_access_test.RowAccessRanked;
+				Ranked.setRowAccess({ read: 'since==$user.claims.since' });
+				const attributes = Ranked.attributes;
+				const position = attributes.findIndex((attribute) => attribute.name === 'since');
+				const declared = attributes[position];
+				try {
+					const user = principal('t1', { since: 'private-since' });
+					Ranked.rowAccessFor({ user });
+					// as a worker that did not declare the schema refreshes it from the catalog
+					attributes.splice(position, 1, { ...declared, type: 'Date' });
+					Ranked.updatedAttributes();
+					const refusal = (error) =>
+						error.statusCode === 400 && !error.message.includes('private-since') && error.cause === undefined;
+					assert.throws(() => Ranked.rowAccessFor({ user }), refusal);
+					await assert.rejects(async () => collect(Ranked.search({ conditions: [] }, { user })), refusal);
+				} finally {
+					attributes.splice(position, 1, declared);
+					Ranked.updatedAttributes();
+					Ranked.setRowAccess({ read: 'rank==$user.claims.rank' });
+				}
+			});
+
+			it('binds again after a catalog refresh retypes the elements of a list it compares', () => {
+				const Ranked = databases.row_access_test.RowAccessRanked;
+				Ranked.setRowAccess({ read: 'tags==$user.claims.tag' });
+				const attributes = Ranked.attributes;
+				const position = attributes.findIndex((attribute) => attribute.name === 'tags');
+				const declared = attributes[position];
+				try {
+					const user = principal('t2', { tag: '7' });
+					assert.strictEqual(Ranked.rowAccessFor({ user }).allows({ id: 'a', tags: ['7'] }), true);
+					attributes.splice(position, 1, { ...declared, elements: { ...declared.elements, type: 'Int' } });
+					Ranked.updatedAttributes();
+					assert.strictEqual(Ranked.rowAccessFor({ user }).allows({ id: 'a', tags: [7] }), true);
+				} finally {
+					attributes.splice(position, 1, declared);
+					Ranked.updatedAttributes();
+					Ranked.setRowAccess({ read: 'rank==$user.claims.rank' });
+				}
+			});
+
+			it('keys a non-finite claim apart from a null one', () => {
+				const Ranked = databases.row_access_test.RowAccessRanked;
+				Ranked.setRowAccess({ read: 'score==$user.claims.score' });
+				try {
+					const infinite = Ranked.rowAccessFor({ user: principal('f1', { score: 'Infinity' }) });
+					const none = Ranked.rowAccessFor({ user: principal('f2', { score: 'null' }) });
+					const unscored = { id: 'u', score: null };
+					assert.notStrictEqual(infinite.allows(unscored), none.allows(unscored));
+					assert.notStrictEqual(infinite.key, none.key);
+					const negativeZero = Ranked.rowAccessFor({ user: principal('f3', { score: '-0' }) });
+					const zero = Ranked.rowAccessFor({ user: principal('f4', { score: '0' }) });
+					assert.notStrictEqual(negativeZero.key, zero.key);
+				} finally {
+					Ranked.setRowAccess({ read: 'rank==$user.claims.rank' });
+				}
+			});
+
+			it("binds the request's principal inside a source callback, and refuses a context with none inside a scoped request", async () => {
+				const Filled = databases.row_access_test.RowAccessFilled;
+				const seen = [];
+				Filled.sourcedFrom({
+					get(id, sourceContext) {
+						const ambient = Notes.rowAccessFor();
+						const given = Notes.rowAccessFor(sourceContext);
+						seen.push([ambient.key, given.key, rows.map((row) => given.allows(row))]);
+						return { id, ownerId: 'bob' };
+					},
+				});
+				await Filled.get('f1', { user: bob });
+				const bobs = Notes.rowAccessFor({ user: bob }).key;
+				const alices = Notes.rowAccessFor({ user: alice }).key;
+				assert.deepStrictEqual(seen, [[bobs, bobs, [false, true, true, true]]]);
+				seen.length = 0;
+				await Promise.all([Filled.get('f2', { user: alice }), Filled.get('f3', { user: bob })]);
+				assert.deepStrictEqual(
+					seen.map(([ambient, given]) => (ambient === given ? given : 'unbound')).sort(),
+					[alices, bobs].sort()
+				);
+				assert.strictEqual(Notes.rowAccessFor({ requestContext: { requestContext: { user: bob } } }).key, bobs);
+				let deep = { user: bob };
+				for (let i = 0; i < 100; i++) deep = { requestContext: deep };
+				assert.strictEqual(Notes.rowAccessFor(deep).key, bobs);
+				const looped = {};
+				looped.requestContext = { requestContext: looped };
+				// under a deadline, so a walk that never ends fails here rather than holding the run
+				assert.throws(
+					() =>
+						runInNewContext(
+							'rowAccessFor(looped)',
+							{ rowAccessFor: (context) => Notes.rowAccessFor(context), looped },
+							{ timeout: 5000 }
+						),
+					(error) => error.statusCode === 400
+				);
+				for (const empty of [{}, { user: null }, { requestContext: { user: null } }]) {
+					assert.throws(
+						() => contextStorage.run({ user: bob }, () => Notes.rowAccessFor(empty)),
+						(error) => error.statusCode === 400
+					);
+				}
+				assert.strictEqual(Notes.rowAccessFor({}).allows(rows[0]), true, 'no request is scoped by no rules');
+			});
+
+			it("writes no row of a table with a source from that source's callback", () => {
+				const Bound = databases.row_access_test.RowAccessBoundSource;
+				const row = { id: 'w1', ownerId: 'bob' };
+				Bound.sourcedFrom({ get: () => undefined, put() {} });
+				const binding = Bound.rowAccessFor({ requestContext: { user: bob }, source: {} }, 'write');
+				assert.strictEqual(binding.allows(row, row), false);
+			});
+
+			it('takes a redeclaration that edits and reuses its rules array as a change', () => {
+				const declared = JSON.parse(JSON.stringify(Notes.rowAccess.definition));
+				const read = ['ownerId==$user.id', 'shared==true'];
+				const shared = { id: 'n-shared', ownerId: 'someone-else', shared: true };
+				try {
+					// other rules first, so the next declaration installs this array
+					Notes.setRowAccess({ read: 'shared==true' });
+					Notes.setRowAccess({ read, write: 'ownerId==$user.id' });
+					assert.strictEqual(Notes.rowAccessFor({ user: bob }).allows(shared), true);
+					read.pop();
+					Notes.setRowAccess({ read, write: 'ownerId==$user.id' });
+					assert.deepStrictEqual(Notes.rowAccess.definition.read, ['ownerId==$user.id']);
+					assert.strictEqual(Notes.rowAccessFor({ user: bob }).allows(shared), false);
+				} finally {
+					Notes.setRowAccess(declared);
+				}
+			});
+
+			it("keeps a table's bindings across a catalog refresh that changes none of its attribute types", () => {
+				const binding = Notes.rowAccessFor({ user: bob });
+				Owners.updatedAttributes();
+				Notes.updatedAttributes();
+				assert.strictEqual(Notes.rowAccessFor({ user: bob }), binding);
+				// as a schema change elsewhere reloads the catalog, refreshing every table it holds
+				resetDatabases();
+				assert.strictEqual(databases.row_access_test.RowAccessNote, Notes);
+				assert.strictEqual(Notes.rowAccessFor({ user: bob }), binding);
+				// as a component that declares its tables again on reload
+				const rules = Notes.rowAccess;
+				Notes.setRowAccess(JSON.parse(JSON.stringify(rules.definition)));
+				assert.strictEqual(Notes.rowAccess, rules);
+				assert.strictEqual(Notes.rowAccessFor({ user: bob }), binding);
+			});
+
+			it('refuses a primary-key claim no key can encode without quoting it', () => {
+				const Accounts = databases.row_access_test.RowAccessAccount;
+				const huge = '7' + '0'.repeat(400);
+				assert.throws(
+					() => Accounts.rowAccessFor({ user: principal('k1', { accountId: huge }) }),
+					(error) => error.statusCode === 400 && !error.message.includes(huge.slice(0, 40))
+				);
+				const binding = Accounts.rowAccessFor({ user: principal('k2', { accountId: '5' }) });
+				assert.deepStrictEqual([binding.allows({ id: 5n }), binding.allows({ id: 6n })], [true, false]);
+			});
+
+			it('takes a null context as the current request', () => {
+				const binding = contextStorage.run({ user: bob }, () => Notes.rowAccessFor(null, 'read'));
+				assert.deepStrictEqual(
+					rows.map((row) => binding.allows(row)),
+					[false, true, true, true]
+				);
+			});
+
+			it('refuses a claim it cannot coerce without quoting it, here and in a scoped read, and binds the next principal', async () => {
+				const Ranked = databases.row_access_test.RowAccessRanked;
+				const refusal = (error) =>
+					error.statusCode === 400 && !error.message.includes('private-rank') && error.cause === undefined;
+				assert.throws(() => Ranked.rowAccessFor({ user: principal('r1', { rank: 'private-rank' }) }), refusal);
+				await assert.rejects(
+					async () => collect(Ranked.search({ conditions: [] }, { user: principal('r3', { rank: 'private-rank' }) })),
+					refusal
+				);
+				const ranked = Ranked.rowAccessFor({ user: principal('r2', { rank: 7 }) });
+				assert.deepStrictEqual(
+					[ranked.allows({ id: 'x', rank: 7 }), ranked.allows({ id: 'y', rank: 8 })],
+					[true, false]
+				);
+			});
 		});
 
 		it('refuses every scoped write to a table with a source, before the source sees it', async () => {

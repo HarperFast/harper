@@ -380,6 +380,7 @@ import {
 	rowAccessRulesVersion,
 	rowAccessPrincipalKey,
 	type BoundRowAccess,
+	type RowAccessBinding,
 	type CompiledRowAccess,
 	type RowAccessDefinition,
 } from './rowAccess.ts';
@@ -680,6 +681,37 @@ export function ignoreAlreadyDropped(error: any): void {
  */
 function refuseScopedSourceWrite(tableClass: any, context: any): void {
 	if (tableClass.source && !context?.source) throw new AccessViolation(context?.user);
+}
+
+/** The request a source callback's context, however nested, stands for; any other context is its own. */
+function requestOf(context: any): any {
+	let seen: Set<any> | undefined;
+	for (let depth = 0; context?.user === undefined && context?.requestContext; depth++) {
+		// a component can link a context back into its chain, which would hold the thread
+		if (depth >= UNCHECKED_CONTEXT_NESTING) {
+			seen ??= new Set();
+			if (seen.has(context)) throw new ClientError('A context whose requestContext chain loops');
+			seen.add(context);
+		}
+		context = context.requestContext;
+	}
+	return context;
+}
+const UNCHECKED_CONTEXT_NESTING = 16;
+function writeAllowed(matches: (record: any) => boolean, existing: any, next: any): boolean {
+	return (existing == null || matches(existing)) && (next == null || matches(next));
+}
+
+/** Coerced values `JSON.stringify` cannot write, or writes as another value; a `Date` is read before its `toJSON`. */
+function typedJSONValue(this: any, key: string, value: any): any {
+	const original = this[key];
+	if (original instanceof Date) {
+		const time = original.getTime();
+		return { date: Number.isNaN(time) ? 'invalid' : time };
+	}
+	if (typeof value === 'number' && (!Number.isFinite(value) || Object.is(value, -0)))
+		return { number: Object.is(value, -0) ? '-0' : String(value) };
+	return typeof value === 'bigint' ? { bigint: value.toString() } : value;
 }
 
 /**
@@ -1656,6 +1688,7 @@ interface TableResourceClass {
 	_rowScope(context: any, kind: 'read' | 'write'): BoundRowAccess;
 	_rowPredicate(context: any, kind: 'read' | 'write'): ((record: any) => boolean) | undefined;
 	_rowAccessFor(context: any, kind: 'read' | 'write'): { scope: BoundRowAccess; predicate?: (record: any) => boolean };
+	rowAccessFor(context?: any, kind?: 'read' | 'write'): RowAccessBinding;
 	_rowWriteCheck(context: any): ((existing: any, next: any) => void) | undefined;
 	_refuseScopedRelationships(select: any, context: any): void;
 	_refuseScopedConditionPaths(conditions: any[], sort: any, context: any): void;
@@ -2807,6 +2840,10 @@ export function makeTable(options): TableResourceClass {
 	const enumerableRelationDefs = new Set<any>();
 	// bound row scopes and predicates by rowAccessPrincipalKey; an entry for another rowAccess is stale
 	const rowAccessCache = new Map<string, { rowAccess: any; [kind: string]: any }>();
+	let attributesEpoch = 0;
+	let boundAttributeTypes: string | undefined;
+	const unscopedBindings: { read?: RowAccessBinding; write?: RowAccessBinding } = {};
+	const noRowBindings: { read?: RowAccessBinding; write?: RowAccessBinding } = {};
 	let guardedRelationshipsFor: { generation: number; relationships: string[]; guarded?: Set<string> } | undefined;
 	let guardReachFor: { generation: number; relationships: string[]; reaches: boolean } | undefined;
 	let guardReachVisiting = false;
@@ -3636,14 +3673,14 @@ export function makeTable(options): TableResourceClass {
 		static setRowAccess(definition: RowAccessDefinition | null | undefined) {
 			// validated against this declaration's attributes; a bad rule throws and leaves the previous rules in place
 			const previous = this.rowAccess;
-			this.rowAccess = compileRowAccess(definition, this.attributes);
-			if (Boolean(previous) !== Boolean(this.rowAccess)) rowAccessTableCount += this.rowAccess ? 1 : -1;
+			const compiled = compileRowAccess(definition, this.attributes);
+			// the same rules again keep their compiled form, so open subscriptions and principals' bindings stand
+			if (JSON.stringify(previous?.definition) === JSON.stringify(compiled?.definition)) return;
+			this.rowAccess = compiled;
+			if (Boolean(previous) !== Boolean(compiled)) rowAccessTableCount += compiled ? 1 : -1;
 			rowAccessGeneration++;
-			// a reload that declares the same rules leaves open subscriptions alone; changed rules end those they scope
-			if (JSON.stringify(previous?.definition) !== JSON.stringify(this.rowAccess?.definition)) {
-				noteRowAccessRulesChanged();
-				recheckLiveSubscriptions();
-			}
+			noteRowAccessRulesChanged();
+			recheckLiveSubscriptions();
 		}
 		/** `context`'s principal's row scope: `true` unless it is an identity-provider principal on a `@rowAccess` table. */
 		static _rowScope(context: any, kind: 'read' | 'write'): BoundRowAccess {
@@ -3673,6 +3710,37 @@ export function makeTable(options): TableResourceClass {
 			const cached = rowAccessCacheFor(user, rowAccess);
 			const scope = (cached[kind] ??= bindRowAccess(rowAccess, kind, user));
 			return scope === true ? UNSCOPED : { scope, predicate: rowPredicateFor(cached, kind, scope, user) };
+		}
+		/**
+		 * How `@rowAccess` scopes `context`'s principal (the current request's by default) on this table, for a component
+		 * that checks rows itself. The role's permissions are not part of it, and with no context every row is allowed. The
+		 * binding holds the rules and claims it was bound with.
+		 */
+		static rowAccessFor(context?: any, kind: 'read' | 'write' = 'read'): RowAccessBinding {
+			const current = contextStorage.getStore();
+			context ??= current;
+			if (kind !== 'read' && kind !== 'write')
+				throw new ClientError("rowAccessFor() takes a kind of 'read' or 'write'");
+			// a principal or a kind in its place would otherwise read as a request with no principal, which nothing scopes
+			if ((context != null && typeof context !== 'object') || context?._identityProvider !== undefined)
+				throw new ClientError('rowAccessFor() takes a request context, such as { user }, as its first argument');
+			const rowAccess = this.rowAccess;
+			const request = requestOf(context);
+			const user = request?.user;
+			// a context without one would allow every row the request it runs in is scoped out of
+			if (rowAccess && user == null && context !== current && isRowScopedUser(requestOf(current)?.user))
+				throw new ClientError('rowAccessFor() was given a context with no principal inside a scoped request');
+			if (!rowAccess || !isRowScopedUser(user)) return (unscopedBindings[kind] ??= rowAccessBinding(kind, true));
+			const cached = rowAccessCacheFor(user, rowAccess);
+			const scope = (cached[kind] ??= bindRowAccess(rowAccess, kind, user));
+			if (scope === true) return (unscopedBindings[kind] ??= rowAccessBinding(kind, true));
+			// a source can be attached after declaration
+			if (scope === false || (kind === 'write' && this.source && !request.source))
+				return (noRowBindings[kind] ??= rowAccessBinding(kind, false));
+			const bindingKey = kind + 'Binding';
+			if (cached[bindingKey]) return cached[bindingKey];
+			const matches = rowPredicateFor(cached, kind, scope, user);
+			return (cached[bindingKey] = rowAccessBinding(kind, cached[kind + 'Prepared'], matches));
 		}
 		/**
 		 * Whether a default serialization of this table's records leaves a relationship out anywhere below it, through
@@ -3735,8 +3803,7 @@ export function makeTable(options): TableResourceClass {
 			const matches = this._rowPredicate(context, 'write');
 			if (!matches) return undefined;
 			return (existing, next) => {
-				if ((existing != null && !matches(existing)) || (next != null && !matches(next)))
-					throw new AccessViolation(context.user);
+				if (!writeAllowed(matches, existing, next)) throw new AccessViolation(context.user);
 			};
 		}
 		static outputSchemas: { [verb: string]: JsonSchemaFragment } | undefined;
@@ -13575,6 +13642,17 @@ export function makeTable(options): TableResourceClass {
 			enumerableRelationDefs.clear();
 			enumerableRelationshipNames = [];
 			rowAccessGeneration++;
+			// a bound claim is coerced to its attribute's type, or its elements'; a refresh that changes none keeps the
+			// bindings. No rule names a relationship, whose type need not resolve until every table is defined.
+			const attributeTypes = this.attributes
+				.map((attribute) =>
+					attribute.relationship ? '' : `${attribute.name}:${attribute.type}:${attribute.elements?.type ?? ''}`
+				)
+				.join();
+			if (attributeTypes !== boundAttributeTypes) {
+				boundAttributeTypes = attributeTypes;
+				attributesEpoch++;
+			}
 			hasSurfacedComputed = false;
 			const resolvedAttributeNames: string[] = [];
 			for (const attribute of attributes) {
@@ -15327,22 +15405,60 @@ export function makeTable(options): TableResourceClass {
 		// a rule names only the table's own scalar attributes, so the compiled filter depends on nothing else in context;
 		// the cache outlives the request, so it must not hold the request's context
 		const bindingContext = { user };
-		const prepared = TableResource._prepareQueryConditions(
-			cloneConditions([scope]),
-			'and',
-			{},
-			bindingContext
-		).conditions;
-		const filter = compileConditions(prepared, 'and', TableResource, bindingContext, undefined);
+		let prepared: any;
+		let filter: (record: any, entry: any) => boolean;
+		try {
+			prepared = TableResource._prepareQueryConditions(cloneConditions([scope]), 'and', {}, bindingContext).conditions;
+			filter = compileConditions(prepared, 'and', TableResource, bindingContext, undefined);
+		} catch (error) {
+			// the coercion error quotes the claim, which is the principal's own data and may be logged; a key no row can
+			// have, such as a BigInt past a double's range, cannot be encoded
+			if (error?.statusCode === 400 || error instanceof RangeError)
+				throw new ClientError("A claim the @rowAccess rules bind cannot be coerced to its attribute's type");
+			throw error;
+		}
+		cached[kind + 'Prepared'] = prepared;
 		return (cached[key] = (record) =>
 			record != null && Boolean(filter(record, { key: record[primaryKey], value: record })));
+	}
+	/** `prepared` is the bound scope as coerced to the attributes' types, so the key follows the rows it matches. */
+	function rowAccessBinding(
+		kind: 'read' | 'write',
+		prepared: any,
+		matches?: (record: any) => boolean
+	): RowAccessBinding {
+		const allows =
+			prepared === true
+				? () => true
+				: prepared === false
+					? () => false
+					: kind === 'read'
+						? matches
+						: (existing: any, next?: any) =>
+								(existing != null || next != null) && writeAllowed(matches, existing, next);
+		let key: string | undefined;
+		return Object.freeze({
+			allows,
+			get key() {
+				return (key ??= createHash('sha256')
+					.update(
+						// a branch shares its base's database name
+						JSON.stringify(
+							[databaseName, isBranch ? ['branch', primaryStore.rootStore?.path] : null, tableName, kind, prepared],
+							typedJSONValue
+						)
+					)
+					.digest('base64url'));
+			},
+		});
 	}
 	function rowAccessCacheFor(user: object, rowAccess: any) {
 		const key = rowAccessPrincipalKey(user);
 		let cached = rowAccessCache.get(key);
 		if (cached) rowAccessCache.delete(key);
 		else if (rowAccessCache.size >= ROW_ACCESS_CACHE_SIZE) rowAccessCache.delete(rowAccessCache.keys().next().value);
-		if (cached?.rowAccess !== rowAccess) cached = { rowAccess };
+		if (cached?.rowAccess !== rowAccess || cached.attributesEpoch !== attributesEpoch)
+			cached = { rowAccess, attributesEpoch };
 		// re-inserted, so the least recently used principal is evicted first
 		rowAccessCache.set(key, cached);
 		return cached;

@@ -38,6 +38,18 @@ export interface CompiledRowAccess {
 /** A bound rule: no restriction, no rows, or a condition in the shape `search()` accepts. */
 export type BoundRowAccess = true | false | Record<string, any>;
 
+/** How a table's `@rowAccess` rules scope one principal, from `Table.rowAccessFor()`. */
+export interface RowAccessBinding {
+	/**
+	 * Read: whether the principal may read `record`. Write: whether it may write a row from `record` to `next`, each
+	 * checked only when given, so `allows(null, row)` checks an insert and `allows(row)` a row as it stands; with
+	 * neither, a scoped principal is allowed nothing.
+	 */
+	readonly allows: (record: any, next?: any) => boolean;
+	/** Names the rows the rules bind the principal to on this table, for this kind: one key, the same rows. */
+	readonly key: string;
+}
+
 const USER_PREFIX = '$user.';
 const CLAIM_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
 /** Synchronous, index-friendly comparators; relationship, full-text and vector conditions are not row rules. */
@@ -200,7 +212,8 @@ export function compileRowAccess(
 		if (rules.length > MAX_READ_RULES)
 			throw new ClientError(`@rowAccess read may list at most ${MAX_READ_RULES} rules`);
 		compiled.read = rules.map((rule) => compileRule(rule, byName));
-		compiled.definition.read = rules as string[];
+		// a copy, so an edit to the caller's array is seen as a change
+		compiled.definition.read = [...rules] as string[];
 	}
 	if (definition.write != null) {
 		compiled.write = compileRule(definition.write, byName);
