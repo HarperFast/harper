@@ -129,6 +129,26 @@ describe('an index build that starts from nothing', function () {
 			await assert.rejects(async () => Reloaded.put({ id: 'new', vec }), { statusCode: 400 });
 		});
 
+		it('keeps such a write when it is still retried after the build has finished', async () => {
+			const Table = await populate('ReloadRefusedLate', COSINE, 5);
+			const conflicts = conflictCommits(Table, 'conflicted', 24);
+			const vec = [1e300, 0, 0, 0];
+			let Reloaded;
+			let retriedSince;
+			try {
+				const write = Table.put({ id: 'conflicted', vec });
+				await waitFor(() => conflicts.count() === 17, 20000, 1);
+				Reloaded = reloadAsDeclaredElsewhere(Table, NATIVE, {});
+				assert.strictEqual(Reloaded.indices.vec.awaitingClear, false);
+				await write;
+				retriedSince = conflicts.count() - 17;
+			} finally {
+				conflicts.restore();
+			}
+			assert.strictEqual(retriedSince, 7);
+			assert.deepStrictEqual((await Reloaded.get('conflicted')).vec, vec);
+		});
+
 		for (const known of [true, false]) {
 			it(`waits for a commit made under another name of the database, ${known ? 'also' : 'only'} loaded here`, async () => {
 				const name = `ReloadAlias${known}`;
@@ -303,6 +323,24 @@ describe('an index build that starts from nothing', function () {
 			await assertFindsEveryRow(Changed);
 			assert.strictEqual(index, Changed.indices.vec.customIndex);
 			assert.deepStrictEqual(await search(Changed, vectorOf(900), 1), ['new']);
+		});
+
+		it('lets no query on the replaced handle send a finished native index back to a rebuild', async () => {
+			const Table = await populate('RetiredHandle', NATIVE);
+			const replaced = Table.indices.vec.customIndex;
+			const Changed = declare('RetiredHandle', { ...NATIVE, nativePlaneLayer0Cap: 128 });
+			await Changed.indexingOperation;
+			await assertFindsEveryRow(Changed);
+			const current = Changed.indices.vec.customIndex;
+			assert.notStrictEqual(current, replaced);
+			const { ownerEpoch } = current.derivedHost.readiness();
+			// a query that starts on it only now finds a file of other dimensions
+			replaced.plane = undefined;
+			const query = () => replaced.search({ target: vectorOf(0), comparator: 'sort' }, {});
+			assert.throws(query, (error) => error.statusCode === 503);
+			const { state, ownerEpoch: epochAfter } = current.derivedHost.readiness();
+			assert.deepStrictEqual([state, epochAfter], ['ready', ownerEpoch]);
+			assert.strictEqual((await search(Changed, vectorOf(0))).length, ROWS);
 		});
 
 		it('rebuilds a native index whose computation changed', async () => {
