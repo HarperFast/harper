@@ -969,7 +969,7 @@ export class HierarchicalNavigableSmallWorld {
 	validateWrite(primaryKey: Id, vector: number[], existingVector?: number[]): void {
 		if (this.filePrimary) this.prepareCommitted(primaryKey, vector, existingVector);
 		else {
-			if (vector != null && typeof vector[Symbol.iterator] !== 'function')
+			if (vector && !Array.isArray(vector) && !ArrayBuffer.isView(vector))
 				throw new ClientError(`Vector for attribute "${String(primaryKey)}" is not an array of numbers`);
 			this.assertFiniteVector(primaryKey, vector);
 		}
@@ -1127,9 +1127,8 @@ export class HierarchicalNavigableSmallWorld {
 	index(primaryKey: Id, vector: number[], existingVector?: number[], options: any = {}) {
 		if (this.filePrimary) {
 			if (options.transaction) return this.prepareCommitted(primaryKey, vector, existingVector);
-			// runIndexing invokes custom indexes without a transaction. The shared runtime owns the
-			// primary-record rebuild and the log replay; populating here would duplicate native
-			// construction and race the owner's generation reset.
+			// The shared runtime owns the primary-record rebuild and the log replay; populating here would
+			// duplicate native construction and race the owner's generation reset.
 			return;
 		}
 		// Reject non-finite components before touching the graph. NaN in particular poisons
