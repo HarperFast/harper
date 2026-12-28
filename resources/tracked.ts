@@ -403,13 +403,20 @@ function trackPlainObject(sourceObject: any, typeDef?: any, writableOwner?: any)
 const constructorAttribute = {
 	constructor: {
 		get() {
-			return getUndeclaredProperty(this, 'constructor');
+			return this.getProperty('constructor');
 		},
 		set(value) {
 			this.set('constructor', value);
 		},
 	},
 };
+const constructorPrototypes = new WeakMap<object, object>();
+function exposeConstructorAttribute(tracked: any) {
+	const base = Object.getPrototypeOf(tracked);
+	let prototype = constructorPrototypes.get(base);
+	if (!prototype) constructorPrototypes.set(base, (prototype = Object.create(base, constructorAttribute)));
+	return Object.setPrototypeOf(tracked, prototype);
+}
 function trackObject(sourceObject: any, typeDef?: any, writableOwner?: any) {
 	switch (sourceObject.constructor) {
 		case Object:
@@ -452,9 +459,9 @@ function trackObject(sourceObject: any, typeDef?: any, writableOwner?: any) {
 			});
 		default:
 			// any other objects (like Date) are left unchanged
-			if (!isPlainObject(sourceObject)) return sourceObject;
-			const tracked = trackPlainObject(sourceObject, typeDef, writableOwner);
-			return Object.setPrototypeOf(tracked, Object.create(Object.getPrototypeOf(tracked), constructorAttribute));
+			if (ArrayBuffer.isView(sourceObject)) return sourceObject;
+			if (!isPlainObject(sourceObject) && Object.getPrototypeOf(sourceObject) !== null) return sourceObject;
+			return exposeConstructorAttribute(trackPlainObject(sourceObject, typeDef, writableOwner));
 	}
 }
 export class GenericTrackedObject<T extends object = any> {

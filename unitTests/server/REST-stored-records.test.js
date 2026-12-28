@@ -236,6 +236,25 @@ describe('REST serves stored records as data', () => {
 		}
 	});
 
+	it('returns an object without a prototype that code reads from the instance', async () => {
+		const meta = Object.assign(Object.create(null), { headers: { 'x-stored': 'yes' }, status: 418 });
+		const Filled = makeTable('Filled');
+		Filled.sourcedFrom({ get: () => ({ meta }) });
+		const send = serve({
+			Filled: class extends Filled {
+				get() {
+					return this.meta;
+				}
+			},
+		});
+		for (const read of ['filled', 'cached']) {
+			const response = await send('GET', '/Filled/one');
+			assert.strictEqual(response.status, 200, read);
+			assert.strictEqual(response.headers.get('x-stored') ?? null, null, read);
+			assert.deepStrictEqual(await jsonOf(response), { ...meta }, read);
+		}
+	});
+
 	it('saves a change to a stored attribute named constructor', async () => {
 		const update = (id, change) =>
 			transaction(async (context) => {
@@ -257,7 +276,9 @@ describe('REST serves stored records as data', () => {
 			meta.delete('constructor');
 			assert.strictEqual(meta.constructor, undefined);
 		});
-		assert.strictEqual((await Records.get('renamed')).meta.kept, 1);
+		const { meta } = await Records.get('renamed');
+		assert.strictEqual(meta.kept, 1);
+		assert.notStrictEqual(meta.constructor, 'set');
 	});
 
 	it('serves a select that resolves asynchronously', async () => {
