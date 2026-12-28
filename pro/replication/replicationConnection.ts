@@ -15452,14 +15452,15 @@ export function replicateOverWS(
 		const sharedBlob: Blob | undefined = stream.blob;
 		// Only the sweep tracks a save it minted, so the first live delivery to join one tracks it too.
 		const adoptingSweptBlob = !sweepDelivery && !!sharedBlob && !!sweepMintedBlobs?.has(sharedBlob);
+		const repairsSharedFile = !!sharedBlob && !!repairTarget && getFileId(sharedBlob) === getFileId(repairTarget);
+		// The copy cursor banks by walk position, so a copied row tracks a fresh save it joins.
+		const copyJoinsFreshSave = copyFrameIndex !== undefined && !!sharedBlob && !inPlaceRepairedBlobs.has(sharedBlob);
 		if (
 			!blockedBySweep &&
 			!adoptingSweptBlob &&
+			!copyJoinsFreshSave &&
 			sharedBlob &&
-			(repairTarget
-				? getFileId(sharedBlob) === getFileId(repairTarget)
-				: // The copy cursor banks by walk position, so a copied row also tracks a fresh save it joins.
-					copyFrameIndex === undefined || inPlaceRepairedBlobs.has(sharedBlob))
+			(!repairTarget || repairsSharedFile)
 		) {
 			if (!sweepDelivery && stream.sweepSettled) holdForSweepRepair(stream, copyFrameIndex);
 			return sharedBlob;
@@ -15483,7 +15484,7 @@ export function replicateOverWS(
 				finished = Promise.reject(
 					new Error(`Blob repair deferred for damaged file ${getFileId(repairTarget)} (stream taken by a sweep)`)
 				);
-			} else if (repairTarget) {
+			} else if (repairTarget && !repairsSharedFile) {
 				const sizesMatch =
 					repairTarget.size === undefined || remoteBlob.size === undefined || repairTarget.size === remoteBlob.size;
 				if (sizesMatch) {

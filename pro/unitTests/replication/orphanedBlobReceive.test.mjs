@@ -296,25 +296,31 @@ describe('blobs a record claims (harper-pro#659)', function () {
 		assert.deepEqual(socket.closes, []);
 	});
 
-	it('gates a copied row that joins a blob save already running on that save', async () => {
-		const announced = [];
-		const encodedRecord = donorRecord((blob) => announced.push(blob));
-		const fileId = getFileId(announced[0]);
-		const outstanding = () => session.blobGapStateForTest().outstandingBlobs;
-		const version = (lastVersion += 10);
-		send('copied-again', version, { encodedRecord, extendedType: HAS_BLOBS });
-		await barrier();
-		assert.equal(outstanding(), 1, 'premise: the first delivery is waiting for its bytes');
+	// A tie is also a repair candidate: the committed row's file is the one still being written.
+	for (const [id, copy, versionStep] of [
+		['copied-newer', 'a newer copy of the row', 1],
+		['copied-tie', 'an exact-version copy of the row', 0],
+	]) {
+		it(`gates ${copy} that joins a blob save already running on that save`, async () => {
+			const announced = [];
+			const encodedRecord = donorRecord((blob) => announced.push(blob));
+			const fileId = getFileId(announced[0]);
+			const outstanding = () => session.blobGapStateForTest().outstandingBlobs;
+			const version = (lastVersion += 10);
+			send(id, version, { encodedRecord, extendedType: HAS_BLOBS });
+			await applied(id);
+			assert.equal(outstanding(), 1, 'premise: the first delivery is waiting for its bytes');
 
-		socket.emit('message', encode([COPY_START, version]));
-		send('copied-again', version + 1, { encodedRecord, extendedType: HAS_BLOBS });
-		await barrier();
-		assert.equal(outstanding(), 2, 'the copied row does not wait for the save it joined');
+			socket.emit('message', encode([COPY_START, version]));
+			send(id, version + versionStep, { encodedRecord, extendedType: HAS_BLOBS });
+			await barrier();
+			assert.equal(outstanding(), 2, 'the copied row does not wait for the save it joined');
 
-		sendBlob(fileId, undefined);
-		await until(() => outstanding() === 0, 'both deliveries to settle');
-		assert.equal(session.blobGapStateForTest().hasBlobGap, false);
-	});
+			sendBlob(fileId, undefined);
+			await until(() => outstanding() === 0, 'both deliveries to settle');
+			assert.equal(session.blobGapStateForTest().hasBlobGap, false);
+		});
+	}
 
 	it('fails the save of a late record for a released copy transfer at once, leaving its blob pending', async () => {
 		let transferId;
