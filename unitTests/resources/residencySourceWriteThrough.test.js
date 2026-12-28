@@ -11,6 +11,7 @@ const { createBlob } = require('#src/resources/blob');
 const { setMainIsWorker } = require('#src/server/threads/manageThreads');
 const { server } = require('#src/server/Server');
 const env = require('#src/utility/environment/environmentManager');
+const { CONFIG_PARAMS } = require('#src/utility/hdbTerms');
 const { setResidencyPlacementGuard, setResidencyBaselineGuard } = require('#src/resources/residencyMaps');
 
 const isLMDB = process.env.HARPER_STORAGE_ENGINE === 'lmdb';
@@ -34,7 +35,7 @@ describe('Residency-backed partial writes in put-only source fallback (harper#57
 	function makeTable(extra = {}) {
 		const name = `ResidencyWriteThrough_${++tableSeq}`;
 		return table({
-			database: 'residency_wt_test',
+			database: extra.database ?? 'residency_wt_test',
 			table: name,
 			attributes: [
 				{ name: 'id', isPrimaryKey: true },
@@ -42,6 +43,7 @@ describe('Residency-backed partial writes in put-only source fallback (harper#57
 				{ name: 'price' },
 				{ name: 'sku' },
 				{ name: 'count' },
+				{ name: 'payload', type: 'Bytes' },
 				{ name: 'banner', type: 'Blob' },
 				{ name: 'createdAt', assignCreatedTime: true },
 				...(extra.extraAttributes ?? []),
@@ -67,6 +69,7 @@ describe('Residency-backed partial writes in put-only source fallback (harper#57
 			returnSameRef: false,
 			asResponse: false,
 			responseStatus: 200,
+			responseContentType: 'application/json',
 			errorOnGet: null,
 			errorOnPut: null,
 		};
@@ -91,13 +94,13 @@ describe('Residency-backed partial writes in put-only source fallback (harper#57
 					if (origin.responseStatus !== 200) {
 						return new Response('body-secret-text', {
 							status: origin.responseStatus,
-							headers: { 'Content-Type': 'application/json' },
+							headers: { 'Content-Type': origin.responseContentType },
 						});
 					}
 					if (!rec) return new Response('not found', { status: 404 });
 					return new Response(JSON.stringify(rec), {
 						status: 200,
-						headers: { 'Content-Type': 'application/json' },
+						headers: { 'Content-Type': origin.responseContentType },
 					});
 				}
 				if (!rec) return undefined;
@@ -190,14 +193,11 @@ describe('Residency-backed partial writes in put-only source fallback (harper#57
 		Table.setResidency(() => [SELF, 'other-peer']);
 		attachSource(Table, origin);
 
-		// Seed a local entry with a residencyId
 		await Table.put('c', { id: 'c', title: 'v1', price: 5, sku: 'sku-v1' });
 		assert.ok(Table.primaryStore.getEntry('c')?.residencyId > 0);
 		assert.strictEqual(origin.gets, 0);
 
-		// Clear table-level residency hook; only the stored entry still has residencyId
 		Table.setResidency(undefined);
-		// Source advances behind local cache
 		origin.records.set('c', { id: 'c', title: 'v1', price: 99, sku: 'sku-v2' });
 
 		await Table.patch('c', { title: 'v2' });
@@ -205,6 +205,33 @@ describe('Residency-backed partial writes in put-only source fallback (harper#57
 		assert.strictEqual(origin.records.get('c').title, 'v2');
 		assert.strictEqual(origin.records.get('c').price, 99);
 		assert.strictEqual(origin.records.get('c').sku, 'sku-v2');
+	});
+
+	it('reads source fresh for warm patches on a database configured with replicateTo', async () => {
+		const priorDbRepl = env.get(CONFIG_PARAMS.REPLICATION_DATABASES);
+		const dbName = `residency_wt_repl_${++tableSeq}`;
+		env.setProperty(CONFIG_PARAMS.REPLICATION_DATABASES, [
+			...(Array.isArray(priorDbRepl) ? priorDbRepl : []),
+			{ name: dbName, replicateTo: 1 },
+		]);
+		try {
+			const Table = makeTable({ database: dbName });
+			const origin = makeOrigin({
+				r: { id: 'r', title: 'init', price: 1, sku: 'keep' },
+			});
+			attachSource(Table, origin);
+
+			await Table.put('r', { id: 'r', title: 'init', price: 1, sku: 'keep' });
+			assert.strictEqual(origin.gets, 0);
+			await Table.patch('r', { title: 'warm-1' });
+			await Table.patch('r', { price: 2 });
+			assert.strictEqual(origin.gets, 2);
+			assert.strictEqual(origin.records.get('r').title, 'warm-1');
+			assert.strictEqual(origin.records.get('r').price, 2);
+			assert.strictEqual(origin.records.get('r').sku, 'keep');
+		} finally {
+			env.setProperty(CONFIG_PARAMS.REPLICATION_DATABASES, priorDbRepl);
+		}
 	});
 
 	it('reads source fresh over expired local state for both table residency and entry-only residencyId', async () => {
@@ -220,7 +247,6 @@ describe('Residency-backed partial writes in put-only source fallback (harper#57
 			assert.ok(Table.primaryStore.getEntry('exp')?.residencyId > 0);
 			if (mode === 'entry-residency') Table.setResidency(undefined);
 
-			// Wait for the 50ms TTL to expire while the row remains on disk
 			await new Promise((resolve) => setTimeout(resolve, 90));
 			const localEntry = Table.primaryStore.getEntry('exp');
 			assert.ok(localEntry, `expired entry should still exist for ${mode}`);
@@ -277,7 +303,7 @@ describe('Residency-backed partial writes in put-only source fallback (harper#57
 		assert.strictEqual(Table.primaryStore.getEntry('r1').value.title, 'orig');
 	});
 
-	it('neutralizes a caught 504 refusal inside transaction() so a conflict retry cannot commit it locally', async () => {
+	it('neutralizes a caught 504 refusal inside the same transaction so a conflict retry cannot commit it locally', async () => {
 		const Table = makeTable();
 		const origin = makeOrigin({
 			a: { id: 'a', title: 'orig-a', price: 1, sku: 'sa' },
@@ -290,25 +316,45 @@ describe('Residency-backed partial writes in put-only source fallback (harper#57
 		await Table.put('b', { id: 'b', title: 'orig-b', price: 2, sku: 'sb' });
 		const putsBefore = origin.puts;
 
-		await transaction({}, async () => {
+		// Reuse one context so the refused write stays in the outer transaction.
+		const ctx = {};
+		if (isLMDB) {
 			await assert.rejects(
-				async () => Table.patch('a', { title: 'must-not-land' }, { onlyIfCached: true }),
+				() =>
+					transaction(ctx, async () => {
+						ctx.onlyIfCached = true;
+						await Table.patch('a', { title: 'must-not-land' }, ctx);
+						ctx.onlyIfCached = false;
+						await Table.put('b', { id: 'b', title: 'updated-b', price: 2, sku: 'sb' }, ctx);
+					}),
 				(err) => err.statusCode === 504
 			);
-			const bRec = await Table.get('b');
-			assert.strictEqual(bRec.title, 'orig-b');
-			// Competing write on 'b' forces a conflict retry when this transaction commits on RocksDB
-			await transaction({}, async () => {
-				await Table.put('b', { id: 'b', title: 'raced-b', price: 2, sku: 'sb' });
+			assert.strictEqual(origin.gets, 0);
+			assert.strictEqual(origin.puts, putsBefore);
+			assert.strictEqual(origin.records.get('a').title, 'orig-a');
+			assert.strictEqual(Table.primaryStore.getEntry('a').value.title, 'orig-a');
+		} else {
+			await transaction(ctx, async () => {
+				ctx.onlyIfCached = true;
+				await assert.rejects(
+					async () => Table.patch('a', { title: 'must-not-land' }, ctx),
+					(err) => err.statusCode === 504
+				);
+				ctx.onlyIfCached = false;
+				const bRec = await Table.get('b', ctx);
+				assert.strictEqual(bRec.title, 'orig-b');
+				await transaction({}, async () => {
+					await Table.put('b', { id: 'b', title: 'raced-b', price: 2, sku: 'sb' });
+				});
+				await Table.put('b', { id: 'b', title: 'updated-b', price: 2, sku: 'sb' }, ctx);
 			});
-			await Table.put('b', { id: 'b', title: 'updated-b', price: 2, sku: 'sb' });
-		});
 
-		assert.strictEqual(origin.gets, 0);
-		assert.strictEqual(origin.puts, putsBefore + 2);
-		assert.strictEqual(origin.records.get('a').title, 'orig-a');
-		assert.strictEqual(Table.primaryStore.getEntry('a').value.title, 'orig-a');
-		assert.strictEqual(origin.records.get('b').title, 'updated-b');
+			assert.strictEqual(origin.gets, 0);
+			assert.strictEqual(origin.puts, putsBefore + 2);
+			assert.strictEqual(origin.records.get('a').title, 'orig-a');
+			assert.strictEqual(Table.primaryStore.getEntry('a').value.title, 'orig-a');
+			assert.strictEqual(origin.records.get('b').title, 'updated-b');
+		}
 	});
 
 	it('preserves native source.patch and ordinary PUT without extra source.get calls or onlyIfCached refusal', async () => {
@@ -319,7 +365,6 @@ describe('Residency-backed partial writes in put-only source fallback (harper#57
 		Table.setResidencyById(() => undefined);
 		attachSource(Table, origin, { withPatch: true });
 
-		// Cold native source.patch makes 0 source.get calls
 		await Table.patch('p1', { title: 'native-cold' });
 		assert.strictEqual(origin.gets, 0);
 		assert.strictEqual(origin.patches, 1);
@@ -327,7 +372,6 @@ describe('Residency-backed partial writes in put-only source fallback (harper#57
 		assert.strictEqual(origin.records.get('p1').title, 'native-cold');
 		assert.strictEqual(origin.records.get('p1').sku, 's');
 
-		// Warm native source.patch succeeds with onlyIfCached and makes 0 source.get calls
 		await Table.patch('p1', { title: 'native-patched' }, { onlyIfCached: true });
 		assert.strictEqual(origin.gets, 0);
 		assert.strictEqual(origin.patches, 2);
@@ -335,14 +379,13 @@ describe('Residency-backed partial writes in put-only source fallback (harper#57
 		assert.strictEqual(origin.records.get('p1').title, 'native-patched');
 		assert.strictEqual(origin.records.get('p1').sku, 's');
 
-		// Ordinary PUT makes 0 source.get calls and succeeds with onlyIfCached
 		await Table.put('p1', { id: 'p1', title: 'full-put', price: 9, sku: 's2' }, { onlyIfCached: true });
 		assert.strictEqual(origin.gets, 0);
 		assert.strictEqual(origin.puts, 1);
 		assert.strictEqual(origin.records.get('p1').title, 'full-put');
 	});
 
-	it('snapshots caller patch before awaiting source read so caller mutation cannot leak', async () => {
+	it('snapshots caller patch fields and binary Buffers before awaiting source read', async () => {
 		const Table = makeTable();
 		const origin = makeOrigin({
 			snap: { id: 'snap', title: 'orig', price: 1, sku: 's' },
@@ -351,15 +394,17 @@ describe('Residency-backed partial writes in put-only source fallback (harper#57
 		attachSource(Table, origin);
 
 		const releaseGet = gate(origin.getGates);
-		const callerPatch = { title: 'one' };
+		const buf = Buffer.from('original-bytes');
+		const callerPatch = { title: 'one', payload: buf };
 		const patching = Table.patch('snap', callerPatch);
-		// Mutate caller's object while source.get is in flight
 		await new Promise((resolve) => setImmediate(resolve));
 		callerPatch.title = 'mutated-after-stage';
+		buf.fill(0x58);
 		releaseGet();
 		await patching;
 
 		assert.strictEqual(origin.records.get('snap').title, 'one');
+		assert.deepStrictEqual(Buffer.from(origin.records.get('snap').payload), Buffer.from('original-bytes'));
 		assert.strictEqual(origin.records.get('snap').sku, 's');
 	});
 
@@ -382,16 +427,13 @@ describe('Residency-backed partial writes in put-only source fallback (harper#57
 		attachSource(Table, origin);
 
 		await Table.patch('shadow', { title: 'updated' });
-		// Source-owned object was not mutated in place
 		assert.strictEqual(originalSourceObj.title, 'orig');
 		assert.strictEqual(Object.isFrozen(originalSourceObj), false);
-		// Source record preserved computed-shadowed field and original createdAt
 		assert.strictEqual(origin.records.get('shadow').title, 'updated');
 		assert.strictEqual(origin.records.get('shadow').displayName, 'origin-kept');
 		assert.strictEqual(origin.records.get('shadow').createdAt, 1700000000000);
 		assert.strictEqual(origin.records.get('shadow').sku, 's');
 
-		// CRDT add on a record absent at the source (404 error)
 		const notFound = Object.assign(new Error('missing'), { statusCode: 404 });
 		origin.errorOnGet = notFound;
 		await transaction({}, async () => {
@@ -403,12 +445,13 @@ describe('Residency-backed partial writes in put-only source fallback (harper#57
 		assert.strictEqual(origin.records.get('missing-crdt').count, 7);
 	});
 
-	it('handles Response sources, unavailable source, and non-storing failure without caching or writing to source', async () => {
+	it('handles Response sources (including charset parameters), unavailable source, and non-storing failure', async () => {
 		const Table = makeTable();
 		const origin = makeOrigin({
 			resp: { id: 'resp', title: 'from-resp', price: 3, sku: 'resp-sku' },
 		});
 		origin.asResponse = true;
+		origin.responseContentType = 'application/json; charset=utf-8';
 		Table.setResidencyById(() => undefined);
 		attachSource(Table, origin);
 
@@ -416,7 +459,6 @@ describe('Residency-backed partial writes in put-only source fallback (harper#57
 		assert.strictEqual(origin.records.get('resp').title, 'patched-resp');
 		assert.strictEqual(origin.records.get('resp').sku, 'resp-sku');
 
-		// Non-200 Response fails with 502 and never leaks body text or calls source.put
 		const putsBefore = origin.puts;
 		origin.responseStatus = 206;
 		await assert.rejects(
@@ -426,7 +468,6 @@ describe('Residency-backed partial writes in put-only source fallback (harper#57
 		assert.strictEqual(origin.puts, putsBefore);
 		origin.responseStatus = 200;
 
-		// source.available() === false fails with 503 before source.put
 		origin.available = false;
 		await assert.rejects(
 			() => Table.patch('resp', { title: 'unavail' }),
@@ -435,7 +476,6 @@ describe('Residency-backed partial writes in put-only source fallback (harper#57
 		assert.strictEqual(origin.puts, putsBefore);
 		origin.available = true;
 
-		// Non-storing: if source.put fails on a cold key, local cache remains empty
 		origin.asResponse = false;
 		origin.records.set('cold-fail', { id: 'cold-fail', title: 't', price: 1, sku: 's' });
 		origin.errorOnPut = Object.assign(new Error('origin down'), { statusCode: 503 });
@@ -444,7 +484,7 @@ describe('Residency-backed partial writes in put-only source fallback (harper#57
 		assert.strictEqual(Table.primaryStore.getEntry('cold-fail'), undefined);
 	});
 
-	it('serializes concurrent PATCH, PUT, and DELETE on residency keys and bounds lock waits', async () => {
+	it('serializes concurrent PATCH, PUT, and DELETE on residency keys and releases hung holders after tenure', async () => {
 		const Table = makeTable();
 		const origin = makeOrigin({
 			k: { id: 'k', title: 't', price: 1, sku: 's' },
@@ -452,7 +492,6 @@ describe('Residency-backed partial writes in put-only source fallback (harper#57
 		Table.setResidencyById(() => undefined);
 		attachSource(Table, origin);
 
-		// Concurrent PATCH + PATCH preserve both fields
 		const releaseFirstGet = gate(origin.getGates);
 		const p1 = Table.patch('k', { title: 'one' });
 		const p2 = Table.patch('k', { price: 2 });
@@ -462,34 +501,91 @@ describe('Residency-backed partial writes in put-only source fallback (harper#57
 		assert.strictEqual(origin.records.get('k').price, 2);
 		assert.strictEqual(origin.records.get('k').sku, 's');
 
-		// Concurrent DELETE during PATCH's read does not run between PATCH's get and put
-		const releasePatchPut = gate(origin.putGates);
+		const releasePatchForPut = gate(origin.putGates);
+		const patchBeforePut = Table.patch('k', { title: 'stale-patch' });
+		await new Promise((resolve) => setTimeout(resolve, 20));
+		const putsWhileHeld = origin.puts;
+		const putRun = Table.put('k', { id: 'k', title: 'full-replace', price: 99, sku: 'new-sku' });
+		await new Promise((resolve) => setTimeout(resolve, 20));
+		assert.strictEqual(origin.puts, putsWhileHeld, 'PUT must wait for in-flight PATCH lock');
+		releasePatchForPut();
+		await Promise.all([patchBeforePut, putRun]);
+		assert.strictEqual(origin.records.get('k').title, 'full-replace');
+		assert.strictEqual(origin.records.get('k').sku, 'new-sku');
+
+		const releasePatchForDelete = gate(origin.putGates);
 		const patchRun = Table.patch('k', { title: 'before-delete' });
 		await new Promise((resolve) => setTimeout(resolve, 20));
 		const deleteRun = Table.delete('k');
 		await new Promise((resolve) => setTimeout(resolve, 20));
 		assert.strictEqual(origin.deletes, 0, 'DELETE must wait for in-flight PATCH lock');
-		releasePatchPut();
+		releasePatchForDelete();
 		await Promise.all([patchRun, deleteRun]);
 		assert.strictEqual(origin.deletes, 1);
-		assert.strictEqual(origin.records.get('k'), undefined, 'PATCH must not resurrect record deleted after it');
+		assert.strictEqual(origin.records.get('k'), undefined);
 
-		// Bounded lock wait times out with 503 before touching source
 		setSourceFillLockTimeoutForTesting(80);
-		origin.records.set('busy', { id: 'busy', title: 't', price: 1, sku: 's' });
-		const releaseBusyGet = gate(origin.getGates);
-		const holder = Table.patch('busy', { title: 'holder' });
-		await new Promise((resolve) => setTimeout(resolve, 15));
-		const getsBeforeWaiter = origin.gets;
-		const putsBeforeWaiter = origin.puts;
+		origin.records.set('hung-get', { id: 'hung-get', title: 't', price: 1, sku: 's' });
+		const releaseHungGet = gate(origin.getGates);
+		const hungGetPatch = Table.patch('hung-get', { title: 'lapsed' });
+		await new Promise((resolve) => setTimeout(resolve, 120));
+		await Table.patch('hung-get', { price: 50 });
+		assert.strictEqual(origin.records.get('hung-get').price, 50);
+		releaseHungGet();
 		await assert.rejects(
-			() => Table.patch('busy', { price: 99 }),
+			() => hungGetPatch,
 			(err) => err.statusCode === 503
 		);
-		assert.strictEqual(origin.gets, getsBeforeWaiter);
-		assert.strictEqual(origin.puts, putsBeforeWaiter);
-		releaseBusyGet();
-		await holder;
+		assert.strictEqual(origin.records.get('hung-get').title, 't');
+
+		origin.records.set('hung-put', { id: 'hung-put', title: 't', price: 1, sku: 's' });
+		const releaseHungPut = gate(origin.putGates);
+		const hungPutPatch = Table.patch('hung-put', { title: 'slow-put' });
+		await new Promise((resolve) => setTimeout(resolve, 120));
+		await Table.patch('hung-put', { price: 60 });
+		assert.strictEqual(origin.records.get('hung-put').price, 60);
+		releaseHungPut();
+		await hungPutPatch;
+	});
+
+	it('isolates the source read in its own aborted transaction for table-backed plain-object sources', async () => {
+		const Origin = makeTable();
+		const Side = makeTable();
+		const Cache = makeTable();
+		await Origin.put('t1', { id: 't1', title: 'v1', price: 1, sku: 's1' });
+		Cache.setResidencyById(() => undefined);
+		Cache.sourcedFrom({
+			get: async (id) => {
+				await Side.put('side-effect', { id: 'side-effect', title: 'must-abort' });
+				const rec = await Origin.get(id);
+				return rec && { ...rec };
+			},
+			put: async (id, record) => {
+				await transaction({}, async () => {
+					await Origin.put(id, record);
+				});
+			},
+		});
+
+		// Pin an outer snapshot on B before A commits; B's source read must see A's commit.
+		const ctxB = {};
+		let releaseA;
+		const aReady = new Promise((resolve) => (releaseA = resolve));
+		const patchB = transaction(ctxB, async () => {
+			await Origin.get('t1', ctxB);
+			await aReady;
+			await Cache.patch('t1', { price: 2 }, ctxB);
+		});
+		await new Promise((resolve) => setTimeout(resolve, 15));
+		await Cache.patch('t1', { title: 'from-a' });
+		releaseA();
+		await patchB;
+
+		const finalOrigin = await Origin.get('t1');
+		assert.strictEqual(finalOrigin.title, 'from-a');
+		assert.strictEqual(finalOrigin.price, 2);
+		assert.strictEqual(finalOrigin.sku, 's1');
+		assert.strictEqual(Side.primaryStore.getEntry('side-effect'), undefined);
 	});
 
 	it('orders same-transaction PUT then PATCH and PATCH then PATCH sequentially', async () => {
@@ -541,13 +637,22 @@ describe('Residency-backed partial writes in put-only source fallback (harper#57
 		}
 	});
 
-	it('allows a source put to read and patch its own record after an await without deadlocking', async () => {
+	it('allows a source put to read and patch its own record after an await and re-locks work after release', async () => {
 		const Table = makeTable();
 		const records = new Map([['reent', { id: 'reent', title: 't', price: 1, sku: 's' }]]);
 		let reentered = false;
+		let deferredWrite;
+		let releaseCompetingGet;
+		let holdNextGet = false;
 		Table.setResidencyById(() => undefined);
 		Table.sourcedFrom({
-			get: async (id) => ({ ...records.get(id) }),
+			get: async (id) => {
+				if (holdNextGet) {
+					holdNextGet = false;
+					await new Promise((resolve) => (releaseCompetingGet = resolve));
+				}
+				return { ...records.get(id) };
+			},
 			put: async (id, record) => {
 				records.set(id, { ...record });
 				await new Promise((resolve) => setImmediate(resolve));
@@ -556,6 +661,8 @@ describe('Residency-backed partial writes in put-only source fallback (harper#57
 					const readBack = await Table.get(id);
 					assert.ok(readBack);
 					await Table.patch(id, { price: 77 });
+					// Work started inside source.put that runs after the outer lock releases must re-acquire exclusion.
+					deferredWrite = new Promise((resolve) => setTimeout(resolve, 25)).then(() => Table.patch(id, { count: 9 }));
 				}
 			},
 		});
@@ -563,12 +670,21 @@ describe('Residency-backed partial writes in put-only source fallback (harper#57
 		const started = performance.now();
 		await Table.patch('reent', { title: 'outer' });
 		assert.ok(performance.now() - started < 2000, 're-entrant source put deadlocked');
+
+		holdNextGet = true;
+		const competing = Table.patch('reent', { sku: 'updated-sku' });
+		await new Promise((resolve) => setTimeout(resolve, 40));
+		releaseCompetingGet();
+		await Promise.all([competing, deferredWrite]);
+
 		assert.strictEqual(records.get('reent').title, 'outer');
 		assert.strictEqual(records.get('reent').price, 77);
-		assert.strictEqual(records.get('reent').sku, 's');
+		assert.strictEqual(records.get('reent').sku, 'updated-sku');
+		assert.strictEqual(records.get('reent').count, 9);
 	});
 
 	(isLMDB ? describe.skip : describe)('Sharded routing (@sharded)', function () {
+		let shardingSetupDone = false;
 		let oldShards, oldConfiguredShards, oldShard, Sharded;
 		let localKey, remoteKey;
 
@@ -576,6 +692,7 @@ describe('Residency-backed partial writes in put-only source fallback (harper#57
 			oldShards = server.shards;
 			oldConfiguredShards = env.get('replication_shards');
 			oldShard = env.get('replication_shard');
+			shardingSetupDone = true;
 			env.setProperty('replication_shards', [0, 1]);
 			env.setProperty('replication_shard', 0);
 			server.shards = new Map([
@@ -599,6 +716,7 @@ describe('Residency-backed partial writes in put-only source fallback (harper#57
 		});
 
 		after(() => {
+			if (!shardingSetupDone) return;
 			server.shards = oldShards;
 			env.setProperty('replication_shards', oldConfiguredShards);
 			env.setProperty('replication_shard', oldShard);
@@ -611,7 +729,6 @@ describe('Residency-backed partial writes in put-only source fallback (harper#57
 			});
 			attachSource(Sharded, origin);
 
-			// Local owner: two sequential cold partial updates
 			await Sharded.patch(localKey, { title: 'local-1' });
 			await Sharded.patch(localKey, { price: 11 });
 			assert.strictEqual(origin.gets, 2);
@@ -623,7 +740,6 @@ describe('Residency-backed partial writes in put-only source fallback (harper#57
 				sku: 'local-sku',
 			});
 
-			// Remote non-owner (no blocking guard): preserves untouched fields and keeps non-owner unstored
 			await Sharded.patch(remoteKey, { title: 'remote-1' });
 			await Sharded.patch(remoteKey, { price: 22 });
 			assert.strictEqual(origin.gets, 4);
@@ -636,7 +752,6 @@ describe('Residency-backed partial writes in put-only source fallback (harper#57
 			});
 			assert.strictEqual(Sharded.primaryStore.getEntry(remoteKey), undefined);
 
-			// Remote non-owner with refusing placement guard: fails before any source.get or source.put
 			const getsBefore = origin.gets;
 			const putsBefore = origin.puts;
 			setResidencyPlacementGuard((_db, owners) => {
@@ -652,14 +767,12 @@ describe('Residency-backed partial writes in put-only source fallback (harper#57
 			assert.strictEqual(origin.puts, putsBefore);
 			setResidencyPlacementGuard(undefined);
 
-			// Local owner under baseline hold: fails with DatabaseShardingHeldError before any source.get or source.put
 			setResidencyBaselineGuard(() => 'waiting for shard baseline');
 			await assert.rejects(async () => Sharded.patch(localKey, { title: 'held' }), /waiting for shard baseline/);
 			assert.strictEqual(origin.gets, getsBefore);
 			assert.strictEqual(origin.puts, putsBefore);
 			setResidencyBaselineGuard(undefined);
 
-			// Cache-only refusal on @sharded table before any source call
 			await assert.rejects(
 				async () => Sharded.patch(localKey, { title: 'cached-only' }, { onlyIfCached: true }),
 				(err) => err.statusCode === 504

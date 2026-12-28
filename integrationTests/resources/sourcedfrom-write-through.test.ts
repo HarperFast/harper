@@ -529,7 +529,7 @@ suite('sourcedFrom cache WRITE semantics', { skip: skipSuite }, (ctx: ContextWit
 		recordHits.get.delete(id);
 		recordHits.put.delete(id);
 
-		// Avoid duplicating Content-Type (client.headers already carries 'Content-Type': 'application/json').
+		// client.headers already carries 'Content-Type': 'application/json'; lowercase would duplicate it in fetch()
 		const jsonRest = async (method: string, path: string, body?: unknown, extra?: Record<string, string>) => {
 			const res = await fetch(restURL + path, {
 				method,
@@ -555,7 +555,6 @@ suite('sourcedFrom cache WRITE semantics', { skip: skipSuite }, (ctx: ContextWit
 		strictEqual(recordStore.get(id)?.price, 2);
 		strictEqual(recordStore.get(id)?.sku, 'keep-sku');
 
-		// Cache-Control: only-if-cached refuses PATCH with 504 before contacting the origin
 		const r3 = await jsonRest(
 			'PATCH',
 			`/CacheResidencyPutOnly/${id}`,
@@ -569,7 +568,6 @@ suite('sourcedFrom cache WRITE semantics', { skip: skipSuite }, (ctx: ContextWit
 		strictEqual(recordHits.put.get(id), 2);
 		strictEqual(recordStore.get(id)?.title, 'one');
 
-		// Ordinary PUT bypasses the extra origin GET even with Cache-Control: only-if-cached
 		const r4 = await jsonRest(
 			'PUT',
 			`/CacheResidencyPutOnly/${id}`,
