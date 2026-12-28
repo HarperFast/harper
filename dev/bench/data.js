@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798455239583,
+  "lastUpdate": 1798456751394,
   "repoUrl": "https://github.com/HarperFast/harper",
   "entries": {
     "YCSB Throughput (single-node)": [
@@ -46580,6 +46580,58 @@ window.BENCHMARK_DATA = {
           {
             "name": "workload E — Short ranges (95% scan / 5% insert)",
             "value": 3816.78,
+            "unit": "ops/sec"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "harperfastbot[bot]",
+            "username": "harperfastbot[bot]",
+            "email": "260521749+harperfastbot[bot]@users.noreply.github.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "09edcb37d43dfd72c4255cf082a37bb6dd9db1ec",
+          "message": "chore(deps): Update rocksdb-js to 2.18.0 (#5643)\n\nCo-authored-by: cb1kenobi <97262+cb1kenobi@users.noreply.github.com>",
+          "timestamp": "2026-12-28T10:37:55Z",
+          "url": "https://github.com/HarperFast/harper/commit/09edcb37d43dfd72c4255cf082a37bb6dd9db1ec"
+        },
+        "date": 1798456744234,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "load — bulk insert",
+            "value": 4980.71,
+            "unit": "records/sec"
+          },
+          {
+            "name": "workload C — Read only (100% read)",
+            "value": 19942.46,
+            "unit": "ops/sec"
+          },
+          {
+            "name": "workload B — Read mostly (95% read / 5% update)",
+            "value": 16887.49,
+            "unit": "ops/sec"
+          },
+          {
+            "name": "workload A — Update heavy (50% read / 50% update)",
+            "value": 5683.93,
+            "unit": "ops/sec"
+          },
+          {
+            "name": "workload F — Read-modify-write (50% read / 50% read-modify-write)",
+            "value": 4178.71,
+            "unit": "ops/sec"
+          },
+          {
+            "name": "workload E — Short ranges (95% scan / 5% insert)",
+            "value": 4097.54,
             "unit": "ops/sec"
           }
         ]
