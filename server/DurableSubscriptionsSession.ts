@@ -72,6 +72,8 @@ function getDurableSession() {
 				},
 				{ name: 'awaitingRelease', type: 'array' },
 				{ name: 'awaitingCompletion', type: 'array' },
+				// [messageId, database, table, rowScope] of a PUBREL owed for a delivery a table scoped
+				{ name: 'owedScopes', type: 'array' },
 				{ name: 'incarnation', type: 'string' },
 			],
 		});
@@ -345,8 +347,15 @@ export async function getSession({
 	if (properties?.sessionExpiryInterval > 0) nonDurable = false;
 	if (sessionId && !nonDurable) {
 		let sessionResource = await getDurableSession().get(sessionId, { returnNonexistent: true });
-		if (sessionResource && !sessionRecordResumable(sessionResource)) {
-			warn(`Resetting MQTT session ${sessionId}: a subscription's position can no longer resume here`);
+		const refusal = !sessionResource
+			? undefined
+			: !sessionRecordResumable(sessionResource)
+				? "a subscription's position can no longer resume here"
+				: owesRescopedRelease(savedReleaseScopes(sessionResource), user)
+					? 'a QoS 2 exchange it holds is for rows its @rowAccess rules no longer bind it to'
+					: undefined;
+		if (refusal) {
+			warn(`Resetting MQTT session ${sessionId}: ${refusal}`);
 			try {
 				await getDurableSession().delete(sessionId);
 			} catch (error) {
@@ -644,6 +653,7 @@ type Acknowledgement = {
 	topic?: string;
 	timestamp?: number;
 	acknowledge?: () => any;
+	owedScope?: OwedScope;
 };
 type InboundExchange = {
 	reply: Promise<any>;
@@ -786,6 +796,7 @@ class SubscriptionsSession {
 			reportProgress: subscriptionRequest.reportProgress,
 			resume: subscriptionRequest.resume,
 			filterKey: subscriptionRequest.filterKey,
+			rowScope: subscriptionRequest.rowScope,
 			includeSuperseded: this instanceof DurableSubscriptionsSession && subscriptionRequest.qos > 0 ? true : undefined,
 			checkPermission: this.user?.role?.permission ?? {},
 		});
@@ -1481,6 +1492,13 @@ type DurableEntry = {
 	 * as `databaseGeneration` until this node certifies a position of its own, so a reconnect still knows it is foreign.
 	 */
 	foreignGeneration?: string;
+	/**
+	 * The digest of the `@rowAccess` read scope the position was taken under (null: none), which a resume from the
+	 * scalar must match: undefined in a record saved before it was kept, which resumes unchecked.
+	 */
+	rowScope?: string | null;
+	/** The database and table that bound `rowScope`, for a principal `@rowAccess` can scope. */
+	rowScopeTable?: [string, string];
 };
 function deliveryId(id: unknown) {
 	if (Array.isArray(id)) return keyArrayToString(id);
@@ -1491,6 +1509,7 @@ const slotOf = (key: number, ordinal: number) => key + '/' + ordinal;
 type TopicState = {
 	entry: DurableEntry;
 	subscription?: any;
+	releaseScope?: OwedScope;
 	/** False while a resumed replay awaits its verdict; nothing is checkpointed past the resumed position until then. */
 	verified: boolean;
 	deliveredKey?: number;
@@ -1539,8 +1558,14 @@ const NOTHING_UNACKED: TopicState['unacked'] = new SharedEmptyMap();
 /** The `reservedIds` of every session that has reserved none, so most keep no Set of their own. */
 const NO_RESERVED_IDS: Set<number> = new SharedEmptySet<number>();
 
-/** Only pruned history resets a session: a position from another generation resumes unchecked instead. */
-const RESETTING_REFUSALS = new Set(['RESUME_HISTORY_UNAVAILABLE']);
+/**
+ * Only pruned history, or changed `@rowAccess` rules a position was taken under, resets a session: a position from
+ * another generation resumes unchecked instead.
+ */
+const RESETTING_REFUSALS = new Set(['RESUME_HISTORY_UNAVAILABLE', 'ROW_ACCESS_RULES_CHANGED']);
+function fallsBackToScalar(error: any): boolean {
+	return (error?.statusCode === 409 || error?.statusCode === 400) && !RESETTING_REFUSALS.has(error.code);
+}
 
 function logKeysPerEntry(topic: string): boolean {
 	const auditStore = resources.getMatch(topic.split('?')[0], 'mqtt')?.Resource?.auditStore;
@@ -1679,6 +1704,40 @@ function commitSaveGroup(group: GroupedSave[]): Promise<unknown> {
 }
 
 /**
+ * A released QoS 2 message is the client's to act on, and the reset a resume under other rules makes cannot recall it,
+ * so a session owing one for rows its table no longer binds the principal to is not resumed.
+ */
+function owesRescopedRelease(owedScopes: Iterable<OwedScope> | undefined, user: any): boolean {
+	if (!owedScopes) return false;
+	const context = { user };
+	for (const [databaseName, tableName, rowScope] of owedScopes) {
+		try {
+			const Table = getDatabases()[databaseName]?.[tableName];
+			if ((Table?._rowScopeKey?.(context) ?? null) !== rowScope) return true;
+		} catch {
+			return true;
+		}
+	}
+	return false;
+}
+/** The database, table and `@rowAccess` row scope a delivery was bound to. */
+type OwedScope = [string, string, string | null];
+/** An owed PUBREL's packet id and its delivery's `OwedScope`, as a session record saves it. */
+type OwedRelease = [number, string, string, string | null];
+/** What each release a saved session owes was bound to, and each one a PUBREC of a QoS 2 delivery in flight would owe. */
+function* savedReleaseScopes(record: any): Iterable<OwedScope> {
+	if (record.owedScopes) {
+		const owed = new Set(record.awaitingCompletion || []);
+		for (const [messageId, databaseName, tableName, rowScope] of record.owedScopes)
+			if (owed.has(messageId)) yield [databaseName, tableName, rowScope];
+	}
+	for (const entry of record.subscriptions || []) if (entry.inFlight && entry.rowScopeTable) yield topicScope(entry);
+}
+/** A topic's own binding, for a delivery a PUBREC acknowledges with no subscription attached. */
+function topicScope(entry: DurableEntry | undefined): OwedScope | undefined {
+	return entry?.rowScopeTable && [entry.rowScopeTable[0], entry.rowScopeTable[1], entry.rowScope ?? null];
+}
+/**
  * Whether every entry can still resume from what it resumes from, checked from metadata before CONNACK. A
  * collection entry bound to the current generation is checked against the floor, and a record's own history walk
  * decides after CONNACK; a checkpoint names origin keys, so one an entry resumes from is checked here whichever
@@ -1791,6 +1850,8 @@ export class DurableSubscriptionsSession extends SubscriptionsSession {
 	receiptsReclaimedAt?: number;
 	/** Set while the final save waits for inbound publishes; `sealed` follows once it is taken. */
 	sealing = false;
+	/** The binding each owed PUBREL's delivery was sent under, by packet id, kept as it is saved. */
+	owedScopes: Map<number, OwedRelease> | undefined;
 	fencedTopics: Set<string> | undefined;
 	/** Packet ids of inbound QoS 2 publishes still waiting behind another publish to their topic. */
 	unstarted: Set<number> | undefined;
@@ -1808,6 +1869,9 @@ export class DurableSubscriptionsSession extends SubscriptionsSession {
 		for (const messageId of record?.awaitingCompletion || []) {
 			(this.awaitingCompletion ??= new Map()).set(messageId, true);
 		}
+		for (const owed of record?.owedScopes || []) {
+			if (this.awaitingCompletion?.has(owed[0])) (this.owedScopes ??= new Map()).set(owed[0], owed);
+		}
 		for (const entry of record?.subscriptions || []) {
 			const { qos, topic, startTime, databaseGeneration, checkpoint } = entry;
 			const state = newTopicState(
@@ -1819,8 +1883,10 @@ export class DurableSubscriptionsSession extends SubscriptionsSession {
 							databaseGeneration: boundToCurrentGeneration(entry) ? databaseGeneration : undefined,
 							checkpoint,
 							foreignGeneration: boundToCurrentGeneration(entry) ? undefined : databaseGeneration,
+							rowScope: entry.rowScope,
+							rowScopeTable: entry.rowScopeTable,
 						}
-					: { qos, topic }
+					: { qos, topic, rowScope: entry.rowScope, rowScopeTable: entry.rowScopeTable }
 			);
 			// keys from another node's log, or from before a restore or copy, name nothing here; receipts kept with
 			// a checkpoint name origin keys, which are the same on every node
@@ -1867,7 +1933,7 @@ export class DurableSubscriptionsSession extends SubscriptionsSession {
 						continue;
 					} catch (error) {
 						// a checkpoint for another scope (the table was recreated) resumes from the scalar it kept
-						if (error?.statusCode !== 409 && error?.statusCode !== 400) throw error;
+						if (!fallsBackToScalar(error)) throw error;
 						warn(
 							`Durable session ${this.sessionId} resumes ${topic} from its position; its checkpoint was refused: ${error.message}`
 						);
@@ -1878,8 +1944,17 @@ export class DurableSubscriptionsSession extends SubscriptionsSession {
 				}
 				await this.resumeSubscription(
 					durable
-						? { topic, qos, rh: 2, startTime, databaseGeneration, reportProgress: true, filterKey: topic }
-						: { topic, qos, rh: 2 },
+						? {
+								topic,
+								qos,
+								rh: 2,
+								startTime,
+								databaseGeneration,
+								reportProgress: true,
+								filterKey: topic,
+								rowScope: state.entry.rowScope,
+							}
+						: { topic, qos, rh: 2, rowScope: state.entry.rowScope },
 					durable
 				);
 			} catch (error) {
@@ -1895,7 +1970,12 @@ export class DurableSubscriptionsSession extends SubscriptionsSession {
 		let state = this.topics.get(subscription.topic);
 		if (!(subscription.qos > 0)) {
 			if (state) this.forgetTopic(state);
-			state = newTopicState({ qos: 0, topic: subscription.topic });
+			state = newTopicState({
+				qos: 0,
+				topic: subscription.topic,
+				rowScope: subscription.rowScope,
+				rowScopeTable: subscription.rowScopeTable,
+			});
 			state.subscription = subscription;
 			this.topics.set(subscription.topic, state);
 			return;
@@ -1904,11 +1984,23 @@ export class DurableSubscriptionsSession extends SubscriptionsSession {
 			const startTime = subscription.registeredThrough ?? subscription.localResumeStart ?? getNextMonotonicTime();
 			const databaseGeneration =
 				subscription.registeredThrough === undefined ? undefined : subscription.databaseGeneration;
-			state = newTopicState({ qos: subscription.qos, topic: subscription.topic, startTime, databaseGeneration });
+			state = newTopicState({
+				qos: subscription.qos,
+				topic: subscription.topic,
+				startTime,
+				databaseGeneration,
+				rowScope: subscription.rowScope,
+				rowScopeTable: subscription.rowScopeTable,
+			});
 			this.topics.set(subscription.topic, state);
 		} else {
 			const replaced = state;
-			state = newTopicState({ ...state.entry, qos: subscription.qos });
+			state = newTopicState({
+				...state.entry,
+				qos: subscription.qos,
+				rowScope: subscription.rowScope,
+				rowScopeTable: subscription.rowScopeTable,
+			});
 			this.topics.set(subscription.topic, state);
 			if (subscription.qos === 2) {
 				state.received = replaced.received;
@@ -2074,6 +2166,7 @@ export class DurableSubscriptionsSession extends SubscriptionsSession {
 		if (update.acknowledge) ackInfo.acknowledge = update.acknowledge;
 		this.awaitingAcks.set(messageId, ackInfo);
 		const state = this.topics.get(topic);
+		if (qos === 2 && state?.entry.rowScopeTable) ackInfo.owedScope = state.releaseScope ??= topicScope(state.entry);
 		// scan deliveries are state, not history: their keys follow no transaction order
 		if (state && !update.fromScan && typeof update.localTime === 'number') {
 			const key = update.localTime;
@@ -2190,6 +2283,9 @@ export class DurableSubscriptionsSession extends SubscriptionsSession {
 		}
 		if (failed) return true;
 		this.advancePositions(false);
+		// bound when it was sent, so neither an UNSUBSCRIBE since nor a topic not yet resumed loses it
+		const scope = delivery?.owedScope ?? topicScope(state?.entry);
+		if (scope) (this.owedScopes ??= new Map()).set(messageId, [messageId, ...scope]);
 		return this.owePubrel(messageId);
 	}
 	takeResend(messageId: number): { state: TopicState; identity: DeliveryIdentity } | undefined {
@@ -2218,6 +2314,7 @@ export class DurableSubscriptionsSession extends SubscriptionsSession {
 		return saved;
 	}
 	completed(messageId: number) {
+		this.owedScopes?.delete(messageId);
 		// one not yet saved only has its PUBREL sent again after a reconnect, which the client completes again
 		if (this.awaitingCompletion?.delete(messageId)) {
 			this.dirty = true;
@@ -2328,6 +2425,7 @@ export class DurableSubscriptionsSession extends SubscriptionsSession {
 					request.startTime = existing.entry.startTime;
 					if (boundToCurrentGeneration(existing.entry)) request.databaseGeneration = existing.entry.databaseGeneration;
 				}
+				request.rowScope = existing.entry.rowScope;
 			}
 		}
 		let started;
@@ -2336,7 +2434,7 @@ export class DurableSubscriptionsSession extends SubscriptionsSession {
 				try {
 					started = await this.resumeSubscription(request, needsAck);
 				} catch (error) {
-					if (error?.statusCode !== 409 && error?.statusCode !== 400) throw error;
+					if (!fallsBackToScalar(error)) throw error;
 					// another scope, or LMDB: continue from the scalar the topic kept, as a resume does
 					warn(
 						`Durable session ${this.sessionId} continues ${topic} from its position; its checkpoint was refused: ${error.message}`
@@ -2347,6 +2445,7 @@ export class DurableSubscriptionsSession extends SubscriptionsSession {
 					delete request.resume;
 					request.startTime = existing.entry.startTime;
 					if (boundToCurrentGeneration(existing.entry)) request.databaseGeneration = existing.entry.databaseGeneration;
+					request.rowScope = existing.entry.rowScope;
 					started = await this.resumeSubscription(request, needsAck);
 				}
 			} else started = await this.resumeSubscription(request, needsAck);
@@ -2627,6 +2726,8 @@ export class DurableSubscriptionsSession extends SubscriptionsSession {
 			if (saved.received || saved.receivedRuns || saved.receivedThrough !== undefined || saved.inFlight)
 				saved.receiptsGeneration = currentGeneration(topic);
 			if (state.entry.checkpoint !== undefined) saved.checkpoint = state.entry.checkpoint;
+			if (state.entry.rowScope !== undefined) saved.rowScope = state.entry.rowScope;
+			if (state.entry.rowScopeTable) saved.rowScopeTable = state.entry.rowScopeTable;
 			subscriptions.push(saved);
 		}
 		const record: any = { id: this.sessionId, incarnation: this.incarnation, subscriptions };
@@ -2636,7 +2737,14 @@ export class DurableSubscriptionsSession extends SubscriptionsSession {
 			if (exchange.published && !exchange.release) awaitingRelease.push(messageId);
 		}
 		if (awaitingRelease.length > 0) record.awaitingRelease = awaitingRelease;
-		if (this.awaitingCompletion?.size > 0) record.awaitingCompletion = [...this.awaitingCompletion.keys()];
+		if (this.awaitingCompletion?.size > 0) {
+			record.awaitingCompletion = [...this.awaitingCompletion.keys()];
+			if (this.owedScopes?.size > 0) {
+				for (const [messageId, owed] of this.owedScopes) {
+					if (this.awaitingCompletion.has(messageId)) (record.owedScopes ??= []).push(owed);
+				}
+			}
+		}
 		return record;
 	}
 	persist(): Promise<void> {
@@ -2760,6 +2868,11 @@ export class DurableSubscriptionsSession extends SubscriptionsSession {
 			}
 			return;
 		}
+		this.reset(error);
+	}
+	reset(error) {
+		if (this.discarded || this.terminated) return;
+		this.stopCheckpoints();
 		this.discarded = true;
 		this.terminated = true;
 		warn(`Resetting MQTT session ${this.sessionId}: ${error.message}`);

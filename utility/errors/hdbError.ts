@@ -233,6 +233,21 @@ export class ResumeHistoryUnavailableError extends ClientError {
 	}
 }
 
+/**
+ * Ends a subscription whose principal `@rowAccess` scoped, once any table's rules change. The principal may still
+ * read the table, but rows the new rules exclude are never removed from what it was sent, so it reads again rather
+ * than resume.
+ */
+export class RowAccessRulesChangedError extends ClientError {
+	code = 'ROW_ACCESS_RULES_CHANGED';
+	/** MQTT 5 reason code 0x98, Administrative action */
+	mqttReasonCode = 0x98;
+	constructor() {
+		super('The @rowAccess rules this subscription was scoped by changed; read the rows again and resubscribe', 409);
+		this.name = 'RowAccessRulesChangedError';
+	}
+}
+
 export class SubscriptionOverflowError extends ServerError {
 	code = 'SUBSCRIPTION_OVERFLOW';
 	retryable = true;

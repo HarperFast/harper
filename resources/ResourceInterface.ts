@@ -361,6 +361,11 @@ export interface SubscriptionRequest extends RequestTarget {
 	 * resume under another key starts fresh. Required to issue or resume a checkpoint with a filter.
 	 */
 	filterKey?: string;
+	/**
+	 * The digest of the `@rowAccess` read scope a position was taken under, as the subscription reported it
+	 * (`Subscription.rowScope`): another refuses the subscription with `RowAccessRulesChangedError`.
+	 */
+	rowScope?: string | null;
 	/** The count of previously recorded events to return */
 	previousCount?: number;
 	/** If the current record state should be omitted as the first event */
@@ -420,6 +425,11 @@ export interface Subscription<Event extends object = any> extends IterableEventQ
 	startTime?: number;
 	/** The generation of the database this subscription reads; undefined on LMDB. */
 	databaseGeneration?: string;
+	/**
+	 * On a table's subscription: the digest of the `@rowAccess` read scope it is bound to (null: none), to pass as
+	 * `rowScope` when resuming from a position it reported.
+	 */
+	rowScope?: string | null;
 	/**
 	 * Present only when subscribed with `databaseGeneration` or `checkRetention`. Resolves `true` once the replay after the
 	 * position is complete and checked, or `false` if it was refused, cut short or closed first; never rejects.

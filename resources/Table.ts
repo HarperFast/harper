@@ -135,6 +135,7 @@ import {
 	admitCheckpoint,
 	bumpOriginStateEpoch,
 	checkpointScope,
+	scopeWithoutRowAccess,
 	encodeCheckpoint,
 	positionBefore,
 	readCopyHistoryStart,
@@ -157,6 +158,7 @@ import {
 	DatabaseDrainTimeoutError,
 	DatabaseGenerationChangedError,
 	ResumeHistoryUnavailableError,
+	RowAccessRulesChangedError,
 	handleHDBError,
 	ClientError,
 	ServerError,
@@ -1656,6 +1658,7 @@ interface TableResourceClass {
 	_rowScope(context: any, kind: 'read' | 'write'): BoundRowAccess;
 	_rowPredicate(context: any, kind: 'read' | 'write'): ((record: any) => boolean) | undefined;
 	_rowAccessFor(context: any, kind: 'read' | 'write'): { scope: BoundRowAccess; predicate?: (record: any) => boolean };
+	_rowScopeKey(context: any): string | null;
 	_rowWriteCheck(context: any): ((existing: any, next: any) => void) | undefined;
 	_refuseScopedRelationships(select: any, context: any): void;
 	_refuseScopedConditionPaths(conditions: any[], sort: any, context: any): void;
@@ -2096,6 +2099,17 @@ function cloneConditions(conditions: any[], sqlValue = false): any[] {
 		else if (sqlValue) copy[SQL_VALUE] = true;
 		return copy;
 	});
+}
+/**
+ * Hashed, since a bound claim can be longer than a checkpoint may carry; null for a principal the rules do not scope.
+ * The table is part of it, so a topic a resource moves to another table under the same rules is not taken as unchanged.
+ */
+function rowScopeDigest(readScope: BoundRowAccess, databaseName: string, tableName: string): string | null {
+	return readScope === true
+		? null
+		: `rowAccess:${createHash('sha256')
+				.update(JSON.stringify([databaseName, tableName, readScope]))
+				.digest('base64url')}`;
 }
 
 function copySelection(select) {
@@ -3644,6 +3658,12 @@ export function makeTable(options): TableResourceClass {
 				noteRowAccessRulesChanged();
 				recheckLiveSubscriptions();
 			}
+		}
+		/** The digest a subscription's position is bound to for `context`'s principal (`Subscription.rowScope`). */
+		static _rowScopeKey(context: any): string | null {
+			return TableResource.rowAccess
+				? rowScopeDigest(TableResource._rowAccessFor(context, 'read').scope, databaseName, tableName)
+				: null;
 		}
 		/** `context`'s principal's row scope: `true` unless it is an identity-provider principal on a `@rowAccess` table. */
 		static _rowScope(context: any, kind: 'read' | 'write'): BoundRowAccess {
@@ -11426,15 +11446,16 @@ export function makeTable(options): TableResourceClass {
 					: permissionSelect && permittedScalarAttributes(permissionSelect);
 			const thisId = requestTargetToId(request) ?? null; // treat undefined and null as the root
 			// the principal's @rowAccess read scope filters every delivery, and keys the checkpoint so a position is only
-			// resumed under the same bound rules; hashed, since a bound claim can be longer than a checkpoint may carry
+			// resumed under the same bound rules
+			const subContext = this.getContext() as any;
 			const { scope: readScope, predicate: inReadScope } = TableResource.rowAccess
-				? TableResource._rowAccessFor(this.getContext(), 'read')
+				? TableResource._rowAccessFor(subContext, 'read')
 				: UNSCOPED;
-			const rowScopeKey =
-				readScope === true
-					? undefined
-					: `rowAccess:${createHash('sha256').update(JSON.stringify(readScope)).digest('base64url')}`;
-			const scope = () =>
+			const rowScopeKey = rowScopeDigest(readScope, databaseName, tableName) ?? undefined;
+			// a durable consumer's position, taken under another bound row scope, would resume past rows this one excludes
+			if (request.rowScope !== undefined && request.rowScope !== (rowScopeKey ?? null))
+				throw new RowAccessRulesChangedError();
+			const scope = (rowScope: 'bound' | 'unbound' = 'bound') =>
 				checkpointScope({
 					database: databaseName,
 					table: tableName,
@@ -11444,9 +11465,8 @@ export function makeTable(options): TableResourceClass {
 					rawEvents: request.rawEvents,
 					includeSuperseded: request.includeSuperseded ?? request.rawEvents,
 					onlyChildren: request.onlyChildren,
-					filterKey: rowScopeKey
-						? [request.filterKey, rowScopeKey].filter((key) => key != null).join('|')
-						: request.filterKey,
+					filterKey: request.filterKey,
+					rowScope: rowScope === 'bound' ? rowScopeKey : undefined,
 				});
 			const portable = request.portablePositions === true;
 			if (
@@ -11484,6 +11504,11 @@ export function makeTable(options): TableResourceClass {
 					);
 				}
 				if (checkpointToken.scope !== scope()) {
+					// the same subscription under another bound row scope: rows the client holds may be outside this one. A
+					// 5.5.0-alpha.1 position put the scope at the end of filterKey, where nothing tells it from an application
+					// key, so it is read again too
+					if (scopeWithoutRowAccess(checkpointToken.scope, isRowScopedUser(subContext?.user)) === scope('unbound'))
+						throw new RowAccessRulesChangedError();
 					throw new ClientError('The checkpoint was issued for a different subscription scope', 409);
 				}
 				// read before the admission, so a change that lands during it is seen at the first recheck
@@ -11592,7 +11617,6 @@ export function makeTable(options): TableResourceClass {
 			};
 			const { getFullRecord, includeSuperseded } = state;
 			const resnapshotsReload = !request.rawEvents && databaseName !== 'system';
-			const subContext = this.getContext() as any;
 			const applicationRowFilter = typeof request.rowFilter === 'function' ? request.rowFilter : undefined;
 			if (isRowScopedUser(subContext?.user)) state.rulesAtBind = rowAccessRulesVersion();
 			const rowFilter = inReadScope
@@ -11626,6 +11650,8 @@ export function makeTable(options): TableResourceClass {
 			if (deliveredAttributes) projectDeliveries(subscription, deliveredAttributes);
 			const isActive = () => isSubscriptionActive(subscription);
 			const send = (event: any, alreadyFiltered = false) => sendSubscriptionEvent(state, event, alreadyFiltered);
+			subscription.rowScope = rowScopeKey ?? null;
+			if (isRowScopedUser(subContext?.user)) subscription.rowScopeTable = [databaseName, tableName];
 			if (request.reportProgress && subscription.reportsProgress) {
 				state.reportingProgress = state.closesOnGap = true;
 				trackSubscriptionProgress(
@@ -14201,7 +14227,7 @@ export function makeTable(options): TableResourceClass {
 				: liveEventFor(state, id, auditRecord, txnLogKey, beginTxn);
 			if (!event) return;
 			if (rulesMoved(state, event)) {
-				if (!this.closed) this.close();
+				if (!this.closed) this.close(new RowAccessRulesChangedError());
 				return;
 			}
 			// Filtered on arrival. An event held for after a replay is filtered again when the replay sends it, since what
@@ -14543,7 +14569,7 @@ export function makeTable(options): TableResourceClass {
 		const { subscription, allowsEvent } = state;
 		if (!isSubscriptionActive(subscription)) return false;
 		if (rulesMoved(state, event)) {
-			if (!subscription.closed) subscription.close();
+			if (!subscription.closed) subscription.close(new RowAccessRulesChangedError());
 			return false;
 		}
 		// Covers the pendingRealTimeQueue drain and the reload re-snapshot (#495) delivery.

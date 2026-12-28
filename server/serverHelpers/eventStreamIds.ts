@@ -3,6 +3,7 @@ import {
 	ClientError,
 	DatabaseGenerationChangedError,
 	ResumeHistoryUnavailableError,
+	RowAccessRulesChangedError,
 } from '../../utility/errors/hdbError.ts';
 import type { SubscriptionCheckpoint } from '../../resources/subscriptionCheckpoint.ts';
 
@@ -96,7 +97,14 @@ export function tableEventSerializer(
 	};
 }
 
-/** Whether a stream ended because its position can no longer be served, so the id the client holds is void. */
+/**
+ * Whether a stream ended because its position can no longer be served, or was taken under `@rowAccess` rules that
+ * changed since, so the id the client holds is void.
+ */
 export function voidsEventId(error: unknown): boolean {
-	return error instanceof ResumeHistoryUnavailableError || error instanceof DatabaseGenerationChangedError;
+	return (
+		error instanceof ResumeHistoryUnavailableError ||
+		error instanceof DatabaseGenerationChangedError ||
+		error instanceof RowAccessRulesChangedError
+	);
 }

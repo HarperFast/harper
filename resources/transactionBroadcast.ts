@@ -427,6 +427,9 @@ class Subscription extends IterableEventQueue {
 	startTime?: number;
 	databaseGeneration?: string;
 	includeDescendants?: boolean;
+	rowScope?: string | null;
+	/** The database and table that bound `rowScope`, for a principal `@rowAccess` can scope. */
+	declare rowScopeTable?: [string, string];
 	// set only for a resumed, progress-reporting, checkpointed or transactional subscription, so not defined on every one
 	declare resumeVerified?: Promise<boolean>;
 	declare reportsProgress?: boolean;
