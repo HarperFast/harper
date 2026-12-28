@@ -859,6 +859,7 @@ export type TransactionWrite = {
 	blobsAuditReferenced?: boolean;
 	sourceWritten?: Promise<unknown>;
 	sourceWaitingOn?: TransactionWrite;
+	sourceWriteLockFrame?: any;
 	aborted?: boolean;
 	// The record lock covering this write's key, whichever instance staged it; DatabaseTransaction.save()
 	// applies the lock's stamps, floor and liveness checks through it.
@@ -1072,7 +1073,7 @@ export function commitHooksRunning(): boolean {
 	return activeCommitHooks > 0;
 }
 
-function runCommitHook(link: DatabaseTransaction, write: TransactionWrite): void | Promise<void> {
+export function runCommitHook(link: DatabaseTransaction, write: TransactionWrite): void | Promise<void> {
 	const invocation: CommitHookInvocation = {
 		root: link.root ?? link,
 		link,
@@ -1095,7 +1096,7 @@ function runCommitHook(link: DatabaseTransaction, write: TransactionWrite): void
 	} finally {
 		syncCommitHooks.pop();
 	}
-	if ((result as Promise<void>)?.then) (result as Promise<void>).then(settled, settled);
+	if (typeof (result as Promise<void>)?.then === 'function') (result as Promise<void>).then(settled, settled);
 	else settled();
 	return result;
 }
