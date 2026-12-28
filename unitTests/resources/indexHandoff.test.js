@@ -249,8 +249,15 @@ describe('an index build that starts from nothing', function () {
 				assert.strictEqual(written, false, 'the write is still backing off when the build starts');
 				assert.strictEqual(getTransactionQueueDepths().writeDepth, 0, 'a backoff is not a queued native commit');
 				Changed = declare('HeldBackoff', EUCLIDEAN, undefined, false);
+				const index = Changed.indices.vec;
+				const { clear } = index;
+				let writtenAtClear;
+				index.clear = function () {
+					writtenAtClear = written;
+					return clear.call(this);
+				};
 				await Changed.indexingOperation;
-				assert.strictEqual(written, true, 'the build waited for the write');
+				assert.strictEqual(writtenAtClear, true, 'the build waited for the write before it cleared the index');
 				await write;
 			} finally {
 				conflicts.restore();

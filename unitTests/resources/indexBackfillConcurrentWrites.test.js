@@ -533,8 +533,7 @@ describe('an index build whose row another thread rewrites at a chosen point', f
 		const fed = [];
 		let written = false;
 		vectors.index = function (key, ...rest) {
-			// the chunk holding `id` has committed, and its custom indexes are being fed in key order; this row is
-			// fed again when the write changed graph nodes that its insert read
+			// the chunk holding `id` has committed, and its custom indexes are being fed in key order
 			if (key === rowId(119) && !written) {
 				written = true;
 				writeFromOtherThread();
