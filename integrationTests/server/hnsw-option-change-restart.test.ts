@@ -224,7 +224,10 @@ for (const { name, from, to, distance = 'cosine' } of CASES) {
 								if (via === 'rest') {
 									const response = await rest('PATCH', `/OptionChange/${id}`, { embedding });
 									succeeded = response.ok;
-									if (response.status === 500) serverErrors.push(`PATCH ${id}: ${await response.text()}`);
+									if (response.status === 500) {
+										const body = await response.text().catch(() => 'the body was cut off');
+										serverErrors.push(`PATCH ${id}: ${body}`);
+									}
 								} else {
 									const response = await client
 										.req()
