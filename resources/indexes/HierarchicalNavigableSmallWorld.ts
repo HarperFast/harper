@@ -580,7 +580,7 @@ export class HierarchicalNavigableSmallWorld {
 
 	applySearchOptions(options: any): void {
 		// an explicitly-configured ef is respected (efConstruction seeds the search ef too); otherwise it auto-scales
-		// (a stored null counts as configured, as it always has)
+		// (a stored null counts as configured)
 		const { efConstructionSearch = options?.efConstruction, filterExpansion } = options ?? {};
 		this.efSearchConfigured = efConstructionSearch !== undefined;
 		this.efConstructionSearch = this.efSearchConfigured ? efConstructionSearch : DEFAULT_EF_CONSTRUCTION_SEARCH;

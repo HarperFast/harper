@@ -2393,8 +2393,6 @@ function initStores(
 				if (opensIndexStore(attribute)) {
 					const current = indices[attribute.name];
 					let index = current;
-					// A thread that never declares the schema learns of a changed definition only here; its old
-					// handle would write entries the new one cannot read.
 					// The superseded store stays open for any operation still using it, as indexFor leaves it.
 					if (
 						!current ||
@@ -6308,7 +6306,7 @@ export const RESOLVED_CHECKPOINT_ALGORITHM = 7;
 // The resolved stamps of builds that could write an entry from a row a writer had since replaced (3, harper#2099),
 // and that could lose a custom index's row to a concurrent write (5, harper#5724). Their rows were still computed
 // by a resolver, so a completed index is not rebuilt for one; their checkpoints are not resumed.
-export const EARLIER_RESOLVED_CHECKPOINT_ALGORITHMS: readonly unknown[] = [3, 5];
+const EARLIER_RESOLVED_CHECKPOINT_ALGORITHMS: readonly unknown[] = [3, 5];
 function isCertifiedCheckpointAlgorithm(algorithm: unknown): boolean {
 	return algorithm === CHECKPOINT_ALGORITHM || algorithm === RESOLVED_CHECKPOINT_ALGORITHM;
 }
@@ -6799,11 +6797,11 @@ async function completeIndexBuilds(
 				await signalling.signalIndexBuilds(message);
 				break;
 			} catch (error) {
+				if (attempt < 3) await delay(attempt * 100);
 				if (attempt === 3 || generationSuperseded(Table)) {
 					logger.error(`Not every thread learned that indexing ${Table.tableName} has finished`, error);
 					break;
 				}
-				await delay(attempt * 100);
 			}
 		}
 	} else await signalling.signalSchemaChange(message);
@@ -6932,7 +6930,6 @@ async function runIndexing(Table, attributes, buildIds: Map<any, string>, branch
 			let attributesToClear = start === undefined && !isRocks ? attributes : [];
 			let restarted = false;
 			const primaryStore = Table.primaryStore;
-			// Its store belongs to another build once this thread has reloaded that build's claim.
 			const isSuperseded = (i: number) =>
 				isRocks && Table.indices[attributes[i].name]?.buildId !== buildIds.get(attributes[i]);
 			const plainIndexes: number[] = [];

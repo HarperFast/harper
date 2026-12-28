@@ -11,7 +11,7 @@ function run() {
 	const { trackOutstandingCommit } = require('#src/resources/DatabaseTransaction');
 	const { broadcastToEveryThread, onMessageByType, setMainIsWorker } = require('#src/server/threads/manageThreads');
 	require('#src/server/threads/itc');
-	const { DATABASE, rowId, vectorOf } = require('./indexHandoffFixture.js');
+	const { DATABASE, failFinishedReloads, rowId, vectorOf } = require('./indexHandoffFixture.js');
 
 	let writing = false;
 	let releaseCommit;
@@ -70,17 +70,10 @@ function run() {
 				throw new Error('reload failed for the test');
 			};
 		},
-		// fails the first catalog reload that finds the build finished
-		failFinishedReload({ table }) {
-			const { dbisDB } = opened.get(table);
-			const { getRange } = dbisDB;
-			dbisDB.getRange = function (...args) {
-				if (dbisDB.getSync(`${table}/vec`).indexingPID) return getRange.apply(this, args);
-				delete dbisDB.getRange;
-				parentPort.postMessage({ type: MESSAGE_TYPE, event: 'reload-failed' });
-				throw new Error('reload failed for the test');
-			};
-		},
+		failFinishedReload: ({ table }) =>
+			failFinishedReloads(opened.get(table), 1, () =>
+				parentPort.postMessage({ type: MESSAGE_TYPE, event: 'reload-failed' })
+			),
 		block: () => void Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0),
 		broadcast: ({ timeout }) => broadcastToEveryThread({ type: 'schema', message: { originator: threadId } }, timeout),
 	};
