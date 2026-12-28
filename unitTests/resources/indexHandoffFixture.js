@@ -19,11 +19,11 @@ function vectorOf(seed) {
 	});
 }
 
-function declare(name, options, vector = {}) {
+function declare(name, options, vector = {}, audit = true) {
 	return table({
 		table: name,
 		database: DATABASE,
-		audit: true,
+		audit,
 		attributes: [
 			{ name: 'id', isPrimaryKey: true },
 			{ name: 'source', type: 'Array' },
@@ -55,8 +55,8 @@ async function assertFindsEveryRow(Table) {
 	assert.deepStrictEqual(found, wanted.sort());
 }
 
-async function populate(name, options, rows = ROWS, vector) {
-	const Table = declare(name, options, vector);
+async function populate(name, options, rows = ROWS, vector, audit) {
+	const Table = declare(name, options, vector, audit);
 	for (let i = 0; i < rows; i++) await Table.put({ id: rowId(i), vec: vectorOf(i) });
 	if (rows > 0) await assertFindsEveryRow(Table);
 	return Table;

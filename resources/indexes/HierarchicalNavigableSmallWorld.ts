@@ -578,7 +578,6 @@ export class HierarchicalNavigableSmallWorld {
 		}
 	}
 
-	/** Apply the options in `searchOnlyOptions` to a live index; an absent one returns to its default. */
 	applySearchOptions(options: any): void {
 		// an explicitly-configured ef is respected (efConstruction seeds the search ef too); otherwise it auto-scales
 		const configuredEf = options?.efConstructionSearch ?? options?.efConstruction;
@@ -961,7 +960,6 @@ export class HierarchicalNavigableSmallWorld {
 		this.validateVector(primaryKey, vector);
 	}
 
-	/** The checks `index()` makes on a written vector, for a write whose index entry a build makes later. */
 	validateWrite(primaryKey: Id, vector: number[], existingVector?: number[]): void {
 		if (this.filePrimary) this.prepareCommitted(primaryKey, vector, existingVector);
 		else this.assertFiniteVector(primaryKey, vector);
