@@ -13,6 +13,7 @@ import * as env from '../../utility/environment/environmentManager.js';
 import { CONFIG_PARAMS } from '../../utility/hdbTerms.ts';
 import { logger } from '../../utility/logging/logger.ts';
 import { isExplicitDatabaseSubscription, isReplicatedDatabase } from './replicatedDatabases.ts';
+import { getReplicationRecipients } from './recipients.ts';
 import {
 	ACKED_CONFIRMATION_MARKER_POSITION,
 	CONFIRMATION_MARKERS_SUPPORTED,
@@ -59,7 +60,9 @@ interface HdbNodeTable {
 }
 
 let hdbNodeTable: HdbNodeTable | undefined;
-server.nodes = [];
+/** Replaced, never filled in place, so a thread still holding it has run no node watcher. */
+const UNPUBLISHED_NODES: any[] = [];
+server.nodes = UNPUBLISHED_NODES;
 
 export function getHDBNodeTable(): HdbNodeTable {
 	return (
@@ -499,6 +502,17 @@ function notifyNodeListener(
 }
 
 let publishedRows = new Map<string, any>();
+
+/** The peers with a row: `server.nodes`, or a scan on a thread that has not published it (a job, startup). */
+export function peersWithRows(): any[] {
+	if (server.nodes !== UNPUBLISHED_NODES) return server.nodes;
+	const thisNodeName = getThisNodeName();
+	const nodes: any[] = [];
+	scanNodesForSubscription(getHDBNodeTable().primaryStore, (node) => {
+		if (node.name !== thisNodeName) nodes.push(node);
+	});
+	return nodes;
+}
 
 /**
  * Core delivers an event only after its commit, resetting LMDB's read transaction first, so the scan already
@@ -1086,52 +1100,6 @@ function countMembers(confirmed: ReadonlySet<string>, residents: string[]): numb
 	return count;
 }
 
-/**
- * Filter `nodes` down to peers this node's own self-record actually replicates `databaseName` to —
- * the pure core of `getReplicationRecipients`, extracted (mirroring `createConfirmationWaiter`'s
- * extraction from its registration call below) so it's unit-testable without a live server/hdb_nodes.
- * `nodes` typed `any[]` because `server.nodes` is typed against Server.ts's own (unexported) `Node`,
- * distinct from this module's `Node` — the same cross-module friction other replication/ call sites
- * already route around with `as any` (see `shouldReplicateFromNode` callers).
- */
-export function filterReplicationRecipients(nodes: any[], selfReplicates: any, databaseName: string): any[] {
-	if (selfReplicates == null || selfReplicates === true) return nodes;
-	return nodes.filter((node) => routeEntriesIncludePeer(selfReplicates.sendsTo, node.name, databaseName));
-}
-
-/**
- * The peers this node actually replicates `databaseName` to — used to bound `replicatedConfirmation`
- * counts to what's actually reachable, rather than every node known to the cluster. Under a directional
- * or sharded topology, `server.nodes` can include peers this node never sends `databaseName` to at all;
- * a confirmationCount that fits within the full node count but exceeds this node's real recipient set
- * is guaranteed to time out (harper-pro#633 review). Falls back to the full `server.nodes` list for the
- * legacy full-mesh self-record (`true`, or an absent/unset one) — the common, non-directional case this
- * previously handled correctly.
- */
-export function getReplicationRecipients(databaseName: string) {
-	const selfReplicates = selfNodeReplicates(getHDBNodeTable().primaryStore, getThisNodeName());
-	return filterReplicationRecipients(server.nodes, selfReplicates, databaseName);
-}
-
-/**
- * Names of the members this node sends `databaseName` to, read from hdb_nodes directly (it runs before
- * `server.nodes` is published): this node's directional self-record, then the database and shard rule the
- * subscription path applies.
- */
-export function ownWriteRecipientNames(databaseName: string): string[] {
-	const store = getHDBNodeTable().primaryStore;
-	const self = getThisNodeName();
-	const nodes: any[] = [];
-	scanNodesForSubscription(store, (node) => {
-		if (node?.name && node.name !== self) nodes.push(node);
-	});
-	const databaseReplications = env.get(CONFIG_PARAMS.REPLICATION_DATABASES);
-	const shard = env.get(CONFIG_PARAMS.REPLICATION_SHARD);
-	return filterReplicationRecipients(nodes, selfNodeReplicates(store, self), databaseName)
-		.filter((node) => isReplicatedDatabase(databaseReplications, databaseName, () => node.shard === shard, false))
-		.map((node) => node.name);
-}
-
 function isRecipient(recipients: { name: string }[], name: string): boolean {
 	for (const node of recipients) if (node.name === name) return true;
 	return false;
@@ -1263,10 +1231,9 @@ replicationConfirmation(
 		automatic = false,
 		lockGoverned = false
 	): Promise<void> => {
-		if (!commitsAwaitingReplication) {
-			commitsAwaitingReplication = new Map();
-			startSubscriptionToReplications();
-		}
+		trackConfirmations();
+		for (const { name } of getReplicationRecipients(databaseName))
+			if (!confirmationWatchersByNode.has(name)) watchConfirmationsFrom(name);
 		let awaiting: Set<AwaitingReplication> = commitsAwaitingReplication.get(databaseName);
 		if (!awaiting) {
 			awaiting = new Set();
@@ -1315,7 +1282,9 @@ replicationConfirmation(
 // callback and hang. Keep one watcher per node and replace it on each node update so the
 // callback closes over the latest nodeRecord rather than a stale one.
 const confirmationWatchersByNode = new Map<string, { remove: () => void }>();
-function startSubscriptionToReplications() {
+function trackConfirmations() {
+	if (commitsAwaitingReplication) return;
+	commitsAwaitingReplication = new Map();
 	subscribeToNodeUpdates((nodeRecord, nodeId) => {
 		// keyed 'replication-confirmation' so it runs concurrently with the subscription-manager
 		// watcher and supersedes only a prior confirmation watcher on re-invocation (harper-pro#460).
@@ -1332,40 +1301,39 @@ function startSubscriptionToReplications() {
 			replicationConfirmationFloat64s.delete(nodeNameAtUpdate);
 			return;
 		}
-		const handle = forEachReplicatedDatabase({}, (database, databaseName) => {
-			let confirmationsForNode = replicationConfirmationFloat64s.get(nodeNameAtUpdate);
-			if (!confirmationsForNode) {
-				replicationConfirmationFloat64s.set(nodeNameAtUpdate, (confirmationsForNode = new Map()));
-			}
-			if (!database) {
-				// dropDatabase notification — clear the entry so a later create-then-recreate of the
-				// same databaseName will re-register confirmation tracking instead of being skipped
-				// by the .has() guard below.
-				confirmationsForNode.delete(databaseName);
-				return;
-			}
-			if (confirmationsForNode.has(databaseName)) return;
-			let auditStore;
-			for (const tableName in database) {
-				const table = database[tableName];
-				auditStore = table.auditStore;
-				if (auditStore) break;
-			}
-			if (auditStore) {
-				const replicatedTime: Float64Array = getReplicationSharedStatus(
-					auditStore,
-					databaseName,
-					nodeNameAtUpdate,
-					() => {
-						const awaiting = commitsAwaitingReplication.get(databaseName);
-						if (awaiting) notifyConfirmedWaiters(awaiting, nodeNameAtUpdate, replicatedTime);
-					}
-				);
-				confirmationsForNode.set(databaseName, replicatedTime);
-			}
-		});
-		confirmationWatchersByNode.set(nodeNameAtUpdate, handle);
+		watchConfirmationsFrom(nodeNameAtUpdate);
 	}, 'replication-confirmation');
+}
+/** Also called for a recipient known only by its route, which no `hdb_nodes` event announces. */
+function watchConfirmationsFrom(nodeName: string) {
+	const handle = forEachReplicatedDatabase({}, (database, databaseName) => {
+		let confirmationsForNode = replicationConfirmationFloat64s.get(nodeName);
+		if (!confirmationsForNode) {
+			replicationConfirmationFloat64s.set(nodeName, (confirmationsForNode = new Map()));
+		}
+		if (!database) {
+			// dropDatabase notification — clear the entry so a later create-then-recreate of the
+			// same databaseName will re-register confirmation tracking instead of being skipped
+			// by the .has() guard below.
+			confirmationsForNode.delete(databaseName);
+			return;
+		}
+		if (confirmationsForNode.has(databaseName)) return;
+		let auditStore;
+		for (const tableName in database) {
+			const table = database[tableName];
+			auditStore = table.auditStore;
+			if (auditStore) break;
+		}
+		if (auditStore) {
+			const replicatedTime: Float64Array = getReplicationSharedStatus(auditStore, databaseName, nodeName, () => {
+				const awaiting = commitsAwaitingReplication.get(databaseName);
+				if (awaiting) notifyConfirmedWaiters(awaiting, nodeName, replicatedTime);
+			});
+			confirmationsForNode.set(databaseName, replicatedTime);
+		}
+	});
+	confirmationWatchersByNode.set(nodeName, handle);
 }
 export type RouteEntry = {
 	target?: string;

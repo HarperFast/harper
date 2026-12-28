@@ -1,0 +1,235 @@
+/**
+ * Which peers count for a database (harper#5726). The peers a confirmed write counts, tracks acknowledgments from and
+ * is sent to, and the peers `remove_node` waits for, must be one set. When they differed, a job refused a write its
+ * node could confirm, a write to a local-only database waited out the timeout instead of answering 400, and a live
+ * node holding a local-only database could not be removed.
+ */
+import { suite, test, before, after } from 'node:test';
+import assert from 'node:assert';
+import { join } from 'node:path';
+import { startHarper, getNextAvailableLoopbackAddress } from '@harperfast/integration-testing';
+import {
+	ensureTableExists,
+	postOperation,
+	sendOperation,
+	stopAndTeardownNodes,
+	waitForCondition,
+} from './clusterShared.mjs';
+
+process.env.HARPER_INTEGRATION_TEST_INSTALL_SCRIPT = join(
+	import.meta.dirname,
+	'..',
+	'..',
+	'..',
+	'dist',
+	'pro',
+	'bin',
+	'harper.js'
+);
+
+const isLMDB = process.env.HARPER_STORAGE_ENGINE === 'lmdb';
+const TABLE = 'recipients';
+const LOCAL_ONLY = 'local_only';
+// a write counted on a peer that can never confirm it answers 504 after this long
+const CONFIRMATION_TIMEOUT_MS = 15_000;
+
+/** Two nodes, each with a route to the other; `replicates` gives that route a direction. */
+async function startPair(started, databases, directions = []) {
+	const hostnames = [await getNextAvailableLoopbackAddress(), await getNextAvailableLoopbackAddress()];
+	// together, so neither waits on a peer that is not up; settled, so a failed start leaves no node behind
+	const starts = await Promise.allSettled(
+		hostnames.map(async (hostname, i) => {
+			const context = { name: 'replication recipients', harper: { hostname } };
+			started.push(context);
+			const replicates = directions[i];
+			await startHarper(context, {
+				env: { HARPER_NO_FLUSH_ON_EXIT: true, HARPER_TEST_ORIGIN_FLOOR_INTERVAL_MS: '500' },
+				config: {
+					analytics: { aggregatePeriod: -1 },
+					logging: { colors: false, stdStreams: false, console: true },
+					replication: {
+						port: hostname + ':9933',
+						securePort: null,
+						databases,
+						confirmation: 1,
+						confirmationTimeout: CONFIRMATION_TIMEOUT_MS,
+						routes: [{ hostname: hostnames[1 - i], port: 9933, ...(replicates && { replicates }) }],
+					},
+				},
+			});
+			return context.harper;
+		})
+	);
+	const failed = starts.find((start) => start.status === 'rejected');
+	if (failed) throw failed.reason;
+	return starts.map((start) => start.value);
+}
+
+const createTable = (node, database) =>
+	ensureTableExists(node, { database, table: TABLE, primary_key: 'id', attributes: [{ name: 'id', type: 'ID' }] });
+
+/** `replicatedConfirmation` left out takes the configured default, 1. */
+const write = (node, id, { database = 'data', ...options } = {}) =>
+	postOperation(node, { operation: 'upsert', database, table: TABLE, records: [{ id }], ...options });
+
+const holds = (node, id) =>
+	waitForCondition(
+		async (signal) => {
+			const { body } = await postOperation(
+				node,
+				{ operation: 'search_by_id', database: 'data', table: TABLE, ids: [id], get_attributes: ['id'] },
+				{ signal }
+			);
+			return Array.isArray(body) && body.some((record) => record?.id === id);
+		},
+		{ timeoutMs: 60_000, pollMs: 250, description: `${node.hostname} to hold ${id}` }
+	);
+
+const knownNodes = async (node, signal) => {
+	const rows = await sendOperation(
+		node,
+		{
+			operation: 'search_by_value',
+			database: 'system',
+			table: 'hdb_nodes',
+			search_attribute: 'name',
+			search_value: '*',
+			get_attributes: ['name'],
+		},
+		{ signal }
+	);
+	return rows.map((row) => row.name).sort();
+};
+
+const bothRowsOn = (node, nodes) =>
+	waitForCondition(async (signal) => (await knownNodes(node, signal)).length === nodes.length, {
+		timeoutMs: 60_000,
+		pollMs: 250,
+		description: `${node.hostname} to hold a row for each node`,
+	});
+
+function assertRefused({ status, body }, confirmations, recipients) {
+	assert.strictEqual(status, 400, JSON.stringify(body));
+	assert.match(
+		body.error,
+		new RegExp(`Cannot confirm replication to more nodes \\(${confirmations}\\).* to \\(${recipients} node\\(s\\)`)
+	);
+}
+
+suite('replication recipients: two nodes that replicate fully', { timeout: 240_000 }, () => {
+	const started = [];
+	let a, b;
+
+	before(async () => {
+		[a, b] = await startPair(started, ['data', 'system']);
+		await createTable(a, 'data');
+		await createTable(a, LOCAL_ONLY);
+		await Promise.all([bothRowsOn(a, [a, b]), bothRowsOn(b, [a, b])]);
+		await write(a, 'from-a', { replicatedConfirmation: 0 });
+		await holds(b, 'from-a');
+	});
+
+	after(() => stopAndTeardownNodes(started.map((context) => context.harper)));
+
+	test('a job confirms its writes with the peers a request does', async () => {
+		const request = await write(a, 'by-request');
+		assert.strictEqual(request.status, 200, JSON.stringify(request.body));
+		const { job_id: id } = await sendOperation(a, {
+			operation: 'csv_data_load',
+			action: 'upsert',
+			database: 'data',
+			table: TABLE,
+			data: 'id\nby-job\n',
+		});
+		const job = await waitForCondition(
+			async (signal) => {
+				const [current] = await sendOperation(a, { operation: 'get_job', id }, { signal });
+				return /COMPLETE|ERROR/.test(current?.status) && current;
+			},
+			{ timeoutMs: 60_000, pollMs: 250, description: `job ${id} to finish` }
+		);
+		assert.strictEqual(job.status, 'COMPLETE', JSON.stringify(job));
+		await holds(b, 'by-job');
+	});
+
+	test('a database left out of replication.databases has no peer to confirm a write', async () => {
+		assertRefused(await write(a, 'default', { database: LOCAL_ONLY }), 1, 0);
+		assertRefused(await write(a, 'explicit', { database: LOCAL_ONLY, replicatedConfirmation: 1 }), 1, 0);
+		const local = await write(a, 'local', { database: LOCAL_ONLY, replicatedConfirmation: 0 });
+		assert.strictEqual(local.status, 200, JSON.stringify(local.body));
+		assertRefused(await write(a, 'two-peers', { replicatedConfirmation: 2 }), 2, 1);
+	});
+
+	test(
+		'a live node that holds a local-only database is drained and removed without force',
+		{ skip: isLMDB && 'RocksDB floors' },
+		async () => {
+			const removal = await postOperation(
+				b,
+				{ operation: 'remove_node', hostname: a.hostname, timeout: 60_000 },
+				{ signal: AbortSignal.timeout(120_000) }
+			);
+			assert.strictEqual(removal.status, 200, JSON.stringify(removal.body));
+			assert.match(removal.body.message, /its writes reached 1 peer before it was removed/);
+			// b's route still names the node it removed
+			assert.deepStrictEqual(await knownNodes(b), [b.hostname]);
+			assertRefused(await write(b, 'after-removal'), 1, 0);
+		}
+	);
+});
+
+suite('replication recipients: a peer that only sends', { timeout: 180_000 }, () => {
+	const started = [];
+	let receiver, sender;
+
+	before(async () => {
+		// the receiver's own route has no direction, so it learns this one from the sender's row
+		[receiver, sender] = await startPair(started, ['data', 'system'], [undefined, { sends: true, receives: false }]);
+		await createTable(receiver, 'data');
+		await createTable(sender, 'data');
+		await bothRowsOn(receiver, [receiver, sender]);
+		await write(sender, 'from-sender', { replicatedConfirmation: 0 });
+		await holds(receiver, 'from-sender');
+	});
+
+	after(() => stopAndTeardownNodes(started.map((context) => context.harper)));
+
+	test('is not counted by the node that receives from it', async () => {
+		assertRefused(await write(receiver, 'receive-only'), 1, 0);
+	});
+});
+
+suite('replication recipients: a peer known only through a static route', { timeout: 180_000 }, () => {
+	const started = [];
+	let edge, core;
+
+	before(async () => {
+		// without the system database no hdb_nodes row reaches the other node
+		[edge, core] = await startPair(
+			started,
+			['data'],
+			[
+				{ sends: true, receives: false },
+				{ sends: false, receives: true },
+			]
+		);
+		await createTable(edge, 'data');
+		await createTable(core, 'data');
+		await write(edge, 'from-edge', { replicatedConfirmation: 0 });
+		await holds(core, 'from-edge');
+	});
+
+	after(() => stopAndTeardownNodes(started.map((context) => context.harper)));
+
+	test('is counted, and its acknowledgment is received', async () => {
+		assert.deepStrictEqual(await knownNodes(edge), [edge.hostname]);
+		const confirmed = await write(edge, 'confirmed', { replicatedConfirmation: 1 });
+		assert.strictEqual(confirmed.status, 200, JSON.stringify(confirmed.body));
+		await holds(core, 'confirmed');
+		assertRefused(await write(edge, 'two-peers', { replicatedConfirmation: 2 }), 2, 1);
+	});
+
+	test('is not counted in the direction its route does not send', async () => {
+		assertRefused(await write(core, 'downstream'), 1, 0);
+	});
+});

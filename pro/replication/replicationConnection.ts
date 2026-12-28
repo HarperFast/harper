@@ -302,6 +302,7 @@ import { PassThrough, Transform, pipeline, type Readable } from 'node:stream';
 import { createInflate } from 'node:zlib';
 import { FrameWriter } from './frameWriter.ts';
 import { isExplicitDatabaseSubscription, tableReplicates } from './replicatedDatabases.ts';
+import { routeAuthorizesSend, rowAuthorizesSend } from './recipients.ts';
 import {
 	cloneAttemptSource,
 	cloneHoldsNewDatabases,
@@ -1552,17 +1553,7 @@ export async function shouldCloseSendAuthWatch(
 		node = undefined;
 	}
 	if (deps.isClosed()) return false;
-	return !(
-		node?.replicates === true ||
-		node?.replicates?.receives ||
-		// routeEntriesIncludePeer (not a strict source+database match): a self-record entry may omit
-		// `database` (a wildcard for all databases — what a full-replication neighbor's directional
-		// self-record advertises), and absent source means any peer. A strict `sub.database ===
-		// databaseName` here would reject a full-replication neighbor's per-database subscription once
-		// this node is opted-in to directional routing, silently stopping replication and
-		// reconnect-churning. (PR #572 review — Chris Barber.)
-		routeEntriesIncludePeer(node?.replicates?.receivesFrom, getThisNodeName(), databaseName)
-	);
+	return !rowAuthorizesSend(node, getThisNodeName(), databaseName);
 }
 
 /**
@@ -11073,12 +11064,7 @@ export function replicateOverWS(
 							// server-side handler has no subscription payload to read routeReplicates from, but it does
 							// have the raw replication `options` (with routes). A boolean/subscriptions-only route yields
 							// undefined here and keeps the existing dynamic hdb_nodes path. harper-pro#498.
-							const configSendDecision = sendRouteDirectional
-								? !!(
-										sendRouteDirectional.sends ||
-										routeEntriesIncludePeer(sendRouteDirectional.sendsTo, remoteNodeName, databaseName)
-									)
-								: undefined;
+							const configSendDecision = routeAuthorizesSend(sendRoute, remoteNodeName, databaseName);
 							if (configSendDecision === false) {
 								// Our config route to this peer does not authorize sending to them for this database;
 								// reject up front rather than optimistically wiring up the send path.

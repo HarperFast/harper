@@ -132,6 +132,7 @@ The wait has a limit (`timeout`, five minutes by default). When it runs out, the
 
 - the node cannot be reached (it keeps retrying until `timeout`, since a restarting node is briefly unreachable),
 - the node runs a version that cannot fence its writes,
+- a peer it sends a database to knows the node only through a configured route, as in a cluster set up with routes that does not replicate `system`: that peer cannot show that it receives every table, so the wait runs until `timeout`,
 - the node is the only owner of a shard in a database's [shard map](./residency.md#installed-maps), so its records exist nowhere else,
 - a database is stored on LMDB, which keeps no origin floors to confirm delivery with,
 - a database keeps its tables in more than one storage root (per-table `path`),

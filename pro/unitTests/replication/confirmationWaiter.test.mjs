@@ -38,7 +38,6 @@ import {
 	createConfirmationWaiter,
 	notifyConfirmedWaiters,
 	countAlreadyConfirmedPeers,
-	filterReplicationRecipients,
 	assertResidentsReachable,
 } from '#src/pro/replication/knownNodes';
 
@@ -502,28 +501,6 @@ describe('countAlreadyConfirmedPeers', () => {
 
 	it('returns an empty set when nothing is tracked yet', () => {
 		expect(countAlreadyConfirmedPeers(new Map(), 'data', 100)).to.deep.equal(new Set());
-	});
-});
-
-describe('filterReplicationRecipients', () => {
-	const nodes = [{ name: 'a' }, { name: 'b' }, { name: 'c' }];
-
-	it('returns every node for the legacy full-mesh self-record (true)', () => {
-		expect(filterReplicationRecipients(nodes, true, 'data')).to.deep.equal(nodes);
-	});
-
-	it('returns every node when there is no self-record at all', () => {
-		expect(filterReplicationRecipients(nodes, undefined, 'data')).to.deep.equal(nodes);
-	});
-
-	it('restricts to peers named in a directional sendsTo list', () => {
-		const selfReplicates = { sendsTo: [{ target: 'a' }, { target: 'c' }] };
-		expect(filterReplicationRecipients(nodes, selfReplicates, 'data')).to.deep.equal([nodes[0], nodes[2]]);
-	});
-
-	it('honors a database-scoped sendsTo entry', () => {
-		const selfReplicates = { sendsTo: [{ target: 'a', database: 'other-db' }] };
-		expect(filterReplicationRecipients(nodes, selfReplicates, 'data')).to.deep.equal([]);
 	});
 });
 

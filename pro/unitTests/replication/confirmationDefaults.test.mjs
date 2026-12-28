@@ -195,7 +195,10 @@ describe('peers this node is sending a database to', () => {
 		const b = registerResidencySender(store, database, 'node-b');
 		const e = registerResidencySender(store, database, 'node-e');
 		const nodes = server.nodes;
-		server.nodes = [{ name: 'node-b' }, { name: 'node-c' }];
+		server.nodes = [
+			{ name: 'node-b', replicates: true },
+			{ name: 'node-c', replicates: true },
+		];
 		try {
 			assert.strictEqual(lockConfirmersReachable(database, 1, new Set(), [['node-e', 'node-c']]), false);
 			assert.strictEqual(lockConfirmersReachable(database, 1, new Set(), [['node-b', 'node-c']]), true);

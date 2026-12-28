@@ -18,7 +18,8 @@ import {
 import { server } from '../../server/Server.ts';
 import { ClientError } from '../../utility/errors/hdbError.ts';
 import * as logger from '../../utility/logging/harper_logger.ts';
-import { getHDBNodeTable, getReplicationRecipients } from './knownNodes.ts';
+import { getHDBNodeTable } from './knownNodes.ts';
+import { getReplicationRecipients } from './recipients.ts';
 import { PING_TIMEOUT, copyHoleStatus, resolveDatabaseStores } from './replicationConnection.ts';
 
 const agreements = new WeakMap<object, Map<string, Map<string, Int32Array>>>();

@@ -32,7 +32,8 @@ import { ClientError, ServerError } from '../../utility/errors/hdbError.js';
 import { CONFIG_PARAMS } from '../../utility/hdbTerms.ts';
 import * as env from '../../utility/environment/environmentManager.js';
 import * as hdbLogger from '../../utility/logging/harper_logger.js';
-import { getHDBNodeTable, getReplicationRecipients } from './knownNodes.ts';
+import { getHDBNodeTable } from './knownNodes.ts';
+import { getReplicationRecipients, routeOnlyPeer } from './recipients.ts';
 import { ownLineage, recoveryEpochKeptPageCache, type OwnLineage } from './ownOriginRecovery.ts';
 import { receivesDirectlyFrom } from './subscriptionManager.ts';
 import { principalNodeName } from './recordLockRpc.ts';
@@ -141,7 +142,7 @@ function isSuperUser(request: any): boolean {
 }
 
 function authorize(request: any, operation: string): void {
-	if (!isSuperUser(request) && !principalNodeName(request))
+	if (!isSuperUser(request) && !principalNodeName(request) && !routeOnlyPeer(request?.hdb_user?.name))
 		throw new ClientError(`${operation} is accepted from cluster nodes and super users only`, 403);
 }
 
@@ -687,7 +688,14 @@ export async function drainNode(
 			}
 			let answers: Record<string, ReceivedFloor> | undefined;
 			try {
-				const receipt = await call(peer, peer === thisNode ? undefined : await withinBudget(nodeRecord(peer)), {
+				const peerRecord = peer === thisNode ? undefined : await withinBudget(nodeRecord(peer));
+				if (peer !== thisNode && !peerRecord) {
+					round.push(
+						`${peer} could not be asked for its receipt (${thisNode} has no address for it; run remove_node on ${name} instead)`
+					);
+					continue;
+				}
+				const receipt = await call(peer, peerRecord, {
 					operation: RECEIPT_OPERATION,
 					origin: name,
 					databases: peerDatabases,

@@ -59,10 +59,10 @@ import {
 	type Route,
 	getNodeURL,
 	selfNodeReplicates,
-	ownWriteRecipientNames,
 } from './knownNodes.ts';
 import { resetReplicationSharedStatus } from './sharedStatusSlots.ts';
 import { isExplicitDatabaseSubscription, isReplicatedDatabase } from './replicatedDatabases.ts';
+import { getReplicationRecipients, routeOnlyPeer } from './recipients.ts';
 import { ownPrivateUrls, samePrivateUrls } from './privatePaths.ts';
 import {
 	RECEIVING_STATUS_POSITION,
@@ -1533,10 +1533,10 @@ export function computeExclusionOrigins(databaseName: string): string[] {
 /**
  * Whether this node subscribes to `databaseName` directly from `nodeName`. Off the main thread the configured routes,
  * which take precedence over the peer's row, are not loaded, so it answers false only for what routes cannot change
- * (no row for the peer, a database this node does not replicate with it) and undefined otherwise.
+ * (neither a row nor a route for the peer, a database this node does not replicate with it) and undefined otherwise.
  */
 export function receivesDirectlyFrom(nodeName: string, databaseName: string): boolean | undefined {
-	const node = getHDBNodeTable().primaryStore.getSync(nodeName);
+	const node = getHDBNodeTable().primaryStore.getSync(nodeName) ?? routeOnlyPeer(nodeName);
 	if (!node) return false;
 	// a database it does not replicate with that peer never arrives from it, whether or not it exists here
 	if (
@@ -1736,7 +1736,7 @@ export async function startOnMainThread(options) {
 				selfCatchupOfDatabase.set(dbName, lastTimeInAuditStore(table.auditStore) as number);
 				try {
 					const synced = openOwnOriginRecoveryEpoch(dbName, table.auditStore, table.dbisDB, continuity, () =>
-						ownWriteRecipientNames(dbName)
+						getReplicationRecipients(dbName).map((peer) => peer.name)
 					);
 					if (synced) epochSyncs.push({ database: dbName, synced });
 				} catch (error) {

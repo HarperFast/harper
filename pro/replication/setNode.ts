@@ -11,6 +11,7 @@ import Joi from 'joi';
 import { get } from '../../utility/environment/environmentManager.js';
 import { CONFIG_PARAMS } from '../../utility/hdbTerms.ts';
 import { ensureNode, computeSelfReplicates, getConfiguredRoutes } from './subscriptionManager.ts';
+import { routeOnlyPeer } from './recipients.ts';
 import { getHDBNodeTable } from './knownNodes.ts';
 import { sendOperationToNode, urlToNodeName } from './replicator.ts';
 import { getThisNodeName, hostnameToUrl, getThisNodeUrl } from '../../server/nodeName.ts';
@@ -414,7 +415,13 @@ export async function removeNodeFromTable(
 	if (force)
 		drained = '; removed without waiting for its writes to reach its peers, so writes only it held may be lost';
 	else {
-		const fence = await drain(name, record, timeoutMs, sendOperation, (peer) => hdbNodes.get(peer));
+		const fence = await drain(
+			name,
+			record,
+			timeoutMs,
+			sendOperation,
+			async (peer) => (await hdbNodes.get(peer)) ?? routeOnlyPeer(peer)
+		);
 		const peers = new Set(Object.values(fence.databases).flatMap((database) => database.peers));
 		drained = peers.size
 			? `; its writes reached ${peers.size} peer${peers.size === 1 ? '' : 's'} before it was removed`
