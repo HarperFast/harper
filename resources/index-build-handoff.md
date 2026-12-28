@@ -13,7 +13,7 @@ A thread that opened an index under other options, or for the previous contents,
 1. Every thread reloads, replaces a handle whose definition changed, marks it `awaitingClear`, and answers once no commit staged before that is outstanding (`adoptIndexBuilds`). From then on `updateIndices` skips the index and only validates the value.
 2. The builder takes the index's runner lock, clears once and publishes the build's id in shared memory (`publishClearedBuild`). A thread that reloads later reads that id to tell whether the store is ready.
 3. Every thread reloads again and admits writes. Only then does the scan start, so it adds every entry whose write was skipped.
-4. The build drops what the store already holds before it scans (`dropEarlierEntries`). Threads are admitted one after another, so one that was still fenced can have changed or deleted a row whose entry an admitted thread had written, and the scan cannot find an entry that is no longer true.
+4. The build then drops what admitted threads have written, before it scans. Threads are admitted one after another, so one that was still fenced can have changed or deleted a row whose entry an admitted thread had written, and the scan cannot find an entry that is no longer true. A plain store is cleared again, under the same lock: a commit before that clear is a row the scan reads, and one after it keeps its entry. A graph is not, because a write staged against its nodes would commit links to nodes that are gone; only the nodes of missing rows are removed (`dropNodesOfMissingRows`), and the scan corrects the others.
 
 What must hold:
 
@@ -24,6 +24,6 @@ What must hold:
 - **Only its runner resets a native index.** The builder removes the durable cursor, and flushes that, before the row stops saying that a build is running, so a crash leaves either the claim or a missing cursor, and both rebuild.
 - **The build inserts each custom-index row in its own optimistic transaction**, and reads the row again when it is refused. A blind write would replace the entry point or a neighbour list that a writer had just committed, and cut rows off from search.
 
-Not covered: an index added to a table without records claims no build, since every first write of a new attribute would then answer 503, so a first insert that was already staged misses the index. Step 4 removes a plain entry by its decoded key, so it misses one whose id has a binary part that decodes to a string. A query that selects only the id and the indexed attribute can return such an entry, because it never loads the row.
+Not covered: an index added to a table without records claims no build, since every first write of a new attribute would then answer 503, so a first insert that was already staged misses the index.
 
 LMDB has none of this ([#4256](https://github.com/HarperFast/harper/issues/4256)): its build clears without waiting, and feeds a custom index outside a transaction.

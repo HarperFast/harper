@@ -139,6 +139,40 @@ describe('an index build that starts from nothing, with other threads holding th
 		});
 	}
 
+	it('answers no query from an entry that a still fenced thread made untrue, whatever bytes its id has', async () => {
+		const worker = await start();
+		const declareTagged = (options, tag) =>
+			table({
+				table: 'UnevenFenceBinary',
+				database: DATABASE,
+				attributes: [
+					{ name: 'id', isPrimaryKey: true },
+					{ name: 'tag', type: 'String', ...tag },
+					{ name: 'vec', type: 'Array', indexed: { type: 'HNSW', ...options } },
+				],
+			});
+		const Table = declareTagged(COSINE);
+		await Table.put({ id: 'kept', tag: 'kept', vec: vectorOf(0) });
+		await worker.call('open', { table: 'UnevenFenceBinary' });
+		await worker.call('holdFence', { table: 'UnevenFenceBinary' });
+		const Changed = declareTagged(EUCLIDEAN, { indexed: true });
+		await waitFor(() => worker.events.length > 0 && !Changed.indices.vec.awaitingClear, 20000);
+		// decodes to a string, which encodes to other bytes
+		const moved = [1, Buffer.from([0x80, 0])];
+		await Changed.put({ id: moved, tag: 'old', vec: vectorOf(900) });
+		assert.strictEqual([...Changed.indices.tag.getRange({ start: 'old', end: 'old\u0001' })].length, 1);
+		await worker.call('putOpened', { table: 'UnevenFenceBinary', id: moved, seed: 901, tag: 'new' });
+		await worker.call('releaseFence');
+		await Changed.indexingOperation;
+		const tagged = async (value) => {
+			const tags = [];
+			const conditions = [{ attribute: 'tag', value }];
+			for await (const { tag } of Changed.search({ conditions, select: ['id', 'tag'] })) tags.push(tag);
+			return tags;
+		};
+		assert.deepStrictEqual([await tagged('old'), await tagged('new')], [[], ['new']]);
+	});
+
 	it('fences a job worker, and a thread that starts during the build', async () => {
 		const job = await start(THREAD_TYPES.JOB);
 		const Table = await populate('LateThread', COSINE);

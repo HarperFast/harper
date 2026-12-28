@@ -29,6 +29,7 @@ const {
 	changeWhileHeld,
 	conflictCommits,
 } = require('./indexHandoffFixture.js');
+const { rawIndexEntries, expectedIndexEntries } = require('./nullIndexDamage.js');
 
 describe('an index build that starts from nothing', function () {
 	if (process.env.HARPER_STORAGE_ENGINE === 'lmdb') return;
@@ -165,6 +166,46 @@ describe('an index build that starts from nothing', function () {
 				const [nearest] = await search(Changed, vectorOf(seed), 5);
 				assert.strictEqual(nearest, { 900: 'new', 901: rowId(1), 902: 'straddling' }[seed]);
 			}
+		});
+
+		it('keeps the plain entry of every write that commits on either side of the second clear', async () => {
+			const declareTagged = (tag) =>
+				table({
+					table: 'SecondClear',
+					database: DATABASE,
+					attributes: [
+						{ name: 'id', isPrimaryKey: true },
+						{ name: 'tag', type: 'String', ...tag },
+					],
+				});
+			const Table = declareTagged();
+			for (let i = 0; i < ROWS; i++) await Table.put({ id: rowId(i), tag: `tag-${i}` });
+			const Changed = declareTagged({ indexed: true });
+			const { tag } = Changed.indices;
+			const clearing = tag.clearAsync ? 'clearAsync' : 'clear';
+			const clear = tag[clearing];
+			let clears = 0;
+			tag[clearing] = async function () {
+				if (++clears === 1) return clear.call(this);
+				await Changed.put({ id: 'before', tag: 'before' });
+				await Changed.put({ id: rowId(1), tag: 'before' });
+				let commitStaged;
+				const staged = transaction(async (context) => {
+					await Changed.put({ id: 'straddling', tag: 'straddling' }, context);
+					await Changed.put({ id: rowId(2), tag: 'straddling' }, context);
+					await new Promise((resolve) => (commitStaged = resolve));
+				});
+				await waitFor(() => commitStaged);
+				await clear.call(this);
+				assert.deepStrictEqual([...tag.getRange({ start: true })], []);
+				commitStaged();
+				await staged;
+				await Changed.put({ id: rowId(3), tag: 'after' });
+				await Changed.delete(rowId(4));
+			};
+			await Changed.indexingOperation;
+			assert.strictEqual(clears, 2);
+			assert.deepStrictEqual(rawIndexEntries(Changed, 'tag'), expectedIndexEntries(Changed, 'tag'));
 		});
 
 		it('removes the native file only once its runner has let go', async () => {
