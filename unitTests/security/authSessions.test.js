@@ -781,14 +781,16 @@ describe('authentication session helpers', function () {
 			await databases.system.hdb_session.delete(sessionIdOf(cookie));
 		});
 
-	/** Starts an update and returns once it has read its row, if it reads one. The function returned lets it write. */
+	/** Starts an update and returns once it has read its row. The function returned lets it write. */
 	async function holdBeforeWrite(update) {
 		const sessions = databases.system.hdb_session;
 		const { get } = sessions;
+		let hasRead = false;
 		const read = Promise.withResolvers();
 		const released = Promise.withResolvers();
 		sessions.get = async (...args) => {
 			const row = await get.apply(sessions, args);
+			hasRead = true;
 			read.resolve();
 			await released.promise;
 			return row;
@@ -800,6 +802,7 @@ describe('authentication session helpers', function () {
 			delete sessions.get;
 		}
 		await Promise.race([read.promise, stored]);
+		assert.ok(hasRead);
 		return () => (released.resolve(), stored);
 	}
 
@@ -850,25 +853,33 @@ describe('authentication session helpers', function () {
 		await databases.system.hdb_session.delete(sessionIdOf(sessionCookie(response)));
 	});
 
-	it('goes by a new sign-in, not by updates of the signed-out session that it ended', async () => {
-		const signIn = async (cookie) =>
-			sessionCookie((await authenticate(remoteRequest(cookie && { cookie }), SIGN_INS['login()'])).response);
-		const first = await signIn();
-		const [early, ...late] = [0, 1, 2, 3].map(() => remoteRequest({ cookie: first }));
-		await authenticate(early);
-		await authenticate(remoteRequest({ cookie: first }), ({ session }) => signOut(session));
-		for (const request of late) await authenticate(request);
-		const copy = { ...late[0].session };
-		const writes = []; // of updates that have read the row
-		for (const { session } of [early, late[0]]) writes.push(await holdBeforeWrite(() => save(1)(session)));
-		const second = await signIn(first);
-		for (const update of [...writes, () => late[1].session.update(copy), () => leaveOutUser(late[2].session)]) {
-			await update();
-			const { user } = await authenticate(remoteRequest({ cookie: `${first}; ${second}` }));
-			assert.strictEqual(user?.username, 'admin');
-		}
-		for (const cookie of [first, second]) await databases.system.hdb_session.delete(sessionIdOf(cookie));
-	});
+	for (const kind of ['', "provider's "])
+		it(`goes by a new sign-in, not by updates of the signed-out ${kind}session that it ended`, async () => {
+			const sessions = databases.system.hdb_session;
+			const signIn = async (cookie) =>
+				sessionCookie((await authenticate(remoteRequest(cookie && { cookie }), SIGN_INS['login()'])).response);
+			const first = kind ? `example.com-hdb-session=idp_${randomUUID()}` : await signIn();
+			if (kind) await sessions.put({ id: sessionIdOf(first) });
+			const [early, leaving, ...late] = [0, 1, 2, 3, 4].map(() => remoteRequest({ cookie: first }));
+			for (const request of [early, leaving]) await authenticate(request);
+			await authenticate(remoteRequest({ cookie: first }), ({ session }) => signOut(session));
+			for (const request of late) await authenticate(request);
+			const copy = { ...late[0].session };
+			const writes = []; // of updates that have read the row
+			for (const { session } of [early, late[0]]) writes.push(await holdBeforeWrite(() => save(1)(session)));
+			const second = await signIn(first);
+			for (const update of [
+				...writes,
+				() => signOut(leaving.session),
+				() => late[1].session.update(copy),
+				() => leaveOutUser(late[2].session),
+			]) {
+				await update();
+				const { user } = await authenticate(remoteRequest({ cookie: `${first}; ${second}` }));
+				assert.strictEqual(user?.username, 'admin');
+			}
+			for (const cookie of [first, second]) await sessions.delete(sessionIdOf(cookie));
+		});
 
 	it('keeps a sign-out that another node stored before a save began, but that arrives after its read', async () => {
 		const cookie = sessionCookie((await authenticate(remoteRequest(), SIGN_INS['login()'])).response);
@@ -923,7 +934,7 @@ describe('authentication session helpers', function () {
 	});
 
 	it('keeps a sign-out after many saves, while versions are ahead of a system clock that was set back', async () => {
-		const ahead = Date.now() + 300;
+		const ahead = Date.now() + 1000;
 		raiseTimestampFloor(ahead); // the clock of RocksDB, and the one of LMDB
 		new Float64Array(getMonotonicClockBuffer())[0] = ahead;
 		const cookie = sessionCookie((await authenticate(remoteRequest(), SIGN_INS['login()'])).response);
@@ -932,6 +943,7 @@ describe('authentication session helpers', function () {
 		});
 		assert.strictEqual((await storedSession(cookie)).step, 20);
 		await authenticate(remoteRequest({ cookie }), (other) => signOut(other.session));
+		assert.ok(Date.now() < ahead, 'the system clock was still behind');
 		assert.strictEqual((await storedSession(cookie)).user, null);
 		await databases.system.hdb_session.delete(sessionIdOf(cookie));
 		await waitFor(() => Date.now() > ahead);

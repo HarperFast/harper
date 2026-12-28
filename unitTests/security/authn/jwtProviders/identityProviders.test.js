@@ -902,9 +902,9 @@ describe('identity providers (#5166)', function () {
 			});
 
 			it('lets no earlier copy of a provider session undo a sign-out, account switch or login made since', async () => {
-				for (const replace of [
-					(other) => other.session.update({ user: null }),
-					(other) => other.login('admin', 'password'),
+				for (const [replace, storedUser] of [
+					[(other) => other.session.update({ user: null }), null],
+					[(other) => other.login('admin', 'password'), undefined],
 				]) {
 					const { response } = await authenticate(
 						request({ 'authorization': `Bearer ${sign()}`, 'x-hdb-session': 'create' })
@@ -920,7 +920,11 @@ describe('identity providers (#5166)', function () {
 						});
 						assert.strictEqual(await principalRow(sessionId), undefined, 'the replacement ended it');
 						// the stale request still holds its copy of the session, and replaces the row with it
-						await stale.session.update({ ...stale.session, theme: 'dark' });
+						for (const change of [{ theme: 'dark' }, { theme: 'light' }, { user: null }]) {
+							await stale.session.update({ ...stale.session, ...change });
+							const stored = await databases.system.hdb_session.get(sessionId);
+							assert.deepStrictEqual([stored.user, stored.theme], [storedUser, change.theme]);
+						}
 						return { status: 200, headers: new Headers() };
 					});
 					assert.strictEqual(await principalRow(sessionId), undefined, String(replace));

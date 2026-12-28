@@ -877,7 +877,6 @@ async function storeSession(this: SessionState, updatedSession, values, { setsUs
 		} else if (providerExpiresAt !== undefined) expiresAt = Math.min(expiresAt ?? providerExpiresAt, providerExpiresAt);
 	}
 	const endingSession = signsIn ? sessionId : undefined;
-	const checksUser = !signsIn && (sessionUser === null || (sessionUser && (values.user || !setsUser)));
 	// the row of a session that was signed out says so from then on, because the choice between two cookies goes by it
 	let signedOut = signsOut || (!signsIn && sessionUser !== undefined && !values.user);
 	let knownUser = signedOut ? null : values.user;
@@ -885,17 +884,19 @@ async function storeSession(this: SessionState, updatedSession, values, { setsUs
 	if (sessionHeaders) sessionHeaders.headers = addedHeaders;
 	const sessions = getSessionTable();
 	let timestamp: number | undefined;
-	if (checksUser) {
+	// not for a session that never had a user, because no other request can have signed that out
+	if (!signsIn && (sessionUser !== undefined || isProviderSessionId(id))) {
 		const read: { lastModified?: number } = {};
 		const startedAt = Date.now(); // not after the read: a pause there could make this update newer than a sign-out
 		const stored = await sessions.get(id, read);
-		if (stored?.user !== sessionUser) {
+		if (!stored || stored.user !== sessionUser) {
 			// another request has signed that user out or in, so no copy of the session from before counts, now or later
+			if (values.user || !setsUser) knownUser = sessionUser ?? null; // a provider session names none
 			delete values.user;
-			knownUser = sessionUser;
 			signedOut = stored?.user === null;
 		}
-		if (values.user || stored?.user === null) {
+		if (stored?.user === null) signsOut = false; // the principal has gone with the sign-out
+		if (stored && (!signedOut || stored.user === null)) {
 			// Dated just after the row it goes by: a sign-out or sign-in stored since then is newer, so that storage drops this
 			// update. With one of the smallest steps for each millisecond since that row, the later of two overlapping updates
 			// wins. No more than one while the system clock is behind the versions: those of other writes do the same then.
