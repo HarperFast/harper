@@ -278,9 +278,9 @@ export async function authentication(request, nextHandler) {
 						stored = await sessions.get(id);
 						principalRow = await principalRead;
 					} else stored = await sessions.get(id);
-					// A browser sends two of them, the older first, once a sign-in under changed `authentication.cookie.domains`
-					// has set the second and ended the session of the first. A late update can store that one again, with no
-					// `user`. A session that was signed out has `user: null`, and counts: the sign-out holds.
+					// A browser sends two of them, the older first, if they were set for different `authentication.cookie.domains`.
+					// After a sign-in has ended the session of the first, a late update can store it again, with no `user`. A
+					// session that was signed out has `user: null`, and counts: the sign-out holds.
 					const counts = stored?.user !== undefined || principalRow || principalFault;
 					if (counts || (stored && !session)) {
 						session = stored;
@@ -876,8 +876,10 @@ async function storeSession(this: SessionState, updatedSession, values, { setsUs
 		} else if (providerExpiresAt !== undefined) expiresAt = Math.min(expiresAt ?? providerExpiresAt, providerExpiresAt);
 	}
 	const endingSession = signsIn ? sessionId : undefined;
-	const checksUser = !signsIn && sessionUser && (values.user || !setsUser);
-	let knownUser = values.user;
+	const checksUser = !signsIn && (sessionUser === null || (sessionUser && (values.user || !setsUser)));
+	// the row of a session that was signed out says so from then on, because the choice between two cookies goes by it
+	let signedOut = signsOut || (!signsIn && sessionUser !== undefined && !values.user);
+	let knownUser = signedOut ? null : values.user;
 	// before the write, because the response of code that does not wait for it can leave first
 	if (sessionHeaders) sessionHeaders.headers = addedHeaders;
 	const sessions = getSessionTable();
@@ -887,25 +889,27 @@ async function storeSession(this: SessionState, updatedSession, values, { setsUs
 		const startedAt = Date.now(); // not after the read: a pause there could make this update newer than a sign-out
 		const stored = await sessions.get(id, read);
 		if (stored?.user !== sessionUser) {
-			// another request has signed that user out, so no copy of the session from before signs them in, now or later
+			// another request has signed that user out or in, so no copy of the session from before counts, now or later
 			delete values.user;
 			knownUser = sessionUser;
-		} else if (values.user) {
+			signedOut = stored?.user === null;
+		} else if (values.user || !sessionUser) {
 			// Dated just after the row it goes by: a sign-out stored since then is newer, so that storage drops this update.
 			// With one of the smallest steps for each millisecond since that row, the later of two overlapping updates wins. No
 			// more than one while the system clock is behind the versions: those of other writes move on by one as well then.
 			const { lastModified } = read;
 			const step = timestampAbove(lastModified) - lastModified;
-			timestamp = lastModified + Math.max(startedAt - lastModified, 1) * step;
+			timestamp = lastModified + Math.max(Math.floor(startedAt - lastModified) + 1, 1) * step;
 		}
 	}
+	const row = signedOut ? { ...values, user: null } : values;
 	if (pendingPrincipal || endingSession || signsOut) {
 		// one transaction, so no failure or crash leaves an ended session signed in or a new one half stored
 		await transaction({}, async (txn) => {
 			const inTransaction = { transaction: txn };
 			// first what can fail to encode, because LMDB does not undo the writes before that
 			if (pendingPrincipal) await sessions.put(pendingPrincipal, { expiresAt: providerExpiresAt, transaction: txn });
-			await sessions.put(values, { expiresAt, transaction: txn });
+			await sessions.put(row, { expiresAt, transaction: txn });
 			if (signsOut) await sessions.delete(PRINCIPAL_ROW_PREFIX + id, inTransaction);
 			if (endingSession) {
 				if (isProviderSessionId(endingSession))
@@ -913,7 +917,7 @@ async function storeSession(this: SessionState, updatedSession, values, { setsUs
 				await sessions.delete(endingSession, inTransaction);
 			}
 		});
-	} else await sessions.put(values, { expiresAt, timestamp });
+	} else await sessions.put(row, { expiresAt, timestamp });
 	this.sessionId = id;
 	this.sessionUser = knownUser;
 	this.providerExpiresAt = providerExpiresAt;

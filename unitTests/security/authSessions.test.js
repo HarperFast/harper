@@ -259,7 +259,7 @@ describe('authentication session helpers', function () {
 			assert.strictEqual(response.headers.has('Set-Cookie'), Boolean(startsSession));
 			const current = startsSession ? sessionCookie(response) : known;
 			const { user, step } = await storedSession(current);
-			assert.deepStrictEqual({ user, step }, { user: undefined, ...update, step: 3 });
+			assert.deepStrictEqual({ user, step }, { user: earlier && null, ...update, step: 3 });
 			if (startsSession) assert.ok(!(await storedSession(known)), 'the earlier session has ended');
 			await databases.system.hdb_session.delete(sessionIdOf(current));
 		}
@@ -325,13 +325,28 @@ describe('authentication session helpers', function () {
 			const many = await authenticate(remoteRequest({ cookie: `${`${ended}; `.repeat(before)}${current}` }));
 			assert.strictEqual(many.user?.username, user);
 		}
-		const other = sessionCookie((await authenticate(remoteRequest(), SIGN_INS['login()'])).response);
-		const twoSignIns = () => remoteRequest({ cookie: `${current}; ${other}` });
-		await authenticate(twoSignIns(), (request) => request.session.update({ user: null }));
-		assert.strictEqual((await authenticate(twoSignIns())).user, undefined, 'the sign-out holds');
-		assert.strictEqual((await authenticate(remoteRequest({ cookie: other }))).user?.username, 'admin');
-		await sessions.delete(sessionIdOf(other));
 		await sessions.delete(sessionIdOf(current));
+	});
+
+	it('keeps a sign-out from the first of two signed-in sessions through later updates', async () => {
+		const signIn = async () => sessionCookie((await authenticate(remoteRequest(), SIGN_INS['login()'])).response);
+		for (const signOut of [{ user: null }, { user: undefined }, { theme: 'dark' }]) {
+			const cookies = [await signIn(), await signIn()];
+			const both = () => remoteRequest({ cookie: cookies.join('; ') });
+			const running = both();
+			await authenticate(running);
+			const updates = [
+				() => authenticate(both(), ({ session }) => session.update({ ...signOut })),
+				() => running.session.update({ ...running.session, step: 1 }), // a copy from before the sign-out
+				() => authenticate(both(), ({ session }) => session.update({ step: 2 })),
+			];
+			for (const [i, update] of updates.entries()) {
+				await update();
+				assert.strictEqual((await authenticate(both())).user, undefined, `${Object.keys(signOut)}, update ${i}`);
+			}
+			assert.strictEqual((await authenticate(remoteRequest({ cookie: cookies[1] }))).user?.username, 'admin');
+			for (const cookie of cookies) await databases.system.hdb_session.delete(sessionIdOf(cookie));
+		}
 	});
 
 	it('issues no cookie for an update under one whose session has ended', async () => {
@@ -743,9 +758,9 @@ describe('authentication session helpers', function () {
 		await databases.system.hdb_session.delete(sessionIdOf(cookie));
 	});
 
-	for (const [name, endSession] of [
-		['a sign-out', (other) => other.session.update({ user: null })],
-		['a new sign-in', (other) => other.login('admin', 'password')],
+	for (const [name, endSession, storedUser] of [
+		['a sign-out', (other) => other.session.update({ user: null }), null],
+		['a new sign-in', (other) => other.login('admin', 'password'), undefined],
 	])
 		it(`keeps a session ended by ${name} without its user when a request that loaded it before updates it`, async () => {
 			const login = await authenticate(remoteRequest(), (request) => request.login('admin', 'password'));
@@ -756,7 +771,7 @@ describe('authentication session helpers', function () {
 				for (const [step, source] of [{}, copy, copy, request.session, copy].entries()) {
 					await request.session.update({ ...source, step });
 					const stored = await storedSession(cookie);
-					assert.deepStrictEqual([stored.user, stored.step], [undefined, step]);
+					assert.deepStrictEqual([stored.user, stored.step], [storedUser, step]);
 					assert.ok(
 						!('user' in request.session),
 						'a spread that names a user, even undefined, ends a provider session'
@@ -822,6 +837,24 @@ describe('authentication session helpers', function () {
 			await databases.system.hdb_session.delete(sessionIdOf(cookie));
 		});
 
+	it('goes by a new sign-in, not by updates of the signed-out session that it ended', async () => {
+		const signIn = async (cookie) =>
+			sessionCookie((await authenticate(remoteRequest(cookie && { cookie }), SIGN_INS['login()'])).response);
+		const first = await signIn();
+		await authenticate(remoteRequest({ cookie: first }), ({ session }) => signOut(session));
+		const requests = [0, 1, 2].map(() => remoteRequest({ cookie: first }));
+		for (const request of requests) await authenticate(request);
+		const copy = { ...requests[0].session };
+		const write = await holdBeforeWrite(() => requests[0].session.update(copy)); // it has read the row
+		const second = await signIn(first);
+		for (const update of [write, () => requests[1].session.update(copy), () => leaveOutUser(requests[2].session)]) {
+			await update();
+			const { user } = await authenticate(remoteRequest({ cookie: `${first}; ${second}` }));
+			assert.strictEqual(user?.username, 'admin');
+		}
+		for (const cookie of [first, second]) await databases.system.hdb_session.delete(sessionIdOf(cookie));
+	});
+
 	it('keeps a sign-out that another node stored before a save began, but that arrives after its read', async () => {
 		const cookie = sessionCookie((await authenticate(remoteRequest(), SIGN_INS['login()'])).response);
 		const request = remoteRequest({ cookie });
@@ -850,6 +883,27 @@ describe('authentication session helpers', function () {
 			Date.now = now;
 		}
 		assert.strictEqual((await storedSession(cookie)).user, null);
+		await databases.system.hdb_session.delete(sessionIdOf(cookie));
+	});
+
+	it('keeps the later of two saves that began in neighboring milliseconds', async () => {
+		const { now } = Date;
+		const at = now();
+		const cookie = `example.com-hdb-session=${randomUUID()}`;
+		await databases.system.hdb_session.put({ id: sessionIdOf(cookie), user: 'admin' }, { timestamp: at - 9.5 });
+		const writes = [];
+		for (const step of [0, 1]) {
+			const request = remoteRequest({ cookie });
+			await authenticate(request);
+			Date.now = () => at + step;
+			try {
+				writes.push(await holdBeforeWrite(() => save(step)(request.session)));
+			} finally {
+				Date.now = now;
+			}
+		}
+		for (const write of writes) await write();
+		assert.strictEqual((await storedSession(cookie)).step, 1);
 		await databases.system.hdb_session.delete(sessionIdOf(cookie));
 	});
 
@@ -970,7 +1024,7 @@ describe('authentication session helpers', function () {
 			await authenticate(remoteRequest({ cookie }), (other) => other.session.update({ user: null }));
 			await request.session.update({ ...request.session, cart: ['widget'] });
 			const stored = await storedSession(cookie);
-			assert.deepStrictEqual([stored.user, stored.cart], [undefined, ['widget']]);
+			assert.deepStrictEqual([stored.user, stored.cart], [null, ['widget']]);
 			await databases.system.hdb_session.delete(sessionIdOf(cookie));
 		});
 	});

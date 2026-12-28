@@ -701,11 +701,11 @@ describe('identity providers (#5166)', function () {
 				try {
 					assert.ok(isProviderPrincipal((await authenticate(request({ cookie }))).user));
 					await authentication(request({ cookie }), async (authenticated) => {
-						await authenticated.session.update({ ...authenticated.session, user: null, theme: 'dark' });
+						await authenticated.session.update({ ...authenticated.session, user: undefined, theme: 'dark' });
 						return { status: 200, headers: new Headers() };
 					});
 					const stored = await databases.system.hdb_session.get(sessionId);
-					assert.strictEqual(stored.theme, 'dark');
+					assert.deepStrictEqual([stored.user, stored.theme], [null, 'dark']);
 					assert.strictEqual(await principalRow(sessionId), undefined);
 					assert.strictEqual((await authenticate(request({ cookie }))).user, undefined);
 				} finally {
