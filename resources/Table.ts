@@ -133,8 +133,8 @@ import {
 	failWholeTransactions,
 	fenceWholeTransactions,
 	isDispatching,
-	lowestUnsentKey,
 	routesTo,
+	unsentTail,
 } from './transactionBroadcast.ts';
 import { keyArrayToString } from './Resources.ts';
 import {
@@ -12156,7 +12156,7 @@ export function makeTable(options): TableResourceClass {
 								}
 								let leftToLive: number | undefined;
 								try {
-									leftToLive = lowestUnsentKey(liveRange);
+									leftToLive = unsentTail(liveRange)();
 								} catch (error) {
 									logger.error?.(`Subscription replay on ${tableName} could not read the transaction log`, error);
 									return void refuseReplay(

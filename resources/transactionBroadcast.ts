@@ -509,8 +509,8 @@ const INCOMPLETE_TRANSACTION = 'A transaction in the transaction log is incomple
  * Hands a `wholeTransactions` replay off to live delivery, in the turn its read reported done. `open` is what the
  * replay returned in part: the transaction the bound split, whose rest the broadcast reads next in that log. With
  * none, the caller sends `replayed` itself and this returns false. With one, the broadcast owes `replayed`: it
- * calls `deliverReplayed` after the split transaction's `end_txn`, when it leaves the key, with the `lowestUnsentKey` of
- * that moment, and this returns true.
+ * calls `deliverReplayed` after the split transaction's `end_txn`, when it leaves the key, with what its `unsentTail`
+ * reads then, and this returns true.
  * Throws the refusal for a transaction the bound did not split but tore, or one it cannot tell from another log's.
  */
 export function fenceWholeTransactions(
@@ -555,15 +555,19 @@ export function fenceWholeTransactions(
 	return true;
 }
 
-// the most entries a handoff reads that the broadcast has not: past it, `through` stays at the replay's start
+// the most entries a handoff reads that the broadcast has not, and logs it looks at: past it, `through` stays at the
+// replay's start
 const UNREAD_TAIL_LIMIT = 10_000;
 /**
- * The lowest key the broadcast has still to send: `nextKey`, of an entry it has read, or that of any it has not read.
- * `-Infinity` when that cannot be told; throws when a log cannot be read.
+ * A reader of the lowest key the broadcast has still to send: `nextKey`, of an entry it has read, or that of any it has
+ * not read, as `unreturnedTail` reads it.
  */
-export function lowestUnsentKey(range: TransactionLogIterable | undefined, nextKey?: number): number | undefined {
-	const unread = range?.lowestUnreturnedKey?.(UNREAD_TAIL_LIMIT);
-	return unread === undefined || nextKey < unread ? nextKey : unread;
+export function unsentTail(range: TransactionLogIterable | undefined, nextKey?: number): () => number | undefined {
+	const lowestUnread = range?.unreturnedTail?.(UNREAD_TAIL_LIMIT);
+	return () => {
+		const unread = lowestUnread?.();
+		return unread === undefined || nextKey < unread ? nextKey : unread;
+	};
 }
 
 /** What a `wholeTransactions` subscription whose listener failed ends with; the caller logs the original, which a peer is not sent. */
@@ -671,26 +675,25 @@ function leaveTransaction(
 			Number.isNaN(owedKey) ||
 			(owedKey === key && (logName === undefined || subscriptions.owedLogName === logName));
 		if (owed !== undefined && owedHere) {
-			// read once for all of them: any number can be owed the same transaction
-			let leftToLive: number | undefined;
-			let tailRead = false;
+			// one reader for all of them: any number can be owed the same transaction
+			let lowestUnsent: (() => number | undefined) | undefined;
 			for (const [subscription, { key: owedKey, logName: owedLog, deliverReplayed }] of owed) {
 				if (owedKey !== key || (logName !== undefined && owedLog !== logName)) continue;
-				if (!tailRead) {
-					try {
-						leftToLive = lowestUnsentKey(range, nextKey);
-						tailRead = true;
-					} catch (error) {
-						warn('A transaction log could not be read past a replayed transaction', error);
-						return failAllWholeTransactions(subscriptions, unreadableLog);
-					}
-				}
 				owed.delete(subscription);
 				subscription.txnInProgress = null;
 				if (!subscription.subscriptions) continue;
 				try {
 					subscription.listener(null, { type: 'end_txn' }, key, true);
-					if (subscription.subscriptions) deliverReplayed(leftToLive);
+					if (!subscription.subscriptions) continue;
+					let leftToLive: number | undefined;
+					try {
+						// after the listeners before it, which can run while another thread commits
+						leftToLive = (lowestUnsent ??= unsentTail(range, nextKey))();
+					} catch (error) {
+						warn('A transaction log could not be read past a replayed transaction', error);
+						return failAllWholeTransactions(subscriptions, unreadableLog);
+					}
+					deliverReplayed(leftToLive);
 				} catch (error) {
 					warn(error);
 					failWholeTransactions(subscription, deliveryFailure());

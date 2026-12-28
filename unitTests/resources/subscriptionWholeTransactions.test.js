@@ -510,8 +510,8 @@ describe('wholeTransactions subscriptions', () => {
 				const lowKey = Date.now();
 				await applyFromOrigin(T, 'low', { name: 'low' }, tailId, lowKey);
 				const range = registry.auditStore.subscriptionLogRange;
-				assert.strictEqual(range.lowestUnreturnedKey(1), -Infinity, 'a read past its limit bounds nothing');
-				assert.strictEqual(range.lowestUnreturnedKey(), lowKey);
+				assert.strictEqual(range.unreturnedTail(1)(), -Infinity, 'a read past its limit bounds nothing');
+				assert.strictEqual(range.unreturnedTail()(), lowKey);
 				const events = [];
 				const request = {
 					isCollection: true,
@@ -580,7 +580,7 @@ describe('wholeTransactions subscriptions', () => {
 						},
 					});
 				}
-				assert.strictEqual(logStore.subscriptionLogRange.lowestUnreturnedKey(), -Infinity);
+				assert.strictEqual(logStore.subscriptionLogRange.unreturnedTail()(), -Infinity);
 				const events = [];
 				opened.push(
 					await T.subscribe({
@@ -667,7 +667,7 @@ describe('wholeTransactions subscriptions', () => {
 						});
 					}
 					hideLow();
-					assert.strictEqual(logStore.subscriptionLogRange.lowestUnreturnedKey(), lowKey);
+					assert.strictEqual(logStore.subscriptionLogRange.unreturnedTail()(), lowKey);
 					assert.ok(appended, 'the later log was not read after the one that grows');
 					hideLow();
 					const { events } = await subscribe(T, { startTime });
@@ -743,6 +743,107 @@ describe('wholeTransactions subscriptions', () => {
 				}
 			});
 		}
+
+		it('reads on from its last read of the unread tails, and gives up on ones that keep growing', async () => {
+			const T = freshTable();
+			const ids = ['a', 'b', 'c'].map((name) => getIdOfRemoteNode(`whole-transactions-tail-${name}`, T.auditStore));
+			const opening = await T.subscribe({ isCollection: true, omitCurrent: true });
+			opened.push(opening);
+			const registry = opening.subscriptions.tables.envs;
+			const logStore = registry.auditStore;
+			const key = Date.now() + 60_000;
+			const restores = [];
+			try {
+				registry.passYielded = registry.notifyScheduled = true;
+				for (const id of ids) await applyFromOrigin(T, `first-${id}`, { name: 'first' }, id, key + id);
+				const range = logStore.subscriptionLogRange;
+				const lowestUnreturned = range.unreturnedTail();
+				assert.strictEqual(lowestUnreturned(), key + ids[0]);
+				await applyFromOrigin(T, 'low', { name: 'low' }, ids[0], key - 1);
+				let queries = 0;
+				let looks = 0;
+				const logs = [...logStore.logByName.values()];
+				for (const log of logs) {
+					const { query, getStats } = log;
+					restores.push(() => {
+						delete log.query;
+						delete log.getStats;
+					});
+					Object.defineProperty(log, 'query', {
+						configurable: true,
+						value: (options) => (queries++, query.call(log, options)),
+					});
+					Object.defineProperty(log, 'getStats', { configurable: true, value: () => (looks++, getStats.call(log)) });
+				}
+				assert.strictEqual(lowestUnreturned(), key - 1);
+				assert.strictEqual(queries, 1, 'it read a log that had not grown');
+				// one entry more in one log at each look, as another thread that never pauses would make it
+				const growing = logStore.logById(ids[1]);
+				let offset = 1_000;
+				Object.defineProperty(growing, 'getStats', {
+					configurable: true,
+					value: () => (looks++, { nextLogPosition: { sequence: 1_000, offset: ++offset } }),
+				});
+				Object.defineProperty(growing, 'query', {
+					configurable: true,
+					value: () =>
+						Object.assign([{ timestamp: key }], { position: { sequence: 1_000, offset }, close: () => queries++ }),
+				});
+				looks = 0;
+				const never = range.unreturnedTail(200);
+				assert.strictEqual(never(), -Infinity);
+				assert.ok(looks <= 200, `${looks} looks at ${logs.length} logs`);
+				looks = 0;
+				assert.strictEqual(never(), -Infinity);
+				assert.strictEqual(looks, 0, 'it read again after giving up');
+			} finally {
+				for (const restore of restores) restore();
+				registry.passYielded = registry.notifyScheduled = false;
+			}
+		});
+
+		it('takes the position of each owed replayed after the listeners called before it', async () => {
+			const T = freshTable();
+			const startTime = Date.now();
+			const lowKey = startTime + 1;
+			await delay(3);
+			const opening = await T.subscribe({ isCollection: true, omitCurrent: true });
+			opened.push(opening);
+			const registry = opening.subscriptions.tables.envs;
+			const range = registry.auditStore.subscriptionLogRange;
+			const { unreturnedTail } = range;
+			// as if another thread committed at lowKey while the second subscriber's end_txn listener ran
+			let committed = false;
+			let readers = 0;
+			try {
+				registry.passYielded = registry.notifyScheduled = true;
+				await writeTransaction(T, [0, 1, 2, 3, 4, 5, 6, 7]);
+				const broadcast = range[Symbol.iterator]();
+				for (let read = 0; read < 4;) if (broadcast.next().value.tableId === T.tableId) read++;
+				const first = await subscribe(T, { startTime });
+				const second = await subscribe(T, {
+					startTime,
+					listener(event) {
+						if (event.type === 'end_txn') committed = true;
+					},
+				});
+				range.unreturnedTail = (limit) => {
+					readers++;
+					const lowestUnreturned = unreturnedTail(limit);
+					return () => (committed ? lowKey : lowestUnreturned());
+				};
+				registry.passYielded = registry.notifyScheduled = false;
+				await T.put('last', { name: 'last' });
+				const replayed = ({ events }) => events.find((event) => event.type === 'replayed');
+				await waitFor(() => replayed(first) && replayed(second));
+				assert.ok(replayed(first).through > lowKey);
+				assert.ok(replayed(second).through < lowKey, 'the commit made during its end_txn is above its position');
+				assert.strictEqual(readers, 1, 'the tails were read afresh for each subscriber');
+			} finally {
+				range.unreturnedTail = unreturnedTail;
+				registry.passYielded = registry.notifyScheduled = false;
+			}
+		});
 
 		it('replays two commits one log made at one key as part of its single batch, with no signal between them', async () => {
 			const T = freshTable();
