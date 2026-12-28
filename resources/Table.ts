@@ -282,6 +282,9 @@ import {
 	isResumablePosition,
 	getDatabaseGeneration,
 	auditHistoryAbortMarked,
+	abortMarkedFrom,
+	endsAfter,
+	raiseAppliedMessageKey,
 	type AuditRecord,
 	revokeOwnLogWhole,
 } from './auditStore.ts';
@@ -442,7 +445,7 @@ export type Attribute = {
 };
 
 type MaybePromise<T> = T | Promise<T>;
-type LogPosition = { sequence: number; offset: number };
+type RawPosition = { sequence: number; offset: number };
 
 const NULL_WITH_TIMESTAMP = new Uint8Array(9);
 NULL_WITH_TIMESTAMP[8] = 0xc0; // null
@@ -457,7 +460,7 @@ type AppliedOrigin = {
 const appliedOriginsByTransaction = new WeakMap<object, AppliedOrigin>();
 const loggedMessagesByTransaction = new WeakMap<
 	object,
-	Map<string, { logged: Map<string, LogPosition | undefined> | null; markedFrom: LogPosition | null | undefined }>
+	Map<string, { logged: Map<string, RawPosition | undefined> | null; markedFrom: RawPosition | null | undefined }>
 >();
 // the storage-key encoding, so ids the store treats as one key match
 const messageIdentity = (tableId: number, id: Id, version: number) =>
@@ -17194,8 +17197,8 @@ export function makeTable(options): TableResourceClass {
 		txnLogKey: number,
 		nodeId: number,
 		includeLogPosition: boolean
-	): Map<string, LogPosition | undefined> | null {
-		let logged: Map<string, LogPosition | undefined> | null = null;
+	): Map<string, RawPosition | undefined> | null {
+		let logged: Map<string, RawPosition | undefined> | null = null;
 		for (const entry of auditStore.getRange({
 			start: txnLogKey,
 			exactStart: true,

@@ -81,7 +81,7 @@ type TrackedIterator = IterableIterator<TransactionEntry> & {
 	peek(): IteratorResult<TransactionEntry>;
 	close(): void;
 	/** The log's own iterator, the only thing rocksdb-js accepts as another reader's `until`. */
-	source: IterableIterator<TransactionEntry> & { readonly position: RawPosition };
+	source: LogQueryIterator;
 };
 type NamedTransactionEntry = TransactionEntry & { logName?: string };
 export type ExactStartFailure = 'missing' | 'incomplete' | 'duplicate';
