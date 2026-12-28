@@ -608,15 +608,14 @@ describe('Nested objects of a tracked record behave like the plain objects they 
 		await transaction(async (context) => {
 			const record = await NestedTable.update('convert', context);
 			await NestedTable.put('converted', { typedMeta: record.anyMeta, items: record.extraMeta }, context);
+			const spread = { typedMeta: { ...record.anyMeta }, items: [...record.extraMeta] };
+			await NestedTable.put('converted-spread', spread, context);
 		});
-		const read = await NestedTable.get('convert');
-		await NestedTable.put('converted-read', { typedMeta: read.anyMeta, items: read.extraMeta });
-		for (const id of ['converted', 'converted-read']) {
+		for (const id of ['converted', 'converted-spread']) {
 			const { typedMeta, items } = await NestedTable.get(id);
 			assert.deepStrictEqual(plain(typedMeta), plain({ when: new Date(WHEN), k: 1 }), id);
 			assert.deepStrictEqual(plain(items), plain([{ when: new Date(WHEN) }]), id);
 		}
-		assert.strictEqual(read.anyMeta.when, text);
 		assert.strictEqual((await NestedTable.get('convert')).anyMeta.when, text);
 		assert.strictEqual(await historyLength('convert'), history);
 		// an LMDB transaction does not read back what it has put

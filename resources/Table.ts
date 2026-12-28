@@ -12766,8 +12766,6 @@ export function makeTable(options): TableResourceClass {
 			const addError = (path: string, code: string, message: string) => {
 				(validationErrors || (validationErrors = [])).push({ path, code, message });
 			};
-			// a nested value can be shared with a stored record, so one that needs conversion is replaced, not edited
-			const replaceable = !Object.isFrozen(record);
 			const validateValue = (value, attribute: Attribute, name) => {
 				if (attribute.type && value != null) {
 					if (attribute.properties) {
@@ -12781,7 +12779,6 @@ export function makeTable(options): TableResourceClass {
 							);
 						} else {
 							const properties = attribute.properties;
-							let coerced = value;
 							for (let i = 0, l = properties.length; i < l; i++) {
 								const attribute = properties[i];
 								if (attribute.relationship || attribute.computed) {
@@ -12795,9 +12792,7 @@ export function makeTable(options): TableResourceClass {
 									continue;
 								}
 								const updated = validateValue(value[attribute.name], attribute, name + '.' + attribute.name);
-								if (updated === undefined) continue;
-								if (coerced === value && replaceable) coerced = { ...value };
-								coerced[attribute.name] = updated;
+								if (updated !== undefined) value[attribute.name] = updated;
 							}
 							if (attribute.sealed) {
 								for (const key in value) {
@@ -12810,7 +12805,6 @@ export function makeTable(options): TableResourceClass {
 									}
 								}
 							}
-							if (coerced !== value) return coerced;
 						}
 					} else {
 						switch (attribute.type) {
@@ -12892,14 +12886,11 @@ export function makeTable(options): TableResourceClass {
 							case 'array':
 								if (Array.isArray(value)) {
 									if (attribute.elements) {
-										let coerced = value;
 										for (let i = 0, l = value.length; i < l; i++) {
-											const updated = validateValue(value[i], attribute.elements, name + '[*]');
-											if (updated === undefined) continue;
-											if (coerced === value && replaceable) coerced = value.slice();
-											coerced[i] = updated;
+											const element = value[i];
+											const updated = validateValue(element, attribute.elements, name + '[*]');
+											if (updated !== undefined) value[i] = updated;
 										}
-										if (coerced !== value) return coerced;
 									}
 								} else addError(name, 'type', `Value ${stringify(value)} in property ${name} must be an Array`);
 

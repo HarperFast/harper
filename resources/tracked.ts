@@ -595,7 +595,7 @@ function setField(record, name: string, value) {
 		Object.defineProperty(record, name, { value, writable: true, enumerable: true, configurable: true });
 	else record[name] = value;
 }
-// the record a nested object edited by deleting keys from it is that object's own, so what is saved is a copy
+// after a delete, the object's record is a copy of its own that later deletes edit, so what is saved must not be it
 function copyWithoutDeletedKeys(state) {
 	return hasDeletedKeys(state) ? { ...state.getRecord() } : undefined;
 }
@@ -649,7 +649,6 @@ function materializeArray(target) {
 let hasTrackedValues = false;
 const TOO_DEEP = Symbol('too-deep');
 const MAX_UNCHECKED_DEPTH = 100;
-/** The value with every tracked object and array in it, which a spread carries along, replaced by its data */
 function plainData(value) {
 	if (!hasTrackedValues) return value;
 	try {
@@ -664,7 +663,10 @@ function withoutTracked(value, depth: number, visited?: Map<object, any>) {
 	const prototype = Object.getPrototypeOf(value);
 	let isArray = prototype === Array.prototype;
 	if (!isArray && prototype !== ObjectPrototype) {
-		if (isTracked(value)) return collapseData(value);
+		if (isTracked(value)) {
+			const data = collapseData(value);
+			return depth === 0 ? data : editableCopy(data);
+		}
 		isArray = Array.isArray(value);
 		if (!isArray && !isPlainObject(value)) return value;
 	}
@@ -690,7 +692,19 @@ function withoutTracked(value, depth: number, visited?: Map<object, any>) {
 	}
 	return copy ?? value;
 }
-/** plainData, copying a plain object or array itself, so a later edit of the assigned one is not in what is saved */
+// stored data that a plain object brings into a write: it is frozen or shared, and validation converts values in place
+function editableCopy(value) {
+	if (value === null || typeof value !== 'object') return value;
+	if (Array.isArray(value)) return value.map(editableCopy);
+	if (!isPlainObject(value)) return value;
+	const copy = { ...value };
+	for (const key in copy) {
+		const child = copy[key];
+		if (child !== null && typeof child === 'object') copy[key] = editableCopy(child);
+	}
+	return copy;
+}
+// copies a plain object or array itself too, so a later edit of the assigned one is not in what is saved
 function detachedData(value) {
 	const data = plainData(value);
 	if (data !== value) return data;
@@ -707,16 +721,16 @@ export function plainPayload(payload) {
 	if (typeof payload.toJSON === 'function') return payload;
 	let copy;
 	for (const key of Object.keys(payload)) {
-		const field = plainData(payload[key]);
-		if (field === payload[key]) continue;
+		const value = payload[key];
+		const field = isTracked(value) ? editableCopy(collapseData(value)) : plainData(value);
+		if (field === value) continue;
 		copy ??= Object.setPrototypeOf({ ...payload }, Object.getPrototypeOf(payload));
 		copy[key] = field;
 	}
 	return copy ?? payload;
 }
-/** A nested object given as a whole record or patch, as a plain object of its own */
 export function plainRoot(payload) {
-	return payload?.[TRACKED_STATE] ? { ...collapseData(payload) } : payload;
+	return payload?.[TRACKED_STATE] ? editableCopy(collapseData(payload)) : payload;
 }
 const hasOwnProperty = Object.prototype.hasOwnProperty;
 // a data member named getRecord (JSON can carry one) does not make a value a tracked wrapper
@@ -931,6 +945,7 @@ function sameOwnValue(value, recordValue) {
 	return value !== null && typeof value === 'object' && isPlainData(value) && sameContent(value, recordValue);
 }
 function sameContent(value, data) {
+	if (data === null || typeof data !== 'object') return false;
 	if (isDeepStrictEqual(value, data)) return true;
 	const plain = plainData(value);
 	return plain !== value && isDeepStrictEqual(plain, data);
