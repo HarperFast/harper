@@ -504,7 +504,6 @@ export class GenericTrackedObject<T extends object = any> {
 			return accessor ? accessor.get.call(target) : getUndeclaredProperty(target, name);
 		},
 		set(target, name, value, receiver) {
-			// an object that inherits from this one takes the property itself
 			if (receiver !== target.#proxy)
 				return Reflect.defineProperty(receiver, name, { value, writable: true, enumerable: true, configurable: true });
 			if (typeof name === 'symbol') return Reflect.set(target, name, value);
@@ -532,7 +531,10 @@ export class GenericTrackedObject<T extends object = any> {
 		getOwnPropertyDescriptor(target, name) {
 			if (typeof name === 'symbol') return Reflect.getOwnPropertyDescriptor(target, name);
 			if (!target.#holds(name)) return undefined;
-			let value = GenericTrackedObject.#proxyHandler.get(target, name, target.#proxy);
+			// listing keys reads every descriptor, so it must not run a resolver, which may list the keys itself
+			let value = target[RESOLVED_ACCESSORS]?.[name]
+				? getUndeclaredProperty(target, name)
+				: GenericTrackedObject.#proxyHandler.get(target, name, target.#proxy);
 			// an assigned Date or Bytes must not be editable through its descriptor
 			if (target.#changes?.[name] === value) value = detached(value);
 			return { value, writable: true, enumerable: true, configurable: true };
@@ -619,9 +621,12 @@ export function collapseData(target) {
 		if (value && typeof value === 'object') {
 			if (isOperation(value)) value = resolveOperation(value, copiedSource[key]);
 			else if (isTracked(value)) value = collapseData(value);
-			else if (Array.isArray(value)) value = plainData(value).slice();
 			// copying the enumerable keys of binary data would make an object of its bytes
-			else if (!ArrayBuffer.isView(value)) value = collapseData(plainData(value));
+			else if (!ArrayBuffer.isView(value)) {
+				const data = plainData(value);
+				if (data !== value) value = data;
+				else value = Array.isArray(value) ? Array.prototype.slice.call(value) : collapseData(value);
+			}
 		}
 		copiedSource[key] = value;
 	}
@@ -674,7 +679,7 @@ function withoutTracked(value, depth: number) {
 	const prototype = Object.getPrototypeOf(value);
 	let isArray = prototype === Array.prototype;
 	if (!isArray && prototype !== ObjectPrototype) {
-		if (value[TRACKED_STATE] || value instanceof TrackedArray) return editableData(value);
+		if (value[TRACKED_STATE] || value instanceof TrackedArray) return editableData(value, depth);
 		isArray = Array.isArray(value);
 		if (!isArray && prototype !== ChangeSet.prototype && !isPlainObject(value)) return value;
 	}
@@ -685,7 +690,7 @@ function withoutTracked(value, depth: number) {
 			const element = value[i];
 			if (element === null || typeof element !== 'object') continue;
 			const data = withoutTracked(element, depth + 1);
-			if (data !== element) (copy ??= value.slice())[i] = data;
+			if (data !== element) (copy ??= Array.prototype.slice.call(value))[i] = data;
 		}
 	} else {
 		for (const key in value) {
@@ -697,13 +702,14 @@ function withoutTracked(value, depth: number) {
 	}
 	return copy ?? value;
 }
-function editableData(value) {
+function editableData(value, depth: number) {
 	if (value === null || typeof value !== 'object') return value;
+	if (depth === MAX_DEPTH) throw TOO_DEEP;
 	const data = isTracked(value) ? collapseData(value) : value;
-	if (Array.isArray(data)) return data.map((element) => editableData(element));
+	if (Array.isArray(data)) return data.map((element) => editableData(element, depth + 1));
 	if (!isPlainObject(data)) return detached(data);
 	const copy = { ...data };
-	for (const key in copy) copy[key] = editableData(copy[key]);
+	for (const key in copy) copy[key] = editableData(copy[key], depth + 1);
 	return copy;
 }
 export { plainData as plainPayload };
@@ -712,10 +718,10 @@ export function assignedFields(value) {
 	return state ? (state.getChanges() ?? {}) : value;
 }
 export function plainRoot(payload) {
-	return payload?.[TRACKED_STATE] ? editableData(payload) : payload;
+	return payload?.[TRACKED_STATE] ? plainData(payload) : payload;
 }
 const hasOwnProperty = Object.prototype.hasOwnProperty;
-// a data member named getRecord (JSON can carry one) does not make a value a tracked wrapper
+// a data member named getRecord (JSON can carry one, but not a function) does not make a value a tracked wrapper
 function isTracked(value) {
 	return value?.[TRACKED_STATE] !== undefined || typeof value?.getRecord === 'function';
 }

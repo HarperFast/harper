@@ -778,6 +778,9 @@ describe('Nested objects of a tracked record behave like the plain objects they 
 			const cyclic = { branches: [] };
 			cyclic.branches.push(cyclic, cyclic, cyclic);
 			assert.strictEqual(plainPayload(cyclic), cyclic);
+			record.anyMeta.cyclic = cyclic;
+			assert.strictEqual(plainPayload(record.anyMeta), record.anyMeta);
+			delete record.anyMeta.cyclic;
 			let deep = { ...record.anyMeta };
 			for (let i = 0; i < 300; i++) deep = { deep };
 			assert.strictEqual(containsTracked(plainPayload(deep)), false);
@@ -866,6 +869,12 @@ describe('Nested objects of a tracked record behave like the plain objects they 
 			assert.throws(() => (nested.a = 'x'), /a must be an integer/);
 			nested.a = 2;
 			assert.strictEqual(nested.total, 3);
+
+			class Listing extends GenericTrackedObject {}
+			assignTrackedAccessors(Listing, {
+				attributes: [{ name: 'size', resolve: (record) => Object.keys(record).length }],
+			});
+			assert.strictEqual(new Listing({ a: 1, size: 9 }).size, 2);
 		});
 
 		it('defines a property only as an assignment would, and refuses to be frozen or cloned', () => {
