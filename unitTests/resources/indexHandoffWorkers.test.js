@@ -106,34 +106,38 @@ describe('an index build that starts from nothing, with other threads holding th
 		await assertFindsEveryRow(Changed);
 	});
 
-	it('keeps no entry of a row that a still fenced thread changed after an admitted one had written it', async () => {
-		const worker = await start();
-		const declareTagged = (options, tag) =>
-			table({
-				table: 'UnevenFence',
-				database: DATABASE,
-				attributes: [
-					{ name: 'id', isPrimaryKey: true },
-					{ name: 'tag', type: 'String', ...tag },
-					{ name: 'vec', type: 'Array', indexed: { type: 'HNSW', ...options } },
-				],
-			});
-		const Table = declareTagged(COSINE);
-		for (let i = 0; i < ROWS; i++) await Table.put({ id: rowId(i), tag: 'kept', vec: vectorOf(i) });
-		await worker.call('open', { table: 'UnevenFence' });
-		await worker.call('holdFence', { table: 'UnevenFence' });
-		const Changed = declareTagged(EUCLIDEAN, { indexed: true });
-		await waitFor(() => worker.events.length > 0 && !Changed.indices.vec.awaitingClear, 20000);
-		for (const id of ['moved', 'gone']) await Changed.put({ id, tag: 'old', vec: vectorOf(900) });
-		await worker.call('putOpened', { table: 'UnevenFence', id: 'moved', seed: 901, tag: 'new' });
-		await worker.call('deleteOpened', { table: 'UnevenFence', id: 'gone' });
-		await worker.call('releaseFence');
-		await Changed.indexingOperation;
-		assert.deepStrictEqual(rawIndexEntries(Changed, 'tag'), expectedIndexEntries(Changed, 'tag'));
-		const indexed = [...Changed.indices.vec.customIndex.indexedPrimaryKeys()].sort();
-		assert.deepStrictEqual(indexed, ['moved', ...Array.from({ length: ROWS }, (_, i) => rowId(i))].sort());
-		assert.strictEqual((await search(Changed, vectorOf(901), 5))[0], 'moved');
-	});
+	for (const [ids, idOf] of Object.entries({ string: rowId, composite: (i) => [1, i] })) {
+		it(`keeps no entry of a row that a still fenced thread changed after an admitted one had written it (${ids} ids)`, async () => {
+			const worker = await start();
+			const name = `UnevenFence${ids}`;
+			const declareTagged = (options, tag) =>
+				table({
+					table: name,
+					database: DATABASE,
+					attributes: [
+						{ name: 'id', isPrimaryKey: true },
+						{ name: 'tag', type: 'String', ...tag },
+						{ name: 'vec', type: 'Array', indexed: { type: 'HNSW', ...options } },
+					],
+				});
+			const Table = declareTagged(COSINE);
+			for (let i = 0; i < ROWS; i++) await Table.put({ id: idOf(i), tag: 'kept', vec: vectorOf(i) });
+			await worker.call('open', { table: name });
+			await worker.call('holdFence', { table: name });
+			const Changed = declareTagged(EUCLIDEAN, { indexed: true });
+			await waitFor(() => worker.events.length > 0 && !Changed.indices.vec.awaitingClear, 20000);
+			const [moved, gone] = [idOf(ROWS), idOf(ROWS + 1)];
+			for (const id of [moved, gone]) await Changed.put({ id, tag: 'old', vec: vectorOf(900) });
+			await worker.call('putOpened', { table: name, id: moved, seed: 901, tag: 'new' });
+			await worker.call('deleteOpened', { table: name, id: gone });
+			await worker.call('releaseFence');
+			await Changed.indexingOperation;
+			assert.deepStrictEqual(rawIndexEntries(Changed, 'tag'), expectedIndexEntries(Changed, 'tag'));
+			const indexed = [...Changed.indices.vec.customIndex.indexedPrimaryKeys()].map(String).sort();
+			assert.deepStrictEqual(indexed, Array.from({ length: ROWS + 1 }, (_, i) => String(idOf(i))).sort());
+			assert.deepStrictEqual((await search(Changed, vectorOf(901), 5))[0], moved);
+		});
+	}
 
 	it('fences a job worker, and a thread that starts during the build', async () => {
 		const job = await start(THREAD_TYPES.JOB);

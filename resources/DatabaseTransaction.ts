@@ -4233,7 +4233,7 @@ export class DatabaseTransaction implements Transaction {
 									}
 									// start delaying, back off to try to space out transactions and avoid excessive conflicts
 									const backoff = delay(Math.min(retries * retries, MAX_RETRY_DELAY_MS));
-									// waitForDrain() must outlast a logged backoff too, and settleCommitsStagedBefore() either kind
+									// waitForDrain() must outlast a logged backoff too
 									if (hasDurableLog(transaction, error as any))
 										trackOutstandingCommit(backoff, this.writes[0]?.store ?? this.db, this.startedFrom, transaction);
 									else trackRetryWait(backoff, (this.writes[0]?.store ?? this.db)?.rootStore, transaction);

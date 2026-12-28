@@ -6761,7 +6761,7 @@ async function reloadUntilLoaded(schema: string, tableName: string, branchPath?:
 	const held: any = databases[schema]?.[tableName];
 	for (let retryDelay = 100; ; retryDelay = Math.min(retryDelay * 2, 30_000)) {
 		await new Promise((resolve) => setTimeout(resolve, retryDelay).unref());
-		if (held?.primaryStore.rootStore.status === 'closed') return;
+		if (!branchPath && held?.primaryStore.rootStore.status === 'closed') return;
 		try {
 			if (branchPath) reloadBranchAt(branchPath);
 			else getDatabases();
@@ -7066,7 +7066,6 @@ async function runIndexing(Table, attributes, buildIds: Map<any, string>, branch
 					}
 				}
 			};
-			// Stages again on a fresh transaction when a writer's commit refuses it; false once this build has to stop.
 			const commitStaged = async (i: number, stage: (transaction: RocksTransaction) => void) => {
 				for (let refusals = 0; ;) {
 					const transaction = new RocksTransaction(primaryStore.store);
@@ -7098,8 +7097,7 @@ async function runIndexing(Table, attributes, buildIds: Map<any, string>, branch
 					if (!(await commitStaged(i, stage))) return;
 				}
 			};
-			// Threads are admitted one after another, so one that was still fenced can have changed or deleted a row whose
-			// entry an admitted one had written. The scan adds what is true, and cannot find what no longer is.
+			// The scan only adds, so it cannot correct an entry that is no longer true (index-build-handoff.md).
 			const dropEarlierEntries = async () => {
 				for (let i = 0; i < attributesLength; i++) {
 					const { dbi } = attributes[i];
@@ -7114,7 +7112,10 @@ async function runIndexing(Table, attributes, buildIds: Map<any, string>, branch
 								customIndex.index(entry, undefined, undefined, { transaction });
 						});
 						if (!committed) return false;
-						if (++visited % INDEXING_YIELD_INTERVAL === 0) await yieldEventTurn();
+						if (++visited % INDEXING_YIELD_INTERVAL === 0) {
+							await yieldEventTurn();
+							if (ownsNoRow() || restartSignalled()) return false;
+						}
 					}
 				}
 				return true;
@@ -7258,7 +7259,6 @@ async function runIndexing(Table, attributes, buildIds: Map<any, string>, branch
 			// before it are recomputed rather than sealed into the index.
 			for (;;) {
 				if (restarted && isRocks) {
-					// each clear has a build id of its own, since other threads admit writes by it
 					for (const attribute of attributes) {
 						const clearedBuildId = buildIds.get(attribute);
 						attribute.indexingBuildId = randomBytes(8).toString('hex');
