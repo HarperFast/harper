@@ -17,20 +17,20 @@ process.chdir(repo);
 
 function commandOf(name) {
 	const command = scripts[name] ?? '';
-	if (/[&|;<>`$\n\r]/.test(command)) throw new Error(`"${name}" is not a single command: ${command}`);
 	const delegated = /^npm run (\S+) -- (.+)$/.exec(command);
 	return delegated ? `${commandOf(delegated[1])} ${delegated[2]}` : command;
 }
 
 function filesOf(name) {
 	const command = commandOf(name);
-	const runner = /^(mocha|node unitTests\/runTypeStripTests\.mts --source-only) /;
-	if (!runner.test(command)) throw new Error(`"${name}" is not a mocha or type-strip runner script: ${command}`);
-	const args = (command.replace(runner, '').match(/(?:[^\s"']+|"[^"]*"|'[^']*')+/g) ?? []).map((arg) =>
-		arg.replace(/["']/g, '')
-	);
-	const flag = args.find((arg) => arg.startsWith('-') && arg !== '--exclude');
-	if (flag) throw new Error(`"${name}" passes ${flag}; a shard script takes only specs and --exclude`);
+	const runner = name.startsWith('test:unit:typestrip:')
+		? 'node unitTests/runTypeStripTests.mts --source-only '
+		: 'mocha ';
+	const rest = command.slice(runner.length);
+	// Only this form reaches the runner unchanged by the shell, so the files collected are the files run.
+	if (!command.startsWith(runner) || !/^(?:(?:--exclude )?"[^"$`\\]+"(?: |$))+$/.test(rest))
+		throw new Error(`"${name}" must run ${runner.trim()} with only double-quoted globs and --exclude: ${command}`);
+	const args = rest.match(/"[^"]*"|\S+/g).map((arg) => arg.replaceAll('"', ''));
 	const options = loadOptions(args);
 	return new Set(
 		collectFiles({ ...options, spec: options._, file: [] }).files.map((file) => path.relative(repo, file))
