@@ -5,6 +5,7 @@ const { randomUUID } = require('node:crypto');
 const { EventEmitter } = require('node:events');
 const testUtils = require('../testUtils.js');
 const { waitFor } = require('../waitFor');
+const { raiseTimestampFloor } = require('@harperfast/rocksdb-js');
 const { databases } = require('#src/resources/databases');
 const { Headers, SessionHeaders } = require('#src/server/serverHelpers/Headers');
 const { Request } = require('#src/server/serverHelpers/Request');
@@ -12,6 +13,7 @@ const auth = require('#src/security/auth');
 const { authentication } = require('../authenticationAsSent.js');
 const { server } = require('#src/server/Server');
 const { runStartup } = require('#src/utility/lifecycle');
+const { getMonotonicClockBuffer } = require('#src/utility/lmdb/commonUtility');
 const { setMainIsWorker } = require('#js/server/threads/manageThreads');
 
 function remoteRequest(headerObject = {}) {
@@ -849,6 +851,21 @@ describe('authentication session helpers', function () {
 		}
 		assert.strictEqual((await storedSession(cookie)).user, null);
 		await databases.system.hdb_session.delete(sessionIdOf(cookie));
+	});
+
+	it('keeps a sign-out after many saves, while versions are ahead of a system clock that was set back', async () => {
+		const ahead = Date.now() + 300;
+		raiseTimestampFloor(ahead); // the clock of RocksDB, and the one of LMDB
+		new Float64Array(getMonotonicClockBuffer())[0] = ahead;
+		const cookie = sessionCookie((await authenticate(remoteRequest(), SIGN_INS['login()'])).response);
+		await authenticate(remoteRequest({ cookie }), async ({ session }) => {
+			for (let step = 1; step <= 20; step++) await save(step)(session);
+		});
+		assert.strictEqual((await storedSession(cookie)).step, 20);
+		await authenticate(remoteRequest({ cookie }), (other) => signOut(other.session));
+		assert.strictEqual((await storedSession(cookie)).user, null);
+		await databases.system.hdb_session.delete(sessionIdOf(cookie));
+		await waitFor(() => Date.now() > ahead);
 	});
 
 	it('keeps a session signed out by its own request until that request sets a user', async () => {

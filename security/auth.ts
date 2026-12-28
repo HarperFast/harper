@@ -38,6 +38,7 @@ import {
 } from './authn/jwtProviders/providerRegistry.ts';
 import { recheckLiveSubscriptions } from '../server/liveSubscriptionAuth.ts';
 import { table, type Table } from '../resources/databases.ts';
+import { timestampAbove } from '../resources/originClosedFloor.ts';
 import { transaction } from '../resources/transaction.ts';
 import { v4 as uuid } from 'uuid';
 import * as env from '../utility/environment/environmentManager.ts';
@@ -891,8 +892,11 @@ async function storeSession(this: SessionState, updatedSession, values, { setsUs
 			knownUser = sessionUser;
 		} else if (values.user) {
 			// Dated just after the row it goes by: a sign-out stored since then is newer, so that storage drops this update.
-			// The thousandth of the time since that row lets the later of two overlapping updates win.
-			timestamp = read.lastModified + Math.max(startedAt - read.lastModified, 1) / 1000;
+			// With one of the smallest steps for each millisecond since that row, the later of two overlapping updates wins. No
+			// more than one while the system clock is behind the versions: those of other writes move on by one as well then.
+			const { lastModified } = read;
+			const step = timestampAbove(lastModified) - lastModified;
+			timestamp = lastModified + Math.max(startedAt - lastModified, 1) * step;
 		}
 	}
 	if (pendingPrincipal || endingSession || signsOut) {
