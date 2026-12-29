@@ -86,11 +86,12 @@ In `vm` and `vm-current-context`, all four entry points (ESM `linker`, both `imp
 
 ## Authentication converts every principal-resolution failure into a decision (`security/auth.ts`)
 
-`authentication()` resolves mTLS cert CN, `Authorization`, and `hdb_session` via overridable `server.getUser`. Every failure routes through `settleAuthFailure()` / `rejectAuthenticationInPlace()`, never throws (escaped throws unwind to `server/http.ts` as plain text, harper#2703): internal faults and operations-API routes answer 401 in place; tagged credential rejections defer to the route owner.
+`authentication()` never throws a principal-resolution failure: `server/http.ts` would answer in plain text (harper#2703). An internal fault answers 401 in place, recorded so WebSocket/MQTT upgrades fail closed; a tagged rejection can [defer to the route owner](../server/DESIGN.md#deferred-credential-rejection-2418) (`unitTests/security/authCredentialDeferral.test.js`).
 
-- `server/REST.ts` and `server/mqtt.ts` discard `await chainCompletion`, so `rejectAuthenticationInPlace` sets `markAuthenticationRejectedInPlace` for `assertNoDeferredCredentialRejection` to fail WebSocket/MQTT upgrades closed.
-- Route owners call `settleDeferredCredentialRejection` before reading `request.user`, so a rejected cert never falls through to Basic, session, or local bypass.
-- A route 401 keeps its own challenge only when marked with `ownAuthenticationChallenge`; an unmarked one still gets Harper's challenge or the login redirect, so routes that set `WWW-Authenticate` today keep working.
+A session whose stored user is missing or inactive is no credential, not a rejected one, so application HTTP can still sign in (#4124). A resolver that builds its own principal owns its revocation.
+
+- A sign-in or sign-out ends the refused row (deleted only while it names that user) in the transaction storing its replacement, so a recreated username cannot revive it, unless an earlier request saves its copy (harper#5720) or a faster peer clock stamped the row.
+- Any other write takes a fresh ID and leaves the row: a replica awaiting the user record also finds none (`unitTests/security/authSessions.test.js`).
 
 ## A request's session helpers are bound module functions, never function literals assigned to a property (`security/auth.ts`)
 

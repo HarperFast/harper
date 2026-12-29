@@ -284,8 +284,11 @@ So a rejection is recorded rather than answered:
   and it does not leak through request copies or serialization.
 - **An internal authentication fault** — unreadable or malformed JWT key material, a storage failure,
   an unexpected error type — is never deferred, and fails closed with the in-line 401.
-- **The operations API** never defers: `request.isOperationsServer` short-circuits to the in-line
-  401, because every operations route is Harper-owned and there is nothing to defer to.
+- **A session cookie whose stored user is missing or inactive** is no credential on application HTTP: the request
+  continues anonymously, so sign-in can replace the session. An upgrade still records the rejection.
+- **The operations API** usually settles rejections in line. The native Fastify listener defers a stored user's session
+  rejection to `authorize` on protected routes. Public Studio assets and independently credentialed login remain reachable.
+  Login replaces the rejected session ID, while logout can clear the session under its presented ID.
 
 **Rejection provenance is asserted, never inferred.** `security/credentialRejection.ts` holds a
 module-private `Symbol` tag; only the code that actually concludes "this credential is unacceptable"
@@ -430,7 +433,7 @@ like its `server.http` middleware.
 Three tiers, applied in two places:
 
 1. **App/resource explicit** — a `Cache-Control` set by the resource (or `@table(cacheControl: "...")` for anonymous reads, emitted in `REST.ts → http()`) always wins. The declaration is required: anonymous readability alone never emits shared-cache headers, because a request-attribute-gated `allowRead` (IP, headers) would make inferred `public` unsound.
-2. **Identity floor** — `security/auth.ts → applyResponseHeaders` stamps `Cache-Control: private, no-cache` + `Vary: Authorization` (+ `Cookie` when sessions are on) on any response where a principal was resolved, credentials were rejected (401), or a credential rejection was deferred (#2418 — the application answered using the header Harper passed through, so the response is credential-dependent at a plain 200), _unless_ the app opted into shared caching with `public`/`s-maxage` (the RFC 9111 opt-in).
+2. **Identity floor** — `security/auth.ts → applyResponseHeaders` stamps `Cache-Control: private, no-cache` + `Vary: Authorization` (+ `Cookie` when sessions are on) on any response where a principal was resolved, credentials were rejected (401), a credential rejection was deferred (#2418 — the application answered using the header Harper passed through, so the response is credential-dependent at a plain 200), or the session's stored user is missing or inactive (the response can set the replacement session's cookie), _unless_ the app opted into shared caching with `public`/`s-maxage` (the RFC 9111 opt-in).
 3. **CORS partitioning** — when CORS is enabled, every response gets `Vary: Origin` (the ACAO header is reflected per-origin, and its absence on no-Origin requests is origin-dependent too).
 
 The `@table(cacheControl:)` value is persisted on the primary-key attribute (like `expiration`), so all threads and future boots see it; `resources/databases.ts → table()` treats `null` as "schema explicitly has none" (clears on reload) and `undefined` as "caller is not schema-defining" (no clobber from `add_attribute`/cluster schema events).
