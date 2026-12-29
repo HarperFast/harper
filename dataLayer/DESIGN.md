@@ -69,12 +69,10 @@ What keeps that safe:
   the repository lock before the claim, so the backup checked is the one pinned. Online it runs after
   the close and `verifyDatabaseClosed`, so no acknowledged write is lost to the purge.
 - **Metadata lives in the reserved `` `restore` `` directory beside the database directory**, keyed by
-  `sha256(basename(dbPath)).slice(0,32)` (avoiding name clashes and `NAME_MAX`). `<key>.lock`, an OS
-  flock, serializes restores; `<key>.restoring`, fsynced just before the first destructive step
-  (`markRestoreDestructive`), means destruction began and has not finished, and its first line maps it
-  back to the directory. The backtick is the one filesystem-legal character `schemaRegex` forbids; the
-  startup scan skips the entry (harper#2033). Marker + held lock is in progress; marker + free lock is
-  a crashed restore awaiting a rerun (`scanBlockedRestores`).
+  `sha256(basename(dbPath)).slice(0,32)`. `<key>.lock`, an OS flock, serializes restores;
+  `<key>.restoring`, fsynced just before the first destructive step (`markRestoreDestructive`), means
+  destruction began and has not finished. Marker + held lock is in progress; marker + free lock is a
+  crashed restore awaiting a rerun (`scanBlockedRestores`).
 - **A recovery never clears a marker it found.** `claimRestore` samples `preexisting` under the lock;
   such a run failing before destruction keeps it, or a reload would publish the partial directory.
 - **Closure is verified, not assumed.** The `close` phase waits for every recipient, job workers
@@ -131,11 +129,13 @@ lock blocks a claim until it has.
   the trail would re-arm the next time the target is blocked. The exception is a claim that fails
   before it marks the target: the database is intact, so it releases its own and the inherited pins
   (`abandonOrRelease`).
+- **A managed restore refuses a sibling LMDB `.mdb` before any exemption (`assertRestoreTargetNotLmdb`)**,
+  or a lookup fault. Nor does a request publish a committed restore beside one
+  (`finishOutstandingRestore`): both engines would load the name. Startup publishes it unprobed. LMDB
+  creation takes another lock and can race this.
 - **The restoring marker is an exclusion, not a check.** `withRestoreExclusion` holds the restore lock
   shared across the marker check and the open; `checkRestoreState` probes shared. On an unwritable root
   it degrades to the marker check and warns once.
-- **The marker is published temp → fsync → rename → parent fsync**, and an intact one is rewritten
-  only to change its source.
 
 ## Restore publication: receipts and the publication boundary
 
@@ -209,8 +209,8 @@ restore and the next startup applies it, before anything can open the target.
 - **Drain.** `bin/restart.ts` with `drain` runs `shutdownProcess(deadline)`, the path a SIGTERM takes,
   so main-thread components flush too (`threads.count=0`); the exit watchdog adds
   `threads.shutdownTimeout`.
-- **Attempt.** Counted before any native work. Peers are re-checked under the fence (`terminal` if
-  any). A `pending` receipt with `retain_previous` takes the pre-restore backup in the restore child
+- **Attempt.** Counted before any native work. LMDB siblings and peers are re-checked under the fence
+  (`terminal` if any). A `pending` receipt with `retain_previous` takes the pre-restore backup in the restore child
   (`createPreRestoreBackup`, the one backup allowed past the reservation; `pre_restore_for` lets a
   retry, or this attempt once its child fails after the manifest, adopt it) and pins it. Only the copy's
   own failure, a conflict aside, is terminal (`preRestoreBackupFailed`); a pin failure uses the budget. A
