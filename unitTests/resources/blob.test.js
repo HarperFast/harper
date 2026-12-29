@@ -5,6 +5,7 @@ const { table, getDatabases } = require('#src/resources/databases');
 const { removeEntry } = require('#src/resources/RecordEncoder');
 const { Readable, PassThrough } = require('node:stream');
 const { EventEmitter } = require('node:events');
+const { AsyncLocalStorage, createHook } = require('node:async_hooks');
 const { auditRetention: configuredAuditRetention, setAuditRetention } = require('#src/resources/auditStore');
 const { setMainIsWorker } = require('#src/server/threads/manageThreads');
 const { transaction } = require('#src/resources/transaction');
@@ -1857,6 +1858,119 @@ describe('Blob test', () => {
 			'aborted source write should leave a PENDING (503) blob before rejection settles'
 		);
 		unlinkSync(getFilePathForBlob(blob));
+	});
+	describe('streams following an in-progress blob receive', function () {
+		this.timeout(5000);
+		let source, blob, saving, reader, filePath;
+		const prefix = Buffer.alloc(4000, 42);
+
+		async function startReceive(size, chunk = prefix) {
+			source = new PassThrough();
+			source.blobStreamIdleTimeoutMs = 60_000;
+			blob = await createBlob(source, { size });
+			saving = decodeFromDatabase(() => saveBlob(blob).saving, BlobTest.primaryStore.rootStore);
+			saving.catch(() => {});
+			filePath = getFilePathForBlob(blob);
+			if (chunk.length) source.write(chunk);
+			await waitFor(() => existsSync(filePath) && statSync(filePath).size === HEADER_SIZE + chunk.length);
+		}
+
+		async function abortReceive(message = 'replication connection closed') {
+			const failure = new Error(message);
+			source.destroy(failure);
+			await assert.rejects(saving, (error) => error === failure);
+		}
+
+		async function readPrefix(chunk = prefix) {
+			reader ??= blob.stream().getReader();
+			assert.deepStrictEqual(await reader.read(), { done: false, value: chunk });
+		}
+
+		afterEach(async () => {
+			source?.destroy();
+			await saving?.catch(() => {});
+			await reader?.cancel().catch(() => {});
+			if (filePath && existsSync(filePath)) unlinkSync(filePath);
+			source = blob = saving = reader = filePath = undefined;
+		});
+
+		it('rejects with 503 after the receive aborts at EOF', async () => {
+			await startReceive(20000);
+			await readPrefix();
+			await abortReceive();
+			await assert.rejects(reader.read(), { statusCode: 503, message: /Blob pending replication/ });
+		});
+
+		it('rejects with 503 without yielding the marker text as content', async () => {
+			const shortPrefix = prefix.subarray(0, 4);
+			await startReceive(20000, shortPrefix);
+			await readPrefix(shortPrefix);
+			await abortReceive('source disconnected after the first four bytes');
+			await assert.rejects(reader.read(), { statusCode: 503, message: /Blob pending replication/ });
+		});
+
+		it('rejects with 500 when the file is replaced by an ERROR marker', async () => {
+			await startReceive(20000);
+			await readPrefix();
+			const message = Buffer.from('unrecoverable source error');
+			writeFileSync(filePath, Buffer.concat([makeBlobHeader(message.length, 0xff), message]));
+			await assert.rejects(reader.read(), { statusCode: 500, message: /Error in blob/ });
+		});
+
+		it('retries a short header until the PENDING marker is visible', async () => {
+			await startReceive(20000);
+			await readPrefix();
+			truncateSync(filePath, 4);
+			const reading = reader.read();
+			const stillWaiting = Symbol();
+			assert.strictEqual(await Promise.race([reading, delay(60).then(() => stillWaiting)]), stillWaiting);
+			await abortReceive();
+			await assert.rejects(reading, { statusCode: 503, message: /Blob pending replication/ });
+		});
+
+		it('rejects with 503 when a PENDING marker wakes a file watcher', async () => {
+			await startReceive(undefined);
+			const readingBlob = new AsyncLocalStorage();
+			const watcherReady = Promise.withResolvers();
+			const hook = createHook({
+				init(_id, type) {
+					if (type === 'FSEVENTWRAP' && readingBlob.getStore()) watcherReady.resolve();
+				},
+			}).enable();
+			try {
+				reader = readingBlob.run(true, () => blob.stream().getReader());
+				await readPrefix();
+				await watcherReady.promise;
+				await abortReceive();
+				await assert.rejects(reader.read(), { statusCode: 503, message: /Blob pending replication/ });
+			} finally {
+				hook.disable();
+			}
+		});
+
+		it('rejects with 503 when the receive aborts before sending content', async () => {
+			await startReceive(20000, Buffer.alloc(0));
+			reader = blob.stream().getReader();
+			const first = await reader.read();
+			assert.equal(first.value?.length, 0);
+			await abortReceive();
+			await assert.rejects(reader.read(), { statusCode: 503, message: /Blob pending replication/ });
+		});
+
+		it('streams the remaining bytes when the receive succeeds', async () => {
+			await startReceive(undefined);
+			await readPrefix();
+			const suffix = Buffer.alloc(16000, 43);
+			source.end(suffix);
+			const chunks = [];
+			for (;;) {
+				const { done, value } = await reader.read();
+				if (done) break;
+				chunks.push(value);
+			}
+			assert.deepStrictEqual(Buffer.concat(chunks), suffix);
+			await saving;
+		});
 	});
 	it('#481: a synchronous PENDING marker failure releases the blob lock and preserves the source error', async () => {
 		const store = BlobTest.primaryStore.rootStore;

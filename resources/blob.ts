@@ -320,6 +320,18 @@ class BlobReadError extends Error {
 		if (statusCode === BLOB_GONE_STATUS) this.code = 'ENOENT';
 	}
 }
+
+function decodeBlobReadSize(header: Buffer, filePath: string, bytesRead = HEADER_SIZE): number | BlobReadError {
+	const type = header.readUInt16BE(0);
+	if (type === PENDING_TYPE) {
+		return new BlobReadError('Blob pending replication for ' + filePath, BLOB_UNAVAILABLE_STATUS);
+	}
+	if (type === ERROR_TYPE) {
+		const detail = bytesRead > HEADER_SIZE ? header.toString('utf8', HEADER_SIZE, bytesRead) : filePath;
+		return new BlobReadError('Error in blob: ' + detail, BLOB_CORRUPT_STATUS);
+	}
+	return header.readUIntBE(2, 6);
+}
 /**
  * Wait until no writer holds the blob's write lock, bounded by the blob read timeout. This is the
  * completeness authority for a compressed body: its header stores the uncompressed size, so unlike
@@ -450,16 +462,9 @@ class FileBackedBlob extends (Blob as unknown as { new (): Blob }) implements Bl
 			try {
 				rawBytes = await readFile(filePath);
 				if (rawBytes.length >= HEADER_SIZE) {
-					const headerValue = new DataView(rawBytes.buffer, rawBytes.byteOffset, 8).getBigUint64(0);
-					if (Number(headerValue >> 48n) === ERROR_TYPE) {
-						throw new BlobReadError('Error in blob: ' + rawBytes.subarray(HEADER_SIZE), BLOB_CORRUPT_STATUS);
-					}
-					if (Number(headerValue >> 48n) === PENDING_TYPE) {
-						// half-replicated blob whose source stream aborted; the bytes are still expected — retry (harper-pro#481)
-						throw new BlobReadError('Blob pending replication for ' + filePath, BLOB_UNAVAILABLE_STATUS);
-					}
-
-					size = Number(headerValue & 0xffffffffffffn);
+					const decodedSize = decodeBlobReadSize(rawBytes, filePath, rawBytes.length);
+					if (decodedSize instanceof BlobReadError) throw decodedSize;
+					size = decodedSize;
 					if (size < UNKNOWN_SIZE) {
 						if (isFullRead && descriptorSize != null && descriptorSize < UNKNOWN_SIZE && size !== descriptorSize) {
 							// the header claims a different (uncompressed) size than the record descriptor: the file
@@ -685,7 +690,9 @@ class FileBackedBlob extends (Blob as unknown as { new (): Blob }) implements Bl
 		// `settled` flag, so this is the cross-phase signal that stops start()/pull() from opening or
 		// reading once the consumer has cancelled (e.g. an aborted ranged response) (#1457).
 		let cancelled = false;
+		const writeLockKey = storageInfo.fileId + ':blob';
 		let isBeingWritten: boolean;
+		let verifyContinuation = false;
 		// Close the descriptor at most once. Without nulling `fd`, a later close()/cancel() (e.g. a
 		// GC-driven cancel after a successful read) would close a descriptor the OS may have reassigned to
 		// an unrelated file/socket; and a cancel() before start()'s open() resolves would call
@@ -758,24 +765,22 @@ class FileBackedBlob extends (Blob as unknown as { new (): Blob }) implements Bl
 			}
 			// Re-read the header from the (current) fd: the writer we just waited for finalizes the size
 			// in place, and an aborted receive stamps PENDING/ERROR over the same inode (harper-pro#481).
-			const header = Buffer.allocUnsafe(HEADER_SIZE);
-			const headerBytes = await new Promise<number>((resolveRead, rejectRead) =>
+			const header = Buffer.allocUnsafe(HEADER_SIZE + 256);
+			let headerBytes = await new Promise<number>((resolveRead, rejectRead) =>
 				read(fd, header, 0, HEADER_SIZE, 0, (error, bytesRead) => (error ? rejectRead(error) : resolveRead(bytesRead)))
 			);
 			if (cancelled || fd == null) return;
 			if (headerBytes < HEADER_SIZE) throw new BlobReadError(`Incomplete blob for ${filePath}`, BLOB_CORRUPT_STATUS);
-			const headerValue = new DataView(header.buffer, header.byteOffset, HEADER_SIZE).getBigUint64(0);
-			const type = Number(headerValue >> 48n);
-			if (type === ERROR_TYPE || type === PENDING_TYPE) {
-				const message = Buffer.allocUnsafe(256);
-				const messageBytes = await new Promise<number>((resolveRead) =>
-					read(fd, message, 0, message.length, HEADER_SIZE, (error, bytesRead) => resolveRead(error ? 0 : bytesRead))
+			const type = header.readUInt16BE(0);
+			if (type === ERROR_TYPE) {
+				headerBytes += await new Promise<number>((resolveRead) =>
+					read(fd, header, HEADER_SIZE, header.length - HEADER_SIZE, HEADER_SIZE, (error, bytesRead) =>
+						resolveRead(error ? 0 : bytesRead)
+					)
 				);
-				throw type === ERROR_TYPE
-					? new BlobReadError('Error in blob: ' + message.subarray(0, messageBytes), BLOB_CORRUPT_STATUS)
-					: new BlobReadError('Blob pending replication for ' + filePath, BLOB_UNAVAILABLE_STATUS);
 			}
-			const declaredSize = Number(headerValue & 0xffffffffffffn);
+			const declaredSize = decodeBlobReadSize(header, filePath, headerBytes);
+			if (declaredSize instanceof BlobReadError) throw declaredSize;
 			if (type === UNCOMPRESSED_TYPE) {
 				// We sniffed DEFLATE, waited, and the file is now uncompressed: an in-place repair
 				// replaced it with a healthy uncompressed body. Report retryable so the caller re-reads
@@ -940,6 +945,7 @@ class FileBackedBlob extends (Blob as unknown as { new (): Blob }) implements Bl
 				// it; bounds the case where the header reports a known size but the bytes never arrive (a
 				// present-but-truncated blob whose writer lock stays held) (#1454).
 				let incompleteDeadline = 0;
+				let retriedShortHeaderAfterWrite = false;
 				// Settle this pull exactly once. A slow async read that completes with an error after the
 				// watcher-timeout path already called onError() (and closed the fd) would otherwise run
 				// onError twice — double close + duplicated #onError callbacks (#1457).
@@ -957,6 +963,30 @@ class FileBackedBlob extends (Blob as unknown as { new (): Blob }) implements Bl
 						reject(error);
 						blob.#onError?.forEach((callback) => callback(error));
 					}
+					function retryShortHeader() {
+						const writing = checkIfIsBeingWritten();
+						incompleteDeadline ||= Date.now() + getBlobReadTimeout();
+						if (writing ? Date.now() >= incompleteDeadline : retriedShortHeaderAfterWrite) {
+							return onError(
+								new BlobReadError(
+									`Incomplete blob header for ${filePath}`,
+									writing ? BLOB_UNAVAILABLE_STATUS : BLOB_CORRUPT_STATUS
+								)
+							);
+						}
+						retriedShortHeaderAfterWrite = !writing;
+						closeWatcher();
+						timer = setTimeout(() => readMore(resolve, reject), 20).unref();
+					}
+					let writerFinished = false;
+					if (position === 0 || verifyContinuation) {
+						try {
+							writerFinished = !storageInfo.store.hasLock(writeLockKey);
+						} catch (error) {
+							return onError(error);
+						}
+						if (position === 0) verifyContinuation = !writerFinished;
+					}
 					// allocate a buffer for reading. Note that we could do a stat to get the size, but that is a little more complicated, and might be a little extra overhead
 					const buffer = Buffer.allocUnsafe(0x40000);
 					read(fd, buffer, 0, buffer.length, position, (error, bytesRead, buffer) => {
@@ -965,7 +995,6 @@ class FileBackedBlob extends (Blob as unknown as { new (): Blob }) implements Bl
 						// re-enter the state machine — otherwise a recursive read() would hit a null fd and
 						// throw synchronously, or onError() would reject an already-cancelled stream (#1457).
 						if (settled || cancelled) return resolve();
-						totalContentRead += bytesRead;
 						if (error) return onError(error);
 						if (position === 0) {
 							// for the first read, we need to read the header and skip it for the data
@@ -990,16 +1019,8 @@ class FileBackedBlob extends (Blob as unknown as { new (): Blob }) implements Bl
 								// else throw new Error();
 								return;
 							}
-							const headerValue = new DataView(buffer.buffer, buffer.byteOffset, 8).getBigUint64(0);
-							if (Number(headerValue >> 48n) === ERROR_TYPE) {
-								return onError(
-									new BlobReadError('Error in blob: ' + buffer.subarray(HEADER_SIZE, bytesRead), BLOB_CORRUPT_STATUS)
-								);
-							}
-							if (Number(headerValue >> 48n) === PENDING_TYPE) {
-								// half-replicated blob whose source stream aborted; the bytes are still expected — retry (harper-pro#481)
-								return onError(new BlobReadError('Blob pending replication for ' + filePath, BLOB_UNAVAILABLE_STATUS));
-							}
+							const decodedSize = decodeBlobReadSize(buffer, filePath, bytesRead);
+							if (decodedSize instanceof BlobReadError) return onError(decodedSize);
 							if (buffer[1] === DEFLATE_TYPE) {
 								// a deflate body cannot be length-checked or offset-seeked: this and every later
 								// pull go through the streaming inflate iterator instead of the raw read loop
@@ -1007,7 +1028,7 @@ class FileBackedBlob extends (Blob as unknown as { new (): Blob }) implements Bl
 								compressedRead = readCompressedBlob(buffer.subarray(HEADER_SIZE, bytesRead), bytesRead);
 								return pumpCompressedRead(controller).then(resolve, reject);
 							}
-							size = Number(headerValue & 0xffffffffffffn);
+							size = decodedSize;
 							if (size < UNKNOWN_SIZE) {
 								if (isFullRead && descriptorSize != null && descriptorSize < UNKNOWN_SIZE && size !== descriptorSize) {
 									// the header claims a different (uncompressed) size than the record descriptor: the
@@ -1027,14 +1048,20 @@ class FileBackedBlob extends (Blob as unknown as { new (): Blob }) implements Bl
 									}
 								}
 							}
-							buffer = buffer.subarray(HEADER_SIZE, bytesRead);
-							totalContentRead -= HEADER_SIZE;
-						} else if (bytesRead === 0) {
-							const buffer = Buffer.allocUnsafe(8);
-							return read(fd, buffer, 0, HEADER_SIZE, 0, (error) => {
+							return enqueueContent(buffer.subarray(HEADER_SIZE, bytesRead));
+						} else if (bytesRead === 0 || verifyContinuation) {
+							// A writer can replace the body with diagnostic text. Validate after the body read,
+							// including the first read that observes the writer has released the lock.
+							const header = Buffer.allocUnsafe(HEADER_SIZE);
+							return read(fd, header, 0, HEADER_SIZE, 0, (error, headerBytes) => {
 								if (settled || cancelled) return resolve();
 								if (error) return onError(error);
-								size = Number(new DataView(buffer.buffer, buffer.byteOffset, 8).getBigUint64(0) & 0xffffffffffffn);
+								if (headerBytes < HEADER_SIZE) return retryShortHeader();
+								const decodedSize = decodeBlobReadSize(header, filePath);
+								if (decodedSize instanceof BlobReadError) return onError(decodedSize);
+								if (writerFinished) verifyContinuation = false;
+								if (bytesRead > 0) return enqueueContent(buffer.subarray(0, bytesRead));
+								size = decodedSize;
 								if (size > totalContentRead) {
 									if (checkIfIsBeingWritten()) {
 										// Bound the wait for in-progress content the same way the open-retry loop bounds the
@@ -1047,10 +1074,20 @@ class FileBackedBlob extends (Blob as unknown as { new (): Blob }) implements Bl
 										// detects the race where the writer finished between our last async read
 										// and the watcher being set up (or the watcher missing the final write event)
 										const resumeIfWriterFinished = (): boolean => {
-											if (readSync(fd, buffer, 0, HEADER_SIZE, 0) < HEADER_SIZE) return false;
-											const updatedSize = Number(
-												new DataView(buffer.buffer, buffer.byteOffset, 8).getBigUint64(0) & 0xffffffffffffn
-											);
+											try {
+												if (readSync(fd, header, 0, HEADER_SIZE, 0) < HEADER_SIZE) {
+													retryShortHeader();
+													return true;
+												}
+											} catch (error) {
+												onError(error);
+												return true;
+											}
+											const updatedSize = decodeBlobReadSize(header, filePath);
+											if (updatedSize instanceof BlobReadError) {
+												onError(updatedSize);
+												return true;
+											}
 											if (updatedSize === UNKNOWN_SIZE) return false;
 											size = updatedSize;
 											closeWatcher();
@@ -1091,7 +1128,7 @@ class FileBackedBlob extends (Blob as unknown as { new (): Blob }) implements Bl
 										});
 										// immediately try to read again in case there was a change before we started watching,
 										// readSync should be fine here, the data should be in memory
-										if (readSync(fd, buffer, 0, buffer.length, position) > 0) {
+										if (readSync(fd, header, 0, header.length, position) > 0) {
 											// never mind with the watcher, let's read more data
 											closeWatcher();
 											readMore(resolve, reject);
@@ -1115,7 +1152,7 @@ class FileBackedBlob extends (Blob as unknown as { new (): Blob }) implements Bl
 											// prompt 503 (retryable) instead of holding the connection for the full 60s (#1423).
 											timer = setTimeout(() => {
 												if (!resumeIfWriterFinished()) {
-													if (readSync(fd, buffer, 0, buffer.length, position) > 0) {
+													if (readSync(fd, header, 0, header.length, position) > 0) {
 														// finally try to read one more time to see if it was a watcher failure
 														onError(
 															new BlobReadError(
@@ -1151,47 +1188,49 @@ class FileBackedBlob extends (Blob as unknown as { new (): Blob }) implements Bl
 								controller.close();
 								resolve();
 							});
-						} else {
-							buffer = buffer.subarray(0, bytesRead);
 						}
-						if (start !== undefined || end !== undefined) {
-							// content offset of the first byte currently in `buffer`. The 8-byte header is only
-							// present in — and stripped from — the first read at file position 0; every later read
-							// starts HEADER_SIZE into the file relative to its content offset.
-							const contentStart = position === 0 ? 0 : position - HEADER_SIZE;
-							if (start && totalContentRead < start) {
-								// we are before the start of the slice. Seek straight to it (HEADER_SIZE + start)
-								// instead of reading and discarding a 256KB buffer per chunk from byte 0. The header
-								// has already been validated and the size detected on the first read (#1457).
-								position = HEADER_SIZE + start;
-								totalContentRead = start;
-								return readMore(resolve, reject);
+						enqueueContent(buffer.subarray(0, bytesRead));
+						function enqueueContent(buffer: Buffer) {
+							totalContentRead += buffer.length;
+							if (start !== undefined || end !== undefined) {
+								// content offset of the first byte currently in `buffer`. The 8-byte header is only
+								// present in — and stripped from — the first read at file position 0; every later read
+								// starts HEADER_SIZE into the file relative to its content offset.
+								const contentStart = position === 0 ? 0 : position - HEADER_SIZE;
+								if (start && totalContentRead < start) {
+									// we are before the start of the slice. Seek straight to it (HEADER_SIZE + start)
+									// instead of reading and discarding a 256KB buffer per chunk from byte 0. The header
+									// has already been validated and the size detected on the first read (#1457).
+									position = HEADER_SIZE + start;
+									totalContentRead = start;
+									return readMore(resolve, reject);
+								}
+								if (end && totalContentRead >= end) {
+									// we are past or reached the end of the slice, so we have reached the end, indicate
+									if (totalContentRead > end) buffer = buffer.subarray(0, end - contentStart);
+									totalContentRead = size = end;
+								}
+								if (start && start > contentStart) {
+									// we need to skip ahead to the start of the slice within this chunk
+									buffer = buffer.subarray(start - contentStart);
+								}
 							}
-							if (end && totalContentRead >= end) {
-								// we are past or reached the end of the slice, so we have reached the end, indicate
-								if (totalContentRead > end) buffer = buffer.subarray(0, end - contentStart);
-								totalContentRead = size = end;
+							position += bytesRead;
+							try {
+								controller.enqueue(buffer);
+							} catch (error) {
+								// we need to catch the error here, because if the controller is closed, it will throw an error
+								// but we still want to resolve the promise
+								logger.debug?.('Error enqueuing chunk', error);
+								return resolve();
 							}
-							if (start && start > contentStart) {
-								// we need to skip ahead to the start of the slice within this chunk
-								buffer = buffer.subarray(start - contentStart);
+							if (totalContentRead === size) {
+								settled = true;
+								closeFd();
+								controller.close();
 							}
+							resolve();
 						}
-						position += bytesRead;
-						try {
-							controller.enqueue(buffer);
-						} catch (error) {
-							// we need to catch the error here, because if the controller is closed, it will throw an error
-							// but we still want to resolve the promise
-							logger.debug?.('Error enqueuing chunk', error);
-							return resolve();
-						}
-						if (totalContentRead === size) {
-							settled = true;
-							closeFd();
-							controller.close();
-						}
-						resolve();
 					});
 				});
 			},
@@ -1207,11 +1246,10 @@ class FileBackedBlob extends (Blob as unknown as { new (): Blob }) implements Bl
 		function checkIfIsBeingWritten() {
 			if (isBeingWritten === undefined) {
 				const store = storageInfo.store;
-				const lockKey = storageInfo.fileId + ':blob';
-				isBeingWritten = !store.tryLock(lockKey, () => {
+				isBeingWritten = !store.tryLock(writeLockKey, () => {
 					isBeingWritten = false;
 				});
-				if (!isBeingWritten) store.unlock(lockKey);
+				if (!isBeingWritten) store.unlock(writeLockKey);
 			}
 			return isBeingWritten;
 		}
