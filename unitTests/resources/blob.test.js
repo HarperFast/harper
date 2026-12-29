@@ -1910,7 +1910,8 @@ describe('Blob test', () => {
 			await startReceive(20000, shortPrefix);
 			reader = blob.slice(1, 20).stream().getReader();
 			await readPrefix(shortPrefix.subarray(1));
-			await abortReceive('source disconnected after the first four bytes');
+			await abortReceive('source disconnected after the first four bytes. '.repeat(10000));
+			assert.equal(statSync(filePath).size, HEADER_SIZE + 4096);
 			await assert.rejects(reader.read(), { statusCode: 503, message: /Blob pending replication/ });
 		});
 
@@ -1940,6 +1941,18 @@ describe('Blob test', () => {
 			source.end();
 			await saving;
 			await assert.rejects(reader.read(), { statusCode: 503, message: /Incomplete blob header/ });
+			await assert.rejects(streamToBytes(blob.stream()), { statusCode: 503 });
+		});
+
+		it('rejects a marker stamped after the writer releases its lock', async () => {
+			const shortPrefix = prefix.subarray(0, 4);
+			await startReceive(20000, shortPrefix);
+			await readPrefix(shortPrefix);
+			source.end(shortPrefix);
+			await saving;
+			await readPrefix(shortPrefix);
+			writePendingStub(filePath);
+			await assert.rejects(reader.read(), { statusCode: 503, message: /Blob pending replication/ });
 		});
 
 		it('rejects with 503 when a PENDING marker wakes a file watcher', async () => {
@@ -1953,7 +1966,7 @@ describe('Blob test', () => {
 			}).enable();
 			try {
 				reader = readingBlob.run(true, () => blob.stream().getReader());
-				await readPrefix();
+				await readingBlob.run(true, () => readPrefix());
 				await watcherReady.promise;
 				await abortReceive();
 				await assert.rejects(reader.read(), { statusCode: 503, message: /Blob pending replication/ });
@@ -1986,7 +1999,7 @@ describe('Blob test', () => {
 			await saving;
 		});
 
-		it('continues a completed file read after the database closes', async () => {
+		it('reads a complete file and keeps unavailable files retryable after the database closes', async () => {
 			const database = 'blobStreamClosingStore';
 			const Asset = table({ table: 'Asset', database, attributes: [{ name: 'id', isPrimaryKey: true }] });
 			const store = Asset.primaryStore.rootStore;
@@ -1999,6 +2012,12 @@ describe('Blob test', () => {
 				assert(await closeDatabase(database));
 				assert.equal(store.status, 'closed');
 				assert((await streamToBytes(stream)).equals(payload));
+				truncateSync(filePath, HEADER_SIZE + prefix.length);
+				await assert.rejects(streamToBytes(blob.stream()), { statusCode: 503 });
+				truncateSync(filePath, 4);
+				await assert.rejects(streamToBytes(blob.stream()), { statusCode: 503 });
+				unlinkSync(filePath);
+				await assert.rejects(streamToBytes(blob.stream()), { statusCode: 503 });
 			} finally {
 				await stream.cancel().catch(() => {});
 			}
