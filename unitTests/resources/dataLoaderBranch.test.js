@@ -135,15 +135,16 @@ function load(records, branch) {
 		const hash = computeRecordHash(row);
 		let intent;
 		await seedBranchRecord(root, target, row.sku, async (save) => {
-			await target.put({ ...row });
 			await save(key, hash);
+			await target.put({ ...row });
 			intent = root.getSync('dataLoader:' + key);
 		});
+		assert.strictEqual(root.getSync('dataLoader:' + key).committed, true);
 		root.putSync('dataLoader:' + key, intent);
 		await assert.rejects(
 			seedBranchRecord(root, target, 'aborted', async (save) => {
-				await target.put({ sku: 'aborted', label: 'same' });
 				await save('b'.repeat(64), computeRecordHash({ sku: 'aborted', label: 'same' }));
+				await target.put({ sku: 'aborted', label: 'same' });
 				throw new Error('abort after intent');
 			}),
 			/abort after intent/
@@ -189,11 +190,11 @@ function load(records, branch) {
 				assert.strictEqual(row.label, 'original');
 				finish.resolve();
 				await edit;
-				await target.patch('earlier', { label: 'seed' });
 				await save('c'.repeat(64), computeRecordHash({ sku: 'earlier', label: 'seed' }), {
 					row,
 					hash: computeRecordHash(row),
 				});
+				await target.patch('earlier', { label: 'seed' });
 			}),
 			/changed while checking seed ownership/
 		);
@@ -205,5 +206,35 @@ function load(records, branch) {
 		for (const getUpdatedTime of ['first', 'second', 'third'])
 			await load([{ sku: 'accessor', getUpdatedTime }], branch);
 		assert.strictEqual((await branch.tables[name].get('accessor')).getUpdatedTime, 'third');
+	});
+
+	it('inserts and reseeds a composite ID in a fork', async function () {
+		const branch = await getOrCreateBranch(database, app);
+		const sku = ['region', 7];
+		for (const label of ['initial', 'updated']) await load([{ sku, label }], branch);
+		assert.strictEqual((await branch.tables[name].get({ id: sku })).label, 'updated');
+		assert.ok(!(await base.get({ id: sku })));
+	});
+
+	it('keeps the previous digest after an aborted seed and unrelated edit', async function () {
+		const fork = await getOrCreateBranch(database, app);
+		const target = fork.tables[name];
+		const row = { sku: 'retry', label: 'original' };
+		await target.put({ ...row });
+		const hash = computeRecordHash(row);
+		const key = 'd'.repeat(64);
+		fork.rootStore.putSync('dataLoader:' + key, hash);
+		await assert.rejects(
+			seedBranchRecord(fork.rootStore, target, row.sku, async (save) => {
+				const current = await target.get(row.sku);
+				await save(key, computeRecordHash({ ...row, label: 'attempted' }), { row: current, hash });
+				await target.patch(row.sku, { label: 'attempted' });
+				throw new Error('reject after intent');
+			}),
+			/reject after intent/
+		);
+		await target.patch(row.sku, { note: 'manual' });
+		const tracking = branchHashTable(fork.rootStore, target);
+		assert.strictEqual((await tracking.get(key, await target.get(row.sku), row.sku)).hash, hash);
 	});
 });
