@@ -5,15 +5,21 @@
  * reports cannot move the entry its replacement now owns.
  */
 import assert from 'node:assert';
-import { getSubscriptionConnectionKey } from '#src/pro/replication/replicator';
+import { createRequire } from 'node:module';
+import { once } from 'node:events';
+import { WebSocketServer } from 'ws';
+import { getSubscriptionConnectionKey, subscribeToNode, unsubscribeFromNode } from '#src/pro/replication/replicator';
 import {
 	isWorkerSilent,
 	replicationWorkers,
 	WORKER_SILENCE_THRESHOLD_MS,
 } from '#src/pro/replication/replicationWorkers';
 import { setActiveWorkerPools } from '#src/server/threads/workerPools';
+import { answerResumeBarrier } from '#src/pro/replication/resumeFence';
 import {
 	confirmSilentWorkers,
+	createPlacementPool,
+	createSilenceTracker,
 	dispatchSubscriptionRequest,
 	findSilentProxies,
 	recordProxyWorker,
@@ -27,7 +33,6 @@ import {
 	noteOwnReport,
 	proxiedReportAwaitsOwn,
 	pendingSelfCatchupNode,
-	inPoolMinusSilent,
 	poolMinusSilent,
 	reconcileEntryWithTruth,
 	stalledOwnerRetirements,
@@ -39,16 +44,22 @@ import {
 	deriveConnectionTruth,
 	LAST_ERROR_CODE_POSITION,
 	LAST_LIVENESS_TIME_POSITION,
+	NodeReplicationConnection,
 	stampWorkerExitDown,
 	WORKER_EXIT_ERROR_CODE,
 	WORKER_STALLED_ERROR_CODE,
 } from '#src/pro/replication/replicationConnection';
 import { REPLICATION_SHARED_STATUS_SLOTS } from '#src/pro/replication/knownNodes';
+import { reportedConnected } from '#src/pro/replication/clusterStatus';
 
 const NOW = 1_700_000_000_000;
-const reporting = (threadId, ago = 1_000) => ({ name: 'http', threadId, resources: { updated: NOW - ago } });
+const reporting = (threadId, ago = 1_000) => ({
+	name: 'http',
+	threadId,
+	resources: { receivedAtMonotonic: NOW - ago },
+});
 const silent = (threadId) => reporting(threadId, WORKER_SILENCE_THRESHOLD_MS);
-const unreported = (threadId, startedAgo) => ({ name: 'http', threadId, startedAt: NOW - startedAgo });
+const unreported = (threadId, startedAgo) => ({ name: 'http', threadId, startedAtMonotonic: NOW - startedAgo });
 
 describe('isWorkerSilent', () => {
 	it('is false for a worker that reported within the threshold', () => {
@@ -81,8 +92,16 @@ describe('confirmSilentWorkers', () => {
 		assert.deepStrictEqual(second.confirmed, [stalled]);
 	});
 	it('restarts the count when a worker reports in between', () => {
-		const stalled = silent(1);
-		assert.deepStrictEqual(confirm([stalled], [reporting(1)]).confirmed, []);
+		const worker = silent(1);
+		const first = confirm([worker], []);
+		assert.deepStrictEqual(first.silentNow, [worker]);
+		worker.resources.receivedAtMonotonic = NOW - 1_000;
+		const mid = confirm([worker], first.silentNow);
+		assert.deepStrictEqual(mid.silentNow, []);
+		worker.resources.receivedAtMonotonic = NOW - WORKER_SILENCE_THRESHOLD_MS;
+		const third = confirm([worker], mid.silentNow);
+		assert.deepStrictEqual(third.silentNow, [worker]);
+		assert.deepStrictEqual(third.confirmed, []);
 	});
 	it('confirms nothing on an untrusted tick and clears the previous observation', () => {
 		const stalled = silent(1);
@@ -105,26 +124,6 @@ describe('poolMinusSilent', () => {
 	it('keeps the whole pool when every member is silent, so nothing is unsubscribed with nowhere to go', () => {
 		const pool = [silent(1), silent(2)];
 		assert.deepStrictEqual(poolMinusSilent(pool, pool), pool);
-	});
-});
-
-describe('inPoolMinusSilent', () => {
-	const eligible = (worker) => worker.replication;
-	const member = (threadId) => ({ threadId, replication: true });
-	it('agrees with poolMinusSilent for every member and every silent set', () => {
-		const a = member(1);
-		const b = member(2);
-		const http = { threadId: 3, replication: false };
-		const candidates = [a, http, b];
-		for (const silentSet of [[], [a], [b], [a, b], [a, http]]) {
-			const pool = poolMinusSilent(candidates.filter(eligible), silentSet);
-			for (const worker of [a, b, http, member(4)])
-				assert.strictEqual(
-					inPoolMinusSilent(worker, candidates, silentSet, eligible),
-					pool.includes(worker),
-					`thread ${worker.threadId} with [${silentSet.map((w) => w.threadId)}] silent`
-				);
-		}
 	});
 });
 
@@ -176,7 +175,11 @@ describe('isSuppressedSilentReDrive (harper#4923 Expected item 2)', () => {
 // the relocation path — a silent pool member is replaced by a healthy one, and a sole silent member is
 // suppressed rather than spilled onto an HTTP worker (harper#4923).
 describe('a silent owner on the dedicated replication pool (replication.threads)', () => {
-	const pooled = (threadId, ago = 1_000) => ({ name: 'replication', threadId, resources: { updated: NOW - ago } });
+	const pooled = (threadId, ago = 1_000) => ({
+		name: 'replication',
+		threadId,
+		resources: { receivedAtMonotonic: NOW - ago },
+	});
 	const silentPooled = (threadId) => pooled(threadId, WORKER_SILENCE_THRESHOLD_MS);
 
 	beforeEach(() => setActiveWorkerPools(['replication']));
@@ -207,16 +210,203 @@ describe('a silent owner on the dedicated replication pool (replication.threads)
 	});
 });
 
+describe('a worker answering its resume barrier', () => {
+	// The sole worker is confirmed silent and kept (nowhere to move to), then resumes and is answered. A sibling
+	// that joins before the next tick must not leave it excluded on that earlier confirmation: the pool would
+	// then retire it behind the reply, after its fence lifted.
+	it('leaves the confirmed set before the reply, so a membership change before the next tick still places on it', () => {
+		const resumed = { ...silent(1), postMessage: () => replies.push(tracking.confirmed().slice()) };
+		const sibling = reporting(2);
+		const replies = [];
+		const tracking = createSilenceTracker();
+		tracking.update([resumed], NOW, true);
+		tracking.update([resumed], NOW + 5_000, true);
+		assert.deepStrictEqual(tracking.confirmed(), [resumed]);
+		const members = [resumed];
+		let membership = 0;
+		const read = createPlacementPool({
+			membership: () => membership,
+			pools: () => [],
+			confirmed: () => tracking.confirmed(),
+			members: () => members.slice(),
+		});
+		assert.deepStrictEqual(read(), [resumed], 'kept while it is the only worker');
+		answerResumeBarrier({ id: 1 }, resumed, (worker) => tracking.forget(worker));
+		assert.deepStrictEqual(replies, [[]], 'forgotten before the reply was posted');
+		members.push(sibling);
+		membership++;
+		assert.deepStrictEqual(read(), [resumed, sibling]);
+	});
+
+	it('restarts its two-tick count, so one later silent reading does not confirm it again', () => {
+		const worker = silent(1);
+		const tracking = createSilenceTracker();
+		tracking.update([worker], NOW, true);
+		tracking.forget(worker);
+		tracking.update([worker], NOW + 5_000, true);
+		assert.deepStrictEqual(tracking.confirmed(), []);
+	});
+
+	it('stamps a worker that has not sent its first resource report', () => {
+		const fresh = { ...unreported(1, WORKER_SILENCE_THRESHOLD_MS), postMessage() {} };
+		answerResumeBarrier({ id: 1 }, fresh, () => {});
+		assert.ok(fresh.resources.receivedAtMonotonic > 0);
+	});
+});
+
+describe('createPlacementPool', () => {
+	function harness(members) {
+		const inputs = { membership: 0, pools: [], confirmed: [], scans: 0 };
+		const read = createPlacementPool({
+			membership: () => inputs.membership,
+			pools: () => inputs.pools,
+			confirmed: () => inputs.confirmed,
+			members: () => {
+				inputs.scans++;
+				return members.slice();
+			},
+		});
+		return { inputs, read };
+	}
+
+	it('returns the same array without rescanning while nothing changed, healthy or during a stall', () => {
+		const stalled = silent(1);
+		const live = reporting(2);
+		const { inputs, read } = harness([stalled, live]);
+		const healthy = read();
+		assert.deepStrictEqual(healthy, [stalled, live]);
+		for (let i = 0; i < 1_000; i++) assert.strictEqual(read(), healthy);
+		inputs.confirmed = [stalled];
+		const responsive = read();
+		assert.deepStrictEqual(responsive, [live]);
+		for (let i = 0; i < 1_000; i++) assert.strictEqual(read(), responsive);
+		assert.strictEqual(inputs.scans, 2);
+	});
+
+	it('recomputes when membership, the active pools or the confirmed set changes', () => {
+		const members = [reporting(1), reporting(2)];
+		const { inputs, read } = harness(members);
+		read();
+		members.pop();
+		inputs.membership++;
+		assert.deepStrictEqual(read(), [members[0]], 'an exited worker leaves at once');
+		inputs.pools = ['replication'];
+		read();
+		inputs.confirmed = [];
+		read();
+		assert.strictEqual(inputs.scans, 4);
+	});
+});
+
 describe('trustWorkerSilence', () => {
 	it('trusts silence before the first reconcile tick and while ticks keep their cadence', () => {
 		assert.strictEqual(trustWorkerSilence(undefined, NOW), true);
 		assert.strictEqual(trustWorkerSilence(NOW - 5_000, NOW), true);
+	});
+	it('does not trust a tick that reads earlier than the one before it', () => {
+		assert.strictEqual(trustWorkerSilence(NOW, NOW - 1), false);
+		assert.strictEqual(trustWorkerSilence(NOW, NOW - 3_600_000), false);
 	});
 	it('stops trusting once the gap exceeds two reconcile intervals, well below the silence threshold', () => {
 		// The reconcile runs every 5s, so a gap past ~10s means the main thread missed ticks; a 15s gap is
 		// under the 30s silence threshold yet already leaves healthy workers reading silent.
 		assert.strictEqual(trustWorkerSilence(NOW - 15_000, NOW), false);
 		assert.strictEqual(trustWorkerSilence(NOW - WORKER_SILENCE_THRESHOLD_MS, NOW), false);
+	});
+});
+
+// Report ages and ticks are monotonic, so only a main-thread stall opens a gap past two reconcile intervals
+// between ticks (DESIGN item 10); the first case drives the same gap as a forward jump of the tick clock.
+describe('silence tracking across a tick-clock jump and a main-thread stall', () => {
+	const INTERVAL = 5_000; // subscriptionManager.ts RECONCILE_INTERVAL_MS
+	function tracker() {
+		const tracking = createSilenceTracker();
+		return (liveWorkers, now) => {
+			tracking.update(liveWorkers, now, true);
+			return tracking.confirmed();
+		};
+	}
+	const worker = (threadId, receivedAtMonotonic) => ({ name: 'http', threadId, resources: { receivedAtMonotonic } });
+
+	it('confirms no healthy worker when the tick clock jumps forward past the silence threshold', () => {
+		const tick = tracker();
+		const healthy = [worker(1, NOW - 500), worker(2, NOW - 500)];
+		const stalled = worker(3, NOW - 500);
+		const pool = [...healthy, stalled];
+		assert.deepStrictEqual(tick(pool, NOW), []);
+		for (const w of healthy) w.resources.receivedAtMonotonic = NOW + INTERVAL - 500;
+		assert.deepStrictEqual(tick(pool, NOW + INTERVAL), []);
+		const step = 40_000;
+		const stepped = NOW + 2 * INTERVAL + step;
+		assert.ok(
+			healthy.every((w) => isWorkerSilent(w, stepped)),
+			'the step makes healthy workers read silent'
+		);
+		assert.deepStrictEqual(tick(pool, stepped), [], 'the tick after the step is not trusted');
+		for (const w of healthy) w.resources.receivedAtMonotonic = stepped + INTERVAL - 500;
+		assert.deepStrictEqual(tick(pool, stepped + INTERVAL), []);
+		assert.deepStrictEqual(tick(pool, stepped + 2 * INTERVAL), [stalled], 'a really stalled worker still confirms');
+	});
+
+	it('confirms no healthy worker after a main-thread stall, even while its reports are still queued', () => {
+		// Main blocks for 40s. The workers keep posting, but the reports sit unreceived, so their stamps stay put
+		// across the late tick and the one after it. Two stale readings in a row would confirm on their own; the
+		// untrusted lag tick restarts the count.
+		const tick = tracker();
+		const healthy = [worker(1, NOW - 500), worker(2, NOW - 500)];
+		assert.deepStrictEqual(tick(healthy, NOW), []);
+		const resumed = NOW + 40_000;
+		assert.ok(
+			healthy.every((w) => isWorkerSilent(w, resumed)),
+			'the stall makes healthy workers read silent'
+		);
+		assert.deepStrictEqual(tick(healthy, resumed), [], 'the tick after the stall is not trusted');
+		assert.ok(healthy.every((w) => isWorkerSilent(w, resumed + INTERVAL)));
+		assert.deepStrictEqual(tick(healthy, resumed + INTERVAL), []);
+		for (const w of healthy) w.resources.receivedAtMonotonic = resumed + INTERVAL + 10;
+		assert.deepStrictEqual(tick(healthy, resumed + 2 * INTERVAL), []);
+	});
+
+	it('never confirms on an off-cadence update, however many run between ticks', () => {
+		const tracking = createSilenceTracker();
+		const stalled = worker(1, NOW - WORKER_SILENCE_THRESHOLD_MS);
+		tracking.update([stalled], NOW, true);
+		tracking.update([stalled], NOW + 100, false);
+		tracking.update([stalled], NOW + 200, false);
+		assert.deepStrictEqual(tracking.confirmed(), []);
+		tracking.update([stalled], NOW + INTERVAL, true);
+		assert.deepStrictEqual(tracking.confirmed(), [stalled]);
+	});
+
+	it('leaves no trusted gap long enough for a healthy worker to read silent', () => {
+		// The longest trusted gap plus a missed 1s report interval stays under the threshold, so any lag that
+		// could make a healthy worker read silent also makes the tick untrusted.
+		assert.ok(2 * INTERVAL + 1_000 < WORKER_SILENCE_THRESHOLD_MS);
+		assert.strictEqual(trustWorkerSilence(NOW, NOW + 2 * INTERVAL), true);
+		assert.strictEqual(trustWorkerSilence(NOW, NOW + 2 * INTERVAL + 1), false);
+	});
+
+	it('relocates on schedule when the wall clock steps back an hour after the owner last reported', () => {
+		const realDateNow = Date.now;
+		const realPerformanceNow = performance.now;
+		const tracking = createSilenceTracker();
+		// Monotonic readings near the wall clock, so an age read off the stepped-back Date.now is an hour negative.
+		const at = realDateNow();
+		const stalled = worker(1, at - WORKER_SILENCE_THRESHOLD_MS);
+		const healthy = worker(2, at - 500);
+		try {
+			performance.now = () => at;
+			Date.now = () => realDateNow() - 3_600_000;
+			assert.ok(isWorkerSilent(stalled), 'a backward wall-clock step leaves the report age intact');
+			assert.ok(!isWorkerSilent(healthy));
+			tracking.update([stalled, healthy], at, true);
+			healthy.resources.receivedAtMonotonic = at + INTERVAL - 500;
+			tracking.update([stalled, healthy], at + INTERVAL, true);
+			assert.deepStrictEqual(tracking.confirmed(), [stalled], 'confirmed on the second tick, not an hour later');
+		} finally {
+			Date.now = realDateNow;
+			performance.now = realPerformanceNow;
+		}
 	});
 });
 
@@ -498,5 +688,143 @@ describe('a replacement whose retired owner writes the shared buffer before drai
 		status[CONNECTION_STATE_POSITION] = CONNECTION_STATE_CONNECTED;
 		status[LAST_LIVENESS_TIME_POSITION] = NOW - 1_000;
 		assert.strictEqual(reconcileEntryWithTruth(entry, deriveConnectionTruth(status, NOW), NOW), 'up');
+	});
+});
+
+describe('a placed connection’s reports against the retired-owner fence', () => {
+	// The dist module object, whose report handlers the connection reads at call time.
+	const subscriptionManager = createRequire(import.meta.url)('#src/pro/replication/subscriptionManager');
+	const realConnect = NodeReplicationConnection.prototype.connect;
+	const saved = {};
+	let created;
+	let reports;
+	let requests;
+	let caseId = 0;
+
+	beforeEach(() => {
+		created = [];
+		reports = [];
+		requests = [];
+		// Stubbed, not real: subscribeToNode would otherwise dial an unreachable peer, and the report handlers
+		// are only assigned by startOnMainThread.
+		NodeReplicationConnection.prototype.connect = function () {
+			created.push(this);
+			return Promise.resolve();
+		};
+		for (const handler of ['connectedToNode', 'disconnectedFromNode']) {
+			saved[handler] = subscriptionManager[handler];
+			subscriptionManager[handler] = (report) => reports.push({ handler, ...report });
+		}
+	});
+	afterEach(async () => {
+		NodeReplicationConnection.prototype.connect = realConnect;
+		try {
+			// One failed teardown must not leave the later placements subscribed into the next case.
+			let failure;
+			for (const request of requests ?? []) {
+				try {
+					await unsubscribeFromNode(request);
+				} catch (error) {
+					failure ??= error;
+				}
+			}
+			if (failure) throw failure;
+		} finally {
+			Object.assign(subscriptionManager, saved);
+		}
+	});
+
+	// A primary subscription: its node is the peer it dials. A different node would make it a proxied one.
+	function place(assignment, url = `wss://fence-${++caseId}:9933`) {
+		const request = {
+			url,
+			nodes: [{ url, name: url }],
+			database: 'data',
+			assignment,
+		};
+		subscribeToNode(request);
+		requests.push(request);
+		return created.at(-1);
+	}
+
+	function assertFenced(report) {
+		assert.strictEqual(report.assignment, 6);
+		assert.strictEqual(subscriptionManager.isRetiredSessionReport({ assignment: 7 }, report), true);
+		assert.strictEqual(subscriptionManager.isRetiredSessionReport({ assignment: 6 }, report), false);
+	}
+
+	it('carries its placement’s assignment on a disconnect report', () => {
+		const connection = place(6);
+		connection.isConnected = true;
+		connection.reportDisconnected(false);
+		assert.deepStrictEqual(
+			reports.map(({ handler }) => handler),
+			['disconnectedFromNode']
+		);
+		assertFenced(reports[0]);
+	});
+
+	// The close reports asynchronously, so let it land while the handlers are still captured. 'close' alone
+	// settles it: ws emits it after any 'error'.
+	async function unsubscribeAndSettle(connection) {
+		const socket = connection.socket;
+		const closed =
+			socket && socket.readyState !== socket.CLOSED
+				? new Promise((resolve) => socket.once('close', resolve))
+				: undefined;
+		try {
+			await unsubscribeFromNode(requests.at(-1));
+			requests.pop();
+		} finally {
+			if (closed) {
+				let timer;
+				const timedOut = await Promise.race([
+					closed.then(() => false),
+					new Promise((resolve) => (timer = setTimeout(resolve, 2_000, true))),
+				]);
+				clearTimeout(timer);
+				if (timedOut) {
+					socket.terminate();
+					await closed;
+				}
+			}
+		}
+	}
+
+	it('carries its placement’s assignment on a connect report', async () => {
+		const server = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+		try {
+			await once(server, 'listening');
+			const connection = place(6, `ws://127.0.0.1:${server.address().port}`);
+			try {
+				await realConnect.call(connection);
+				const deadline = Date.now() + 2_000;
+				while (!reports.some(({ handler }) => handler === 'connectedToNode')) {
+					assert.ok(Date.now() < deadline, 'the connection did not report its connect edge');
+					await new Promise((resolve) => setTimeout(resolve, 10));
+				}
+				assertFenced(reports.find(({ handler }) => handler === 'connectedToNode'));
+			} finally {
+				await unsubscribeAndSettle(connection);
+			}
+		} finally {
+			for (const client of server.clients) client.terminate();
+			server.close();
+		}
+	});
+});
+
+describe('cluster_status for a replacement of a still-live owner', () => {
+	it('reads down while the replacement awaits its own report, even with CONNECTED in the buffer', () => {
+		const entry = { assignment: 7, awaitingOwnReport: awaitsOwnReport({}, true) };
+		assert.strictEqual(reportedConnected(true, entry.awaitingOwnReport), false);
+		noteOwnReport(entry, { assignment: 6 });
+		assert.strictEqual(reportedConnected(true, entry.awaitingOwnReport), false, "the retiree's report lifts nothing");
+		noteOwnReport(entry, { assignment: 7 });
+		assert.strictEqual(reportedConnected(true, entry.awaitingOwnReport), true);
+	});
+	it('reads the buffer as before for an entry that replaced no live owner', () => {
+		assert.strictEqual(reportedConnected(true, awaitsOwnReport({}, false) || undefined), true);
+		assert.strictEqual(reportedConnected(false, undefined), false);
 	});
 });
