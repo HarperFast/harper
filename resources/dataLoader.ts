@@ -2,8 +2,12 @@ import { basename, extname } from 'node:path';
 import { createHash } from 'node:crypto';
 import { parseDocument } from 'yaml';
 import { toBufferKey } from 'ordered-binary';
-import { type Databases, databases, table, type Tables, tables } from './databases.ts';
+import type { RocksDatabase } from '@harperfast/rocksdb-js';
+import { type Databases, databases, scopedTableFactory, table, type Tables, tables } from './databases.ts';
 import { isApplicationPrimaryWorker } from '../server/threads/manageThreads.ts';
+import { thisThreadOwnsApplication } from '../server/threads/isolatedApplications.ts';
+import type { ApplicationScope } from '../components/ApplicationScope.ts';
+import type { Scope } from '../components/Scope.ts';
 import { HTTP_STATUS_CODES } from '../utility/errors/commonErrors.ts';
 import { ClientError } from '../utility/errors/hdbError.ts';
 import { DEFAULT_DATABASE_NAME } from '../utility/hdbTerms.ts';
@@ -31,6 +35,37 @@ const dataLoaderLogger = new Proxy(
 
 /** System table name for storing data loader hashes */
 const DATA_LOADER_HASH_TABLE = 'hdb_dataloader_hash';
+
+// Legacy keys contain literal record IDs and can already be at the store's key size limit.
+function branchHashKey(id: string): string {
+	return id.includes(':') ? 'dataLoader:legacy:' + createHash('sha256').update(id).digest('hex') : 'dataLoader:' + id;
+}
+
+function branchHashTable(root: RocksDatabase) {
+	return {
+		get(id: string) {
+			const hash = root.getSync(branchHashKey(id));
+			if (hash !== undefined) return { hash };
+		},
+		put({ id, hash }: { id: string; hash: string }) {
+			root.putSync(branchHashKey(id), hash);
+		},
+	};
+}
+
+// A file may first load long after the base reseeds. Freeze the evidence with the checkpoint.
+// The current keys digest the database name, so they cannot be filtered by database.
+export function copyDataLoaderHashes(root: RocksDatabase, progress: () => void) {
+	const source = databases.system?.[DATA_LOADER_HASH_TABLE];
+	if (!source) return;
+	const target = branchHashTable(root);
+	let count = 0;
+	for (const { key, value } of source.primaryStore.getRange({ start: true })) {
+		if (++count % 1000 === 0) progress();
+		if (typeof key !== 'string' || !(key.includes(':') || key.length === 64)) continue;
+		if (typeof value?.hash === 'string' && value.hash.length === 64) target.put({ id: key, hash: value.hash });
+	}
+}
 
 /** Lazy-initialized cache for the hash tracking table */
 let _hashTrackingTable: ReturnType<typeof table>;
@@ -187,7 +222,7 @@ async function storeHash(trackingTable: any, hashKey: string, hash: string): Pro
 /**
  * Set up file handlers for data files and loads them into the appropriate tables
  */
-export function handleApplication(scope) {
+export function handleApplication(scope: Scope) {
 	// only the application's primary worker loads data: pool worker 0, or an isolated application's own worker
 	if (!isApplicationPrimaryWorker(scope.applicationScope?.name)) {
 		// debug and return
@@ -204,7 +239,7 @@ export function handleApplication(scope) {
 			return Promise.resolve();
 		}
 
-		return loadDataFile(entry, tables, databases).then((result) => {
+		return loadDataFile(entry, tables, databases, scope.applicationScope).then((result) => {
 			dataLoaderLogger.debug?.('Data loader processed file: %s: %s', basename(entry.absolutePath), result.message);
 		});
 	});
@@ -213,11 +248,17 @@ export function handleApplication(scope) {
 /**
  * This component handles data loading from YAML or JSON files into user-defined tables.
  * @param { contents, absolutePath, stats } - File entry content buffer, absolute path, and stats
- * @param tablesRef - Reference to tables object (local const for testing)
- * @param databasesRef - Reference to databases object (local const for testing)
+ * @param tablesRef - Base default tables, also used to disambiguate legacy hashes
+ * @param databasesRef - Base databases
+ * @param application - The application's private database copies, if any
  */
 
-export async function loadDataFile({ contents, absolutePath }: FileEntry, tablesRef: Tables, databasesRef: Databases) {
+export async function loadDataFile(
+	{ contents, absolutePath }: FileEntry,
+	tablesRef: Tables,
+	databasesRef: Databases,
+	application?: ApplicationScope
+) {
 	const fileExt = extname(absolutePath) || 'unknown';
 	let data: DataFileFormat;
 
@@ -269,19 +310,10 @@ export async function loadDataFile({ contents, absolutePath }: FileEntry, tables
 	}
 
 	try {
-		// Try to get the table from global tables if it exists
-		let tableRef;
-
-		// If a database is specified, check if the table exists in that database
-		if (database && databasesRef[database]?.[tableName]) {
-			dataLoaderLogger.debug?.(`Using existing table ${tableIdentifier} from database tables`);
-			tableRef = databasesRef[database][tableName];
-		}
-		// If no database is specified, check if the table exists in the global tables
-		else if (!database && tablesRef?.[tableName]) {
-			dataLoaderLogger.debug?.(`Using existing table ${tableIdentifier} from global tables`);
-			tableRef = tablesRef[tableName];
-		} else {
+		const branch = application?.branches?.get(database || DEFAULT_DATABASE_NAME);
+		const target = branch ? branch.tables : database ? databasesRef[database] : tablesRef;
+		let tableRef = target?.[tableName];
+		if (!tableRef) {
 			// Table doesn't exist. Try to infer the schema from the first record
 			dataLoaderLogger.debug?.(`Table ${tableIdentifier} not found, creating new table`);
 
@@ -303,7 +335,10 @@ export async function loadDataFile({ contents, absolutePath }: FileEntry, tables
 					});
 			}
 
-			tableRef = await table({
+			const declareTable = branch
+				? scopedTableFactory(application.branches, thisThreadOwnsApplication(application.name))
+				: table;
+			tableRef = await declareTable({
 				database,
 				table: tableName,
 				attributes,
@@ -311,7 +346,9 @@ export async function loadDataFile({ contents, absolutePath }: FileEntry, tables
 		}
 
 		const primaryKey = tableRef.primaryKey ?? 'id';
-		const trackingTable = getHashTrackingTable(databasesRef);
+		const trackingTable = branch
+			? branchHashTable(branch.rootStore as RocksDatabase)
+			: getHashTrackingTable(databasesRef);
 		const getLegacyHashes = legacyHashReader(trackingTable, database, tableName, tablesRef);
 
 		// Process records with timestamp comparison
@@ -347,7 +384,7 @@ export async function loadDataFile({ contents, absolutePath }: FileEntry, tables
 							// (hashed before the put, which stamps @createdTime/@updatedTime fields into the record it is given)
 							const newRecordHash = computeRecordHash(newRecord);
 							newRecords++;
-							const result = await tableRef.put(newRecord);
+							const result = await tableRef.put(newRecord as any);
 							// A record without a primary key value can't be looked up again, so there is nothing to track
 							if (hashKey) await storeHash(trackingTable, hashKey, newRecordHash);
 							return result;

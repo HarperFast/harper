@@ -28,6 +28,7 @@ import {
 } from './databases.ts';
 import { replayLogs, replayTimeBudgetMs } from './replayLogs.ts';
 import { stampDatabaseDirectory } from './auditStore.ts';
+import { copyDataLoaderHashes } from './dataLoader.ts';
 import { fsyncDirectory, pathPresent, removeFileDurably, writeFileDurably } from '../utility/durableFile.ts';
 
 /**
@@ -349,8 +350,8 @@ async function materializeBranch(
 	try {
 		await base.createCheckpoint(staging);
 		report.progress();
+		await stampDatabaseDirectory(staging, { carriesLog: false }, (root) => copyDataLoaderHashes(root, report.progress));
 		await cloneBlobRoots(baseName, baseRoots, blobRoots, report.progress);
-		await stampDatabaseDirectory(staging, { carriesLog: false });
 		await writeFile(join(staging, COMPLETION_MARKER), JSON.stringify({ blobRoots } satisfies BranchCompletion));
 		await rename(staging, branchPath);
 		return blobRoots;

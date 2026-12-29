@@ -73,6 +73,8 @@ One table per file. To load data into multiple tables, create a separate file fo
 
 A file that names a database loads only into that database. If the table does not exist there, the Data Loader creates it there. Earlier versions, when the named database had no such table, loaded the file into a same-named table in the default `data` database if one existed.
 
+With [`branchedDatabases`](../components/applications.md#branched-databases), the Data Loader creates tables, inserts rows and updates records in the application's branch of each selected database. This includes files that omit `database` when the application branches `data`. Files targeting an unbranched database still load into the base. Setting `branchedDatabases: true` selects only databases that exist when the application loads.
+
 ## File Patterns
 
 The `files` option accepts a single path, a list of paths, or a glob pattern:
@@ -108,7 +110,9 @@ Because the Data Loader runs on every startup and deployment, change detection i
    - Records created outside the Data Loader (via Operations API, REST, etc.) are never overwritten
    - Records modified by users after being loaded are preserved and not overwritten
    - Extra fields added by users to data-loaded records are preserved during updates
-4. SHA-256 content hashes are stored in the [`hdb_dataloader_hash`](./system-tables.md#hdb_dataloader_hash) system table to track which records have been loaded and detect changes
+4. The Data Loader tracks records using SHA-256 content hashes. It stores them in [`hdb_dataloader_hash`](./system-tables.md#hdb_dataloader_hash) for base databases and in the branch itself for branched databases.
+
+A new branch takes a copy of the base seed hashes so it can update inherited seed rows. Subsequent seed changes in the branch and the base are independent. Dropping the branch discards its hashes.
 
 ### Change Detection
 
