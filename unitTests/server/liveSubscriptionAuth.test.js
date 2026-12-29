@@ -4,7 +4,7 @@ const testUtils = require('../testUtils.js');
 testUtils.preTestPrep();
 
 const assert = require('node:assert');
-const { AccessViolation } = require('#src/utility/errors/hdbError');
+const { AccessViolation, RowAccessRulesChangedError } = require('#src/utility/errors/hdbError');
 const { EventEmitter } = require('node:events');
 
 // The module reads its interval once at import and the first register() starts a real timer; a
@@ -266,6 +266,84 @@ describe('liveSubscriptionAuth.ts registerLiveSubscription', () => {
 			assert.deepStrictEqual(originalEnd.calls[0], ['arg']);
 			assert.strictEqual(_liveSubscriptionCount(), 0);
 			handles.pop(); // already unregistered by end()
+		});
+	});
+
+	describe('a wholeTransactions subscription', () => {
+		let Whole;
+		before(() => {
+			testUtils.setupTestDBPath();
+			setMainIsWorker(true);
+			Whole = table({
+				table: 'ReauthWhole',
+				database: 'reauth_whole',
+				attributes: [{ name: 'id', isPrimaryKey: true }],
+			});
+		});
+
+		for (const [ending, options, statusCode, className] of [
+			['its token expires', { authExpiresAt: 1, recheck: async () => true }, 401, 'AccessViolation'],
+			['its access is lost', { recheck: async () => false }, 403, 'AccessViolation'],
+			[
+				'its recheck refuses it',
+				{
+					recheck: async () => {
+						throw new AccessViolation({});
+					},
+				},
+				403,
+				'AccessViolation',
+			],
+			[
+				'its row rules change',
+				{
+					recheck: async () => {
+						throw new RowAccessRulesChangedError();
+					},
+				},
+				409,
+				'RowAccessRulesChangedError',
+			],
+			[
+				'its access cannot be confirmed',
+				{
+					recheck: async () => {
+						throw new Error('failed at /srv/app');
+					},
+				},
+				503,
+				'ServerError',
+			],
+		]) {
+			it(`ends with an error when ${ending}, and another subscription without one`, async function () {
+				if (process.env.HARPER_STORAGE_ENGINE === 'lmdb') this.skip();
+				const events = [];
+				const request = { isCollection: true, startTime: Date.now(), listener: (event) => events.push(event) };
+				const whole = await Whole.subscribe({ ...request, wholeTransactions: true });
+				const plain = await Whole.subscribe({ isCollection: true, omitCurrent: true });
+				assert.strictEqual(events.at(-1).type, 'replayed');
+				const sent = events.length; // the start can be in the same millisecond as a write before it
+				for (const subscription of [whole, plain]) register({ subscription, username: 'whole_user', ...options });
+				await _sweepNow();
+				await waitFor(() => whole.closed && plain.closed);
+				assert.strictEqual(plain.closedWith, undefined);
+				const last = events.at(-1);
+				assert.strictEqual(events.length, sent + 1);
+				assert.strictEqual(last.constructor.name, className);
+				assert.strictEqual(last.statusCode, statusCode);
+				assert.ok(!last.message.includes('/srv/app'), last.message);
+				await Whole.put({ id: 'after' });
+				await turn();
+				assert.strictEqual(events.length, sent + 1, 'it was sent something after its error');
+			});
+		}
+
+		it("ends a resource's own stream that carries the option as it ends any other", async () => {
+			let ended = 0;
+			const subscription = { wholeTransactions: true, end: () => ended++ };
+			register({ subscription, username: 'whole_user', recheck: async () => false });
+			await _sweepNow();
+			await waitFor(() => ended === 1);
 		});
 	});
 

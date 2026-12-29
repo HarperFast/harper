@@ -1,9 +1,10 @@
 import * as userRuntimeModule from '../security/user.ts';
 import hdbLogger from '../utility/logging/harper_logger.ts';
 import { coalesceRefresh } from '../utility/coalesceRefresh.ts';
-import { AccessViolation } from '../utility/errors/hdbError.ts';
+import { AccessViolation, RowAccessRulesChangedError, ServerError } from '../utility/errors/hdbError.ts';
 import type { UserChange } from '../security/user.ts';
 import { CLOSES_WHEN_ENDED } from '../resources/IterableEventQueue.ts';
+import { failWholeTransactions } from '../resources/transactionBroadcast.ts';
 
 /**
  * Continuous re-authorization for live subscriptions (#1414).
@@ -49,7 +50,10 @@ interface LiveSubscription {
 	authExpiresAt?: number;
 	identityOnly: boolean;
 	recordlessRoleId?: unknown;
-	/** Returns true if the principal is still authorized for this subscription. */
+	/**
+	 * Returns true if the principal is still authorized for this subscription. An `AccessViolation` or a
+	 * `RowAccessRulesChangedError` it throws says that it is not, and why.
+	 */
 	recheck: (pass: RecheckPass) => Promise<boolean>;
 	/** The subscription a revocation ends, unless `revoke` tears it down instead. */
 	subscription?: any;
@@ -354,7 +358,9 @@ const REGISTERED_ENTRY = Symbol('liveSubscriptionEntry');
 function untrackOnClose(this: any) {
 	untrack(this[REGISTERED_ENTRY]);
 }
-function endSubscription(subscription: any) {
+function endSubscription(subscription: any, reasonFor: () => Error) {
+	// a plain end reads as complete to a consumer that applies whole transactions, so that one is told why instead
+	if (subscription.wholeTransactions && subscription.detach) return failWholeTransactions(subscription, reasonFor());
 	// end() removes the subscription from the broadcast loop and closes its iterable queue.
 	if (subscription.end) subscription.end();
 	else if (subscription.close) subscription.close();
@@ -365,6 +371,7 @@ function endSubscription(subscription: any) {
 function terminateEntry(
 	entry: LiveSubscription,
 	reason: string,
+	reasonFor: () => Error,
 	notice: ((message: string) => void) | undefined = hdbLogger.info
 ): boolean {
 	if (!untrack(entry)) return false;
@@ -377,7 +384,7 @@ function terminateEntry(
 		);
 	try {
 		// an async teardown's rejection would otherwise surface as an unhandled rejection on the timer's stack
-		Promise.resolve(entry.revoke ? entry.revoke() : endSubscription(entry.subscription)).catch(failed);
+		Promise.resolve(entry.revoke ? entry.revoke() : endSubscription(entry.subscription, reasonFor)).catch(failed);
 	} catch (error) {
 		failed(error);
 	}
@@ -418,15 +425,18 @@ async function recheckEntry(pass: Pass, entry: LiveSubscription): Promise<void> 
 		if (!entry.group) return;
 		if (expired || !stillAuthorized) {
 			const reason = expired ? 'token expired' : 'no longer authorized';
-			if (terminateEntry(entry, reason)) pass.countRevocation(reason);
+			// an expired token asks for a new sign-in (401), and a lost permission does not (403)
+			const reasonFor = () => (expired ? new AccessViolation() : new AccessViolation(entry.username));
+			if (terminateEntry(entry, reason, reasonFor)) pass.countRevocation(reason);
 		}
 	} catch (error) {
-		if (error instanceof AccessViolation) {
-			if (terminateEntry(entry, 'no longer authorized')) pass.countRevocation('no longer authorized');
+		if (error instanceof AccessViolation || error instanceof RowAccessRulesChangedError) {
+			if (terminateEntry(entry, 'no longer authorized', () => error)) pass.countRevocation('no longer authorized');
 			return;
 		}
 		// fail closed: if authorization can't be confirmed, revoke
-		if (terminateEntry(entry, `recheck error: ${errorMessage(error)}`, hdbLogger.warn))
+		const unconfirmed = () => new ServerError('Access to this subscription could not be confirmed; resubscribe', 503);
+		if (terminateEntry(entry, `recheck error: ${errorMessage(error)}`, unconfirmed, hdbLogger.warn))
 			pass.countRevocation('recheck error');
 	}
 }
@@ -563,7 +573,7 @@ function expireDue(): void {
 			armExpiryTimer(now);
 			return;
 		}
-		if (terminateEntry(expiryHeap[0], 'token expired')) expiredInCohort++;
+		if (terminateEntry(expiryHeap[0], 'token expired', () => new AccessViolation())) expiredInCohort++;
 	}
 	if (expiredInCohort > 0) {
 		reportRevocations(new Map([['token expired', expiredInCohort]]));

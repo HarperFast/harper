@@ -12,6 +12,7 @@ require('#src/server/threads/threadServer');
 const { uwsServeConfigs } = require('#src/server/http');
 const { SERVERS, portServer } = require('#src/server/serverRegistry');
 const { handleApplication: handleMqtt } = require('#src/server/mqtt');
+const { handleApplication: handleRest } = require('#src/server/REST');
 const { waitFor } = require('../waitFor.js');
 const { offeredProtocols } = require('#src/server/serverHelpers/webSocketProtocol');
 
@@ -145,6 +146,81 @@ describe('WebSocket subprotocol selection on a Node-served port', () => {
 		assert.strictEqual((await open(['other'])).protocol, 'other');
 		await waitFor(() => taken.length >= 2, 5000);
 		assert.deepStrictEqual(taken, ['mqtt', 'next']);
+	});
+
+	describe('REST applications that serve one route', () => {
+		let routeId = 0;
+		function restApplications(port, ...declared) {
+			const urlPath = `/shared-rest-route-${routeId++}`;
+			for (const subProtocol of declared) {
+				handleRest({
+					resources: { getMatch: () => undefined },
+					options: { getAll: () => ({ port, ...(subProtocol && { subProtocol }) }) },
+					routeFor: () => ({ host: undefined, urlPath }),
+					server: { http: () => {}, ws: (listener, options) => server.ws(listener, { ...options, urlPath }) },
+				});
+			}
+			return urlPath;
+		}
+		async function answered(port, urlPath, offer) {
+			const listenPort = SERVERS[port].address()?.port ?? (await listenOnLoopback(SERVERS[port]));
+			const client = new WebSocket(`ws://127.0.0.1:${listenPort}${urlPath}/thing`, offer);
+			clients.push(client);
+			await withDeadline(
+				new Promise((resolve, reject) => {
+					client.once('open', resolve);
+					client.once('error', reject);
+				}),
+				'the handshake'
+			);
+			return client.protocol;
+		}
+
+		it('answers the tokens of an application that declares them after another started the route', async () => {
+			const port = nextPort++;
+			const urlPath = restApplications(port, undefined, 'harper-v2');
+			assert.strictEqual(await answered(port, urlPath, ['legacy', 'harper-v2']), 'harper-v2');
+		});
+
+		it("answers every declaring application's tokens", async () => {
+			const port = nextPort++;
+			const urlPath = restApplications(port, 'harper-v1', 'harper-v2');
+			assert.strictEqual(await answered(port, urlPath, ['legacy', 'harper-v1']), 'harper-v1');
+			assert.strictEqual(await answered(port, urlPath, ['legacy', 'harper-v2']), 'harper-v2');
+		});
+
+		it('advertises no tokens for a route whose WebSocket registration failed', async () => {
+			const port = nextPort++;
+			const urlPath = `/shared-rest-route-${routeId++}`;
+			const scopeFor = (subProtocol, ws) => ({
+				resources: { getMatch: () => undefined },
+				options: { getAll: () => ({ port, subProtocol }) },
+				routeFor: () => ({ host: undefined, urlPath }),
+				server: { http: () => {}, ws },
+			});
+			const unavailable = () => {
+				throw new Error('WebSockets are unavailable');
+			};
+			assert.throws(() => handleRest(scopeFor('harper-first', unavailable)), /unavailable/);
+			handleRest(scopeFor('harper-late', unavailable));
+			server.ws(() => {}, { port, urlPath: '/elsewhere' });
+			assert.strictEqual(await answered(port, '/elsewhere', ['legacy', 'harper-late']), 'legacy');
+		});
+
+		it('refuses an invalid token from an application that joins a started route', () => {
+			const port = nextPort++;
+			const urlPath = restApplications(port, undefined);
+			assert.throws(
+				() =>
+					handleRest({
+						resources: { getMatch: () => undefined },
+						options: { getAll: () => ({ port, subProtocol: 'two words' }) },
+						routeFor: () => ({ host: undefined, urlPath }),
+						server: { http: () => {}, ws: () => [] },
+					}),
+				TypeError
+			);
+		});
 	});
 
 	it('keeps one registry for a port given as a number and as a string', async () => {

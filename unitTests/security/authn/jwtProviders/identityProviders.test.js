@@ -34,6 +34,7 @@ const { isRecordlessPrincipal } = require('#src/security/user');
 const { isCredentialRejection } = require('#src/security/credentialRejection');
 const { getDeferredCredentialRejection } = require('#src/security/deferredAuthentication');
 const { _sweepNow } = require('#src/server/liveSubscriptionAuth');
+const { AccessViolation } = require('#src/utility/errors/hdbError');
 
 const ISSUER = 'https://auth.example.com';
 const JWKS_URI = 'https://auth.example.com/.well-known/jwks.json';
@@ -1145,33 +1146,110 @@ describe('identity providers (#5166)', function () {
 				}
 			});
 
-			it('ends one whose table changed its @rowAccess rules while it was opening', async () => {
-				applyProviderRows([{ id: 'acme', ...providerDefinition() }], { prefetch: false });
-				const user = await verify(sign());
-				let bound = false;
-				let release;
-				const gate = new Promise((resolve) => (release = resolve));
-				// a resource whose subscribe awaits its own setup after the table bound the scope
-				const subscribe = Notes.prototype.subscribe;
-				Notes.prototype.subscribe = async function (query) {
-					const subscription = await subscribe.call(this, query);
-					bound = true;
-					await gate;
-					return subscription;
-				};
-				try {
-					const opening = Notes.subscribe({ omitCurrent: true }, undefined, { user, authorize: true });
-					await waitFor(() => bound, { message: 'the subscription never bound its scope' });
-					Notes.setRowAccess({ read: 'id==$user.id' });
-					release();
-					// refused as it registers, since the scope it bound is the old one
-					await assert.rejects(opening, (error) => error.statusCode === 403);
-				} finally {
-					Notes.prototype.subscribe = subscribe;
-					release();
-					Notes.setRowAccess(undefined);
-				}
-			});
+			for (const [change, make, statusCode] of [
+				['the rules of a table', () => Notes.setRowAccess({ read: 'id==$user.id' }), 409],
+				[
+					'its provider',
+					() => applyProviderRows([{ id: 'acme', ...providerDefinition({ clockTolerance: 9 }) }], { prefetch: false }),
+					403,
+				],
+			]) {
+				it(`ends a wholeTransactions one with an error once ${change} change`, async function () {
+					if (process.env.HARPER_STORAGE_ENGINE === 'lmdb') this.skip();
+					applyProviderRows([{ id: 'acme', ...providerDefinition() }], { prefetch: false });
+					const user = await verify(sign());
+					const subscription = await Notes.subscribe(
+						{ isCollection: true, wholeTransactions: true, startTime: Date.now() },
+						undefined,
+						{ user, authorize: true }
+					);
+					try {
+						assert.ok(!subscription.closed);
+						make();
+						await waitFor(() => subscription.closed, { message: 'the subscription stayed open' });
+						assert.strictEqual(subscription.closedWith?.statusCode, statusCode);
+					} finally {
+						Notes.setRowAccess(undefined);
+						subscription.end();
+					}
+				});
+			}
+
+			for (const denial of ['returns false', 'throws']) {
+				it(`ends a wholeTransactions one with 409 when the rules change while its access is rechecked and the check ${denial}`, async function () {
+					if (process.env.HARPER_STORAGE_ENGINE === 'lmdb') this.skip();
+					applyProviderRows([{ id: 'acme', ...providerDefinition() }], { prefetch: false });
+					const user = await verify(sign());
+					const { allowRead } = Notes.prototype;
+					let opened = false;
+					let rechecking = false;
+					// a check that awaits a read of its own, of a row the new rules hide
+					Notes.prototype.allowRead = async function () {
+						if (!opened) return true;
+						if (!rechecking) {
+							rechecking = true;
+							Notes.setRowAccess({ read: 'id==$user.id' });
+						}
+						if (denial === 'throws') throw new AccessViolation(user);
+						return false;
+					};
+					let subscription;
+					try {
+						subscription = await Notes.subscribe(
+							{ isCollection: true, wholeTransactions: true, startTime: Date.now() },
+							undefined,
+							{ user, authorize: true }
+						);
+						opened = true;
+						await _sweepNow();
+						await waitFor(() => subscription.closed, { message: 'the subscription stayed open' });
+						assert.ok(rechecking);
+						assert.strictEqual(subscription.closedWith?.statusCode, 409);
+					} finally {
+						Notes.prototype.allowRead = allowRead;
+						Notes.setRowAccess(undefined);
+						subscription?.end();
+					}
+				});
+			}
+
+			const wholeTransactions = { isCollection: true, wholeTransactions: true };
+			for (const [kind, request, statusCode] of [
+				['one', { omitCurrent: true }, 403],
+				['a wholeTransactions one', wholeTransactions, 409],
+			]) {
+				it(`refuses ${kind} whose table changed its @rowAccess rules while it was opening with ${statusCode}`, async function () {
+					if (request === wholeTransactions && process.env.HARPER_STORAGE_ENGINE === 'lmdb') this.skip();
+					applyProviderRows([{ id: 'acme', ...providerDefinition() }], { prefetch: false });
+					const user = await verify(sign());
+					let bound = false;
+					let release;
+					const gate = new Promise((resolve) => (release = resolve));
+					// a resource whose subscribe awaits its own setup after the table bound the scope
+					const subscribe = Notes.prototype.subscribe;
+					Notes.prototype.subscribe = async function (query) {
+						const subscription = await subscribe.call(this, query);
+						bound = true;
+						await gate;
+						return subscription;
+					};
+					try {
+						const opening = Notes.subscribe({ ...request, startTime: Date.now() }, undefined, {
+							user,
+							authorize: true,
+						});
+						await waitFor(() => bound, { message: 'the subscription never bound its scope' });
+						Notes.setRowAccess({ read: 'id==$user.id' });
+						release();
+						// refused as it registers, since the scope it bound is the old one
+						await assert.rejects(opening, { statusCode });
+					} finally {
+						Notes.prototype.subscribe = subscribe;
+						release();
+						Notes.setRowAccess(undefined);
+					}
+				});
+			}
 		});
 
 		describe('over MQTT', () => {

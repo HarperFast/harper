@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+
 export class Protocol extends Resource {
 	async *connect() {
 		yield { protocol: this.getContext().webSocketProtocol ?? null };
@@ -20,5 +22,17 @@ export class Counted extends Resource {
 			if (message?.done) yield { count };
 			else count++;
 		}
+	}
+}
+
+export class Failing extends Resource {
+	connect() {
+		readFileSync('/srv/websocket-subprotocol-test/settings.json');
+	}
+}
+
+export class FailingForClient extends Resource {
+	connect() {
+		throw Object.assign(new Error('No such widget'), { statusCode: 404, expose: true });
 	}
 }

@@ -1,6 +1,7 @@
 import { suite, test, before, after } from 'node:test';
 import { deepStrictEqual, strictEqual } from 'node:assert';
-import { resolve } from 'node:path';
+import { cp } from 'node:fs/promises';
+import { join, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 
 import WebSocket from 'ws';
@@ -9,8 +10,11 @@ import mqttPacket from 'mqtt-packet';
 import { setupHarperWithFixture, teardownHarper, type ContextWithHarper } from '@harperfast/integration-testing';
 // @ts-expect-error utils/client.mjs has no type declarations; runtime resolves fine
 import { createApiClient } from '../apiTests/utils/client.mjs';
+// @ts-expect-error utils/lifecycle.mjs has no type declarations; runtime resolves fine
+import { restartHttpWorkers } from '../apiTests/utils/lifecycle.mjs';
 
 const FIXTURE_PATH = resolve(import.meta.dirname, 'websocket-subprotocol');
+const SECOND_APPLICATION_PATH = resolve(import.meta.dirname, 'websocket-subprotocol-second');
 const MESSAGE_TOO_BIG = 1009;
 
 suite('WebSocket subprotocols and unread messages', (ctx: ContextWithHarper) => {
@@ -60,6 +64,10 @@ suite('WebSocket subprotocols and unread messages', (ctx: ContextWithHarper) => 
 			}
 			await sleep(250);
 		}
+		await cp(SECOND_APPLICATION_PATH, join(ctx.harper.dataRootDir, 'components', 'websocket-subprotocol-second'), {
+			recursive: true,
+		});
+		await restartHttpWorkers(client, '/SecondProtocol/');
 	});
 
 	after(async () => {
@@ -72,6 +80,23 @@ suite('WebSocket subprotocols and unread messages', (ctx: ContextWithHarper) => 
 		strictEqual(ws.protocol, 'harper-test');
 		await until(() => ws.received.length > 0, 'the resource to report its protocol');
 		deepStrictEqual(JSON.parse(ws.received[0].toString()), { protocol: 'harper-test' });
+	});
+
+	test('answers the token of a second application on the same REST route', async () => {
+		const ws = await open('/SecondProtocol/', ['legacy', 'harper-second']);
+		strictEqual(ws.protocol, 'harper-second');
+		await until(() => ws.received.length > 0, 'the resource to report its protocol');
+		deepStrictEqual(JSON.parse(ws.received[0].toString()), { protocol: 'harper-second' });
+	});
+
+	test('closes without the message when a resource fails with an error not written for the client', async () => {
+		const ws = await open('/Failing/', []);
+		deepStrictEqual(await ws.closed, { code: 1011, reason: 'Error: Internal Server Error' });
+	});
+
+	test('closes with the message of an error that sets expose', async () => {
+		const ws = await open('/FailingForClient/', []);
+		deepStrictEqual(await ws.closed, { code: 1011, reason: 'Error: No such widget' });
 	});
 
 	test('answers the first offered token when none is registered', async () => {
