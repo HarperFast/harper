@@ -154,6 +154,7 @@ function load(records, branch) {
 		const hashes = branchHashTable(reopened.rootStore, reopened.tables[name]);
 		const records = reopened.tables[name];
 		await records.patch(row.sku, { note: 'added after the restart' });
+		await records.patch(row.sku, { note: 'edited again' });
 		assert.strictEqual((await hashes.get(key, await records.get(row.sku), row.sku)).hash, hash);
 		assert.ok(!(await records.get('aborted')));
 		await records.put({ sku: 'aborted', label: 'same' });
@@ -210,10 +211,26 @@ function load(records, branch) {
 
 	it('inserts and reseeds a composite ID in a fork', async function () {
 		const branch = await getOrCreateBranch(database, app);
-		const sku = ['region', 7];
-		for (const label of ['initial', 'updated']) await load([{ sku, label }], branch);
-		assert.strictEqual((await branch.tables[name].get({ id: sku })).label, 'updated');
-		assert.ok(!(await base.get({ id: sku })));
+		const target = branch.tables[name];
+		await target.put({ sku: 'region', label: 'manual' });
+		for (const sku of [
+			['region', 7],
+			['region', [7, 8]],
+		]) {
+			for (const label of ['initial', 'updated']) await load([{ sku, label }], branch);
+			assert.strictEqual((await target.get({ id: sku })).label, 'updated');
+			assert.ok(!(await base.get({ id: sku })));
+		}
+		assert.strictEqual((await target.get('region')).label, 'manual');
+	});
+
+	it('reports a stalled seed batch and releases the lock after failure', async function () {
+		const root = base.primaryStore.rootStore;
+		await assert.rejects(
+			withSeedLock(root, () => withSeedLock(root, async () => assert.fail('ran under contention'), 0)),
+			/Timed out waiting for the data loader/
+		);
+		assert.strictEqual(await withSeedLock(root, async () => 'acquired'), 'acquired');
 	});
 
 	it('keeps the previous digest after an aborted seed and unrelated edit', async function () {

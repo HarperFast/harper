@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { parseDocument } from 'yaml';
 import { toBufferKey } from 'ordered-binary';
 import type { RocksDatabase } from '@harperfast/rocksdb-js';
+import { RequestTarget } from './RequestTarget.ts';
 import { type Databases, databases, scopedTableFactory, table, type Tables, tables } from './databases.ts';
 import {
 	DATA_LOADER_HASH_TABLE,
@@ -344,12 +345,15 @@ export async function loadDataFile(
 
 			for (const newRecord of batch) {
 				const recordId = newRecord?.[primaryKey];
+				// A bare array is a query path and can stop at the first nested component.
+				const recordTarget =
+					branch && Array.isArray(recordId) ? Object.assign(new RequestTarget(), { id: recordId }) : recordId;
 				const load = async (stageHash?: SaveHash) => {
 					// Get existing record with the same ID if it exists
 					let existingRecord: Record<string, any> | null = null;
 
 					if (recordId !== undefined) {
-						existingRecord = await tableRef.get(recordId);
+						existingRecord = await tableRef.get(recordTarget);
 					}
 
 					const hashKey = recordId === undefined ? undefined : getHashKey(database, tableName, recordId);
@@ -377,7 +381,7 @@ export async function loadDataFile(
 					const existingRecordHash = computeRecordHash(existingRecordSubset);
 
 					const storedHash = privateHashes
-						? privateHashes.get(hashKey, existingRecord, recordId)?.hash
+						? (await privateHashes.get(hashKey, existingRecord, recordId))?.hash
 						: (await trackingTable.get(hashKey))?.hash;
 					let loadedByDataLoader: boolean;
 					if (storedHash !== undefined) {
@@ -402,7 +406,7 @@ export async function loadDataFile(
 						// preserving any additional fields the user may have added
 						updatedRecords++;
 						stageHash?.(hashKey, newRecordHash, { row: existingRecord, hash: existingRecordHash });
-						await tableRef.patch(recordId, newRecord);
+						await tableRef.patch(recordTarget, newRecord);
 						if (!stageHash) await storeHash(trackingTable, hashKey, newRecordHash);
 						// Return a result indicating update (patch doesn't return a value)
 						return { updated: 1 };
@@ -443,6 +447,7 @@ export async function loadDataFile(
 			try {
 				await withSeedLock(tableRef.primaryStore?.rootStore, () => Promise.all(batchPromises.map((fn) => fn())));
 			} catch (error) {
+				if (error instanceof BranchHashWriteError) throw error;
 				throw new BranchHashWriteError(
 					'Could not complete the seed batch. Other records in this file may have committed.',
 					error.statusCode

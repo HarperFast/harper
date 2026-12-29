@@ -8610,7 +8610,7 @@ export function makeTable(options): TableResourceClass {
 						}
 					}
 					function writeCommit(storeRecord: boolean) {
-						// Recheck ownership against the commit base and confirm the seed in the same native transaction.
+						// A seed's confirmation must commit or abort with the row, including on retries.
 						if (isBranch && storeRecord && recordToStore !== undefined)
 							context?.[COMMIT_BRANCH_SEED]?.(primaryStore, id, existingEntry?.value, transaction);
 						const replicaDeadline = storeRecord && keepWriterReplica ? replicaDeadlineFor(expiresAt) : undefined;
