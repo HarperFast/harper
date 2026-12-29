@@ -19,7 +19,10 @@
  * MQTT_DELIVERY_BENCH_FIXTURE picks one fixture (listener or socket; both by default), and
  * MQTT_DELIVERY_BENCH_OUT appends each result as a JSON line. MQTT_DELIVERY_BENCH_QOS=1 subscribes the listener
  * fixture's clean sessions at QoS 1, each acknowledging its deliveries on the next turn, as a client's PUBACKs
- * read off a socket would arrive; the socket fixture runs only at QoS 0.
+ * read off a socket would arrive; the socket fixture runs only at QoS 0. MQTT_DELIVERY_BENCH_PROTOCOL=5 connects the
+ * socket fixture's clients with MQTT 5 (4, MQTT 3.1.1, by default), whose PUBLISHes carry the event type, and
+ * MQTT_DELIVERY_BENCH_MAX_PACKET=n declares an MQTT 5 Maximum Packet Size of n bytes in their CONNECT.
+ * MQTT_DELIVERY_BENCH_PAD=n adds n characters to each message.
  *
  * MQTT_DELIVERY_BENCH_BURST=n publishes n messages at once at each step, so several commits reach one notify pass
  * and every queue is up to n deep before the drain runs; MQTT_DELIVERY_BENCH_SUSTAINED=1 publishes the steps back
@@ -48,6 +51,10 @@ const REPEATS = Number(process.env.MQTT_DELIVERY_BENCH_REPEATS ?? 7);
 const QOS = Number(process.env.MQTT_DELIVERY_BENCH_QOS ?? 0);
 const BURST = Number(process.env.MQTT_DELIVERY_BENCH_BURST ?? 1);
 const SUSTAINED = process.env.MQTT_DELIVERY_BENCH_SUSTAINED === '1';
+const PROTOCOL_VERSION = Number(process.env.MQTT_DELIVERY_BENCH_PROTOCOL ?? 4);
+const MAX_PACKET = Number(process.env.MQTT_DELIVERY_BENCH_MAX_PACKET ?? 0);
+const PAD = 'x'.repeat(Number(process.env.MQTT_DELIVERY_BENCH_PAD ?? 0));
+const PADDING = PAD ? { pad: PAD } : {};
 const FIXTURES = process.env.MQTT_DELIVERY_BENCH_FIXTURE
 	? [process.env.MQTT_DELIVERY_BENCH_FIXTURE]
 	: ['listener', 'socket'];
@@ -133,13 +140,17 @@ async function socketSessions(name, count, counter) {
 		};
 		listener(socket, request, Promise.resolve({ status: 200 }), () => {});
 		socket.handlers.message(
-			generate({
-				cmd: 'connect',
-				protocolId: 'MQTT',
-				protocolVersion: 4,
-				clientId: `delivery-${name}-${i}`,
-				clean: true,
-			})
+			generate(
+				{
+					cmd: 'connect',
+					protocolId: 'MQTT',
+					protocolVersion: PROTOCOL_VERSION,
+					clientId: `delivery-${name}-${i}`,
+					clean: true,
+					properties: MAX_PACKET ? { maximumPacketSize: MAX_PACKET } : undefined,
+				},
+				{ protocolVersion: PROTOCOL_VERSION }
+			)
 		);
 		sockets.push(socket);
 		if (i % 100 === 0) await settle();
@@ -147,7 +158,10 @@ async function socketSessions(name, count, counter) {
 	await settle();
 	for (let i = 0; i < count; i++) {
 		sockets[i].handlers.message(
-			generate({ cmd: 'subscribe', messageId: 1, subscriptions: [{ topic: `${name}/t0`, qos: 0, rh: 2 }] })
+			generate(
+				{ cmd: 'subscribe', messageId: 1, subscriptions: [{ topic: `${name}/t0`, qos: 0, rh: 2 }] },
+				{ protocolVersion: PROTOCOL_VERSION }
+			)
 		);
 		if (i % 100 === 0) await settle();
 	}
@@ -178,7 +192,9 @@ describe('MQTT live QoS 0 delivery to one exact topic (bench)', function () {
 		for (let i = 0; i < WRITES;) {
 			const step = [];
 			for (const end = Math.min(i + BURST, WRITES); i < end; i++)
-				step.push(T.publish('t0', { value: i, sentAt: Date.now(), reading: { a: 1, b: 'two', c: [3, 4, 5] } }));
+				step.push(
+					T.publish('t0', { value: i, sentAt: Date.now(), reading: { a: 1, b: 'two', c: [3, 4, 5] }, ...PADDING })
+				);
 			await Promise.all(step);
 			if (!SUSTAINED) await counter.until(startDelivered + i * subscribers);
 		}
@@ -221,6 +237,9 @@ describe('MQTT live QoS 0 delivery to one exact topic (bench)', function () {
 				const deliveries = WRITES * sessions;
 				const result = {
 					fixture,
+					'protocol': fixture === 'socket' ? PROTOCOL_VERSION : '-',
+					'pad': PAD.length,
+					'max packet': MAX_PACKET,
 					'qos': QOS,
 					'burst': BURST,
 					'sustained': SUSTAINED,

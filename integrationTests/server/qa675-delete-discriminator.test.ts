@@ -1,6 +1,7 @@
 /**
  * QA-675 / P-453: an explicit REST DELETE and a null-field PATCH must have
- * distinguishable live events on both SSE and the REST WebSocket path.
+ * distinguishable live events on SSE, the REST WebSocket path, and MQTT 5 (its
+ * `type` user property, harper#2438); MQTT 3.1.1 keeps the same payloads.
  */
 import assert from 'node:assert';
 import http from 'node:http';
@@ -10,6 +11,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { after, before, suite, test } from 'node:test';
 import { URL } from 'node:url';
 import { setupHarperWithFixture, teardownHarper, type ContextWithHarper } from '@harperfast/integration-testing';
+import mqtt, { type MqttClient } from 'mqtt';
 import WebSocket from 'ws';
 // @ts-expect-error utils/client.mjs has no type declarations
 import { createApiClient } from '../apiTests/utils/client.mjs';
@@ -18,7 +20,9 @@ import { waitForRouteReady } from '../apiTests/utils/lifecycle.mjs';
 
 const FIXTURE_PATH = resolve(import.meta.dirname, 'qa675-delete-discriminator');
 const RECORD_PATH = '/Widget/record-1';
+const MQTT_RECORD_PATH = '/Widget/record-2';
 type Event = { raw: string; envelope: any };
+type MqttMessage = { payload: Buffer; properties?: Record<string, any> };
 type EventStream = { events: Event[]; error?: Error; close: () => void };
 const skipSuite = process.env.HARPER_RUNTIME === 'bun' || process.platform === 'win32';
 
@@ -158,8 +162,8 @@ suite('QA-675 REST delete discriminator', { skip: skipSuite }, (ctx: ContextWith
 
 	after(async () => teardownHarper(ctx));
 
-	async function rest(method: string, body?: unknown): Promise<Response> {
-		return fetch(`${httpURL}${RECORD_PATH}`, {
+	async function rest(method: string, body?: unknown, path = RECORD_PATH): Promise<Response> {
+		return fetch(`${httpURL}${path}`, {
 			method,
 			headers: { 'Authorization': authorization, 'Content-Type': 'application/json' },
 			body: body === undefined ? undefined : JSON.stringify(body),
@@ -167,11 +171,15 @@ suite('QA-675 REST delete discriminator', { skip: skipSuite }, (ctx: ContextWith
 		});
 	}
 
-	async function waitForRecord(expectedStatus: number, expectedValue?: number | null): Promise<void> {
+	async function waitForRecord(
+		expectedStatus: number,
+		expectedValue?: number | null,
+		path = RECORD_PATH
+	): Promise<void> {
 		const deadline = Date.now() + 6_000;
 		let observed: { status: number; value?: unknown } | undefined;
 		do {
-			const response = await rest('GET');
+			const response = await rest('GET', undefined, path);
 			let value;
 			if (response.status === 200) value = (await response.json()).value;
 			else await response.text();
@@ -239,4 +247,106 @@ suite('QA-675 REST delete discriminator', { skip: skipSuite }, (ctx: ContextWith
 			ws?.close();
 		}
 	});
+
+	async function subscribeMqtt(protocolVersion: 4 | 5): Promise<{ client: MqttClient; messages: MqttMessage[] }> {
+		const messages: MqttMessage[] = [];
+		const client = mqtt.connect(`${httpURL.replace(/^http/, 'ws')}/mqtt`, {
+			protocolVersion,
+			clientId: `qa675-mqtt-v${protocolVersion}`,
+			clean: true,
+			reconnectPeriod: 0,
+			connectTimeout: 8_000,
+			username: ctx.harper.admin.username,
+			password: ctx.harper.admin.password,
+		});
+		client.on('message', (_topic, payload, packet) =>
+			messages.push({ payload: Buffer.from(payload), properties: packet.properties })
+		);
+		await new Promise<void>((resolvePromise, rejectPromise) => {
+			const reject = (error: Error) => {
+				client.end(true);
+				rejectPromise(error);
+			};
+			const timer = setTimeout(() => reject(new Error(`MQTT v${protocolVersion} subscribe timed out`)), 9_000);
+			client.once('error', (error) => {
+				clearTimeout(timer);
+				reject(error);
+			});
+			client.once('connect', () =>
+				client.subscribe(MQTT_RECORD_PATH.slice(1), { qos: 1 }, (error) => {
+					clearTimeout(timer);
+					if (error) reject(error);
+					else resolvePromise();
+				})
+			);
+		});
+		return { client, messages };
+	}
+
+	async function nextMqttMessage(messages: MqttMessage[], index: number, name: string): Promise<MqttMessage> {
+		const deadline = Date.now() + 6_000;
+		while (Date.now() < deadline && messages.length <= index) await sleep(25);
+		if (messages.length > index) return messages[index];
+		assert.fail(`${name}: no MQTT message at index ${index}; received ${messages.length}`);
+	}
+
+	test(
+		'MQTT 5 carries put and delete as the type user property; MQTT 3.1.1 gets the same payloads',
+		{
+			timeout: 45_000,
+		},
+		async () => {
+			assert.strictEqual(
+				(await rest('PUT', { id: 'record-2', value: 1, tag: 'retained' }, MQTT_RECORD_PATH)).status,
+				204
+			);
+			await waitForRecord(200, 1, MQTT_RECORD_PATH);
+			const subscribers: { client: MqttClient; messages: MqttMessage[] }[] = [];
+			try {
+				const v5 = await subscribeMqtt(5);
+				subscribers.push(v5);
+				const v4 = await subscribeMqtt(4);
+				subscribers.push(v4);
+				const steps: [string, () => Promise<void>, string, (payload: Buffer) => void][] = [
+					['initial', async () => {}, 'put', (payload) => assert.strictEqual(JSON.parse(payload.toString()).value, 1)],
+					[
+						'PATCH',
+						async () => {
+							assert.strictEqual((await rest('PATCH', { value: null }, MQTT_RECORD_PATH)).status, 204);
+							await waitForRecord(200, null, MQTT_RECORD_PATH);
+						},
+						'put',
+						(payload) =>
+							assert.deepStrictEqual(JSON.parse(payload.toString()), { id: 'record-2', value: null, tag: 'retained' }),
+					],
+					[
+						'DELETE',
+						async () => {
+							const deleted = await rest('DELETE', undefined, MQTT_RECORD_PATH);
+							assert.strictEqual(deleted.status, 200);
+							await deleted.text();
+							await waitForRecord(404, undefined, MQTT_RECORD_PATH);
+						},
+						'delete',
+						(payload) => assert.strictEqual(payload.toString(), 'null'),
+					],
+				];
+				for (const [index, [name, write, type, checkPayload]] of steps.entries()) {
+					await write();
+					const v5Message = await nextMqttMessage(v5.messages, index, `v5 ${name}`);
+					const v4Message = await nextMqttMessage(v4.messages, index, `v3.1.1 ${name}`);
+					assert.deepStrictEqual({ ...v5Message.properties?.userProperties }, { type }, `v5 ${name}`);
+					assert.strictEqual(v4Message.properties, undefined, `v3.1.1 ${name}`);
+					assert.ok(v5Message.payload.equals(v4Message.payload), `${name}: v5 and v3.1.1 payloads differ`);
+					checkPayload(v5Message.payload);
+				}
+			} finally {
+				await Promise.all(
+					subscribers.map(
+						({ client }) => new Promise<void>((resolvePromise) => client.end(true, {}, () => resolvePromise()))
+					)
+				);
+			}
+		}
+	);
 });

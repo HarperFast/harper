@@ -38,7 +38,7 @@ A request entering `http.ts` does **not** go through Fastify unless no Harper ha
 - `serverHelpers/Request.ts` — Wraps `IncomingMessage` with Harper-specific fields (user, response, headers).
 - `serverHelpers/Headers.ts` — Header mutation/merge utilities.
 - `serverHelpers/contentTypes.ts` — (de)serialization registry; `serialize`, `serializeMessage`, `getMessageSerializer`, `getDeserializer`.
-- `serverHelpers/sharedMessageEncoding.ts` — Per-message encoding shared across the subscribers of a topic — one serialization per (message, content type) and, for MQTT QoS 0, one PUBLISH packet per (payload, topic, protocol version). Keyed on the message object, which `transactionBroadcast` dispatches by identity to every subscription of a key. **Identity contract:** see below.
+- `serverHelpers/sharedMessageEncoding.ts` — Per-message encoding shared across the subscribers of a topic — one serialization per (message, content type) and, for MQTT QoS 0, one PUBLISH packet per (payload, topic, protocol version, MQTT 5 event type). Keyed on the message object, which `transactionBroadcast` dispatches by identity to every subscription of a key. **Identity contract:** see below.
 - `serverHelpers/serverUtilities.ts` — `OperationDefinition` and shared helpers.
 - `serverHelpers/OperationFunctionObject.ts` — Wraps an operation handler with metadata.
 - `serverHelpers/JSONStream.ts` — Streaming JSON output for large responses.
