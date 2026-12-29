@@ -32,7 +32,7 @@ Where things are in `resources/`. The rules live in [DESIGN.md](DESIGN.md): read
 - `branchDatabase.ts`, `databaseDropPreparation.ts` — per-application database branches; cross-thread drop preparation
 - `longLivedTransactions.ts`, `replicatedApplyFailure.ts` — long-held handle reports; apply-failure listeners
 - `loadEnv.ts`, `secretDecryptor.ts` — `.env` loading and `enc:v1:` decryption
-- `dataLoader.ts`, `roles.ts` — component data files and role definitions
+- `dataLoader.ts` — seeds, `copyDataLoaderHashes`; `roles.ts` — roles
 - `readOnlyMode.ts`, `typeParity.ts`, `registrationDeprecated.ts` — the read-only flag, exact type equality, deprecated registration info
 - `analytics/`, `indexes/`, `models/`, `scheduler/` — telemetry, HNSW and full-text indexes, the model facade, the cluster scheduler (each has its own DESIGN.md)
 

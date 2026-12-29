@@ -284,6 +284,8 @@ Replay reads bases with `uncachedRead`: cached WeakRefs kept the backlog alive (
 
 Branched applications declare via `scopedTableFactory`; branch classes keep the logical name, so schema statics stay refused (`assertSchemaMutable`) and never emit `updateTable` (`branchDatabase.test.js`).
 
+`copyDataLoaderHashes` captures seed ownership in the staged branch root. The live system hash may change before a file first loads in the branch. Its private `dataLoader:` keys survive adoption and disappear with the fork (`dataLoaderBranch.test.js`).
+
 ## Ordering an in-memory result set reads each record at most twice
 
 `transformToOrderedSelect` resolves sort keys once per row; the comparator never reads the store (#2675). A content sort reloads a stub (`prepareForSort`), so sorted and unsorted reads match.
