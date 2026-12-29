@@ -479,6 +479,36 @@ describe('HNSW native plane file-primary delivery', function () {
 		for (const record of within) assert.ok(record.$distance <= 0.05, `distance ${record.$distance} exceeds threshold`);
 	});
 
+	it('holds a per-query ef and filterExpansion to their ceilings on the native plane', async () => {
+		await readySearch(vectors.get(42));
+		const plane = customIndex().getPlane();
+		const budgets = [];
+		plane.searchWithPredicate = function (query, k, ef, predicate, options, maxVisits) {
+			budgets.push([ef, maxVisits]);
+			return Object.getPrototypeOf(plane).searchWithPredicate.apply(this, arguments);
+		};
+		try {
+			for (const [ef, filterExpansion] of [
+				[1_000_000, 1_000_000],
+				[100, 1_000_000],
+				[100, 40],
+			])
+				await customIndex().search(
+					{ target: vectors.get(42), comparator: 'sort', distance: 'cosine', ef, filterExpansion },
+					{ transaction: undefined },
+					{ filter: () => true }
+				);
+		} finally {
+			delete plane.searchWithPredicate;
+		}
+		const ceiling = 2 * 2048 * 24;
+		assert.deepStrictEqual(budgets, [
+			[2 * 2048, ceiling],
+			[100, ceiling],
+			[100, 4000],
+		]);
+	});
+
 	it('retains the native-plane distance-override restriction under the default', () => {
 		assert.throws(
 			() =>

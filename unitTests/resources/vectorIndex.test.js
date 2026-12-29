@@ -1240,6 +1240,73 @@ describe('HNSW limit above the resolved search ef', () => {
 		assert.strictEqual(results.length, 20, `an explicit ef should bound the result set, got ${results.length}`);
 	});
 
+	it('holds a per-query ef to LIMIT_EF_MAX', async () => {
+		assert.strictEqual(await captureLayer0Ef(T, {}, { ef: 1_000_000 }), 2 * 2048);
+		assert.strictEqual(await captureLayer0Ef(T, {}, { ef: 3000 }), 3000);
+	});
+
+	it('lets a per-query ef reach a schema ef pinned above LIMIT_EF_MAX', async () => {
+		const customIndex = T.indices.vector.customIndex;
+		const { efConstructionSearch, efSearchConfigured } = customIndex;
+		Object.assign(customIndex, { efConstructionSearch: 5000, efSearchConfigured: true });
+		try {
+			assert.strictEqual(await captureLayer0Ef(T, {}, { ef: 1_000_000 }), 5000);
+			assert.strictEqual(await captureLayer0Ef(T, {}, { ef: 4500 }), 4500);
+			for (const legacy of [NaN, 'Infinity', '5000']) {
+				customIndex.efConstructionSearch = legacy;
+				assert.strictEqual(await captureLayer0Ef(T, {}, { ef: 1_000_000 }), 2 * 2048, String(legacy));
+			}
+		} finally {
+			Object.assign(customIndex, { efConstructionSearch, efSearchConfigured });
+		}
+	});
+
+	it('holds the visits a per-query filterExpansion buys to LIMIT_EF_MAX at the default expansion', () => {
+		const customIndex = T.indices.vector.customIndex;
+		const originalSearchLayer = customIndex.searchLayer;
+		const budgets = (condition, candidateKeys) => {
+			const seen = new Set();
+			customIndex.searchLayer = function (v, epId, ep, ef, level, options, distanceFn, filter, filterState) {
+				if (filterState) seen.add(filterState.maxVisits);
+				return originalSearchLayer.call(this, v, epId, ep, ef, level, options, distanceFn, filter, filterState);
+			};
+			try {
+				customIndex.search(
+					{ target: [1, 0, 0], comparator: 'sort', ...condition },
+					{ transaction: undefined },
+					{ filter: () => true, candidateKeys }
+				);
+			} finally {
+				customIndex.searchLayer = originalSearchLayer;
+			}
+			return [...seen];
+		};
+		const ceiling = 2 * 2048 * 24;
+		assert.deepStrictEqual(budgets({ ef: 1_000_000, filterExpansion: 1_000_000 }), [ceiling]);
+		assert.deepStrictEqual(budgets({ ef: 100, filterExpansion: 1_000_000 }), [ceiling]);
+		assert.deepStrictEqual(budgets({ ef: 100, filterExpansion: 40 }), [4000]);
+		const allowSet = { estimatedCount: 1, collect: () => ({ complete: true, keys: new Set([0]) }) };
+		assert.deepStrictEqual(budgets({ ef: 100, filterExpansion: 1_000_000 }, allowSet), [ceiling]);
+		const { filterExpansion, filterExpansionConfigured } = customIndex;
+		Object.assign(customIndex, { filterExpansion: 2000, filterExpansionConfigured: true });
+		try {
+			assert.deepStrictEqual(budgets({ ef: 100, filterExpansion: 1_000_000 }), [200_000]);
+			customIndex.filterExpansion = NaN;
+			assert.deepStrictEqual(budgets({ ef: 100, filterExpansion: 1_000_000 }), [ceiling]);
+		} finally {
+			Object.assign(customIndex, { filterExpansion, filterExpansionConfigured });
+		}
+		const { efConstructionSearch, efSearchConfigured } = customIndex;
+		try {
+			for (const legacy of ['not a number', '-Infinity', '-5']) {
+				Object.assign(customIndex, { efConstructionSearch: legacy, efSearchConfigured: true });
+				assert.deepStrictEqual(budgets({ filterExpansion: 1 }), [ceiling], legacy);
+			}
+		} finally {
+			Object.assign(customIndex, { efConstructionSearch, efSearchConfigured });
+		}
+	});
+
 	// ef sizes a synchronous traversal holding every admitted candidate, so a caller-supplied limit
 	// must not be able to derive an unbounded one — LIMIT_EF_MAX is the only thing bounding it, since
 	// clamping to the graph size would need a count that is exact as of the query.
@@ -1318,7 +1385,7 @@ describe('HNSW limit above the resolved search ef', () => {
 });
 
 /** Run a query and report the ef layer 0 was actually searched at. */
-async function captureLayer0Ef(T, query) {
+async function captureLayer0Ef(T, query, sort = {}) {
 	const customIndex = T.indices.vector.customIndex;
 	const originalSearchLayer = customIndex.searchLayer;
 	let layer0Ef = 0;
@@ -1328,7 +1395,11 @@ async function captureLayer0Ef(T, query) {
 	};
 	try {
 		await fromAsync(
-			T.search({ sort: { attribute: 'vector', target: [1, 0, 0], distance: 'cosine' }, select: ['id'], ...query })
+			T.search({
+				sort: { attribute: 'vector', target: [1, 0, 0], distance: 'cosine', ...sort },
+				select: ['id'],
+				...query,
+			})
 		);
 	} finally {
 		customIndex.searchLayer = originalSearchLayer;
