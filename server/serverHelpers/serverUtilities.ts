@@ -295,9 +295,8 @@ export function chooseOperation(
 	forwarded = false,
 	metricsFormat?: MetricsFormat
 ) {
-	// An identity-provider principal is an application end user: it reaches data through the Resource API,
-	// where @rowAccess binds it, and never through operations, whose search, SQL and admin paths do not.
-	if (!bypassAuth && isProviderPrincipal(json.hdb_user)) {
+	// a job process loads no application schema, so it has no @rowAccess rules to apply to a provider principal
+	if (isProviderPrincipal(json.hdb_user) && (!bypassAuth || isJobOperation(json.operation))) {
 		throw new ClientError(
 			`Operation '${json.operation}' is not available to identity-provider principals`,
 			hdbErrors.HTTP_STATUS_CODES.FORBIDDEN

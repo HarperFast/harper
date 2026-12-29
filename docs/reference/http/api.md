@@ -433,14 +433,16 @@ server.resources.getMatch('/NewResource/some-id', 'rest');
 Execute an [Operations API](../operations-api/overview.md) operation programmatically.
 
 ```ts
-server.operation(operation: object, context?: { username: string }, authorize?: boolean): Promise<any>
+server.operation(operation: object, context?: { user: object }, authorize?: boolean): Promise<any>
 ```
 
-| Parameter   | Type                   | Description                                          |
-| ----------- | ---------------------- | ---------------------------------------------------- |
-| `operation` | object                 | Operations API request body                          |
-| `context`   | `{ username: string }` | Optional: execute as this user                       |
-| `authorize` | boolean                | Whether to apply authorization. Defaults to `false`. |
+| Parameter   | Type               | Description                                                                   |
+| ----------- | ------------------ | ----------------------------------------------------------------------------- |
+| `operation` | object             | Operations API request body                                                   |
+| `context`   | `{ user: object }` | Optional: execute as `context.user`. In a resource, pass `this.getContext()`. |
+| `authorize` | boolean            | Whether to apply authorization. Defaults to `false`.                          |
+
+An operation that is a [job](../database/jobs.md) is refused with `403` when `context.user` comes from an [external identity provider](../security/identity-providers.md#the-provider-principal), whatever `authorize` is.
 
 An operation runs on the thread that registered it. Built-in operations run on the calling thread. An operation registered only on the main thread, such as the [built-in agent's](../operations-api/operations.md#agent), is sent there from a worker thread and its result is returned to the caller, so application code can call it in-process. The main thread applies the operation's permission check to the `context` user when `authorize` is `true`.
 

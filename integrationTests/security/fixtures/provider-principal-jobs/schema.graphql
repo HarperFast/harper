@@ -1,0 +1,6 @@
+type Note @table @export @rowAccess(read: "ownerId==$user.id", write: "ownerId==$user.id") {
+	id: ID @primaryKey
+	ownerId: String @indexed
+	body: String
+	createdAt: Float @createdTime
+}
