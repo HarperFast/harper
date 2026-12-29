@@ -222,11 +222,13 @@ suite('PR 3307 mixed-role subscription fan-out over 4 workers', { skip: skipSuit
 		};
 	}
 	// A QoS 1 PUBLISH already on the wire when a planned end() half-closes the socket still reaches mqtt.js,
-	// which emits 'message' and then fails to write the PUBACK.
+	// which emits 'message' and then fails to write the PUBACK: 'write after end' while our side is closing,
+	// EPIPE once the server has already closed its side.
 	const retiring = new WeakSet<MqttClient>();
+	const PLANNED_END_WRITE_ERRORS = new Set(['ERR_STREAM_WRITE_AFTER_END', 'EPIPE']);
 	function trackMqttClose(sub: Sub, client: MqttClient) {
 		client.on('error', (e: any) => {
-			if (retiring.has(client) && e?.code === 'ERR_STREAM_WRITE_AFTER_END') return;
+			if (retiring.has(client) && PLANNED_END_WRITE_ERRORS.has(e?.code)) return;
 			sub.events.push(`error: ${e?.message ?? e}`);
 		});
 		client.on('close', () => {
