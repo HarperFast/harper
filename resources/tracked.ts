@@ -523,6 +523,8 @@ function materializeArray(target) {
 	return collapsed;
 }
 const hasOwnProperty = Object.prototype.hasOwnProperty;
+/** The base a write resolves against when the key holds no record. */
+export const NO_RECORD = Object.freeze({});
 // a data member named getRecord (JSON can carry one) does not make a value a tracked wrapper
 function isTracked(value) {
 	return typeof value?.getRecord === 'function';
@@ -535,7 +537,11 @@ function isTracked(value) {
  */
 export function updateAndFreeze(target, changes = target.getChanges?.(), mergeOwnProperties = true) {
 	let mergedUpdatedObject: any;
-	if (!target) return changes;
+	const absent = !target;
+	if (absent) {
+		if (!changes) return changes;
+		target = NO_RECORD;
+	}
 	if (isTracked(target) && target.constructor === Array && !Object.isFrozen(target)) {
 		if (!hasChanges(target)) return (target as any).getRecord();
 		// Materialize a plain array so the stored value retains neither the mutation proxy nor its owner.
@@ -581,7 +587,9 @@ export function updateAndFreeze(target, changes = target.getChanges?.(), mergeOw
 			mergedUpdatedObject[key] = committedOwnValue(target[key]);
 		}
 	}
-	return mergedUpdatedObject ? Object.freeze(mergedUpdatedObject) : isTracked(target) ? target.getRecord() : target;
+	if (mergedUpdatedObject) return Object.freeze(mergedUpdatedObject);
+	if (absent) return changes;
+	return isTracked(target) ? target.getRecord() : target;
 }
 /**
  * Determine if any changes have been made to this tracked object
