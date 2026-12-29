@@ -1106,6 +1106,15 @@ describe('liveSubscriptionAuth.ts registerLiveSubscription', () => {
 				},
 			},
 		});
+		// a role that reads only some attributes has allowRead write a select, which makes its target shareable
+		const narrowedRole = (id) => {
+			const role = readRole(id);
+			role.permission.test.tables.ReauthDocs.attribute_permissions = [
+				{ attribute_name: 'id', read: true, insert: false, update: false },
+				{ attribute_name: 'value', read: false, insert: false, update: false },
+			];
+			return role;
+		};
 		const resolve = (username) => userModule.findAndValidateUser(username, undefined, false);
 
 		async function subscribe(Resource, user) {
@@ -1170,6 +1179,127 @@ describe('liveSubscriptionAuth.ts registerLiveSubscription', () => {
 			assert.ok(!(await collected()), 'an overridden allowRead keeps the instance it runs on');
 			await _sweepNow();
 			assert.strictEqual(_liveSubscriptionCount(), 2, 'both still authorize');
+		});
+
+		it('keeps one admitted target for every subscription to the same topic, and rechecks each on a copy', async () => {
+			await testUtils.seedUsers([
+				{ username: 'snapshot_a', active: true, role: narrowedRole('snapshot_role') },
+				{ username: 'snapshot_b', active: true, role: narrowedRole('snapshot_role') },
+			]);
+			const admitted = [];
+			const Recording = class extends Docs {
+				static _referencesRelationship(target) {
+					admitted.push(target);
+					return super._referencesRelationship(target);
+				}
+			};
+			let recheckedTargets = 0;
+			const Writing = class extends Docs {
+				allowRead(user, target) {
+					// rechecks run on a copy: a write to the frozen snapshot would throw and revoke
+					target.select = ['value'];
+					recheckedTargets++;
+					return true;
+				}
+			};
+			for (const username of ['snapshot_a', 'snapshot_a', 'snapshot_b']) {
+				const user = await resolve(username);
+				await subscribe(Recording, user);
+				await subscribe(Writing, user);
+			}
+			assert.strictEqual(admitted.length, 3);
+			assert.strictEqual(admitted[0], admitted[1]);
+			assert.strictEqual(admitted[0], admitted[2], 'another user with the same target shares it too');
+			assert.ok(Object.isFrozen(admitted[0]));
+			recheckedTargets = 0;
+			await _sweepNow();
+			assert.strictEqual(recheckedTargets, 3);
+			assert.strictEqual(_liveSubscriptionCount(), 6, 'every subscription still authorizes');
+		});
+
+		it('keeps a target with no role-narrowed select to itself, unfrozen', async () => {
+			await testUtils.seedUsers([{ username: 'bare_a', active: true, role: readRole('bare_role') }]);
+			const admitted = [];
+			const Recording = class extends Docs {
+				static _referencesRelationship(target) {
+					admitted.push(target);
+					return super._referencesRelationship(target);
+				}
+			};
+			const user = await resolve('bare_a');
+			await subscribe(Recording, user);
+			await subscribe(Recording, user);
+			assert.strictEqual(admitted.length, 2);
+			assert.notStrictEqual(admitted[0], admitted[1], 'a topic with no narrowed select is copied per subscription');
+			assert.ok(!Object.isFrozen(admitted[0]), 'only a shared target is frozen');
+			await _sweepNow();
+			assert.strictEqual(_liveSubscriptionCount(), 2);
+		});
+
+		it('rechecks a subscription whose handler sets the principal, and ends it when that principal loses read', async () => {
+			const noReadRole = readRole('handler_user_role');
+			noReadRole.permission.test.tables.ReauthDocs.read = false;
+			await testUtils.seedUsers([{ username: 'handler_user', active: true, role: readRole('handler_user_role') }]);
+			const handlerUser = await resolve('handler_user');
+			let fakeEnd;
+			const SignsIn = class extends Docs {
+				subscribe() {
+					// the handler establishes its own principal, after admission found none
+					this.getContext().user = handlerUser;
+					const fake = super.subscribe();
+					fakeEnd = fake.end;
+					return fake;
+				}
+			};
+			const context = {};
+			const subscription = await SignsIn.subscribe('topic', undefined, context);
+			handles.push({ unregister: () => subscription.end() });
+			assert.strictEqual(_liveSubscriptionCount(), 1, 'the subscription is registered for recheck');
+
+			await testUtils.seedUsers([{ username: 'handler_user', active: true, role: noReadRole }]);
+			await _sweepNow();
+
+			assert.strictEqual(_liveSubscriptionCount(), 0, 'losing read ends the subscription');
+			assert.strictEqual(fakeEnd.calls.length, 1);
+		});
+
+		it('revokes one subscriber sharing an admitted target, and keeps the others on it', async () => {
+			const noReadRole = narrowedRole('shared_revoked_role');
+			noReadRole.permission.test.tables.ReauthDocs.read = false;
+			await testUtils.seedUsers([
+				{ username: 'shared_kept', active: true, role: narrowedRole('shared_kept_role') },
+				{ username: 'shared_revoked', active: true, role: narrowedRole('shared_revoked_role') },
+			]);
+			const admitted = [];
+			const ended = new Map();
+			const Recording = class extends Docs {
+				static _referencesRelationship(target) {
+					admitted.push(target);
+					return super._referencesRelationship(target);
+				}
+				subscribe() {
+					const subscription = super.subscribe();
+					ended.set(subscription, subscription.end);
+					return subscription;
+				}
+			};
+			const kept = await subscribe(Recording, await resolve('shared_kept'));
+			const revoked = await subscribe(Recording, await resolve('shared_revoked'));
+			assert.strictEqual(admitted[1], admitted[0], 'both subscriptions share one admitted target');
+
+			await testUtils.seedUsers([
+				{ username: 'shared_kept', active: true, role: narrowedRole('shared_kept_role') },
+				{ username: 'shared_revoked', active: true, role: noReadRole },
+			]);
+			await _sweepNow();
+
+			assert.strictEqual(ended.get(revoked.subscription).calls.length, 1, 'the subscriber that lost read is ended');
+			assert.strictEqual(ended.get(kept.subscription).calls.length, 0, 'the other subscriber is kept');
+			assert.strictEqual(_liveSubscriptionCount(), 1);
+			assert.ok(Object.isFrozen(admitted[0]), 'revoking one sharer leaves the snapshot intact');
+			await _sweepNow();
+			assert.strictEqual(_liveSubscriptionCount(), 1, 'the remaining subscriber still authorizes on the shared target');
+			assert.strictEqual(ended.get(kept.subscription).calls.length, 0);
 		});
 
 		it('evaluates an overridden allowRead per subscription, on every tick', async () => {
