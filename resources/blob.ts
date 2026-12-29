@@ -770,21 +770,21 @@ class FileBackedBlob extends (Blob as unknown as { new (): Blob }) implements Bl
 			}
 			// Re-read the header from the (current) fd: the writer we just waited for finalizes the size
 			// in place, and an aborted receive stamps PENDING/ERROR over the same inode (harper-pro#481).
-			const header = Buffer.allocUnsafe(HEADER_SIZE + 256);
-			let headerBytes = await new Promise<number>((resolveRead, rejectRead) =>
+			const header = Buffer.allocUnsafe(HEADER_SIZE);
+			const headerBytes = await new Promise<number>((resolveRead, rejectRead) =>
 				read(fd, header, 0, HEADER_SIZE, 0, (error, bytesRead) => (error ? rejectRead(error) : resolveRead(bytesRead)))
 			);
 			if (cancelled || fd == null) return;
 			if (headerBytes < HEADER_SIZE) throw new BlobReadError(`Incomplete blob for ${filePath}`, BLOB_CORRUPT_STATUS);
 			const type = header.readUInt16BE(0);
 			if (type === ERROR_TYPE) {
-				headerBytes += await new Promise<number>((resolveRead) =>
-					read(fd, header, HEADER_SIZE, header.length - HEADER_SIZE, HEADER_SIZE, (error, bytesRead) =>
-						resolveRead(error ? 0 : bytesRead)
-					)
+				const message = Buffer.allocUnsafe(256);
+				const messageBytes = await new Promise<number>((resolveRead) =>
+					read(fd, message, 0, message.length, HEADER_SIZE, (error, bytesRead) => resolveRead(error ? 0 : bytesRead))
 				);
+				throw new BlobReadError('Error in blob: ' + message.toString('utf8', 0, messageBytes), BLOB_CORRUPT_STATUS);
 			}
-			const declaredSize = decodeBlobReadSize(header, filePath, headerBytes);
+			const declaredSize = decodeBlobReadSize(header, filePath);
 			if (declaredSize instanceof BlobReadError) throw declaredSize;
 			if (type === UNCOMPRESSED_TYPE) {
 				// We sniffed DEFLATE, waited, and the file is now uncompressed: an in-place repair
