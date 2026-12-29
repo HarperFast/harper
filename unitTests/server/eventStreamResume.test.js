@@ -1106,24 +1106,42 @@ describe('Table event stream resume (harper#515)', function () {
 			const url = servedBoth(T);
 			const stream = await connect(positions, url);
 			await T.put('a', { value: 'a' });
-			await waitFor(() => stream.frameOf('a'));
-			const id = stream.lastEventId;
+			const { id } = await waitFor(() => stream.frameOf('a'));
+			assert.match(id, PORTABLE_ID);
+			const key = parseFloat(id);
 			const root = T.primaryStore.rootStore;
 			// a copy applied by a build that kept no fence: its bound is below the position, its start unknown
-			await writeCopyBounds(root, 93, { raise: new Map([[0, parseFloat(id) - 1000]]) });
+			await writeCopyBounds(root, 93, { raise: new Map([[0, key - 1000]]) });
 			assert.strictEqual((await connect(positions, url, id)).status, 410);
-			assert.strictEqual(await fenceUnfencedCopies(root, Date.now()), 1);
-			assert.strictEqual(await fenceUnfencedCopies(root, Date.now()), 0, 'a fenced copy is not fenced again');
-			assert.strictEqual((await connect(positions, url, id)).status, 410, 'issued before the fence');
+			const fence = Date.now();
+			assert.strictEqual(await fenceUnfencedCopies(root, fence), 1);
+			assert.strictEqual(await fenceUnfencedCopies(root, fence + 1), 0, 'a fenced copy is not fenced again');
+			assert.strictEqual((await connect(positions, url, id)).status, 410, `old event ${id}, copy fence ${fence}`);
+			let nativeNow;
+			await waitFor(
+				() => {
+					nativeNow = root.getMonotonicTimestamp();
+					return nativeNow > fence;
+				},
+				{
+					timeout: 15_000,
+					message: () => `native clock ${nativeNow} did not pass copy fence ${fence} (wall clock ${Date.now()})`,
+				}
+			);
 			await T.put('b', { value: 'b' });
-			await waitFor(() => stream.frameOf('b'));
+			const { id: after } = await waitFor(() => stream.frameOf('b'));
+			assert.ok(parseFloat(after) > fence, `expected an event id above copy fence ${fence}, got ${after}`);
 			await T.put('c', { value: 'c' });
 			await waitFor(() => stream.frameOf('c'));
-			const after = stream.frameOf('b').id;
 			stream.close();
 			const resumed = await connect(positions, url, after);
-			assert.strictEqual(resumed.status, 200);
+			assert.strictEqual(
+				resumed.status,
+				200,
+				`resume from ${after} above copy fence ${fence}: ${JSON.stringify(resumed.frames[0])}`
+			);
 			await waitFor(() => resumed.frameOf('c'));
+			assert.deepStrictEqual(resumed.values(), ['b', 'c']);
 		});
 
 		it('refuses with 409 an id of another incarnation of the table, and one this node cannot place', async () => {
