@@ -1974,12 +1974,12 @@ export function stampDatabaseGeneration(
 export async function stampDatabaseDirectory(
 	path: string,
 	options: { carriesLog: boolean; generation?: DatabaseGeneration },
-	initialize?: (database: RocksDatabase) => void
+	initialize?: (database: RocksDatabase) => Promise<void>
 ): Promise<DatabaseGeneration> {
 	const database = openRocksDatabase(path, { disableWAL: false });
 	try {
 		const generation = stampDatabaseGeneration(database, options);
-		initialize?.(database);
+		await initialize?.(database);
 		await database.flush({ allowWriteStall: true });
 		return generation;
 	} finally {

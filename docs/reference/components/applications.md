@@ -434,7 +434,7 @@ Until that is fixed, use these manual steps for a new application:
 - **Stored beside the base database**, at ``<storage path>/`branches`/<application>/<database>``. With the default storage path, that is ``<rootPath>/database/`branches`/<application>/<database>``. The backticks are part of the directory name, so quote the path with single quotes in a shell, as in ``ls '<rootPath>/database/`branches`/'``; inside double quotes, the shell runs the backticks as a command.
 - **Private.** The fork is not added to the instance's list of databases, so other applications, `describe_all`, analytics, and replication do not see it.
 - **Local to each node.** In a Harper Pro cluster, each node creates its own fork from its own copy of the base when the application first loads there. Writes to a fork stay on the node that took them. The fork's path is the same on every node.
-- **Owns its tables.** A table the application declares in a branched database, through a schema's `@table`, `ensureTable`, or `defineTable`, is created in the fork.
+- **Owns its tables.** A table the application declares in a branched database, through a schema's `@table`, `ensureTable`, or `defineTable`, is created in the fork. This also applies to tables the [Data Loader](../database/data-loader.md#target-database) creates from seed files.
 
 #### Reaching the fork from code
 

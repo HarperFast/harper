@@ -133,7 +133,7 @@ Used internally by the [Data Loader](./data-loader.md#change-detection) to track
 
 Starting in v5.4.0, each entry's `id` primary key is a SHA-256 hex digest of the target database name (defaulting to `data`), table name, and encoded primary key value. Versions before v5.4.0 formatted `id` as `table:recordId` (or `database:table:recordId` when the data file specified `database`), using the record's `id` field.
 
-The Data Loader manages this table automatically. A new [database branch](../components/applications.md#branched-databases) copies the hashes and keeps subsequent changes in the branch.
+<VersionBadge type="changed" version="v5.5.0" /> The Data Loader manages this table automatically. A new [database branch](../components/applications.md#branched-databases) copies the hashes and keeps subsequent changes in the branch.
 
 ## Replication Tables
 

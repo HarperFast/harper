@@ -27,7 +27,7 @@ for (const isolated of [false, true]) {
 			);
 			ctx.harper = { dataRootDir } as any;
 			await startHarper(ctx, {
-				config: { threads: { count: 1 }, ...(isolated && { tls: { unixDomainSockets: true } }) },
+				config: { threads: { count: isolated ? 1 : 2 }, ...(isolated && { tls: { unixDomainSockets: true } }) },
 			});
 			for (const database of [...targets, 'shared']) await op({ operation: 'create_database', database });
 		});
@@ -154,7 +154,6 @@ for (const isolated of [false, true]) {
 			await deploy('base', 'production');
 			for (const database of targets) {
 				assert.deepStrictEqual(await read('base', '/Seeds/' + database), { changed: database + '-production' });
-				// Replay through a known last event, including across deployment worker restarts.
 				await op({ operation: 'insert', database, table: 'Seed', records: [{ id: 'end', label: 'end' }] });
 				assert.deepStrictEqual((await read('base', '/SeedEvents/' + database)).labels, [
 					database + '-original',
