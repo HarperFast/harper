@@ -1,7 +1,7 @@
 require('../testUtils');
 const assert = require('assert');
 const { setupTestDBPath } = require('../testUtils');
-const { table, getDatabases } = require('#src/resources/databases');
+const { table, getDatabases, closeDatabase } = require('#src/resources/databases');
 const { removeEntry } = require('#src/resources/RecordEncoder');
 const { Readable, PassThrough } = require('node:stream');
 const { EventEmitter } = require('node:events');
@@ -1871,7 +1871,7 @@ describe('Blob test', () => {
 		async function startReceive(size, chunk = prefix) {
 			source = new PassThrough();
 			source.blobStreamIdleTimeoutMs = 60_000;
-			blob = await createBlob(source, { size });
+			blob = await createBlob(source, { size, compress: false });
 			saving = decodeFromDatabase(() => saveBlob(blob).saving, BlobTest.primaryStore.rootStore);
 			saving.catch(() => {});
 			filePath = getFilePathForBlob(blob);
@@ -1905,10 +1905,11 @@ describe('Blob test', () => {
 			await assert.rejects(reader.read(), { statusCode: 503, message: /Blob pending replication/ });
 		});
 
-		it('rejects with 503 without yielding the marker text as content', async () => {
+		it('rejects a sliced read with 503 without yielding the marker text', async () => {
 			const shortPrefix = prefix.subarray(0, 4);
 			await startReceive(20000, shortPrefix);
-			await readPrefix(shortPrefix);
+			reader = blob.slice(1, 20).stream().getReader();
+			await readPrefix(shortPrefix.subarray(1));
 			await abortReceive('source disconnected after the first four bytes');
 			await assert.rejects(reader.read(), { statusCode: 503, message: /Blob pending replication/ });
 		});
@@ -1930,6 +1931,15 @@ describe('Blob test', () => {
 			assert.strictEqual(await Promise.race([reading, delay(60).then(() => stillWaiting)]), stillWaiting);
 			await abortReceive();
 			await assert.rejects(reading, { statusCode: 503, message: /Blob pending replication/ });
+		});
+
+		it('keeps a short header retryable for a read that started during the write', async () => {
+			await startReceive(20000);
+			await readPrefix();
+			truncateSync(filePath, 4);
+			source.end();
+			await saving;
+			await assert.rejects(reader.read(), { statusCode: 503, message: /Incomplete blob header/ });
 		});
 
 		it('rejects with 503 when a PENDING marker wakes a file watcher', async () => {
@@ -1974,6 +1984,24 @@ describe('Blob test', () => {
 			}
 			assert.deepStrictEqual(Buffer.concat(chunks), suffix);
 			await saving;
+		});
+
+		it('continues a completed file read after the database closes', async () => {
+			const database = 'blobStreamClosingStore';
+			const Asset = table({ table: 'Asset', database, attributes: [{ name: 'id', isPrimaryKey: true }] });
+			const store = Asset.primaryStore.rootStore;
+			const payload = Buffer.alloc(0x80000, 42);
+			blob = await createBlob(Readable.from([payload]), { size: payload.length, compress: false });
+			await decodeFromDatabase(() => saveBlob(blob).saving, store);
+			filePath = getFilePathForBlob(blob);
+			const stream = blob.stream();
+			try {
+				assert(await closeDatabase(database));
+				assert.equal(store.status, 'closed');
+				assert((await streamToBytes(stream)).equals(payload));
+			} finally {
+				await stream.cancel().catch(() => {});
+			}
 		});
 	});
 	it('#481: a synchronous PENDING marker failure releases the blob lock and preserves the source error', async () => {
