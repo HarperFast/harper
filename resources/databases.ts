@@ -4021,7 +4021,6 @@ async function closeDatabaseStores(
 	}
 	for (const rootStore of rootStores) {
 		removeStorageReclamation(rootStore.path);
-		databasePaths.delete(rootStore as RootDatabase);
 		let rootClosed = rootStore.status === 'closed';
 		if (!lmdbRootStores.has(rootStore)) {
 			const closeOwned = () => closeOwnedStores(rootStore.path, (store) => closeStore(store, 'replaced store'));
@@ -4031,6 +4030,8 @@ async function closeDatabaseStores(
 			// a backstop for any wrapper registered on this root after the first pass
 			await closeOwned();
 		} else if (!rootClosed) rootClosed = await closeStore(rootStore, 'root store');
+		// after the close: a blob path lookup on a store that is still closing caches it again
+		databasePaths.delete(rootStore as RootDatabase);
 		if (rootClosed || !requireClosed) rootStorePaths.push(rootStore.path);
 	}
 	for (const path of rootStorePaths) {
