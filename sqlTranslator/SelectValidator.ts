@@ -1,5 +1,6 @@
 'use strict';
 
+import { walkAst } from './walkAst.ts';
 import * as sqlAst from './parser/ast.ts';
 import clone from 'clone';
 import * as commonUtils from '../utility/common_utils.ts';
@@ -67,7 +68,7 @@ class SelectValidator {
 	 */
 	hasColumns() {
 		let hasColumns = false;
-		let iterator = commonUtils.astStates(this.statement);
+		let iterator = walkAst(this.statement);
 		for (let { node } of iterator) {
 			if (node && node.columnid) {
 				hasColumns = true;
@@ -132,14 +133,15 @@ class SelectValidator {
 	 * detects * in the select, if found adds all columns to the select
 	 */
 	checkColumnsForAsterisk() {
-		let iterator = commonUtils.astStates(this.statement.columns);
+		let iterator = walkAst(this.statement.columns);
 
 		// A named aggregate's argument is both its `expression` and `args[0]`, and the walk may reach it through either.
 		const aggregateArguments = new Set();
-		for (let { node, path } of iterator) {
+		for (let step of iterator) {
+			let node = step.node;
 			if (node?.aggregatorid && Array.isArray(node.args)) node.args.forEach((arg) => aggregateArguments.add(arg));
 			//we check the path to make sure the '*' is not wrapped in some form of expression like count(*)
-			if (node && node.columnid === '*' && path.indexOf('expression') < 0 && !aggregateArguments.has(node)) {
+			if (node && node.columnid === '*' && step.path.indexOf('expression') < 0 && !aggregateArguments.has(node)) {
 				this.setColumnsForTable(node.tableid);
 			}
 		}
@@ -187,7 +189,7 @@ class SelectValidator {
 			return;
 		}
 
-		let iterator = commonUtils.astStates(segment);
+		let iterator = walkAst(segment);
 		let attributes = [];
 		for (let { node } of iterator) {
 			if (!commonUtils.isEmpty(node) && !commonUtils.isEmpty(node.columnid) && node.columnid !== '*') {
