@@ -1,9 +1,19 @@
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
-import { setImmediate } from 'node:timers/promises';
+import { setImmediate, setTimeout as delay } from 'node:timers/promises';
 import { toBufferKey } from 'ordered-binary';
 import { RocksDatabase, type Transaction as RocksTransaction } from '@harperfast/rocksdb-js';
-import { databases, getDatabaseCatalog, requiredStoreNames, resetDatabases, type Table } from './databases.ts';
+import {
+	databases,
+	databaseDropRecoveryPending,
+	databaseStorageExists,
+	getDatabaseCatalog,
+	requiredStoreNames,
+	resetDatabases,
+	throwIfUnloadedDatabaseHeldByRestore,
+	type Table,
+} from './databases.ts';
+import { resolveAuditPosition } from './crdt.ts';
 import { DEFAULT_DATABASE_NAME } from '../utility/hdbTerms.ts';
 import { entryMap } from './RecordEncoder.ts';
 import { COMMIT_BRANCH_SEED } from './Table.ts';
@@ -15,18 +25,25 @@ export const DATA_LOADER_HASH_TABLE = 'hdb_dataloader_hash';
 const DEFAULT_TABLES = 'dataLoader:defaultTables';
 const SEED_LOCK = 'dataLoader:checkpoint';
 
-export async function withSeedLock<T>(root: unknown, run: () => Promise<T>): Promise<T> {
+export async function withSeedLock<T>(root: unknown, run: () => Promise<T>, timeoutMs = 10 * 60 * 1000): Promise<T> {
 	if (!(root instanceof RocksDatabase)) return run();
-	while (true) {
-		const released = Promise.withResolvers<void>();
-		if (root.tryLock(SEED_LOCK, released.resolve)) break;
-		await released.promise;
+	// Bound one checkpoint or batch like a branch claim. A native unlock callback can't be
+	// cancelled on timeout and would keep a waiting worker alive until the stalled holder exits.
+	const deadline = performance.now() + timeoutMs;
+	let pause = 1;
+	while (!root.tryLock(SEED_LOCK)) {
+		if (performance.now() >= deadline)
+			throw new BranchHashWriteError(
+				'Timed out waiting for the data loader or checkpoint. Other records in this file may have committed.',
+				503
+			);
+		await delay(pause);
+		pause = Math.min(16, pause * 2);
 	}
 	try {
 		return await run();
 	} finally {
 		root.unlock(SEED_LOCK);
-		// Give queued native callbacks a turn before a multi-batch file can take the lock again.
 		await setImmediate();
 	}
 }
@@ -37,7 +54,12 @@ function branchHashKey(id: string): string {
 }
 
 function catalogNames(database: string) {
-	if (!databases[database] && !resetDatabases()[database]) return new Set<string>();
+	if (!databases[database] && !resetDatabases()[database]) {
+		throwIfUnloadedDatabaseHeldByRestore(database);
+		if (databaseStorageExists(database) || databaseDropRecoveryPending(database))
+			throw new ServerError('Cannot capture seed hashes while the ' + database + ' catalog is unavailable', 503);
+		return new Set<string>();
+	}
 	return new Set(requiredStoreNames(getDatabaseCatalog(database)).keys());
 }
 
@@ -49,8 +71,7 @@ export function captureSeedHashes() {
 	}
 	if (!source) return;
 	const defaults = [...catalogNames(DEFAULT_DATABASE_NAME)];
-	// Starting the iterator pins its snapshot. The digest includes the database name, so there is
-	// no per-database range. Drain it in bounded transactions only after linking the blobs.
+	// The first next() pins the snapshot. The digest hides the database name, so there is no per-database range.
 	const iterator = source.primaryStore.getRange({ start: true, snapshot: true })[Symbol.iterator]();
 	let entry = iterator.next();
 	return {
@@ -96,11 +117,28 @@ function writeHash(root: RocksDatabase, key: string, value: string | SeedIntent,
 	}
 }
 
+// Replay can restore the row without its confirmation. Follow committed predecessors only:
+// a log scan can also find an aborted attempt from before abort markers were enabled.
+async function seedWasCommitted(target: Table, recordId: any, entry, seedVersion: number) {
+	let { version, nodeId, additionalAuditRefs } = entry;
+	const { auditStore, tableId } = target;
+	for (let depth = 0; auditStore && version > seedVersion; depth++) {
+		const head = resolveAuditPosition(auditStore, tableId, recordId, version, nodeId, additionalAuditRefs);
+		const record = auditStore.getSync(head.txnLogKey, tableId, recordId, head.nodeId, true);
+		if (!record || record.version !== version || !(record.previousVersion < version)) return false;
+		version = record.previousVersion;
+		nodeId = record.previousNodeId;
+		additionalAuditRefs = record.previousAdditionalAuditRefs;
+		if (depth % 64 === 63) await setImmediate();
+	}
+	return version === seedVersion;
+}
+
 export function branchHashTable(root: RocksDatabase, target: Table) {
 	const defaults = new Set<string>(root.getSync(DEFAULT_TABLES));
 	return {
 		hasDefaultTable: (name: string) => defaults.has(name),
-		get(id: string, row?: Record<string, any>, recordId?: any) {
+		async get(id: string, row?: Record<string, any>, recordId?: any) {
 			const saved = root.getSync(branchHashKey(id));
 			if (typeof saved === 'string') return { hash: saved };
 			if (!saved) return;
@@ -109,12 +147,7 @@ export function branchHashTable(root: RocksDatabase, target: Table) {
 			if (entry.version === saved.previousVersion) return { hash: saved.previousHash };
 			if (saved.committed) return { hash: saved.hash };
 
-			// Replay can restore the row without its confirmation. Only follow a committed reference:
-			// a log scan can also find an aborted attempt from before abort markers were enabled.
-			const head =
-				entry.version > saved.version &&
-				target.auditStore?.getSync(entry.version, target.tableId, recordId, entry.nodeId, true);
-			if (entry.version === saved.version || head?.previousVersion === saved.version) {
+			if (await seedWasCommitted(target, recordId, entry, saved.version)) {
 				writeHash(root, branchHashKey(id), { ...saved, committed: true });
 				return { hash: saved.hash };
 			}
