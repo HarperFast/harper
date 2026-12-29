@@ -18,6 +18,7 @@ const binder = require('#src/sqlEngine/binder/bind');
 const { normalizeStatement } = require('#src/sqlEngine/parser/normalizer');
 const { EngineUnsupportedError } = require('#src/sqlEngine/errors');
 const { ClientError, IndexRebuildingError } = require('#src/utility/errors/hdbError');
+const { WHOLE_NULL } = require('#src/resources/search');
 
 function makeMockTable({ primaryKey = 'id', attributes = [], rows = [] } = {}) {
 	const indexed = new Set(attributes.filter((a) => a.indexed).map((a) => a.name));
@@ -278,8 +279,8 @@ describe('sqlEngine phase 1: SELECT pipeline', () => {
 		const activeCond = boolTable._lastTarget.conditions.find((c) => c.conditions);
 		assert.deepStrictEqual(activeCond, {
 			conditions: [
-				{ attribute: 'active', comparator: 'ne', value: 'false' },
-				{ attribute: 'active', comparator: 'ne', value: false },
+				{ attribute: 'active', comparator: 'ne', value: 'false', [WHOLE_NULL]: true },
+				{ attribute: 'active', comparator: 'ne', value: false, [WHOLE_NULL]: true },
 			],
 			operator: 'and',
 		});
@@ -305,9 +306,9 @@ describe('sqlEngine phase 1: SELECT pipeline', () => {
 		const activeCond = boolTable._lastTarget.conditions.find((c) => c.conditions);
 		assert.deepStrictEqual(activeCond, {
 			conditions: [
-				{ attribute: 'active', comparator: 'ne', value: 'false' },
-				{ attribute: 'active', comparator: 'ne', value: false },
-				{ attribute: 'active', comparator: 'ne', value: null },
+				{ attribute: 'active', comparator: 'ne', value: 'false', [WHOLE_NULL]: true },
+				{ attribute: 'active', comparator: 'ne', value: false, [WHOLE_NULL]: true },
+				{ attribute: 'active', comparator: 'ne', value: null, [WHOLE_NULL]: true },
 			],
 			operator: 'and',
 		});
@@ -334,7 +335,7 @@ describe('sqlEngine phase 1: SELECT pipeline', () => {
 			);
 			assert.deepStrictEqual(
 				nullableTable._lastTarget.conditions.find((c) => c.attribute === 'b'),
-				{ attribute: 'b', comparator: 'ne', value: null },
+				{ attribute: 'b', comparator: 'ne', value: null, [WHOLE_NULL]: true },
 				where
 			);
 		}

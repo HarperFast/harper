@@ -82,6 +82,7 @@ export type IndexedAttribute = {
 	indexNulls?: boolean;
 	/** a list attribute's element type: its index holds one entry per element */
 	elementType?: string;
+	computed?: boolean;
 };
 
 // Single-sided range comparators, split by which bound they set, and the fused
@@ -185,9 +186,7 @@ function splitUnpushableNullGuards(
 /**
  * Comparators that force a full scan even on an indexed attribute, because they
  * can't seek/range a B-tree index (suffix/substring match). These mirror
- * `core/resources/search.ts`'s `needFullScan` set. `ne` against a non-null value
- * is the same (an inequality can't seek); `ne null` (IS NOT NULL) is a range and
- * stays index-servable unless it is marked `WHOLE_NULL`.
+ * `core/resources/search.ts`'s `needFullScan` set.
  */
 const FULL_SCAN_COMPARATORS = new Set(['ends_with', 'contains']);
 
@@ -437,8 +436,9 @@ function markWholeNull(condition: ConditionNode, attributes: IndexedAttribute[])
 		for (const child of condition.conditions) markWholeNull(child, attributes);
 	} else if (condition.comparator === 'ne') {
 		const attribute = attributes.find((x) => x.name === condition.attribute);
-		// a list is typed 'array'; search compares a primary key as one value
-		if (attribute && !attribute.isPrimaryKey && !SCALAR_TYPES.has(attribute.type as string))
+		// search compares a primary key as one value; scalar @computed indexes keep their range
+		// because invalidated primary-store stubs omit resolver inputs
+		if (attribute && !attribute.isPrimaryKey && !(attribute.computed && SCALAR_TYPES.has(attribute.type as string)))
 			condition[WHOLE_NULL] = true;
 	}
 }
