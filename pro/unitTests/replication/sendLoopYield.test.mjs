@@ -28,7 +28,7 @@ function createSender() {
 		ws,
 		logger: {},
 		yieldSendLoop: replication.yieldSendLoop,
-		msgpackr_1: { encode: (message) => message },
+		encode: (message) => message,
 		setImmediate,
 		setTimeout,
 		DEBUG_MODE: false,

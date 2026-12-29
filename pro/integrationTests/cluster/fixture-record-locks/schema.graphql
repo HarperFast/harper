@@ -10,3 +10,8 @@ type CounterIncrement @table @export {
 	id: ID @primaryKey
 	counter: ID @indexed
 }
+
+type BigIntCounter @table @export {
+	id: BigInt @primaryKey
+	n: Int
+}

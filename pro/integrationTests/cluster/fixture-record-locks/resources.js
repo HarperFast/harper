@@ -52,6 +52,18 @@ export class LockedIncrementIn extends Resource {
 	}
 }
 
+/** POST { id, timeout?, lease?, scope? }: LockedIncrement on BigIntCounter with a decimal-string BigInt id. */
+export class BigIntLockedIncrement extends Resource {
+	async post(data) {
+		const id = BigInt(data.id);
+		const record = await tables.BigIntCounter.lock(id, lockOptions(data));
+		const n = (record.getProperty('n') ?? 0) + 1;
+		record.set('n', n);
+		await record.save();
+		return { n };
+	}
+}
+
 /** POST { id, ifMatch, revision, workMs? }: an application's read-check-write under a cluster lock. */
 export class LockedRevision extends Resource {
 	async post(data) {
