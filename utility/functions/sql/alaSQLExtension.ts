@@ -8,6 +8,16 @@ import uniqWith from 'lodash/uniqWith.js';
 import * as statistics from './statistics.ts';
 import jsonata from 'jsonata';
 import * as hdbUtils from '../../common_utils.ts';
+import {
+	aggregateReading,
+	ExactProduct,
+	ExactSum,
+	exactMad,
+	exactMedian,
+	modeValues,
+	textAsNumbers,
+	type Numeric,
+} from '../../../sqlEngine/expressions/numeric.ts';
 export const distinct_array = (array) => {
 	if (Array.isArray(array) && array.length > 1) {
 		return uniqWith(array, isEqual);
@@ -15,11 +25,55 @@ export const distinct_array = (array) => {
 
 	return array;
 };
-export const mad = aggregateFunction.bind(null, statistics.mad);
-export const mean = aggregateFunction.bind(null, statistics.mean);
-export const mode = aggregateFunction.bind(null, statistics.mode);
-export const prod = aggregateFunction.bind(null, statistics.prod);
-export const median = aggregateFunction.bind(null, statistics.median);
+// statistics.ts computes in doubles, so values holding a BigInt are computed exactly here
+function withBigints(numbers: (values: any[]) => any, bigints: (values: any[]) => any) {
+	return (values: any[]) => (values.some((value) => typeof value === 'bigint') ? bigints(values) : numbers(values));
+}
+
+// With no BigInt, text is read as the number it spells and text that spells none is dropped, as the new engine
+// reads it; any other value is statistics.ts's to read.
+function numeric(numbers: (values: any[]) => any, bigints: (values: any[]) => any) {
+	return (values: any[]) => {
+		let text = false;
+		for (const value of values) {
+			if (typeof value === 'bigint') return bigints(values);
+			if (typeof value === 'string') text = true;
+		}
+		if (!text) return numbers(values);
+		const read = textAsNumbers(values);
+		return read.length === 0 ? null : numbers(read);
+	};
+}
+
+// beside a BigInt, a value with no numeric reading is skipped, as the new engine skips it
+function readings(values: any[]): Numeric[] {
+	return values.map(aggregateReading).filter((reading) => reading === reading);
+}
+
+function exactMean(values: any[]): Numeric {
+	const sum = new ExactSum();
+	const numbers = readings(values);
+	for (const value of numbers) sum.add(value);
+	return sum.quotient(numbers.length);
+}
+
+function exactProduct(values: any[]): Numeric {
+	const product = new ExactProduct();
+	for (const value of readings(values)) product.multiply(value);
+	return product.product();
+}
+
+export const mad = aggregateFunction.bind(
+	null,
+	numeric(statistics.mad, (values) => exactMad(readings(values)))
+);
+export const mean = aggregateFunction.bind(null, numeric(statistics.mean, exactMean));
+export const mode = aggregateFunction.bind(null, withBigints(statistics.mode, modeValues));
+export const prod = aggregateFunction.bind(null, numeric(statistics.prod, exactProduct));
+export const median = aggregateFunction.bind(
+	null,
+	numeric(statistics.median, (values) => exactMedian(readings(values)))
+);
 export { searchJSON };
 export default { distinct_array, searchJSON, mad, mean, mode, prod, median };
 

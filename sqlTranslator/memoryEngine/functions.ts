@@ -10,6 +10,17 @@ import { randomUUID } from 'node:crypto';
 import * as alasqlExtension from '../../utility/functions/sql/alaSQLExtension.ts';
 import dateFunctions from '../../utility/functions/date/dateFunctions.js';
 import * as geo from '../../utility/functions/geo.ts';
+import {
+	absBigint,
+	aggregateReading,
+	ExactVariance,
+	numericValue,
+	powerOf,
+	roundBigint,
+	sqrtBigint,
+	textAsNumber,
+	type Numeric,
+} from '../../sqlEngine/expressions/numeric.ts';
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
@@ -417,12 +428,18 @@ function stringMethod(apply: (y: any) => any): InlineBuilder {
 	};
 }
 
-function mathFunction(fn: (...values: number[]) => number): InlineBuilder {
+/** `onBigint` computes the function of a BigInt exactly, where Math would throw. */
+function mathFunction(fn: (...values: number[]) => number, onBigint: (value: bigint) => Numeric): InlineBuilder {
 	return (args) => {
 		const a = argument(args, 0);
-		return (ctx) => fn(a(ctx));
+		return (ctx) => {
+			const value = a(ctx);
+			return typeof value === 'bigint' ? onBigint(value) : fn(value);
+		};
 	};
 }
+
+const unchanged = (value: bigint) => value;
 
 function greatest(args: Evaluator[]): Evaluator {
 	return (ctx) => evaluateAll(args, ctx).reduce((a, b) => (a > b ? a : b));
@@ -458,14 +475,17 @@ function returnOne(): Evaluator {
 }
 
 const INLINE: Record<string, InlineBuilder> = nullPrototype<InlineBuilder>({
-	ABS: mathFunction(Math.abs),
+	ABS: mathFunction(Math.abs, absBigint),
 	CLONEDEEP: (args) => {
 		const a = argument(args, 0);
 		return (ctx) => cloneDeep(a(ctx));
 	},
 	EXP: (args) => {
 		const a = argument(args, 0);
-		return (ctx) => Math.pow(Math.E, a(ctx));
+		return (ctx) => {
+			const value = a(ctx);
+			return Math.pow(Math.E, typeof value === 'bigint' ? Number(value) : value);
+		};
 	},
 	IIF: (args) => {
 		if (args.length !== 3) throw new Error('Number of arguments of IFF is not equals to 3');
@@ -506,21 +526,29 @@ const INLINE: Record<string, InlineBuilder> = nullPrototype<InlineBuilder>({
 	POWER: (args) => {
 		const a = argument(args, 0);
 		const b = argument(args, 1);
-		return (ctx) => Math.pow(a(ctx), b(ctx));
+		return (ctx) => {
+			const base = a(ctx);
+			const exponent = b(ctx);
+			if (typeof base !== 'bigint' && typeof exponent !== 'bigint') return Math.pow(base, exponent);
+			return powerOf(numericValue(base), numericValue(exponent));
+		};
 	},
 	RANDOM: (args) => {
-		if (args.length === 0) return () => Math.random();
+		if (args.length === 0) return volatileRandom;
 		const r = args[0];
-		return (ctx) => (Math.random() * r(ctx)) | 0;
+		return (ctx) => {
+			const range = r(ctx);
+			return (volatileRandom() * (typeof range === 'bigint' ? Number(range) : range)) | 0;
+		};
 	},
-	CEIL: mathFunction(Math.ceil),
-	CEILING: mathFunction(Math.ceil),
-	FLOOR: mathFunction(Math.floor),
+	CEIL: mathFunction(Math.ceil, unchanged),
+	CEILING: mathFunction(Math.ceil, unchanged),
+	FLOOR: mathFunction(Math.floor, unchanged),
 	// The SELECT compiler numbers these columns afterwards; as expressions they are 1.
 	ROWNUM: returnOne,
 	ROW_NUMBER: returnOne,
 	GROUP_ROW_NUMBER: returnOne,
-	SQRT: mathFunction(Math.sqrt),
+	SQRT: mathFunction(Math.sqrt, sqrtBigint),
 	TRIM: stringMethod((y) => y.trim()),
 	UPPER: stringMethod((y) => String(y).toUpperCase()),
 	UCASE: stringMethod((y) => String(y).toUpperCase()),
@@ -579,6 +607,28 @@ function UUID() {
 	return randomUUID();
 }
 
+/**
+ * A function whose value differs between calls. A query rerun in exact mode (`runQuery`) replays the values its first
+ * run drew, so it selects and computes what that run did.
+ */
+function volatile(fn: () => any): () => any {
+	// a function expression, not an arrow, so `NEW UUID()` still constructs it as AlaSQL did
+	return function () {
+		const values = volatileValues.values;
+		if (values === undefined) return fn();
+		if (volatileValues.next === values.length) values.push(fn());
+		return values[volatileValues.next++];
+	};
+}
+
+const volatileUUID = volatile(UUID);
+const volatileNOW = volatile(NOW);
+const volatileCURDATE = volatile(CURDATE);
+const volatileCurrentDate = volatile(dateFunctions.current_date);
+const volatileCurrentTime = volatile(dateFunctions.current_time);
+const volatileNow = volatile(dateFunctions.now);
+const volatileServerTime = volatile(dateFunctions.get_server_time);
+
 const CALLED: Record<string, (...args: any[]) => any> = nullPrototype<(...args: any[]) => any>({
 	CONCAT: function CONCAT(...args: any[]) {
 		return args.join('');
@@ -589,10 +639,12 @@ const CALLED: Record<string, (...args: any[]) => any> = nullPrototype<(...args: 
 	ROUND: function ROUND(...args: any[]) {
 		let s = args[0];
 		if (s == null || (typeof s === 'string' && s.trim() === '')) return undefined;
+		const places = typeof args[1] === 'bigint' ? Number(args[1]) : args[1];
+		if (typeof s === 'bigint') return roundBigint(s, args.length < 2 || places == null ? 0 : Number(places));
 		s = Number(s);
 		if (isNaN(s)) return undefined;
 		if (args.length < 2) return Math.round(s);
-		const scale = Math.pow(10, args[1]);
+		const scale = Math.pow(10, places);
 		return Math.round(s * scale) / scale;
 	},
 	// The separator is taken after NULLs are dropped, so a NULL separator makes the first value the separator.
@@ -605,9 +657,9 @@ const CALLED: Record<string, (...args: any[]) => any> = nullPrototype<(...args: 
 		if (pattern === '') return text;
 		return text.split(String(pattern ?? '')).join(String(replacement ?? ''));
 	},
-	GEN_RANDOM_UUID: UUID,
-	UUID,
-	NEWID: UUID,
+	GEN_RANDOM_UUID: volatileUUID,
+	UUID: volatileUUID,
+	NEWID: volatileUUID,
 	CONVERT: function CONVERT(value: any, args: any) {
 		return convert(value, args);
 	},
@@ -631,11 +683,11 @@ const CALLED: Record<string, (...args: any[]) => any> = nullPrototype<(...args: 
 		if (!isNaN(d) && d.length === 8) return new Date(+d.substr(0, 4), +d.substr(4, 2) - 1, +d.substr(6, 2));
 		return newDate(d);
 	},
-	NOW,
-	GETDATE: NOW,
-	CURRENT_TIMESTAMP: NOW,
-	CURRENT_DATE: CURDATE,
-	CURDATE,
+	NOW: volatileNOW,
+	GETDATE: volatileNOW,
+	CURRENT_TIMESTAMP: volatileNOW,
+	CURRENT_DATE: volatileCURDATE,
+	CURDATE: volatileCURDATE,
 	SECOND: function SECOND(d: any) {
 		return newDate(d).getSeconds();
 	},
@@ -701,10 +753,10 @@ const REGISTERED: Record<string, (...args: any[]) => any> = nullPrototype<(...ar
 	distinct_array: alasqlExtension.distinct_array,
 	SEARCH_JSON: alasqlExtension.searchJSON,
 	search_json: alasqlExtension.searchJSON,
-	CURRENT_DATE: dateFunctions.current_date,
-	current_date: dateFunctions.current_date,
-	CURRENT_TIME: dateFunctions.current_time,
-	current_time: dateFunctions.current_time,
+	CURRENT_DATE: volatileCurrentDate,
+	current_date: volatileCurrentDate,
+	CURRENT_TIME: volatileCurrentTime,
+	current_time: volatileCurrentTime,
 	EXTRACT: dateFunctions.extract,
 	extract: dateFunctions.extract,
 	DATE: dateFunctions.date,
@@ -719,16 +771,16 @@ const REGISTERED: Record<string, (...args: any[]) => any> = nullPrototype<(...ar
 	date_diff: dateFunctions.date_diff,
 	DATEDIFF: dateFunctions.date_diff,
 	datediff: dateFunctions.date_diff,
-	NOW: dateFunctions.now,
-	now: dateFunctions.now,
+	NOW: volatileNow,
+	now: volatileNow,
 	OFFSET_UTC: dateFunctions.offset_utc,
 	offset_utc: dateFunctions.offset_utc,
-	GET_SERVER_TIME: dateFunctions.get_server_time,
-	get_server_time: dateFunctions.get_server_time,
-	GETDATE: dateFunctions.now,
-	getdate: dateFunctions.now,
-	CURRENT_TIMESTAMP: dateFunctions.now,
-	current_timestamp: dateFunctions.now,
+	GET_SERVER_TIME: volatileServerTime,
+	get_server_time: volatileServerTime,
+	GETDATE: volatileNow,
+	getdate: volatileNow,
+	CURRENT_TIMESTAMP: volatileNow,
+	current_timestamp: volatileNow,
 });
 
 for (const [name, fn] of Object.entries({
@@ -868,30 +920,105 @@ function quart(v: any, s: any, stage: any, nth?: any): any {
 	return sorted[Math.floor(p)];
 }
 
-/** VAR: sample variance; skips NULL but not `undefined`. 0 for fewer than two values. */
+/**
+ * Whether the running query's SUM, TOTAL, AVG and VAR family keep exact state from their first row; `runQuery` sets
+ * it, and reruns a query in exact mode when an aggregate throws `RERUN_EXACT` on meeting a BigInt.
+ */
+export const aggregateMode = { exact: false };
+export const RERUN_EXACT = new Error('a SQL aggregate met a BigInt; the query runs again with exact aggregates');
+
+/** The values `volatile` functions drew in the running aggregate query, recorded for its rerun. */
+export const volatileValues: { values: any[] | undefined; next: number } = { values: undefined, next: 0 };
+
+const volatileRandom = volatile(() => Math.random());
+
+// not enumerable: an accumulator AlaSQL never finished is returned as the aggregate's value
+const EXACT_VARIANCE = Symbol('variance parts');
+
+function varianceAccumulator<T extends object>(accumulator: T): T {
+	if (aggregateMode.exact)
+		Object.defineProperty(accumulator, EXACT_VARIANCE, { value: { variance: new ExactVariance(), bigint: false } });
+	return accumulator;
+}
+
+/** Feeds `v` to the accumulator's exact parts (`nullAsZero`: as the number sums take NULL); true for a BigInt. */
+function trackVariance(accumulator: any, v: any, nullAsZero: boolean): boolean {
+	if (!aggregateMode.exact) {
+		if (typeof v === 'bigint') throw RERUN_EXACT;
+		return false;
+	}
+	const exact = accumulator[EXACT_VARIANCE];
+	// as in a sum, a value with no numeric reading is skipped and not counted
+	const reading = v === null && nullAsZero ? 0 : aggregateReading(v);
+	if (reading === reading) exact.variance.add(reading);
+	if (typeof v !== 'bigint') return false;
+	exact.bigint = true;
+	return true;
+}
+
+function exactVariance(accumulator: any, population: boolean, root: boolean): any {
+	const exact = accumulator?.[EXACT_VARIANCE];
+	return exact?.bigint ? exact.variance.variance(population, root) : undefined;
+}
+
+/**
+ * VAR: sample variance; skips NULL and text that spells no number, but not `undefined`. 0 for fewer than two
+ * values.
+ */
 function variance(v: any, s: any, stage: any): any {
-	if (stage === 1) return v === null ? { sum: 0, sumSq: 0, count: 0 } : { sum: v, sumSq: v * v, count: 1 };
+	if (stage === 1) {
+		s = varianceAccumulator({ sum: 0, sumSq: 0, count: 0 });
+		const n: any = textAsNumber(v);
+		if (n !== null) {
+			if (!trackVariance(s, v, false)) {
+				s.sum = n;
+				s.sumSq = n * n;
+			}
+			s.count = 1;
+		}
+		return s;
+	}
 	if (stage === 2) {
-		if (v !== null) {
-			s.sum += v;
-			s.sumSq += v * v;
+		const n: any = textAsNumber(v);
+		if (n !== null) {
+			if (!trackVariance(s, v, false)) {
+				s.sum += n;
+				s.sumSq += n * n;
+			}
 			s.count++;
 		}
 		return s;
 	}
+	const exact = exactVariance(s, false, false);
+	if (exact !== undefined) return exact;
 	if (s.count > 1) return (s.sumSq - (s.sum * s.sum) / s.count) / (s.count - 1);
 	return 0;
 }
 
-/** VARP: population variance; counts every value, NULL included. */
+/** VARP: population variance; counts every value, NULL included, but not text that spells no number. */
 function populationVariance(value: any, accumulator: any, stage: any): any {
-	if (stage === 1) return { count: 1, sum: value, sumSq: value * value };
-	if (stage === 2) {
-		accumulator.count++;
-		accumulator.sum += value;
-		accumulator.sumSq += value * value;
+	if (stage === 1) {
+		const n: any = textAsNumber(value);
+		const skipped = n === null && value !== null;
+		accumulator = varianceAccumulator({ count: skipped ? 0 : 1, sum: 0, sumSq: 0 });
+		if (!skipped && !trackVariance(accumulator, value, true)) {
+			accumulator.sum = n;
+			accumulator.sumSq = n * n;
+		}
 		return accumulator;
 	}
+	if (stage === 2) {
+		const n: any = textAsNumber(value);
+		if (n === null && value !== null) return accumulator;
+		accumulator.count++;
+		if (!trackVariance(accumulator, value, true)) {
+			accumulator.sum += n;
+			accumulator.sumSq += n * n;
+		}
+		return accumulator;
+	}
+	const exact = exactVariance(accumulator, true, false);
+	if (exact !== undefined) return exact;
 	if (accumulator.count > 0) {
 		const mean = accumulator.sum / accumulator.count;
 		return accumulator.sumSq / accumulator.count - mean * mean;
@@ -905,13 +1032,15 @@ const varpWrapped = wrapBuiltin(populationVariance);
 const groupConcatWrapped = wrapBuiltin(groupConcat);
 
 // The derived aggregates call the wrapped base, as AlaSQL's looked theirs up in `alasql.aggr` at call time.
-const standardDeviation = wrapBuiltin((v: any, s: any, stage: any) =>
-	stage === 1 || stage === 2 ? varWrapped(v, s, stage) : Math.sqrt(varWrapped(v, s, stage))
-);
-const populationStandardDeviation = wrapBuiltin((v: any, s: any, stage: any) =>
+const standardDeviation = wrapBuiltin((v: any, s: any, stage: any) => {
+	if (stage === 1 || stage === 2) return varWrapped(v, s, stage);
+	return exactVariance(s, false, true) ?? Math.sqrt(varWrapped(v, s, stage));
+});
+const populationStandardDeviation = wrapBuiltin((v: any, s: any, stage: any) => {
 	// eslint-disable-next-line eqeqeq
-	stage == 1 || stage == 2 ? varpWrapped(v, s, stage) : Math.sqrt(varpWrapped(v, s, stage))
-);
+	if (stage == 1 || stage == 2) return varpWrapped(v, s, stage);
+	return exactVariance(s, true, true) ?? Math.sqrt(varpWrapped(v, s, stage));
+});
 
 /** Named aggregates by exact, case-sensitive name: AlaSQL's built-ins plus Harper's MAD, MEAN, MODE, PROD and MEDIAN. */
 export const AGGREGATES: Record<string, AggregateFunction> = Object.freeze(
