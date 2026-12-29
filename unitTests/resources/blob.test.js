@@ -1940,15 +1940,41 @@ describe('Blob test', () => {
 			await assert.rejects(streamToBytes(blob.stream()), { statusCode: 503 });
 		});
 
-		it('rejects a marker stamped after the writer releases its lock', async () => {
+		it('rejects a late marker even after the read passes the declared blob size', async () => {
 			const shortPrefix = prefix.subarray(0, 4);
-			await startReceive(20000, shortPrefix);
-			await readPrefix(shortPrefix);
-			source.end(shortPrefix);
-			await saving;
-			await readPrefix(shortPrefix);
-			writePendingStub(filePath);
-			await assert.rejects(reader.read(), { statusCode: 503, message: /Blob pending replication/ });
+			await startReceive(3, shortPrefix);
+			const slice = blob.slice(1);
+			const firstChunk = Promise.withResolvers();
+			slice.on('size', firstChunk.resolve);
+			const readingBlob = new AsyncLocalStorage();
+			const continuationQueued = Promise.withResolvers();
+			let continuationReads = 0;
+			let headerReadId;
+			let watchContinuation = false;
+			const hook = createHook({
+				init(id, type) {
+					if (watchContinuation && type === 'FSREQCALLBACK' && readingBlob.getStore() && ++continuationReads === 2)
+						headerReadId = id;
+				},
+				after(id) {
+					if (id === headerReadId) continuationQueued.resolve();
+				},
+			}).enable();
+			try {
+				reader = readingBlob.run(true, () => slice.stream().getReader());
+				await firstChunk.promise;
+				source.end(shortPrefix);
+				await saving;
+				watchContinuation = true;
+				await readingBlob.run(true, () => readPrefix(shortPrefix.subarray(1)));
+				// The continuation is queued, so its consumer has not triggered the next body read.
+				await continuationQueued.promise;
+				writePendingStub(filePath);
+				await readPrefix(shortPrefix);
+				await assert.rejects(reader.read(), { statusCode: 503, message: /Blob pending replication/ });
+			} finally {
+				hook.disable();
+			}
 		});
 
 		it('rejects with 503 when a PENDING marker wakes a file watcher', async () => {
