@@ -696,8 +696,6 @@ class FileBackedBlob extends (Blob as unknown as { new (): Blob }) implements Bl
 		const store = storageInfo.store;
 		let writeLockKey: string;
 		let isBeingWritten: boolean;
-		let verifyContinuation = true;
-		let followedWriter = false;
 		const canCheckWriter = () => store.status !== 'closed' && store.status !== 'closing';
 		// Close the descriptor at most once. Without nulling `fd`, a later close()/cancel() (e.g. a
 		// GC-driven cancel after a successful read) would close a descriptor the OS may have reassigned to
@@ -977,22 +975,13 @@ class FileBackedBlob extends (Blob as unknown as { new (): Blob }) implements Bl
 							return onError(error);
 						}
 						incompleteDeadline ||= Date.now() + getBlobReadTimeout();
-						if (writing ? Date.now() >= incompleteDeadline : retriedShortHeaderAfterWrite) {
+						if (!canCheckWriter() || (writing ? Date.now() >= incompleteDeadline : retriedShortHeaderAfterWrite)) {
 							blob.#headerLostDuringRead = true;
 							return onError(new BlobReadError(`Incomplete blob header for ${filePath}`, BLOB_UNAVAILABLE_STATUS));
 						}
 						retriedShortHeaderAfterWrite = !writing;
 						closeWatcher();
 						timer = setTimeout(() => readMore(resolve, reject), 20).unref();
-					}
-					let writerFinished = false;
-					if (position > 0 && verifyContinuation && !followedWriter && canCheckWriter()) {
-						try {
-							writerFinished = !store.hasLock((writeLockKey ??= storageInfo.fileId + ':blob'));
-							followedWriter ||= !writerFinished;
-						} catch (error) {
-							logger.debug?.('Could not check the blob writer lock for ' + filePath, error);
-						}
 					}
 					// allocate a buffer for reading. Note that we could do a stat to get the size, but that is a little more complicated, and might be a little extra overhead
 					const buffer = Buffer.allocUnsafe(0x40000);
@@ -1038,7 +1027,6 @@ class FileBackedBlob extends (Blob as unknown as { new (): Blob }) implements Bl
 								return pumpCompressedRead(controller).then(resolve, reject);
 							}
 							size = decodedSize;
-							followedWriter ||= bytesRead < buffer.length && size > bytesRead - HEADER_SIZE;
 							if (size < UNKNOWN_SIZE) {
 								if (isFullRead && descriptorSize != null && descriptorSize < UNKNOWN_SIZE && size !== descriptorSize) {
 									// the header claims a different (uncompressed) size than the record descriptor: the
@@ -1059,8 +1047,7 @@ class FileBackedBlob extends (Blob as unknown as { new (): Blob }) implements Bl
 								}
 							}
 							return enqueueContent(buffer.subarray(HEADER_SIZE, bytesRead));
-						} else if (bytesRead === 0 || verifyContinuation) {
-							// A writer can replace the body with diagnostic text on this descriptor.
+						} else if (bytesRead === 0 || position < HEADER_SIZE + MAX_PENDING_MESSAGE_BYTES) {
 							const header = Buffer.allocUnsafe(HEADER_SIZE);
 							return read(fd, header, 0, HEADER_SIZE, 0, (error, headerBytes) => {
 								if (settled || cancelled) return resolve();
@@ -1068,15 +1055,9 @@ class FileBackedBlob extends (Blob as unknown as { new (): Blob }) implements Bl
 								if (headerBytes < HEADER_SIZE) return retryShortHeader();
 								const decodedSize = decodeBlobReadSize(header, filePath);
 								if (decodedSize instanceof BlobReadError) return onError(decodedSize);
-								// The abort marker can still land after its write timeout releases the lock.
-								if (writerFinished && position + bytesRead >= HEADER_SIZE + MAX_PENDING_MESSAGE_BYTES) {
-									verifyContinuation = false;
-									size = decodedSize;
-								}
 								if (bytesRead > 0) return enqueueContent(buffer.subarray(0, bytesRead));
 								size = decodedSize;
 								if (size > totalContentRead) {
-									followedWriter = verifyContinuation = true;
 									if (checkIfIsBeingWritten()) {
 										// Bound the wait for in-progress content the same way the open-retry loop bounds the
 										// wait for the file to appear (#1423): start a no-progress deadline on the first stuck
@@ -2635,7 +2616,7 @@ function writeBlobWithStream(
 							),
 					});
 					try {
-						// A late marker must fit below the offset of a reader that already read a full chunk.
+						// The reader checks for diagnostic bytes only at offsets within this bound.
 						const messageBuffer = Buffer.from(String(error)).subarray(0, MAX_PENDING_MESSAGE_BYTES);
 						const header = new Uint8Array(HEADER_SIZE);
 						new DataView(header.buffer).setBigInt64(0, BigInt(messageBuffer.length) | (BigInt(PENDING_TYPE) << 48n));
