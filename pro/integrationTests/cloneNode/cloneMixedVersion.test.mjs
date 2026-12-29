@@ -8,6 +8,8 @@
  *   copied to, and it reads a base copy that carries this build's COPY_START options.
  * - A member whose writer's copy marked it whole, rolled back to a previous release and forward again: the older
  *   release moved its route row without the mark, so once the writer leaves, a joiner copies to it.
+ * - A node on this build cloned from a leader still on a previous release, which names its session cookies by the
+ *   rule of its own release.
  *
  * HARPER_PRO_PREVIOUS_VERSION_PATHS lists previous installs (each `.../node_modules/@harperfast/harper-pro`),
  * separated by path.delimiter; one pair of suites runs per install. Unset, the file skips.
@@ -257,4 +259,30 @@ for (const install of PREVIOUS_INSTALLS) {
 			});
 		}
 	);
+
+	suite(`a node cloned from a leader still on ${previousVersion}`, { timeout: 600_000 }, (ctx) => {
+		const expected = new Map();
+		const started = [];
+		before(async () => {
+			ctx.leader = await startSeededLeader(ctx, expected, {
+				seeded: 200,
+				harperBinPath: previousBin,
+				// a leader that trusts loopback would answer a clone whose session it refuses
+				env: { AUTHENTICATION_AUTHORIZELOCAL: 'false' },
+			});
+			started.push(ctx.leader);
+			await assertRunning(ctx.leader, previousVersion);
+		});
+		after(() => teardownStarted(started));
+
+		test('the leader accepts the session the clone opens', async () => {
+			const clone = await startClone(ctx, ctx.leader);
+			started.push(clone);
+			await waitForAvailable(clone);
+			await waitForSameRows([clone], expected, 'the clone to hold every leader row');
+			const log = await readLog(clone);
+			ok(log.includes('Opened a leader session for the rest of the clone'), 'the clone must open a session');
+			ok(!log.includes('refused the leader session'), 'the leader must accept it');
+		});
+	});
 }

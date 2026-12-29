@@ -271,7 +271,7 @@ function afterCompleteResponse(raw) {
 				return {
 					status: 200,
 					headers: { 'content-type': 'application/json' },
-					body: JSON.stringify(request.headers.get('x-dup')),
+					body: JSON.stringify(['x-dup', 'cookie', 'origin'].map((name) => request.headers.get(name))),
 				};
 			case '/header-names':
 			case '/header-names-stream': {
@@ -789,13 +789,13 @@ function afterCompleteResponse(raw) {
 		assert.strictEqual(res.body, 'hello');
 	});
 
-	it('preserves duplicate request headers as an array', async function () {
-		const res = await udsRequest(socketPath, {
-			method: 'GET',
-			pathName: '/headers',
-			headers: { 'x-dup': ['a', 'b'] },
+	it('preserves duplicate request headers as an array, and joins cookies and origins as Node does', async function () {
+		const { body } = await rawExchange(socketPath, null, {
+			request:
+				'GET /headers HTTP/1.1\r\nHost: h\r\nConnection: close\r\nX-Dup: a\r\nX-Dup: b\r\n' +
+				'Cookie: c=1\r\nCookie: d=2; e=3\r\nCookie: f=4\r\nOrigin: http://a\r\nOrigin: http://b\r\n\r\n',
 		});
-		assert.deepStrictEqual(JSON.parse(res.body.toString()), ['a', 'b']);
+		assert.deepStrictEqual(JSON.parse(body), [['a', 'b'], 'c=1; d=2; e=3; f=4', 'http://a, http://b']);
 	});
 
 	it('takes no client address from X-Forwarded-For on a Unix domain socket', async function () {

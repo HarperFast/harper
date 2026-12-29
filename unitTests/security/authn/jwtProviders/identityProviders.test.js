@@ -580,7 +580,7 @@ describe('identity providers (#5166)', function () {
 				assert.strictEqual(again.claims, user.claims);
 				// a cookie cannot name the principal row itself
 				const named = await authentication(
-					request({ cookie: `example_com-hdb-session=idp:${sessionId}` }),
+					request({ cookie: `example.com-hdb-session=idp:${sessionId}` }),
 					async (req) => {
 						assert.strictEqual(req.user, undefined);
 						assert.deepStrictEqual(
@@ -592,6 +592,15 @@ describe('identity providers (#5166)', function () {
 				);
 				assert.strictEqual(named.status, 200);
 				await dropSession(sessionId);
+			});
+
+			it('refuses to exchange a provider token for a page without an origin', async () => {
+				const req = request({ 'authorization': `Bearer ${sign()}`, 'x-hdb-session': 'create', 'origin': 'null' });
+				const { response } = await authenticate(req);
+				assert.strictEqual(sessionCookie(response), undefined);
+				assert.strictEqual(response.status, 401);
+				assert.match(JSON.parse(response.body).error, /'Origin: null'/);
+				assert.strictEqual(response.headers.get('WWW-Authenticate'), 'Bearer realm="Harper"');
 			});
 
 			it('treats a session past its token expiry as anonymous', async () => {
@@ -606,7 +615,7 @@ describe('identity providers (#5166)', function () {
 					authExpiresAt,
 					providerRevision: getIdentityProvider('acme').revision,
 				});
-				const cookie = `example_com-hdb-session=${sessionId}`;
+				const cookie = `example.com-hdb-session=${sessionId}`;
 				const now = Math.floor(Date.now() / 1000);
 				await databases.system.hdb_session.put({ id: sessionId });
 				await databases.system.hdb_session.put({ id: 'idp:' + sessionId, identityPrincipal: stored(now + 600) });
@@ -711,7 +720,7 @@ describe('identity providers (#5166)', function () {
 					request({
 						'authorization': `Bearer ${sign()}`,
 						'x-hdb-session': 'create',
-						'cookie': `example_com-hdb-session=${planted}`,
+						'cookie': `example.com-hdb-session=${planted}`,
 					})
 				);
 				const cookie = sessionCookie(response);

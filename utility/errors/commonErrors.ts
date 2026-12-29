@@ -125,6 +125,8 @@ const AUTHENTICATION_ERROR_MSGS = {
 	TOKEN_EXPIRED: 'token expired',
 	REFRESH_TOKEN_SAVE_FAILED: 'unable to store refresh_token',
 	NO_USER_TO_MINT_FOR: 'no user to mint a token for; create a user first',
+	SESSION_REFUSED:
+		"A request with 'Origin: null' cannot use a session, because it does not say which site it comes from. Use a token or Basic credentials instead.",
 };
 
 const OPERATION_AUTH_ERROR_MSGS = {

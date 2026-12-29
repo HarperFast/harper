@@ -29,6 +29,10 @@ describe('nonLocalHeader', function () {
 			{ 'host': 'localhost', 'origin': 'http://127.0.0.1:5173', 'sec-fetch-site': 'cross-site' },
 		],
 		['a read from a page Harper serves', { 'host': 'localhost:9925', 'sec-fetch-site': 'same-origin' }],
+		[
+			'a form on a page with a no-referrer policy',
+			{ 'host': 'localhost:9925', 'origin': 'null', 'sec-fetch-site': 'same-origin' },
+		],
 		['an https localhost page', { host: 'localhost:9926', origin: 'https://localhost:3000' }],
 		['an address typed into the browser', { ...LINK, 'host': 'localhost:9926', 'sec-fetch-site': 'none' }],
 		['an image on a frontend dev server', { 'host': 'localhost:9926', 'sec-fetch-site': 'same-site' }],
@@ -43,6 +47,8 @@ describe('nonLocalHeader', function () {
 	const remote = [
 		['another site', { host, origin: 'https://example.com' }, 'origin'],
 		['an opaque origin', { host, origin: 'null' }, 'origin'],
+		['an opaque origin on another site', { host, 'origin': 'null', 'sec-fetch-site': 'cross-site' }, 'origin'],
+		['an opaque origin on another port', { host, 'origin': 'null', 'sec-fetch-site': 'same-site' }, 'origin'],
 		['a host that starts like localhost', { host, origin: 'http://localhost.example.com' }],
 		['a host that ends like localhost', { host, origin: 'http://notlocalhost' }],
 		['a host that starts like loopback', { host, origin: 'http://127.0.0.1.example.com' }],
@@ -57,6 +63,11 @@ describe('nonLocalHeader', function () {
 		['a name that ends like localhost', { host: 'notlocalhost:9925' }],
 		['such a name as its own origin', { host: 'example.com', origin: 'http://example.com' }, 'host'],
 		['such a name reading from itself', { 'host': 'example.com', 'sec-fetch-site': 'same-origin' }, 'host'],
+		[
+			'a form on such a name with a no-referrer policy',
+			{ 'host': 'example.com', 'origin': 'null', 'sec-fetch-site': 'same-origin' },
+			'host',
+		],
 		['such a name over HTTP/2', { ':authority': 'example.com' }, ':authority'],
 		['such a name beside a local authority', { ':authority': host, 'host': 'example.com' }, 'host'],
 		['such a name beside a local Host', { ':authority': 'example.com', host }, ':authority'],

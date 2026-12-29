@@ -49,7 +49,7 @@ import { isLocalPeerAddress } from '../server/serverHelpers/peerAddress.ts';
 import { convertToMS } from '../utility/common_utils.ts';
 import { verifyCertificate } from './certificateVerification/index.ts';
 import { sessionCookiePrefix } from './sessionCookie.ts';
-import { nonLocalHeader } from './localTrust.ts';
+import { nonLocalHeader, statedOrigin } from './localTrust.ts';
 import {
 	authenticationChallenge,
 	credentialRejectionError,
@@ -198,6 +198,7 @@ export async function authentication(request, nextHandler) {
 	const headers = request.headers.asObject; // we cheat and use the node headers object since it is a little faster
 	const authorization = headers.authorization;
 	const cookie = headers.cookie;
+	const host = headers[':authority'] ?? headers.host;
 	let origin = headers.origin;
 	const responseHeaders = [];
 	// a 401 that gets rewritten to a login-redirect 302 below must still be treated as
@@ -241,11 +242,14 @@ export async function authentication(request, nextHandler) {
 		let session;
 		let principalRow;
 		let principalFault;
+		let sessionRefused = false;
 		if (ENABLE_SESSIONS) {
 			// we prefix the cookie name with the origin so that we can partition/separate session/authentications
 			// host, to protect against CSRF
-			if (!origin) origin = headers.host;
-			if (cookie) {
+			origin = statedOrigin(headers);
+			sessionRefused = origin === 'null';
+			origin ||= host;
+			if (cookie && !sessionRefused) {
 				const cookiePrefix = sessionCookiePrefix(origin);
 				for (const entry of cookie.split(/;\s+/)) {
 					if (entry.startsWith(cookiePrefix)) {
@@ -553,16 +557,16 @@ export async function authentication(request, nextHandler) {
 		if (ENABLE_SESSIONS) {
 			sessionState = {
 				request,
-				headers,
 				sessionId,
+				host,
 				origin,
 				responseHeaders,
 				response: undefined,
 				providerExpiresAt: principalRow?.identityPrincipal?.authExpiresAt * 1000 || undefined,
 			};
 			// bound rather than closures assigned to a property: security/DESIGN.md
-			request.session.update = updateSession.bind(sessionState);
-			request.login = loginWithSession.bind(sessionState);
+			request.session.update = sessionRefused ? refuseSession : updateSession.bind(sessionState);
+			request.login = sessionRefused ? refuseSession : loginWithSession.bind(sessionState);
 			// The exchange for browser transports that cannot send an Authorization header (EventSource, WebSocket):
 			// a request authenticated by a provider's Bearer token that asks for a session gets one holding its principal.
 			// Not on a WebSocket, whose upgrade sends no cookie back: the session it replaced would end with no successor.
@@ -572,10 +576,16 @@ export async function authentication(request, nextHandler) {
 				isProviderPrincipal(request.user) &&
 				headers['x-hdb-session']?.toLowerCase?.() === 'create'
 			) {
+				if (sessionRefused) {
+					const message = AUTHENTICATION_ERROR_MSGS.SESSION_REFUSED;
+					// the token itself is valid, so the challenge must not call it invalid
+					const refusal = rejectAuthenticationInPlace(request, message, 'Bearer', false, 'credentials');
+					return applyResponseHeaders(request, refusal, responseHeaders, wasUnauthorized);
+				}
 				try {
 					await startProviderSession.call(sessionState, request.user);
 				} catch (error) {
-					const failureResponse = settleAuthFailure(request, error, 'Session');
+					const failureResponse = settleAuthFailure(request, error, 'Bearer');
 					if (failureResponse) return applyResponseHeaders(request, failureResponse, responseHeaders, wasUnauthorized);
 				}
 			}
@@ -683,8 +693,8 @@ function authAuditLog(request, sessionId: string | undefined, username, status, 
 
 interface SessionState {
 	request: any;
-	headers: any;
 	sessionId: string | undefined;
+	host: string | undefined;
 	origin: string | undefined;
 	// the authentication middleware's pending response headers until it has applied them
 	responseHeaders: any[] | null;
@@ -702,16 +712,20 @@ interface SessionState {
 	signingIn?: any;
 }
 
+async function refuseSession(): Promise<never> {
+	throw credentialRejectionError(AUTHENTICATION_ERROR_MSGS.SESSION_REFUSED, HTTP_STATUS_CODES.FORBIDDEN);
+}
+
 function updateSession(this: SessionState, updatedSession) {
-	const { request, headers, origin, pendingPrincipal, endingSession, publishAfterWrite, signingIn } = this;
+	const { request, host, origin, pendingPrincipal, endingSession, publishAfterWrite, signingIn } = this;
 	this.pendingPrincipal = this.endingSession = this.signingIn = undefined;
 	this.publishAfterWrite = false;
 	const expires = env.get(CONFIG_PARAMS.AUTHENTICATION_COOKIE_EXPIRES);
 	const useSecure =
 		request.protocol === 'https' ||
-		headers.host?.startsWith('localhost:') ||
-		headers.host?.startsWith('127.0.0.1:') ||
-		headers.host?.startsWith('::1');
+		host?.startsWith('localhost:') ||
+		host?.startsWith('127.0.0.1:') ||
+		host?.startsWith('::1');
 	let cookie: string | undefined;
 	if (!this.sessionId) {
 		this.sessionId = this.nextSessionId ?? uuid();
@@ -719,15 +733,15 @@ function updateSession(this: SessionState, updatedSession) {
 		const domains = env.get(CONFIG_PARAMS.AUTHENTICATION_COOKIE_DOMAINS);
 		const expiresString = expires ? new Date(Date.now() + convertToMS(expires)).toUTCString() : DEFAULT_COOKIE_EXPIRES;
 		const domain =
-			headers.host &&
+			host &&
 			domains?.find((domain) => {
 				// find a domain that matches the host header
 				// the configured cookie domain starts with a dot, that indicates a wildcard, so we need to remove it
 				if (domain.startsWith('.')) domain = domain.slice(1);
 				// host can have a port, so we need to remove it because we are comparing domain names
-				const portStart = headers.host.indexOf(':');
-				const host = portStart !== -1 ? headers.host.slice(0, portStart) : headers.host;
-				return host.endsWith(domain);
+				const portStart = host.indexOf(':');
+				const hostname = portStart !== -1 ? host.slice(0, portStart) : host;
+				return hostname === domain || hostname.endsWith(`.${domain}`);
 			});
 		// "Secure" can work with localhost/127.0.0.1 in certain browsers.
 		// https://github.com/httpwg/http-extensions/issues/2605

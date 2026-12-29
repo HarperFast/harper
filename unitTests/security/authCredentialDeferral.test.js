@@ -556,8 +556,7 @@ describe('deferred credential rejection through the app-port middleware chain', 
 describe('#2703 principal resolution failures become decisions, not thrown errors', () => {
 	const SESSION_ID = 'sess-2703';
 	const SESSION_USER = 'staff@example.com';
-	// the cookie name is prefixed with the origin, with its first non-word character replaced
-	const SESSION_COOKIE = `example_com-hdb-session=${SESSION_ID}`;
+	const SESSION_COOKIE = `example.com-hdb-session=${SESSION_ID}`;
 	const CERT_CN = 'svc.example.com';
 
 	let sessionTable;
