@@ -1,0 +1,7 @@
+type Node @table @export {
+	id: ID @primaryKey
+	name: String @indexed
+	parentId: ID @indexed
+	parent: Node @relationship(from: parentId)
+	children: [Node] @relationship(to: parentId)
+}
