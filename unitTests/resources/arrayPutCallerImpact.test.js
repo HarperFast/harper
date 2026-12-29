@@ -316,7 +316,7 @@ describe('Array PUT: caller impact', () => {
 			assert.deepStrictEqual(response.body, []);
 		});
 
-		it('one allowCreate verdict for the batch, none per element', async function () {
+		it('one allowCreate and one allowUpdate verdict for the batch, none per element', async function () {
 			const calls = [];
 			class Counting extends Docs {
 				allowCreate() {
@@ -333,7 +333,7 @@ describe('Array PUT: caller impact', () => {
 				{ id: 'allow-b', kind: 'allow' },
 			]);
 			assert.strictEqual(response.status, 200);
-			assert.deepStrictEqual(calls, ['allowCreate']);
+			assert.deepStrictEqual(calls, ['allowCreate', 'allowUpdate']);
 		});
 	});
 

@@ -387,6 +387,38 @@ suite('put: create-or-replace over the operations API', { skip: skipSuite }, () 
 		ok((await read('Dog', 'nar-absent')) == null, 'the denied request must not have created anything');
 	});
 
+	test('a REST PUT with an array body needs insert and update, whichever records exist', async () => {
+		await insert('Dog', [{ id: 'array-stored', name: 'Penny', breed: 'Mutt' }]);
+		const dogPermission = (insert: boolean, update: boolean) => ({
+			data: { tables: { Dog: { read: true, insert, update, delete: false, attribute_permissions: [] } } },
+		});
+		const putArray = (headers: Record<string, string>, ids: string[]) =>
+			request(client.restURL)
+				.put('/Dog/')
+				.set(headers)
+				.send(ids.map((id) => ({ id, name: 'Written', breed: 'Mutt' })))
+				.timeout(8_000);
+
+		for (const [name, permission] of [
+			['array_insert_only', dogPermission(true, false)],
+			['array_update_only', dogPermission(false, true)],
+		] as const) {
+			const headers = await addScopedRole(name, permission, `${name}_user`);
+			for (const ids of [['array-stored'], ['array-absent']]) {
+				const response = await putArray(headers, ids);
+				strictEqual(response.status, 403, `${name} writing ${ids}: ${response.status} ${response.text ?? ''}`);
+			}
+			strictEqual((await read('Dog', 'array-stored')).name, 'Penny');
+			ok((await read('Dog', 'array-absent')) == null, `the denied ${name} request must not have created anything`);
+		}
+
+		const both = await addScopedRole('array_both', dogPermission(true, true), 'array_both_user');
+		const written = await putArray(both, ['array-stored', 'array-absent']);
+		ok(written.status < 300, `both grants write the array: ${written.status} ${written.text ?? ''}`);
+		strictEqual((await read('Dog', 'array-stored')).name, 'Written');
+		strictEqual((await read('Dog', 'array-absent')).name, 'Written');
+	});
+
 	// Replication catch-up switches on the operation the history reports. `put` has to survive as the
 	// originating operation: the physical write type is `put` for an `upsert` that created a record
 	// too, so the type alone cannot tell them apart, and catch-up replaying a `put` as an `upsert`

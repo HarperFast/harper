@@ -740,6 +740,18 @@ export function snakeCase(camelCase: string) {
 	);
 }
 
+function isTableCollection(resource: any): boolean {
+	return resource.isCollection && resource.constructor.primaryStore != null;
+}
+
+/** Any row of an array PUT may be created or replaced, so it needs both grants whichever rows are stored. */
+function allowArrayPut(resource: any, user: User, records: any[], context: Context): boolean | Promise<boolean> {
+	return when(
+		resource.allowCreate(user, records, context),
+		(allowed) => allowed && resource.allowUpdate(user, records, context)
+	);
+}
+
 /**
  * Mint per-element targets for a fanned-out batch write. Each element needs its own object — its id
  * must not be visible to a sibling whose dispatch resolves later — but it also needs the request's
@@ -1129,9 +1141,11 @@ function transactional(
 								options.type === 'read'
 									? resource.allowRead(context.user, query, context)
 									: options.type === 'update'
-										? resource.doesExist?.() === false
-											? resource.allowCreate(context.user, data, context)
-											: resource.allowUpdate(context.user, data, context)
+										? options.method === 'put' && Array.isArray(data) && isTableCollection(resource)
+											? allowArrayPut(resource, context.user, data, context)
+											: resource.doesExist?.() === false
+												? resource.allowCreate(context.user, data, context)
+												: resource.allowUpdate(context.user, data, context)
 										: options.type === 'create'
 											? resource.allowCreate(context.user, data, context)
 											: resource.allowDelete(context.user, query, context);

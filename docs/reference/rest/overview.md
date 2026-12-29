@@ -162,6 +162,12 @@ Content-Type: application/json
 
 Creates or replaces the record with primary key `123`.
 
+A `PUT` to a record needs the role's `update` permission on the table, whether it creates the record or replaces it, so a role with `update` but not `insert` can create records this way.
+
+<VersionBadge type="changed" version="v5.5.0" />
+
+A `PUT` to the table with an array body creates or replaces each record by its primary key. It needs both `insert` and `update`, whichever records already exist, and answers `403` without writing any record if the role lacks either. On a table class that sets `static loadAsInstance = false`, it needs only `update`, like a `PUT` to a record. A role with attribute permissions on the table cannot use an array `PUT`; it can write the records one at a time.
+
 ### POST
 
 Create a new record, or trigger a custom action. Handled by the resource's `post(data)` method. The new record's primary key is returned in the `Location` response header — the value the body supplied, if it carried the primary-key property, and otherwise a Harper-assigned key.
@@ -175,7 +181,7 @@ Content-Type: application/json
 
 ### PATCH
 
-Partially update a record, merging only the provided properties (CRDT-style update). Unspecified properties are preserved.
+Partially update a record, merging only the provided properties (CRDT-style update). Unspecified properties are preserved. A `PATCH` to a record that does not exist creates it, and needs `update` either way, like a [PUT](#put).
 
 <VersionBadge version="v4.3.0" />
 

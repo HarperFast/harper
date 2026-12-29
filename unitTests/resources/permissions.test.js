@@ -1747,3 +1747,101 @@ describe('Attribute permissions on a keyless table (harper#3284)', () => {
 		assert.deepEqual(JSON.parse(JSON.stringify(await Sealed.get(request, request))), {});
 	});
 });
+
+describe('A PUT to a table with an array needs insert and update', () => {
+	let Rows, insert_only, update_only, both;
+	const put = (Table, records, user) => Table.put(new RequestTarget('/'), records, { user, authorize: true });
+	const denied = (error) => error.statusCode === 403;
+	before(async function () {
+		setupTestDBPath();
+		setMainIsWorker(true);
+		Rows = table({
+			table: 'ArrayPutGrants',
+			database: 'test',
+			attributes: [{ name: 'id', isPrimaryKey: true }, { name: 'title' }],
+		});
+		const grants = (insert, update) => ({
+			role: { permission: { test: { tables: { ArrayPutGrants: { read: true, insert, update, delete: false } } } } },
+		});
+		insert_only = grants(true, false);
+		update_only = grants(false, true);
+		both = grants(true, true);
+	});
+	beforeEach(async function () {
+		await Rows.put('stored', { title: 'stored' });
+		await Rows.delete('absent');
+	});
+
+	for (const role of ['insert', 'update']) {
+		for (const ids of [['stored'], ['absent'], ['absent', 'stored']]) {
+			it(`${role} alone does not write ${ids.join(' and ')} rows`, async function () {
+				const records = ids.map((id) => ({ id, title: 'written' }));
+				await assert.rejects(async () => put(Rows, records, role === 'insert' ? insert_only : update_only), denied);
+				assert.equal((await Rows.get('stored')).title, 'stored');
+				assert.equal(await Rows.get('absent'), undefined);
+			});
+		}
+	}
+	it('both grants create and replace rows', async function () {
+		const records = ['absent', 'stored'].map((id) => ({ id, title: 'written' }));
+		await put(Rows, records, both);
+		assert.equal((await Rows.get('absent')).title, 'written');
+		assert.equal((await Rows.get('stored')).title, 'written');
+	});
+	for (const denying of ['allowCreate', 'allowUpdate']) {
+		it(`an async ${denying} that denies refuses the batch`, async function () {
+			class Policy extends Rows {}
+			Policy.prototype[denying] = async () => false;
+			await assert.rejects(async () => put(Policy, [{ id: 'absent', title: 'written' }], both), denied);
+			assert.equal(await Rows.get('absent'), undefined);
+		});
+	}
+	it('a class whose collection reports that it exists still needs both', async function () {
+		class Existing extends Rows {
+			doesExist() {
+				return true;
+			}
+		}
+		await assert.rejects(async () => put(Existing, [{ id: 'absent', title: 'written' }], update_only), denied);
+		assert.equal(await Rows.get('absent'), undefined);
+	});
+	it('a custom resource is asked only the hook it was asked before', async function () {
+		const calls = [];
+		class Custom extends Resource {
+			allowCreate() {
+				calls.push('allowCreate');
+				return true;
+			}
+			doesExist() {
+				return false;
+			}
+			put(record) {
+				calls.push(record.id);
+			}
+		}
+		await put(Custom, [{ id: 'row' }], insert_only);
+		assert.deepStrictEqual(calls, ['allowCreate', 'row']);
+	});
+	it('a loadAsInstance = false table needs only update', async function () {
+		class FalseMode extends Rows {
+			static loadAsInstance = false;
+		}
+		await assert.rejects(async () => put(FalseMode, [{ id: 'stored', title: 'written' }], insert_only), denied);
+		assert.equal((await Rows.get('stored')).title, 'stored');
+		await put(FalseMode, [{ id: 'absent', title: 'written' }], update_only);
+		assert.equal((await Rows.get('absent')).title, 'written');
+	});
+
+	for (const method of ['put', 'patch']) {
+		it(`a single-record ${method} needs update whether or not the record exists`, async function () {
+			for (const id of ['stored', 'absent']) {
+				await assert.rejects(
+					async () => Rows[method](id, { title: 'refused' }, { user: insert_only, authorize: true }),
+					denied
+				);
+				await Rows[method](id, { title: method }, { user: update_only, authorize: true });
+				assert.equal((await Rows.get(id)).title, method);
+			}
+		});
+	}
+});
