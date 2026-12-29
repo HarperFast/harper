@@ -73,7 +73,7 @@ One table per file. To load data into multiple tables, create a separate file fo
 
 A file that names a database loads only into that database. If the table does not exist there, the Data Loader creates it there. Earlier versions, when the named database had no such table, loaded the file into a same-named table in the default `data` database if one existed.
 
-With [`branchedDatabases`](../components/applications.md#branched-databases), the Data Loader creates tables, inserts rows and updates records in the application's branch of each selected database. This includes files that omit `database` when the application branches `data`. Files targeting an unbranched database still load into the base. Setting `branchedDatabases: true` selects only databases that exist when the application loads.
+<VersionBadge type="changed" version="v5.5.0" /> With [`branchedDatabases`](../components/applications.md#branched-databases), the Data Loader creates tables, inserts rows and updates records in the application's branch of each selected database. This includes files that omit `database` when the application branches `data`. Files targeting an unbranched database still load into the base. Setting `branchedDatabases: true` selects only databases that exist when the application loads.
 
 ## File Patterns
 

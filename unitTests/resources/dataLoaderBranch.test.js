@@ -1,8 +1,15 @@
 const assert = require('node:assert');
 const { setupTestDBPath } = require('../testUtils');
-const { databases, tables, table } = require('#src/resources/databases');
+const { databases, tables, table, resolveBranchPath } = require('#src/resources/databases');
 const { closeBranchAt, getOrCreateBranch, removeBranches } = require('#src/resources/branchDatabase');
 const { computeRecordHash, loadDataFile } = require('#src/resources/dataLoader');
+const {
+	captureSeedHashes,
+	branchHashTable,
+	seedBranchRecord,
+	withSeedLock,
+} = require('#src/resources/dataLoaderHashes');
+const { transaction } = require('#src/resources/transaction');
 const { setMainIsWorker } = require('#src/server/threads/manageThreads');
 
 const database = 'seedbase';
@@ -48,8 +55,9 @@ function load(records, branch) {
 		for (const sku of ['edited', 'manual']) assert.strictEqual((await fork.get(sku)).label, 'v2');
 		assert.strictEqual((await base.get('inherited')).label, 'v2');
 
-		await closeBranchAt(branch.path);
+		await closeBranchAt(resolveBranchPath(database, app));
 		const reopened = await getOrCreateBranch(database, app);
+		assert.notStrictEqual(reopened, branch);
 		await load([{ sku: 'inherited', label: 'v4' }], reopened);
 		assert.strictEqual((await reopened.tables[name].get('inherited')).label, 'v4');
 		await reopened.tables[name].patch('inherited', { label: 'v2' });
@@ -76,5 +84,90 @@ function load(records, branch) {
 		assert.strictEqual((await branch.tables[name].get('legacy')).label, 'v3');
 		assert.strictEqual((await base.get('legacy')).label, 'v1');
 		assert.strictEqual((await tracking.get(id)).hash, computeRecordHash(row));
+	});
+
+	it('pins hashes before the first copy batch and excludes an overlapping local seed', async function () {
+		await load([{ sku: 'pinned', label: 'original' }]);
+		const fork = await getOrCreateBranch(database, app);
+		const tracking = databases.system.hdb_dataloader_hash;
+		const key = 'f'.repeat(64);
+		const first = computeRecordHash({ label: 'before' });
+		await tracking.put({ id: key, hash: first });
+		let reseed;
+		const snapshot = await withSeedLock(base.primaryStore.rootStore, async () => {
+			reseed = load([{ sku: 'pinned', label: 'after' }]);
+			const captured = captureSeedHashes();
+			assert.strictEqual((await base.get('pinned')).label, 'original');
+			return captured;
+		});
+		try {
+			await reseed;
+			assert.strictEqual((await base.get('pinned')).label, 'after');
+			await tracking.put({ id: key, hash: computeRecordHash({ label: 'after' }) });
+			await snapshot.copyTo(fork.rootStore, () => {});
+			assert.strictEqual(branchHashTable(fork.rootStore).get(key).hash, first);
+		} finally {
+			snapshot.close();
+			await tracking.delete(key);
+		}
+	});
+
+	it('keeps the original ambiguity of a legacy key when the default table disappears', async function () {
+		const shadow = table({ table: name, attributes: [{ name: 'id', isPrimaryKey: true }] });
+		const row = { sku: 'ambiguous', label: 'manual' };
+		await base.put({ ...row });
+		await load([{ sku: 'unrelated', label: 'v1' }]);
+		const tracking = databases.system.hdb_dataloader_hash;
+		const id = database + ':' + name + ':undefined';
+		await tracking.put({ id, hash: computeRecordHash(row) });
+		const branch = await getOrCreateBranch(database, app);
+		await shadow.dropTable();
+		await load([{ ...row, label: 'replacement' }], branch);
+		assert.strictEqual((await branch.tables[name].get(row.sku)).label, row.label);
+	});
+
+	it('recovers a committed seed before confirmation without adopting an aborted seed', async function () {
+		const branch = await getOrCreateBranch(database, app);
+		const target = branch.tables[name];
+		const root = branch.rootStore;
+		const row = { sku: 'committed', label: 'new' };
+		const key = 'a'.repeat(64);
+		const hash = computeRecordHash(row);
+		let intent;
+		await seedBranchRecord(root, target, row.sku, async (save) => {
+			await target.put({ ...row });
+			await save(key, hash);
+			intent = root.getSync('dataLoader:' + key);
+		});
+		// Restore the durable state between the record commit and confirming its digest.
+		root.putSync('dataLoader:' + key, intent);
+		await assert.rejects(
+			seedBranchRecord(root, target, 'aborted', async (save) => {
+				await target.put({ sku: 'aborted', label: 'same' });
+				await save('b'.repeat(64), computeRecordHash({ sku: 'aborted', label: 'same' }));
+				throw new Error('abort after intent');
+			}),
+			/abort after intent/
+		);
+		await closeBranchAt(resolveBranchPath(database, app));
+		const reopened = await getOrCreateBranch(database, app);
+		const hashes = branchHashTable(reopened.rootStore);
+		const records = reopened.tables[name];
+		assert.strictEqual(hashes.get(key, await records.get(row.sku)).hash, hash);
+		assert.ok(!(await records.get('aborted')));
+		await records.put({ sku: 'aborted', label: 'same' });
+		assert.strictEqual(hashes.get('b'.repeat(64), await records.get('aborted')).hash, null);
+	});
+
+	it('preserves an edit committed while a branch seed is checking the row', async function () {
+		const branch = await getOrCreateBranch(database, app);
+		const target = branch.tables[name];
+		await target.put({ sku: 'overlap', label: 'original' });
+		await seedBranchRecord(branch.rootStore, target, 'overlap', async () => {
+			assert.strictEqual((await target.get('overlap')).label, 'original');
+			await transaction({}, () => target.patch('overlap', { label: 'user' }));
+			await target.patch('overlap', { label: 'seed' });
+		});
+		assert.strictEqual((await target.get('overlap')).label, 'user');
 	});
 });
