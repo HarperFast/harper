@@ -140,7 +140,7 @@ Closing the owning handle releases the fill's lock (`releaseRecordLock` ignores 
 
 **Completeness comes from the writer lock, never the length**, and the header byte is per-file truth. Inflate verifiers settle on `error`/`close` (a `Z_DATA_ERROR` skips the `write` callback); repair never inflates on the event loop (`blobCompression.test.js`).
 
-An aborted receive can overwrite an open inode with a marker and diagnostic text. `FileBackedBlob.stream` checks the header after a body-only read until a header check follows writer unlock.
+An aborted receive can overwrite an open inode. Its marker text fits below the offset of a full read chunk. `FileBackedBlob.stream` checks the header after body-only reads while following an incomplete write, since the marker can land after the write-lock timeout. The same blob instance remembers a lost header so a relay retry remains retryable if the marker did not land.
 
 ## Over-time transactions are aborted, not force-committed
 

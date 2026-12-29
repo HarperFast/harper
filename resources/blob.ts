@@ -104,6 +104,7 @@ const ERROR_TYPE = 0xff;
 // `.repair` temp + rename. Distinct from ERROR_TYPE (a permanent corrupt/error stub, replicated as-is).
 // See harper-pro#481.
 const PENDING_TYPE = 0xfe;
+const MAX_PENDING_MESSAGE_BYTES = 4096;
 const BLOB_REPAIR_SUFFIX = '.repair';
 const DEFAULT_HEADER = new Uint8Array([0, UNCOMPRESSED_TYPE, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]);
 const COMPRESS_HEADER = new Uint8Array([0, DEFLATE_TYPE, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]);
@@ -393,6 +394,7 @@ class FileBackedBlob extends (Blob as unknown as { new (): Blob }) implements Bl
 	declare saveInRecord: boolean; // for indicating that we want the blob to be saved in the record
 	#onError: ((error: Error) => void)[];
 	#onSize: ((size: number) => void)[];
+	#headerLostDuringRead = false;
 	constructor(options?: BlobCreationOptions) {
 		super();
 		if (options?.type) this.type = options.type;
@@ -695,6 +697,7 @@ class FileBackedBlob extends (Blob as unknown as { new (): Blob }) implements Bl
 		let writeLockKey: string;
 		let isBeingWritten: boolean;
 		let verifyContinuation = true;
+		let followedWriter = false;
 		const canCheckWriter = () => store.status !== 'closed' && store.status !== 'closing';
 		// Close the descriptor at most once. Without nulling `fd`, a later close()/cancel() (e.g. a
 		// GC-driven cancel after a successful read) would close a descriptor the OS may have reassigned to
@@ -900,7 +903,7 @@ class FileBackedBlob extends (Blob as unknown as { new (): Blob }) implements Bl
 					if (cancelled) return resolve(undefined); // consumer cancelled before/while opening; stop retrying
 					open(filePath, 'r', (error, openedFd) => {
 						if (error) {
-							if (error.code === 'ENOENT' && isBeingWritten !== false) {
+							if (error.code === 'ENOENT' && isBeingWritten !== false && canCheckWriter()) {
 								if (deadline === 0) deadline = Date.now() + getBlobReadTimeout();
 								if (Date.now() < deadline) {
 									logger.debug?.('File does not exist yet, waiting for it to be created', filePath);
@@ -918,7 +921,7 @@ class FileBackedBlob extends (Blob as unknown as { new (): Blob }) implements Bl
 							// requester marks the record diverged (harper-pro#481).
 							const readError =
 								error.code === 'ENOENT'
-									? isBeingWritten || (canCheckWriter() && isBlobReceiveInFlight(storageInfo.fileId, store))
+									? isBeingWritten || !canCheckWriter() || isBlobReceiveInFlight(storageInfo.fileId, store)
 										? new BlobReadError(
 												`Blob ${storageInfo.fileId} is unavailable; a write or replication receive is in flight`,
 												BLOB_UNAVAILABLE_STATUS
@@ -975,6 +978,7 @@ class FileBackedBlob extends (Blob as unknown as { new (): Blob }) implements Bl
 						}
 						incompleteDeadline ||= Date.now() + getBlobReadTimeout();
 						if (writing ? Date.now() >= incompleteDeadline : retriedShortHeaderAfterWrite) {
+							blob.#headerLostDuringRead = true;
 							return onError(new BlobReadError(`Incomplete blob header for ${filePath}`, BLOB_UNAVAILABLE_STATUS));
 						}
 						retriedShortHeaderAfterWrite = !writing;
@@ -985,6 +989,7 @@ class FileBackedBlob extends (Blob as unknown as { new (): Blob }) implements Bl
 					if (position > 0 && verifyContinuation && canCheckWriter()) {
 						try {
 							writerFinished = !store.hasLock((writeLockKey ??= storageInfo.fileId + ':blob'));
+							followedWriter ||= !writerFinished;
 						} catch (error) {
 							logger.debug?.('Could not check the blob writer lock for ' + filePath, error);
 						}
@@ -1005,7 +1010,7 @@ class FileBackedBlob extends (Blob as unknown as { new (): Blob }) implements Bl
 								// the file is too small to even hold the 8-byte header: either still being created,
 								// or truncated/corrupted below the header (#1424). Retry while a write may be in
 								// flight, otherwise fail promptly rather than mis-reading it as content.
-								if (retries-- > 0 && isBeingWritten !== false) {
+								if (retries-- > 0 && isBeingWritten !== false && canCheckWriter()) {
 									checkIfIsBeingWritten();
 									logger.debug?.('File was empty, waiting for data to be written', filePath, retries);
 									timer = setTimeout(() => readMore(resolve, reject), 20).unref();
@@ -1014,7 +1019,9 @@ class FileBackedBlob extends (Blob as unknown as { new (): Blob }) implements Bl
 									onError(
 										new BlobReadError(
 											`Blob ${storageInfo.fileId} was empty`,
-											isBeingWritten ? BLOB_UNAVAILABLE_STATUS : BLOB_CORRUPT_STATUS
+											isBeingWritten || !canCheckWriter() || blob.#headerLostDuringRead
+												? BLOB_UNAVAILABLE_STATUS
+												: BLOB_CORRUPT_STATUS
 										)
 									);
 								}
@@ -1023,6 +1030,7 @@ class FileBackedBlob extends (Blob as unknown as { new (): Blob }) implements Bl
 							}
 							const decodedSize = decodeBlobReadSize(buffer, filePath, bytesRead);
 							if (decodedSize instanceof BlobReadError) return onError(decodedSize);
+							blob.#headerLostDuringRead = false;
 							if (buffer[1] === DEFLATE_TYPE) {
 								// a deflate body cannot be length-checked or offset-seeked: this and every later
 								// pull go through the streaming inflate iterator instead of the raw read loop
@@ -1031,6 +1039,7 @@ class FileBackedBlob extends (Blob as unknown as { new (): Blob }) implements Bl
 								return pumpCompressedRead(controller).then(resolve, reject);
 							}
 							size = decodedSize;
+							followedWriter ||= bytesRead < buffer.length && size > bytesRead - HEADER_SIZE;
 							if (size < UNKNOWN_SIZE) {
 								if (isFullRead && descriptorSize != null && descriptorSize < UNKNOWN_SIZE && size !== descriptorSize) {
 									// the header claims a different (uncompressed) size than the record descriptor: the
@@ -1061,13 +1070,15 @@ class FileBackedBlob extends (Blob as unknown as { new (): Blob }) implements Bl
 								if (headerBytes < HEADER_SIZE) return retryShortHeader();
 								const decodedSize = decodeBlobReadSize(header, filePath);
 								if (decodedSize instanceof BlobReadError) return onError(decodedSize);
-								if (writerFinished) {
+								// The abort marker can still land after its write timeout releases the lock.
+								if (writerFinished && !followedWriter) {
 									verifyContinuation = false;
 									size = decodedSize;
 								}
 								if (bytesRead > 0) return enqueueContent(buffer.subarray(0, bytesRead));
 								size = decodedSize;
 								if (size > totalContentRead) {
+									followedWriter = verifyContinuation = true;
 									if (checkIfIsBeingWritten()) {
 										// Bound the wait for in-progress content the same way the open-retry loop bounds the
 										// wait for the file to appear (#1423): start a no-progress deadline on the first stuck
@@ -1186,7 +1197,14 @@ class FileBackedBlob extends (Blob as unknown as { new (): Blob }) implements Bl
 											}, getBlobReadTimeout()).unref();
 										}
 									} else {
-										if (previouslyFinishedWriting) {
+										if (!canCheckWriter()) {
+											onError(
+												new BlobReadError(
+													`Blob unavailable while its database closes: ${filePath}`,
+													BLOB_UNAVAILABLE_STATUS
+												)
+											);
+										} else if (previouslyFinishedWriting) {
 											// we verified that the blob was finished writing before the last read, we can confidently say it is incomplete
 											onError(new BlobReadError('Blob is incomplete', BLOB_CORRUPT_STATUS));
 										} else {
@@ -1258,10 +1276,7 @@ class FileBackedBlob extends (Blob as unknown as { new (): Blob }) implements Bl
 			},
 		});
 		function checkIfIsBeingWritten() {
-			if (!canCheckWriter()) {
-				isBeingWritten = false;
-				return false;
-			}
+			if (!canCheckWriter()) return;
 			if (isBeingWritten === undefined) {
 				isBeingWritten = !store.tryLock((writeLockKey ??= storageInfo.fileId + ':blob'), () => {
 					isBeingWritten = false;
@@ -2622,7 +2637,8 @@ function writeBlobWithStream(
 							),
 					});
 					try {
-						const messageBuffer = Buffer.from(String(error));
+						// A late marker must fit below the offset of a reader that already read a full chunk.
+						const messageBuffer = Buffer.from(String(error)).subarray(0, MAX_PENDING_MESSAGE_BYTES);
 						const header = new Uint8Array(HEADER_SIZE);
 						new DataView(header.buffer).setBigInt64(0, BigInt(messageBuffer.length) | (BigInt(PENDING_TYPE) << 48n));
 						writeFile(filePath, Buffer.concat([header, messageBuffer]), finishPendingMarker);
