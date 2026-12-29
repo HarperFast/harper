@@ -985,7 +985,7 @@ class FileBackedBlob extends (Blob as unknown as { new (): Blob }) implements Bl
 						timer = setTimeout(() => readMore(resolve, reject), 20).unref();
 					}
 					let writerFinished = false;
-					if (position > 0 && verifyContinuation && canCheckWriter()) {
+					if (position > 0 && verifyContinuation && !followedWriter && canCheckWriter()) {
 						try {
 							writerFinished = !store.hasLock((writeLockKey ??= storageInfo.fileId + ':blob'));
 							followedWriter ||= !writerFinished;
@@ -1029,7 +1029,6 @@ class FileBackedBlob extends (Blob as unknown as { new (): Blob }) implements Bl
 							}
 							const decodedSize = decodeBlobReadSize(buffer, filePath, bytesRead);
 							if (decodedSize instanceof BlobReadError) return onError(decodedSize);
-							blob.#headerLostDuringRead = false;
 							if (buffer[1] === DEFLATE_TYPE) {
 								// a deflate body cannot be length-checked or offset-seeked: this and every later
 								// pull go through the streaming inflate iterator instead of the raw read loop
@@ -1060,8 +1059,7 @@ class FileBackedBlob extends (Blob as unknown as { new (): Blob }) implements Bl
 							}
 							return enqueueContent(buffer.subarray(HEADER_SIZE, bytesRead));
 						} else if (bytesRead === 0 || verifyContinuation) {
-							// A writer can replace the body with diagnostic text. Validate after the body read,
-							// including the first read that observes the writer has released the lock.
+							// A writer can replace the body with diagnostic text on this descriptor.
 							const header = Buffer.allocUnsafe(HEADER_SIZE);
 							return read(fd, header, 0, HEADER_SIZE, 0, (error, headerBytes) => {
 								if (settled || cancelled) return resolve();
@@ -1070,7 +1068,7 @@ class FileBackedBlob extends (Blob as unknown as { new (): Blob }) implements Bl
 								const decodedSize = decodeBlobReadSize(header, filePath);
 								if (decodedSize instanceof BlobReadError) return onError(decodedSize);
 								// The abort marker can still land after its write timeout releases the lock.
-								if (writerFinished && !followedWriter) {
+								if (writerFinished && position + bytesRead >= HEADER_SIZE + MAX_PENDING_MESSAGE_BYTES) {
 									verifyContinuation = false;
 									size = decodedSize;
 								}
