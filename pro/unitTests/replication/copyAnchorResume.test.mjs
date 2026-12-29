@@ -17,8 +17,10 @@ import { join } from 'node:path';
 import { createRequire } from 'node:module';
 import {
 	classifyResumeAnchor,
+	copyTailSaveTracked,
 	findLastCommittedLogKey,
 	isCopyResumeOrderCompatible,
+	lastCommittedLogKeyExact,
 } from '#src/pro/replication/replicationConnection';
 
 // Through `require`, not `import`: rocksdb-js decorates the native `TransactionLog` prototype at load,
@@ -43,6 +45,22 @@ const storeOver = (log) => ({
 });
 
 describe('the base-copy resume boundary, against a real transaction log', () => {
+	it('bounds a copy tail by the largest committed key, not the first one at or above the clock', async () =>
+		withDatabase(async (db, log) => {
+			const now = Math.floor(Date.now());
+			for (const [offset, payload] of [
+				[1000, 'SOON'],
+				[2000, 'LATER'],
+			])
+				await db.transaction((txn) => {
+					txn.setTimestamp(now + offset);
+					log.addEntry(Buffer.from(payload), txn.id);
+				});
+			expect(findLastCommittedLogKey(storeOver(log), 'local', now)).to.equal(now + 1000);
+			expect(lastCommittedLogKeyExact(storeOver(log), 'local')).to.equal(now + 2000);
+			expect(lastCommittedLogKeyExact(storeOver(log), 'local', 1)).to.equal(undefined);
+		}));
+
 	it('a timestamp anchor drops a transaction created before it and committed after it', async () =>
 		withDatabase(async (db, log) => {
 			let release;
@@ -215,5 +233,30 @@ describe('classifyResumeAnchor', () => {
 			},
 		};
 		expect(classifyResumeAnchor(throwing, 1000, 'local')).to.equal('unreadable');
+	});
+});
+
+describe('copyTailSaveTracked', () => {
+	const SOURCE = 1;
+	const RELAYED = 2;
+	const bound = 5000;
+
+	it("stops tracking the source's live saves once its bound closes its window, though the clock window stays open", () => {
+		// a single-origin link: no relayed frame ever arrives to close the clock window
+		expect(copyTailSaveTracked(false, SOURCE, Date.now() + 60_000, false, bound, SOURCE)).to.equal(false);
+		expect(copyTailSaveTracked(false, SOURCE, Date.now() + 60_000, true, bound, SOURCE)).to.equal(true);
+	});
+
+	it('tracks a relayed origin by the clock window, and every origin by it when the source sent no bound', () => {
+		expect(copyTailSaveTracked(false, RELAYED, 1000, false, bound, SOURCE)).to.equal(true);
+		expect(copyTailSaveTracked(false, RELAYED, 0, true, bound, SOURCE)).to.equal(false);
+		expect(copyTailSaveTracked(false, SOURCE, 1000, false, undefined, SOURCE)).to.equal(true);
+		expect(copyTailSaveTracked(false, SOURCE, 0, false, undefined, SOURCE)).to.equal(false);
+	});
+
+	it('tracks a walk save while either window is open', () => {
+		expect(copyTailSaveTracked(true, RELAYED, 0, true, bound, SOURCE)).to.equal(true);
+		expect(copyTailSaveTracked(true, SOURCE, 1000, false, bound, SOURCE)).to.equal(true);
+		expect(copyTailSaveTracked(true, SOURCE, 0, false, bound, SOURCE)).to.equal(false);
 	});
 });

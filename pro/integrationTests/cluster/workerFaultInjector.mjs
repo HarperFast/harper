@@ -7,6 +7,7 @@
 // `<record>:repair` its first in-place repair save). Attempts are claimed with exclusive-create files in the
 // directory, so the schedule is process-wide and does not replay when the subscription moves to another worker
 // or a worker restarts. Each injected failure leaves `<dir>/failed-<record>-<n or repair>-<thread type>`.
+// With HARPER_TEST_BLOB_HOLD_FAILURES=1 a selected save stays in flight until the test creates `<dir>/release-failures`.
 //
 // HARPER_TEST_WORKER_COMMANDS=1 — commands over a BroadcastChannel, sent by fixture-worker-exit:
 //   { type: 'exit', threadId }            the named thread exits abruptly (no close handlers, no DOWN write)
@@ -97,11 +98,14 @@ function installBlobFaults(dir) {
 					Object.assign(error, { code: 'ENOENT', errno: -2, syscall: 'open', path });
 					const heldHeaderCallback = header[2];
 					header = undefined;
-					process.nextTick(() => {
+					const fail = () => {
+						if (process.env.HARPER_TEST_BLOB_HOLD_FAILURES === '1' && !existsSync(join(dir, 'release-failures')))
+							return setTimeout(fail, 20);
 						real.emit('error', error);
 						heldHeaderCallback?.(error);
 						cb?.(error);
-					});
+					};
+					process.nextTick(fail);
 					return false;
 				}
 				flushHeader();

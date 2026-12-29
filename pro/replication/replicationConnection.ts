@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs';
 import { shardingNativeRoots, shardingBaselineState } from '../../resources/shardingCompleteness.ts';
 import {
 	shardingInitialFloor,
@@ -26,6 +27,7 @@ import {
 	recordShardingWait,
 } from './shardingRecovery.ts';
 import { HAS_RESIDENCY_SLOT, FULL_WRITE_HEAD } from '../../resources/RecordEncoder.ts';
+import { writeKeyId } from '../../resources/DatabaseTransaction.ts';
 import {
 	readResidencyMap,
 	installResidencyMap,
@@ -289,6 +291,7 @@ import {
 	deleteBlob,
 	saveBlob,
 	getFileId,
+	getFilePathForBlob,
 	findBlobsInObject,
 	blobFileMissingOrIncompleteAsync,
 	openStoredBlobBody,
@@ -298,7 +301,7 @@ import {
 	unregisterBlobReceiveInFlight,
 	BLOB_UNAVAILABLE_STATUS,
 } from '../../resources/blob.ts';
-import { PassThrough, Transform, pipeline, type Readable } from 'node:stream';
+import { PassThrough, Readable, Transform, pipeline } from 'node:stream';
 import { createInflate } from 'node:zlib';
 import { FrameWriter } from './frameWriter.ts';
 import { isExplicitDatabaseSubscription, tableReplicates } from './replicatedDatabases.ts';
@@ -637,6 +640,179 @@ const MAX_PAYLOAD = env.get('replication_maxPayload') ?? 100_000_000;
 // (existing rows can't be split). Leaves headroom for the in-progress record; a single row above this
 // still relies on raising replication_maxPayload.
 const COPY_FLUSH_BYTES = Math.floor(MAX_PAYLOAD * 0.9);
+
+/**
+ * Claims a copy-tail alias for one record (replication/DESIGN.md note 8), or returns undefined when it cannot be used.
+ * The stored file is held before it is probed, so a reclaim queued in between cannot remove it. A borrow (a log
+ * frame's record of the alias's own row) hands that hold to its frame; any other record (including a GET_RECORD
+ * read, whose decode hands nothing to a frame) copies, and releases the hold once its read of the file has taken its
+ * own.
+ */
+export function claimCopyTailAlias(
+	alias: { blob: any; table: string; keyId: unknown },
+	tableName: string | undefined,
+	id: any,
+	logKey: number | undefined,
+	holdFile: (blob: any) => (() => void) | null,
+	storedFilePresent: (blob: any) => boolean,
+	incomingType?: string
+): { release: () => void; borrow: boolean } | undefined {
+	// a borrow returns the stored descriptor, so an update that changes the type has to copy
+	const borrow =
+		logKey !== undefined &&
+		alias.table === tableName &&
+		alias.keyId === writeKeyId(id) &&
+		alias.blob.type === incomingType;
+	const release = holdFile(alias.blob);
+	if (release === null) return undefined;
+	let present = false;
+	try {
+		present = storedFilePresent(alias.blob);
+	} finally {
+		if (!present) release();
+	}
+	if (!present) return undefined;
+	return { release, borrow };
+}
+
+/** Where each row's last write starts in a log frame. A frame holds one transaction, whose writes share a version. */
+function lastWriteStarts(body: Uint8Array, decoder: any): Map<string, number> {
+	const resume = decoder.position;
+	const starts = new Map<string, number>();
+	decoder.position = 8;
+	while (decoder.position < body.byteLength) {
+		const length = decoder.readInt();
+		const start = decoder.position;
+		if (!(length > 0) || (length === 9 && decoder.getUint8(start) === REMOTE_SEQUENCE_UPDATE)) break;
+		const entry = readAuditEntry(body, start, start + length);
+		// a publication leaves the row's value
+		if (entry.type !== 'message') starts.set(rowWriteKey(entry.nodeId, entry.tableId, entry.recordId), start);
+		decoder.position = start + length;
+	}
+	decoder.position = resume;
+	return starts;
+}
+
+const rowWriteKey = (nodeId: number, tableId: number, id: any): string =>
+	`${nodeId}\0${tableId}\0${String(writeKeyId(id))}`;
+
+export function releaseBorrowHolds(holds: (() => void)[] | undefined): void {
+	if (holds) for (const release of holds) release();
+}
+
+/**
+ * Sends a frame's end_txn, whose onCommit or onFailure releases the borrow holds and queued copy rows it carries. A
+ * refused send runs neither, so they are released here. Returns whether the event was taken.
+ */
+export function sendFrameEndTxn(
+	subscription: any,
+	endTxnEvent: any,
+	borrowHolds: (() => void)[] | undefined,
+	queuedCopyRows: any[] | undefined,
+	releaseQueuedCopyRows: (queued: any[]) => void
+): boolean {
+	if (subscription.send(endTxnEvent) !== false) return true;
+	if (queuedCopyRows) releaseQueuedCopyRows(queuedCopyRows);
+	releaseBorrowHolds(borrowHolds);
+	return false;
+}
+
+/**
+ * Retires every copy-tail tie target that points at a file whose save failed: its aliases, and the queued copy rows
+ * still awaiting their commit, so no later re-delivery is skipped and aliased to a file that will never hold its
+ * bytes. A committed row's re-delivery then repairs it in place; a row still queued heals only through the reconnect
+ * the failed save holds, since core drops a re-delivery that ties behind it. A save still pending keeps its tie.
+ * Returns whether an alias was retired: its re-delivery was discarded, so only a reconnect sends the bytes again.
+ */
+export function retireFailedCopyTieTargets(
+	failedFileId: string,
+	aliases: Map<string, { blob: any }>,
+	queuedRows: Map<string, Map<unknown, { blob: any }>>,
+	fileIdOf: (blob: any) => string
+): boolean {
+	let aliasRetired = false;
+	for (const [key, alias] of aliases)
+		if (fileIdOf(alias.blob) === failedFileId) aliasRetired = aliases.delete(key) || aliasRetired;
+	for (const [table, rows] of queuedRows) {
+		for (const [key, queued] of rows) if (queued.blob && fileIdOf(queued.blob) === failedFileId) rows.delete(key);
+		if (rows.size === 0) queuedRows.delete(table);
+	}
+	return aliasRetired;
+}
+
+/**
+ * Drops an incoming transfer no record will consume. With no stream yet, a tombstone drops its chunks until the final
+ * one; `onlyActive` is for a transfer whose chunks may already have finished, where a tombstone has no final chunk to
+ * retire it and would drop a later send of the same file key.
+ */
+export function discardIncomingTransfer(
+	streamKey: any,
+	blobsInFlight: Map<any, any>,
+	skippedBlobIds: Map<any, number>,
+	unregister: (fileId: any) => void,
+	onlyActive = false
+): void {
+	const stream = blobsInFlight.get(streamKey);
+	if (stream?.connectedToBlob) return;
+	if (!stream) {
+		if (!onlyActive) skippedBlobIds.set(streamKey, Date.now());
+		return;
+	}
+	if (stream.writableEnded) {
+		blobsInFlight.delete(streamKey);
+		unregister(stream.fileId);
+		return;
+	}
+	skippedBlobIds.set(streamKey, Date.now());
+	stream.destroy?.();
+}
+
+/**
+ * Drops a chunk of a discarded transfer. A record can still claim the transfer before it ends and would save only the
+ * chunks that follow, so a partial drop leaves a destroyed stream that fails that save.
+ */
+export function dropDiscardedChunk(
+	streamKey: any,
+	fileId: string,
+	finished: boolean,
+	blobsInFlight: Map<any, any>,
+	skippedBlobIds: Map<any, number>,
+	register: (fileId: any) => void,
+	unregister: (fileId: any) => void
+): void {
+	if (finished) {
+		skippedBlobIds.delete(streamKey);
+		if (blobsInFlight.delete(streamKey)) unregister(fileId);
+		return;
+	}
+	skippedBlobIds.set(streamKey, Date.now());
+	if (blobsInFlight.has(streamKey)) return;
+	const stream: any = createBlobReceiveStream();
+	stream.fileId = fileId;
+	stream.lastChunk = Date.now();
+	stream.destroy(new Error(`Part of blob ${fileId} was discarded before a record claimed it`));
+	blobsInFlight.set(streamKey, stream);
+	register(fileId);
+}
+
+/**
+ * Whether a failed blob save at `logKey` lies at or below the next request's resume start, so no reconnect re-sends
+ * it. A probe that throws is in doubt, and a doubtful key counts as unreplayable.
+ */
+export function blobSaveBelowResume(
+	resumeStart: () => number | undefined,
+	logKey: number,
+	log?: { warn?: (...args: any[]) => void }
+): boolean {
+	let start: number | undefined;
+	try {
+		start = resumeStart();
+	} catch (error) {
+		log?.warn?.('Could not read the resume start for a failed blob save; treating it as unreplayable', error);
+		return true;
+	}
+	return start !== undefined && logKey <= start;
+}
 
 // Pure oversized-frame predicate, extracted so it is unit-testable (the frameWriter/copyFlushPacer
 // pattern, harper-pro#440). A frame at exactly the cap is allowed; only a strictly larger one is rejected.
@@ -2867,8 +3043,10 @@ export async function collectBlobRepairTargets(
 	}
 }
 
+const COPY_TAIL_CLOCK_SKEW_MS = 60_000;
 const COPY_FRAME_NOT_TIED = Object.freeze({ tie: false, repairTargets: null });
-const COPY_FRAME_TIED = Object.freeze({ tie: true, repairTargets: null });
+const COPY_FRAME_TIED: { readonly tie: boolean; readonly repairTargets: null; readonly storedBlob?: any } =
+	Object.freeze({ tie: true, repairTargets: null });
 
 /**
  * The stored-state decision for a blob-carrying copy frame, from one stored-entry read: `tie` when the
@@ -2876,6 +3054,11 @@ const COPY_FRAME_TIED = Object.freeze({ tie: true, repairTargets: null });
  * same-node row whose stored blob is damaged. Asked on every copy frame, cursor or not: a reconnect
  * that banked no copy cursor is another full copy over committed rows, possibly on PENDING stubs. A
  * cold entry is awaited, unlike the live leading-duplicate skip, because repair needs the stored row.
+ *
+ * `storedBlobSaving`, when given, names a stored blob whose save this receiver started and has not
+ * settled: a tie on it is skipped rather than repaired, since a repair cannot take the file lock that
+ * save holds. A transient failure of that save holds the cursor; one escalated as unrecoverable at the
+ * source forfeits this re-delivery as it forfeits every other.
  */
 export async function resolveCopyFrameStoredBlobs(
 	tableDecoder: any,
@@ -2884,8 +3067,9 @@ export async function resolveCopyFrameStoredBlobs(
 	sourceNodeId: number | undefined,
 	blobFileDamaged: (blob: any) => Promise<boolean | undefined> | boolean | undefined,
 	declines: Record<string, number>,
-	verifyBlobs?: (value: unknown) => Promise<boolean>
-): Promise<{ readonly tie: boolean; readonly repairTargets: any[] | null }> {
+	verifyBlobs?: (value: unknown) => Promise<boolean>,
+	storedBlobSaving?: (blob: any) => boolean
+): Promise<{ readonly tie: boolean; readonly repairTargets: any[] | null; readonly storedBlob?: any }> {
 	let entry: any;
 	try {
 		entry = tableDecoder?.getEntry?.(id);
@@ -2896,7 +3080,25 @@ export async function resolveCopyFrameStoredBlobs(
 	}
 	if (entry == null || entry.version !== incomingVersion || (entry.nodeId ?? 0) !== sourceNodeId)
 		return COPY_FRAME_NOT_TIED;
-	if (await isDurableIdentityTie(entry, incomingVersion, sourceNodeId, true, verifyBlobs)) return COPY_FRAME_TIED;
+	let storedBlob: any;
+	if (storedBlobSaving) {
+		let saving = false;
+		let count = 0;
+		try {
+			findBlobsInObject(entry.value, (blob: any) => {
+				// an inline blob has no transfer of its own
+				if (getFileId(blob) === null) return;
+				storedBlob = blob;
+				count++;
+				if (storedBlobSaving(blob)) saving = true;
+			});
+		} catch {}
+		if (count !== 1) storedBlob = undefined;
+		// with any blob still saving there is nothing to repair; only a single blob can be aliased (no storedBlob otherwise)
+		if (saving) return { tie: true, repairTargets: null, storedBlob };
+	}
+	if (await isDurableIdentityTie(entry, incomingVersion, sourceNodeId, true, verifyBlobs))
+		return storedBlobSaving ? { tie: true, repairTargets: null, storedBlob } : COPY_FRAME_TIED;
 	const repairTargets = await collectBlobRepairTargets(
 		tableDecoder,
 		id,
@@ -3573,6 +3775,46 @@ export function findLastCommittedLogKey(auditStore: any, logName: string, now = 
 		logger.warn?.('could not read the last committed log entry', logName, error);
 		return undefined;
 	}
+}
+
+/**
+ * Whether a blob save is tracked for a copy-tail tie (replication/DESIGN.md note 8): a walk save while either window
+ * is open, a log frame's save only while its own origin's window is, so a link whose relayed-origin clock window never
+ * sees a closing frame stops tracking once the source's bound closes its window.
+ */
+export function copyTailSaveTracked(
+	isCopyFrame: boolean,
+	originId: number | undefined,
+	tieBelowKey: number,
+	sourceOpen: boolean,
+	sourceBound: number | undefined,
+	sourceOriginId: number | undefined
+): boolean {
+	if (isCopyFrame) return tieBelowKey !== 0 || sourceOpen;
+	return sourceBound !== undefined && originId === sourceOriginId ? sourceOpen : tieBelowKey !== 0;
+}
+
+/**
+ * The largest committed key in `logName`, or undefined when it cannot be bounded: `findLastCommittedLogKey` lands within
+ * about a millisecond of it, so the entries from there are read forward. Capped, since a key above the bound a copy
+ * tail sends would close the follower's tie window early.
+ */
+export function lastCommittedLogKeyExact(auditStore: any, logName: string, maxScan = 10_000): number | undefined {
+	const near = findLastCommittedLogKey(auditStore, logName);
+	if (!near) return undefined;
+	let max = near;
+	let scanned = 0;
+	try {
+		const range: any = auditStore.getRange({ log: logName, start: Math.max(1, near - 1), snapshot: false });
+		for (const entry of range) {
+			if (entry.txnLogKey > max) max = entry.txnLogKey;
+			if (++scanned >= maxScan) return undefined;
+		}
+		if (range.failedLogs?.size > 0 || range.corruptFrameStop?.breaks > 0) return undefined;
+	} catch {
+		return undefined;
+	}
+	return isValidFrameTxnLogKey(max) ? max : undefined;
 }
 
 /**
@@ -5871,6 +6113,7 @@ export class NodeReplicationConnection extends EventEmitter implements PrivatePa
 	// socket's late blob settlements cannot charge or resolve the live one's budget.
 	blobGapBudget?: BlobGapEscalationBudget;
 	blobGapGeneration = 0;
+	discardedResendReconnectAt?: number; // see reconnectForDiscardedResend
 	copyStall = new CopyStallTracker(COPY_STALL_ATTEMPTS);
 	quietSessionTimer?: ReturnType<typeof setTimeout>;
 	// The current socket's frozen effective peer capabilities (harper-pro#440), replaced on every handshake.
@@ -7049,6 +7292,25 @@ export function replicateOverWS(
 			}
 		}
 	}
+	/**
+	 * Reconnects now when a failed save's bytes were discarded from the tail, since only a reconnect sends them again.
+	 * Waits until no commit, save, cursor write or open frame is pending, so the resume cursor is already stored; the
+	 * last of them to finish calls maybeFinishCopy again.
+	 * Once per watchdog interval on the connection, so a save that keeps failing falls back to the watchdogs' pace.
+	 */
+	function reconnectForDiscardedResend() {
+		const { connection } = options;
+		if (!connection || frameOpen || pendingCopyCursor != null || !copyWatermark.isDrained || copyFlushInFlight) return;
+		discardedResendNeeded = false;
+		const now = performance.now();
+		if (now - connection.discardedResendReconnectAt < blobGapReconnectMs) return;
+		connection.discardedResendReconnectAt = now;
+		logger.warn?.(
+			connectionId,
+			`A blob save failed after its re-delivery from ${remoteNodeName} was skipped; reconnecting now to receive it again`
+		);
+		connection.forceReconnect();
+	}
 	function maybeFinishCopy() {
 		// The removal below targets the same [copyCursor, nodeId] key the ownership guards in
 		// persistCopyCursor protect: a superseded closure's late flush `.finally` reaching here would
@@ -7059,7 +7321,9 @@ export function replicateOverWS(
 		// since onCommit no longer awaits blobs (#426) — every copied blob durably saved with no held gap.
 		// Removing the cursor while a blob is still in flight or a transient gap is held would let a crash
 		// resume from the post-copy seqId and skip re-streaming the not-yet-durable blob, losing it.
-		if (copyCompleteReceived && outstandingCommits === 0 && outstandingBlobsToFinish.length === 0 && !hasBlobGap) {
+		const copySettled = copyCompleteReceived && outstandingCommits === 0 && outstandingBlobsToFinish.length === 0;
+		if (copySettled && inCopyMode && discardedResendNeeded) return reconnectForDiscardedResend();
+		if (copySettled && !hasBlobGap) {
 			// copy-apply rows are WAL-off with no transaction-log entry: the last copied rows must be durably
 			// flushed before the cursor is removed, or a crash after removal loses them (resume-from-seqId can't
 			// re-stream base-copy rows). Force the final flush, then finish on its completion. (harper-pro#480)
@@ -7202,6 +7466,7 @@ export function replicateOverWS(
 			drainCopyOriginAnchors();
 			const copyNodeId = copyFromNodeId;
 			inCopyMode = false;
+			logger.debug?.(connectionId, 'base copy of', databaseName, 'finished from', remoteNodeName);
 			copyWasResumed = false;
 			copyResumedWithWidening = false;
 			if (hadCopyOriginAnchors || pendingRouteState.size > 0 || copyPassPendingRestore) {
@@ -7774,6 +8039,54 @@ export function replicateOverWS(
 	// getEntry would be a pure miss tax.
 	const repairWindowMissRunByNode = new Map<number | undefined, number>();
 	const repairDeclines: Record<string, number> = {};
+	// replication/DESIGN.md note 8
+	let copyTailTieBelowKey = 0;
+	let copySourceOriginId: number | undefined;
+	// the source's last committed key when it sent COPY_COMPLETE; older senders send none
+	let copyTailSourceBound: number | undefined;
+	// the copy source's own frames, once it sent a bound: they close the window by that bound alone
+	let copyTailSourceOpen = false;
+	const copyTailWindowOpen = (isCopyFrame: boolean, originId: number | undefined) =>
+		copyTailSaveTracked(
+			isCopyFrame,
+			originId,
+			copyTailTieBelowKey,
+			copyTailSourceOpen,
+			copyTailSourceBound,
+			copySourceOriginId
+		);
+	// Not yet readable when the tail's re-delivery of them can arrive.
+	const queuedCopyRows = new Map<string, Map<unknown, { version: number; nodeId: number; blob: any }>>();
+	function releaseQueuedCopyRows(queued: any[]) {
+		for (let i = 0; i < queued.length; i += 3) {
+			const rows = queuedCopyRows.get(queued[i]);
+			if (rows?.get(queued[i + 1]) !== queued[i + 2]) continue;
+			rows.delete(queued[i + 1]);
+			if (rows.size === 0) queuedCopyRows.delete(queued[i]);
+		}
+	}
+	const blobSavesInFlight = new Map<string, number>();
+	const blobSaveInFlight = (blob: any) => blobSavesInFlight.has(getFileId(blob));
+	// a save can fail while the record loop still holds a tie resolved on it
+	const failedCopySaves = new Set<string>();
+	// the bytes of a failed save were discarded from the tail, so its rows stay unreadable until a reconnect
+	let discardedResendNeeded = false;
+	function releaseBlobSaveInFlight(fileId: string) {
+		const saves = blobSavesInFlight.get(fileId);
+		if (saves > 1) blobSavesInFlight.set(fileId, saves - 1);
+		else blobSavesInFlight.delete(fileId);
+	}
+	const aliasFilePresent = (blob: any) => {
+		if (blobSaveInFlight(blob)) return true;
+		const path = getFilePathForBlob(blob);
+		return !!path && existsSync(path);
+	};
+	// Log-frame transfers of a tied record, by stream key, to the row's stored blob. The sender streams a file once
+	// for every record of its send, so a later record sharing a dropped transfer takes the same file instead.
+	const tiedLogBlobAliases = new Map<string, { blob: any; at: number; table: string; keyId: unknown }>();
+	// a borrow's file hold, handed synchronously from receiveBlobs to the frame that releases it; set only by a borrow, so
+	// it also marks the returned blob as a committed row's file that the decode-failure cleanup must not unlink
+	let lastBorrowHold: (() => void) | undefined;
 	// Blob-transfer ids whose record was skipped as an identity tie. The chunk handler drops their chunks on sight,
 	// so a blob whose bytes arrive after its record never opens a stream no consumer will ever drain.
 	// Retired by the blob's own final chunk, by a record that does apply the same transfer, or by
@@ -9389,24 +9702,56 @@ export function replicateOverWS(
 		return (blob as Blob & { replicationTransferId?: number }).replicationTransferId;
 	}
 
-	// Drop skipped transfer chunks without leaving a reader-less stream in flight.
-	function discardIncomingBlobStream(blob: Blob) {
-		const transferId = getBlobTransferId(blob);
-		const streamKey = getBlobTransferKey(getFileId(blob), transferId);
-		const stream = blobsInFlight.get(streamKey);
-		if (stream?.connectedToBlob) return;
-		if (!stream) {
-			skippedBlobIds.set(streamKey, Date.now());
-			return;
+	/**
+	 * Discard the incoming transfers of a record skipped as an identity tie. False when they cannot be
+	 * enumerated, or a copy frame's cannot all be named by transfer id (an older peer): adjacent copy rows can
+	 * share a file id across distinct transfers. A log frame's blobs are never tagged and stream by file id, which
+	 * a later record of the same send can share, so a log frame needs exactly one blob, aliased to `storedBlob`.
+	 * On false the record must apply as usual.
+	 */
+	function discardTiedRecordBlobs(
+		auditRecord: any,
+		tableDecoder: any,
+		id: any,
+		isCopyFrame: boolean,
+		storedBlob?: any
+	): boolean {
+		let skippedBlobs: Blob[] | undefined;
+		try {
+			skippedBlobs = collectAuditRecordBlobsFromBinary(auditRecord, tableDecoder, auditStore?.rootStore);
+		} catch (error) {
+			logger.trace?.(connectionId, 'copy identity-tie: could not enumerate skipped blobs', id, error);
 		}
-		if (stream.writableEnded) {
-			blobsInFlight.delete(streamKey);
-			orphanedBlobs.forget(streamKey);
-			unregisterBlobReceiveInFlight(stream.fileId, auditStore?.rootStore);
-			return;
-		}
-		skippedBlobIds.set(streamKey, Date.now());
-		stream.destroy?.();
+		if (
+			!skippedBlobs ||
+			skippedBlobs.length === 0 ||
+			(isCopyFrame && !skippedBlobs.every((blob) => Object.hasOwn(blob, 'replicationTransferId')))
+		)
+			return false;
+		if (!isCopyFrame && skippedBlobs.length !== 1) return false;
+		for (const blob of skippedBlobs) discardIncomingBlobStream(blob);
+		if (!isCopyFrame)
+			tiedLogBlobAliases.set(getBlobTransferKey(getFileId(skippedBlobs[0]), getBlobTransferId(skippedBlobs[0])), {
+				blob: storedBlob,
+				at: Date.now(),
+				table: tableDecoder.name,
+				keyId: writeKeyId(id),
+			});
+		return true;
+	}
+
+	function discardIncomingBlobStream(blob: Blob, onlyActive = false) {
+		const streamKey = getBlobTransferKey(getFileId(blob), getBlobTransferId(blob));
+		discardIncomingTransfer(
+			streamKey,
+			blobsInFlight,
+			skippedBlobIds,
+			(fileId) => {
+				orphanedBlobs.forget(streamKey);
+				unregisterBlobReceiveInFlight(fileId, auditStore?.rootStore);
+			},
+			onlyActive
+		);
 	}
 
 	/**
@@ -9606,6 +9951,8 @@ export function replicateOverWS(
 			return;
 		}
 		lastMessageTime = performance.now();
+		// a frame's copy-tail borrow holds; its end_txn takes them, and the finally releases them on any other exit
+		let frameBorrowHolds: (() => void)[] | undefined;
 		try {
 			if (operationRepliesOnly) {
 				const [command, data] = body[0] > 127 ? decode(body) : [];
@@ -10127,6 +10474,11 @@ export function replicateOverWS(
 						const copyWasAlreadyActive = inCopyMode;
 						repairWindowMissRunByNode.clear();
 						inCopyMode = true;
+						copyTailTieBelowKey = Infinity;
+						copyTailSourceBound = undefined;
+						copyTailSourceOpen = true;
+						tiedLogBlobAliases.clear();
+						queuedCopyRows.clear();
 						if (!copyWasAlreadyActive) subscriptionSetupWatchdog?.pause();
 						copiedTablesThisPass.clear(); // reset per-pass reload-marker tracking (harper-pro#495)
 						copyBytesSinceFlush = 0; // reset the copy-apply flush gate for this (re)start (harper-pro#480)
@@ -10207,6 +10559,7 @@ export function replicateOverWS(
 						copyModeOrderVersion = message[2];
 						copyOriginAnchors = !projectionCopy && recordsOriginCursors() ? parseOriginKeyMap(message[3]) : undefined;
 						copyFromNodeId = getIdOfRemoteNode(remoteNodeName, auditStore);
+						copySourceOriginId = copyFromNodeId;
 						const anchoredGeneration = message[4]?.anchoredGeneration;
 						anchoredCopyPass = undefined;
 						// only a grant after a clean scan of the tail (ROUTE_WHOLE) makes it a mark
@@ -10394,6 +10747,15 @@ export function replicateOverWS(
 						// Copy signalled complete. Stay in copy mode so batches still committing keep advancing the
 						// cursor; maybeFinishCopy exits copy mode and clears the cursor once those commits drain.
 						copyCompleteReceived = true;
+						if (copyTailTieBelowKey) {
+							copyTailTieBelowKey = Date.now() + COPY_TAIL_CLOCK_SKEW_MS;
+							// the log store itself, not the STORAGE_IS_ROCKSDB snapshot, which can misreport the engine in a worker
+							copyTailSourceBound =
+								(auditStore ?? getDatabaseStores().auditStore)?.reusableIterable === true && isValidFrameTxnLogKey(data)
+									? data
+									: undefined;
+							copyTailSourceOpen = copyTailSourceBound !== undefined;
+						}
 						if (currentCopyPass && currentCopyPass.passId === copyWatermark.currentPass)
 							currentCopyPass.completeReceived = true;
 						// No more copy frames will arrive, so stop watching for copy-progress stalls now rather
@@ -10401,7 +10763,7 @@ export function replicateOverWS(
 						copyProgressWatchdog?.stop();
 						copyCompleteAt = performance.now();
 						maybeFinishCopy();
-						if (inCopyMode) copyFinalizeWatchdog?.reset();
+						if (inCopyMode && !connectionSuperseded()) copyFinalizeWatchdog?.reset();
 						logger.debug?.(connectionId, 'bulk copy complete from', remoteNodeName);
 						break;
 					case CONFIRMATION_MARKER: {
@@ -10467,15 +10829,17 @@ export function replicateOverWS(
 						);
 
 						if (skippedBlobIds.has(streamKey)) {
-							// Every record referencing these bytes was skipped as an identity tie, so nothing will
-							// attach a consumer. Drop the chunk rather than let it open (or feed) a reader-less
-							// stream holding the whole blob until the timeout sweep. The final chunk retires the
-							// tombstone and any stream/lock the blob had taken before the record arrived.
-							skippedBlobIds.set(streamKey, Date.now());
-							if (finished) {
-								skippedBlobIds.delete(streamKey);
-								if (blobsInFlight.delete(streamKey)) unregisterBlobReceiveInFlight(fileId, auditStore?.rootStore);
-							}
+							// The record that announced these bytes was skipped as an identity tie. Drop the chunk rather
+							// than let it open (or feed) a reader-less stream holding the whole blob until the sweep.
+							dropDiscardedChunk(
+								streamKey,
+								fileId,
+								finished,
+								blobsInFlight,
+								skippedBlobIds,
+								(id) => registerBlobReceiveInFlight(id, auditStore?.rootStore),
+								(id) => unregisterBlobReceiveInFlight(id, auditStore?.rootStore)
+							);
 							break;
 						}
 						if (stream?.writableEnded && !stream.destroyed && !stream.connectedToBlob) {
@@ -10831,7 +11195,16 @@ export function replicateOverWS(
 								() => decoder.decoder.decode(entry.value),
 								auditStore?.rootStore,
 								(remoteBlob) => {
-									const localBlob = receiveBlobs(remoteBlob, key, undefined, undefined, decoder.name, undefined, true);
+									const localBlob = receiveBlobs(
+										remoteBlob,
+										key,
+										undefined,
+										undefined,
+										decoder.name,
+										undefined,
+										undefined,
+										true
+									);
 									(lateBlobs ??= []).push(localBlob);
 									const saving = sweepSaves?.get(localBlob);
 									if (saving) lateSaves.push(saving);
@@ -10919,6 +11292,7 @@ export function replicateOverWS(
 										undefined,
 										inPlaceTargets?.[repairIndex++],
 										tableDecoders[tableId]?.name,
+										undefined,
 										undefined,
 										repair !== undefined
 									);
@@ -12952,7 +13326,12 @@ export function replicateOverWS(
 												);
 												// The full copy is done — tell the follower to clear its resume cursor and fall back to
 												// normal audit-log replication from the persisted seqId (which is copyStartTime).
-												ws.send(encode([COPY_COMPLETE]));
+												// A tail re-delivery was committed before this, so it is keyed at or below this log's last
+												// committed key; the follower closes its tie window at the first own-log frame above it.
+												const copyTailBound = canResumePastAnchor
+													? lastCommittedLogKeyExact(auditStore, logName)
+													: undefined;
+												ws.send(encode(copyTailBound ? [COPY_COMPLETE, copyTailBound] : [COPY_COMPLETE]));
 												copying = false;
 												if (sendingProjection) return;
 												getSharedStatus()[SENDING_TIME_POSITION] = 0;
@@ -13512,6 +13891,7 @@ export function replicateOverWS(
 			// resume cursor must cover skipped keys too, or a copy whose records we all already hold would
 			// never advance it and every reconnect would restart the copy from the beginning.
 			let lastCopyFrameKey: { table: string; id: any } | undefined;
+			let frameQueuedCopyRows: any[] | undefined;
 			let lastYieldTime = performance.now();
 			// Latch the copy-frame status ONCE for this whole WS message body. The decode loop below awaits
 			// (waitForDrain / setImmediate) and ws does not serialize async message handlers, so a later
@@ -13536,6 +13916,7 @@ export function replicateOverWS(
 			);
 			const copyFrameFullCoverage = options.connection?.routeFullCoverage !== false;
 			const copyFrameSupportsCheckpoints = messageIsCopyFrame && copyApplyActive() && supportsCheckpointFloors();
+			let lastWrites: Map<string, number> | undefined;
 			do {
 				getSharedStatus();
 				const eventLength = decoder.readInt();
@@ -13736,8 +14117,26 @@ export function replicateOverWS(
 				}
 
 				let incompleteCopyTie = false;
-				const copyStored =
-					messageIsCopyFrame && auditRecord.extendedType & HAS_BLOBS
+				const boundsBySource = copyTailSourceBound !== undefined && localSourceNodeId === copySourceOriginId;
+				// each rule closes only on frames it bounds, so a source frame past the clock leaves relayed origins open
+				if (!messageIsCopyFrame) {
+					if (boundsBySource) {
+						if (copyTailSourceOpen && frameTxnLogKey > copyTailSourceBound) copyTailSourceOpen = false;
+					} else if (copyTailTieBelowKey !== 0 && frameTxnLogKey >= copyTailTieBelowKey) copyTailTieBelowKey = 0;
+				}
+				const inCopyTail =
+					!messageIsCopyFrame &&
+					auditRecord.type !== 'message' &&
+					(boundsBySource ? copyTailSourceOpen : frameTxnLogKey < copyTailTieBelowKey);
+				const queuedCopyRow =
+					inCopyTail && auditRecord.extendedType & HAS_BLOBS
+						? queuedCopyRows.get(tableDecoder.name)?.get(writeKeyId(id))
+						: undefined;
+				const queuedCopyTie =
+					queuedCopyRow?.version === auditRecord.version && queuedCopyRow.nodeId === localSourceNodeId;
+				const copyStored = queuedCopyTie
+					? COPY_FRAME_TIED
+					: (messageIsCopyFrame || inCopyTail) && auditRecord.extendedType & HAS_BLOBS
 						? await resolveCopyFrameStoredBlobs(
 								tableDecoder,
 								id,
@@ -13745,13 +14144,14 @@ export function replicateOverWS(
 								remoteShortIdToLocalId?.get(auditRecord.nodeId),
 								blobFileMissingOrIncompleteAsync,
 								repairDeclines,
-								copyCertification
+								messageIsCopyFrame && copyCertification
 									? async (value) => {
 											const complete = await storedBlobsAreComplete(value);
 											incompleteCopyTie = !complete;
 											return complete;
 										}
-									: undefined
+									: undefined,
+								messageIsCopyFrame ? undefined : blobSaveInFlight
 							)
 						: undefined;
 				if (connectionSuperseded()) return;
@@ -13761,25 +14161,12 @@ export function replicateOverWS(
 				// cannot fill. Skip a frame that ties with what we have, which copy mode would otherwise
 				// never detect: it is outside the leading-duplicate window (a copy has no resume cursor).
 				// Blob-carrying records only; re-applying an identical blob-less record is harmless.
-				if (copyStored?.tie) {
-					let skippedBlobs: Blob[] | undefined;
-					try {
-						skippedBlobs = collectAuditRecordBlobsFromBinary(auditRecord, tableDecoder, auditStore?.rootStore);
-					} catch (error) {
-						logger.trace?.(connectionId, 'copy identity-tie: could not enumerate skipped blobs', id, error);
-					}
-					if (
-						skippedBlobs &&
-						skippedBlobs.length > 0 &&
-						skippedBlobs.every((blob) => Object.hasOwn(blob, 'replicationTransferId'))
-					) {
-						for (const blob of skippedBlobs) discardIncomingBlobStream(blob);
-						noteReceiveLiveness();
-						if (tableDecoder?.name) lastCopyFrameKey = { table: tableDecoder.name, id };
-						logger.trace?.(connectionId, 'copy identity-tie skip', 'id', id, 'version', auditRecord.version);
-						decoder.position = start + eventLength;
-						continue;
-					}
+				if (messageIsCopyFrame && copyStored?.tie && discardTiedRecordBlobs(auditRecord, tableDecoder, id, true)) {
+					noteReceiveLiveness();
+					if (tableDecoder?.name) lastCopyFrameKey = { table: tableDecoder.name, id };
+					logger.trace?.(connectionId, 'copy identity-tie skip', 'id', id, 'version', auditRecord.version);
+					decoder.position = start + eventLength;
+					continue;
 				}
 				if (
 					fromThisNode &&
@@ -13804,10 +14191,10 @@ export function replicateOverWS(
 					(frameTxnLogKey < copyModeStartTime ||
 						(tableDecoder.table?.residency && fromThisNode) ||
 						(STORAGE_IS_ROCKSDB && auditRecord.type === 'invalidate'));
-				event = undefined; // reset before each decode attempt
 				let receivedBlobs: any[] | undefined;
+				let recordLocalBlobs: any[] | undefined;
 				// Dangling-blob repair pairing (#699): computed only for blob-carrying records in the windows
-				// where identity-tie duplicates occur — every copy frame and a resume's leading-duplicate tail —
+				// where identity-tie duplicates occur — every copy frame, a copy's tail and a resume's leading-duplicate tail —
 				// so live replication never pays the existing-entry read. A tie's re-delivered bytes stream
 				// INTO the stored record's damaged fileIds (repairBlobFile), so the tie-skipped record needs
 				// no rewrite and its dangling reference heals in place. MUST be computed BEFORE
@@ -13820,6 +14207,41 @@ export function replicateOverWS(
 					else if (frameOrigin !== localSourceNodeId && !frameMoreOrigins?.includes(localSourceNodeId))
 						(frameMoreOrigins ??= []).push(localSourceNodeId);
 				}
+				// A later write of this transaction replaced this entry's value: the row at this version does not hold its
+				// blobs, so it is neither applied, aliased nor used to repair the row. Its transfer is left for a record that
+				// shares it, and the orphan reclaim releases it otherwise.
+				const superseded =
+					!messageIsCopyFrame &&
+					(copyStored?.tie || copyStored?.repairTargets != null) &&
+					(lastWrites ??= lastWriteStarts(body, decoder)).get(
+						rowWriteKey(auditRecord.nodeId, auditRecord.tableId, id)
+					) > start;
+				const tiedStoredBlob =
+					!superseded && !messageIsCopyFrame && copyStored?.tie
+						? queuedCopyTie
+							? queuedCopyRow.blob
+							: copyStored.storedBlob
+						: undefined;
+				if (
+					superseded ||
+					(tiedStoredBlob &&
+						!failedCopySaves.has(getFileId(tiedStoredBlob)) &&
+						discardTiedRecordBlobs(auditRecord, tableDecoder, id, false, tiedStoredBlob))
+				) {
+					if (!inCopyMode && !recordedFrameTxnLogKey && !fromThisNode) {
+						recordedFrameTxnLogKey = true;
+						replicationSharedStatus[RECEIVED_VERSION_POSITION] = Math.max(
+							frameTxnLogKey,
+							replicationSharedStatus[RECEIVED_VERSION_POSITION]
+						);
+						if (STORAGE_IS_ROCKSDB) maxBatchTxnLogKey = frameTxnLogKey;
+					}
+					noteReceiveLiveness();
+					logger.trace?.(connectionId, 'copy tail identity-tie skip', 'id', id, 'version', auditRecord.version);
+					decoder.position = start + eventLength;
+					continue;
+				}
+				event = undefined; // reset before each decode attempt
 				if (auditRecord.type === 'lockBarrier') {
 					// Captured now, reported from this frame's onCommit: a barrier is proof only once committed.
 					let barrier;
@@ -13903,7 +14325,15 @@ export function replicateOverWS(
 							const repairTarget = repairTargets?.[repairIndex++];
 							let localBlob;
 							try {
-								localBlob = receiveBlobs(blob, id, copyFrameIndex, repairTarget, tableDecoder.name, localSourceNodeId);
+								localBlob = receiveBlobs(
+									blob,
+									id,
+									copyFrameIndex,
+									repairTarget,
+									tableDecoder.name,
+									localSourceNodeId,
+									messageIsCopyFrame ? undefined : frameTxnLogKey
+								);
 							} catch (blobSetupFault) {
 								// A sync throw here is a local blob-store fault, not an undecodable value; tag it so
 								// the catch below holds instead of skip-and-advancing (harper-pro#715).
@@ -13912,7 +14342,11 @@ export function replicateOverWS(
 							// An in-place-repaired blob is a file a committed record already references (possibly a
 							// coalesced reuse from an earlier record in this message) — never let the decode-failure
 							// cleanup below unlink it.
-							if (!inPlaceRepairedBlobs.has(localBlob)) (receivedBlobs ??= []).push(localBlob);
+							if (lastBorrowHold) {
+								(frameBorrowHolds ??= []).push(lastBorrowHold);
+								lastBorrowHold = undefined;
+							} else if (!inPlaceRepairedBlobs.has(localBlob)) (receivedBlobs ??= []).push(localBlob);
+							if (messageIsCopyFrame) (recordLocalBlobs ??= []).push(localBlob);
 							return localBlob;
 						}
 					);
@@ -14097,6 +14531,18 @@ export function replicateOverWS(
 					// Only writes before the replay boundary are audit-less snapshots. Strict `<` keeps the
 					// boundary transaction audited.
 					event.isCopyApply = isCopyApply;
+					if (messageIsCopyFrame && auditRecord.extendedType & HAS_BLOBS && event.table) {
+						let rows = queuedCopyRows.get(event.table);
+						if (!rows) queuedCopyRows.set(event.table, (rows = new Map()));
+						const queued = {
+							version: auditRecord.version,
+							nodeId: localSourceNodeId,
+							blob: recordLocalBlobs?.length === 1 ? recordLocalBlobs[0] : undefined,
+						};
+						const rowKey = writeKeyId(id);
+						rows.set(rowKey, queued);
+						(frameQueuedCopyRows ??= []).push(event.table, rowKey, queued);
+					}
 					// every copy frame, and a relayed entry of one (COPIED_RECORD), carries a copied body: never certified
 					event.copyFrame = messageIsCopyFrame || Boolean(auditRecord.extendedType & COPIED_RECORD);
 					// Record which tables actually received an audit-less snapshot row so only those get a
@@ -14194,6 +14640,7 @@ export function replicateOverWS(
 			// Capture the end_txn in a const so onCommit can clamp its `localTime` before the apply loop reads
 			// it: core Table.ts awaits onCommit and only THEN reads `event.localTime` to persist the resume
 			// cursor (same object — onCommit being callable proves the event isn't cloned across send()).
+			let endTxnBorrowHolds: (() => void)[] | undefined;
 			const endTxnEvent: any = {
 				type: 'end_txn',
 				localTime:
@@ -14205,6 +14652,8 @@ export function replicateOverWS(
 				// core skips this frame's onCommit when the transaction fails, so release what onCommit would have;
 				// a failed sequence-row write comes after onCommit already did
 				onFailure(error: unknown, position: number, afterCommit?: boolean) {
+					if (frameQueuedCopyRows) releaseQueuedCopyRows(frameQueuedCopyRows);
+					releaseBorrowHolds(endTxnBorrowHolds);
 					if (!afterCommit) {
 						outstandingCommits--;
 						if (commitBacklogPaused) {
@@ -14218,6 +14667,8 @@ export function replicateOverWS(
 					// Test-only: hold this copy commit (and so the commit-backlog pause) open — see the hook.
 					const testCommitDelay = isCopyFrame && maybeDelayCopyCommitForTest(databaseName);
 					if (testCommitDelay) await testCommitDelay;
+					if (frameQueuedCopyRows) releaseQueuedCopyRows(frameQueuedCopyRows);
+					releaseBorrowHolds(endTxnBorrowHolds);
 					if (event) {
 						const latency = Date.now() - event.timestamp;
 						if (databaseName !== 'system') {
@@ -14334,7 +14785,25 @@ export function replicateOverWS(
 			};
 			pendingRouteState.attachTo(endTxnEvent);
 			if (frameSettle) endTxnEvent.onSettled = frameSettle;
-			tableSubscriptionToReplicator.send(endTxnEvent);
+			endTxnBorrowHolds = frameBorrowHolds;
+			frameBorrowHolds = undefined;
+			// a held stream runs neither onCommit nor onFailure. A queue closed with this event still buffered releases
+			// nothing, so the holds' shared count stays raised: core may be committing an earlier transaction of this frame.
+			if (frameQueuedCopyRows || endTxnBorrowHolds) {
+				const release = () => {
+					if (frameQueuedCopyRows) releaseQueuedCopyRows(frameQueuedCopyRows);
+					releaseBorrowHolds(endTxnBorrowHolds);
+				};
+				const settle = frameSettle;
+				endTxnEvent.onSettled = settle ? () => (settle(), release()) : release;
+			}
+			sendFrameEndTxn(
+				tableSubscriptionToReplicator,
+				endTxnEvent,
+				endTxnBorrowHolds,
+				frameQueuedCopyRows,
+				releaseQueuedCopyRows
+			);
 			frameSettle = undefined;
 			frameOpen = false;
 			if (drainEndTxnDeferred) {
@@ -14373,6 +14842,7 @@ export function replicateOverWS(
 				reportFailure: reportCloneCopyFailure,
 			});
 		} finally {
+			releaseBorrowHolds(frameBorrowHolds);
 			if (frameOpen) {
 				frameOpen = false;
 				tableSubscriptionToReplicator.send({ type: 'abort_txn', txnStream, onSettled: frameSettle });
@@ -14989,6 +15459,59 @@ export function replicateOverWS(
 		const budget = options.connection?.blobGapBudget;
 		if (budget && budget.size > 0) budget.resolve(blobGapDeliveryKey(blobId, id, tableName), blobGapGeneration);
 	}
+	// The key the next subscription request resumes the copy source's own log from (replication/DESIGN.md note 8).
+	function ownLogResumeStart(originId: number): number | undefined {
+		const routeId = routeRowId();
+		const row = routeId !== undefined ? readDbisCursorSync(getDatabaseStores().dbisDB, 'seq', routeId) : undefined;
+		const keyStart = row?.seqId ?? lastDurableSequenceId;
+		if (!(keyStart > 1) || !certifiesOriginFloors()) return keyStart;
+		const state = row?.nodes?.find?.((node: any) => node?.id === originId);
+		const revoking = pendingRouteState.hasPendingRevocation(originId);
+		if (!revoking && isValidFloor(state?.closedFloor)) return cursorBelowFloor(state.closedFloor);
+		if (
+			!restrictedOrigins &&
+			copyTailSourceBound !== undefined &&
+			ownLogResumeAnchor(revoking ? { ...state, closedFloor: undefined } : state) !== undefined
+		)
+			return undefined;
+		return keyStart;
+	}
+	async function reportUnreplayableBlobSave(
+		blobId,
+		id,
+		originId: number | undefined,
+		tableName: string,
+		logKey: number
+	) {
+		// the log store itself, not the STORAGE_IS_ROCKSDB snapshot, which can misreport the engine in a worker
+		if (
+			(auditStore ?? getDatabaseStores().auditStore)?.reusableIterable !== true ||
+			copySourceOriginId === undefined ||
+			originId !== copySourceOriginId ||
+			inCopyMode ||
+			wsClosed ||
+			logKey === undefined
+		)
+			return;
+		if (!blobSaveBelowResume(() => ownLogResumeStart(originId), logKey, logger)) return;
+		markersWithheldRoutes.add(`${remoteNodeName}/${databaseName}`);
+		if (
+			!(await recordReplicationHole(
+				originId,
+				tableName ?? ANY_TABLE,
+				'blob save failed below the resume cursor',
+				logKey,
+				false
+			))
+		)
+			logger.error?.(
+				`Blob ${blobId} for record ${id} failed below the resume cursor from ${remoteNodeName} and its hole could not be recorded; the record stays dangling`
+			);
+		else
+			logger.error?.(
+				`Blob ${blobId} for record ${id} failed below the resume cursor from ${remoteNodeName}; no reconnect re-sends it, so it is recorded as a replication hole until the node is recloned`
+			);
+	}
 	function holdForSweepRepair(stream: any, copyFrameIndex: number | undefined) {
 		copyWatermark.trackBlob(copyFrameIndex);
 		const held = stream.sweepSettled.then(() => {
@@ -15042,6 +15565,7 @@ export function replicateOverWS(
 		repairTarget?: any,
 		tableName?: string,
 		originId?: number,
+		logKey?: number,
 		sweepDelivery?: boolean
 	) {
 		// write the blob to the blob store
@@ -15053,24 +15577,95 @@ export function replicateOverWS(
 			if (liveBlob && liveSave) (sweepSaves ??= new WeakMap()).set(liveBlob, liveSave);
 			return liveBlob;
 		}
-		// A record that IS being applied always outranks a tombstone for the same transfer. A matching
-		// file id alone is insufficient: adjacent copy records can share an id while requiring distinct
-		// transfers, and clearing either one's tombstone would route the other record's chunks incorrectly.
-		skippedBlobIds.delete(streamKey);
-		let stream = blobsInFlight.get(streamKey);
-		logger.debug?.('Received transaction with blob', blobId, 'has stream', !!stream, 'ended', !!stream?.writableEnded);
+		const tiedAlias = repairTarget || tiedLogBlobAliases.size === 0 ? undefined : tiedLogBlobAliases.get(streamKey);
+		let aliasCopySource: any;
+		let aliasSource: Readable | undefined;
+		if (tiedAlias) {
+			let usable = false;
+			let borrowHold: (() => void) | undefined;
+			// The sent bytes are discarded only once the stored file is held (a borrow, until its frame commits or
+			// fails) or open (a copy), so a fault falls back to them.
+			try {
+				const claim = claimCopyTailAlias(
+					tiedAlias,
+					tableName,
+					id,
+					logKey,
+					holdBlobFile,
+					aliasFilePresent,
+					remoteBlob.type
+				);
+				if (claim?.borrow) borrowHold = claim.release;
+				else if (claim) {
+					// stream() takes its own hold as it is built, so the claim's is released only after it
+					try {
+						aliasSource = Readable.fromWeb(tiedAlias.blob.stream());
+					} finally {
+						claim.release();
+					}
+				}
+				usable = claim !== undefined;
+			} catch (error) {
+				usable = false;
+				logger.debug?.(connectionId, 'copy tail alias unusable, taking the sent bytes', 'id', id, error);
+			}
+			if (usable) {
+				try {
+					discardIncomingBlobStream(remoteBlob, true);
+				} catch (error) {
+					// a sync throw here holds and reconnects (BlobSetupError), so the claim must not outlive it
+					borrowHold?.();
+					aliasSource?.destroy();
+					throw error;
+				}
+				if (borrowHold) {
+					lastBorrowHold = borrowHold;
+					return tiedAlias.blob;
+				}
+				aliasCopySource = tiedAlias.blob;
+				logger.trace?.(connectionId, 'copy tail alias copied', 'id', id, 'from file', getFileId(aliasCopySource));
+			} else tiedLogBlobAliases.delete(streamKey);
+		}
+		let stream: any;
 		let reclaimedBeforeRecord = false;
-		if (stream) {
-			orphanedBlobs.forget(streamKey);
-			if (stream.writableEnded) blobsInFlight.delete(streamKey);
+		if (aliasCopySource) {
+			try {
+				stream = createBlobReceiveStream(blobTimeout);
+				stream.fileId = blobId;
+				registerBlobReceiveInFlight(blobId, auditStore?.rootStore);
+			} catch (error) {
+				aliasSource.destroy();
+				throw error;
+			}
+			pipeline(aliasSource, stream, (error) => {
+				if (error) logger.debug?.(connectionId, 'copy tail alias copy ended early', 'id', id, error);
+			});
 		} else {
-			// No chunk of a released transfer comes again, so its late record's stream stays out of
-			// blobsInFlight; the tombstone stays to fail any other record of that transfer the same way.
-			reclaimedBeforeRecord = orphanedBlobs.wasReclaimed(streamKey);
-			stream = createBlobReceiveStream(blobTimeout);
-			stream.fileId = blobId;
-			if (!reclaimedBeforeRecord) blobsInFlight.set(streamKey, stream);
-			registerBlobReceiveInFlight(blobId, auditStore?.rootStore);
+			// A record that IS being applied always outranks a tombstone for the same transfer. A matching
+			// file id alone is insufficient: adjacent copy records can share an id while requiring distinct
+			// transfers, and clearing either one's tombstone would route the other record's chunks incorrectly.
+			skippedBlobIds.delete(streamKey);
+			stream = blobsInFlight.get(streamKey);
+			logger.debug?.(
+				'Received transaction with blob',
+				blobId,
+				'has stream',
+				!!stream,
+				'ended',
+				!!stream?.writableEnded
+			);
+			if (stream) {
+				orphanedBlobs.forget(streamKey);
+				if (stream.writableEnded) blobsInFlight.delete(streamKey);
+			} else {
+				// No chunk of a released transfer comes again, so its late record's stream stays out of
+				// blobsInFlight; the tombstone stays to fail any other record of that transfer the same way.
+				reclaimedBeforeRecord = orphanedBlobs.wasReclaimed(streamKey);
+				stream = createBlobReceiveStream(blobTimeout);
+				stream.fileId = blobId;
+				if (!reclaimedBeforeRecord) blobsInFlight.set(streamKey, stream);
+				registerBlobReceiveInFlight(blobId, auditStore?.rootStore);
+			}
 		}
 		stream.connectedToBlob = true;
 		stream.lastChunk = Date.now();
@@ -15161,10 +15756,18 @@ export function replicateOverWS(
 						: createBlob(stream, remoteBlob));
 				// start the save immediately. TODO: If we could add support for blobs to directly pass on a stream to the consumer
 				// we would skip this
-				finished = decodeFromDatabase(
-					() => saveBlob(localBlob).saving,
-					tableSubscriptionToReplicator.auditStore?.rootStore
-				);
+				try {
+					finished = decodeFromDatabase(
+						() => saveBlob(localBlob).saving,
+						tableSubscriptionToReplicator.auditStore?.rootStore
+					);
+				} catch (error) {
+					if (!aliasCopySource) throw error;
+					// the sender's bytes were discarded, so a copy that cannot start must still hold the cursor and
+					// release its claim through the failed-save path
+					stream.destroy(error);
+					finished = Promise.reject(error);
+				}
 			}
 		} catch (error) {
 			// Outside blobsInFlight, no sweep or close would release the marker a failed setup leaves.
@@ -15199,6 +15802,18 @@ export function replicateOverWS(
 			// A copy-frame blob gates the copy cursor by walk position; a gapped settle clamps the
 			// watermark from this frame onward while earlier frames keep banking (#699).
 			copyWatermark.trackBlob(copyFrameIndex);
+			// A failed sweep save holds no cursor, so a tail re-delivery must not tie on one.
+			const savingFileId =
+				!sweepDelivery &&
+				(copyTailTieBelowKey !== 0 || copyTailSourceOpen) &&
+				copyTailWindowOpen(copyFrameIndex !== undefined, originId)
+					? getFileId(localBlob)
+					: undefined;
+			let savingCounted = false;
+			if (savingFileId) {
+				blobSavesInFlight.set(savingFileId, (blobSavesInFlight.get(savingFileId) ?? 0) + 1);
+				savingCounted = true;
+			}
 			let copyBlobGapped = false;
 			let saveFailed = false;
 			// We log the rejection via .catch() and also need the resulting promise — not the
@@ -15224,6 +15839,18 @@ export function replicateOverWS(
 						}
 						return;
 					}
+					// no longer saving from here: the awaits below must not let a re-delivery tie on it again
+					if (savingCounted) {
+						savingCounted = false;
+						releaseBlobSaveInFlight(savingFileId);
+					}
+					if (savingFileId) failedCopySaves.add(savingFileId);
+					const resendDiscarded = retireFailedCopyTieTargets(
+						getFileId(localBlob),
+						tiedLogBlobAliases,
+						queuedCopyRows,
+						getFileId
+					);
 					if (isReplicationConnectionClosedError(err)) {
 						// The connection closed mid-blob (e.g. a peer worker restart in the deploy_component
 						// lifecycle). Clamp like any transient gap so the reconnect re-requests it, but skip the
@@ -15322,7 +15949,12 @@ export function replicateOverWS(
 						// reconnect if none happens on its own (#683).
 						hasBlobGap = true;
 						copyBlobGapped = true;
+						if (resendDiscarded) discardedResendNeeded = true;
 						blobGapReconnectTimer?.arm();
+						await reportUnreplayableBlobSave(blobId, id, originId, tableName, logKey).catch((reportError) => {
+							markersWithheldRoutes.add(`${remoteNodeName}/${databaseName}`);
+							logger.error?.(`Could not report the failed blob ${blobId} for record ${id}`, reportError);
+						});
 					}
 					// Either failure is an observable divergence: surface the metric (cluster_status) and, on a
 					// sustained link, one escalation line — see harper-pro#386.
@@ -15364,6 +15996,7 @@ export function replicateOverWS(
 					}
 					logger.debug?.(`Finished receiving blob stream ${blobId}`);
 					unregisterBlobReceiveInFlight(blobId, auditStore?.rootStore);
+					if (savingCounted) releaseBlobSaveInFlight(savingFileId);
 					if (!saveFailed) {
 						try {
 							settleBlobGapBudget(blobId, id, tableName);
@@ -16549,6 +17182,9 @@ export function replicateOverWS(
 			}
 			for (const [streamKey, skippedAt] of skippedBlobIds) {
 				if (skippedAt + blobTimeout <= now) skippedBlobIds.delete(streamKey);
+			}
+			for (const [streamKey, { at }] of tiedLogBlobAliases) {
+				if (at + blobTimeout <= now) tiedLogBlobAliases.delete(streamKey);
 			}
 			orphanedBlobs.expireReclaimed(now - blobTimeout);
 			// Sweep more often than the idle threshold: with the interval coupled to blobTimeout (900s

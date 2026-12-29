@@ -3,3 +3,9 @@ type LargeLocation @table @export {
 	name: String @indexed
 	image: Blob
 }
+
+type CompositeLocation @table @export {
+	id: Any @primaryKey
+	name: String
+	image: Blob
+}
