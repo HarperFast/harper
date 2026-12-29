@@ -506,10 +506,10 @@ export class ResourceBridge extends BridgeMethods {
 	 * Called by some SQL functions
 	 * @param searchObject
 	 */
-	async getDataByHash(searchObject) {
+	async getDataByHash(searchObject, includeExpired = false) {
 		const map = new Map();
 		searchObject._returnKeyValue = true;
-		for await (const { key, value } of getRecords(searchObject, true) as any) {
+		for await (const { key, value } of getRecords(searchObject, true, includeExpired) as any) {
 			map.set(key, value);
 		}
 		return map;
@@ -834,7 +834,7 @@ function getSelect({ get_attributes, hdb_user }: any, table: any) {
 /**
  * Iterator for asynchronous getting ids from an array
  */
-function getRecords(searchObject, returnKeyValue?) {
+function getRecords(searchObject, returnKeyValue?, includeExpired = false) {
 	const table = getTable(searchObject);
 	const select = getSelect(searchObject, table);
 	if (!table) {
@@ -869,7 +869,7 @@ function getRecords(searchObject, returnKeyValue?) {
 						const id = ids[i++];
 						let record;
 						try {
-							record = await table.get({ id, lazy, select } as any, context);
+							record = await table.get({ id, lazy, select, includeExpired } as any, context);
 							if (closed) return { done: true };
 							record = record && collapseData(record);
 						} catch (error) {
