@@ -1113,10 +1113,10 @@ describe('Table event stream resume (harper#515)', function () {
 			// a copy applied by a build that kept no fence: its bound is below the position, its start unknown
 			await writeCopyBounds(root, 93, { raise: new Map([[0, key - 1000]]) });
 			assert.strictEqual((await connect(positions, url, id)).status, 410);
-			const fence = Math.max(Date.now(), key);
+			const fence = Date.now();
 			assert.strictEqual(await fenceUnfencedCopies(root, fence), 1);
 			assert.strictEqual(await fenceUnfencedCopies(root, fence + 1), 0, 'a fenced copy is not fenced again');
-			assert.strictEqual((await connect(positions, url, id)).status, 410, 'issued before the fence');
+			assert.strictEqual((await connect(positions, url, id)).status, 410, `old event ${id}, copy fence ${fence}`);
 			let nativeNow;
 			await waitFor(
 				() => {
