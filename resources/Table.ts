@@ -947,7 +947,7 @@ const RELOAD_REFUSAL =
 export const RESENDS_RELOAD_IN_BAND = Symbol('resendsReloadInBand');
 /** Set on a subscribe request by an in-process consumer that cannot resubscribe, so no queued event limit applies. */
 export const UNLIMITED_QUEUE = Symbol('unlimitedQueue');
-export const CHECK_BRANCH_SEED_BASE = Symbol('checkBranchSeedBase');
+export const COMMIT_BRANCH_SEED = Symbol('commitBranchSeed');
 const RESEND_FAILURE = 'The current records could not be sent again after a bulk reload; resubscribe to resynchronize';
 const PORTABLE_HISTORY_REFUSAL =
 	'This node holds no complete history of the table after this resume position; resubscribe to resynchronize';
@@ -7371,8 +7371,6 @@ export function makeTable(options): TableResourceClass {
 					const priorStaged = priorStagedOp?.stagedEntry;
 					let existingRecord =
 						priorStagedOp?.completeResidencyRecord ?? (priorStaged ? priorStaged.value : existingEntry?.value);
-					// An edit stamped before a seed's node lock can commit after the ownership read.
-					if (isBranch) context?.[CHECK_BRANCH_SEED_BASE]?.(primaryStore, id, existingRecord);
 					// A batch re-logged after a refusal can commit under a new version (a fresh key) and onto a
 					// base the retry reloaded, neither of which validate stamped against.
 					if (
@@ -8612,6 +8610,9 @@ export function makeTable(options): TableResourceClass {
 						}
 					}
 					function writeCommit(storeRecord: boolean) {
+						// Recheck ownership against the commit base and confirm the seed in the same native transaction.
+						if (isBranch && storeRecord && recordToStore !== undefined)
+							context?.[COMMIT_BRANCH_SEED]?.(primaryStore, id, existingEntry?.value, transaction);
 						const replicaDeadline = storeRecord && keepWriterReplica ? replicaDeadlineFor(expiresAt) : undefined;
 						// we need to write the commit. if storeRecord then we need to store the record, otherwise we just need to store the audit record
 						updateRecord(

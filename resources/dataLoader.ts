@@ -344,7 +344,7 @@ export async function loadDataFile(
 
 			for (const newRecord of batch) {
 				const recordId = newRecord?.[primaryKey];
-				const load = async (saveHash: SaveHash) => {
+				const load = async (stageHash?: SaveHash) => {
 					// Get existing record with the same ID if it exists
 					let existingRecord: Record<string, any> | null = null;
 
@@ -359,9 +359,10 @@ export async function loadDataFile(
 						// (hashed before the put, which stamps @createdTime/@updatedTime fields into the record it is given)
 						const newRecordHash = computeRecordHash(newRecord);
 						newRecords++;
+						if (hashKey) stageHash?.(hashKey, newRecordHash);
 						const result = await tableRef.put(newRecord as any);
 						// A record without a primary key value can't be looked up again, so there is nothing to track
-						if (hashKey) await saveHash(hashKey, newRecordHash);
+						if (hashKey && !stageHash) await storeHash(trackingTable, hashKey, newRecordHash);
 						return result;
 					}
 
@@ -376,7 +377,7 @@ export async function loadDataFile(
 					const existingRecordHash = computeRecordHash(existingRecordSubset);
 
 					const storedHash = privateHashes
-						? (await privateHashes.get(hashKey, existingRecord, recordId))?.hash
+						? privateHashes.get(hashKey, existingRecord, recordId)?.hash
 						: (await trackingTable.get(hashKey))?.hash;
 					let loadedByDataLoader: boolean;
 					if (storedHash !== undefined) {
@@ -400,22 +401,25 @@ export async function loadDataFile(
 						// Use patch to update only the fields from the data file,
 						// preserving any additional fields the user may have added
 						updatedRecords++;
+						stageHash?.(hashKey, newRecordHash, { row: existingRecord, hash: existingRecordHash });
 						await tableRef.patch(recordId, newRecord);
-						await saveHash(hashKey, newRecordHash, { row: existingRecord, hash: existingRecordHash });
+						if (!stageHash) await storeHash(trackingTable, hashKey, newRecordHash);
 						// Return a result indicating update (patch doesn't return a value)
 						return { updated: 1 };
 					} else {
 						// Hash matches - content hasn't changed, skip update
 						skippedRecords++;
-						if (storedHash === undefined)
-							await saveHash(hashKey, newRecordHash, { row: existingRecord, hash: existingRecordHash });
+						if (storedHash === undefined) {
+							if (stageHash) stageHash(hashKey, newRecordHash, { row: existingRecord, hash: existingRecordHash });
+							else await storeHash(trackingTable, hashKey, newRecordHash);
+						}
 						return Promise.resolve({ inserted: 0, updated: 0 });
 					}
 				};
 				batchPromises.push(async () => {
 					try {
 						if (branch && recordId !== undefined) return await seedBranchRecord(root, tableRef, recordId, load);
-						return await load((key, hash) => storeHash(trackingTable, key, hash));
+						return await load();
 					} catch (error) {
 						if (error instanceof BranchHashWriteError) {
 							hashError = error;
@@ -436,7 +440,14 @@ export async function loadDataFile(
 				});
 			}
 
-			await withSeedLock(tableRef.primaryStore?.rootStore, () => Promise.all(batchPromises.map((fn) => fn())));
+			try {
+				await withSeedLock(tableRef.primaryStore?.rootStore, () => Promise.all(batchPromises.map((fn) => fn())));
+			} catch (error) {
+				throw new BranchHashWriteError(
+					'Could not complete the seed batch. Other records in this file may have committed.',
+					error.statusCode
+				);
+			}
 			if (hashError) throw hashError;
 		}
 

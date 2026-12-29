@@ -1,11 +1,12 @@
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { setImmediate } from 'node:timers/promises';
-import { RocksDatabase } from '@harperfast/rocksdb-js';
+import { toBufferKey } from 'ordered-binary';
+import { RocksDatabase, type Transaction as RocksTransaction } from '@harperfast/rocksdb-js';
 import { databases, getDatabaseCatalog, requiredStoreNames, resetDatabases, type Table } from './databases.ts';
 import { DEFAULT_DATABASE_NAME } from '../utility/hdbTerms.ts';
 import { entryMap } from './RecordEncoder.ts';
-import { CHECK_BRANCH_SEED_BASE } from './Table.ts';
+import { COMMIT_BRANCH_SEED } from './Table.ts';
 import { transaction } from './transaction.ts';
 import { ClientError, ServerError } from '../utility/errors/hdbError.ts';
 import type { DatabaseTransaction } from './DatabaseTransaction.ts';
@@ -19,16 +20,7 @@ export async function withSeedLock<T>(root: unknown, run: () => Promise<T>): Pro
 	while (true) {
 		const released = Promise.withResolvers<void>();
 		if (root.tryLock(SEED_LOCK, released.resolve)) break;
-		// A terminated worker may never run its finally. Bound a single stalled holder, not the queue.
-		const timer = setTimeout(
-			() => released.reject(new ServerError('Stalled data loader batch or checkpoint', 503)),
-			10 * 60 * 1000
-		);
-		try {
-			await released.promise;
-		} finally {
-			clearTimeout(timer);
-		}
+		await released.promise;
 	}
 	try {
 		return await run();
@@ -45,7 +37,8 @@ function branchHashKey(id: string): string {
 }
 
 function catalogNames(database: string) {
-	return databases[database] ? new Set(requiredStoreNames(getDatabaseCatalog(database)).keys()) : new Set<string>();
+	if (!databases[database] && !resetDatabases()[database]) return new Set<string>();
+	return new Set(requiredStoreNames(getDatabaseCatalog(database)).keys());
 }
 
 export function captureSeedHashes() {
@@ -92,13 +85,13 @@ interface SeedIntent {
 
 export class BranchHashWriteError extends ServerError {}
 
-function writeHash(root: RocksDatabase, key: string, value: string | SeedIntent) {
+function writeHash(root: RocksDatabase, key: string, value: string | SeedIntent, transaction?: RocksTransaction) {
 	try {
-		root.putSync(key, value);
+		root.putSync(key, value, { transaction });
 	} catch (error) {
 		const code = typeof error?.code === 'string' && /^[A-Z_0-9]+$/.test(error.code) ? ' (' + error.code + ')' : '';
 		throw new BranchHashWriteError(
-			'Could not persist the branch seed hash' + code + '. Other records in this batch may have committed.'
+			'Could not persist the branch seed hash' + code + '. Other records in this file may have committed.'
 		);
 	}
 }
@@ -107,38 +100,30 @@ export function branchHashTable(root: RocksDatabase, target: Table) {
 	const defaults = new Set<string>(root.getSync(DEFAULT_TABLES));
 	return {
 		hasDefaultTable: (name: string) => defaults.has(name),
-		async get(id: string, row?: Record<string, any>, recordId?: any) {
+		get(id: string, row?: Record<string, any>, recordId?: any) {
 			const saved = root.getSync(branchHashKey(id));
 			if (typeof saved === 'string') return { hash: saved };
 			if (!saved) return;
-			const version = entryMap.get(row)?.version;
-			if (!version) return { hash: null };
-			if (version === saved.previousVersion) return { hash: saved.previousHash };
-			if (version >= saved.version) {
-				if (saved.committed) return { hash: saved.hash };
-				// A commit can be followed by an unrelated edit before the confirmation is durable.
+			const entry = entryMap.get(row);
+			if (!entry) return { hash: null };
+			if (entry.version === saved.previousVersion) return { hash: saved.previousHash };
+			if (saved.committed) return { hash: saved.hash };
 
-				if (
-					version === saved.version ||
-					(await target.getHistoryOfRecord(recordId)).some(
-						(entry) => entry.version === saved.version && (entry.type === 'put' || entry.type === 'patch')
-					)
-				) {
-					writeHash(root, branchHashKey(id), { ...saved, committed: true });
-					return { hash: saved.hash };
-				}
+			// Replay can restore the row without its confirmation. Only follow a committed reference:
+			// a log scan can also find an aborted attempt from before abort markers were enabled.
+			const head =
+				entry.version > saved.version &&
+				target.auditStore?.getSync(entry.version, target.tableId, recordId, entry.nodeId, true);
+			if (entry.version === saved.version || head?.previousVersion === saved.version) {
+				writeHash(root, branchHashKey(id), { ...saved, committed: true });
+				return { hash: saved.hash };
 			}
-			// A failed attempt must never grant permission to overwrite a later, unrelated insert.
-			return { hash: null };
+			return { hash: saved.previousHash ?? null };
 		},
 	};
 }
 
-export type SaveHash = (
-	key: string,
-	hash: string,
-	previous?: { row: Record<string, any>; hash: string }
-) => void | Promise<void>;
+export type SaveHash = (key: string, hash: string, previous?: { row: Record<string, any>; hash: string }) => void;
 
 export async function seedBranchRecord(
 	root: RocksDatabase,
@@ -150,22 +135,19 @@ export async function seedBranchRecord(
 	let original: Record<string, any> | undefined;
 	const context = {
 		transaction: undefined,
-		[CHECK_BRANCH_SEED_BASE](store, key, current) {
-			if (
-				pending &&
-				store === target.primaryStore &&
-				isDeepStrictEqual(key, id) &&
-				!isDeepStrictEqual(current ?? null, original ?? null)
-			)
+		[COMMIT_BRANCH_SEED](store, key, current, txn) {
+			if (!pending || store !== target.primaryStore || !toBufferKey(key).equals(toBufferKey(id))) return;
+			if (!isDeepStrictEqual(current ?? null, original ?? null))
 				throw new ClientError('The branch row changed while checking seed ownership', 409);
+			writeHash(root, pending.key, { ...pending.intent, committed: true }, txn);
 		},
 	};
-	const result = await transaction(context, async (txn) => {
+	return transaction(context, async (txn) => {
 		try {
-			await target.lock(id, { scope: 'node' });
+			await target.lock(Array.isArray(id) ? { id } : id, { scope: 'node' });
 		} catch (error) {
 			throw new BranchHashWriteError(
-				'Could not lock the branch seed row. Other records in this batch may have committed.',
+				'Could not lock the branch seed row. Other records in this file may have committed.',
 				error.statusCode
 			);
 		}
@@ -175,15 +157,12 @@ export async function seedBranchRecord(
 				return;
 			}
 			const version = (txn as DatabaseTransaction).timestamp;
-			if (!version) throw new BranchHashWriteError('The branch seed has no reserved version');
+			if (!version)
+				throw new BranchHashWriteError('Missing seed version. Other records in this file may have committed.');
 			original = previous?.row;
 			const intent = { version, hash, previousVersion: entryMap.get(original)?.version, previousHash: previous?.hash };
 			pending = { key: branchHashKey(key), intent };
 			writeHash(root, pending.key, intent);
 		});
 	});
-	// After a successful write, a user adding unrelated fields may advance the row version.
-	if (pending && target.primaryStore.getEntry(id)?.version === pending.intent.version)
-		writeHash(root, pending.key, { ...pending.intent, committed: true });
-	return result;
 }
