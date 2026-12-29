@@ -127,6 +127,11 @@ directive @table(
 	"""
 	replicate: Boolean
 	"""
+	Reject properties beyond those declared in the type, the same as the @sealed directive.
+	Set to false to unseal an existing table; omitting it keeps the table's current setting.
+	"""
+	sealed: Boolean
+	"""
 	Encode this table's records as typed random-access structures, optimizing for fast field
 	access and smaller records. Best for tables with stable, homogeneous field types; leave off
 	for wide or variably-typed schemas. Pins this table's encoding, overriding the global
