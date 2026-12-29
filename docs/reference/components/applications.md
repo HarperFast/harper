@@ -416,6 +416,8 @@ shop-preview:
 
 The value is a list of database names, or `true` for every database except `system` that exists when the application loads. A database created later is not branched.
 
+<VersionBadge type="changed" version="v5.5.0" /> Non-isolated applications share one export registry in the shared workers regardless of `urlPath` or `host`. When two exports register the same table path from different stores — across two non-isolated applications (the base database and a fork, or two forks), or within one non-isolated application whose schema `@export` uses the fork while a JS resource extends the bare `tables` or `databases` global (base) — Harper logs the collision and answers `500` (`Conflicting paths for <path>`) on that path across all mounts and protocols instead of silently routing traffic to one store. Pair `branchedDatabases` with `isolated: true` (or export distinct paths) when running a branched copy alongside another application, and import `tables` or `databases` from `harper` in JS resources.
+
 :::warning Known issue in v5.3.0 and v5.3.1
 `branchedDatabases` takes effect only on an entry without `package`. That is an application in the components root, such as one deployed with a payload. On an entry that has `package` (which every `package` and `by_ref` deploy writes), it is ignored. The application then runs on the base databases, and no error is reported ([harper#3071](https://github.com/HarperFast/harper/issues/3071)).
 
@@ -440,7 +442,7 @@ Until that is fixed, use these manual steps for a new application:
 
 Import `databases` from `harper`, and each branched name on it resolves to the fork. `tables` from `harper` is a shortcut for the default database, `data`, so it reaches a fork only when `data` itself is branched; for any other branched database, go through `databases`.
 
-<VersionBadge type="changed" version="v5.4.0" /> The bare `databases` and `tables` globals reach the fork too in an isolated application, whose worker is its own, and under the `vm` and `compartment` [module loaders](./module-loading.md#module-loader-modes), which give each application its own globals. In the shared workers under the default `vm-current-context` loader, or `native`, the globals are shared by every application in the thread, so code that uses them reads and writes the base database without any warning. Before v5.4.0 that was so in every case ([harper#3053](https://github.com/HarperFast/harper/issues/3053)). Importing from `harper` reaches the fork everywhere.
+<VersionBadge type="changed" version="v5.4.0" /> The bare `databases` and `tables` globals reach the fork too in an isolated application, whose worker is its own, and under the `vm` and `compartment` [module loaders](./module-loading.md#module-loader-modes), which give each application its own globals. In the shared workers under the default `vm-current-context` loader, or `native`, the globals are shared by every application in the thread, so code that uses them reads and writes the base database without any warning (and as of v5.5.0, exporting a JS resource that extends a bare global at the same path as a branched `@export` table fails closed with `500` `Conflicting paths for <path>`). Before v5.4.0 that was so in every case ([harper#3053](https://github.com/HarperFast/harper/issues/3053)). Importing from `harper` reaches the fork everywhere.
 
 With `branchedDatabases: [inventory]`, this is the fork's `Product` table:
 
