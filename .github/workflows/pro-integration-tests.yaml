@@ -454,7 +454,7 @@ jobs:
           HARPER_INTEGRATION_TEST_CONCURRENCY: '2'
           HARPER_CONFIG: '{"replication":{"threads":2}}'
         run: >-
-          npm run pro:test:integration -- pro/integrationTests/cluster/replicationWorkerPool.test.mjs pro/integrationTests/cluster/fullyConnectedReplication.test.mjs pro/integrationTests/cluster/recordLockCluster.test.mjs pro/integrationTests/cluster/recordLockDefaultHomes.test.mjs pro/integrationTests/cluster/cacheReplicationSource.test.mjs pro/integrationTests/cluster/isolatedApplicationReplication.test.mjs pro/integrationTests/cluster/staticSharding.test.mjs
+          npm run pro:test:integration -- pro/integrationTests/cluster/replicationWorkerPool.test.mjs pro/integrationTests/cluster/fullyConnectedReplication.test.mjs pro/integrationTests/cluster/recordLockCluster.test.mjs pro/integrationTests/cluster/recordLockDefaultHomes.test.mjs pro/integrationTests/cluster/cacheReplicationSource.test.mjs pro/integrationTests/cluster/isolatedApplicationReplication.test.mjs pro/integrationTests/cluster/staticSharding.test.mjs pro/integrationTests/cluster/sourcedFromReplicatedWrites.test.mjs
 
       - name: Upload Harper server logs
         if: failure() || cancelled()

@@ -501,6 +501,24 @@ class MySource extends Resource {
 }
 ```
 
+#### A table as the source
+
+A source can be another table. The sourced table then follows that table's writes without a `subscribe` of your own:
+
+```javascript
+tables.Mirror.sourcedFrom(tables.Origin);
+```
+
+<VersionBadge type="changed" version="v5.5.0" /> Every write to the source table reaches the sourced table, whichever way it is made: REST, the Operations API, SQL, a bulk load job, or replication from another node. Before v5.5.0, each thread applied only the writes it made itself, so where Harper runs worker threads (`threads.count` above 0), a write made by the Operations API, SQL, a bulk load job or a replication worker thread never reached the sourced table.
+
+One worker thread reads the source table's transaction log and brings each written record in the sourced table to its current state in the source table. A record written several times before that thread reads the log goes straight to its latest state, and every published message is passed on, [as for any subscriber of the table](#superseded-record-updates). The same rule means a write that a published message to the same record follows before the thread reads the log is not applied: the record keeps its earlier state in the sourced table until it is written again or its cached copy expires. Rows written before the upgrade, or before the application first loads, are not copied: they are fetched from the source when first read. Writes waiting to be applied are held in that thread's memory (about 1 KB each for a small record), so a bulk load of millions of rows that outruns it can exhaust the thread's memory: load in batches.
+
+While that worker thread is being replaced, after a crash or during a restart of the HTTP workers, writes to the source table are not applied, and a crash also drops the writes that thread had not yet read or had read but not yet applied. A record written in that window stays as it was in the sourced table until it is written again, or until its cached copy expires and is fetched from the source. Where a restart starts the replacement before the old thread stops (a rolling restart on Linux), there is no such window, but a published message that commits while both threads run is passed on twice.
+
+On a cluster, every node that runs the application applies the source table's writes to its own copy of the sourced table. If the sourced table is also replicated (the default), each node receives its peers' copies of the same change as well, so the sourced table records the change, and its subscribers receive it, more than once. Declare the sourced table with `@table(replicate: false)` to keep one copy of each change per node.
+
+This applies to a table used as the source directly, and to a class that extends one without defining `subscribe`, `subscribeOnThisThread` or `getResource`. A class that extends a table and defines `subscribe` (as a static or an instance method), a static `subscribeOnThisThread` or a static `getResource` keeps the earlier behavior: it is subscribed on the threads its `subscribeOnThisThread` chooses (every worker thread, for the table's own), and what it passes to the table's own `subscribe` delivers only the writes that thread commits, so where Harper runs worker threads, writes made by the Operations API, SQL, a bulk load job or a replication worker thread do not reach the sourced table. A `subscribe` assigned to each instance as a field is not detected, and is called on one thread only. Where `threads.count` is above 0, the thread that reads the log is a worker, so a table sourced from a table by code that runs only on the main thread, such as an extension's `startOnMainThread`, is not followed: make the call from code the workers load. A process that loads Harper as a library without starting its server has no thread that reads the log, so a table sourced from a table there is not followed either. Among [isolated applications](../components/applications.md#isolated-applications), source a table from another in one only: each isolated application reads the log itself, and a delete or a published message is then applied once for each.
+
 #### Write-through caching
 
 If the source implements `put`, `patch`, or `delete`, writes to the caching table are forwarded to the source before being committed locally:
