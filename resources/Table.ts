@@ -937,6 +937,21 @@ const QUEUED_ORIGIN = Symbol('queued-origin');
 const VERSION_CAP_REFUSAL = `More than ${MAX_PREVIOUS_COUNT_SCAN} versions follow this resume position; resubscribe to resynchronize`;
 const RELOAD_REFUSAL =
 	'A bulk reload after this resume position left rows with no history; resubscribe to resynchronize';
+<<<<<<< HEAD
+=======
+/**
+ * Marks a subscription request whose consumer takes its positions only from the subscription's own events, as a
+ * table's event stream does: a reload re-sends the current records instead of ending a progress report, and the
+ * subscription issues no position after it.
+ */
+export const RESENDS_RELOAD_IN_BAND = Symbol('resendsReloadInBand');
+/** Set on a subscribe request by an in-process consumer that cannot resubscribe, so no queued event limit applies. */
+export const UNLIMITED_QUEUE = Symbol('unlimitedQueue');
+export const CHECK_BRANCH_SEED_BASE = Symbol('checkBranchSeedBase');
+const RESEND_FAILURE = 'The current records could not be sent again after a bulk reload; resubscribe to resynchronize';
+const PORTABLE_HISTORY_REFUSAL =
+	'This node holds no complete history of the table after this resume position; resubscribe to resynchronize';
+>>>>>>> 1815a900f (Keep branch seed locks local and recheck the record at commit)
 const UNREADABLE_LOG_REFUSAL =
 	'Part of the transaction log after this resume position could not be read; resubscribe to resynchronize';
 const ID_ALLOCATION_KEY = Symbol.for('id_allocation');
@@ -7356,6 +7371,8 @@ export function makeTable(options): TableResourceClass {
 					const priorStaged = priorStagedOp?.stagedEntry;
 					let existingRecord =
 						priorStagedOp?.completeResidencyRecord ?? (priorStaged ? priorStaged.value : existingEntry?.value);
+					// An edit stamped before a seed's node lock can commit after the ownership read.
+					if (isBranch) context?.[CHECK_BRANCH_SEED_BASE]?.(primaryStore, id, existingRecord);
 					// A batch re-logged after a refusal can commit under a new version (a fresh key) and onto a
 					// base the retry reloaded, neither of which validate stamped against.
 					if (

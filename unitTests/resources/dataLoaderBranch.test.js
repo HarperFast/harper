@@ -105,7 +105,7 @@ function load(records, branch) {
 			assert.strictEqual((await base.get('pinned')).label, 'after');
 			await tracking.put({ id: key, hash: computeRecordHash({ label: 'after' }) });
 			await snapshot.copyTo(fork.rootStore, () => {});
-			assert.strictEqual(branchHashTable(fork.rootStore).get(key).hash, first);
+			assert.strictEqual((await branchHashTable(fork.rootStore, fork.tables[name]).get(key)).hash, first);
 		} finally {
 			snapshot.close();
 			await tracking.delete(key);
@@ -139,7 +139,6 @@ function load(records, branch) {
 			await save(key, hash);
 			intent = root.getSync('dataLoader:' + key);
 		});
-		// Restore the durable state between the record commit and confirming its digest.
 		root.putSync('dataLoader:' + key, intent);
 		await assert.rejects(
 			seedBranchRecord(root, target, 'aborted', async (save) => {
@@ -151,12 +150,13 @@ function load(records, branch) {
 		);
 		await closeBranchAt(resolveBranchPath(database, app));
 		const reopened = await getOrCreateBranch(database, app);
-		const hashes = branchHashTable(reopened.rootStore);
+		const hashes = branchHashTable(reopened.rootStore, reopened.tables[name]);
 		const records = reopened.tables[name];
-		assert.strictEqual(hashes.get(key, await records.get(row.sku)).hash, hash);
+		await records.patch(row.sku, { note: 'added after the restart' });
+		assert.strictEqual((await hashes.get(key, await records.get(row.sku), row.sku)).hash, hash);
 		assert.ok(!(await records.get('aborted')));
 		await records.put({ sku: 'aborted', label: 'same' });
-		assert.strictEqual(hashes.get('b'.repeat(64), await records.get('aborted')).hash, null);
+		assert.strictEqual((await hashes.get('b'.repeat(64), await records.get('aborted'), 'aborted')).hash, null);
 	});
 
 	it('preserves an edit committed while a branch seed is checking the row', async function () {
@@ -169,5 +169,41 @@ function load(records, branch) {
 			await target.patch('overlap', { label: 'seed' });
 		});
 		assert.strictEqual((await target.get('overlap')).label, 'user');
+	});
+
+	it('refuses a seed when an older transaction commits its edit after the ownership read', async function () {
+		const branch = await getOrCreateBranch(database, app);
+		const target = branch.tables[name];
+		await target.put({ sku: 'earlier', label: 'original' });
+		const staged = Promise.withResolvers();
+		const finish = Promise.withResolvers();
+		const edit = transaction({}, async () => {
+			await target.patch('earlier', { label: 'user' });
+			staged.resolve();
+			await finish.promise;
+		});
+		await staged.promise;
+		await assert.rejects(
+			seedBranchRecord(branch.rootStore, target, 'earlier', async (save) => {
+				const row = await target.get('earlier');
+				assert.strictEqual(row.label, 'original');
+				finish.resolve();
+				await edit;
+				await target.patch('earlier', { label: 'seed' });
+				await save('c'.repeat(64), computeRecordHash({ sku: 'earlier', label: 'seed' }), {
+					row,
+					hash: computeRecordHash(row),
+				});
+			}),
+			/changed while checking seed ownership/
+		);
+		assert.strictEqual((await target.get('earlier')).label, 'user');
+	});
+
+	it('reads record metadata when a field is named getUpdatedTime', async function () {
+		const branch = await getOrCreateBranch(database, app);
+		for (const getUpdatedTime of ['first', 'second', 'third'])
+			await load([{ sku: 'accessor', getUpdatedTime }], branch);
+		assert.strictEqual((await branch.tables[name].get('accessor')).getUpdatedTime, 'third');
 	});
 });

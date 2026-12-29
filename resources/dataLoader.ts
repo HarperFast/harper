@@ -318,7 +318,7 @@ export async function loadDataFile(
 
 		const primaryKey = tableRef.primaryKey ?? 'id';
 		const root = branch?.rootStore as RocksDatabase;
-		const privateHashes = branch && branchHashTable(root);
+		const privateHashes = branch && branchHashTable(root, tableRef);
 		const trackingTable = privateHashes ?? getHashTrackingTable(databasesRef);
 		const getLegacyHashes = legacyHashReader(
 			trackingTable,
@@ -376,7 +376,7 @@ export async function loadDataFile(
 					const existingRecordHash = computeRecordHash(existingRecordSubset);
 
 					const storedHash = privateHashes
-						? privateHashes.get(hashKey, existingRecord)?.hash
+						? (await privateHashes.get(hashKey, existingRecord, recordId))?.hash
 						: (await trackingTable.get(hashKey))?.hash;
 					let loadedByDataLoader: boolean;
 					if (storedHash !== undefined) {
