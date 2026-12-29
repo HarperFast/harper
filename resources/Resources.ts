@@ -4,6 +4,7 @@ import logger from '../utility/logging/harper_logger.ts';
 import { ServerError } from '../utility/errors/hdbError.ts';
 import { server } from '../server/Server.ts';
 import { ErrorResource } from './ErrorResource.ts';
+import type { Id } from './ResourceInterface.ts';
 
 export interface ResourceEntry {
 	Resource: any;
@@ -380,4 +381,13 @@ export function keyArrayToString(key) {
 		else return key.join('/');
 	}
 	return key;
+}
+/**
+ * The id as the key codec decodes it: a bigint a double holds exactly is stored as that double. A composite id is
+ * left alone: its parts are joined into a routing path, where a converted part could spell another id's.
+ */
+export function storedIdForm(id: Id): Id {
+	if (typeof id !== 'bigint') return id;
+	const number = Number(id);
+	return Number.isFinite(number) && BigInt(number) === id ? number : id;
 }
