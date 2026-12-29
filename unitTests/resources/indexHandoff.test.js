@@ -145,9 +145,10 @@ describe('an index build that starts from nothing', function () {
 				await new Promise((resolve) => (finish = resolve));
 			});
 			await waitFor(() => finish);
-			await Table.patch('merged', { y: 1e12 });
-			finish();
-			await assert.rejects(patched, { statusCode: 400 });
+			await Promise.all([
+				Table.patch('merged', { y: 1e12 }).finally(finish),
+				assert.rejects(patched, { statusCode: 400 }),
+			]);
 			const { x, y } = await Table.get('merged');
 			assert.deepStrictEqual([x, y], [1, 1e12]);
 		});
