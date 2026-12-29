@@ -1,0 +1,3 @@
+type PipelinedConnect @table @export {
+	id: ID @primaryKey
+}

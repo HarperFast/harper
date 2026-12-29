@@ -133,14 +133,17 @@ A peer that ignored the close therefore filled REST's incoming queue and ended t
   principal then (`setUser`), so no packet handler ever waits on it.
 - An admitted MQTT connection is still no session until its CONNECT is accepted, and one message
   can hold millions of packets. `handlePacket` (`server/mqtt.ts`, TCP and WebSocket alike) refuses
-  before its first `await`, so in the turn that parsed it: any packet with no CONNECT before it, any
-  packet behind a CONNECT that made no session (refused, or still checking its credentials), and a
-  second CONNECT (each would start a credential check). Packets behind a CONNECT whose session is
-  being set up wait on it, at most `MAX_PACKETS_BEFORE_SESSION` of them, and a connection refused
-  meanwhile clears its session so they find none. `refuse()` stops the parser mid-message, so the rest is never parsed, and a CONNECT refused
-  with a CONNACK closes the socket (`refuseWithConnack`). Bytes are counted per read and
-  capped at `MAX_BYTES_BEFORE_CONNECT` until the session is ready. The state is one variable
-  (`admission`).
+  before its first `await`, so in the turn that parsed it: any packet with no CONNECT before it, and
+  a second CONNECT (each would start a credential check). A CONNECT publishes a pending promise in
+  `session` before its first wait, before it checks credentials, so packets behind it wait on that
+  one promise, in arrival order: at most `MAX_PACKETS_BEFORE_SESSION` of them. `releaseConnect()` settles
+  it in the `finally` of `case 'connect'` or in `onClose`. `admission` becomes `SESSION_READY` only
+  after the CONNACK is sent and the listener is set, and a waiter runs its packet only if it is
+  `SESSION_READY` and the connection is open, so a CONNECT that fails at any step drops them. The CONNECT checks `connection.refused`
+  rather than `admission` after each wait, because `parseFailed` sets only that. `refuse()` stops the parser mid-message, so the rest is never parsed,
+  and a CONNECT refused with a CONNACK closes the socket (`refuseWithConnack`). Bytes are counted per
+  read, before parsing, and capped at `MAX_BYTES_BEFORE_CONNECT` until the session is ready. The state
+  is one variable (`admission`).
 - REST chooses a connection's deserializer once, at its first message, so the path extension's type
   is resolved (`pathExtensionContentType`) before the held frames are decoded: `connect()` parses
   the path only afterwards.

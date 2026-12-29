@@ -17,6 +17,7 @@ const {
 	MAX_BYTES_BEFORE_CONNECT,
 } = require('#src/server/mqtt');
 const { setMainIsWorker } = require('#src/server/threads/manageThreads');
+const { server } = require('#src/server/Server');
 const {
 	addAnalyticsListener,
 	checkAnalyticsEnabled,
@@ -317,6 +318,33 @@ describe('MQTT lifecycle analytics over TCP', function () {
 		await assertCount(since, 1, 'mqtt-refused', MQTT_REASON.NOT_AUTHORIZED, 'connect');
 		assert.strictEqual(counted(since, 'mqtt-disconnect', MQTT_REASON.CONNECTION_LOST, undefined), 0);
 		assert.strictEqual(counted(since, 'mqtt-refused', MQTT_REASON.PROTOCOL_ERROR, 'connect'), 0);
+	});
+
+	it('counts a wrong password as a refusal when the client left before the check returned', async () => {
+		const since = reports.length;
+		nextRemoteAddress = '203.0.113.9';
+		const getUser = server.getUser;
+		let started = false;
+		let release;
+		const gate = new Promise((resolve) => (release = resolve));
+		server.getUser = async (...args) => {
+			started = true;
+			await gate;
+			return getUser(...args);
+		};
+		try {
+			const client = open();
+			client.socket.write(connectPacket('left-early', { clean: true, username: 'no-such-user', password: 'nope' }));
+			await waitFor(() => started);
+			client.socket.destroy();
+			await waitFor(() => accepted.at(-1).closed);
+			release();
+			await assertCount(since, 1, 'mqtt-refused', MQTT_REASON.BAD_CREDENTIALS, 'connect');
+		} finally {
+			release();
+			server.getUser = getUser;
+			nextRemoteAddress = '127.0.0.1';
+		}
 	});
 
 	it('counts protocol errors before a CONNECT is accepted as refusals, once per connection', async () => {
