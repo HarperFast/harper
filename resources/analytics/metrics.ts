@@ -359,16 +359,13 @@ export class Metrics {
 		};
 
 		const builtInShape = this.#declarations.shapeOf(metric);
-		if (
-			builtInShape &&
-			builtInShape !==
-				(histogram !== undefined
-					? 'histogram'
-					: Number.isFinite(count) && Number.isFinite(total) && count >= 0 && total >= 0
-						? 'sum'
-						: undefined)
-		)
-			return this.#declarations.misshapen(metric, builtInShape);
+		if (builtInShape) {
+			let recorded: typeof builtInShape | undefined;
+			if (histogram !== undefined) recorded = 'histogram';
+			else if (builtInShape === 'unsampled') recorded = 'unsampled';
+			else if (Number.isFinite(count) && Number.isFinite(total) && count >= 0 && total >= 0) recorded = 'sum';
+			if (recorded !== builtInShape) return this.#declarations.misshapen(metric, builtInShape);
+		}
 		if (histogram !== undefined) {
 			if (!Number.isFinite(row.mean) || !Number.isSafeInteger(count) || count <= 0) return;
 			const sum = row.mean * count;

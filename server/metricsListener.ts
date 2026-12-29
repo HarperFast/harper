@@ -7,7 +7,7 @@ import {
 } from 'node:http';
 import type { Socket } from 'node:net';
 import { Readable, pipeline } from 'node:stream';
-import { createGzip } from 'node:zlib';
+import { createGzip, type Gzip } from 'node:zlib';
 import * as env from '../utility/environment/environmentManager.ts';
 import { CONFIG_PARAMS } from '../utility/hdbTerms.ts';
 import { bareHostViolation } from '../utility/nodeIdentity.ts';
@@ -90,24 +90,27 @@ export function createMetricsListener(options: MetricsListenerOptions): Server {
 		const socket = request.socket;
 		if (scrapes >= MAX_CONCURRENT_SCRAPES || scraping.has(socket))
 			return refuse(response, 503, { 'Retry-After': RETRY_AFTER_SECONDS });
+		let encoder: Gzip | undefined;
 		let source: Readable;
 		try {
+			if (gzip) encoder = createGzip();
 			source = Readable.from(options.scrape(negotiated.format), { objectMode: false });
 		} catch (error) {
+			encoder?.destroy();
 			log.error?.('Unable to start a metrics scrape', error);
 			return refuse(response, 500);
 		}
 		scrapes++;
 		scraping.add(socket);
-		response.writeHead(200, headers);
 		// A response pipelined behind another has no socket yet, so neither its closing nor destroy() can be relied on
 		// to stop the render or the queued send: the source and the connection are destroyed directly.
 		const abandon = () => source.destroy();
-		const deadline = setTimeout(() => {
+		const abort = () => {
 			abandon();
 			response.destroy();
 			socket?.destroy();
-		}, responseTimeout);
+		};
+		const deadline = setTimeout(abort, responseTimeout);
 		socket?.once('close', abandon);
 		let released = false;
 		// The source closes only after the iterator's return() settles, so a slot frees once its render has stopped. The
@@ -125,8 +128,17 @@ export function createMetricsListener(options: MetricsListenerOptions): Server {
 			release();
 			if (error && error.code !== 'ERR_STREAM_PREMATURE_CLOSE') log.warn?.('Metrics scrape failed', error);
 		};
-		if (gzip) pipeline(source, createGzip(), response, settled);
-		else pipeline(source, response, settled);
+		try {
+			response.writeHead(200, headers);
+			if (encoder) pipeline(source, encoder, response, settled);
+			else pipeline(source, response, settled);
+		} catch (error) {
+			settled(error);
+			// no pipeline may be listening, and an error the source raises as it is destroyed would end the process
+			source.on('error', () => {});
+			encoder?.destroy();
+			abort();
+		}
 	}
 }
 

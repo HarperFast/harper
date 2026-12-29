@@ -458,3 +458,62 @@ suite('analytics history across a stop (harper#5438)', (ctx: ContextWithHarper) 
 		ok(lost <= WINDOW + REPORT_INTERVAL + 1000, `lost the last ${lost} ms`);
 	});
 });
+
+suite('analytics history after aggregatePeriod changes', (ctx: ContextWithHarper) => {
+	// 6-second buckets in tier 2; the default finest window divides neither period, so each period is written to tier 1
+	const configWith = (aggregatePeriod: number) => ({
+		threads: { count: 1 },
+		analytics: {
+			aggregatePeriod,
+			history: true,
+			historyTiers: [{ retention: '1h' }, { period: 6, retention: '1d' }, { period: 3600, retention: '30d' }],
+		},
+	});
+	const metric = 'history-period';
+
+	async function readUntil(request: Record<string, unknown>, done: (rows: any[]) => boolean, what: string) {
+		const deadline = Date.now() + 60_000;
+		for (;;) {
+			const client = createApiClient(ctx.harper);
+			const response = await fetch(`${client.restURL}/HistoryTag/`, {
+				method: 'POST',
+				headers: { 'Authorization': client.headers.Authorization as string, 'Content-Type': 'application/json' },
+				body: JSON.stringify({ metric, path: 'p' }),
+			});
+			strictEqual(response.status, 200);
+			const rows: any[] = await sendOperation(ctx.harper, { operation: 'get_analytics', metric, ...request });
+			if (done(rows)) return rows;
+			ok(Date.now() < deadline, what);
+			await sleep(500);
+		}
+	}
+
+	before(async () => {
+		await setupHarperWithFixture(ctx, FIXTURE_PATH, { config: configWith(1) });
+	});
+
+	after(async () => {
+		await teardownHarper(ctx);
+	});
+
+	test('reads the time before the change from tier 2, and the time after it from the new tier 1', async () => {
+		const start = Math.ceil(Date.now() / 6000) * 6000;
+		// each bucket is in tier 2 once a later one has begun
+		const enough = (found: any[]) => found.length >= 4;
+		const before = (await readUntil({ start_time: start, bucket_ms: 6000 }, enough, 'four buckets')).slice(0, 2);
+		await killHarper(ctx);
+		await startHarper(ctx, { config: configWith(2) });
+		const rows = await readUntil(
+			{ start_time: start },
+			(found) => found.some((row) => row.period === 2000 && !row.bucketRows),
+			'a row of the new period'
+		);
+		const shape = ({ id, count, bucketRows }: any) => ({ id, count, bucketRows });
+		deepStrictEqual(rows.slice(0, 2).map(shape), before.map(shape));
+		const ids = rows.map(({ id }) => id);
+		deepStrictEqual(
+			ids,
+			[...new Set(ids)].sort((a, b) => a - b)
+		);
+	});
+});
