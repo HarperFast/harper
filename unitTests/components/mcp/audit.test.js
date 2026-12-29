@@ -65,14 +65,27 @@ describe('mcp/audit', () => {
 			assert.equal(input.key, privateKey, 'redaction must not mutate the caller payload');
 		});
 
-		it('redacts the whole pull source for the restore tools', () => {
+		it('redacts the whole pull source and archive_source for the restore tools', () => {
 			const input = {
 				database: 'data',
 				source: { type: 'azure', url: 'https://acct.blob.core.windows.net/c/a.tar?sig=SECRET', sas: 'sv=x&sig=SECRET' },
+				archive_source: {
+					type: 'url',
+					url: 'https://store.example.com/x.tar.gz?X-Amz-Signature=SECRET',
+					sas: 'sv=x&sig=SECRET',
+				},
+				ARCHIVE_SOURCE: { type: 's3', credentials: { secret_access_key: 'SECRET' } },
 			};
 			for (const tool of ['restore_backup_archive', 'restore_backup']) {
-				assert.deepStrictEqual(redactArgsForTool(input, tool), { database: 'data', source: '[redacted]' });
+				assert.deepStrictEqual(redactArgsForTool(input, tool), {
+					database: 'data',
+					source: '[redacted]',
+					archive_source: '[redacted]',
+					ARCHIVE_SOURCE: '[redacted]',
+				});
 			}
+			const unrelated = { database: 'data', archive_source: 'keep' };
+			assert.deepStrictEqual(redactArgsForTool(unrelated, 'describe_table'), unrelated);
 		});
 
 		it('handles tool names that collide with object prototype properties', () => {
@@ -189,6 +202,45 @@ describe('mcp/audit', () => {
 			});
 			assert.ok(!written.includes('plaintext-secret'), 'the secret must not reach the log file');
 			assert.ok(written.includes('[redacted]'));
+		});
+
+		it('redacts archive_source in emitted mcp.audit entries for both restore tools', async () => {
+			const logPath = logger.getLogFilePath();
+			const offset = existsSync(logPath) ? readFileSync(logPath, 'utf8').length : 0;
+			const urlSecret = 'MCP-AUDIT-ARCHIVE-SOURCE-URL-SECRET';
+			const sasSecret = 'MCP-AUDIT-ARCHIVE-SOURCE-SAS-SECRET';
+			const cases = [
+				['restore_backup_archive', 'mcp-audit-archive-source-archive'],
+				['restore_backup', 'mcp-audit-archive-source-managed'],
+			];
+			for (const [tool, marker] of cases) {
+				emitAuditEntry({
+					timestamp: new Date().toISOString(),
+					profile: 'operations',
+					sessionId: 'abcdefgh-ijkl',
+					tool,
+					user: 'admin',
+					args: {
+						database: marker,
+						archive_source: {
+							type: 'url',
+							url: `https://store.example.com/x.tar.gz?X-Amz-Signature=${urlSecret}`,
+							sas: `sv=x&sig=${sasSecret}`,
+						},
+					},
+					status: 'isError',
+					durationMs: 1,
+					errorMessage: "'archive_source' is set by the server",
+				});
+			}
+			const written = await waitFor(() => {
+				if (!existsSync(logPath)) return undefined;
+				const tail = readFileSync(logPath, 'utf8').slice(offset);
+				return cases.every(([, marker]) => tail.includes(marker)) ? tail : undefined;
+			});
+			assert.ok(!written.includes(urlSecret), 'URL secret in archive_source must not reach the MCP audit log');
+			assert.ok(!written.includes(sasSecret), 'SAS secret in archive_source must not reach the MCP audit log');
+			assert.ok(written.includes("archive_source: '[redacted]'"), 'archive_source must be logged as [redacted]');
 		});
 
 		it('does not throw on a rate-limited entry with no errorMessage', () => {

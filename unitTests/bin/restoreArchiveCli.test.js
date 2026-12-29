@@ -516,6 +516,7 @@ describe('restore_backup file= from the CLI', () => {
 			const typed = cliOperationsModule.redactCredentials({
 				operation: 'restore_backup',
 				source: 'https://store.example/redeem/SECRET/orders.tar.gz?sig=SECRET',
+				archive_source: 'https://store.example/redeem/SECRET/orders.tar.gz?sig=SECRET',
 				sas: 'SECRET',
 				account_key: 'SECRET',
 				secret_access_key: 'SECRET',
@@ -523,11 +524,15 @@ describe('restore_backup file= from the CLI', () => {
 			});
 			assert.ok(!JSON.stringify(typed).includes('SECRET'), JSON.stringify(typed));
 			assert.match(typed.source, /^https:\/\/store\.example/);
+			assert.match(typed.archive_source, /^https:\/\/store\.example/);
 			const sent = cliOperationsModule.redactCredentials({
 				operation: 'restore_backup_archive',
 				source: { type: 's3', credentials: { secret_access_key: 'SECRET' } },
+				archive_source: { type: 'url', url: 'https://store.example/x.tar.gz?X-Amz-Signature=SECRET' },
+				ARCHIVE_SOURCE: 'https://store.example/redeem/SECRET/orders.tar.gz?sig=SECRET',
 			});
 			assert.ok(!JSON.stringify(sent).includes('SECRET'));
+			assert.match(sent.ARCHIVE_SOURCE, /^https:\/\/store\.example/);
 		});
 	});
 });
