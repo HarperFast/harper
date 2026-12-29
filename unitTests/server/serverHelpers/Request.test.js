@@ -8,19 +8,27 @@ const { EventEmitter, once } = require('node:events');
 const { waitFor } = require('../../waitFor.js');
 
 describe('Request class', function () {
-	let Request, UwsRequest;
+	let Request, UwsRequest, BunRequest;
 	let ResponseHeaders;
 
 	before(function () {
 		// Clear the module from cache to ensure fresh load
 		const modulePath = require.resolve('../../../server/serverHelpers/Request.ts');
 		delete require.cache[modulePath];
-		({ Request, UwsRequest } = require('#js/server/serverHelpers/Request'));
+		({ Request, UwsRequest, BunRequest } = require('#js/server/serverHelpers/Request'));
 		ResponseHeaders = require('#src/server/serverHelpers/Headers').Headers;
 	});
 
 	afterEach(function () {
 		sinon.restore();
+	});
+
+	it('is accepted by JSON.stringify() on uWebSockets and Bun', function () {
+		const requests = [
+			new UwsRequest({ method: 'GET', url: '/cart', headers: {} }),
+			new BunRequest(new globalThis.Request('http://localhost/cart'), undefined, false),
+		];
+		for (const request of requests) assert.strictEqual(JSON.parse(JSON.stringify(request)).url, '/cart');
 	});
 
 	describe('peerCertificate getter', function () {

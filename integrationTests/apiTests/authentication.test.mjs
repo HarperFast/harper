@@ -7,7 +7,8 @@
  * - `create_authentication_tokens` happy path + edge cases (empty fields,
  *   wrong credentials, empty both fields)
  * - `describe_all` with a valid JWT operation token
- * - a `login` session, that no other origin can use it, and that a page without an origin gets none
+ * - a `login` session, that each sign-in starts a new one, that no other origin can use it, and that a page without
+ *   an origin gets none
  *
  * Self-contained: no schema or table setup required.
  */
@@ -140,6 +141,29 @@ suite('Authentication', (ctx) => {
 			.post('')
 			.set({ 'Content-Type': 'application/json', ...headers })
 			.send(operation);
+
+	test('a sign-in starts a new session and ends the one the browser brought', { skip: skipOnBun }, async () => {
+		const Origin = 'https://harper.corp.example';
+		const { username, password } = admin;
+		const signIn = { operation: 'login', username, password };
+		const cookieFrom = async (headers, operation) => {
+			const response = await send({ Origin, ...headers }, operation).expect(200);
+			assert.strictEqual(response.headers['set-cookie']?.length, 1);
+			return response.headers['set-cookie'][0].split(';')[0];
+		};
+		// an anonymous session, which a sign-out starts as well
+		const known = await cookieFrom({}, { operation: 'logout' });
+		const first = await cookieFrom({ Cookie: known }, signIn);
+		const second = await cookieFrom({ Cookie: first }, signIn);
+		for (const [which, Cookie, status] of [
+			['known', known, 401],
+			['first', first, 401],
+			['second', second, 200],
+		]) {
+			const answer = await send({ Origin, Cookie }, { operation: 'user_info' });
+			assert.strictEqual(answer.status, status, `${which}: ${answer.text}`);
+		}
+	});
 
 	test('a session works only for the origin that signed in', { skip: skipOnBun }, async () => {
 		const Origin = 'https://harper.corp.example';

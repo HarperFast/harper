@@ -380,6 +380,16 @@ response shared-cacheable. `bridgeChainHeadersToNodeResponse()` therefore runs t
 `writeHead` interception, the last point the header set is still mutable and the one Node also routes
 implicit headers through.
 
+**The headers of a session never go onto the response.** An application may answer every request with
+one object, throw one error, or keep its answers in a cache, while a session belongs to one
+browser. `security/auth.ts` leaves the session cookie, `X-Hdb-Session` and its expose header in
+`request._sessionHeaders` (`Headers.ts → SessionHeaders`), and the code that writes a head appends what
+`take()` returns: `withSessionHeaders()` on Node, `bridgeChainHeadersToNodeResponse()` for legacy
+Fastify, `addSessionHeaders()` on Bun, `renderHead()` and `respondWithError()` on uWS. Code that writes
+a head in a new place has to do the same. `take()` can be repeated, because an error answer replaces a
+head that was refused. It also ends the time in which a sign-in can reach the browser (`canSendCookie`).
+A static file (`handlesHeaders`) goes out without them on Node and Bun.
+
 ### Component Bearer validators (`server.registerBearerValidator`, `security/bearerValidators.ts`)
 
 A component can accept Bearer tokens Harper did not issue (first consumer: the OAuth plugin's MCP

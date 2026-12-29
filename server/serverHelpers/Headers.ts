@@ -65,6 +65,58 @@ export class Headers extends Map<string, [string, string | string[]]> {
 }
 
 /**
+ * The headers that bring a browser its session. They stay with the request until the server writes the head of the
+ * response, and never go onto the response itself: an application can answer every request with one object, or keep its
+ * answers in a cache, while a session belongs to one browser.
+ */
+export class SessionHeaders {
+	/** Never changed, only replaced, so that an update that fails can put back the earlier ones. */
+	headers: Headers | undefined;
+	sent = false;
+	// private, because the request holds this object, and an application can pass its request to JSON.stringify()
+	#request: {
+		readonly isAborted: boolean;
+		readonly protocol: string;
+		isWebSocket?: boolean;
+		_nodeResponse?: { headersSent: boolean; stream?: { aborted: boolean } } | null;
+	};
+
+	constructor(request: SessionHeaders['request']) {
+		this.#request = request;
+	}
+
+	/** The server's own, because middleware can pass on a copy or a wrapper of it. */
+	get request() {
+		return this.#request;
+	}
+
+	/** For the head that the server writes now, or for that of an error if it cannot write this one. */
+	take(): Headers | undefined {
+		this.sent = true;
+		return this.headers?.size ? this.headers : undefined;
+	}
+}
+
+/**
+ * @param headers in the form that {@link toWriteHeadHeaders} returns
+ * @param nodeResponse if it can have headers already, which those given to `writeHead` replace
+ */
+export function withSessionHeaders(headers: any, sessionHeaders: SessionHeaders | undefined, nodeResponse?: any): any {
+	const added = sessionHeaders?.take();
+	if (!added) return headers;
+	const result = { ...headers }; // it can be the application's own object
+	for (const [name, value] of added) {
+		const lowerName = name.toLowerCase();
+		let present = name;
+		for (const key in result) if (key.toLowerCase() === lowerName) present = key; // Node can keep only the last one
+		const existing = result[present] ?? nodeResponse?.getHeader(name);
+		// a set, because an error's head can replace one for which they were staged
+		result[present] = existing === undefined ? value : [...new Set([existing, value].flat())];
+	}
+	return result;
+}
+
+/**
  * Add a field-name token to the `Vary` response header, appending to (and de-duplicating against) any
  * existing value rather than overwriting it. Used to declare cache-partitioning dimensions (Origin,
  * Authorization, Cookie) so a shared cache/CDN keys the response correctly (#1518, #1565).
@@ -294,6 +346,12 @@ function nodeResponseHeaders(nodeResponse: any) {
 	};
 }
 
+/** Not with `appendHeader`, which adds to the application's own array. */
+export function stageSessionHeaders(nodeResponse: any, sessionHeaders: SessionHeaders | undefined): void {
+	const headers = withSessionHeaders(undefined, sessionHeaders, nodeResponse);
+	for (const name in headers) nodeResponse.setHeader(name, headers[name]);
+}
+
 export function applyWriteHeadHeaders(nodeResponse: any, headers: any): void {
 	const suppliedHeaders = new Map<string, { name: string; value: any }>();
 	const addHeader = (name: string, value: any) => {
@@ -328,9 +386,12 @@ export function applyWriteHeadHeaders(nodeResponse: any, headers: any): void {
  * Reconciliation therefore runs at `writeHead` — the last point the header set is still mutable, and
  * the one Node also routes implicit headers through — using the same policy as the other two bridges.
  */
-export function bridgeChainHeadersToNodeResponse(chainHeaders: any, nodeResponse: any): void {
-	if (!chainHeaders?.[Symbol.iterator]) return;
-	for (const [name, value] of chainHeaders) nodeResponse.setHeader(name, value);
+export function bridgeChainHeadersToNodeResponse(
+	chainHeaders: any,
+	nodeResponse: any,
+	sessionHeaders?: SessionHeaders
+): void {
+	if (chainHeaders?.[Symbol.iterator]) for (const [name, value] of chainHeaders) nodeResponse.setHeader(name, value);
 	const originalWriteHead = nodeResponse.writeHead;
 	nodeResponse.writeHead = function (statusCode: number, statusMessage?: any, headers?: any) {
 		if (this.headersSent) return originalWriteHead.apply(this, arguments as any);
@@ -340,6 +401,7 @@ export function bridgeChainHeadersToNodeResponse(chainHeaders: any, nodeResponse
 		}
 		if (headers) applyWriteHeadHeaders(this, headers);
 		mergeChainHeadersIntoFallback(chainHeaders, nodeResponseHeaders(this));
+		stageSessionHeaders(this, sessionHeaders);
 		return statusMessage === undefined
 			? originalWriteHead.call(this, statusCode)
 			: originalWriteHead.call(this, statusCode, statusMessage);

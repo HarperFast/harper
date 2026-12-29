@@ -510,7 +510,7 @@ describe('identity providers (#5166)', function () {
 		});
 
 		describe('through the authentication middleware', () => {
-			const { authentication } = require('#src/security/auth');
+			const { authentication } = require('../../../authenticationAsSent.js');
 
 			function request(headers) {
 				return {
@@ -701,11 +701,11 @@ describe('identity providers (#5166)', function () {
 				try {
 					assert.ok(isProviderPrincipal((await authenticate(request({ cookie }))).user));
 					await authentication(request({ cookie }), async (authenticated) => {
-						await authenticated.session.update({ ...authenticated.session, user: null, theme: 'dark' });
+						await authenticated.session.update({ ...authenticated.session, user: undefined, theme: 'dark' });
 						return { status: 200, headers: new Headers() };
 					});
 					const stored = await databases.system.hdb_session.get(sessionId);
-					assert.strictEqual(stored.theme, 'dark');
+					assert.deepStrictEqual([stored.user, stored.theme], [null, 'dark']);
 					assert.strictEqual(await principalRow(sessionId), undefined);
 					assert.strictEqual((await authenticate(request({ cookie }))).user, undefined);
 				} finally {
@@ -764,6 +764,25 @@ describe('identity providers (#5166)', function () {
 				}
 			});
 
+			it('stores a session with the end of its own login, and with none after a sign-out', async () => {
+				const { response } = await authenticate(
+					request({ 'authorization': `Bearer ${sign({}, { expiresIn: 300 })}`, 'x-hdb-session': 'create' })
+				);
+				await authentication(request({ cookie: sessionCookie(response) }), async ({ login, session }) => {
+					const storedEnd = async () =>
+						(await databases.system.hdb_session.primaryStore.getEntry(session.id)).expiresAt;
+					await login(undefined, '', sign({}, { expiresIn: 3600 }));
+					await session.update({ ...session, theme: 'dark' });
+					const { authExpiresAt } = (await principalRow(session.id)).identityPrincipal;
+					assert.strictEqual(await storedEnd(), authExpiresAt * 1000);
+					await session.update({ user: null });
+					await session.update({ theme: 'light' });
+					assert.ok(!(await storedEnd()), String(await storedEnd()));
+					await dropSession(session.id);
+					return { status: 200, headers: new Headers() };
+				});
+			});
+
 			it('ends the provider session a provider login replaces', async () => {
 				const { response } = await authenticate(
 					request({ 'authorization': `Bearer ${sign()}`, 'x-hdb-session': 'create' })
@@ -810,11 +829,19 @@ describe('identity providers (#5166)', function () {
 						}
 						assert.strictEqual(authenticated.user, before, 'not signed in as the login it failed to store');
 						assert.strictEqual(authenticated.session.id, sessionId);
+						await authenticated.session.update({ ...authenticated.session, theme: 'dark' });
 						return { status: 200, headers: new Headers() };
 					});
 					assert.ok(failure, 'the session write fails');
 					assert.equal(failed.headers.get('Set-Cookie'), undefined, 'no cookie for a session not stored');
-					assert.ok(await principalRow(sessionId), 'the provider session is as it was');
+					const { identityPrincipal } = await principalRow(sessionId);
+					const stored = await databases.system.hdb_session.get(sessionId);
+					assert.strictEqual(stored.theme, 'dark');
+					assert.strictEqual(
+						stored.getExpiresAt(),
+						identityPrincipal.authExpiresAt * 1000,
+						'it still ends with its token'
+					);
 					assert.ok(isProviderPrincipal((await authenticate(request({ cookie }))).user));
 				} finally {
 					await dropSession(sessionId);
@@ -875,9 +902,9 @@ describe('identity providers (#5166)', function () {
 			});
 
 			it('lets no earlier copy of a provider session undo a sign-out, account switch or login made since', async () => {
-				for (const replace of [
-					(other) => other.session.update({ user: null }),
-					(other) => other.login('admin', 'password'),
+				for (const [replace, storedUser] of [
+					[(other) => other.session.update({ user: null }), null],
+					[(other) => other.login('admin', 'password'), undefined],
 				]) {
 					const { response } = await authenticate(
 						request({ 'authorization': `Bearer ${sign()}`, 'x-hdb-session': 'create' })
@@ -893,7 +920,11 @@ describe('identity providers (#5166)', function () {
 						});
 						assert.strictEqual(await principalRow(sessionId), undefined, 'the replacement ended it');
 						// the stale request still holds its copy of the session, and replaces the row with it
-						await stale.session.update({ ...stale.session, theme: 'dark' });
+						for (const change of [{ theme: 'dark' }, { theme: 'light' }, { user: null }]) {
+							await stale.session.update({ ...stale.session, ...change });
+							const stored = await databases.system.hdb_session.get(sessionId);
+							assert.deepStrictEqual([stored.user, stored.theme], [storedUser, change.theme]);
+						}
 						return { status: 200, headers: new Headers() };
 					});
 					assert.strictEqual(await principalRow(sessionId), undefined, String(replace));
@@ -1048,6 +1079,20 @@ describe('identity providers (#5166)', function () {
 				const { user, response } = await authenticate(req);
 				assert.ok(isProviderPrincipal(user), 'the Bearer token still authenticates it');
 				assert.equal(response.headers.get('Set-Cookie'), undefined);
+			});
+
+			it('signs in only the connection for a provider token login over a WebSocket', async () => {
+				const sessions = databases.system.hdb_session;
+				await sessions.put({ id: 'earlier-session', cart: ['widget'] });
+				const req = request({ cookie: 'example.com-hdb-session=earlier-session' });
+				req.isWebSocket = true;
+				await authentication(req, async (authenticated) => {
+					await authenticated.login(undefined, undefined, sign());
+					return { status: 200, headers: new Headers() };
+				});
+				assert.ok(isProviderPrincipal(req.user));
+				assert.deepStrictEqual((await sessions.get('earlier-session')).cart, ['widget']);
+				await sessions.delete('earlier-session');
 			});
 
 			it('refuses a provider token login on the operations server', async () => {

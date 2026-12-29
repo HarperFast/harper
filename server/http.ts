@@ -40,7 +40,10 @@ import {
 	bridgeChainHeadersToNodeResponse,
 	Headers,
 	mergeChainHeadersIntoFallback,
+	type SessionHeaders,
+	stageSessionHeaders,
 	toWriteHeadHeaders,
+	withSessionHeaders,
 } from './serverHelpers/Headers.ts';
 import {
 	decodeProxyHeader,
@@ -444,6 +447,11 @@ function applyUniversalHeaders(headers: { has(name: string): boolean; set(name: 
 	}
 }
 
+function addSessionHeaders(headers: globalThis.Headers, request: any) {
+	const added = request?._sessionHeaders.take();
+	if (added) for (const [name, value] of added) headers.append(name, value);
+}
+
 // Only the first http scope to load (the root config) owns securityHeaders: 'http' is a
 // trusted plugin key, so an application config.yaml with an `http:` block re-invokes
 // handleApplication, and without this guard that call would wipe root-configured headers.
@@ -679,7 +687,8 @@ export function pipeBodyToResponse(
 	nodeResponse: any,
 	handlerPath: string,
 	method: string,
-	endTime: number
+	endTime: number,
+	sessionHeaders?: SessionHeaders
 ) {
 	if (nodeResponse.destroyed || nodeResponse.writableEnded) {
 		body.destroy();
@@ -701,14 +710,19 @@ export function pipeBodyToResponse(
 		}
 	};
 	if (nodeResponse.headersSent) pipeline(body, nodeResponse, complete);
-	else pipeBeforeHeaders(body, nodeResponse, complete);
+	else pipeBeforeHeaders(body, nodeResponse, complete, sessionHeaders);
 }
 
 function prematureCloseError(): NodeJS.ErrnoException {
 	return Object.assign(new Error('Premature close'), { code: 'ERR_STREAM_PREMATURE_CLOSE' });
 }
 
-function pipeBeforeHeaders(body: Readable, nodeResponse: any, complete: (error?: Error | null) => void) {
+function pipeBeforeHeaders(
+	body: Readable,
+	nodeResponse: any,
+	complete: (error?: Error | null) => void,
+	sessionHeaders?: SessionHeaders
+) {
 	let failed = false;
 	let bodyEnded = false;
 	const fail = (error: NodeJS.ErrnoException) => {
@@ -727,7 +741,7 @@ function pipeBeforeHeaders(body: Readable, nodeResponse: any, complete: (error?:
 			!nodeResponse.headersSent &&
 			!nodeResponse.destroyed &&
 			!nodeResponse.writableEnded &&
-			answerBeforeHeaders(nodeResponse, error)
+			answerBeforeHeaders(nodeResponse, error, sessionHeaders)
 		)
 			return;
 		nodeResponse.destroy(error);
@@ -784,12 +798,12 @@ function errorBeforeHeaders(error: any): { status: number; headers: Record<strin
 	return { status, headers, body };
 }
 
-function answerBeforeHeaders(nodeResponse: any, error: any): boolean {
+function answerBeforeHeaders(nodeResponse: any, error: any, sessionHeaders?: SessionHeaders): boolean {
 	try {
 		const { status, headers, body } = errorBeforeHeaders(error);
 		for (const name of STAGED_ENTITY_HEADERS) nodeResponse.removeHeader(name);
 		nodeResponse.setHeader('Cache-Control', 'no-store');
-		nodeResponse.writeHead(status, headers);
+		nodeResponse.writeHead(status, withSessionHeaders(headers, sessionHeaders, nodeResponse));
 		nodeResponse.end(body);
 		return true;
 	} catch {
@@ -1003,8 +1017,9 @@ function getHTTPServer(port: number, secure: boolean, options: ServerOptions) {
 			const startTime = performance.now();
 			const receivedAt = (nodeRequest as any).receivedAt;
 			let requestId = 0;
+			let request: Request;
 			try {
-				const request = new Request(nodeRequest, nodeResponse);
+				request = new Request(nodeRequest, nodeResponse);
 				if (isOperationsServer) markOperationsRequest(request);
 				if (httpOptions.logging?.id) request.requestId = requestId = getRequestId();
 				// assign a more WHATWG compliant headers object, this is our real standard interface
@@ -1026,7 +1041,7 @@ function getHTTPServer(port: number, secure: boolean, options: ServerOptions) {
 					// This means the HDB stack didn't handle the request, and we can then cascade the request
 					// to the server-level handler, forming the bridge to the slower legacy fastify framework that expects
 					// to interact with a node HTTP server object.
-					bridgeChainHeadersToNodeResponse(response.headers, nodeResponse);
+					bridgeChainHeadersToNodeResponse(response.headers, nodeResponse, request._sessionHeaders);
 					nodeRequest.baseRequest = request;
 					nodeResponse.baseResponse = response;
 					return httpServers[port].emit('unhandled', nodeRequest, nodeResponse);
@@ -1038,6 +1053,7 @@ function getHTTPServer(port: number, secure: boolean, options: ServerOptions) {
 				let body = response.body;
 				let sentBody;
 				let deferWriteHead = false;
+				if (response.handlesHeaders) request._sessionHeaders.sent = true; // it goes out without them
 				if (!response.handlesHeaders) {
 					const headers = response.headers || new Headers();
 					if (!body) {
@@ -1084,10 +1100,15 @@ function getHTTPServer(port: number, secure: boolean, options: ServerOptions) {
 									}
 								}
 							}
+							stageSessionHeaders(nodeResponse, request._sessionHeaders);
 						} // else the fast path, if we don't have to defer
 						// toWriteHeadHeaders converts iterable headers to an object writeHead accepts (a flat
 						// array form is required otherwise, and `Array.from` would pass invalid nested tuples).
-						else nodeResponse.writeHead(status, toWriteHeadHeaders(headers));
+						else
+							nodeResponse.writeHead(
+								status,
+								withSessionHeaders(toWriteHeadHeaders(headers), request._sessionHeaders, nodeResponse)
+							);
 					}
 					if (sentBody) nodeResponse.end(body);
 				} else if (universalHeaders.length > 0 && !nodeResponse.headersSent) {
@@ -1126,7 +1147,7 @@ function getHTTPServer(port: number, secure: boolean, options: ServerOptions) {
 					else recordOutcome(status, nodeRequest, requestId, executionTime, handlerPath, method);
 
 					// if it is a stream, pipe it
-					if (body?.pipe) pipeBodyToResponse(body, nodeResponse, handlerPath, method, endTime);
+					if (body?.pipe) pipeBodyToResponse(body, nodeResponse, handlerPath, method, endTime, request._sessionHeaders);
 					// else just send the buffer/string
 					else if (body?.then)
 						body.then((body) => {
@@ -1150,8 +1171,14 @@ function getHTTPServer(port: number, secure: boolean, options: ServerOptions) {
 							if (!nodeResponse.hasHeader(key)) nodeResponse.setHeader(key, value);
 						}
 					}
-					nodeResponse.writeHead(status, toWriteHeadHeaders(headers));
-				} catch {} // silently ignore errors writing headers, because they may have been set already
+					nodeResponse.writeHead(
+						status,
+						withSessionHeaders(toWriteHeadHeaders(headers), request?._sessionHeaders, nodeResponse)
+					);
+				} catch {
+					// silently ignore errors writing headers, because they may have been set already
+					if (!nodeResponse.headersSent) stageSessionHeaders(nodeResponse, request?._sessionHeaders);
+				}
 				nodeResponse.end(errorToString(error));
 				logRequest(nodeRequest, status, requestId, performance.now() - startTime);
 				// a status code is interpreted as an expected error, so just info or warn, otherwise log as error
@@ -1648,8 +1675,9 @@ function getBunHTTPServer(port: number, secure: boolean, options: ServerOptions)
 		const fetchHandler = async (webRequest: globalThis.Request, bunServer: any): Promise<Response> => {
 			const startTime = performance.now();
 			let requestId = 0;
+			let request: any;
 			try {
-				const request = new BunRequest(webRequest, bunServer, secure) as any;
+				request = new BunRequest(webRequest, bunServer, secure);
 				if (isOperationsServer) markOperationsRequest(request);
 				if (httpOptions.logging?.id) request.requestId = requestId = getRequestId();
 				let response = isolatedApplicationUnavailable(request, isOperationsServer) ?? (await httpChain[port](request));
@@ -1666,12 +1694,15 @@ function getBunHTTPServer(port: number, secure: boolean, options: ServerOptions)
 						// Delegate to the fallback server (e.g. Fastify) via node:http compatibility.
 						// We create a Node-compatible IncomingMessage/ServerResponse and emit 'request'
 						// on the fallback server, then capture the response.
-						return await bunDelegateToNodeServer(fallbackServer, webRequest, request, response.headers);
+						const answer = await bunDelegateToNodeServer(fallbackServer, webRequest, request, response.headers);
+						addSessionHeaders(answer.headers, request);
+						return answer;
 					}
 					logHttpRequest(request, 404, requestId, performance.now() - startTime);
 					const notFoundHeaders = new globalThis.Headers();
 					mergeChainHeadersIntoFallback(response.headers, notFoundHeaders);
 					if (universalHeaders.length > 0) applyUniversalHeaders(notFoundHeaders);
+					addSessionHeaders(notFoundHeaders, request);
 					return new Response('Not found\n', { status: 404, headers: notFoundHeaders });
 				}
 				const status = response.status || 200;
@@ -1679,6 +1710,7 @@ function getBunHTTPServer(port: number, secure: boolean, options: ServerOptions)
 				const executionTime = endTime - startTime;
 				let body = response.body;
 				const responseHeaders = new globalThis.Headers();
+				if (response.handlesHeaders) request._sessionHeaders.sent = true; // it goes out without them
 				if (!response.handlesHeaders) {
 					const headers = response.headers || new Headers();
 					let serverTiming = `hdb;dur=${executionTime.toFixed(2)}`;
@@ -1696,6 +1728,7 @@ function getBunHTTPServer(port: number, secure: boolean, options: ServerOptions)
 							}
 						}
 					}
+					addSessionHeaders(responseHeaders, request);
 					if (!body) {
 						if (request.method !== 'HEAD') {
 							responseHeaders.set('Content-Length', '0');
@@ -1789,7 +1822,8 @@ function getBunHTTPServer(port: number, secure: boolean, options: ServerOptions)
 					else harperLogger.info(errorForLog(error));
 				} else harperLogger.error(errorForLog(error));
 				const errorHeaders = error.headers;
-				if (errorHeaders || universalHeaders.length > 0) {
+				const sessionHeaders = request?._sessionHeaders.take();
+				if (errorHeaders || sessionHeaders || universalHeaders.length > 0) {
 					const headers = new globalThis.Headers();
 					// error.headers may be an iterable Headers or a plain object, same as
 					// toWriteHeadHeaders accepts on the Node path
@@ -1803,6 +1837,7 @@ function getBunHTTPServer(port: number, secure: boolean, options: ServerOptions)
 					}
 					// universal headers apply to error responses too; error-provided headers win
 					applyUniversalHeaders(headers);
+					if (sessionHeaders) for (const [name, value] of sessionHeaders) headers.append(name, value as string);
 					return new Response(errorToString(error), { status, headers });
 				}
 				return new Response(errorToString(error), { status });

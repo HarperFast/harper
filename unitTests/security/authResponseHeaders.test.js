@@ -7,7 +7,7 @@ const testUtils = require('../testUtils.js');
 testUtils.preTestPrep();
 
 const { makeCallbackChain } = require('#src/server/middlewareChain');
-const { Headers } = require('#src/server/serverHelpers/Headers');
+const { Headers, SessionHeaders } = require('#src/server/serverHelpers/Headers');
 const { ClientError } = require('#src/utility/errors/hdbError');
 const { credentialRejectionError } = require('#src/security/deferredAuthentication');
 const serverModule = require('#src/server/Server');
@@ -120,14 +120,17 @@ function makeRequest({ authorization, localSocket, origin, isOperationsServer, b
 		headers: { asObject: headerObject, get: (name) => headerObject[name.toLowerCase()] },
 		peerCertificate: { subject: null },
 	};
+	request._sessionHeaders = new SessionHeaders(request);
 	if (localSocket) request._nodeRequest = { socket: { server: { _pipeName: 'hdb.sock', bypassLocalAuth: true } } };
 	if (isOperationsServer) request.isOperationsServer = true;
 	return request;
 }
 
-function headerList(headers) {
+/** The headers of an answer, and those that the server adds for the request's session. */
+function headerList(headers, request) {
 	if (!headers) return null;
 	const entries = headers[Symbol.iterator] ? [...headers] : Object.entries(headers);
+	entries.push(...(request._sessionHeaders.take() ?? []));
 	return {
 		type: headers instanceof Headers ? 'Harper Headers' : headers.constructor.name,
 		entries: entries.map(([name, value]) => [
@@ -153,14 +156,15 @@ describe('authentication response headers', () => {
 		);
 	}
 
-	async function send({ cors, ...requestOptions }, responseFactory) {
+	async function send({ cors, ...requestOptions }, responseFactory, afterwards) {
 		respond = responseFactory;
 		const request = makeRequest(requestOptions);
 		try {
 			const response = await chains[cors](request);
-			return { request, response, status: response.status, headers: headerList(response.headers) };
+			await afterwards?.(request);
+			return { request, response, status: response.status, headers: headerList(response.headers, request) };
 		} catch (error) {
-			return { request, thrown: error, status: error.statusCode, headers: headerList(error.headers) };
+			return { request, thrown: error, status: error.statusCode, headers: headerList(error.headers, request) };
 		}
 	}
 
@@ -253,9 +257,12 @@ describe('authentication response headers', () => {
 	for (const cors of ['on', 'off']) {
 		const name = `session update after the response, CORS ${cors}`;
 		it(name, async () => {
-			const result = await send({ cors, origin: ORIGIN, authorization: BASIC, host: 'localhost:9926' }, RESPONSES.rest);
-			await result.request.session.update({ user: 'header_user' });
-			const actual = { status: result.status, headers: headerList(result.response.headers) };
+			const result = await send(
+				{ cors, origin: ORIGIN, authorization: BASIC, host: 'localhost:9926' },
+				RESPONSES.rest,
+				(request) => request.session.update({ user: 'header_user' })
+			);
+			const actual = { status: result.status, headers: result.headers };
 			recorded[name] = actual;
 			if (!RECORD) assert.deepStrictEqual(actual, EXPECTED[name]);
 		});
