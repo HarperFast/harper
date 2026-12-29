@@ -16,7 +16,7 @@ import logger from '../utility/logging/harper_logger.ts';
 import { assertLegacySqlText, isLiteralData } from './legacySqlText.ts';
 import * as hdbUtils from '../utility/common_utils.ts';
 import * as terms from '../utility/hdbTerms.ts';
-import { ClientError, handleHDBError } from '../utility/errors/hdbError.ts';
+import { ClientError, HdbError, handleHDBError } from '../utility/errors/hdbError.ts';
 import { HTTP_STATUS_CODES } from '../utility/errors/commonErrors.ts';
 import * as sqlEngineRouter from '../sqlEngine/router.ts';
 import { getOperationAuthorizationState } from '../server/serverHelpers/operationAuthorizationState.ts';
@@ -122,6 +122,7 @@ export function convertSQLToAST(sql: string) {
 		astResponse.ast = ast;
 		astResponse.variant = variant;
 	} catch (e) {
+		if (e instanceof ClientError) throw new HdbError(e, e.message, e.statusCode);
 		let splitError = e.message.split('\n');
 		if (splitError[1]) {
 			throw handleHDBError(

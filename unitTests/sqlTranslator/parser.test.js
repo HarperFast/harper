@@ -236,7 +236,65 @@ describe('SQL parser', function () {
 			assert.strictEqual(where('SELECT a FROM dev.t WHERE id = 12--x').right.value, 12);
 		});
 
-		it('are removed from every short text exactly where the lexer does not read a string', function () {
+		it('refuse a block comment that does not close, instead of removing the text before it', function () {
+			const refusal = { statusCode: 400, message: 'Unterminated block comment: a /* has no closing */' };
+			for (const sql of [
+				'DELETE FROM dev.dog WHERE id = 123/*old',
+				'SELECT a, bcd/* x',
+				'/*',
+				'SELECT 1 /**',
+				'SELECT 1; SELECT 2 /* x',
+				"SELECT 'a' /* x",
+				"SELECT 'a\\' /* x",
+				'SELECT ARRAY[1 /* x] FROM t',
+				'SELECT @[1 /* x] FROM t',
+				'SELECT ` /* x',
+				'SELECT 1 -- a\r\n/* x',
+			]) {
+				assert.throws(() => uncomment(sql), refusal, sql);
+				assert.throws(() => parse(sql), refusal, sql);
+			}
+		});
+
+		it('refuse /*/, which reads as two different statements', function () {
+			const refusal = {
+				statusCode: 400,
+				message: 'Ambiguous block comment: write /*/ as /**/ for an empty comment, or /* / to start one',
+			};
+			for (const sql of [
+				'DELETE FROM dev.t WHERE id = 1 /*/ OR id = 2 /* x */',
+				'DELETE FROM dev.t WHERE id > 0 /*/ AND id = 1 /* x */',
+				'SELECT 1 /*/',
+				'SELECT 1 /*/*/ + 2',
+				'SELECT 1 /*/*',
+			]) {
+				assert.throws(() => uncomment(sql), refusal, sql);
+				assert.throws(() => parse(sql), refusal, sql);
+			}
+		});
+
+		it('do not refuse a /* or /*/ that the lexer reads as text', function () {
+			for (const sql of [
+				"SELECT '/*' FROM t",
+				'SELECT "/*/" FROM t',
+				"SELECT 'a\\'/*' FROM t",
+				'SELECT [a /* b] FROM t',
+				'SELECT [a /*/ b] FROM t',
+				'SELECT `a/*b` FROM t',
+				'SELECT ``x /* y`` FROM t',
+			]) {
+				assert.strictEqual(uncomment(sql), sql);
+			}
+			assert.strictEqual(uncomment('SELECT a FROM t -- /* x /*/'), 'SELECT a FROM t ');
+		});
+
+		it('remove a block comment through the first */ after its /*', function () {
+			for (const comment of ['/**/', '/***/', '/* / */', '/* a */']) {
+				assert.strictEqual(uncomment(`SELECT 1 ${comment}+ 2`), 'SELECT 1 + 2');
+			}
+		});
+
+		it('are removed from every short text exactly where the lexer does not read a string, or refuse it', function () {
 			const expected = (input) => {
 				let out = '';
 				let at = 0;
@@ -251,8 +309,11 @@ describe('SQL parser', function () {
 						const length = token.type === 'BRALITERAL' || token.type === 'JAVASCRIPT' ? token.end : 1;
 						out += input.slice(at, at + length);
 						at += length;
-					} else if (input.startsWith('/*x*/', at)) {
-						at += 5;
+					} else if (input.startsWith('/*', at)) {
+						if (input[at + 2] === '/') return undefined;
+						const close = input.indexOf('*/', at + 2);
+						if (close < 0) return undefined;
+						at = close + 2;
 					} else if (input.startsWith('--', at)) {
 						while (at < input.length && input[at] !== '\n') at++;
 					} else {
@@ -261,14 +322,23 @@ describe('SQL parser', function () {
 				}
 				return out;
 			};
+			const uncommented = (input) => {
+				try {
+					return uncomment(input);
+				} catch (error) {
+					if (error.statusCode !== 400) throw error;
+				}
+			};
 			const mismatches = [];
 			const visit = (pieces, text, left) => {
-				if (uncomment(text) !== expected(text)) mismatches.push(text);
+				if (uncommented(text) !== expected(text)) mismatches.push(text);
 				if (left > 0) for (const piece of pieces) visit(pieces, text + piece, left - 1);
 			};
 			visit(["'", '"', '\\', 'a', '\n', '/*x*/', '--y'], '', 7);
 			visit(["'", '"', '`', 'a', '\n', '/*x*/', '--y'], '', 7);
-			assert.deepStrictEqual(mismatches, []);
+			visit(["'", '`', '\\', 'a', '\n', '/*', '*/', '--y'], '', 6);
+			// A regression can mismatch hundreds of thousands of texts; a diff of all of them exhausts memory.
+			assert.deepStrictEqual(mismatches.slice(0, 10), [], `${mismatches.length} mismatches`);
 		});
 
 		it('are kept in a string after an odd run of backslashes and a quote', function () {

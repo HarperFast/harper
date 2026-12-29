@@ -162,6 +162,32 @@ describe('SQL CASE, ARRAY and comment-like string text', function () {
 				assert.deepStrictEqual(Object.keys(await stored('note')), ['1', '2', '3']);
 			});
 
+			it('refuses a statement whose block comment does not close or is /*/, and writes nothing', async () => {
+				await T.put({ id: 123, n: 123, note: 'seed' });
+				const before = await stored('note');
+				const unterminated = 'Unterminated block comment: a /* has no closing */';
+				const ambiguous = 'Ambiguous block comment: write /*/ as /**/ for an empty comment, or /* / to start one';
+				for (const [text, message] of [
+					[`DELETE FROM ${TABLE} WHERE id = 123/*old`, unterminated],
+					[`UPDATE ${TABLE} SET note = 'changed' WHERE id = 123/*old`, unterminated],
+					// Two spaces before the /*, so cutting the two characters before it leaves an INSERT that runs.
+					[`INSERT INTO ${TABLE} (id, n, note) VALUES (4, 4, 'new')  /*old`, unterminated],
+					[`SELECT id, note FROM ${TABLE} WHERE id = 123/*old`, unterminated],
+					[`DELETE FROM ${TABLE} WHERE id > 0 /*/ AND id = 123 /* x */`, ambiguous],
+					[`DELETE FROM ${TABLE} WHERE id = 123 /*/ OR id = 1 /* x */`, ambiguous],
+				]) {
+					const outcome = await sql(engine, text).then(
+						(result) => result,
+						(error) => error
+					);
+					assert.deepStrictEqual(await stored('note'), before, text);
+					assert.strictEqual(outcome.statusCode, 400, text);
+					assert.strictEqual(outcome.http_resp_msg, message, text);
+				}
+				const deleted = await sql(engine, `DELETE FROM ${TABLE} WHERE id = 123/*old*/`);
+				assert.deepStrictEqual(deleted.deleted_hashes, [123]);
+			});
+
 			it('UPDATE and SELECT read a quote in a backticked name as part of the name', async () => {
 				const updated = await sql(
 					engine,
