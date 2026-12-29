@@ -138,6 +138,8 @@ Closing the owning handle releases the fill's lock (`releaseRecordLock` ignores 
 
 **Completeness comes from the writer lock, never the length**, and the header byte is per-file truth. Inflate verifiers settle on `error`/`close` (a `Z_DATA_ERROR` skips the `write` callback); repair never inflates on the event loop (`blobCompression.test.js`).
 
+An aborted receive can overwrite an open inode with a marker and diagnostic text. `FileBackedBlob.stream` checks the header after a body-only read until a header check follows writer unlock.
+
 ## Over-time transactions are aborted, not force-committed
 
 `startMonitoringTxns` enforces the open-time limit; code committing a native handle itself opens it raw, never via `getReadTxn`.
