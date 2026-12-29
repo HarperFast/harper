@@ -61,6 +61,7 @@ import {
 import { Request } from '../server/serverHelpers/Request.ts';
 import { RequestTarget } from '../resources/RequestTarget.ts';
 import { entryMap } from '../resources/RecordEncoder.ts';
+import { STORED_DATA, isMarkedStoredData, isResponseObject } from '../resources/storedData.ts';
 import {
 	evaluatePreconditions,
 	hasPreconditions,
@@ -76,6 +77,19 @@ const OPENAPI_DOMAIN = 'openapi';
 // An error status carries a payload, not the read's projection
 function serializationTarget(method: string, target: RequestTarget | undefined, status?: number) {
 	return (method === 'GET' || method === 'HEAD') && !(status >= 400) ? target : undefined;
+}
+
+function copyHeaders(headers) {
+	if (headers.constructor === Map) return new Map(headers);
+	if (headers[Symbol.iterator]) return mergeHeaders(new Headers(), headers);
+	// an instance hands out a plain object in a wrapper that hides its fields from enumeration
+	const fields = headers[STORED_DATA] ? headers.toJSON() : headers;
+	const copy = new Headers();
+	for (const name in fields) {
+		const value = fields[name];
+		if (value !== undefined) copy.set(name, value);
+	}
+	return copy;
 }
 
 /**
@@ -94,10 +108,13 @@ function finalizeResponse(
 	target?: RequestTarget,
 	resource?: typeof Resource
 ) {
-	if (Object.isFrozen(responseData)) {
+	const frozen = Object.isFrozen(responseData);
+	const storedRow = !frozen && (entryMap.has(responseData) || isMarkedStoredData(responseData));
+	const keepsHeaders = frozen || storedRow || responseData[STORED_DATA] !== undefined;
+	if (frozen) {
 		// make a copy if it is a frozen record
-		responseData = Object.assign({}, responseData);
-	} else if (entryMap.has(responseData)) {
+		responseData = { ...responseData };
+	} else if (storedRow) {
 		// A table/cache record handed to us for the response is also the live object that the
 		// resolving read queued for its store commit (see getFromSource in Table.ts, which shares
 		// one object so the response reflects commit-stamped timestamps). Mutating it below —
@@ -108,10 +125,21 @@ function finalizeResponse(
 		// durability gate widened in #1641) and encodes the corrupted object. Copy so response
 		// mutations never reach the stored record. Preserving the prototype keeps computed-attribute
 		// getters resolving (entryMap-backed methods like getUpdatedTime() return undefined on the
-		// copy, but nothing on this path reads them); it also means a stored field that shadows a
-		// same-named computed attribute would hit the prototype's setter here rather than becoming an
-		// own property — a schema shape that shouldn't exist. See HarperFast/harper#1702.
-		responseData = Object.assign(Object.create(Object.getPrototypeOf(responseData)), responseData);
+		// copy, but nothing on this path reads them). See HarperFast/harper#1702. A record from another
+		// node has no entry, only the mark, and can still be waiting to be stored as a replica. The literal defines
+		// the fields, so a stored `__proto__` attribute does not become the prototype.
+		responseData = { __proto__: Object.getPrototypeOf(responseData), ...responseData };
+	}
+	// a Map or Headers is merged into in place, so the one a row, a table instance (never copied) or a frozen object
+	// still holds is replaced first; defined, as an attribute's accessor can refuse the assignment
+	if (keepsHeaders) {
+		const held = responseData.headers;
+		if (typeof held?.set === 'function')
+			Reflect.defineProperty(responseData, 'headers', {
+				value: copyHeaders(held),
+				writable: true,
+				configurable: true,
+			});
 	}
 	// merge headers from response
 	const responseHeaders = mergeHeaders(responseData.headers, headers);
@@ -325,17 +353,17 @@ function discardReadResponse(response, sourceData) {
 }
 
 function readSource(value) {
-	return value?.headers && 'data' in value ? value.data : value;
+	return isResponseObject(value) && 'data' in value ? value.data : value;
 }
 
 const NO_BODY = Object.freeze({ body: undefined });
 
-// Never throws: a failure to release must not replace the response or error it runs for. A value without headers
-// is not a response, so its own `body` field is left alone.
+// Never throws: a failure to release must not replace the response or error it runs for. A value that is not a
+// response keeps its own `body` field.
 function discardUnsent(response, value, source?) {
 	let target = response === value ? NO_BODY : response;
 	try {
-		if (target === NO_BODY && value?.headers) target = value;
+		if (target === NO_BODY && isResponseObject(value)) target = value;
 		source ??= readSource(value);
 	} catch (error) {
 		logDiscardError(error);
@@ -711,7 +739,7 @@ async function http(request: Request, nextHandler, resources: Resources, httpOpt
 						try {
 							const result = await dispatch();
 							// The status finalizeResponse will send.
-							const replyStatus = result?.headers
+							const replyStatus = isResponseObject(result)
 								? (result.status ?? request.response.status)
 								: request.response.status;
 							if (unapplied(writeCondition) && !(replyStatus >= 400)) {
@@ -745,7 +773,7 @@ async function http(request: Request, nextHandler, resources: Resources, httpOpt
 			// deleted entries can have a timestamp of when they were deleted
 			if ((httpOptions as any).lastModified && isFinite(lastModification))
 				headers.setIfNone('Last-Modified', new Date(lastModification).toUTCString());
-		} else if (responseData.headers) {
+		} else if (isResponseObject(responseData)) {
 			// if response is a Response object (or response-like envelope with headers), use it as the response
 			const data = 'data' in responseData ? responseData.data : responseData;
 			unsentSource = data;

@@ -3,6 +3,7 @@ const {
 	assignTrackedAccessors,
 	updateAndFreeze,
 	hasChanges,
+	collapseChanges,
 	collapseData,
 	GenericTrackedObject,
 } = require('#src/resources/tracked');
@@ -80,6 +81,16 @@ describe('Tracked Object', () => {
 		assert.equal(hasChanges(instance), true);
 		assert.equal(collapseData(instance).subObject.name, 'changed sub');
 		assert.equal(collapseData(instance).str, 'string');
+	});
+	it('does not read a nested attribute named constructor to look for changes', function () {
+		const instance = new ResourceClass({ subObject: { constructor: { name: 'stored' } }, str: 'string' });
+		assert.strictEqual(instance.subObject.getChanges(), undefined);
+		instance.str = 'changed';
+		assert.strictEqual(hasChanges(instance), true);
+		assert.deepStrictEqual({ ...collapseChanges(instance, instance.getChanges(), false) }, { str: 'changed' });
+		assert.strictEqual(updateAndFreeze(instance).str, 'changed');
+		assert.strictEqual(collapseData(instance).str, 'changed');
+		assert.strictEqual(instance.subObject.getChanges(), undefined);
 	});
 	it('Can update detect array push', async function () {
 		let instance = new ResourceClass(source);

@@ -10,19 +10,20 @@ Read [DESIGN.md](DESIGN.md) before changing code it names. List symbols with `np
 - `transaction.ts` — `transaction()` scopes and `contextStorage`
 - `databases.ts` — catalog, table declarations, index backfill, close/drop, `prepareLmdbCompaction`
 - `RecordEncoder.ts`, `asBinary.ts` — record metadata encoding, `entryMap`, `RecordObject`
+- `storedData.ts` — whether REST serves a value as data or a response
 - `PrimaryRocksDatabase.ts`, `RocksIndexStore.ts` — RocksDB primary and index stores
 - `RocksTransactionLogStore.ts`, `auditStore.ts` — per-origin transaction logs; audit records and floor, log purge bounds, generation, snapshot join
 - `replayLogs.ts`, `replayLogsGuards.ts` — crash replay of the transaction logs
 - `transactionBroadcast.ts`, `IterableEventQueue.ts` — commit notification fan-out; subscription queues, `limitQueued`
 - `subscriptionCheckpoint.ts`, `originClosedFloor.ts` — per-origin subscription checkpoints; the certified local log floor
-- `transactionLogAbortMarkers.ts` — the process-latched abort-marker and write-intent settings (`latchAbortMarkers`, `latchWriteIntents`)
+- `transactionLogAbortMarkers.ts` — latched settings (`latchAbortMarkers`, `latchWriteIntents`)
 - `search.ts` — FIQL parsing, condition planning and estimation, index scans, joins
 - `blob.ts` — file-backed blobs: saving, compression, cleanup, reclamation
 - `tracked.ts`, `crdt.ts` — tracked-instance changes (`mergeUpdateChanges` composes pending patches); CRDT operations and history reconstruction
 - `historyReader.ts` — bounded per-call audit-frame snapshots and incremental history images; the subscription replay's carrying reader
-- `Resources.ts`, `RequestTarget.ts`, `jsResource.ts` — the path registry and routes; the parsed request target; registering component exports
+- `Resources.ts`, `RequestTarget.ts`, `jsResource.ts` — path registry and routes; parsed request target; registering component exports
 - `ResourceInterface.ts` — shared types (`Context`, request body parts)
-- `resolveBody.ts`, `staticResourceDispatch.ts`, `ErrorResource.ts`, `login.ts` — body resolution, the false-mode dispatch marker, the error resource, the login endpoint
+- `resolveBody.ts`, `staticResourceDispatch.ts`, `ErrorResource.ts`, `login.ts` — body resolution, the false-mode dispatch marker, error resource, login endpoint
 - `defineTable.ts`, `defineResource.ts`, `jsonSchemaTypes.ts`, `openApi.ts`, `graphql.ts` — code-first tables, request contracts, the JSON Schema IR, OpenAPI output, GraphQL schema compilation
 - `residencyPolicy.ts`, `residencyMaps.ts`, `residencyConversion.ts`, `shardingCompleteness.ts`, `databaseLiveGuard.ts` — sharding policy, the slot map, conversion, the owner baseline, live holds
 - `nodeIdMapping.ts` — node name ↔ short id
@@ -31,10 +32,10 @@ Read [DESIGN.md](DESIGN.md) before changing code it names. List symbols with `np
 - `fullTextSchema.ts`, `fullTextSchemaLifecycle.ts` — full-text declarations and their persisted state; see [FULL_TEXT.md](FULL_TEXT.md)
 - `branchDatabase.ts`, `databaseDropPreparation.ts` — per-application database branches; cross-thread drop preparation
 - `longLivedTransactions.ts`, `replicatedApplyFailure.ts` — long-held handle reports; apply-failure listeners
-- `loadEnv.ts`, `secretDecryptor.ts` — `.env` loading and `enc:v1:` decryption
+- `loadEnv.ts`, `secretDecryptor.ts` — `.env` loading, `enc:v1:` decryption
 - `dataLoader.ts`, `roles.ts` — component data files and role definitions
-- `readOnlyMode.ts`, `typeParity.ts`, `registrationDeprecated.ts` — the read-only flag, exact type equality, deprecated registration info
-- `analytics/`, `indexes/`, `models/`, `scheduler/` — telemetry, HNSW and full-text indexes, the model facade, the cluster scheduler (each has its own DESIGN.md)
+- `readOnlyMode.ts`, `typeParity.ts`, `registrationDeprecated.ts` — the read-only flag, type equality, deprecated registration info
+- `analytics/`, `indexes/`, `models/`, `scheduler/` — telemetry, HNSW and full-text indexes, the model facade, the cluster scheduler (each has a DESIGN.md)
 
 ## Where is it
 

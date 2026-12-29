@@ -2,6 +2,7 @@ import { ClientError } from '../utility/errors/hdbError.ts';
 import * as crdtOperations from './crdt.ts';
 import { Blob } from './blob.ts';
 import * as harperLogger from '../utility/logging/harper_logger.ts';
+import { STORED_DATA, isPlainObject } from './storedData.ts';
 import { isDeepStrictEqual } from 'node:util';
 
 export const ASSERT_TRACKED_WRITABLE = Symbol('assert-tracked-writable');
@@ -358,7 +359,7 @@ function setProxiedProperty(target: any, name: string | symbol, value, receiver)
 		assertWritable(receiver);
 		let changes = receiver.getChanges?.();
 		if (!changes) {
-			changes = {};
+			changes = Object.create(null);
 			receiver._setChanges(changes);
 		}
 		changes[name] = value;
@@ -388,21 +389,38 @@ function readCopy(owner: any, name: string, sourceValue: any) {
 	copies.set(name, { source: sourceValue, copy });
 	return copy;
 }
-function trackObject(sourceObject: any, typeDef?: any, writableOwner?: any) {
+function trackPlainObject(sourceObject: any, typeDef?: any, writableOwner?: any) {
+	if (!typeDef) return new GenericTrackedObject(sourceObject, writableOwner);
 	// lazily instantiate in case of recursive structures
-	let TrackedObject;
+	let TrackedObject = typeDef.TrackedObject;
+	if (!TrackedObject) {
+		typeDef.TrackedObject = TrackedObject = class extends GenericTrackedObject {};
+		assignTrackedAccessors(TrackedObject, typeDef);
+	}
+	return new TrackedObject(sourceObject, writableOwner);
+}
+// the class of a wrapper hides an attribute of this name
+const constructorAttribute = {
+	constructor: {
+		get() {
+			return this.getProperty('constructor');
+		},
+		set(value) {
+			this.set('constructor', value);
+		},
+	},
+};
+const constructorPrototypes = new WeakMap<object, object>();
+function exposeConstructorAttribute(tracked: any) {
+	const base = Object.getPrototypeOf(tracked);
+	let prototype = constructorPrototypes.get(base);
+	if (!prototype) constructorPrototypes.set(base, (prototype = Object.create(base, constructorAttribute)));
+	return Object.setPrototypeOf(tracked, prototype);
+}
+function trackObject(sourceObject: any, typeDef?: any, writableOwner?: any) {
 	switch (sourceObject.constructor) {
 		case Object:
-			if (typeDef) {
-				TrackedObject = typeDef.TrackedObject;
-				if (!TrackedObject) {
-					typeDef.TrackedObject = TrackedObject = class extends GenericTrackedObject {};
-					assignTrackedAccessors(TrackedObject, typeDef);
-				}
-				return new TrackedObject(sourceObject, writableOwner);
-			} else {
-				return new GenericTrackedObject(sourceObject, writableOwner);
-			}
+			return trackPlainObject(sourceObject, typeDef, writableOwner);
 		case Array:
 			const trackedArray = new TrackedArray(sourceObject.length, sourceObject, writableOwner);
 			for (let i = 0, l = sourceObject.length; i < l; i++) {
@@ -439,9 +457,11 @@ function trackObject(sourceObject: any, typeDef?: any, writableOwner?: any) {
 					return Reflect.deleteProperty(target, name);
 				},
 			});
-		// any other objects (like Date) are left unchanged
 		default:
-			return sourceObject;
+			// any other objects (like Date) are left unchanged
+			if (ArrayBuffer.isView(sourceObject)) return sourceObject;
+			if (!isPlainObject(sourceObject) && Object.getPrototypeOf(sourceObject) !== null) return sourceObject;
+			return exposeConstructorAttribute(trackPlainObject(sourceObject, typeDef, writableOwner));
 	}
 }
 export class GenericTrackedObject<T extends object = any> {
@@ -476,6 +496,7 @@ export class GenericTrackedObject<T extends object = any> {
 	}
 }
 assignTrackedAccessors(GenericTrackedObject, {}, true);
+Object.defineProperty(GenericTrackedObject.prototype, STORED_DATA, { value: true });
 /**
  * Collapse the changed and transitive and source/record data into single object that
  * can be directly serialized. Performed recursively
@@ -483,7 +504,7 @@ assignTrackedAccessors(GenericTrackedObject, {}, true);
  * @returns
  */
 export function collapseData(target) {
-	if (target.constructor === Array) return collapseArray(target);
+	if (Array.isArray(target)) return collapseArray(target);
 	const changes = target.getChanges?.();
 	let copiedSource;
 	for (const key in changes) {
@@ -536,7 +557,7 @@ function isTracked(value) {
 export function updateAndFreeze(target, changes = target.getChanges?.(), mergeOwnProperties = true) {
 	let mergedUpdatedObject: any;
 	if (!target) return changes;
-	if (isTracked(target) && target.constructor === Array && !Object.isFrozen(target)) {
+	if (isTracked(target) && Array.isArray(target) && !Object.isFrozen(target)) {
 		if (!hasChanges(target)) return (target as any).getRecord();
 		// Materialize a plain array so the stored value retains neither the mutation proxy nor its owner.
 		mergedUpdatedObject = new Array(target.length);
@@ -591,7 +612,7 @@ export function updateAndFreeze(target, changes = target.getChanges?.(), mergeOw
 export function hasChanges(target) {
 	const source = target.getRecord?.();
 	if (source === undefined) return true; // if no original source then it is always a change
-	if (target.constructor === Array) {
+	if (Array.isArray(target)) {
 		if (!source) return true;
 		if (target[HAS_ARRAY_CHANGES]) return true;
 		if (target.length !== source.length) return true;
@@ -750,7 +771,7 @@ export function collapseChanges(target, changes, includeOwnProperties: boolean |
 		if (ownKeys.length > 0 && hasOwnChange(target, key)) committed = OMITTED;
 		else if (isTracked(value)) {
 			if (source && value.getRecord() === source[key] && !hasChanges(value)) committed = OMITTED;
-			else committed = value.constructor === Array ? materializeArray(value) : collapseData(value);
+			else committed = Array.isArray(value) ? materializeArray(value) : collapseData(value);
 		}
 		if (committed !== value && patch === changes) {
 			patch = Object.create(null);

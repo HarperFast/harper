@@ -36,6 +36,7 @@ import { recordAction } from './analytics/write.ts';
 import { asBinary } from './asBinary.ts';
 import { constants, RocksDatabase } from '@harperfast/rocksdb-js';
 import { when } from '../utility/when.ts';
+import { isPlainObject } from './storedData.ts';
 import { CONFIG_PARAMS } from '../utility/hdbTerms.ts';
 import * as envMngr from '../utility/environment/environmentManager.ts';
 
@@ -872,7 +873,7 @@ export function handleLocalTimeForGets(store, rootStore) {
 	store.decoder = store.encoder;
 	// the store's prototype carries the computed-attribute getters
 	const asRecordObject = (value) =>
-		value?.constructor === Object
+		value != null && Object.getPrototypeOf(value) !== store.encoder.structPrototype && isPlainObject(value)
 			? assignStoredFields(new store.encoder.structPrototype.constructor(), value, store.encoder)
 			: value;
 	if (store.cache) {
