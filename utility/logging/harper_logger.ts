@@ -471,6 +471,7 @@ if (typeof module !== 'undefined') {
 		closeLogFile,
 		createLogger,
 		logsAtLevel,
+		logsToStdStreams,
 		getLogFilePath: () => logFilePath,
 		forComponent: (name, isExternal) => mainLogger.forComponent(name, isExternal),
 		setMainLogger,
@@ -547,6 +548,10 @@ export function status(options: any) {
  */
 export function logsAtLevel(level: any) {
 	return LOG_LEVEL_HIERARCHY[logLevel] <= LOG_LEVEL_HIERARCHY[level];
+}
+
+export function logsToStdStreams() {
+	return Boolean(mainLogger?.logToStdstreams);
 }
 
 /**
@@ -2480,6 +2485,7 @@ const loggerExports = {
 	closeLogFile,
 	createLogger,
 	logsAtLevel,
+	logsToStdStreams,
 	getLogFilePath,
 	forComponent,
 	setMainLogger,

@@ -1,0 +1,11 @@
+type LmdbItem @table(database: "lmdb_db") @export {
+	id: ID @primaryKey
+	source: String
+	phase: String
+}
+
+type RocksItem @table(database: "rocks_db") @export {
+	id: ID @primaryKey
+	source: String
+	phase: String
+}
