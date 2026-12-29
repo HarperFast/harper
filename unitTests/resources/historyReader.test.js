@@ -1,5 +1,6 @@
 const assert = require('node:assert');
 const { setTimeout: delay } = require('node:timers/promises');
+const { pack } = require('msgpackr');
 const { setupTestDBPath } = require('../testUtils');
 const { waitFor } = require('../waitFor');
 const { table } = require('#src/resources/databases');
@@ -8,6 +9,7 @@ const { setMainIsWorker } = require('#src/server/threads/manageThreads');
 const { HistoryMemo, HistoryReader, ReplayReader } = require('#src/resources/historyReader');
 const { getRecordAtTime, readAuditFrame } = require('#src/resources/crdt');
 const {
+	commitAuditMetadata,
 	createAuditEntry,
 	readAuditEntry,
 	removeAuditEntry,
@@ -17,7 +19,8 @@ const {
 } = require('#src/resources/auditStore');
 const { ResumeHistoryUnavailableError } = require('#src/utility/errors/hdbError');
 const { ResourceBridge } = require('#src/dataLayer/harperBridge/ResourceBridge');
-const { getIdOfRemoteNode } = require('#src/resources/nodeIdMapping');
+const { getIdOfRemoteNode, getThisNodeId, invalidateNodeNames } = require('#src/resources/nodeIdMapping');
+const { getThisNodeName } = require('#src/server/nodeName');
 require('#src/server/serverHelpers/serverUtilities');
 
 const lmdb = process.env.HARPER_STORAGE_ENGINE === 'lmdb';
@@ -1282,5 +1285,210 @@ describe('bounded history readers', function () {
 				reader.memo.close();
 			}
 		});
+	});
+
+	describe('non-zero origin carry', () => {
+		function newTableWithOwnNodeId(ownNodeId) {
+			const db = `${database}_own_${ownNodeId}_${++sequence}`;
+			const T = newTable({ database: db });
+			commitAuditMetadata(
+				T.auditStore,
+				() => [
+					[
+						Symbol.for('remote-ids'),
+						pack({
+							remoteNameToId: { [`history-source-${sequence}`]: 0, [getThisNodeName()]: ownNodeId },
+							ownNodeId,
+						}),
+					],
+				],
+				'node id mapping'
+			);
+			invalidateNodeNames(T.auditStore);
+			assert.strictEqual(getThisNodeId(T.auditStore), ownNodeId);
+			return { T, db };
+		}
+
+		async function readHistoryWithMemoMetrics(fn) {
+			const read = HistoryReader.prototype.read;
+			const memos = new Set();
+			HistoryReader.prototype.read = function (...args) {
+				memos.add(this.memo);
+				return read.apply(this, args);
+			};
+			try {
+				const history = await fn();
+				let visits = 0;
+				let newer = 0;
+				for (const memo of memos) {
+					visits += memo.visits;
+					newer += memo.newer;
+				}
+				return { history, visits, newer };
+			} finally {
+				HistoryReader.prototype.read = read;
+			}
+		}
+
+		async function listHistory(T, db, selection, id = 'a') {
+			if (selection === 'record') return T.getHistoryOfRecord(id);
+			if (selection === 'table') return Array.fromAsync(T.getHistory());
+			const result = await new ResourceBridge().readAuditLog({
+				schema: db,
+				table: T.tableName,
+				search_type: 'hash_value',
+				search_values: [id],
+			});
+			return result[id].map((entry) => ({ id, type: entry.operation, value: entry.records[0] }));
+		}
+
+		for (const selection of ['record', 'table', 'operation']) {
+			for (const ownNodeId of [0, 7]) {
+				it(`reads linear frames for 200 local patches on own node id ${ownNodeId} (${selection})`, async function () {
+					if (lmdb) this.skip();
+					const { T, db } =
+						ownNodeId === 0
+							? (() => {
+									const db = `${database}_own_${ownNodeId}_${++sequence}`;
+									return { T: newTable({ database: db }), db };
+								})()
+							: newTableWithOwnNodeId(ownNodeId);
+					await T.put({ id: 'a', n: 0, name: 'start' });
+					for (let i = 1; i <= 200; i++) await T.patch('a', { n: i });
+					assert(
+						entries(T).every((entry) => entry.nodeId === ownNodeId),
+						'precondition: every local write carries the expected own node id'
+					);
+					const counter = meter(T);
+					try {
+						const { history, visits, newer } = await readHistoryWithMemoMetrics(() => listHistory(T, db, selection));
+						assert.strictEqual(history.length, 201);
+						assert.deepStrictEqual(
+							history.map((entry) => entry.value.n),
+							Array.from({ length: 201 }, (_, i) => i)
+						);
+						assert(newer <= 200, `${newer} reverse hops for 200 patches`);
+						assert(visits < 200 * 5, `${visits} frame reads for 200 patches`);
+						assert(counter.reads < 200 * 10, `${counter.reads} audit reads for 200 patches`);
+					} finally {
+						counter.close();
+					}
+				});
+			}
+
+			it(`reads linear frames for 200 replicated patches from one origin (${selection})`, async function () {
+				if (lmdb) this.skip();
+				const db = `${database}_replicated_${++sequence}`;
+				const T = newTable({ database: db });
+				const origin = getIdOfRemoteNode(`history-replicated-origin-${sequence}`, T.auditStore);
+				assert(origin > 0);
+				const base = Date.now() - 10_000;
+				for (let n = 0; n <= 200; n++) {
+					const version = base + n;
+					const context = { source: {}, sourceApply: true, timestamp: version };
+					await transaction(context, async () => {
+						const resource = await T.getResource('a', context);
+						await resource._writeUpdate('a', n ? { n } : { id: 'a', n, name: 'start' }, n === 0, {
+							isNotification: true,
+							nodeId: origin,
+							version,
+						});
+					});
+				}
+				assert(
+					entries(T).every((entry) => entry.nodeId === origin),
+					'precondition: every replicated write carries the remote origin'
+				);
+				const counter = meter(T);
+				try {
+					const { history, visits, newer } = await readHistoryWithMemoMetrics(() => listHistory(T, db, selection));
+					assert.strictEqual(history.length, 201);
+					assert.deepStrictEqual(
+						history.map((entry) => entry.value.n),
+						Array.from({ length: 201 }, (_, i) => i)
+					);
+					assert(newer <= 200, `${newer} reverse hops for 200 replicated patches`);
+					assert(visits < 200 * 5, `${visits} frame reads for 200 replicated patches`);
+					assert(counter.reads < 200 * 10, `${counter.reads} audit reads for 200 replicated patches`);
+				} finally {
+					counter.close();
+				}
+			});
+		}
+
+		for (const ownNodeId of [0, 7]) {
+			it(`rebuilds cross-origin patches and matches plain history when two origins interleave (own id ${ownNodeId})`, async function () {
+				if (lmdb) this.skip();
+				const { T, db } =
+					ownNodeId === 0
+						? (() => {
+								const db = `${database}_interleaved_${ownNodeId}_${++sequence}`;
+								return { T: newTable({ database: db }), db };
+							})()
+						: newTableWithOwnNodeId(ownNodeId);
+				const remoteOrigin = getIdOfRemoteNode(`history-interleaved-remote-${sequence}`, T.auditStore);
+				assert(remoteOrigin > 0 && remoteOrigin !== ownNodeId);
+				const writeRemote = async (record, fullUpdate = false) => {
+					const last = entries(T).at(-1);
+					const version = Math.max(Date.now(), (last?.txnLogKey ?? 0) + 0.01);
+					const context = { source: {}, sourceApply: true, timestamp: version };
+					await transaction(context, async () => {
+						const resource = await T.getResource('a', context);
+						await resource._writeUpdate('a', record, fullUpdate, {
+							isNotification: true,
+							nodeId: remoteOrigin,
+							version,
+						});
+					});
+				};
+				const writeLocal = async (record, fullUpdate = false) => {
+					const last = entries(T).at(-1);
+					while (last && Date.now() <= last.txnLogKey) await delay(1);
+					if (fullUpdate) await T.put(record);
+					else await T.patch('a', record);
+				};
+				await writeLocal({ id: 'a', n: 0, name: 'local-0' }, true);
+				await writeLocal({ n: 1, name: 'local-1' });
+				await writeRemote({ n: 2, payload: 'remote-2' });
+				await writeRemote({ n: 3, payload: 'remote-3' });
+				await writeLocal({ n: 4, name: 'local-4' });
+				await writeRemote({ n: 5, payload: 'remote-5' });
+				await writeLocal({ n: 6, name: 'local-6' });
+				await writeLocal({ n: 7, name: 'local-7' });
+				const all = entries(T);
+				assert.deepStrictEqual(
+					all.map((entry) => entry.nodeId),
+					[ownNodeId, ownNodeId, remoteOrigin, remoteOrigin, ownNodeId, remoteOrigin, ownNodeId, ownNodeId]
+				);
+				const expected = plainHistory(T, 'a');
+				assert.deepStrictEqual(values(await T.getHistoryOfRecord('a')), expected);
+				assert.deepStrictEqual(values(await Array.fromAsync(T.getHistory())), expected);
+				const opResult = await new ResourceBridge().readAuditLog({
+					schema: db,
+					table: T.tableName,
+					search_type: 'hash_value',
+					search_values: ['a'],
+				});
+				assert.deepStrictEqual(
+					opResult.a.map((entry) => entry.records[0]),
+					expected.map((entry) => entry.value)
+				);
+				const reader = new HistoryReader(T.primaryStore, T.tableId, () => true);
+				try {
+					for (let i = 0; i < all.length; i++) {
+						const beforeNewer = reader.memo.newer;
+						const value = reader.read(all[i]);
+						assert.deepStrictEqual(value, expected[i].value);
+						const prev = i > 0 ? all[i - 1] : undefined;
+						if (all[i].type === 'patch' && prev?.type === 'patch' && i < all.length - 1) {
+							if (all[i].nodeId === prev.nodeId) assert.strictEqual(reader.memo.newer, beforeNewer);
+							else assert(reader.memo.newer > beforeNewer, `expected rebuild at cross-origin entry ${i}`);
+						}
+					}
+				} finally {
+					reader.memo.close();
+				}
+			});
+		}
 	});
 });
