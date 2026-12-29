@@ -199,6 +199,21 @@ describe('authentication session helpers', function () {
 			}
 		});
 
+		it('keeps a response that sets a replacement cookie out of shared caches', async () => {
+			const response = await authentication(remoteRequest({ cookie }), async (request) => {
+				await request.session.update({ cart: ['gadget'] });
+				return { status: 200, headers: new Headers({ 'Cache-Control': 'max-age=60' }) };
+			});
+			const replacement = sessionCookie(response);
+			try {
+				assert.notStrictEqual(replacement, cookie);
+				assert.strictEqual(response.headers.get('Cache-Control'), 'max-age=60, private');
+				assert.match(String(response.headers.get('Vary')), /\bCookie\b/);
+			} finally {
+				await databases.system.hdb_session.delete(sessionIdOf(replacement));
+			}
+		});
+
 		it('clears the presented row on sign-out', async () => {
 			const { response } = await authenticate(remoteRequest({ cookie }), (request) =>
 				request.session.update({ user: null })

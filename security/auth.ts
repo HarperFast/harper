@@ -652,8 +652,10 @@ function applyResponseHeaders(
 	// if we are rejecting the credentials (401, possibly rewritten to a login redirect); such a
 	// response must never be stored by a shared cache and served to a different principal (#1565)
 	const rejectedAuth = response?.status === 401 || wasUnauthorized;
-	// A downstream response produced under the untouched credential remains identity-dependent (#1565).
-	const identityDependent = !!request.user || rejectedAuth || !!getDeferredCredentialRejection(request);
+	// A downstream response produced under the untouched credential remains identity-dependent (#1565), and one to a
+	// refused session can carry the cookie of the session that replaces it.
+	const identityDependent =
+		!!request.user || rejectedAuth || rejectedStoredSession || !!getDeferredCredentialRejection(request);
 	// with CORS enabled the response is origin-dependent — ACAO reflects the request Origin, and
 	// its absence when no Origin was sent is origin-dependent too — so a shared cache must
 	// partition on Origin either way (#1518)

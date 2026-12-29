@@ -86,7 +86,7 @@ In `vm` and `vm-current-context`, all four entry points (ESM `linker`, both `imp
 
 ## Authentication converts every principal-resolution failure into a decision (`security/auth.ts`)
 
-`authentication()` never throws, even when an overridden `server.getUser` does: `server/http.ts` would answer in plain text (harper#2703). An internal fault answers 401 in place, recorded so WebSocket/MQTT upgrades fail closed; a tagged rejection can [defer to the route owner](../server/DESIGN.md#deferred-credential-rejection-2418) (`unitTests/security/authCredentialDeferral.test.js`).
+`authentication()` never throws a principal-resolution failure: `server/http.ts` would answer in plain text (harper#2703). An internal fault answers 401 in place, recorded so WebSocket/MQTT upgrades fail closed; a tagged rejection can [defer to the route owner](../server/DESIGN.md#deferred-credential-rejection-2418) (`unitTests/security/authCredentialDeferral.test.js`).
 
 A session whose stored user is missing or inactive is no credential, not a rejected one, so application HTTP can still sign in (#4124). A resolver that builds its own principal owns its revocation.
 
