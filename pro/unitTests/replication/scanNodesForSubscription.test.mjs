@@ -120,6 +120,12 @@ describe('probeNodeRow (harper-pro#460 review: tombstone vs decode failure)', ()
 			getSync: () => {
 				throw new Error('missing shared structure');
 			},
+			getBinarySync: () => Buffer.from([0x40]),
+			encoder: {
+				decode() {
+					throw new Error('missing shared structure');
+				},
+			},
 		};
 		expect(probeNodeRow(store, 'peer-a')).to.deep.equal({ outcome: 'decode-failure' });
 	});
