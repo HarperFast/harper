@@ -1,0 +1,10 @@
+graphqlSchema:
+  files: '*.graphql'
+rest: true
+scheduler:
+  jobs:
+    - name: tick
+      interval: 1s
+      handler: ./jobs.js#recordTick
+jsResource:
+  files: resources.js

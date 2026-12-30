@@ -1,0 +1,5 @@
+type FailoverTick @table @export {
+	id: ID @primaryKey
+	node: String @indexed
+	firedAt: Date @createdTime
+}

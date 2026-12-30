@@ -139,6 +139,9 @@ jobs:
           - name: 'poisoned-copy-cursor-data-loss'
             file: 'pro/integrationTests/cluster/poisonedCopyCursorDataLoss.test.mjs'
             env_vars: ''
+          - name: 'scheduler-failover-write-visibility'
+            file: 'pro/integrationTests/cluster/schedulerFailoverWriteVisibility.test.mjs'
+            env_vars: ''
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
