@@ -50,14 +50,15 @@ for (const isolated of [false, true]) {
 		async function deploy(project: string, revision: string) {
 			const branch = project !== 'base';
 			const source = join(ctx.harper.dataRootDir, revision);
-			await mkdir(join(source, project), { recursive: true });
+			// Flat, because Windows cannot drop a live component that has a watched subdirectory (harper#4137).
+			await mkdir(source, { recursive: true });
 			await copyFile(
 				join(import.meta.dirname, 'fixtures/branched-data-loader/resources.js'),
-				join(source, project, 'resources.js')
+				join(source, 'resources.js')
 			);
 			await writeFile(
 				join(source, 'config.yaml'),
-				"dataLoader:\n  files: '*.json'\njsResource:\n  files: '**/resources.js'\nrest: true\n"
+				`dataLoader:\n  files: '*.json'\njsResource:\n  files: resources.js\n  urlPath: ${project}\nrest: true\n`
 			);
 			const loaded: RegExp[] = [];
 			async function seed(database: string, table: string, ids: string[]) {
