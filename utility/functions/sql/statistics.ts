@@ -58,12 +58,20 @@ function toNumbers(values: unknown[], name: Aggregate): Float64Array {
 }
 
 /**
+ * Whether a comes before b in ascending order, with -0 before +0, as Float64Array sorts them. Without that order the
+ * median of numbers holding both zeros could be either zero, depending on the pivots.
+ */
+function before(a: number, b: number): boolean {
+	return a < b || (a === 0 && b === 0 && 1 / a < 1 / b);
+}
+
+/**
  * Reorders the numbers so that the one of rank k, counted from 0 in ascending order, is at index k, with nothing
  * greater before it and nothing smaller after it. The numbers must not include NaN.
  *
  * Each pass splits the range in three around a pivot taken at random: smaller, equal and greater. The time is linear
  * in expectation whatever the order of the values, and repeated values end a pass early. The result does not depend
- * on the pivots, because the comparisons are exact.
+ * on the pivots, because the comparisons are exact and order -0 before +0.
  */
 function selectRank(numbers: Float64Array, k: number): void {
 	let low = 0;
@@ -75,10 +83,10 @@ function selectRank(numbers: Float64Array, k: number): void {
 		let i = low;
 		while (i <= greater) {
 			const number = numbers[i];
-			if (number < pivot) {
+			if (before(number, pivot)) {
 				numbers[i++] = numbers[smaller];
 				numbers[smaller++] = number;
-			} else if (number > pivot) {
+			} else if (before(pivot, number)) {
 				numbers[i] = numbers[greater];
 				numbers[greater--] = number;
 			} else i++;
@@ -98,7 +106,7 @@ function medianOf(numbers: Float64Array): number {
 	if (length % 2 === 1) return numbers[middle];
 	// the rank below the middle is the greatest of the numbers selectRank left before it
 	let below = numbers[0];
-	for (let i = 1; i < middle; i++) if (numbers[i] > below) below = numbers[i];
+	for (let i = 1; i < middle; i++) if (before(below, numbers[i])) below = numbers[i];
 	return (below + numbers[middle]) / 2;
 }
 
