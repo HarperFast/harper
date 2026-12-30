@@ -5,10 +5,12 @@ const http = require('node:http');
 const { Readable } = require('node:stream');
 const { generate } = require('mqtt-packet');
 const testUtils = require('../../testUtils.js');
+const { packageBindings } = require('../../packageBindings.mts');
 testUtils.preTestPrep();
 
 const {
 	contentTypes,
+	getDeserializer,
 	findBestSerializer,
 	isPassThroughEnvelope,
 	isHttpPassThroughEnvelope,
@@ -1201,4 +1203,147 @@ describe('contentTypes – toCsvStream wildcard columns', function () {
 		const own = await streamToString(toCsvStream(withColumns, undefined, buildSelectColumns('*', attributes)));
 		assert.strictEqual(own, '"id","name"\n"1","a"\n"2",\n');
 	});
+});
+
+describe('contentTypes – request decoding', function () {
+	const { addExtension, pack, Packr } = packageBindings('msgpackr');
+	const { encode: encodeCbor } = require('cbor-x');
+	const MSGPACK = 'application/x-msgpack';
+	const sharing = new Packr({ structuredClone: true, useRecords: false });
+	const shared = { a: 1 };
+	const withReferences = sharing.pack([shared, shared]);
+
+	function inlineBlob(descriptor, packr) {
+		const body = packr.pack([descriptor, Buffer.from('hello')]);
+		return Buffer.concat([Buffer.from([0xc7, body.length, 11]), body]);
+	}
+
+	function readBody(contentType, body) {
+		return getDeserializer(contentType, true)(Readable.from([body]));
+	}
+
+	for (const contentType of [MSGPACK, 'application/x-msgpack; charset=binary', 'Application/X-Msgpack']) {
+		it(`refuses shared references in ${contentType}`, function () {
+			assert.throws(() => getDeserializer(contentType)(withReferences), /Structured clone extension is disabled/);
+		});
+	}
+
+	it('refuses shared references in the descriptor of a blob', function () {
+		const body = inlineBlob({ note: [shared, shared] }, sharing);
+		assert.throws(() => getDeserializer(MSGPACK)(body), /Structured clone extension is disabled/);
+	});
+
+	it('keeps refusing references in a later blob when an extension decodes a request of its own', function () {
+		class Nested {}
+		addExtension({
+			Class: Nested,
+			type: 99,
+			pack: () => pack([1]),
+			unpack: (data) => getDeserializer(MSGPACK)(data),
+		});
+		const nested = pack(new Nested());
+		const body = Buffer.concat([Buffer.from([0x92]), nested, inlineBlob({ note: [shared, shared] }, sharing)]);
+		assert.throws(() => getDeserializer(MSGPACK)(body), /Structured clone extension is disabled/);
+	});
+
+	it('keeps no record definition from one blob for the next', function () {
+		const blobWith = (descriptor) => {
+			const content = Buffer.from('92' + descriptor + 'c40178', 'hex');
+			return Buffer.concat([Buffer.from([0xc7, content.length, 11]), content]);
+		};
+		// msgpackr keeps two-byte record ids below 32 under negative keys, which resetting an array's length leaves
+		const definesRecord = blobWith('d5724002' + '91a6736563726574' + '01');
+		const refersToIt = blobWith('d5724000' + '91a161' + '400205');
+		const deserialize = getDeserializer(MSGPACK);
+		assert.strictEqual(deserialize(definesRecord).secret, 1);
+		assert.throws(() => deserialize(refersToIt));
+	});
+
+	it('decodes ordinary messages after a refusal', async function () {
+		const deserialize = getDeserializer(MSGPACK);
+		assert.throws(() => deserialize(withReferences));
+		const value = { list: [{ a: 1 }, { a: 1 }], when: new Date(5), big: 2n ** 60n };
+		assert.deepStrictEqual(deserialize(pack(value)), value);
+		assert.deepStrictEqual(deserialize(new Packr({ useRecords: true }).pack(value)), value);
+		const blob = deserialize(inlineBlob({ type: 'text/plain' }, new Packr({ useRecords: false })));
+		assert.strictEqual(Buffer.from(await blob.bytes()).toString(), 'hello');
+	});
+
+	it('leaves the registered handler and blob decoding outside a request as they were', function () {
+		const { deserialize } = contentTypes.get(MSGPACK);
+		const decoded = deserialize(withReferences);
+		assert.strictEqual(decoded[0], decoded[1]);
+		assert.throws(() => getDeserializer(MSGPACK)(withReferences));
+		const blob = deserialize(inlineBlob({ note: [shared, shared] }, sharing));
+		assert.deepStrictEqual(blob.note, [shared, shared]);
+	});
+
+	it('uses a handler an application registered in place of the built-in one', function () {
+		const builtIn = contentTypes.get(MSGPACK);
+		contentTypes.set(MSGPACK, { ...builtIn, deserialize: () => 'from the application' });
+		try {
+			assert.strictEqual(getDeserializer(MSGPACK)(withReferences), 'from the application');
+		} finally {
+			contentTypes.set(MSGPACK, builtIn);
+		}
+	});
+
+	for (const [name, contentType, body, errorName] of [
+		['shared references', MSGPACK, withReferences, 'Error'],
+		['truncated MessagePack', MSGPACK, pack([1, 2, 3]).subarray(0, 3), 'Error'],
+		['truncated CBOR', 'application/cbor', encodeCbor([1, 2, 3]).subarray(0, 3), 'Error'],
+		['malformed JSON', 'application/json', Buffer.from('{"a":'), 'SyntaxError'],
+		['malformed JSON with a long integer', 'application/json', Buffer.from('{"a":1234567890123456,'), 'SyntaxError'],
+		['text in an unsupported charset', 'text/xml; charset=windows-1252', Buffer.from('<a/>'), 'TypeError'],
+		['empty text in an unsupported charset', 'text/xml; charset=windows-1252', Buffer.alloc(0), 'TypeError'],
+	]) {
+		it(`gives ${name} in a body the status 400 and keeps the error class`, async function () {
+			await assert.rejects(readBody(contentType, body), (error) => {
+				assert.strictEqual(error.statusCode, 400);
+				assert.strictEqual(error.constructor.name, errorName);
+				if (errorName === 'TypeError') assert.strictEqual(error.code, 'ERR_UNKNOWN_ENCODING');
+				return true;
+			});
+		});
+	}
+
+	for (const charset of ['UTF-8', '"utf-8"', '"UTF-8"']) {
+		it(`decodes text with charset=${charset} as a charset it knows`, async function () {
+			const body = await readBody(`text/xml; charset=${charset}`, Buffer.from('é'));
+			assert.deepStrictEqual(body, { contentType: 'text/xml', data: 'é' });
+		});
+	}
+
+	it('keeps a status that a MessagePack extension chose, and gives its other errors 400', async function () {
+		addExtension({
+			type: 100,
+			unpack([statusCode]) {
+				throw Object.freeze(Object.assign(new Error('from an extension'), statusCode && { statusCode: 422 }));
+			},
+		});
+		await assert.rejects(readBody(MSGPACK, Buffer.from([0xd4, 100, 1])), { statusCode: 422 });
+		await assert.rejects(readBody(MSGPACK, Buffer.from([0xd4, 100, 0])), {
+			statusCode: 400,
+			message: 'from an extension',
+		});
+	});
+
+	for (const [name, properties] of [
+		['with a status', { statusCode: 422 }],
+		['without one', {}],
+	]) {
+		it(`leaves an error ${name} from an application's deserializer as it is`, async function () {
+			const thrown = Object.freeze(Object.assign(new Error('from the application'), properties));
+			contentTypes.set('application/x-refusing', {
+				deserialize() {
+					throw thrown;
+				},
+			});
+			try {
+				await assert.rejects(readBody('application/x-refusing', Buffer.from('x')), (error) => error === thrown);
+			} finally {
+				contentTypes.delete('application/x-refusing');
+			}
+		});
+	}
 });

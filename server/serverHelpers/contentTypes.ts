@@ -1,6 +1,6 @@
 import { streamAsJSON, stringify, parse } from './JSONStream.ts';
 import { CHECKS_BUDGET } from '../../utility/eventLoopBudget.ts';
-import { pack, unpack, Packr } from 'msgpackr';
+import { pack, unpack, Packr, Unpackr } from 'msgpackr';
 import { decode, Encoder } from 'cbor-x';
 import { createBrotliCompress, brotliCompress, constants } from 'node:zlib';
 import { ClientError, ReadSnapshotExpiredError, SubscriptionOverflowError } from '../../utility/errors/hdbError.ts';
@@ -17,7 +17,7 @@ import {
 	errorToString as harperErrorToString,
 	errorForLog as harperErrorForLog,
 } from '../../utility/logging/harper_logger.ts';
-import { Blob } from '../../resources/blob.ts';
+import { Blob, unpackWithRequestBlobs } from '../../resources/blob.ts';
 // TODO: Only load this if fastify is loaded
 import fp from 'fastify-plugin';
 import { parseMultipartRequest, releaseUnreadUpload } from './multipartParser.ts';
@@ -183,6 +183,10 @@ mediaTypes.set('application/x-msgpack', {
 	deserialize: unpack,
 	q: 0.9,
 });
+const requestUnpackr = new Unpackr({ useRecords: false, structuredClone: false });
+function unpackRequest(data: Buffer): unknown {
+	return unpackWithRequestBlobs(requestUnpackr, data);
+}
 function csvColumns(data: any, target: any, resource: any) {
 	if (typeof data?.getColumns === 'function') return { columns: data.getColumns() };
 	const applied = appliedSelectFor(data, target);
@@ -387,6 +391,22 @@ const genericHandler = {
 };
 mediaTypes.set('*/*', genericHandler);
 mediaTypes.set('', genericHandler);
+const builtInBodyDeserializers = new Map<Deserialize, Deserialize>();
+for (const { deserialize } of mediaTypes.values()) {
+	if (deserialize)
+		builtInBodyDeserializers.set(deserialize, refusingWith400(deserialize === unpack ? unpackRequest : deserialize));
+}
+function refusingWith400(deserialize: Deserialize): Deserialize {
+	return (data) => {
+		try {
+			return deserialize(data);
+		} catch (error) {
+			if (error?.statusCode ?? error?.status) throw error;
+			const reusable = error instanceof Error && Object.isExtensible(error);
+			throw new ClientError(reusable ? error : String(error?.message ?? error), 400);
+		}
+	};
+}
 function initializeSerialization() {
 	const previousStringify = JSONStringify;
 	const useBigInt = envMgr.get(CONFIG_PARAMS.SERIALIZATION_BIGINT) !== false;
@@ -488,7 +508,7 @@ export function registerContentHandlers(app) {
 	});
 	app.addContentTypeParser('application/x-msgpack', { parseAs: 'buffer' }, (req, body, done) => {
 		try {
-			done(null, unpack(body));
+			done(null, unpackRequest(body));
 		} catch (error) {
 			error.statusCode = 400;
 			done(error);
@@ -875,7 +895,7 @@ const BUFFER_ENCODINGS = [
 	'hex',
 ];
 function isBufferEncoding(value: string): value is NodeJS.BufferEncoding {
-	return BUFFER_ENCODINGS.includes(value);
+	return BUFFER_ENCODINGS.includes(value) || BUFFER_ENCODINGS.includes(value.toLowerCase());
 }
 
 /**
@@ -944,11 +964,12 @@ export function getDeserializer(
 	const deserialize = handler?.deserialize || deserializerUnknownType(contentType);
 	if (streaming && streamValues && multipart)
 		return (stream, source) => deserializeMultipartStream(stream, contentTypeString, signalOf(source));
-	if (!streaming) return deserialize;
+	if (!streaming) return deserialize === unpack ? unpackRequest : deserialize;
+	const deserializeBody: Deserialize = multipart
+		? (data) => deserializeMultipartForm(data, contentTypeString)
+		: (builtInBodyDeserializers.get(deserialize) ?? deserialize);
 	return (stream: RequestBodyStream) => {
-		const body = streamToBuffer(stream).then(
-			multipart ? (data) => deserializeMultipartForm(data, contentTypeString) : deserialize
-		);
+		const body = streamToBuffer(stream).then(deserializeBody);
 		if (multipart) body.catch(() => {});
 		return body;
 	};
@@ -959,14 +980,17 @@ function deserializerUnknownType(contentType: ContentType): Deserialize {
 
 	if (contentType.type.startsWith('text/')) {
 		// convert the data to a string since it is text (using the provided charset if specified)
-		if (contentType.parameters?.charset && !isBufferEncoding(contentType.parameters.charset)) {
-			logger.info?.(`Unknown Buffer encoding ${contentType.parameters.charset} in content-type. Proceeding anyways.`);
-		}
-		return (data) => ({
-			contentType: contentType.type,
-			// @ts-expect-error We are okay with passing whatever the user has specified as the encoding to the `toString` method
-			data: data.toString(contentType.parameters?.charset || 'utf-8'),
-		});
+		let charset = contentType.parameters?.charset;
+		if (charset) {
+			if (charset[0] === '"' && charset.at(-1) === '"') charset = charset.slice(1, -1);
+			if (!isBufferEncoding(charset)) {
+				return () => {
+					const error = new TypeError(`Unknown encoding: ${charset}`);
+					throw new ClientError(Object.assign(error, { code: 'ERR_UNKNOWN_ENCODING' }), 400);
+				};
+			}
+		} else charset = 'utf-8';
+		return (data) => ({ contentType: contentType.type, data: data.toString(charset as NodeJS.BufferEncoding) });
 	} else if (contentType.type === 'application/octet-stream') {
 		// use this type as a way of directly transferring binary data (since that is what it means)
 		return (data) => data;

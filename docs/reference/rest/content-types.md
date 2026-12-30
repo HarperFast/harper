@@ -54,6 +54,25 @@ A `select(*)` header starts with the table's declared attributes, so an optional
 
 **When to use**: Ad-hoc data export, spreadsheet workflows, batch data processing. Not recommended for frequent or production API use.
 
+## Request Bodies Harper Refuses
+
+<VersionBadge type="changed" version="v5.5.0" />
+
+A request body that Harper cannot decode answers `400`. Before v5.5.0, the application port answered `500`; the Operations API already answered `400`. A resource that never reads its body still answers for itself, and a [handler you register](#custom-content-types) decides what it accepts and sets the status by throwing an error with a `statusCode`, unless it reuses the built-in `deserialize` function. The Operations API always uses the built-in decoders.
+
+MessagePack encoders can write a value once and refer to it from several places, or from inside itself. In [msgpackr](https://github.com/kriszyp/msgpackr) this is the `structuredClone` option. Harper's built-in MessagePack decoder refuses a request that contains such a reference, and nothing from it is stored. CBOR requests are decoded as before.
+
+| Sent over                                        | Harper answers                          |
+| ------------------------------------------------ | --------------------------------------- |
+| HTTP, on the application port or operations port | `400`                                   |
+| WebSocket                                        | Closes that connection with code `1007` |
+| MQTT, in a publish                               | Sends that client a DISCONNECT          |
+| MQTT, in a will                                  | Refuses the connection in the CONNACK   |
+
+A WebSocket or MQTT connection sends MessagePack when it was opened with `Content-Type: application/x-msgpack`.
+
+Send each value in full instead. Record structures (`useRecords`) are not references and still work, and so does `structuredClone` when no value repeats. Responses are encoded as before.
+
 ## When a Streamed Response Fails
 
 A collection query, or any resource that returns an iterable, is streamed: Harper sends the `200` status and headers, then writes records as it reads them. If reading fails after that, the status can no longer change, so JSON, NDJSON and Server-Sent Events report the failure in the body.
