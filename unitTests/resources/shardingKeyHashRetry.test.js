@@ -74,7 +74,6 @@ const { transaction } = require('#src/resources/transaction');
 				(entry) => entry.tableId === Records.tableId && entry.recordId === id
 			);
 
-		/** Runs `write`, whose first native commit fails with TryAgain after another transaction moved the base. */
 		async function commitThroughRetry(Records, id, write, { concurrently, baseMoved } = {}) {
 			concurrently ??= () => Records.put(id, { id, tag: 'concurrent', body: 'concurrent' });
 			assert.ok(binding, 'the rocksdb-js test hook is available');

@@ -282,7 +282,8 @@ suite(`Sharding (replication pool ${POOL ? 'on' : 'off'})`, { timeout: 600_000 }
 			assert.equal((await get(writer, `SlotKeys/${id}`)).body, 'must reach the owner');
 		} finally {
 			try {
-				await request(writer, 'SlotFreezeOnCommit/', { method: 'POST', body: { id, pids: [] } });
+				const disarmed = await request(writer, 'SlotFreezeOnCommit/', { method: 'POST', body: { id, pids: [] } });
+				assert.equal(disarmed.status, 200, JSON.stringify(disarmed));
 			} finally {
 				for (const pid of pids) resume(pid);
 			}

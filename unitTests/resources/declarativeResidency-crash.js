@@ -296,7 +296,7 @@ if (require.main === module) {
 			const rows = Object.fromEntries(
 				['local', 'remote', 'deleted'].map((id) => {
 					const entry = Table.primaryStore.getEntry(id);
-					return [id, { body: entry?.value?.body, region: entry?.value?.region }];
+					return [id, { body: entry?.value?.body, region: entry?.value?.region, slot: entry?.residencySlot ?? null }];
 				})
 			);
 			writeFileSync(marker, JSON.stringify({ replayed, rows }));

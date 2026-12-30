@@ -1540,9 +1540,9 @@ const { transaction } = require('#src/resources/transaction');
 					assert.equal(replay.code, 0, replay.stderr);
 					const result = JSON.parse(readFileSync(marker, 'utf8'));
 					assert.ok(result.replayed >= 4, JSON.stringify(result));
-					assert.deepEqual(result.rows.local, { body: 'complete', region: 0 }, replay.stderr);
-					assert.deepEqual(result.rows.remote, { region: 1 });
-					assert.equal(result.rows.deleted.body, undefined);
+					assert.deepEqual(result.rows.local, { body: 'complete', region: 0, slot: null }, replay.stderr);
+					assert.deepEqual(result.rows.remote, { region: 1, slot: null });
+					assert.deepEqual(result.rows.deleted, { slot: null });
 				} finally {
 					rmSync(root, { recursive: true, force: true });
 				}
