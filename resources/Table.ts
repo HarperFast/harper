@@ -764,21 +764,26 @@ function sourceImplements(source: any, verb: string): boolean {
 	const handler = source?.[verb];
 	return Boolean(handler && (!handler.reliesOnPrototype || source.prototype?.[verb]));
 }
-const fieldPatchers = new WeakMap<object, boolean>();
-// Decided once and synchronously: RocksDB stages the write while an async source hook still waits.
-function sourcePatches(source: any): boolean {
-	if (sourceImplements(source, 'patch')) return true;
-	if (!source?.patch) return false;
-	let patches = fieldPatchers.get(source);
-	if (patches === undefined) {
+const fieldVerbs = new WeakMap<object, { patch: boolean; put: boolean }>();
+/**
+ * Whether the source has a handler for the verb that may also be a class field, which only an instance shows. Decided
+ * once and synchronously: RocksDB stages the write while an async source hook still waits.
+ */
+function sourceDefines(source: any, verb: 'patch' | 'put'): boolean {
+	if (sourceImplements(source, verb)) return true;
+	if (!source?.[verb]) return false;
+	let verbs = fieldVerbs.get(source);
+	if (!verbs) {
 		try {
-			patches = Boolean(new source(null, {}).patch);
+			const instance = new source(null, {});
+			verbs = { patch: Boolean(instance.patch), put: Boolean(instance.put) };
 		} catch {
-			patches = true; // its constructor needs a request, which the inherited static gives it: that finds a `patch` or refuses
+			// its constructor needs a request, which the inherited static gives it: that finds the handler or refuses
+			verbs = { patch: true, put: true };
 		}
-		fieldPatchers.set(source, patches);
+		fieldVerbs.set(source, verbs);
 	}
-	return patches;
+	return verbs[verb];
 }
 const NOT_FOUND_STATUSES = new Set([404, 410]);
 // Not a thrown Response: REST serves it as the response, reading its body once and merging into its headers.
@@ -7272,7 +7277,7 @@ export function makeTable(options): TableResourceClass {
 					if (source.put) return () => source.put(id, recordUpdate, context);
 					return;
 				}
-				if (options === RESTRICTED_REPLACEMENT ? sourceImplements(source, 'patch') : sourcePatches(source))
+				if (options === RESTRICTED_REPLACEMENT ? sourceImplements(source, 'patch') : sourceDefines(source, 'patch'))
 					return () => source.patch(id, recordUpdate, context);
 				const readable = sourceImplements(source, 'get');
 				// A source that cannot be read is not a cache's: the table's own record is the whole one. A Resource
@@ -7282,7 +7287,10 @@ export function makeTable(options): TableResourceClass {
 					return () => source.put(id, ownRecord, context);
 				}
 				// a restricted replacement is a put, which a `put` that is a class field takes too
-				if (readable && (options === RESTRICTED_REPLACEMENT ? source.put : sourceImplements(source, 'put'))) {
+				if (
+					readable &&
+					(options === RESTRICTED_REPLACEMENT ? sourceDefines(source, 'put') : sourceImplements(source, 'put'))
+				) {
 					putsMergedRecord = true;
 					return () =>
 						when(sourceWriteBase(source, id, context, write, transaction), (base: any) => {
@@ -7336,7 +7344,7 @@ export function makeTable(options): TableResourceClass {
 					(source !== undefined &&
 						((context as any)?.source === source ||
 							// the peer it replicated from forwarded it, as this node would
-							(isReplicationApply(transaction) && (sourcePatches(source) || sourceImplements(source, 'put'))))));
+							(isReplicationApply(transaction) && (sourceDefines(source, 'patch') || sourceDefines(source, 'put'))))));
 
 			const receiverId = this.getId();
 			const closesReceiver =
@@ -15968,7 +15976,10 @@ export function makeTable(options): TableResourceClass {
 			clearTimeout(timer);
 			if (heldFill) heldFill.waiters--;
 			// a write's base is the source's answer to this request, not another request's fill
-			if (writeBase) return getFromSource(source, id, undefined, context, target, false, true);
+			if (writeBase) {
+				if (context?.signal?.aborted) throw requestAbortedError();
+				return getFromSource(source, id, undefined, context, target, false, true);
+			}
 			// what a write left in the cache is not the source's answer, and another worker's lock can be a write's
 			if (context?.noCache && (!heldFill || heldFill.writeBase))
 				return getFromSource(source, id, primaryStore.getEntry(id), context, target);
@@ -16161,19 +16172,21 @@ export function makeTable(options): TableResourceClass {
 							}
 						}
 						if (writeBase) assertHoldsFields(id, updatedRecord);
-						else if (
-							!holdsFields(updatedRecord) &&
+						const answer = updatedRecord;
+						if (typeof answer.toJSON === 'function') {
+							updatedRecord = answer.toJSON();
+							if (writeBase) assertHoldsFields(id, updatedRecord);
+						}
+						if (
+							!(holdsFields(answer) && holdsFields(updatedRecord)) &&
 							!Array.isArray(updatedRecord) &&
 							!ArrayBuffer.isView(updatedRecord) &&
+							!Buffer.isBuffer(answer) && // isStoredAnswer knows it
 							sourceImplements(source, 'put') &&
 							// a restricted replacement is put past a `patch` that is a class field
 							!sourceImplements(source, 'patch')
 						)
 							sourceContext.noCacheStore = true; // stored as an object, a later partial update would take it for the record
-						if (typeof updatedRecord.toJSON === 'function') {
-							updatedRecord = updatedRecord.toJSON();
-							if (writeBase) assertHoldsFields(id, updatedRecord);
-						}
 						// updatedRecord may still be a frozen record (e.g. a reused existingRecord); copy-on-mutate
 						// before stamping the primary key and created/updated times below (records are immutable —
 						// 5.2 record caching relies on it — so we must not write through the frozen object).

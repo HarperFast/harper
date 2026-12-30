@@ -370,6 +370,8 @@ describe('Incremental writes through a caching table to its source', function ()
 				'Response.error()': Response.error(),
 				'Response.error() of undici': UndiciResponse.error(),
 				'Headers': new Headers({ title: 'original' }),
+				'list that toJSON makes an object': Object.assign(['original'], { toJSON: () => ({ title: 'original' }) }),
+				'object that toJSON makes a Map': { toJSON: () => new Map([['title', 'original']]) },
 			};
 			for (const name in FIELDLESS)
 				it(`does not write a source's ${name}, also after a read of it`, async function () {
@@ -800,6 +802,35 @@ describe('Incremental writes through a caching table to its source', function ()
 				land();
 				await assert.rejects(committing);
 				assert.strictEqual(origin.putsStarted, 1);
+			});
+
+			it('does not read the source for a write whose request is aborted while it waits for the lock', async function () {
+				seed(origin, 'cancelled');
+				const answer = gate(origin);
+				const reading = Table.get('cancelled');
+				await waitFor(() => origin.gets === 1);
+				const store = Table.primaryStore;
+				const { tryLock } = store;
+				let waiting = false;
+				store.tryLock = function (key, wake) {
+					const locked = tryLock.call(this, key, wake);
+					if (!locked && wake) waiting = true;
+					return locked;
+				};
+				const controller = new AbortController();
+				try {
+					const patching = Table.patch('cancelled', { title: 'patched' }, { signal: controller.signal });
+					const refused = assert.rejects(patching);
+					await waitFor(() => waiting);
+					controller.abort();
+					answer();
+					await refused;
+				} finally {
+					store.tryLock = tryLock;
+				}
+				await reading;
+				assert.strictEqual(origin.gets, 1);
+				assert.strictEqual(origin.putsStarted, 0);
 			});
 
 			it('loads the whole record after its write where the source answers a conditional read', async function () {
@@ -1708,6 +1739,20 @@ describe('Incremental writes through a caching table to its source', function ()
 				(error) => error.statusCode === 405
 			);
 			assert.strictEqual(origin.puts.length, 0);
+		});
+	});
+
+	describe('a Resource subclass source whose put is a class field', function () {
+		it('stores a change replicated from a peer onto a record it does not hold as a stub', async function () {
+			const origin = makeOrigin();
+			const Table = cachingTable(
+				class extends classSource(origin, []) {
+					put = (record) => replace(origin, this.getId(), record);
+				}
+			);
+			seed(origin, 'from-peer');
+			await applyFromPeer(Table, 'from-peer', { title: 'patched by peer' });
+			assert.ok(isStub(Table, 'from-peer'), 'the replicated change became a live cache entry');
 		});
 	});
 
