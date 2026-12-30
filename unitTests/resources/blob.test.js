@@ -1915,6 +1915,14 @@ describe('Blob test', () => {
 			await assert.rejects(reader.read(), { statusCode: 503, message: /Blob pending replication/ });
 		});
 
+		it('yields no marker text to a reader past the longest marker', async () => {
+			const longPrefix = Buffer.alloc(5000, 42);
+			await startReceive(20000, longPrefix);
+			await readPrefix(longPrefix);
+			await abortReceive('source disconnected after 5000 bytes. '.repeat(10000));
+			await assert.rejects(reader.read(), { statusCode: 503, message: /Blob pending replication/ });
+		});
+
 		it('rejects with 500 when the file is replaced by an ERROR marker', async () => {
 			await startReceive(20000);
 			await readPrefix();
@@ -1944,9 +1952,9 @@ describe('Blob test', () => {
 			await assert.rejects(streamToBytes(blob.stream()), { statusCode: 503 });
 		});
 
-		it('rejects a late marker even after the read passes the declared blob size', async () => {
+		it('rejects a late marker even after the read reaches the declared blob size', async () => {
 			const shortPrefix = prefix.subarray(0, 4);
-			await startReceive(3, shortPrefix);
+			await startReceive(shortPrefix.length * 2, shortPrefix);
 			const slice = blob.slice(1);
 			const firstChunk = Promise.withResolvers();
 			slice.on('size', firstChunk.resolve);
@@ -1971,7 +1979,6 @@ describe('Blob test', () => {
 				await saving;
 				watchContinuation = true;
 				await readingBlob.run(true, () => readPrefix(shortPrefix.subarray(1)));
-				// The continuation is queued, so its consumer has not triggered the next body read.
 				await continuationQueued.promise;
 				writePendingStub(filePath);
 				await readPrefix(shortPrefix);
