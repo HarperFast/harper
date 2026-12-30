@@ -7,6 +7,7 @@ const {
 	compareBigintToText,
 	compareNumeric,
 	compareValues,
+	dateTextEpoch,
 	looseEquals,
 	readText,
 	strictEquals,
@@ -627,6 +628,48 @@ describe('sqlEngine value comparison and keys', () => {
 			for (let depth = 0; depth < 200000; depth++) nested = [nested];
 			assert.throws(() => valueKey(nested), RangeError);
 			assert.strictEqual(valueKey([1n]), '[1]');
+		});
+	});
+
+	describe('dateTextEpoch reads ISO date text', () => {
+		const midnight = Date.UTC(2025, 0, 1);
+
+		it('in UTC when the text names no zone, whatever the process time zone is', () => {
+			const { TZ } = process.env;
+			try {
+				for (const zone of ['UTC', 'America/New_York', 'Asia/Kolkata']) {
+					process.env.TZ = zone;
+					for (const text of ['2025-01-01', '2025-01-01T00:00', '2025-01-01T00:00:00', '2025-01-01 00:00:00.000'])
+						assert.strictEqual(dateTextEpoch(text), midnight, `${zone} ${text}`);
+				}
+			} finally {
+				if (TZ === undefined) delete process.env.TZ;
+				else process.env.TZ = TZ;
+			}
+		});
+
+		it('by its own zone when it names one', () => {
+			assert.strictEqual(dateTextEpoch('2025-01-01T00:00:00Z'), midnight);
+			assert.strictEqual(dateTextEpoch('2025-01-01 05:30:00+05:30'), midnight);
+			assert.strictEqual(dateTextEpoch('2024-02-29T23:00:00-05:00'), Date.UTC(2024, 2, 1, 4));
+		});
+
+		it('at and before 1970, and in a year below 100', () => {
+			assert.strictEqual(dateTextEpoch('1970-01-01'), 0);
+			assert.strictEqual(dateTextEpoch('1969-12-31'), -86400000);
+			assert.strictEqual(new Date(dateTextEpoch('0050-01-01')).toISOString(), '0050-01-01T00:00:00.000Z');
+		});
+
+		it('as NaN when the day or time does not exist', () => {
+			for (const text of ['2025-02-29', '2025-02-31', '2025-04-31T00:00:00Z', '2025-13-01', '2025-00-10', '2025-01-32'])
+				assert.ok(Number.isNaN(dateTextEpoch(text)), text);
+			for (const text of ['2025-01-01T25:00', '2025-01-01 00:60:00', '2025-01-01T00:00:00+25:00'])
+				assert.ok(Number.isNaN(dateTextEpoch(text)), text);
+		});
+
+		it('and leaves other text alone', () => {
+			for (const text of ['', '2025', '2025-01', '2025-1-1', '2025/01/01', ' 2025-01-01', '2025-01-01x', 'abc'])
+				assert.strictEqual(dateTextEpoch(text), undefined, text);
 		});
 	});
 });

@@ -7,7 +7,7 @@ const assert = require('node:assert');
 const { setupTestDBPath } = require('../testUtils');
 const { table, databases } = require('#src/resources/databases');
 const { loadGQLSchema } = require('#src/resources/graphql');
-const { SQL_VALUE } = require('#src/resources/search');
+const { SQL_VALUE, STRING_CHECK } = require('#src/resources/search');
 const { setMainIsWorker } = require('#src/server/threads/manageThreads');
 const { evaluateSQL } = require('#src/sqlTranslator/index');
 const { runWithOperationAuthorizationBypass } = require('#src/server/serverHelpers/operationAuthorizationState');
@@ -306,6 +306,381 @@ describe('SQL v2 reads a pushed literal as SQL, not as URL text', function () {
 			}
 		await sql(`DELETE FROM test.SqlPushdownLiteralStamped WHERE at < '2024-01-01T00:00:00Z'`);
 		assert.deepStrictEqual(await stamped(`id > 0`), [2, 4]);
+	});
+
+	describe('a quoted date or zoneless datetime on an untyped column', () => {
+		const CUTOFF = Date.parse('2025-01-01T00:00:00Z');
+		const VALUES = [
+			CUTOFF - 1000,
+			CUTOFF,
+			CUTOFF + 1000,
+			5,
+			new Date(CUTOFF - 1000),
+			new Date(CUTOFF),
+			new Date(CUTOFF + 1000),
+			'2024-12-31T23:59:59.000Z',
+			'2025-01-01T00:00:00.000Z',
+			'2025-01-01T00:00:01.000Z',
+			'2024-12-31',
+			'2025-01-01',
+			'2025-01-02',
+			'abc',
+			'',
+			true,
+			null,
+		];
+		const orderTo = (value, text) => {
+			if (typeof value === 'string') return value < text ? -1 : value > text ? 1 : 0;
+			if (typeof value === 'boolean') return -1;
+			const zoned = text.length === 10 ? text : `${text.replace(' ', 'T')}Z`;
+			return Number(value) - Date.parse(zoned);
+		};
+		const HOLDS = { '<': (o) => o < 0, '<=': (o) => o <= 0, '>': (o) => o > 0, '>=': (o) => o >= 0 };
+		const expect = (...bounds) =>
+			VALUES.flatMap((value, index) =>
+				value !== null && bounds.every(([op, text]) => HOLDS[op](orderTo(value, text))) ? [index + 1] : []
+			);
+		const all = VALUES.map((_value, index) => index + 1);
+		const dated = async (where, engine) =>
+			ids(await sql(`SELECT id FROM test.SqlPushdownLiteralDates WHERE ${where}`, engine));
+		const everyWay = async (predicate, expected) => {
+			for (const engine of ['new', 'auto'])
+				for (const where of [
+					`vi ${predicate('vi')}`,
+					`grp = 'g' AND vi ${predicate('vi')}`,
+					`(vi ${predicate('vi')} OR id = 99)`,
+					`grp = 'g' AND v ${predicate('v')}`,
+					`grp = 'g' AND (vi ${predicate('vi')} OR LENGTH(grp) > 5)`,
+				])
+					assert.deepStrictEqual(await dated(where, engine), expected, `${engine}: ${where}`);
+		};
+
+		async function seedDates() {
+			for (const [index, value] of VALUES.entries())
+				await tables.Dates.put({ id: index + 1, grp: 'g', v: value, vi: value, mark: null });
+		}
+
+		before(async () => {
+			tables.Dates = table({
+				table: 'SqlPushdownLiteralDates',
+				database: 'test',
+				attributes: [
+					{ name: 'id', isPrimaryKey: true },
+					{ name: 'grp', indexed: true },
+					{ name: 'v' },
+					{ name: 'vi', indexed: true },
+					{ name: 'mark' },
+				],
+			});
+			await seedDates();
+		});
+		afterEach(seedDates);
+
+		for (const text of ['2025-01-01', '2025-01-01T00:00:00', '2025-01-01 00:00:00', '2025-01-01T00:00']) {
+			for (const op of Object.keys(HOLDS)) {
+				it(`${op} '${text}' selects each stored kind on its side`, () =>
+					everyWay(() => `${op} '${text}'`, expect([op, text])));
+				it(`UPDATE and DELETE WHERE vi ${op} '${text}' leave the other rows`, async () => {
+					const expected = expect([op, text]);
+					await sql(`UPDATE test.SqlPushdownLiteralDates SET mark = 'hit' WHERE vi ${op} '${text}'`, 'auto');
+					const marked = [];
+					for await (const row of tables.Dates.search({ select: ['id', 'mark'], allowFullScan: true }))
+						if (row.mark === 'hit') marked.push(row);
+					assert.deepStrictEqual(ids(marked), expected, 'UPDATE');
+					await sql(`DELETE FROM test.SqlPushdownLiteralDates WHERE vi ${op} '${text}'`, 'auto');
+					assert.deepStrictEqual(
+						await dated('id > 0'),
+						all.filter((id) => !expected.includes(id)),
+						'DELETE'
+					);
+				});
+			}
+		}
+
+		it('bounds a range on both sides, alone and beside another spelling', async () => {
+			const from = '2024-06-01';
+			for (const to of ['2025-01-01', '2025-01-01T00:00:00', '2025-01-01 00:00:01']) {
+				await everyWay(() => `BETWEEN '${from}' AND '${to}'`, expect(['>=', from], ['<=', to]));
+				await everyWay((column) => `> '${from}' AND ${column} < '${to}'`, expect(['>', from], ['<', to]));
+			}
+			const iso = '2025-01-01T00:00:00Z';
+			assert.deepStrictEqual(await dated(`vi >= '${from}' AND vi < '${iso}'`), [1, 5, 8, 9, 11, 12]);
+		});
+
+		it('excludes the rows between, in NOT BETWEEN', async () => {
+			const inside = expect(['>=', '2024-06-01'], ['<=', '2025-01-01']);
+			assert.deepStrictEqual(
+				await dated(`grp = 'g' AND vi NOT BETWEEN '2024-06-01' AND '2025-01-01'`),
+				all.filter((id) => VALUES[id - 1] !== null && !inside.includes(id))
+			);
+		});
+
+		it('selects no number or Date by a day or time that does not exist, and strings as text', async () => {
+			const strings = (holds) =>
+				VALUES.flatMap((value, index) => (typeof value === 'string' && holds(value) ? [index + 1] : []));
+			for (const text of ['2025-02-31', '2025-13-01', '2025-01-01T25:00:00', '2025-02-30 00:00:00']) {
+				await everyWay(
+					() => `>= '${text}'`,
+					strings((value) => value >= text)
+				);
+				await everyWay(() => `<= '${text}'`, [...strings((value) => value <= text), 16]);
+			}
+			assert.deepStrictEqual(
+				await dated(`vi >= '2025-13-01T00:00:00Z'`),
+				strings((value) => value >= '2025-13-01T00:00:00Z')
+			);
+		});
+
+		it('splits system timestamps no type declares by the day they were written', async () => {
+			const Stamped = table({
+				table: 'SqlPushdownLiteralCreated',
+				database: 'test',
+				attributes: [
+					{ name: 'id', isPrimaryKey: true },
+					{ name: '__createdtime__', indexed: true },
+					{ name: '__updatedtime__', indexed: true },
+				],
+			});
+			for (const [id, time] of [
+				[1, CUTOFF - 1],
+				[2, CUTOFF],
+				[3, CUTOFF + 1],
+			])
+				await Stamped.put({ id }, { timestamp: time });
+			const created = async (where) => ids(await sql(`SELECT id FROM test.SqlPushdownLiteralCreated WHERE ${where}`));
+			assert.deepStrictEqual(await created(`__createdtime__ < '2025-01-01'`), [1]);
+			assert.deepStrictEqual(await created(`__updatedtime__ >= '2025-01-01'`), [2, 3]);
+			await sql(`DELETE FROM test.SqlPushdownLiteralCreated WHERE __createdtime__ < '2025-01-01'`);
+			assert.deepStrictEqual(await created(`id > 0`), [2, 3]);
+		});
+
+		it('keeps the text order of a typed column, and of a full ISO date the row filter reads', async () => {
+			for (const type of ['Int', 'Float'])
+				assert.deepStrictEqual(await mirror(type, `< '2025-01-01'`), await select(type, `vi < '2025-01-01'`), type);
+			const numbers = VALUES.flatMap((value, index) => (typeof value === 'number' ? [index + 1] : []));
+			const found = await dated(`grp = 'g' AND v < '2025-01-01T00:00:00Z'`);
+			assert.deepStrictEqual(
+				found.filter((id) => numbers.includes(id)),
+				numbers
+			);
+			const window = `v >= '2024-12-01T00:00:00Z' AND v < '2025-01-01T00:00:01Z'`;
+			assert.deepStrictEqual(
+				await dated(`${window.replaceAll('v ', 'vi ')} AND (vi >= 0 OR LENGTH(grp) = 9)`),
+				await dated(window.replaceAll('v ', 'vi '))
+			);
+		});
+	});
+
+	describe('a range from an unquoted number to a quoted bound on an untyped column', () => {
+		const VALUES = [-5, 0, 5, 20, 25, '-5', ' -5', '15', '5', '100', 'abc', '', null, true, false];
+		const mixed = async (where, engine) =>
+			ids(await sql(`SELECT id FROM test.SqlPushdownLiteralMixed WHERE ${where}`, engine));
+		const seed = async () => {
+			for (const [index, value] of VALUES.entries())
+				await tables.Mixed.put({ id: index + 1, grp: 'g', v: value, vi: value });
+		};
+
+		before(async () => {
+			tables.Mixed = table({
+				table: 'SqlPushdownLiteralMixed',
+				database: 'test',
+				attributes: [
+					{ name: 'id', isPrimaryKey: true },
+					{ name: 'grp', indexed: true },
+					{ name: 'v' },
+					{ name: 'vi', indexed: true },
+					{ name: 'w', indexed: true },
+				],
+			});
+			await seed();
+		});
+		afterEach(async () => {
+			await sql(`DELETE FROM test.SqlPushdownLiteralMixed WHERE id > ${VALUES.length}`);
+			await seed();
+		});
+
+		for (const range of [
+			(v) => `${v} BETWEEN 0 AND '20'`,
+			(v) => `${v} >= 0 AND ${v} <= '20'`,
+			(v) => `0 < ${v} AND '20' > ${v}`,
+			(v) => `${v} >= 0 AND ${v} >= '1' AND ${v} <= '20'`,
+			(v) => `${v} BETWEEN 10 AND '20'`,
+			(v) => `${v} BETWEEN 5 AND 'zzz'`,
+			(v) => `${v} > 1 AND ${v} < '2025-01-01'`,
+			(v) => `${v} BETWEEN true AND '20'`,
+		]) {
+			it(`${range('v')} selects the rows of its unindexed mirror`, async () => {
+				let expected = await mixed(`grp = 'g' AND ${range('v')}`, 'new');
+				// a separate `v >= 0` seeks no boolean, which sorts below every number
+				if (!range('v').includes('BETWEEN')) expected = expected.filter((id) => id !== 14 && id !== 15);
+				assert.ok(expected.length > 0);
+				for (const engine of ['new', 'auto']) {
+					assert.deepStrictEqual(await mixed(range('vi'), engine), expected, engine);
+					assert.deepStrictEqual(await mixed(`grp = 'g' AND ${range('vi')}`, engine), expected, engine);
+					assert.deepStrictEqual(
+						await mixed(`((${range('vi')}) OR id = 6)`, engine),
+						[...new Set([...expected, 6])].sort((a, b) => a - b),
+						`${engine}, in an OR`
+					);
+				}
+			});
+		}
+
+		it('leaves out the string below the number, also behind ORDER BY and LIMIT and in a DELETE', async () => {
+			for (const [range, all, sort, expected] of [
+				[`vi BETWEEN 0 AND '20'`, [2, 3, 4, 8, 10, 12, 14, 15], 'vi DESC', [8, 10, 12, 4]],
+				[`vi BETWEEN 0 AND '20'`, [2, 3, 4, 8, 10, 12, 14, 15], 'vi', [15, 14, 2, 3]],
+				[`vi >= 0 AND vi <= '20'`, [2, 3, 4, 8, 10, 12], 'id DESC', [12, 10, 8, 4]],
+			]) {
+				assert.deepStrictEqual(await mixed(range), all, range);
+				const page = await sql(`SELECT id FROM test.SqlPushdownLiteralMixed WHERE ${range} ORDER BY ${sort} LIMIT 4`);
+				assert.deepStrictEqual(
+					page.map((row) => row.id),
+					expected,
+					`${range} ${sort}`
+				);
+			}
+			await sql(`DELETE FROM test.SqlPushdownLiteralMixed WHERE vi BETWEEN 0 AND '20'`);
+			assert.deepStrictEqual(await mixed(`grp = 'g'`), [1, 5, 6, 7, 9, 11, 13]);
+		});
+
+		it('checks a list element by element', async () => {
+			for (const [id, vi] of [
+				[20, [10]],
+				[21, ['-5']],
+				[22, ['-5', 10]],
+				[23, ['-5', '15']],
+			])
+				await tables.Mixed.put({ id, grp: 'list', vi });
+			for (const where of [`grp = 'list' AND vi BETWEEN 2 AND '20'`, `vi BETWEEN 2 AND '20' AND grp = 'list'`])
+				assert.deepStrictEqual([...new Set(await mixed(where))], [20, 22, 23], where);
+			await tables.Mixed.put({ id: 24, grp: 'spread', vi: ['10', '30'], w: 1 });
+			await tables.Mixed.put({ id: 25, grp: 'spread', vi: [Date.UTC(2025, 0, 1), Date.UTC(2025, 11, 1)], w: 1 });
+			for (const [low, high] of [
+				['15', '25'],
+				['2025-03-01', '2025-06-01'],
+			])
+				for (const where of [
+					`vi >= '${low}' AND vi <= '${high}' AND w = 1`,
+					`vi >= '${low}' AND w = 1 AND vi <= '${high}'`,
+					`w = 1 AND vi >= '${low}' AND vi <= '${high}'`,
+				])
+					for (const whole of [where, `(${where} OR id = 999)`])
+						assert.deepStrictEqual(
+							await mixed(`${whole} AND id = ${low === '15' ? 24 : 25}`),
+							[],
+							`${whole}: no element is in the range`
+						);
+			for (const more of [`vi >= '0'`, `vi >= '0' AND (w >= '1' AND w <= '9')`])
+				assert.deepStrictEqual(
+					await mixed(`(vi >= '15' AND vi <= '25' AND ${more} OR id = 999) AND grp = 'spread'`),
+					[],
+					`${more} takes no pair apart`
+				);
+		});
+
+		it('is exact in each branch of an OR whose other branch the index reads its own way', async () => {
+			const created = Date.parse('2026-01-01T00:00:00Z');
+			for (const [id, w] of [
+				[30, 123],
+				[31, '123'],
+				[32, true],
+				[33, created],
+				[34, 5],
+			])
+				await tables.Mixed.put({ id, grp: 'or', vi: '-5', w });
+			for (const [branch, expected] of [
+				[`w = '123'`, [31]],
+				[`w = 'true'`, [32]],
+				[`w > '2025-01-01T00:00:00Z'`, [33]],
+				[`w < '2025-01-01T00:00:00Z'`, [30, 31, 32, 34]],
+			])
+				for (const where of [
+					`(vi BETWEEN 0 AND '20' OR ${branch})`,
+					`((vi >= 0 AND vi <= '20') OR ${branch})`,
+					`(${branch} OR vi BETWEEN 0 AND '20')`,
+				])
+					for (const engine of ['new', 'auto'])
+						assert.deepStrictEqual(await mixed(`${where} AND grp = 'or'`, engine), expected, `${engine} ${where}`);
+			await sql(`DELETE FROM test.SqlPushdownLiteralMixed WHERE (vi BETWEEN 0 AND '20' OR w = '123') AND grp = 'or'`);
+			assert.deepStrictEqual(await mixed(`grp = 'or'`), [30, 32, 33, 34]);
+		});
+
+		it('pairs the bounds one AND holds, and no others', async () => {
+			for (const [id, w] of [
+				[50, 123],
+				[51, 'abcd'],
+				[52, true],
+			])
+				await tables.Mixed.put({ id, grp: 'joined', vi: id === 52 ? true : '-5', w });
+			await tables.Mixed.put({ id: 53, grp: 'joined', vi: 5, w: 1 });
+			await tables.Mixed.put({ id: 54, grp: 'joined', vi: '-5', w: 1 });
+			for (const [where, expected] of [
+				[`vi >= 0 AND vi <= '20.0'`, [53]],
+				[`vi >= '0' AND vi <= '20.0'`, [52, 53]],
+				[`vi >= '0' AND vi <= '20' AND vi <= '20.0'`, [52, 53]],
+				[`vi >= 0 AND vi <= '20' AND vi <= '9'`, [53]],
+				[`vi >= 0 AND vi <= '9007199254740993'`, [53]],
+				[`(vi >= 0 AND vi <= '20' AND w = 1 OR id = 999)`, [53]],
+				[`(w = 1 AND (vi >= 0 AND vi <= '20') OR id = 999)`, [53]],
+				// alone, `vi >= 0` selects every string
+				[`vi >= 0`, [50, 51, 53, 54]],
+				[`vi >= 0 AND (vi <= '20' OR id = 999)`, [50, 51, 53, 54]],
+				[`vi >= 0 AND (vi <= '20' OR LENGTH(w) = 99)`, [50, 51, 53, 54]],
+				[`(vi >= 0 OR id = 999) AND vi <= '9007199254740993'`, [50, 51, 53, 54]],
+				[`vi >= 0 AND (vi < '!' OR id = 50)`, [50, 53]],
+				[`vi >= 0 AND vi NOT BETWEEN 'a' AND 'z'`, [50, 51, 53, 54]],
+				[`((vi >= 0 AND vi >= '0') OR id = 999)`, [53]],
+			])
+				for (const engine of ['new', 'auto'])
+					assert.deepStrictEqual(await mixed(`${where} AND grp = 'joined'`, engine), expected, `${engine} ${where}`);
+			assert.deepStrictEqual(
+				await mixed(`(vi >= 0 OR id = 999) AND vi <= '9007199254740993' AND id > 49 AND id < 55`),
+				[50, 51, 53, 54]
+			);
+		});
+
+		it('tests the element behind a key too long for the index, not another one', async () => {
+			await tables.Mixed.put({ id: 70, grp: 'long', vi: [' '.repeat(300) + '-5', '15'] });
+			await tables.Mixed.put({ id: 71, grp: 'long', vi: ' '.repeat(300) + '-5' });
+			const found = [];
+			for await (const { id } of tables.Mixed.search({
+				conditions: [
+					{ attribute: 'vi', comparator: 'between', value: ['', '20'], [STRING_CHECK]: (text) => Number(text) >= 0 },
+				],
+				select: ['id', 'v'],
+				[SQL_VALUE]: true,
+			}))
+				found.push(id);
+			assert.ok(!found.includes(71));
+			assert.strictEqual(found.filter((id) => id === 70).length, 1, 'only for its other element');
+		});
+
+		it('reads a string longer than an index key in the snapshot of its scan', async function () {
+			// LMDB keeps no read snapshot across a commit in the same thread
+			if (process.env.HARPER_STORAGE_ENGINE === 'lmdb') this.skip();
+			const long = (number) => ' '.repeat(300) + number;
+			for (const [id, number] of [
+				[40, 10],
+				[41, 11],
+				[42, -5],
+			])
+				await tables.Mixed.put({ id, vi: long(number) });
+			const scan = tables.Mixed.search({
+				conditions: [
+					{ attribute: 'vi', comparator: 'between', value: ['', '!'], [STRING_CHECK]: (text) => Number(text) >= 0 },
+				],
+				select: ['id', 'v'],
+				[SQL_VALUE]: true,
+			})[Symbol.asyncIterator]();
+			const found = [(await scan.next()).value.id];
+			await tables.Mixed.put({ id: 41, vi: -5 });
+			for (let step = await scan.next(); !step.done; step = await scan.next()) found.push(step.value.id);
+			assert.deepStrictEqual(
+				found.filter((id) => id >= 40),
+				[40, 41]
+			);
+		});
 	});
 
 	const WRITES = [

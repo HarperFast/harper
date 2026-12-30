@@ -7,16 +7,16 @@
  * Indexes and `filterByType` order values by `compareKeys`: null < false < true < numbers < strings.
  */
 
-import { compareValues, isBigintSpelling, stringToNumber } from '../expressions/values.ts';
-import { ISO_DATE } from '../../utility/common_utils.ts';
+import { compareValues, dateTextEpoch, isBigintSpelling, stringToNumber } from '../expressions/values.ts';
 
 export type Comparator = 'equals' | 'ne' | 'lt' | 'le' | 'gt' | 'ge';
 type RangeComparator = 'lt' | 'le' | 'gt' | 'ge';
-type Bound = [value: unknown, comparator: RangeComparator];
+export type Bound = [value: unknown, comparator: RangeComparator];
 
 export interface Seek {
 	comparator: string;
 	value: unknown;
+	check?: (text: string) => boolean;
 }
 
 /** No index condition selects the residual's rows: the conjunct stays a residual. */
@@ -74,12 +74,15 @@ export function readBound(value: unknown, attribute: ReadAttribute | undefined, 
 	return [{ comparator, value }];
 }
 
-/** The seeks for a range of one or two bounds (BETWEEN is `ge` and `le`). */
-export function readRange(bounds: Bound[], attribute: ReadAttribute | undefined): BoundReading {
+/**
+ * The seeks for a range (BETWEEN is `ge` and `le`). `floors`: unquoted lower bounds AND-ed with it, whose own seeks
+ * select every string.
+ */
+export function readRange(bounds: Bound[], attribute: ReadAttribute | undefined, floors?: Bound[]): BoundReading {
 	const type = typeOf(attribute);
 	if (type === 'Boolean') return booleanSeeks(bounds) ?? [{ comparator: 'gt', value: true }];
 	if ((type === undefined || type === 'Any') && bounds.some(([value]) => typeof value === 'string'))
-		return readMixedRange(bounds);
+		return readMixedRange(bounds, floors);
 	const read: Bound[] = [];
 	for (const [value, comparator] of bounds) {
 		const bound = boundValue(value, type);
@@ -134,12 +137,6 @@ interface End {
 	inclusive: boolean;
 }
 
-/**
- * A range with a quoted bound on an untyped attribute. The residual reads each stored kind its own way: a boolean
- * by 0 or 1, a number by number, a string as text against a quoted bound; so each kind gets its own seek. A string
- * against an unquoted bound is read as the index orders it (after every number), not by its number. ISO date text
- * bounds numbers (and Dates) by its epoch, as `autoCast` read it, where the residual orders every number below it.
- */
 // Beyond 2^53 a double is the key of several integers, and a stored bigint near it can sort on either side of it,
 // so the index cannot select what the residual's exact comparison does.
 // so is the double a decimal or exponent spelling rounds to an integer, and text read as an infinity
@@ -149,7 +146,13 @@ export function isAmbiguousKey(text: string, n: number): boolean {
 	return Number.isInteger(n) && (!Number.isSafeInteger(n) || /[.eE]/.test(text));
 }
 
-function readMixedRange(bounds: Bound[]): BoundReading {
+/**
+ * A range with a quoted bound on an untyped attribute. The residual reads each stored kind its own way: a boolean
+ * by 0 or 1, a number by number, a string as text against a quoted bound; so each kind gets its own seek. A string
+ * sorts after an unquoted bound, unless a quoted one closes the range: then it is also read by its number (`'-5'` in
+ * `v BETWEEN 0 AND '20'`). ISO date text bounds numbers and Dates by its epoch, and no real time selects none of them.
+ */
+function readMixedRange(bounds: Bound[], floors?: Bound[]): BoundReading {
 	if (bounds.some(([value]) => typeof value === 'string' && isAmbiguousKey(value, stringToNumber(value))))
 		return WITHHELD;
 	const seeks = booleanSeeks(bounds) ?? [];
@@ -159,36 +162,40 @@ function readMixedRange(bounds: Bound[]): BoundReading {
 	let textLow: End = { value: '', inclusive: true };
 	let textHigh: End | undefined;
 	let texts = true;
+	let floor: End | undefined;
+	if (floors)
+		for (const [value, comparator] of floors) floor = tightest(floor, { value, inclusive: comparator === 'ge' });
 	for (const [value, comparator] of bounds) {
 		const lower = comparator === 'gt' || comparator === 'ge';
 		const inclusive = comparator === 'ge' || comparator === 'le';
-		const n =
-			typeof value === 'string' && isDateText(value, bounds) ? new Date(value).getTime() : numericReading(value);
-		// text shaped like a date that is none (month 13) would leave the numbers unbounded
-		if (n !== n && typeof value === 'string' && isDateText(value, bounds)) return WITHHELD;
+		const epoch = typeof value === 'string' ? dateTextEpoch(value) : undefined;
+		const n = epoch ?? numericReading(value);
 		if (n === n) {
 			if (lower) numberLow = tighter(numberLow, { value: n, inclusive }, 1);
 			else numberHigh = tighter(numberHigh, { value: n, inclusive }, -1);
-		} else if (lower) numbers = false; // no number sorts after text with no numeric reading
+		} else if (lower || epoch !== undefined) numbers = false; // none sorts after text, or on a side of a date that is none
 		if (typeof value === 'string') {
 			if (lower) textLow = tighter(textLow, { value, inclusive }, 1);
 			else textHigh = textHigh ? tighter(textHigh, { value, inclusive }, -1) : { value, inclusive };
-		} else if (!lower) texts = false; // every string sorts after a number
+		} else if (!lower)
+			texts = false; // every string sorts after a number
+		else floor = tightest(floor, { value, inclusive });
 	}
 	if (numbers && isInterval(numberLow, numberHigh)) seeks.push(interval(numberLow, numberHigh));
 	if (texts && !textHigh) seeks.push({ comparator: textLow.inclusive ? 'ge' : 'gt', value: textLow.value });
-	else if (texts && isInterval(textLow, textHigh)) seeks.push(interval(textLow, textHigh));
+	else if (texts && isInterval(textLow, textHigh)) {
+		const seek = interval(textLow, textHigh);
+		if (floor) {
+			const { value, inclusive } = floor;
+			seek.check = (text) => holds(compareValues(text, value), inclusive ? 'ge' : 'gt');
+		}
+		seeks.push(seek);
+	}
 	// no key sorts between false and true
 	return seeks.length > 0 ? seeks : [{ comparator: 'gtlt', value: [false, true] }];
 }
 
-const DATE_ONLY = /^\d{4}-[01]\d-[0-3]\d$/;
-
-// ISO date text, or a date-only bound beside one (BETWEEN '2024-01-01T00:00:00Z' AND '2024-06-01')
-function isDateText(value: string, bounds: Bound[]): boolean {
-	if (ISO_DATE.test(value)) return true;
-	return DATE_ONLY.test(value) && bounds.some(([other]) => typeof other === 'string' && ISO_DATE.test(other));
-}
+const tightest = (floor: End | undefined, next: End) => (floor ? tighter(floor, next, 1) : next);
 
 // the end that admits fewer values: for a lower end (`direction` 1) the greater one
 function tighter(current: End, next: End, direction: 1 | -1): End {

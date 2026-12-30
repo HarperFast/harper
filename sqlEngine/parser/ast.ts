@@ -75,7 +75,9 @@ export interface SortNode {
 	nullsFirst?: boolean;
 }
 
-export type BinaryOp = '=' | '!=' | '<>' | '<' | '<=' | '>' | '>=' | '+' | '-' | '*' | '/' | '%' | '||';
+export type RangeOp = '<' | '<=' | '>' | '>=';
+
+export type BinaryOp = '=' | '!=' | '<>' | RangeOp | '+' | '-' | '*' | '/' | '%' | '||';
 
 export type ExprNode =
 	| { kind: 'column'; table?: string; name: string }
@@ -91,4 +93,6 @@ export type ExprNode =
 	| { kind: 'aggCall'; name: string; arg: ExprNode | { kind: 'star' }; distinct?: boolean }
 	| { kind: 'cast'; expr: ExprNode; targetType: SqlType }
 	| { kind: 'star'; table?: string }
-	| { kind: 'subquery'; query: SelectNode; correlated: boolean };
+	| { kind: 'subquery'; query: SelectNode; correlated: boolean }
+	// made by the optimizer, never parsed
+	| { kind: 'dateBound'; expr: ExprNode; op: RangeOp; text: string; epoch: number };
