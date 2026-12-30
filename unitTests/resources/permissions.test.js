@@ -891,6 +891,31 @@ describe('Attribute permissions that omit the primary key (harper#3284)', () => 
 		}
 	}
 
+	it('refuses a restricted replacement to a source without put before it reads the source', async function () {
+		let gets = 0;
+		class ReadOnlySource extends Resource {
+			get() {
+				gets++;
+				return { id: this.getId(), title: 'seed' };
+			}
+		}
+		const Cached = table({
+			table: 'AttrPermReadOnlySource',
+			database: 'attribute_permissions',
+			attributes: [{ name: 'id', isPrimaryKey: true }, { name: 'title' }, { name: 'owner' }, { name: 'secret' }],
+		});
+		Cached.sourcedFrom(ReadOnlySource);
+		const permission = title_owner_user.role.permission.attribute_permissions.tables.AttrPermDoc;
+		const user = {
+			role: { permission: { attribute_permissions: { tables: { AttrPermReadOnlySource: permission } } } },
+		};
+		await assert.rejects(
+			async () => Cached.put('read-only', { title: 'restricted' }, { user, authorize: true }),
+			(error) => error.statusCode === 405
+		);
+		assert.strictEqual(gets, 0);
+	});
+
 	for (const loadAsInstance of [true, false]) {
 		it(`keeps a permitted non-callable then field (loadAsInstance=${loadAsInstance})`, async function () {
 			class ThenDoc extends DocTable {
