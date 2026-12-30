@@ -179,6 +179,7 @@ function main(mode, formatMode, framingMode) {
 	if (framingPaths.length > 0 || framingConfigurationProblem)
 		console.log(`framing-verdict [${framingMode}]: ${framing.exempt ? `exempt: ${framing.exempt}` : framing.detail}`);
 	if (r.lateNotice) console.log(`::notice::${r.lateNotice}`);
+	if (r.unknownNotice) console.log(`::notice::${r.unknownNotice}`);
 	if (r.pass && !r.exempt && !r.compliant)
 		console.error(
 			`::warning::${r.detail} — the dispatch gate will block at review time if the fleet's review finds issues`
