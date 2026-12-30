@@ -17,6 +17,7 @@ const {
 	suspendDatabaseCommits,
 } = require('#src/resources/DatabaseTransaction');
 const { RequestTarget } = require('#src/resources/RequestTarget');
+const { Response: UndiciResponse } = require('undici');
 const { logger } = require('#src/utility/logging/logger');
 const { REPLICATION_APPLY, setDatabaseLiveGuard } = require('#src/resources/databaseLiveGuard');
 
@@ -359,9 +360,20 @@ describe('Incremental writes through a caching table to its source', function ()
 
 			it('does not write an answer that has no fields', async function () {
 				seed(origin, 'fieldless');
-				const answers = [Buffer.from('original'), new Uint8Array(4), new ArrayBuffer(4), [{ title: 'original' }]];
-				// a Response that carries a network error has the status 0
-				for (origin.answer of [...answers, Response.error()])
+				const answers = [
+					Buffer.from('original'),
+					new Uint8Array(4),
+					new ArrayBuffer(4),
+					[{ title: 'original' }],
+					new Map([['title', 'original']]),
+					new Set(['original']),
+					new Blob(['original']),
+					createBlob(Buffer.from('original')),
+					// these have the status 0
+					Response.error(),
+					UndiciResponse.error(),
+				];
+				for (origin.answer of answers)
 					await assert.rejects(
 						async () => Table.patch('fieldless', { title: 'patched' }),
 						(error) => error.statusCode === 502
@@ -1030,26 +1042,8 @@ describe('Incremental writes through a caching table to its source', function ()
 					const reading = Table.get('reread', { noCache: true });
 					proceed();
 					assert.strictEqual((await reading).title, 'patched');
+					assert.strictEqual(origin.gets, 1);
 					await patching;
-				});
-
-				it('let a read that refuses the cache take what another worker loaded meanwhile', async function () {
-					await warm('loaded-elsewhere');
-					const { primaryStore } = Table;
-					// another worker's lock: no fill of this one is behind it
-					assert.ok(primaryStore.tryLock('loaded-elsewhere'));
-					let reading;
-					try {
-						reading = Table.get('loaded-elsewhere', { noCache: true });
-						const context = { source: {}, sourceApply: true, timestamp: Date.now() + 1000 };
-						await transaction(context, () =>
-							Table.put('loaded-elsewhere', { id: 'loaded-elsewhere', title: 'loaded' }, context)
-						);
-					} finally {
-						primaryStore.unlock('loaded-elsewhere');
-					}
-					assert.strictEqual((await reading).title, 'loaded');
-					assert.strictEqual(origin.gets, 0);
 				});
 
 				it('make a read that refuses the cache ask the source once their put fails', async function () {
@@ -1733,6 +1727,8 @@ describe('Incremental writes through a caching table to its source', function ()
 				await Table.get('computed');
 				await filled(Table, 'computed');
 				await Table.patch('computed', { title: 'patched' });
+				// one with stored headers and a computed body cannot be told from a stored Response
+				assert.strictEqual(origin.gets, name === 'headers' ? 1 : 2);
 				await assertOrigin(origin, 'computed', { title: 'patched', ...stored });
 			});
 

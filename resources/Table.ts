@@ -808,15 +808,10 @@ function isStoredResponse(record: any, computed?: Set<string>): boolean {
 		('data' in record || computed?.has('body') || record.body instanceof Blob)
 	);
 }
-// Bytes and lists have no fields a put could be merged from.
+// Every built-in that keeps its content elsewhere than in fields (a list, bytes, a Map, a Blob, any fetch's
+// Response) has a tag of its own.
 function holdsFields(value: any): boolean {
-	return (
-		value !== null &&
-		typeof value === 'object' &&
-		!Array.isArray(value) &&
-		!ArrayBuffer.isView(value) &&
-		!utilTypes.isAnyArrayBuffer(value)
-	);
+	return Object.prototype.toString.call(value) === '[object Object]';
 }
 // A put that first reads the source would otherwise land after a later write of its transaction to the key.
 function afterPriorSourceWrite(
@@ -17307,10 +17302,10 @@ export function makeTable(options): TableResourceClass {
 			if (heldFill) heldFill.waiters--;
 			// a write's base is the source's answer to this request, not another request's fill
 			if (writeBase) return getFromSource(source, id, undefined, context, target, false, true);
+			// what a write left in the cache is not the source's answer, and another worker's lock can be a write's
+			if (context?.noCache && (!heldFill || heldFill.writeBase))
+				return getFromSource(source, id, primaryStore.getEntry(id), context, target);
 			const entry = primaryStore.getEntry(id);
-			// a write held the lock, and the entry this request refused is still there
-			if (context?.noCache && (!heldFill || heldFill.writeBase) && entry?.version === existingVersion)
-				return getFromSource(source, id, entry, context, target);
 			if (!isServableToWaiter(entry)) {
 				const outcome = heldFill?.source === source ? heldFill.outcome : undefined;
 				if (
@@ -17439,11 +17434,7 @@ export function makeTable(options): TableResourceClass {
 					if (expirationMs && sourceContext.expiresAt == undefined) sourceContext.expiresAt = Date.now() + expirationMs;
 					if (updatedRecord) {
 						if (typeof updatedRecord !== 'object') throw new Error('Only objects can be cached and stored in tables');
-						// Response.error() has the status 0
-						if (
-							(updatedRecord.status > 0 && updatedRecord.headers) ||
-							(writeBase && updatedRecord instanceof Response)
-						) {
+						if (updatedRecord.status > 0 && updatedRecord.headers) {
 							// if the source has a status code and headers, treat it as a response
 							const status = updatedRecord.status;
 							if (writeBase && NOT_FOUND_STATUSES.has(status)) {
