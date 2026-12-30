@@ -3,7 +3,7 @@ import { when } from '../utility/when.ts';
 import { OVERFLOW_MARKER, MAX_SEARCH_KEY_LENGTH, SEARCH_TYPES } from '../utility/lmdb/terms.ts';
 import { compareKeys, MAXIMUM_KEY, writeKey } from 'ordered-binary';
 import { SKIP, ExtendedIterable } from '@harperfast/extended-iterable';
-import { INVALIDATED, EVICTED, freezeRecord } from './Table.ts';
+import { INVALIDATED, EVICTED, freezeRecord, fitsPrimaryKeySize } from './Table.ts';
 import type { DirectCondition, Id } from './ResourceInterface.ts';
 import { RequestTarget } from './RequestTarget.ts';
 import { lastMetadata } from './RecordEncoder.ts';
@@ -28,6 +28,11 @@ const OPEN_RANGE_ESTIMATE = 0.3;
 const BETWEEN_ESTIMATE = 0.1;
 const STARTS_WITH_ESTIMATE = 0.05;
 
+/** The first MAX_SEARCH_KEY_LENGTH characters of a bound, short of splitting a surrogate pair, which would encode lower */
+function primaryKeyBoundPrefix(bound: string): string {
+	const code = bound.charCodeAt(MAX_SEARCH_KEY_LENGTH - 1);
+	return bound.slice(0, code >= 0xd800 && code <= 0xdbff ? MAX_SEARCH_KEY_LENGTH - 1 : MAX_SEARCH_KEY_LENGTH);
+}
 function getStringPrefixUpperBound(prefix: string): Uint8Array {
 	const maximumEncodedLength = prefix.length * 3 + 3;
 	const encodedPrefix = new Uint8Array((maximumEncodedLength + 7) & ~3);
@@ -1374,19 +1379,44 @@ export function searchByIndex(
 				throw new ClientError(`Unknown query comparator "${comparator}"`);
 		}
 	let filter;
+	// Secondary indexes store values truncated to MAX_SEARCH_KEY_LENGTH behind OVERFLOW_MARKER; the primary store keeps
+	// keys whole up to its key size.
+	let sameBound = false;
+	let startFits = false;
+	let matchesNoKey = false;
 	if (typeof start === 'string' && start.length > MAX_SEARCH_KEY_LENGTH) {
-		// if the key is too long, we need to truncate it and filter the results
-		start = start.slice(0, MAX_SEARCH_KEY_LENGTH) + OVERFLOW_MARKER;
-		exclusiveStart = false;
-		filter = filterByType(searchCondition, Table, null, filtered, isPrimaryKey);
+		sameBound = start === end;
+		startFits = isPrimaryKey && fitsPrimaryKeySize(start);
+		if (!startFits) {
+			start = isPrimaryKey ? primaryKeyBoundPrefix(start) : start.slice(0, MAX_SEARCH_KEY_LENGTH) + OVERFLOW_MARKER;
+			matchesNoKey = isPrimaryKey && (scansOneIndexedValue || stringPrefix);
+			if (!matchesNoKey) {
+				exclusiveStart = false;
+				filter = filterByType(searchCondition, Table, null, filtered, isPrimaryKey);
+			}
+		}
 	}
-	if (typeof end === 'string' && end.length > MAX_SEARCH_KEY_LENGTH) {
-		// if the key is too long, we need to truncate it and filter the results
-		end = end.slice(0, MAX_SEARCH_KEY_LENGTH) + OVERFLOW_MARKER;
-		inclusiveEnd = true;
-		filter = filter ?? filterByType(searchCondition, Table, null, filtered, isPrimaryKey);
+	if (matchesNoKey) {
+		end = start;
+		exclusiveStart = true;
+		inclusiveEnd = false;
+	} else {
+		if (
+			typeof end === 'string' &&
+			end.length > MAX_SEARCH_KEY_LENGTH &&
+			!(isPrimaryKey && (sameBound ? startFits : fitsPrimaryKeySize(end)))
+		) {
+			if (isPrimaryKey) {
+				end = getStringPrefixUpperBound(primaryKeyBoundPrefix(end));
+				inclusiveEnd = false;
+			} else {
+				end = end.slice(0, MAX_SEARCH_KEY_LENGTH) + OVERFLOW_MARKER;
+				inclusiveEnd = true;
+			}
+			filter = filter ?? filterByType(searchCondition, Table, null, filtered, isPrimaryKey);
+		}
+		if (stringPrefix && index && !needFullScan) end = getStringPrefixUpperBound(start);
 	}
-	if (stringPrefix && index && !needFullScan) end = getStringPrefixUpperBound(start);
 	if (reverse) {
 		let newEnd = start;
 		start = end;
@@ -2427,12 +2457,14 @@ export function filterByType(searchCondition, Table, context, filtered, isPrimar
 			break;
 		case 'starts_with': {
 			const prefix = String(value);
-			const encodedPrefix = isPrimaryKey && prefix ? (writeKeyId(prefix) as string) : undefined;
+			// encoding a prefix too large to be a key throws
+			const prefixFits = !isPrimaryKey || prefix.length <= MAX_SEARCH_KEY_LENGTH || fitsPrimaryKeySize(prefix);
+			const encodedPrefix = isPrimaryKey && prefix && prefixFits ? (writeKeyId(prefix) as string) : undefined;
 			baseFilter = attributeComparator(
 				attribute,
 				(recordValue) => {
 					if (typeof recordValue === 'string') return recordValue.startsWith(prefix);
-					if (!isPrimaryKey || !Array.isArray(recordValue)) return false;
+					if (!isPrimaryKey || !prefixFits || !Array.isArray(recordValue)) return false;
 					if (encodedPrefix !== undefined) return (writeKeyId(recordValue) as string).startsWith(encodedPrefix);
 					// a one-element tuple decodes as its element, so this is the test that element would get
 					let leading = recordValue[0];
@@ -2731,8 +2763,8 @@ function estimateRangeCondition(table, condition, searchType, fraction) {
 		default:
 			return undefined;
 	}
-	// Long string bounds get truncated + filtered at execution (searchByIndex), so the
-	// executed range is wider than this one; don't estimate what won't be iterated.
+	// Long string bounds may be truncated + filtered at execution (searchByIndex), so the executed range can be wider
+	// than this one; conservatively, don't estimate any of them.
 	if (
 		(typeof range.start === 'string' && range.start.length > MAX_SEARCH_KEY_LENGTH) ||
 		(typeof range.end === 'string' && range.end.length > MAX_SEARCH_KEY_LENGTH)
