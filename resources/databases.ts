@@ -4953,17 +4953,6 @@ function declareTable<TableResourceType>(target: TableTarget, tableDefinition: T
 					throw new ClientError('@sharded requires table replication', 400);
 				residency = normalizeResidencyPolicy(residency);
 				compileResidencyPolicy(residency);
-				if (residency.byAttribute && persisted.descriptor && !previous)
-					throw new ClientError(
-						'Cannot activate attribute sharding on an existing table; its records have no stored slots',
-						409
-					);
-				if (
-					residency.byAttribute &&
-					!attributes.some((attribute) => attribute.indexed && !attribute.isPrimaryKey) &&
-					!(origin === 'cluster' && Object.keys(Table?.indices ?? {}).length)
-				)
-					throw new ClientError('@sharded by requires a secondary index', 400);
 				const map = readResidencyMap(databaseName);
 				if (!map)
 					throw new ClientError(

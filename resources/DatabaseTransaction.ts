@@ -536,8 +536,8 @@ let confirmationFeasibility:
 /**
  * Register the replication layer's confirmation waiter, and optionally a check that runs before native
  * submission and throws when the requested confirmation can never be met, so the write never lands.
- * The registered waiter owns the explicit/automatic timeout configuration; core wraps post-commit
- * failures as uncertain outcomes and supplies the automatic-confirmation flag as its fifth argument.
+ * The registered waiter owns the timeout configuration; core wraps post-commit failures as uncertain
+ * outcomes. The waiter's fifth argument is always false, held so `lockGoverned` stays the sixth.
  * Both get a trailing `lockGoverned` flag: the record-lock minimum, not a requested count, sets how
  * this commit is checked and awaited, so neither may stall it on peers that are gone.
  */
@@ -763,7 +763,6 @@ export type TransactionWrite = {
 	store: any; // using any here because of circular dependency and complex RootDatabaseKind
 	invalidated?: boolean;
 	residencyOwners?: readonly string[];
-	requiresOwnerConfirmation?: boolean;
 	// A commit-time refusal must abort earlier writes too, including LMDB instructed writes.
 	requiresExclusiveCommit?: boolean;
 	checkResidency?: () => unknown;
@@ -848,8 +847,6 @@ export type TransactionWrite = {
 	// `unchanged`: staged by a write that left the record as it found it (a publish), with no earlier
 	// write in this transaction having changed it either.
 	stagedEntry?: Partial<Entry> & { unchanged?: boolean };
-	// A later attribute patch needs the complete write even when stagedEntry is a local index stub.
-	completeResidencyRecord?: any;
 	// a later write to the same key in this transaction replaced (or deleted) the record this write
 	// stored, so blobs this write saved are only reachable through its audit entry. Reset per
 	// commit-handler round, like stagedEntry.
@@ -1233,7 +1230,6 @@ export class DatabaseTransaction implements Transaction {
 	overloadChecked: boolean;
 	open = TRANSACTION_STATE.OPEN;
 	replicatedConfirmation: number;
-	declare requiresOwnerConfirmation?: boolean;
 	get requestedConfirmationCount(): number {
 		return explicitConfirmation(this.replicatedConfirmation) ?? this.configuredConfirmation();
 	}
@@ -1250,11 +1246,8 @@ export class DatabaseTransaction implements Transaction {
 			(this.db as any)?.databaseName ?? this.writes.find((write) => write)?.store.rootStore.databaseName;
 		return databaseName === SYSTEM_SCHEMA_NAME ? 0 : defaultWriteConfirmation;
 	}
-	requestedConfirmationFor(transaction?: RocksTransaction): number {
-		return Math.max(this.requestedConfirmationCount, lockConfirmationOf(transaction));
-	}
 	confirmationCountFor(transaction?: RocksTransaction): number {
-		return Math.max(this.confirmationCount, lockConfirmationOf(transaction));
+		return Math.max(this.requestedConfirmationCount, lockConfirmationOf(transaction));
 	}
 	/**
 	 * Whether the record-lock minimum governs this commit: it holds a cluster-granted lock and no explicit
@@ -1264,17 +1257,6 @@ export class DatabaseTransaction implements Transaction {
 	lockGoverned(transaction?: RocksTransaction): boolean {
 		const minimum = lockConfirmationOf(transaction);
 		return minimum > 0 && (explicitConfirmation(this.replicatedConfirmation) ?? 0) < minimum;
-	}
-	get confirmationCount(): number {
-		return Math.max(
-			this.requestedConfirmationCount,
-			this.requiresOwnerConfirmation &&
-				this.writes.some(
-					(write) => write?.saved && write.requiresOwnerConfirmation && !confirmsNothing(write, this.nodeLocalByStore)
-				)
-				? 1
-				: 0
-		);
 	}
 	checkedResidentPeerLists?: string[][] | null;
 	checkedFor?: RocksTransaction;
@@ -2415,7 +2397,6 @@ export class DatabaseTransaction implements Transaction {
 		}
 		this.writes = [];
 		if (this.hasExclusiveWrites) this.hasExclusiveWrites = false;
-		if (this.requiresOwnerConfirmation) this.requiresOwnerConfirmation = false;
 		this.validated = 0;
 		this.writesByKey = undefined;
 		// The commit-fence latch belongs to the discarded batch. A reused transaction that once staged
@@ -2521,7 +2502,7 @@ export class DatabaseTransaction implements Transaction {
 				? this.residentPeerLists(committedTransaction)
 				: (this.checkedResidentPeerLists ?? undefined);
 		this.checkedResidentPeerLists = undefined;
-		if (!this.requestedConfirmationFor(committedTransaction) && !residentPeerLists) return;
+		if (!this.confirmationCountFor(committedTransaction) && !residentPeerLists) return;
 		// writes that lost to newer entries appended nothing at the key, which peers would then pass only
 		// when some later write replicates
 		const classified = this.classifiedStores(committedTransaction);
@@ -2549,12 +2530,11 @@ export class DatabaseTransaction implements Transaction {
 	 */
 	residentPeerLists(submitted?: RocksTransaction): string[][] | undefined {
 		const count = this.confirmationCountFor(submitted);
-		const requested = this.requestedConfirmationFor(submitted);
+		if (!count) return;
 		const classified = this.classifiedStores(submitted);
 		let lists: Map<number | readonly string[], string[]> | undefined;
 		for (const write of this.writes) {
 			if (!write?.saved || confirmsNothing(write, classified)) continue;
-			if (!requested && !write.requiresOwnerConfirmation) continue;
 			if (write.residencyOwners) {
 				if (submitted && write.appendedTo !== submitted) continue;
 				(lists ??= new Map()).set(
@@ -2596,7 +2576,6 @@ export class DatabaseTransaction implements Transaction {
 			if (!this.writes.some((write) => write?.saved && !confirmsNothing(write, classified))) return;
 
 			const residentPeerLists = this.residentPeerLists(transaction);
-			if (!this.requestedConfirmationFor(transaction) && !residentPeerLists) return;
 			const databaseName = this.writes.find((write) => write)?.store.rootStore.databaseName;
 			if (databaseName) {
 				const result: any = confirmationFeasibility?.(
@@ -3310,7 +3289,6 @@ export class DatabaseTransaction implements Transaction {
 			!this.writesByKey &&
 			!this.recordLocks &&
 			!this.hasExclusiveWrites &&
-			!this.requiresOwnerConfirmation &&
 			!this.hasLeaseProtectedWrite &&
 			!this.unlockedWriteScan &&
 			!this.requestAbortListener &&
@@ -4025,7 +4003,7 @@ export class DatabaseTransaction implements Transaction {
 												target.version,
 												confirmationCount,
 												target.residentPeerLists,
-												!this.requestedConfirmationFor(committedTransaction),
+												false,
 												this.lockGoverned(committedTransaction)
 											)
 										);
@@ -4075,7 +4053,7 @@ export class DatabaseTransaction implements Transaction {
 							)
 								this.timestamp = 0; // reset the timestamp as well
 							const completed =
-								confirmation || laterLinkMayConfirm || (this.root ?? this).confirmationCount
+								confirmation || laterLinkMayConfirm || (this.root ?? this).requestedConfirmationCount
 									? settleCommitCompletions(completions, confirmation)
 									: Promise.all(completions);
 							return completed.then(

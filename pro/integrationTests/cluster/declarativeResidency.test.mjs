@@ -1,8 +1,7 @@
-import { attributeSlotsSkip, attributeSlotsAvailable, prepareSlotFixture } from './experimentalSharding.mjs';
 import { suite, test, before, after } from 'node:test';
 import assert from 'node:assert';
 import { basename, join } from 'node:path';
-import { cp, mkdtemp } from 'node:fs/promises';
+import { cp, mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { isDeepStrictEqual } from 'node:util';
 import { startHarper, getNextAvailableLoopbackAddress } from '@harperfast/integration-testing';
@@ -22,13 +21,14 @@ const FIXTURE = join(import.meta.dirname, 'fixture-slot-residency');
 const SHARDS = [0, 0, 1, 1];
 const POOL = JSON.parse(process.env.HARPER_CONFIG || '{}').replication?.threads > 0;
 
-async function request(node, path, { method = 'GET', body, signal = AbortSignal.timeout(30_000) } = {}) {
+async function request(node, path, { method = 'GET', body, headers, signal = AbortSignal.timeout(30_000) } = {}) {
 	const response = await fetch(`${node.httpURL}/${path}`, {
 		method,
 		signal,
 		headers: {
 			'Authorization': 'Basic ' + Buffer.from(`${node.admin.username}:${node.admin.password}`).toString('base64'),
 			'Content-Type': 'application/json',
+			...headers,
 		},
 		...(body === undefined ? {} : { body: JSON.stringify(body) }),
 	});
@@ -91,10 +91,8 @@ suite(`Sharding (replication pool ${POOL ? 'on' : 'off'})`, { timeout: 600_000 }
 					join(process.env.HARPER_INTEGRATION_TEST_INSTALL_PARENT_DIR || tmpdir(), 'harper-integration-test-')
 				);
 				await cp(FIXTURE, join(context.harper.dataRootDir, 'components', basename(FIXTURE)), { recursive: true });
-				await prepareSlotFixture(join(context.harper.dataRootDir, 'components', basename(FIXTURE)));
 				await startHarper(context, {
 					config: {
-						storage: { rocks: { transactionLogAbortMarkers: true } },
 						analytics: { aggregatePeriod: -1 },
 						logging: { colors: false, stdStreams: false, level: 'warn' },
 						replication: {
@@ -104,8 +102,7 @@ suite(`Sharding (replication pool ${POOL ? 'on' : 'off'})`, { timeout: 600_000 }
 							shards: [1, 0],
 							pingInterval: 500,
 							pingTimeout: 3000,
-							confirmationTimeout: 2000,
-							shardingConfirmationTimeout: 15000,
+							confirmationTimeout: 5000,
 							databases: '*',
 						},
 					},
@@ -169,62 +166,9 @@ suite(`Sharding (replication pool ${POOL ? 'on' : 'off'})`, { timeout: 600_000 }
 				assert.ok(entry.flags & 1);
 			}
 			assert.equal(entry?.residencyId, undefined);
-			assert.equal(entry?.slot, ['SlotAttributes', 'SlotTenant', 'SlotRegional'].includes(table) ? slot : undefined);
+			assert.equal(entry?.slot, undefined);
 		}
 	}
-
-	test(
-		'hashes string and numeric tenant values identically on every node and preserves affinity',
-		{ skip: attributeSlotsSkip },
-		async () => {
-			for (const value of ['tenant-a', 42]) {
-				const placement = await Promise.all(
-					nodes().map((node) =>
-						get(node, `SlotPolicy/?table=SlotTenant&id=probe&value=${encodeURIComponent(JSON.stringify(value))}`)
-					)
-				);
-				const slot = placement[0].slot;
-				assert.ok(placement.every((entry) => entry.slot === slot && entry.policy.slots === 10));
-				if (typeof value === 'string') {
-					const keyPlacement = await Promise.all(
-						nodes().map((node) => get(node, `SlotPolicy/?table=SlotHash&id=${encodeURIComponent(value)}`))
-					);
-					assert.ok(
-						keyPlacement.every((entry) => entry.slot === slot),
-						'key and attribute values use the same hash'
-					);
-				}
-				for (const [index, writer] of nodes().entries()) {
-					const id = `tenant-${value}-${index}`;
-					await put(writer, 'SlotTenant', { id, tenantId: value, body: id });
-					await checkPlacement('SlotTenant', id, slot, id);
-				}
-			}
-		}
-	);
-
-	test(
-		'compiled region expressions select separate logical slots and shards on every node',
-		{ skip: attributeSlotsSkip },
-		async () => {
-			for (const [region, slot] of [
-				['asia', 1],
-				['europe', 2],
-			]) {
-				const placement = await Promise.all(
-					nodes().map((node) =>
-						get(node, `SlotPolicy/?table=SlotRegional&id=probe&value=${encodeURIComponent(JSON.stringify(region))}`)
-					)
-				);
-				assert.ok(placement.every((entry) => entry.slot === slot));
-				for (const [index, writer] of nodes().entries()) {
-					const id = `region-${region}-${index}`;
-					await put(writer, 'SlotRegional', { id, region, body: id });
-					await checkPlacement('SlotRegional', id, slot, id);
-				}
-			}
-		}
-	);
 
 	test('initialization retries and legacy placement comparison work through the operations API', async () => {
 		const ranges = Array.from({ length: 10 }, (_, start) => ({ start, end: start + 1, shard: start % 2 }));
@@ -285,130 +229,82 @@ suite(`Sharding (replication pool ${POOL ? 'on' : 'off'})`, { timeout: 600_000 }
 		);
 	});
 
-	test(
-		'attribute puts and confirmed handoffs transfer file-backed blob contents',
-		{ skip: attributeSlotsSkip },
-		async () => {
-			const id = 'file-backed-handoff';
-			const expected = await get(nodes()[0], `SlotBlobSeed/${id}`);
-			async function verify(node, region, signal) {
-				const actual = await get(node, `SlotBlobLocalDigest/${id}`, signal);
-				return actual.digest === expected.digest && actual.region === region;
-			}
-			await waitForCondition((signal) => verify(nodes()[1], 0, signal), {
-				description: 'original owner has the actual replicated blob bytes',
-			});
-			const response = await request(nodes()[0], `SlotBlob/${id}`, { method: 'PATCH', body: { region: 1 } });
-			if (response.status >= 300)
-				console.error('Blob handoff failed', {
-					response,
-					owners: await Promise.all(
+	test('a non-owner put delivers file-backed blob contents to every owner', async () => {
+		const id = 'file-backed1';
+		const expected = await get(nodes()[0], `SlotBlobSeed/${id}`);
+		await waitForCondition(
+			async (signal) =>
+				(
+					await Promise.all(
 						nodes()
 							.slice(2)
-							.map((node) => get(node, `SlotBlobLocalDigest/${id}`))
-					),
-				});
-			assert.ok(response.status >= 200 && response.status < 300, JSON.stringify(response));
-			await waitForCondition(
-				async (signal) =>
-					(
-						await Promise.all(
-							nodes()
-								.slice(2)
-								.map((node) => verify(node, 1, signal))
-						)
-					).every(Boolean),
-				{
-					description: 'new owners have the confirmed blob bytes',
-				}
-			);
-		}
-	);
+							.map((node) => get(node, `SlotBlobLocalDigest/${id}`, signal))
+					)
+				).every((actual) => actual.digest === expected.digest),
+			{ description: 'every owner has the replicated blob bytes' }
+		);
+	});
 
-	test(
-		'a frozen new owner is refused before commit and a local replica does not confirm a committed move',
-		{ skip: attributeSlotsSkip },
-		async () => {
-			const writer = nodes()[0];
-			const owners = nodes().slice(2);
-			const pids = await Promise.all(owners.map(readNodePid));
-			for (const pid of pids) assert.ok(Number.isInteger(pid));
-			const id = 'bounded-move';
-			await put(writer, 'SlotAttributes', { id, region: 0, tag: 'before', body: 'must reach the owner' });
-			await barriers();
+	test('a local replica does not confirm a committed write whose owners are frozen', async () => {
+		const writer = nodes()[0];
+		const owners = nodes().slice(2);
+		const pids = await Promise.all(owners.map(readNodePid));
+		for (const pid of pids) assert.ok(Number.isInteger(pid));
+		const resume = (pid) => {
 			try {
-				for (const pid of pids) process.kill(pid, 'SIGSTOP');
-				await waitForCondition(
-					async (signal) => {
-						const status = await sendOperation(writer, { operation: 'cluster_status' }, { signal });
-						const ownerConnections = status.connections.filter((connection) =>
-							owners.some((owner) => owner.hostname === connection.node_name || owner.hostname === connection.name)
-						);
-						return (
-							ownerConnections.length === owners.length &&
-							ownerConnections.every(
-								(connection) =>
-									!connection.database_sockets.some((socket) => socket.database === 'data' && socket.connected)
-							)
-						);
-					},
-					{ timeoutMs: 15000, description: 'frozen owners lose their data subscriptions' }
-				);
-				const refused = await request(writer, `SlotAttributes/${id}`, {
-					method: 'PATCH',
-					body: { region: 1 },
-					signal: AbortSignal.timeout(8000),
-				});
-				assert.equal(refused.status, 503, JSON.stringify(refused));
-				assert.equal((await rawRows(writer, 'SlotAttributes')).find((row) => row.id === id).record.region, 0);
-			} finally {
-				for (const pid of pids) process.kill(pid, 'SIGCONT');
+				process.kill(pid, 'SIGCONT');
+			} catch (error) {
+				if (error.code !== 'ESRCH') throw error;
 			}
-			await barriers();
-			const armed = await request(writer, 'SlotFreezeOnCommit/', { method: 'POST', body: { id, pids } });
-			assert.equal(armed.status, 200, JSON.stringify(armed));
-			assert.deepEqual(armed.data, { armed: true, id, pids });
-			const started = Date.now();
+		};
+		const id = 'bounded1';
+		const headers = { 'X-Replicate-To': '*;confirm=1' };
+		const body = (text) => ({ id, tag: 'bounded', body: text });
+		const armed = await request(writer, 'SlotFreezeOnCommit/', { method: 'POST', body: { id, pids } });
+		assert.equal(armed.status, 200, JSON.stringify(armed));
+		assert.deepEqual(armed.data, { armed: true, id, pids });
+		try {
+			const uncertain = await request(writer, `SlotKeys/${id}`, {
+				method: 'PUT',
+				headers,
+				body: body('must reach the owner'),
+			});
+			assert.equal(
+				uncertain.status,
+				504,
+				JSON.stringify({ uncertain, freeze: await get(writer, 'SlotFreezeOnCommit/') })
+			);
+			assert.equal(uncertain.data.replicationUnconfirmed, true);
+			assert.equal(uncertain.data.retryable, false);
+			assert.match(uncertain.data.title, /5000ms/);
+			const local = (await rawRows(writer, 'SlotKeys')).find((row) => row.id === id);
+			assert.ok(local.flags & 4, 'committed writer body is a replica');
+			assert.equal((await get(writer, `SlotKeys/${id}`)).body, 'must reach the owner');
+		} finally {
 			try {
-				const uncertain = await request(writer, `SlotAttributes/${id}`, {
-					method: 'PATCH',
-					body: { region: 1 },
-					signal: AbortSignal.timeout(25000),
-				});
-				assert.equal(
-					uncertain.status,
-					504,
-					JSON.stringify({ uncertain, freeze: await get(writer, 'SlotFreezeOnCommit/') })
-				);
-				assert.equal(uncertain.data.replicationUnconfirmed, true);
-				assert.equal(uncertain.data.retryable, false);
-				assert.match(uncertain.data.title, /15000ms/);
-				assert.ok(Date.now() - started < 22000);
-				const local = (await rawRows(writer, 'SlotAttributes')).find((row) => row.id === id);
-				assert.ok(local.flags & 4, 'committed writer body is a replica');
-				assert.equal((await get(writer, `SlotAttributes/${id}`)).body, 'must reach the owner');
+				const disarmed = await request(writer, 'SlotFreezeOnCommit/', { method: 'POST', body: { id, pids: [] } });
+				assert.equal(disarmed.status, 200, JSON.stringify(disarmed));
 			} finally {
-				for (const pid of pids) process.kill(pid, 'SIGCONT');
+				for (const pid of pids) resume(pid);
 			}
-			await waitForCondition(
-				async (signal) =>
-					(await Promise.all(owners.map((node) => rawRows(node, 'SlotAttributes', signal)))).every((rows) =>
-						rows.some((row) => row.id === id && row.record?.region === 1 && row.record?.body === 'must reach the owner')
-					),
-				{ description: 'recovered owners receive the complete committed body' }
-			);
-			await put(writer, 'SlotAttributes', { id, region: 0, tag: 'reset', body: 'confirmed body' });
-			await barriers();
-			const confirmed = await request(writer, `SlotAttributes/${id}`, { method: 'PATCH', body: { region: 1 } });
-			assert.ok(confirmed.status >= 200 && confirmed.status < 300, JSON.stringify(confirmed));
-			assert.ok(
-				(await Promise.all(owners.map((node) => rawRows(node, 'SlotAttributes')))).some((rows) =>
-					rows.some((row) => row.id === id && row.record?.body === 'confirmed body' && row.record?.region === 1)
-				),
-				'2xx follows a real owner body'
-			);
 		}
-	);
+		await waitForCondition(
+			async (signal) =>
+				(await Promise.all(owners.map((node) => rawRows(node, 'SlotKeys', signal)))).every((rows) =>
+					rows.some((row) => row.id === id && row.record?.body === 'must reach the owner')
+				),
+			{ description: 'recovered owners receive the complete committed body' }
+		);
+		await barriers();
+		const confirmed = await request(writer, `SlotKeys/${id}`, { method: 'PUT', headers, body: body('confirmed body') });
+		assert.ok(confirmed.status >= 200 && confirmed.status < 300, JSON.stringify(confirmed));
+		assert.ok(
+			(await Promise.all(owners.map((node) => rawRows(node, 'SlotKeys')))).some((rows) =>
+				rows.some((row) => row.id === id && row.record?.body === 'confirmed body')
+			),
+			'2xx follows a real owner body'
+		);
+	});
 
 	test('main-thread operations inserts obey declarative placement on non-owners', async () => {
 		const result = await sendOperation(nodes()[0], {
@@ -457,30 +353,8 @@ suite(`Sharding (replication pool ${POOL ? 'on' : 'off'})`, { timeout: 600_000 }
 		);
 	});
 
-	test(
-		'attribute-slot changes transfer the complete body and invalidate former owners',
-		{ skip: attributeSlotsSkip },
-		async () => {
-			await put(nodes()[0], 'SlotAttributes', { id: 'moving', region: 0, tag: 'before', body: 'complete body' });
-			await checkPlacement('SlotAttributes', 'moving', 0, 'complete body');
-			const response = await request(nodes()[0], 'SlotAttributes/moving', {
-				method: 'PATCH',
-				body: { region: 1, tag: 'after' },
-			});
-			assert.ok(response.status >= 200 && response.status < 300, JSON.stringify(response));
-			await checkPlacement('SlotAttributes', 'moving', 1, 'complete body');
-			const fromStub = await request(nodes()[1], 'SlotAttributes/moving', {
-				method: 'PATCH',
-				body: { region: 0, tag: 'back' },
-			});
-			assert.ok(fromStub.status >= 200 && fromStub.status < 300, JSON.stringify(fromStub));
-			await checkPlacement('SlotAttributes', 'moving', 0, 'complete body');
-			for (const node of nodes()) assert.equal((await get(node, 'SlotAttributes/moving')).body, 'complete body');
-		}
-	);
-
-	test('non-owner deletes reach owners with key, attribute, and index-free policies', async () => {
-		for (const table of ['SlotKeys', ...(attributeSlotsAvailable ? ['SlotAttributes'] : []), 'SlotNoIndex']) {
+	test('non-owner deletes reach owners with indexed and index-free tables', async () => {
+		for (const table of ['SlotKeys', 'SlotNoIndex']) {
 			const id = 'delete1';
 			await put(nodes()[0], table, { id, region: 1, tag: 'deleted', body: 'remove everywhere' });
 			await checkPlacement(table, id, 1, 'remove everywhere');
@@ -507,10 +381,8 @@ suite('Sharding with mismatched shard lists', { timeout: 300_000 }, (ctx) => {
 				join(process.env.HARPER_INTEGRATION_TEST_INSTALL_PARENT_DIR || tmpdir(), 'harper-integration-test-')
 			);
 			await cp(FIXTURE, join(context.harper.dataRootDir, 'components', basename(FIXTURE)), { recursive: true });
-			await prepareSlotFixture(join(context.harper.dataRootDir, 'components', basename(FIXTURE)));
 			await startHarper(context, {
 				config: {
-					storage: { rocks: { transactionLogAbortMarkers: true } },
 					analytics: { aggregatePeriod: -1 },
 					logging: { colors: false, stdStreams: false, level: 'warn' },
 					replication: {
@@ -570,7 +442,9 @@ suite('Sharding quarantine on restart', { timeout: 300_000 }, (ctx) => {
 			join(process.env.HARPER_INTEGRATION_TEST_INSTALL_PARENT_DIR || tmpdir(), 'harper-integration-test-')
 		);
 		await cp(FIXTURE, join(target.harper.dataRootDir, 'components', basename(FIXTURE)), { recursive: true });
-		await prepareSlotFixture(join(target.harper.dataRootDir, 'components', basename(FIXTURE)), { keyOnly: true });
+		// key expressions need the test switch, which this suite leaves off
+		const schema = join(target.harper.dataRootDir, 'components', basename(FIXTURE), 'schema.graphql');
+		await writeFile(schema, (await readFile(schema, 'utf8')).replace(/@sharded\([^\n]*\)/g, '@sharded(slots: 10)'));
 	}
 	async function start(shards, target = context, shard = 0) {
 		await startHarper(target, {

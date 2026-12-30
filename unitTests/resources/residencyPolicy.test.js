@@ -43,9 +43,19 @@ describe('Residency policy and map identity', () => {
 		});
 	}
 
-	it('binds the key independently from attribute names', () => {
-		const slot = compileResidencyPolicy({ slots: 100, byAttribute: true, slotFrom: 'id + region + record.offset' });
-		assert.equal(slot(10, { id: 98, region: 2, offset: 3 }), 15);
+	it('compiles a stored attribute policy so its table loads, and refuses to place a record with it', () => {
+		for (const policy of [
+			{ slots: 100, byAttribute: true, slotFrom: 'id +' },
+			{ slots: 100, by: 'region', byAttribute: true },
+		])
+			assert.throws(() => compileResidencyPolicy(policy)('id'), {
+				statusCode: 503,
+				message: /not supported yet.*1178/,
+			});
+	});
+
+	it('refuses a key too large to hash', () => {
+		for (const size of [2100, 100000]) assert.throws(() => hashResidencyKey('x'.repeat(size)), /sharding/);
 	});
 
 	for (const expression of ['NaN', 'Infinity', '-1', '10', '1.5', '"1"', 'Promise.resolve(1)']) {

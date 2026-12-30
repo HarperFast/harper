@@ -1,7 +1,5 @@
-import { Transaction } from '@harperfast/rocksdb-js';
 import { get as envGet } from '../utility/environment/environmentManager.ts';
 import { CONFIG_PARAMS } from '../utility/hdbTerms.ts';
-import { resolveAbortMarkersSetting } from './transactionLogAbortMarkers.ts';
 import { createHash } from 'node:crypto';
 import { Script } from 'node:vm';
 import { writeKey } from 'ordered-binary';
@@ -30,15 +28,12 @@ export interface ResidencyMapSnapshot {
 }
 
 export function unsupportedResidencyPolicy(policy: Partial<ResidencyPolicy>, table: string): string | undefined {
-	if (!policy.byAttribute && policy.by === undefined && policy.slotFrom === undefined) return;
-	if (envGet(CONFIG_PARAMS.REPLICATION_EXPERIMENTALATTRIBUTESLOTS) !== true)
+	if (
+		policy.byAttribute ||
+		policy.by !== undefined ||
+		(policy.slotFrom !== undefined && envGet(CONFIG_PARAMS.REPLICATION_EXPERIMENTALATTRIBUTESLOTS) !== true)
+	)
 		return `Attribute-derived sharding is not supported yet for ${table}; see https://github.com/HarperFast/harper-pro/issues/1178`;
-	if (policy.byAttribute || policy.by !== undefined) {
-		if (typeof (Transaction.prototype as any).usesAbortMarkers !== 'function')
-			return `Attribute-derived sharding for ${table} requires a binding with txn.usesAbortMarkers()`;
-		if (!resolveAbortMarkersSetting(envGet(CONFIG_PARAMS.STORAGE_ROCKS_TRANSACTIONLOGABORTMARKERS)))
-			return `Attribute-derived sharding for ${table} requires storage.rocks.transactionLogAbortMarkers enabled`;
-	}
 }
 
 function validateSlotCount(slots: unknown): asserts slots is number {
@@ -93,40 +88,26 @@ export function hashResidencyKey(id: any): number {
 	return hash >>> 0;
 }
 
-export function compileResidencyPolicy(policy: ResidencyPolicy): (id: any, record?: any) => number {
+export function compileResidencyPolicy(policy: ResidencyPolicy): (id: any) => number {
 	const normalized = normalizeResidencyPolicy(policy);
-	const by = normalized.by;
-	if (!normalized.slotFrom) {
-		if (by)
-			return (_id, record) => {
-				const value = shardedAttributeValue(record, by);
-				if (typeof value !== 'string' && !(typeof value === 'number' && Number.isFinite(value)))
-					throw new ClientError(`@sharded by attribute ${by} must be a string or finite number`, 400);
-				return hashResidencyKey(value) % normalized.slots;
-			};
-		return (id) => hashResidencyKey(id) % normalized.slots;
-	}
-	let evaluate: (id: any, record?: any) => unknown;
+	// A catalog can still hold an attribute-derived policy. Its table must load for the database to be held.
+	if (normalized.byAttribute)
+		return () => {
+			throw new ClientError(unsupportedResidencyPolicy(normalized, 'this table'), 503);
+		};
+	if (!normalized.slotFrom) return (id) => hashResidencyKey(id) % normalized.slots;
+	let evaluate: (id: any) => unknown;
 	try {
-		if (normalized.byAttribute) {
-			const expression = new Script(
-				`(function () { with (this.record) { with (this) { return (${normalized.slotFrom}); } } })`,
-				{ filename: 'sharding-slot-expression' }
-			).runInThisContext();
-			evaluate = (id, record) => expression.call({ id, record: record ?? {} });
-		} else {
-			evaluate = new Script(`(function (id) { return (${normalized.slotFrom}); })`, {
-				filename: 'sharding-slot-expression',
-			}).runInThisContext();
-		}
+		evaluate = new Script(`(function (id) { return (${normalized.slotFrom}); })`, {
+			filename: 'sharding-slot-expression',
+		}).runInThisContext();
 	} catch (error) {
 		throw new ClientError(`Invalid @sharded slotFrom expression: ${describeSlotValue(error)}`, 400);
 	}
-	return (id, record) => {
-		if (by) shardedAttributeValue(record, by);
+	return (id) => {
 		let slot: unknown;
 		try {
-			slot = evaluate(id, record);
+			slot = evaluate(id);
 		} catch (error) {
 			throw new ClientError(`@sharded slotFrom failed for ${normalized.slots} slots: ${describeSlotValue(error)}`, 400);
 		}
@@ -138,12 +119,6 @@ export function compileResidencyPolicy(policy: ResidencyPolicy): (id: any, recor
 			);
 		return slot as number;
 	};
-}
-
-function shardedAttributeValue(record: any, by: string): unknown {
-	const value = record?.[by];
-	if (value == null) throw new ClientError(`@sharded by attribute ${by} is null or missing`, 400);
-	return value;
 }
 
 function describeSlotValue(value: unknown): string {

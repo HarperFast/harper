@@ -844,17 +844,15 @@ export function countAlreadyConfirmedPeers(
 // that never applies this specific write, a peer that drops its connection mid-wait, or any other
 // gap between the requested count and what actually gets acked) hangs the request forever — the
 // promise below had no reject path at all (harper-pro#213).
-// An unset explicit timeout covers the blob transfer window; automatic handoffs have their own bound.
-const confirmationTimeouts = new Map<boolean, { raw: unknown; fallback: number; value: number }>();
+// An unset timeout covers the blob transfer window.
+let confirmationTimeout: { raw: unknown; fallback: number; value: number } | undefined;
 const warnedConfirmationTimeouts = new Set<string>();
-function replicationConfirmationTimeout(automatic = false): number {
-	const key = automatic
-		? CONFIG_PARAMS.REPLICATION_SHARDINGCONFIRMATIONTIMEOUT
-		: CONFIG_PARAMS.REPLICATION_CONFIRMATIONTIMEOUT;
+function replicationConfirmationTimeout(): number {
+	const key = CONFIG_PARAMS.REPLICATION_CONFIRMATIONTIMEOUT;
 	const raw = env.get(key);
-	const blobTimeout = automatic ? 0 : Number(env.get(CONFIG_PARAMS.REPLICATION_BLOBTIMEOUT));
-	const fallback = automatic ? 30000 : Math.max(900000, blobTimeout > 0 && blobTimeout <= 2147483647 ? blobTimeout : 0);
-	const cached = confirmationTimeouts.get(automatic);
+	const blobTimeout = Number(env.get(CONFIG_PARAMS.REPLICATION_BLOBTIMEOUT));
+	const fallback = Math.max(900000, blobTimeout > 0 && blobTimeout <= 2147483647 ? blobTimeout : 0);
+	const cached = confirmationTimeout;
 	if (cached && Object.is(cached.raw, raw) && cached.fallback === fallback) return cached.value;
 	let value = raw === undefined ? fallback : Number(raw);
 	if (
@@ -870,7 +868,7 @@ function replicationConfirmationTimeout(automatic = false): number {
 		}
 		value = fallback;
 	}
-	confirmationTimeouts.set(automatic, { raw, fallback, value });
+	confirmationTimeout = { raw, fallback, value };
 	return value;
 }
 
@@ -1260,7 +1258,7 @@ replicationConfirmation(
 		txnTime,
 		confirmationCount,
 		residentPeerLists?: string[][],
-		automatic = false,
+		_automatic = false,
 		lockGoverned = false
 	): Promise<void> => {
 		if (!commitsAwaitingReplication) {
@@ -1288,7 +1286,7 @@ replicationConfirmation(
 			databaseName,
 			txnTime,
 			confirmationCount,
-			replicationConfirmationTimeout(automatic),
+			replicationConfirmationTimeout(),
 			countAlreadyConfirmedPeers(replicationConfirmationFloat64s, databaseName, txnTime, marker),
 			residentPeerLists,
 			lockGoverned

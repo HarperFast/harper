@@ -1,5 +1,4 @@
 import { createRequire } from 'node:module';
-const { Transaction: NativeTransaction } = createRequire(import.meta.url)('@harperfast/rocksdb-js');
 const { forComponent } = createRequire(import.meta.url)('#src/utility/logging/harper_logger');
 import * as env from '#src/utility/environment/environmentManager';
 import assert from 'node:assert';
@@ -7,12 +6,7 @@ import { EventEmitter } from 'node:events';
 import { decode, encode } from 'msgpackr';
 import { setHdbBasePath, get, setProperty } from '#src/utility/environment/environmentManager';
 import { createResidencyMap } from '#src/resources/residencyPolicy';
-import {
-	readResidencyMap,
-	installResidencyMap,
-	getResidencyMapTable,
-	requireConnectedResidencyOwner,
-} from '#src/resources/residencyMaps';
+import { readResidencyMap, installResidencyMap, getResidencyMapTable } from '#src/resources/residencyMaps';
 import { replicateOverWS, NodeReplicationConnection } from '#src/pro/replication/replicationConnection';
 import { server } from '#src/server/Server';
 import { getIdOfRemoteNode } from '#src/resources/nodeIdMapping';
@@ -28,11 +22,13 @@ import {
 	LAST_LIVENESS_TIME_POSITION,
 } from '#src/pro/replication/sharedStatusSlots';
 import {
+	countSendingTo,
 	residencyTopologyErrors,
 	recordResidencyMapAgreement,
 	recordResidencyConfiguration,
 	recordResidencyPolicyAgreement,
 	recordShardingRecoveryCapability,
+	registerResidencySender,
 	residencyConfigurationDigest,
 } from '#src/pro/replication/residencyTopology';
 import { buildLocalCapabilities, resolvePeerCapabilities } from '#src/pro/replication/protocolCapabilities';
@@ -91,16 +87,13 @@ async function processed(socket, allowClose = false) {
 }
 
 describe('sharding setup authority', function () {
-	let priorExperimental, priorMarkers;
+	let priorExperimental;
 	before(() => {
 		priorExperimental = env.get('replication_experimentalAttributeSlots');
-		priorMarkers = env.get('storage_rocks_transactionLogAbortMarkers');
 		env.setProperty('replication_experimentalAttributeSlots', true);
-		env.setProperty('storage_rocks_transactionLogAbortMarkers', true);
 	});
 	after(() => {
 		env.setProperty('replication_experimentalAttributeSlots', priorExperimental);
-		env.setProperty('storage_rocks_transactionLogAbortMarkers', priorMarkers);
 	});
 	this.timeout(10_000);
 	before(() => setHdbBasePath(process.env.STORAGE_PATH));
@@ -861,7 +854,7 @@ describe('sharding setup authority', function () {
 		}
 	});
 
-	it('requires fresh liveness before admitting an attribute move', async () => {
+	it('does not count a connected peer as receiving without a fresh sender', async () => {
 		const database = 'slot_setup_liveness';
 		const Records = table({ database, table: 'Rows', audit: true, attributes: [{ name: 'id', isPrimaryKey: true }] });
 		const priorNodes = server.nodes;
@@ -871,13 +864,9 @@ describe('sharding setup authority', function () {
 			const state = getReplicationSharedStatus(Records.auditStore, database, peer);
 			state[CONNECTION_STATE_POSITION] = CONNECTION_STATE_CONNECTED;
 			state[LAST_LIVENESS_TIME_POSITION] = Date.now() - 3600000;
-			assert.throws(() => requireConnectedResidencyOwner(database, [peer]), /connected/);
+			assert.equal(countSendingTo(database, [peer]), 0);
 			state[LAST_LIVENESS_TIME_POSITION] = Date.now();
-			assert.throws(
-				() => requireConnectedResidencyOwner(database, [peer]),
-				/connected/,
-				'connection truth alone is not a received message'
-			);
+			assert.equal(countSendingTo(database, [peer]), 0, 'connection truth alone is not a received message');
 		} finally {
 			server.nodes = priorNodes;
 		}
@@ -1060,6 +1049,44 @@ describe('sharding setup authority', function () {
 			server.shards = priorShards;
 		}
 	});
+	it('refuses a non-owner write only while every owner refuses replication from this node', async () => {
+		const database = 'slot_setup_refusing_owners';
+		const owners = ['refusing-owner-1', 'refusing-owner-2'];
+		const priorNodes = server.nodes,
+			priorShards = server.shards;
+		await installResidencyMap(createResidencyMap(database, 2, [{ start: 0, end: 2, shard: 1 }], 1));
+		const Records = table({
+			database,
+			table: 'Rows',
+			audit: true,
+			residency: { slots: 2 },
+			attributes: [{ name: 'id', isPrimaryKey: true }, { name: 'tag', indexed: true }, { name: 'body' }],
+		});
+		const senders = owners.map((owner) => registerResidencySender(Records.auditStore, database, owner));
+		const put = async (id) => Records.put(id, { id, tag: 'indexed', body: 'complete' });
+		try {
+			server.nodes = owners.map((name) => ({ name }));
+			server.shards = new Map([[1, server.nodes]]);
+			await put('both-accept');
+			senders[0].refused();
+			await put('one-accepts');
+			senders[1].refused();
+			await assert.rejects(put('none-accepts'), (error) => {
+				assert.equal(error.statusCode, 503);
+				assert.match(error.message, /Every owner of a record in slot_setup_refusing_owners is refusing replication/);
+				return true;
+			});
+			assert.equal(Records.primaryStore.getEntry('none-accepts'), undefined);
+			senders[0].close();
+			senders[0] = registerResidencySender(Records.auditStore, database, owners[0]);
+			senders[0].replaying();
+			await put('one-accepts-again');
+		} finally {
+			for (const sender of senders) sender.close();
+			server.nodes = priorNodes;
+			server.shards = priorShards;
+		}
+	});
 	it('does not adopt a peer policy over a local schema that declares none', async () => {
 		const database = 'slot_setup_local_schema';
 		const map = snapshot(database);
@@ -1157,9 +1184,8 @@ describe('sharding setup authority', function () {
 			const database = `sharded_expression_agreement_${localSlot}`;
 			const map = snapshot(database);
 			await installResidencyMap(map);
-			const expression = (slot) => `region === 'asia' ? ${slot} : ${1 - slot}`;
-			if (typeof NativeTransaction.prototype.usesAbortMarkers !== 'function') this.skip();
-			const policy = { slots: 2, by: 'region', byAttribute: true, slotFrom: expression(localSlot) };
+			const expression = (slot) => `id === 'asia' ? ${slot} : ${1 - slot}`;
+			const policy = { slots: 2, byAttribute: false, slotFrom: expression(localSlot) };
 			const Records = table({
 				database,
 				table: 'Rows',
@@ -1177,7 +1203,7 @@ describe('sharding setup authority', function () {
 				const advertised = socket.sent
 					.find((frame) => frame[0] === 140)[3]
 					.find((definition) => definition.table === 'Rows');
-				assert.deepEqual(advertised.residency, policy, 'setup carries both by and the exact expression');
+				assert.deepEqual(advertised.residency, policy, 'setup carries the exact expression');
 				socket.emit(
 					'message',
 					encode([

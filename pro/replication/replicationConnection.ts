@@ -7037,7 +7037,7 @@ export function replicateOverWS(
 			for (const entry of table.primaryStore.getRange({ versions: true, snapshot: false, lazy: true })) {
 				if (!stillCurrent()) return;
 				if (entry.value && entry.metadataFlags & HAS_BLOBS) {
-					const slot = table.residency.byAttribute ? entry.residencySlot : table.getResidencySlot(entry.key);
+					const slot = table.getResidencySlot(entry.key);
 					if (
 						residencyIsLocal(databaseName, slot, table.residency.slots) &&
 						!(await storedBlobsAreComplete(entry.value))
@@ -10730,10 +10730,7 @@ export function replicateOverWS(
 								const entry: any = lastMetadata || {};
 								if (
 									entry[METADATA] & (INVALIDATED | REPLICA) ||
-									(table.residency &&
-										!table
-											.getRecordResidency({ key: recordId, residencySlot: entry.residencySlot })
-											.includes(server.hostname))
+									(table.residency && !table.getRecordResidency({ key: recordId }).includes(server.hostname))
 								) {
 									ws.send(
 										encode(
@@ -11410,11 +11407,7 @@ export function replicateOverWS(
 								);
 							let residencyId = auditRecord.residencyId;
 							const hasSlot = table.residency && isResidencyRecord(auditRecord.type);
-							const slot = hasSlot
-								? table.residency.byAttribute
-									? auditRecord.residencySlot
-									: table.getResidencySlot(auditRecord.recordId)
-								: undefined;
+							const slot = hasSlot ? table.getResidencySlot(auditRecord.recordId) : undefined;
 							const residency = hasSlot
 								? residencyOwners(table.databaseName, slot, table.residency.slots)
 								: getResidence(residencyId, table);
@@ -12783,9 +12776,7 @@ export function replicateOverWS(
 														if (
 															sendingProjection &&
 															liveCopyTable.residency &&
-															liveCopyTable
-																.getRecordResidency({ key: entry.key, residencySlot: entry.residencySlot })
-																.includes(remoteNodeName)
+															liveCopyTable.getRecordResidency({ key: entry.key }).includes(remoteNodeName)
 														)
 															continue;
 														const retainedDelete =
@@ -13468,14 +13459,9 @@ export function replicateOverWS(
 					}
 					if ((projectionCopy || record.type === 'invalidate') && Table?.residency) {
 						const reference = receivedResidencyLists.get(record.residencyId);
-						const slot =
-							reference && !Array.isArray(reference)
-								? resolveSlotReference(Table, record.recordId, reference, referenceSnapshots.get(reference))
-								: undefined;
-						if (
-							(Table.residency.byAttribute && slot === undefined) ||
-							Table.getRecordResidency({ key: record.recordId, residencySlot: slot }).includes(server.hostname)
-						) {
+						if (reference && !Array.isArray(reference))
+							resolveSlotReference(Table, record.recordId, reference, referenceSnapshots.get(reference));
+						if (Table.getRecordResidency({ key: record.recordId }).includes(server.hostname)) {
 							recordShardingWait(databaseName, remoteNodeName, true);
 							wsClosed = true;
 							close(1011, 'An owned sharding slot requires a complete record body');
@@ -13723,7 +13709,6 @@ export function replicateOverWS(
 					);
 				}
 				const id = auditRecord.recordId;
-				let residencySlot: number | undefined;
 				if (
 					residencyList &&
 					!Array.isArray(residencyList) &&
@@ -13886,7 +13871,6 @@ export function replicateOverWS(
 								nodeId: localSourceNodeId,
 								viaNodeId: receivingDataFromNodeIds[0],
 								residencyList,
-								residencySlot,
 								timestamp: STORAGE_IS_ROCKSDB ? frameTxnLogKey : auditRecord.version,
 								version: auditRecord.version,
 								value: auditRecord.getValue(tableDecoder),
@@ -13976,25 +13960,10 @@ export function replicateOverWS(
 				if (event && tableDecoder.table?.residency && isResidencyRecord(auditRecord.type)) {
 					const Table = tableDecoder.table;
 					try {
-						if (residencyList && !Array.isArray(residencyList)) {
-							const slot = resolveSlotReference(Table, id, residencyList, referenceSnapshots.get(residencyList));
-							if (Table.residency.byAttribute) residencySlot = slot;
-						} else if (Table.residency.byAttribute) {
-							if (auditRecord.type !== 'put')
-								throw new Error('An attribute sharding update requires a slot-capable sender or a complete record');
-							residencySlot = Table.getResidencySlot(id, event.value);
-						}
-						if (
-							Table.residency.byAttribute &&
-							residencyList &&
-							!Array.isArray(residencyList) &&
-							auditRecord.type === 'put' &&
-							Table.getResidencySlot(id, event.value) !== residencySlot
-						)
-							throw new Error(`Peer sent an incorrect attribute-derived slot for ${databaseName}.${Table.tableName}`);
-						Table.getRecordResidency({ key: id, residencySlot });
+						if (residencyList && !Array.isArray(residencyList))
+							resolveSlotReference(Table, id, residencyList, referenceSnapshots.get(residencyList));
+						Table.getRecordResidency({ key: id });
 						event.residencyList = undefined;
-						event.residencySlot = residencySlot;
 					} catch (error) {
 						if (receivedBlobs) setTimeout(() => receivedBlobs.forEach(deleteBlob), 60000).unref();
 						if (connectionSuperseded()) return;
@@ -15351,11 +15320,7 @@ export function replicateOverWS(
 					if (saveFailed && !copyBlobGapped && copyCertification) {
 						try {
 							const table = getDatabases()[databaseName]?.[tableName];
-							if (
-								table?.residency &&
-								(table.residency.byAttribute ||
-									residencyIsLocal(databaseName, table.getResidencySlot(id), table.residency.slots))
-							)
+							if (table?.residency && residencyIsLocal(databaseName, table.getResidencySlot(id), table.residency.slots))
 								failedOwnedBlobSaves++;
 						} catch (error) {
 							failedOwnedBlobSaves++;

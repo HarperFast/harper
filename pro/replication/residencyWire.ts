@@ -122,7 +122,7 @@ export function resolveSlotReference(
 	}
 	if (!Number.isInteger(slot) || slot < 0 || slot >= table.residency.slots)
 		throw new Error(`Missing or invalid record sharding slot for ${table.databaseName}.${table.tableName}`);
-	if (!table.residency.byAttribute && table.getResidencySlot(id) !== slot)
+	if (table.getResidencySlot(id) !== slot)
 		throw new Error(`Peer sent an incorrect key-derived slot for ${table.databaseName}.${table.tableName}`);
 	return slot;
 }

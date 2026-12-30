@@ -1,34 +1,33 @@
 require('../testUtils');
 const assert = require('node:assert');
+const { spawnSync } = require('node:child_process');
+const { mkdtempSync, rmSync } = require('node:fs');
+const { join } = require('node:path');
 const { loadGQLSchema } = require('#src/resources/graphql');
 const { table, getDatabases } = require('#src/resources/databases');
 const { server } = require('#src/server/Server');
 const env = require('#src/utility/environment/environmentManager');
-const { residencyDeclarationDatabases } = require('#src/resources/residencyMaps');
-const { Transaction } = require('../rocksdbBindings.mts').rocksdbBindings();
+const { residencyDeclarationDatabases, prepareResidencyDeclaration } = require('#src/resources/residencyMaps');
 
 (process.env.HARPER_STORAGE_ENGINE === 'lmdb' ? describe.skip : describe)('Supported sharding policies', function () {
-	let shards, list, shard, experimental, markers;
+	let shards, list, shard, experimental;
 	before(() => {
 		shards = server.shards;
 		list = env.get('replication_shards');
 		shard = env.get('replication_shard');
 		experimental = env.get('replication_experimentalAttributeSlots');
-		markers = env.get('storage_rocks_transactionLogAbortMarkers');
 		env.setProperty('replication_shards', [0]);
 		env.setProperty('replication_shard', 0);
 		server.shards = new Map([[0, [{ name: server.hostname }]]]);
 	});
 	beforeEach(() => {
 		env.setProperty('replication_experimentalAttributeSlots', false);
-		env.setProperty('storage_rocks_transactionLogAbortMarkers', undefined);
 	});
 	after(() => {
 		server.shards = shards;
 		env.setProperty('replication_shards', list);
 		env.setProperty('replication_shard', shard);
 		env.setProperty('replication_experimentalAttributeSlots', experimental);
-		env.setProperty('storage_rocks_transactionLogAbortMarkers', markers);
 	});
 	const schema = (database, directive) => `type Records @table(database: "${database}") ${directive} {
 		id: ID @primaryKey tag: String @indexed body: String
@@ -87,9 +86,6 @@ const { Transaction } = require('../rocksdbBindings.mts').rocksdbBindings();
 	});
 	it('quarantines only persisted experimental databases and restores them after restart with the switch', function () {
 		this.timeout(30_000);
-		const { spawnSync } = require('node:child_process');
-		const { mkdtempSync, rmSync } = require('node:fs');
-		const { join } = require('node:path');
 		const root = mkdtempSync(join(__dirname, '../envDir/policy-recovery-'));
 		try {
 			for (const mode of ['seed', 'refuse', 'restore']) {
@@ -104,25 +100,40 @@ const { Transaction } = require('../rocksdbBindings.mts').rocksdbBindings();
 			rmSync(root, { recursive: true, force: true });
 		}
 	});
-	it('requires the native marker accessor for experimental attribute declarations', async function () {
-		if (typeof Transaction.prototype.usesAbortMarkers === 'function') this.skip();
-		env.setProperty('replication_experimentalAttributeSlots', true);
-		env.setProperty('storage_rocks_transactionLogAbortMarkers', true);
-		await assert.rejects(loadGQLSchema(schema('missing_markers', '@sharded(slots: 2, by: "tag")')), /usesAbortMarkers/);
-	});
-	it('requires marker enablement independently of a stubbed capability predicate', async () => {
-		const descriptor = Object.getOwnPropertyDescriptor(Transaction.prototype, 'usesAbortMarkers');
-		Object.defineProperty(Transaction.prototype, 'usesAbortMarkers', { configurable: true, value: () => true });
-		env.setProperty('replication_experimentalAttributeSlots', true);
-		env.setProperty('storage_rocks_transactionLogAbortMarkers', false);
+	it('holds a stored attribute-derived policy with its refusal and still reads its slot headers', function () {
+		this.timeout(30_000);
+		const root = mkdtempSync(join(__dirname, '../envDir/stored-policy-'));
 		try {
-			await assert.rejects(
-				loadGQLSchema(schema('disabled_markers', '@sharded(slots: 2, by: "tag")')),
-				/transactionLogAbortMarkers/
-			);
+			for (const mode of ['seed', 'refused', 'switched']) {
+				const child = spawnSync(process.execPath, [join(__dirname, 'fixtures/storedAttributePolicy.cjs'), mode, root], {
+					timeout: 9000,
+					encoding: 'utf8',
+				});
+				assert.equal(child.status, 0, child.stderr);
+			}
 		} finally {
-			if (descriptor) Object.defineProperty(Transaction.prototype, 'usesAbortMarkers', descriptor);
-			else delete Transaction.prototype.usesAbortMarkers;
+			rmSync(root, { recursive: true, force: true });
 		}
+	});
+	it('refuses an attribute policy on every declaration path with the test switch on', async () => {
+		env.setProperty('replication_experimentalAttributeSlots', true);
+		const attributes = [
+			{ name: 'id', isPrimaryKey: true },
+			{ name: 'tag', indexed: true },
+		];
+		await assert.rejects(loadGQLSchema(schema('switched_schema', '@sharded(slots: 2, by: "tag")')), /1178/);
+		for (const policy of [
+			{ slots: 2, by: 'tag' },
+			{ slots: 2, byAttribute: true, slotFrom: '0' },
+		]) {
+			await assert.rejects(prepareResidencyDeclaration('switched_prepare', 'Records', policy), /1178/);
+			for (const origin of [undefined, 'cluster'])
+				assert.throws(
+					() => table({ database: 'switched_direct', table: 'Records', origin, residency: policy, attributes }),
+					/1178/
+				);
+		}
+		for (const database of ['switched_schema', 'switched_prepare', 'switched_direct'])
+			assert.ok(!residencyDeclarationDatabases().includes(database));
 	});
 });
