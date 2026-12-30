@@ -17503,7 +17503,10 @@ export function makeTable(options): TableResourceClass {
 							}
 						}
 						updatedRecord = storedFieldsOnly(primaryStore.encoder, updatedRecord);
-						if (!reusedCachedRecord && !issuanceFailed && !context?.noCacheStore && !sourceContext.noCacheStore)
+						if (
+							writeBase ||
+							(!reusedCachedRecord && !issuanceFailed && !context?.noCacheStore && !sourceContext.noCacheStore)
+						)
 							updatedRecord = plainPayload(updatedRecord);
 						if (!reusedCachedRecord) assertFullTextWrite(updatedRecord, true);
 						if (primaryKey && updatedRecord[primaryKey] !== id) updatedRecord[primaryKey] = id;
