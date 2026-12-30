@@ -215,6 +215,7 @@ describe('Concurrent source misses on one key', function () {
 		[403, 'statusCode'],
 		[403, 'status'],
 		['403', 'statusCode'],
+		['403.9', 'statusCode'],
 	]) {
 		it(`do not share a thrown ${typeof statusCode} ${statusCode} (${property}), which can depend on who asked`, async function () {
 			respond = () => {
@@ -227,25 +228,41 @@ describe('Concurrent source misses on one key', function () {
 		});
 	}
 
-	it('serve the record to a read with valid credentials that waited on a fetch ending in a 403', async function () {
-		const askedFor = [];
-		respond = (id, attempt, sourceContext) => {
-			const { user } = sourceContext.requestContext;
-			askedFor.push(user);
-			if (user !== 'member') throw sourceError(403);
-			return { id, name: 'members only' };
-		};
-		holdFirstCall('members-only', 1);
-		const target = Object.assign(new RequestTarget(), { id: 'members-only' });
-		const [visitor, member] = await Promise.allSettled([
-			CoalescingTable.get('members-only', { user: 'visitor' }),
-			CoalescingTable.get(target, { user: 'member' }),
-		]);
-		assert.equal(visitor.reason?.statusCode, 403);
-		assert.equal(member.value?.name, 'members only');
-		assert.deepEqual(askedFor, ['visitor', 'member']);
-		assert.equal(target.loadedFromSource, true);
-	});
+	for (const [refusal, refuse] of [
+		[
+			'throwing a 403',
+			() => {
+				throw sourceError(403);
+			},
+		],
+		[
+			"setting the request's response to 403 and throwing a plain error",
+			({ response }) => {
+				response.status = 403;
+				throw new Error('origin refused');
+			},
+		],
+	]) {
+		it(`serve the record to a read with valid credentials that waited on a source ${refusal}`, async function () {
+			const askedFor = [];
+			const id = `members-only-${refusal.length}`;
+			respond = (id, attempt, { requestContext }) => {
+				askedFor.push(requestContext.user);
+				if (requestContext.user !== 'member') refuse(requestContext);
+				return { id, name: 'members only' };
+			};
+			holdFirstCall(id, 1);
+			const target = Object.assign(new RequestTarget(), { id });
+			const [visitor, member] = await Promise.allSettled([
+				CoalescingTable.get(id, { user: 'visitor', response: {} }),
+				CoalescingTable.get(target, { user: 'member', response: {} }),
+			]);
+			assert.equal(visitor.status, 'rejected');
+			assert.equal(member.value?.name, 'members only');
+			assert.deepEqual(askedFor, ['visitor', 'member']);
+			assert.equal(target.loadedFromSource, true);
+		});
+	}
 
 	it('clears a reused waiter target disposition when sharing a thrown 404', async function () {
 		respond = () => {
@@ -743,6 +760,14 @@ describe('Concurrent source misses on one key', function () {
 				...Array(10).fill('connect ECONNREFUSED while resolving record unreachable for SourceFillCoalescingTable'),
 			]
 		);
+	});
+
+	it('serve the stale record for a connection failure whose status is not a number', async function () {
+		await expire('unreachable-symbol');
+		respond = () => {
+			throw Object.assign(unreachable(), { statusCode: undefined, status: Symbol('unreachable') });
+		};
+		assert.equal((await CoalescingTable.get('unreachable-symbol'))?.name, 'stale unreachable-symbol');
 	});
 
 	it('serve the stale record under stale-if-error for a failure that carries its status as status', async function () {

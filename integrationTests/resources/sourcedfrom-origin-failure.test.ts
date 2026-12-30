@@ -24,7 +24,7 @@ suite('sourcedFrom origin failures over REST', (ctx: ContextWithHarper) => {
 			const id = decodeURIComponent(/^\/item\/(.+)$/.exec(req.url ?? '')?.[1] ?? '');
 			originRequests.set(id, (originRequests.get(id) ?? 0) + 1);
 			if (id.includes('hang')) return;
-			if (id === 'members-only' && req.headers['x-origin-user'] !== 'member')
+			if (id.startsWith('members-only') && req.headers['x-origin-user'] !== 'member')
 				res.writeHead(403, { 'content-type': 'text/plain' }).end('members only');
 			else if (id.includes('fail')) res.writeHead(500, { 'content-type': 'text/plain' }).end('origin broke');
 			else if (id.includes('not-allowed')) res.writeHead(405, { 'content-type': 'text/plain' }).end('not here');
@@ -124,21 +124,26 @@ suite('sourcedFrom origin failures over REST', (ctx: ContextWithHarper) => {
 		}
 	});
 
-	test('a read whose credentials the origin accepts gets the record after waiting on a read the origin refused', async () => {
-		const visitor = get('OriginCache', 'members-only', { 'x-origin-user': 'visitor' });
-		const deadline = Date.now() + 5_000;
-		while (originRequests.get('members-only') !== 1) {
-			ok(Date.now() < deadline, 'the visitor read reached the origin');
-			await delay(5);
-		}
-		const member = get('OriginCache', 'members-only', { 'x-origin-user': 'member' });
-		const refused = await visitor;
-		strictEqual(refused.status, 403, refused.body); // a 500 here means the second read never waited
-		const { status, body } = await member;
-		strictEqual(status, 200, body);
-		strictEqual(JSON.parse(body).name, 'from origin');
-		strictEqual(originRequests.get('members-only'), 2);
-	});
+	for (const [id, refusal] of [
+		['members-only', 'throws the 403'],
+		['members-only-response', "sets the 403 on the request's response"],
+	]) {
+		test(`a read whose credentials the origin accepts gets the record after waiting on a read whose source ${refusal}`, async () => {
+			const visitor = get('OriginCache', id, { 'x-origin-user': 'visitor' });
+			const deadline = Date.now() + 5_000;
+			while (originRequests.get(id) !== 1) {
+				ok(Date.now() < deadline, 'the visitor read reached the origin');
+				await delay(5);
+			}
+			const member = get('OriginCache', id, { 'x-origin-user': 'member' });
+			const refused = await visitor;
+			strictEqual(refused.status, 403, refused.body); // a 500 here means the second read never waited
+			const { status, body } = await member;
+			strictEqual(status, 200, body);
+			strictEqual(JSON.parse(body).name, 'from origin');
+			strictEqual(originRequests.get(id), 2);
+		});
+	}
 
 	test('concurrent cold reads of a working origin make one origin call', async () => {
 		const results = await concurrentGets('OriginCache', 'burst-ok');

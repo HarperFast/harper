@@ -15963,7 +15963,7 @@ export function makeTable(options): TableResourceClass {
 								presetNoCacheStore ||
 								sourceContext.noCacheStore ||
 								isRequestAborted(context) ||
-								DENIED_STATUSES.has(Number((error as any).statusCode ?? (error as any).status))
+								isRequestDenied(error, context)
 							)
 								unsharedFailures.set(error, performance.now());
 							else if (TableResource.getResource !== unavailableResource && !(unsharedFailures.get(error) >= start)) {
@@ -16225,6 +16225,14 @@ export function makeTable(options): TableResourceClass {
 			if (current.signal?.aborted) return true;
 		}
 		return Boolean(current);
+	}
+	// reads the status as REST does, and makes it the integer the HTTP writers send
+	function isRequestDenied(error: any, context: any): boolean {
+		let status = error.statusCode ?? error.status;
+		for (let depth = 0; status == null && context && depth < 16; context = context.requestContext, depth++) {
+			status = context.response?.status;
+		}
+		return (typeof status === 'number' || typeof status === 'string') && DENIED_STATUSES.has(Number(status) | 0);
 	}
 	function recheckDelay(waitUntil: number | undefined, now: number): number {
 		return waitUntil === undefined
