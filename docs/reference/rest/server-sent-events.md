@@ -179,7 +179,7 @@ export class Search extends Resource {
 
 This works even though the generator body doesn't begin executing until the first event is requested — the `target` argument is already bound when `connect()` is called.
 
-> **Note:** the `RequestTarget` argument is only passed to a **`static`** `connect()`. An instance method's first argument is not the target, so define `connect()` as `static`.
+> **Note:** the `RequestTarget` argument is only passed to a **`static`** `connect()`. An instance method's first argument is not the target, so define `connect()` as `static`. A static `connect()` does its own authorization, and Harper does not end its stream when the user loses access or the token expires; an instance `connect()`'s stream it does end.
 
 ### Doing synchronous work before streaming
 

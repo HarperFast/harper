@@ -4,7 +4,7 @@ import { coalesceRefresh } from '../utility/coalesceRefresh.ts';
 import { AccessViolation } from '../utility/errors/hdbError.ts';
 import type { UserChange } from '../security/user.ts';
 import { CLOSES_WHEN_ENDED, IterableEventQueue } from '../resources/IterableEventQueue.ts';
-import { releaseStream } from './liveStream.ts';
+import { releaseQueue, releaseStream } from './liveStream.ts';
 
 /**
  * Continuous re-authorization for live subscriptions (#1414).
@@ -357,22 +357,9 @@ function untrackOnClose(this: any) {
 	untrack(this[REGISTERED_ENTRY]);
 }
 function endSubscription(subscription: any) {
+	if (subscription instanceof IterableEventQueue) return releaseQueue(subscription);
 	const releasable = ['end', 'return', 'close'].some((method) => typeof subscription[method] === 'function');
-	if (!releasable) return subscription.emit?.('close');
-	try {
-		return releaseStream(subscription);
-	} finally {
-		if (subscription instanceof IterableEventQueue && !subscription.closed) closeQueue(subscription);
-	}
-}
-
-/** A queue's own end(), return() or close() may fail or leave it open, and only the base close() stops delivery. */
-function closeQueue(queue: IterableEventQueue) {
-	try {
-		IterableEventQueue.prototype.close.call(queue);
-	} catch (error) {
-		safeLog(hdbLogger.trace, `liveSubscriptionAuth: closing a subscription queue failed: ${errorMessage(error)}`);
-	}
+	return releasable ? releaseStream(subscription) : subscription.emit?.('close');
 }
 
 /** Untrack first: a teardown (`revoke`, or ending the subscription) that hangs or fails must not wedge a pass or be re-entered by a later one. */

@@ -1418,16 +1418,18 @@ function registerLiveSubscriptionForContext(
 			return true;
 		},
 	});
-	if (gate) gate.onFinished = handle.unregister;
-	subscription = result;
-	if (!stale) return subscription;
+	const unregisterWhenOver = () => (deliveredAtOnce ? handle.unregister() : gate?.whenFinished(handle.unregister));
+	if (!stale) {
+		unregisterWhenOver();
+		return result;
+	}
 	// Admitted by records that changed before it registered, so the notification for that change may already
-	// have run without it: recheck before any delivery.
-	const verifying = deliveredAtOnce ? handle.verify().finally(handle.unregister) : handle.verify();
-	return verifying.then((outcome) => {
+	// have run without it: recheck before any delivery, and do not unregister one that is over by then unchecked.
+	return handle.verify().then((outcome) => {
+		unregisterWhenOver();
 		if (outcome === 'revoked') throw new AccessViolation(user);
 		// closed by its owner meanwhile, perhaps with a terminal error the caller acts on
-		return subscription;
+		return result;
 	});
 }
 

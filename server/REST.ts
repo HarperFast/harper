@@ -1204,7 +1204,6 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 					const responseStream = await transaction(request, () => {
 						return resource.connect(resourceRequest, incomingMessages, request);
 					});
-					// the next line refuses it
 					if (responseStream && !responseStream[Symbol.asyncIterator])
 						Promise.resolve(releaseStream(responseStream)).catch(logIteratorReturnFailure);
 					iterator = responseStream[Symbol.asyncIterator]();
