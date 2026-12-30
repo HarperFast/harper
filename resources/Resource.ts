@@ -1098,6 +1098,8 @@ function transactional(
 						resource,
 						admittedTarget,
 						selectedByCaller,
+						// a WebSocket's connect() is given its incoming messages
+						options.method === 'connect' && data == null,
 						context,
 						// a handler may authenticate a request that arrived with no user; no sibling can have advanced that one
 						admittedUser ?? context?.user,
@@ -1274,6 +1276,7 @@ function registerLiveSubscriptionForContext(
 	resource: any,
 	admittedTarget: any,
 	selectedByCaller: boolean,
+	overHttp: boolean,
 	context: Context,
 	user: any,
 	rulesAtAdmission = rowAccessRulesVersion()
@@ -1284,8 +1287,6 @@ function registerLiveSubscriptionForContext(
 	// principal — nothing to re-authorize.
 	if (!username || securityUser!.isLocalPrincipal(user)) return subscription;
 	if (!subscription || typeof subscription !== 'object') return subscription;
-	// already closed (a refused resume): nothing will be delivered to revoke. A stream's own `closed` can be a promise
-	if (subscription.closed === true && !carriesContent(subscription)) return subscription;
 	const {
 		cloneUserView,
 		hasRecordProvenance,
@@ -1337,14 +1338,18 @@ function registerLiveSubscriptionForContext(
 	} catch {
 		stale = true;
 	}
-	const { result, queue, gate } = gateResult(subscription);
+	const asResponse = overHttp && carriesContent(subscription);
+	const { result, queue, gate } = gateResult(subscription, asResponse);
+	// already closed (a refused resume): nothing will be delivered to revoke
+	if (result === subscription && subscription.closed === true) return subscription;
 	// nothing is delivered after such a result, and nothing would tell the registry it is over
 	const deliveredAtOnce =
 		!queue &&
 		!gate &&
-		typeof subscription.end !== 'function' &&
-		typeof subscription.close !== 'function' &&
-		typeof subscription.on !== 'function';
+		(asResponse ||
+			(typeof subscription.end !== 'function' &&
+				typeof subscription.close !== 'function' &&
+				typeof subscription.on !== 'function'));
 	if (deliveredAtOnce && !stale) return subscription;
 	const handle = registerLiveSubscription({
 		subscription: gate ? undefined : (queue ?? subscription),

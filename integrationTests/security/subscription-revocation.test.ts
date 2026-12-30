@@ -552,7 +552,8 @@ suite('Live subscription re-authorization (#1414)', { skip: skipSuite }, (ctx: C
 			mqttConnect(mqttURL, { wsOptions: { headers } }, clientId).then(async (mqttClient) => {
 				mqttClients.add(mqttClient);
 				mqttClient.on('message', () => messages++);
-				await mqttClient.subscribeAsync('Ticker/tick', { qos: 1 });
+				const unanswered = sleep(8000).then(() => Promise.reject(new Error('no SUBACK')));
+				await Promise.race([mqttClient.subscribeAsync('Ticker/tick', { qos: 1 }), unanswered]);
 				return mqttClient;
 			}),
 			openWs(wsBase, '/Ticker/tick', authorization).then((ws) => {

@@ -2,10 +2,10 @@ const assert = require('node:assert');
 const { EventEmitter, getEventListeners } = require('node:events');
 const { PassThrough, pipeline, Readable, Stream } = require('node:stream');
 const { types } = require('node:util');
-const testUtils = require('../testUtils');
 
-// set before the module reads it: a background recheck landing mid-test would be one the test did not cause
+// set before testUtils loads the module that reads it: a background recheck mid-test would be one it did not cause
 process.env.HARPER_SUBSCRIPTION_REAUTH_INTERVAL_MS ??= String(24 * 60 * 60 * 1000);
+const testUtils = require('../testUtils');
 
 const { databases, table } = require('#src/resources/databases');
 const ResourceRegistry = require('#src/resources/Resources');
@@ -179,6 +179,8 @@ const RESPONSES = {
 			}),
 			{ headers: { 'x-custom': 'kept' } }
 		),
+	'a Response with data': (source) =>
+		Object.assign(new Response(null, { headers: { 'x-custom': 'kept' } }), { data: values(source) }),
 };
 const neverSettles = () => ({ headers: {}, body: new Promise(() => {}) });
 
@@ -759,7 +761,7 @@ describe('A live subscription to a stream that closing does not stop', function 
 		}
 	});
 
-	it('ends a stream whose own `closed` is a promise or a method, and the body of a queue that is closed', async () => {
+	it('ends a stream whatever its own `closed` is, and the body of a queue that is closed', async () => {
 		const closedQueue = (content) => {
 			const queue = Object.assign(new IterableEventQueue(), content);
 			queue.close();
@@ -768,6 +770,7 @@ describe('A live subscription to a stream that closing does not stop', function 
 		for (const result of [
 			Object.assign(values(new Source()), { closed: new Promise(() => {}) }),
 			Object.assign(values(new Source()), { closed: () => false }),
+			Object.assign(values(new Source()), { closed: true }),
 			closedQueue({ headers: {}, body: values(new Source()) }),
 			closedQueue({ contentType: 'text/plain', data: values(new Source()) }),
 		]) {
@@ -781,25 +784,30 @@ describe('A live subscription to a stream that closing does not stop', function 
 		}
 	});
 
-	it('gates both what HTTP sends of a result and what others iterate of it', async () => {
-		const over = { value: undefined, done: true };
+	it('gates what HTTP sends of a result that is a stream as well, and what a WebSocket iterates of it', async () => {
 		for (const makeOuter of [() => values(new Source()), () => new IterableEventQueue()]) {
 			for (const makeContent of [
 				(body) => ({ headers: {}, body }),
 				(body) => ({ headers: {}, body: Promise.resolve(body) }),
+				(data) => ({ headers: {}, data: { contentType: 'text/plain', data } }),
 				(data) => ({ contentType: 'text/plain', data }),
 			]) {
 				const user = await nextUser();
-				const result = Object.assign(makeOuter(), makeContent(values(new Source())));
-				const view = await resourceReturning(() => result).connect('a', null, { user, authorize: true });
-				assert.strictEqual(view.body, view.body);
-				const content = await (view.body ?? view.data);
-				const reads = [view[Symbol.asyncIterator]().next(), content.next()];
+				const ResourceClass = resourceReturning(() => Object.assign(makeOuter(), makeContent(values(new Source()))));
+				const sent = await ResourceClass.connect('a', null, { user, authorize: true });
+				const iterated = await ResourceClass.connect('a', new IterableEventQueue(), { user, authorize: true });
+				assert.strictEqual(tracked(), 2);
+				const content = await (sent.body ?? sent.data.data ?? sent.data);
+				const reads = [content.next(), iterated[Symbol.asyncIterator]().next()];
 				await drop(user);
+				const over = { value: undefined, done: true };
 				assert.deepStrictEqual(await Promise.all(reads), [over, over]);
 				assert.strictEqual(tracked(), 0);
 			}
 		}
+		const finite = Object.assign(new IterableEventQueue(), { headers: {}, body: 'text' });
+		await resourceReturning(() => finite).connect('a', null, { user: await keptUser(), authorize: true });
+		assert.strictEqual(tracked(), 0);
 	});
 
 	it('writes the head of a response whose body it gates', async () => {
