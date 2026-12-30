@@ -5,7 +5,7 @@ const { createHash } = require('node:crypto');
 const { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } = require('node:fs');
 const { tmpdir } = require('node:os');
 const { join } = require('node:path');
-const { PassThrough, Readable, Writable } = require('node:stream');
+const { getDefaultHighWaterMark, PassThrough, Readable, setDefaultHighWaterMark, Writable } = require('node:stream');
 const { gzipSync } = require('node:zlib');
 const { pack } = require('tar-stream');
 const { extractArchiveStream } = require('#src/dataLayer/archiveExtraction');
@@ -641,6 +641,103 @@ describe('archive extraction from a stream', function () {
 						}),
 				}),
 				(error) => error.statusCode === 507 && /ENOSPC/.test(error.message)
+			);
+		});
+	});
+
+	describe('settles when it fails with the rest of the archive already buffered', function () {
+		// the archives below are sized for this default; Windows has a smaller one
+		const platformDefault = getDefaultHighWaterMark(false);
+		before(() => setDefaultHighWaterMark(false, 64 * 1024));
+		after(() => setDefaultHighWaterMark(false, platformDefault));
+
+		const inChunks = (bytes, size) =>
+			Readable.from(
+				(function* () {
+					for (let start = 0; start < bytes.length; start += size) yield bytes.subarray(start, start + size);
+				})(),
+				{ objectMode: false }
+			);
+		// slow enough for the rest of a small archive to inflate first; finishing sooner could only hide a stall
+		const slowDevice = (outcome) => () =>
+			new Writable({ write: (_chunk, _encoding, callback) => setTimeout(callback, 50, outcome) });
+		const FILL = 'x'.repeat(64 * 1024);
+
+		async function assertSettles(archive, chunkSize, options, expected) {
+			const input = inChunks(archive, chunkSize);
+			await assert.rejects(extract(input, options), expected);
+			assert.strictEqual(input.readableEnded, true, 'precondition: the whole archive was read before the refusal');
+			for (const part of plan.parts) rmSync(part.staged, { recursive: true, force: true });
+			createStagingAreas(plan);
+			await extract(gzipSync(await archiveOf([{ name: 'CURRENT', body: 'x' }])));
+			assert.deepStrictEqual(listTree(engine()), ['CURRENT']);
+		}
+
+		it('a plain tar refused at its first entry', async function () {
+			this.timeout(20000);
+			const archive = await archiveOf([{ name: 'CURRENT', body: Buffer.alloc(160 * 1024, 1) }], { manifest: null });
+			await assertSettles(archive, 16 * 1024, {}, /first entry must be harper-backup.json/);
+		});
+
+		it('a .tar.gz under 1 KB refused at a later entry', async function () {
+			this.timeout(20000);
+			const archive = gzipSync(
+				await archiveOf([
+					{ name: 'CURRENT', body: 'x' },
+					{ name: 'link', type: 'symlink', linkname: '/' },
+					{ name: 'fill', body: FILL.repeat(4) },
+				])
+			);
+			assert.ok(archive.length < 1024, `${archive.length} bytes`);
+			await assertSettles(archive, 64 * 1024, { createWriteStream: slowDevice() }, /symlink entry/);
+		});
+
+		it('a .tar.gz under 1 KB whose device fills up', async function () {
+			this.timeout(20000);
+			const archive = gzipSync(
+				await archiveOf([
+					{ name: 'CURRENT', body: 'x' },
+					{ name: 'fill', body: FILL.repeat(4) },
+				])
+			);
+			assert.ok(archive.length < 1024, `${archive.length} bytes`);
+			const full = Object.assign(new Error('no space left on device'), { code: 'ENOSPC' });
+			await assertSettles(
+				archive,
+				64 * 1024,
+				{ createWriteStream: slowDevice(full) },
+				(error) => error.statusCode === 507
+			);
+		});
+
+		it('a larger plain tar that runs out of its budget near the end', async function () {
+			this.timeout(20000);
+			const entries = Array.from({ length: 64 }, (_, index) => ({ name: `${index}`, body: FILL }));
+			await assertSettles(
+				await archiveOf(entries),
+				64 * 1024,
+				{ budget: 60.5 * FILL.length },
+				(error) => error.statusCode === 507
+			);
+		});
+
+		it('a plain tar whose file writer closes early, which is itself a premature close', async function () {
+			this.timeout(20000);
+			const archive = await archiveOf([
+				{ name: 'CURRENT', body: 'x' },
+				{ name: 'fill', body: FILL.repeat(4) },
+			]);
+			const closesEarly = () =>
+				new Writable({
+					write() {
+						setTimeout(() => this.destroy(), 50);
+					},
+				});
+			await assertSettles(
+				archive,
+				16 * 1024,
+				{ createWriteStream: closesEarly },
+				{ code: 'ERR_STREAM_PREMATURE_CLOSE' }
 			);
 		});
 	});

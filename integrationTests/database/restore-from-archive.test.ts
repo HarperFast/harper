@@ -12,8 +12,11 @@ import { randomBytes } from 'node:crypto';
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { buffer } from 'node:stream/consumers';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { promisify } from 'node:util';
+import { gunzipSync, gzipSync } from 'node:zlib';
+import { pack } from 'tar-stream';
 import {
 	killHarper,
 	setupHarperWithFixture,
@@ -269,6 +272,29 @@ suite('restore_backup restores a get_backup archive (harper#2639)', { skip: skip
 		strictEqual(job.result?.allow_engine_only, true);
 		strictEqual(job.result?.blob_integrity, 'verified');
 		deepStrictEqual(await blobs(DATABASE, { action: 'snapshot' }), archived, 'records restored, blob files kept');
+		await stagingRemoved();
+	});
+
+	test('an archive refused near its end, the rest of it already received, is answered, and the next restore is admitted', async () => {
+		const live = await diverge(DATABASE);
+		const refusedNearEnd = join(scratch, 'refused-near-end.tar.gz');
+		const extra = pack();
+		extra.entry({ name: 'link', type: 'symlink', linkname: '/' });
+		extra.entry({ name: 'fill' }, Buffer.alloc(200 * 1024));
+		extra.finalize();
+		const withoutTrailer = gunzipSync(readFileSync(archive)).subarray(0, -1024);
+		writeFileSync(refusedNearEnd, gzipSync(Buffer.concat([withoutTrailer, await buffer(extra)])));
+
+		const refused = await cli(['restore_backup', `database=${DATABASE}`, `file=${refusedNearEnd}`]);
+		ok(refused.exit !== 0, `an archive with a symlink must be refused:\n${refused.out}`);
+		match(refused.out, /symlink entry/);
+		deepStrictEqual(await blobs(DATABASE, { action: 'snapshot' }), live);
+		await stagingRemoved();
+
+		const restored = await cli(['restore_backup', `database=${DATABASE}`, `file=${archive}`]);
+		strictEqual(restored.exit, 0, restored.out);
+		strictEqual((await settledJob(jobIdOf(restored.out))).status, 'COMPLETE', restored.out);
+		deepStrictEqual(await blobs(DATABASE, { action: 'snapshot' }), archived);
 		await stagingRemoved();
 	});
 
