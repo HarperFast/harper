@@ -538,10 +538,15 @@ function holdPromised(promise: any): { result: Promise<any>; gate: StreamGate } 
 	return { result, gate };
 }
 
+/** Without headers, HTTP sends only this kind of `data` as a body, and serializes any other as a value. */
+function sentWithoutHeaders(data: any): boolean {
+	return typeof data?.[Symbol.asyncIterator] === 'function' || typeof data?.next === 'function';
+}
+
 /** Whether HTTP sends something other than what the result yields. */
 export function carriesContent(result: any): boolean {
 	if (result.headers) return Boolean(result.body || result.data);
-	return typeof result.contentType === 'string' && isStream(result.data);
+	return typeof result.contentType === 'string' && sentWithoutHeaders(result.data);
 }
 
 /**
@@ -566,9 +571,7 @@ export function gateResult(
 	const body = headers && result.body;
 	const carrier = body ? 'body' : 'data';
 	const content = body || result.data;
-	// without headers, HTTP sends only this kind of `data` as a body, and serializes any other as a value
-	if (!headers && typeof content?.[Symbol.asyncIterator] !== 'function' && typeof content?.next !== 'function')
-		return { result };
+	if (!headers && !sentWithoutHeaders(content)) return { result };
 	const held: ReturnType<typeof gateResult> =
 		carrier === 'body' && typeof content.then === 'function'
 			? holdPromised(content)

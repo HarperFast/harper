@@ -771,13 +771,15 @@ describe('A live subscription to a stream that closing does not stop', function 
 			Object.assign(values(new Source()), { closed: new Promise(() => {}) }),
 			Object.assign(values(new Source()), { closed: () => false }),
 			Object.assign(values(new Source()), { closed: true }),
+			// which HTTP serializes as a value, and so sends what the result yields
+			Object.assign(values(new Source()), { contentType: 'text/plain', data: new URLSearchParams('a=1') }),
 			closedQueue({ headers: {}, body: values(new Source()) }),
 			closedQueue({ contentType: 'text/plain', data: values(new Source()) }),
 		]) {
 			const user = await nextUser();
 			const view = await resourceReturning(() => result).connect('a', null, { user, authorize: true });
 			assert.strictEqual(tracked(), 1);
-			const pending = (view.body ?? view.data ?? view).next();
+			const pending = [view.body, view.data, view].find((stream) => stream?.next).next();
 			await drop(user);
 			assert.deepStrictEqual(await pending, { value: undefined, done: true });
 			assert.strictEqual(tracked(), 0);
