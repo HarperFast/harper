@@ -1310,6 +1310,64 @@ describe('Incremental writes through a caching table to its source', function ()
 			});
 		}
 
+	describe('a record that holds nested objects', function () {
+		const DETAILS = { size: 1, box: { width: 2 }, draft: true };
+		const NESTED = [{ name: 'id', isPrimaryKey: true }, { name: 'title' }, { name: 'details' }];
+		let Table, records, puts, supply;
+		before(function () {
+			records = new Map();
+			Table = cachingTable(
+				{
+					get: (id) => (supply ? supply(id) : structuredClone(records.get(id))),
+					// throws for a nested object of a tracked record
+					put: (id, record) => {
+						const plain = structuredClone({ ...record });
+						puts.push(plain);
+						records.set(id, plain);
+					},
+				},
+				NESTED
+			);
+		});
+		beforeEach(function () {
+			puts = [];
+			supply = undefined;
+		});
+
+		for (const cached of [true, false]) {
+			it(`is put whole after an update() spreads one and deletes from it, ${cached ? '' : 'not '}cached`, async function () {
+				const id = `nested-${cached}`;
+				records.set(id, { id, title: 'original', details: DETAILS });
+				if (cached) {
+					await Table.get(id);
+					await filled(Table, id);
+				}
+				await transaction(async (context) => {
+					const record = await Table.update(id, context);
+					await record.ensureLoaded();
+					record.details = { ...record.details, note: 'checked' };
+					delete record.details.draft;
+				});
+				const expected = { id, title: 'original', details: { size: 1, box: { width: 2 }, note: 'checked' } };
+				assert.deepStrictEqual(puts, [expected]);
+				assert.strictEqual(isStub(Table, id), !cached);
+				assert.deepStrictEqual(JSON.parse(JSON.stringify(await Table.get(id))), expected);
+			});
+		}
+
+		it('is put as plain data where the source answers with nested objects of a tracked record', async function () {
+			const Origin = table({ database: 'source_write_through_patch', table: 'NestedOrigin', attributes: NESTED });
+			await Origin.put({ id: 'tracked', title: 'original', details: DETAILS });
+			supply = (id) =>
+				transaction(async (context) => {
+					const record = await Origin.update(id, context);
+					return { id, title: record.title, details: record.details };
+				});
+			await Table.patch('tracked', { title: 'patched' });
+			assert.deepStrictEqual(puts, [{ id: 'tracked', title: 'patched', details: DETAILS }]);
+		});
+	});
+
 	describe('many cached records patched in one transaction', function () {
 		it('are merged from the cache, whatever they share with each other', async function () {
 			const records = new Map();

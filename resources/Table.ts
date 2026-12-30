@@ -16133,6 +16133,14 @@ export function makeTable(options): TableResourceClass {
 							}
 						}
 						updatedRecord = storedFieldsOnly(primaryStore.encoder, updatedRecord);
+<<<<<<< HEAD
+=======
+						if (
+							writeBase ||
+							(!reusedCachedRecord && !issuanceFailed && !context?.noCacheStore && !sourceContext.noCacheStore)
+						)
+							updatedRecord = plainPayload(updatedRecord);
+>>>>>>> 6882b18e4 (Put plain data when the source answers with a tracked record's nested objects)
 						if (!reusedCachedRecord) assertFullTextWrite(updatedRecord, true);
 						if (primaryKey && updatedRecord[primaryKey] !== id) updatedRecord[primaryKey] = id;
 					}
