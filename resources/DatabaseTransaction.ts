@@ -1,6 +1,12 @@
 import { databaseLiveHoldReason } from './databaseLiveGuard.ts';
 export { databaseLiveHoldReason } from './databaseLiveGuard.ts';
-import { cleanupUnusedBlobs, collectRetainedFileIds, withRestagedBlobSizes } from './blob.ts';
+import {
+	captureUnusedBlobs,
+	cleanupUnusedBlobs,
+	collectRetainedFileIds,
+	endUnusedBlobCapture,
+	withRestagedBlobSizes,
+} from './blob.ts';
 import type { Transaction as LMDBTransaction } from 'lmdb';
 import { getNextMonotonicTime } from '../utility/lmdb/commonUtility.ts';
 import {
@@ -744,6 +750,8 @@ export type CommitOptions = {
 	 * fresh commit issued while it is still running.
 	 */
 	continuation?: boolean;
+	/** Internal: the link whose own attempt this call goes on with, so it must not wait for that attempt's `monitorCommit`. */
+	resumes?: DatabaseTransaction;
 };
 
 type ReadTransaction = (LMDBTransaction | RocksTransaction) & {
@@ -809,6 +817,8 @@ export type TransactionWrite = {
 	result?: any;
 	// blobs that were pre-saved as part of this write; used to clean up files if the commit is skipped or aborted
 	savedBlobs?: Blob[];
+	// LMDB only: every blob in the record this write brings, saved by it or not (holdReferencedBlobs)
+	recordBlobs?: Blob[];
 	// this round staged neither a record nor an audit entry. An earlier durable audit entry may
 	// still own savedBlobs. Reset at the top of each commit-handler invocation.
 	skipped?: boolean;
@@ -3230,6 +3240,27 @@ export class DatabaseTransaction implements Transaction {
 		return false;
 	}
 
+	/** Commit for the open-transaction monitor. The owner's own commit joins it, and rejects if it failed. */
+	commitForMonitor(): void {
+		let result: MaybePromise<CommitResolution>;
+		try {
+			result = this.commit();
+		} catch (error) {
+			result = Promise.reject(error);
+		}
+		if (typeof (result as any)?.then !== 'function') return;
+		const monitorCommit = result as Promise<CommitResolution>;
+		this.monitorCommit = monitorCommit;
+		monitorCommit.then(
+			() => {
+				if (this.monitorCommit === monitorCommit) this.monitorCommit = undefined;
+			},
+			(error) => {
+				harperLogger.debug?.(`Error committing timed out transaction: ${error.message}`);
+			}
+		);
+	}
+
 	/**
 	 * A submitted native write is this transaction's point of no destructive return. Only a FRESH
 	 * attempt — none already in flight, and no `options.transaction` from an immediate-commit re-entry —
@@ -3242,7 +3273,7 @@ export class DatabaseTransaction implements Transaction {
 	 */
 	commit(options: CommitOptions = {}): MaybePromise<CommitResolution> {
 		if (options.doneWriting && !options.continuation) this.scopeEnding = true;
-		if (this.monitorCommit && !options.transaction) {
+		if (this.monitorCommit && !options.transaction && options.resumes !== this) {
 			return this.monitorCommit.then(
 				() => this.commit(options),
 				(error) => {
@@ -3748,6 +3779,7 @@ export class DatabaseTransaction implements Transaction {
 				// RocksTransaction.commit() resolves with RETRY_NOW_VALUE (a number) under
 				// coordinatedRetry, or void on a normal commit/abort.
 				let commitResolution: Promise<number | void> | void;
+				let unusedBlobs: ReturnType<typeof captureUnusedBlobs>;
 				// Consume this commit's own read reference — exactly once per read handle: retry
 				// recursions, immediate-commit re-entries, and a second top-level commit() (wrapper
 				// commit after an explicit in-handler commit) must not steal a reference owned by an
@@ -3796,6 +3828,7 @@ export class DatabaseTransaction implements Transaction {
 						this.refuseUnconfirmable(transaction);
 						this.assertDatabaseCommitAllowed(transaction);
 						this.markNativeCommitSubmitted();
+						unusedBlobs = captureUnusedBlobs(this.writes);
 						commitResolution = transaction.commit() as Promise<void>;
 						this.setHandleCommitInFlight(transaction, true);
 						if (this.hasLeaseProtectedWrite) {
@@ -3874,6 +3907,7 @@ export class DatabaseTransaction implements Transaction {
 							// Promise<number | void>; it is handled in the resolve callback below.
 							this.assertDatabaseCommitAllowed(transaction);
 							this.markNativeCommitSubmitted();
+							unusedBlobs = captureUnusedBlobs(this.writes);
 							commitResolution = transaction.commit();
 							this.setHandleCommitInFlight(transaction, true);
 							if (this.hasLeaseProtectedWrite) {
@@ -3915,7 +3949,7 @@ export class DatabaseTransaction implements Transaction {
 						(commitResult) => {
 							const txnWithRetry = transaction as RocksTransactionWithRetry;
 							if (commitResult === RETRY_NOW_VALUE) {
-								(transaction as any).replicaCommitNotifications?.clear();
+								(transaction as any).postCommitNotifications?.clear();
 								this.setHandleCommitInFlight(transaction, false);
 								const retries = (txnWithRetry.retries = (txnWithRetry.retries ?? 0) + 1);
 								if (!isImmediateCommit || this.open !== TRANSACTION_STATE.OPEN) this.retries = retries;
@@ -3971,13 +4005,13 @@ export class DatabaseTransaction implements Transaction {
 							} catch (error) {
 								harperLogger.warn?.('onCommit handler failed after commit', error);
 							}
-							const notifications = (transaction as any).replicaCommitNotifications;
+							const notifications = (transaction as any).postCommitNotifications;
 							if (notifications)
 								for (const notify of notifications) {
 									try {
 										notify();
 									} catch (error) {
-										harperLogger.warn?.('Replica sweep notification failed after commit', error);
+										harperLogger.warn?.('Post-commit notification failed', error);
 									}
 								}
 							if (this.recordLocks || this.hasLeaseProtectedWrite) this.noteCommittedLockVersions(committedTransaction);
@@ -4040,9 +4074,10 @@ export class DatabaseTransaction implements Transaction {
 							// or whose stored record a later write to the same key replaced without an audit entry
 							// keeping its blobs reachable (checked against the final committed record, so a blob the
 							// later write retained survives). Deferred until here so a retry that *would* have
-							// referenced the blob can flip skipped/superseded back to false first.
+							// referenced the blob can flip skipped/superseded back to false first. A write superseded only
+							// since the commit was submitted has no watched file, so it is left alone.
 							for (const write of this.writes) {
-								if (!write?.saved || !write.savedBlobs) continue;
+								if (!unusedBlobs || !write?.saved || !write.savedBlobs) continue;
 								if (
 									committedImmediate
 										? write.stagedOn !== committedTransaction
@@ -4057,8 +4092,13 @@ export class DatabaseTransaction implements Transaction {
 										)) ||
 									(write.superseded && !write.blobsAuditReferenced)
 								)
-									cleanupUnusedBlobs(write.savedBlobs, collectRetainedFileIds(write.store.getEntry(write.key)?.value));
+									cleanupUnusedBlobs(
+										write.savedBlobs,
+										collectRetainedFileIds(write.store.getEntry(write.key)?.value),
+										unusedBlobs
+									);
 							}
+							endUnusedBlobCapture(unusedBlobs);
 							const committedStagedTxnTime = this.getHandleStagedTxnTime(committedTransaction);
 							// now reset transactions tracking; this transaction be reused and committed again
 							this.clearWrites(committedTransaction);
@@ -4114,7 +4154,7 @@ export class DatabaseTransaction implements Transaction {
 							// retried here, the rejection propagated out of the unawaited onCommit() handler as an
 							// unhandled rejection and the write was silently dropped — records lost mid-copy (#308).
 							if (error.code === 'ERR_BUSY' || error.code === 'ERR_TRY_AGAIN') {
-								(transaction as any).replicaCommitNotifications?.clear();
+								(transaction as any).postCommitNotifications?.clear();
 								// if the transaction failed due to concurrent changes, we need to retry. First record this as an increased risk of contention/retry
 								// for future transactions
 								const retries = (txnWithRetry.retries = (txnWithRetry.retries ?? 0) + 1);
@@ -5411,24 +5451,7 @@ function startMonitoringTxns() {
 					// Read-only long transaction (no atomicity/index risk — e.g. a large scan or export), or a
 					// canonical-source apply/replay that must never drop a write: preserve the prior behavior of
 					// committing to close out the snapshot without poisoning the transaction.
-					let result: MaybePromise<CommitResolution>;
-					try {
-						result = txn.commit();
-					} catch (error) {
-						result = Promise.reject(error);
-					}
-					if ((result as any)?.then) {
-						const monitorCommit = result as Promise<CommitResolution>;
-						txn.monitorCommit = monitorCommit;
-						monitorCommit.then(
-							() => {
-								if (txn.monitorCommit === monitorCommit) txn.monitorCommit = undefined;
-							},
-							(error) => {
-								harperLogger.debug?.(`Error committing timed out transaction: ${error.message}`);
-							}
-						);
-					}
+					txn.commitForMonitor();
 					txn.timeout = Math.max(txnExpiration, txn.timeoutBudget ?? 0);
 				}
 			} else {

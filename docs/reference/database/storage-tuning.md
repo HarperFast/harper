@@ -165,6 +165,8 @@ A blob's bytes are read lazily: a request resolves the record first, then opens 
 
 Raise it when reads are slow enough to outlive the default window — large blobs, slow or heavily backpressured clients, or a busy cache table whose entries are rewritten while being served. Replication peers that have not yet fetched a superseded blob are also covered by this window, so a cluster with significant replication lag wants a value comfortably above that lag.
 
+On LMDB, also keep it above the longest transaction that reads a row and puts it back with its blob. If the row is overwritten, deleted or evicted meanwhile and the blob's file is gone, the commit fails with a retryable 503 (`BLOB_RECLAMATION_BUSY`) and stores nothing in that database <VersionBadge type="changed" version="v5.5.0" />. A `patch` that does not set the blob is not refused for a missing file. RocksDB keeps the file while the transaction is open.
+
 The cost is disk: superseded blobs written during the window stay on disk for its duration, so the overhang is roughly your blob write rate multiplied by the retention window. Set it to `0` to reclaim as soon as the queue drains.
 
 ```yaml
