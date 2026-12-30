@@ -23,6 +23,7 @@ import fp from 'fastify-plugin';
 import { parseMultipartRequest, releaseUnreadUpload } from './multipartParser.ts';
 import { deserializeMultipartForm, deserializeMultipartStream } from './multipartForm.ts';
 import { onStartup } from '../../utility/lifecycle.ts';
+import { releaseStream } from '../liveStream.ts';
 import { EVENT_STREAM_CURSOR, tableEventSerializer, voidsEventId, type EventStreamCursor } from './eventStreamIds.ts';
 let JSONStringify: typeof JSON.stringify = stringify;
 let JSONParse: typeof JSON.parse = parse;
@@ -1174,6 +1175,8 @@ export function closesSourceOnDiscard(stream): boolean {
 
 export function discardSerializedStream(stream) {
 	if (typeof stream?.then === 'function') {
+		// what it settles to may be held already, and it may never settle
+		Promise.resolve(releaseStream(stream)).catch(() => {});
 		Promise.resolve(stream)
 			.then(discardSerializedStream)
 			.catch(() => {});
@@ -1184,6 +1187,8 @@ export function discardSerializedStream(stream) {
 	if (typeof stream?.on === 'function') stream.on('error', () => {});
 	stream?.destroy?.();
 	if (typeof stream?.cancel === 'function') Promise.resolve(stream.cancel()).catch(() => {});
+	// an iterable that a transport would have adapted has neither
+	else if (stream && typeof stream.destroy !== 'function') Promise.resolve(releaseStream(stream)).catch(() => {});
 }
 
 export function waitForStreamStartup(stream) {

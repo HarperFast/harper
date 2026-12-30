@@ -8,7 +8,9 @@
  *   2. an in-place role-permission edit (alter_role) removes the read grant — same event-driven path
  *      but revokes via the ROLE rather than the user record, and
  *   3. the bearer token the subscription was opened with expires — terminated by the expiry timer, and
- *   4. an MQTT connection authenticated before drop_user SUBSCRIBEs after it — rejected at registration.
+ *   4. an MQTT connection authenticated before drop_user SUBSCRIBEs after it — rejected at registration, and
+ *   5. the user is dropped, or the token expires, while a resource's own stream (an async generator, or a Node or
+ *      web stream sent as the response body) is waiting for its next value.
  *
  * The periodic pass is configured longer than the suite, so every revocation here comes from a targeted
  * recheck (or the expiry timer), never from a sweep that would mask a targeting defect.
@@ -25,7 +27,7 @@
  * per-record evaluation.
  */
 import { suite, test, before, after } from 'node:test';
-import { ok, strictEqual } from 'node:assert';
+import { deepStrictEqual, ok, strictEqual } from 'node:assert';
 import { request as httpRequest } from 'node:http';
 import { resolve } from 'node:path';
 import { setTimeout as sleepMs } from 'node:timers/promises';
@@ -51,6 +53,8 @@ const DAVE = { username: 'subrevoke_dave', password: 'Davey-pw-1414!' }; // toke
 const EVE = { username: 'subrevoke_eve', password: 'Evelyn-pw-1414!' }; // alter_role / WS
 const FRANK = { username: 'subrevoke_frank', password: 'Franky-pw-1414!' }; // alter_role / MQTT
 const OBS = { username: 'subrevoke_obs', password: 'Observ-pw-1414!' }; // never revoked — global-stall oracle
+const HEIDI = { username: 'subrevoke_heidi', password: 'Heidi1-pw-1414!' }; // drop_user / a resource's own streams
+const IVAN = { username: 'subrevoke_ivan', password: 'Ivan12-pw-1414!' }; // token expiry / a resource's own streams
 const GRACE = { username: 'subrevoke_grace', password: 'Gracie-pw-1414!' }; // drop_user between CONNECT and SUBSCRIBE
 
 /** An open SSE stream that records how many record events have arrived. */
@@ -146,7 +150,11 @@ function openWs(wsBase: string, path: string, authHeader: string): Promise<WsSub
 	});
 }
 
-function mqttConnect(url: string, user: { username: string; password: string }, clientId: string): Promise<MqttClient> {
+function mqttConnect(
+	url: string,
+	user: Pick<IClientOptions, 'username' | 'password' | 'wsOptions'>,
+	clientId: string
+): Promise<MqttClient> {
 	const opts: IClientOptions = {
 		protocolVersion: 5,
 		reconnectPeriod: 0,
@@ -240,7 +248,7 @@ suite('Live subscription re-authorization (#1414)', { skip: skipSuite }, (ctx: C
 				.send({ operation: 'add_user', role: ROLE, username: u.username, password: u.password, active: true })
 				.expect(200);
 		}
-		for (const u of [DAVE, OBS, GRACE]) {
+		for (const u of [DAVE, OBS, GRACE, HEIDI, IVAN]) {
 			await client
 				.req()
 				.send({ operation: 'add_user', role: ROLE, username: u.username, password: u.password, active: true })
@@ -531,6 +539,123 @@ suite('Live subscription re-authorization (#1414)', { skip: skipSuite }, (ctx: C
 			preCount,
 			`WS subscription kept delivering after bearer token expired (closed=${sub.closed})`
 		);
+	});
+
+	async function openTickers(authorization: string, clientId: string) {
+		const headers = { Authorization: authorization };
+		const events = openSse(restURL, '/Ticker/tick', headers);
+		const nodeBody = openSse(restURL, '/TickerBody/tick', headers);
+		const webBody = openSse(restURL, '/TickerResponse/tick', headers);
+		const streams = [events, nodeBody, webBody];
+		let messages = 0;
+		const [mqttClient, ws] = await Promise.all([
+			mqttConnect(mqttURL, { wsOptions: { headers } }, clientId).then(async (mqttClient) => {
+				mqttClients.add(mqttClient);
+				mqttClient.on('message', () => messages++);
+				const unanswered = sleep(8000).then(() => Promise.reject(new Error('no SUBACK')));
+				await Promise.race([mqttClient.subscribeAsync('Ticker/tick', { qos: 1 }), unanswered]);
+				return mqttClient;
+			}),
+			openWs(wsBase, '/Ticker/tick', authorization).then((ws) => {
+				wsSubs.add(ws);
+				return ws;
+			}),
+		]);
+		return {
+			counts: () => ({
+				mqtt: messages,
+				ws: ws.frames.length,
+				sse: events.count(),
+				nodeBody: nodeBody.count(),
+				webBody: webBody.count(),
+			}),
+			closed: () => ws.closed && streams.every((stream) => stream.ended()),
+			close: () => {
+				ws.terminate();
+				for (const stream of streams) stream.close();
+				return endQuiet(mqttClient);
+			},
+		};
+	}
+
+	/** `open` comes after the observer's streams, as a token's time is running once it is made. */
+	async function assertTickersEnd(open: () => ReturnType<typeof openTickers>, end?: () => Promise<unknown>) {
+		const observer = await openTickers(
+			'Basic ' + Buffer.from(`${OBS.username}:${OBS.password}`).toString('base64'),
+			`subrevoke-ticker-observer-${seq++}`
+		);
+		let tickers: Awaited<ReturnType<typeof openTickers>> | undefined;
+		try {
+			tickers = await open();
+			const { counts, closed } = tickers;
+			const delivering = (counts: Record<string, number>) => Object.values(counts).every((count) => count >= 2);
+			ok(
+				await waitFor(() => delivering(counts()) && delivering(observer.counts())),
+				`positive control failed: ${JSON.stringify(counts())}`
+			);
+			await end?.();
+			ok(await waitFor(closed, 30_000), 'a WebSocket or event stream was left open');
+			const atEnd = counts();
+			const observed = observer.counts();
+			await sleep(1000);
+			deepStrictEqual(counts(), atEnd, 'delivery went on');
+			for (const [transport, count] of Object.entries(observer.counts()))
+				ok(count > observed[transport as keyof typeof observed], `the other user's ${transport} stream stopped too`);
+		} finally {
+			await Promise.all([tickers?.close(), observer.close()]);
+		}
+	}
+
+	test("permission loss (drop_user) ends a resource's own streams", async () => {
+		const authorization = 'Basic ' + Buffer.from(`${HEIDI.username}:${HEIDI.password}`).toString('base64');
+		await assertTickersEnd(
+			() => openTickers(authorization, 'subrevoke-ticker-drop'),
+			() => client.req().send({ operation: 'drop_user', username: HEIDI.username }).expect(200)
+		);
+	});
+
+	test("bearer token expiry ends a resource's own streams", async () => {
+		await assertTickersEnd(async () => {
+			const { body } = await client
+				.req()
+				.send({
+					operation: 'create_authentication_tokens',
+					username: IVAN.username,
+					password: IVAN.password,
+					expires_in: 25,
+				})
+				.expect(200);
+			return openTickers(`Bearer ${body.operation_token}`, 'subrevoke-ticker-token');
+		});
+	});
+
+	test('a client that disconnects lets go of a stream that is still waiting', async () => {
+		const authorization = 'Basic ' + Buffer.from(`${OBS.username}:${OBS.password}`).toString('base64');
+		const releases = async () => {
+			const response = await fetch(new URL('/Held/any', restURL), {
+				headers: { authorization, accept: 'application/json' },
+			});
+			return (await response.json()).released;
+		};
+		const events = openSse(restURL, '/Held/any', { Authorization: authorization });
+		const ws = await openWs(wsBase, '/Held/any', authorization);
+		wsSubs.add(ws);
+		const disconnects = [() => events.close(), () => ws.terminate()];
+		try {
+			ok(
+				await waitFor(() => events.count() === 1 && ws.frames.length === 1),
+				`no event was delivered (${events.status()}, ${ws.frames.length})`
+			);
+			for (const [before, disconnect] of disconnects.entries()) {
+				strictEqual(await releases(), before);
+				disconnect();
+				const deadline = Date.now() + 6000;
+				while ((await releases()) === before && Date.now() < deadline) await sleep(50);
+				strictEqual(await releases(), before + 1);
+			}
+		} finally {
+			for (const disconnect of disconnects) disconnect();
+		}
 	});
 
 	test('a scoped-token subscription survives rechecks and terminates at token expiry', async () => {

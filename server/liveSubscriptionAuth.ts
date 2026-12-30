@@ -3,7 +3,8 @@ import hdbLogger from '../utility/logging/harper_logger.ts';
 import { coalesceRefresh } from '../utility/coalesceRefresh.ts';
 import { AccessViolation } from '../utility/errors/hdbError.ts';
 import type { UserChange } from '../security/user.ts';
-import { CLOSES_WHEN_ENDED } from '../resources/IterableEventQueue.ts';
+import { CLOSES_WHEN_ENDED, IterableEventQueue } from '../resources/IterableEventQueue.ts';
+import { releaseQueue, releaseStream } from './liveStream.ts';
 
 /**
  * Continuous re-authorization for live subscriptions (#1414).
@@ -267,8 +268,9 @@ function untrack(entry: LiveSubscription): boolean {
 /**
  * Register a live subscription for continuous re-authorization.
  *
- * Without `revoke`, teardown is end()/close()/emit('close') on `subscription`, and the
- * subscription's own teardown unregisters the entry so callers need not.
+ * Without `revoke`, teardown is `releaseStream`'s (or emit('close')) on `subscription`, and the subscription's own
+ * teardown unregisters the entry so callers need not. That is for a queue, which its close stops; any other stream is
+ * registered with its `StreamGate`'s `release` as the `revoke`, which stops delivery without the stream's help.
  *
  * With `revoke`, that becomes the teardown and `subscription` is never touched — no `end` wrapping,
  * no 'close' listener — because a feed shared by many subscribers must stay revocable per subscriber,
@@ -355,10 +357,9 @@ function untrackOnClose(this: any) {
 	untrack(this[REGISTERED_ENTRY]);
 }
 function endSubscription(subscription: any) {
-	// end() removes the subscription from the broadcast loop and closes its iterable queue.
-	if (subscription.end) subscription.end();
-	else if (subscription.close) subscription.close();
-	else subscription.emit?.('close');
+	if (subscription instanceof IterableEventQueue) return releaseQueue(subscription);
+	const releasable = ['end', 'return', 'close'].some((method) => typeof subscription[method] === 'function');
+	return releasable ? releaseStream(subscription) : subscription.emit?.('close');
 }
 
 /** Untrack first: a teardown (`revoke`, or ending the subscription) that hangs or fails must not wedge a pass or be re-entered by a later one. */

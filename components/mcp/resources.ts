@@ -57,6 +57,7 @@ import {
 import type { McpProfile } from './transport.ts';
 import { canRoleInvokeOperation } from './operationVisibility.ts';
 import type { RecheckPass } from '../../server/liveSubscriptionAuth.ts';
+import { releaseStream, sourceIterator, type StreamReader } from '../../server/liveStream.ts';
 import type { User } from '../../security/user.ts';
 
 interface ParamRouteEntry {
@@ -533,10 +534,12 @@ async function acquireChangeStream(
 			try {
 				changeStreamSubscription(uri, acquired, false).stop();
 			} catch {}
-		}
+		} else if (acquired) release(uri, () => releaseStream(acquired));
 		throw err;
 	}
-	return isChangeStream(result) ? result : null;
+	if (isChangeStream(result)) return result;
+	if (result) release(uri, () => releaseStream(result));
+	return null;
 }
 
 function isChangeStream(value: unknown): value is ResourceChangeStream {
@@ -553,18 +556,19 @@ function changeStreamSubscription(
 	try {
 		iterator = stream[Symbol.asyncIterator]();
 	} catch (err) {
-		release(uri, () => stream.end?.());
+		release(uri, () => releaseStream(stream));
 		throw err;
 	}
+	const reader: StreamReader = { iterator };
 	if (requireRelease && typeof stream.end !== 'function') {
 		const unreleasable =
-			typeof iterator.return !== 'function'
+			typeof sourceIterator(iterator)?.return !== 'function'
 				? 'a stream with neither end() nor an iterator return()'
 				: Object.prototype.toString.call(iterator) === '[object AsyncGenerator]'
 					? 'an async generator with no end()'
 					: undefined;
 		if (unreleasable) {
-			release(uri, () => iterator.return?.());
+			release(uri, () => releaseStream(stream, reader));
 			throw new UnsubscribableError(
 				`subscribe for ${uri} returned ${unreleasable}; return a stream whose end() releases its source, such as a Table.subscribe() result`
 			);
@@ -583,7 +587,7 @@ function changeStreamSubscription(
 				harperLogger.trace(`MCP subscription ${uri} stop callback: ${describeError(err)}`);
 			}
 		}
-		release(uri, () => (typeof stream.end === 'function' ? stream.end() : iterator.return?.()));
+		release(uri, () => releaseStream(stream, reader));
 	};
 	return {
 		start(onUpdate) {

@@ -26,6 +26,7 @@ import { parseQuery } from './search.ts';
 import { RequestTarget } from './RequestTarget.ts';
 import { when, promiseNormalize } from '../utility/when.ts';
 import { registerLiveSubscription } from '../server/liveSubscriptionAuth.ts';
+import { carriesContent, gateResult } from '../server/liveStream.ts';
 import { rowAccessRulesVersion } from './rowAccess.ts';
 import type { JsonSchemaFragment } from './jsonSchemaTypes.ts';
 import { makeSchemaClass, type Contract, type SchemaClass } from './defineResource.ts';
@@ -1097,6 +1098,8 @@ function transactional(
 						resource,
 						admittedTarget,
 						selectedByCaller,
+						// a WebSocket's connect() is given its incoming messages
+						options.method === 'connect' && data == null,
 						context,
 						// a handler may authenticate a request that arrived with no user; no sibling can have advanced that one
 						admittedUser ?? context?.user,
@@ -1264,12 +1267,16 @@ const resolveUser = (_scope: unknown, username: string) =>
 	securityUser!.findAndValidateUser(username, undefined, false);
 const UNWATCHED_ATTRIBUTES = Symbol('unwatchedAttributes');
 
-/** Returns `subscription`, or a promise of it once a principal stale at admission has been rechecked. */
+/**
+ * Returns `subscription`, its stream read through a gate unless closing the stream stops it, or a promise of that once a
+ * principal stale at admission has been rechecked.
+ */
 function registerLiveSubscriptionForContext(
 	subscription: any,
 	resource: any,
 	admittedTarget: any,
 	selectedByCaller: boolean,
+	overHttp: boolean,
 	context: Context,
 	user: any,
 	rulesAtAdmission = rowAccessRulesVersion()
@@ -1279,8 +1286,7 @@ function registerLiveSubscriptionForContext(
 	// Internal watchers and replication have no user principal, and no record backs the local
 	// principal — nothing to re-authorize.
 	if (!username || securityUser!.isLocalPrincipal(user)) return subscription;
-	// no subscription, or one already closed (a refused resume): nothing will be delivered to revoke
-	if (!subscription || typeof subscription !== 'object' || subscription.closed) return subscription;
+	if (!subscription || typeof subscription !== 'object') return subscription;
 	const {
 		cloneUserView,
 		hasRecordProvenance,
@@ -1322,8 +1328,32 @@ function registerLiveSubscriptionForContext(
 			: UNWATCHED_ATTRIBUTES;
 	// the last current set found to hold every admitted attribute; the sets are shared and never mutated
 	let verifiedAttributes = admittedAttributes;
+	let stale: boolean;
+	try {
+		// a latched principal with no role would otherwise deliver until its first recheck; a provider's principal may
+		// have been verified before a change whose recheck has already run
+		stale = fixedPrincipal
+			? user._identityProvider === true
+			: (latched && !user.role) || !isCurrentUser(user, admitted);
+	} catch {
+		stale = true;
+	}
+	const asResponse = overHttp && carriesContent(subscription);
+	const { result, queue, gate } = gateResult(subscription, asResponse);
+	// already closed (a refused resume): nothing will be delivered to revoke
+	if (result === subscription && subscription.closed === true) return subscription;
+	// nothing is delivered after such a result, and nothing would tell the registry it is over
+	const deliveredAtOnce =
+		!queue &&
+		!gate &&
+		(asResponse ||
+			(typeof subscription.end !== 'function' &&
+				typeof subscription.close !== 'function' &&
+				typeof subscription.on !== 'function'));
+	if (deliveredAtOnce && !stale) return subscription;
 	const handle = registerLiveSubscription({
-		subscription,
+		subscription: gate ? undefined : (queue ?? subscription),
+		revoke: gate?.release,
 		username,
 		// JWT exp of the bearer credential (set by the auth layer); undefined for password/mTLS/session.
 		authExpiresAt: user.authExpiresAt,
@@ -1394,23 +1424,31 @@ function registerLiveSubscriptionForContext(
 			return true;
 		},
 	});
-	let stale: boolean;
-	try {
-		// a latched principal with no role would otherwise deliver until its first recheck; a provider's principal may
-		// have been verified before a change whose recheck has already run
-		stale = fixedPrincipal
-			? user._identityProvider === true
-			: (latched && !user.role) || !isCurrentUser(user, admitted);
-	} catch {
-		stale = true;
+	gate?.endWith((context as any)?.signal);
+	return handOn(result, handle, deliveredAtOnce ? DELIVERED : gate, stale, user);
+}
+
+const DELIVERED = { whenFinished: (unregister: () => void) => unregister() };
+
+/** Apart from the registration, whose `recheck` would keep what a closure here names for as long as the subscription. */
+function handOn(
+	result: any,
+	handle: ReturnType<typeof registerLiveSubscription>,
+	delivery: { whenFinished(onFinished: () => void): void } | undefined,
+	stale: boolean,
+	user: any
+) {
+	if (!stale) {
+		delivery?.whenFinished(handle.unregister);
+		return result;
 	}
-	if (!stale) return subscription;
 	// Admitted by records that changed before it registered, so the notification for that change may already
-	// have run without it: recheck before any delivery.
+	// have run without it: recheck before any delivery, and do not unregister one that is over by then unchecked.
 	return handle.verify().then((outcome) => {
+		delivery?.whenFinished(handle.unregister);
 		if (outcome === 'revoked') throw new AccessViolation(user);
 		// closed by its owner meanwhile, perhaps with a terminal error the caller acts on
-		return subscription;
+		return result;
 	});
 }
 

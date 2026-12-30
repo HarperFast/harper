@@ -15,6 +15,7 @@ const {
 } = require('#src/components/mcp/resources');
 const { addCustomResource, clearProfileCustomResources } = require('#src/components/mcp/customResourceRegistry');
 const { contextStorage } = require('#src/resources/transaction');
+const { gateResult } = require('#src/server/liveStream');
 const { _liveSubscriptionCount, _notifyUserChange, _tickNow } = require('#src/server/liveSubscriptionAuth');
 const { AccessViolation } = require('#src/utility/errors/hdbError');
 const { findAndValidateUser, localPrincipal } = require('#src/security/user');
@@ -203,12 +204,17 @@ describe('mcp custom resources/subscribe (#3250)', () => {
 	});
 
 	it('refuses a stream it could never release as not subscribable: no end() and an iterator with no return()', async () => {
-		addNotes(async () => ({
+		const unreleasable = {
 			[Symbol.asyncIterator]() {
 				return { next: () => new Promise(() => {}) };
 			},
-		}));
-		assert.equal(await subscribeToResource('notes:///n1', USER, 'application'), null);
+		};
+		// as it is, and as the subscribe() of another resource hands it on
+		for (const stream of [unreleasable, gateResult(unreleasable).result]) {
+			clearProfileCustomResources('application');
+			addNotes(async () => stream);
+			assert.equal(await subscribeToResource('notes:///n1', USER, 'application'), null);
+		}
 	});
 
 	it('fails the subscribe, releasing the stream, when it cannot produce an iterator', async () => {

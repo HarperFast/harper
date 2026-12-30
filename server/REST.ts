@@ -68,6 +68,7 @@ import {
 	parseHttpDate,
 	versionToEtag,
 } from './serverHelpers/preconditions.ts';
+import { releaseStream } from './liveStream.ts';
 
 const { errorToString, errorForLog } = harperLogger;
 
@@ -1136,12 +1137,12 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 				} catch (error) {
 					harperLogger.warn('A WebSocket close listener failed:', errorForLog(error));
 				} finally {
-					releaseResponse();
 					try {
 						request._abort?.();
 					} catch (error) {
 						harperLogger.warn('Aborting a closed WebSocket request failed:', errorForLog(error));
 					}
+					releaseResponse();
 				}
 			});
 			// runs from the subscription's 'close', which must reach its other listeners
@@ -1203,6 +1204,8 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 					const responseStream = await transaction(request, () => {
 						return resource.connect(resourceRequest, incomingMessages, request);
 					});
+					if (responseStream && !responseStream[Symbol.asyncIterator])
+						Promise.resolve(releaseStream(responseStream)).catch(logIteratorReturnFailure);
 					iterator = responseStream[Symbol.asyncIterator]();
 					if (closed || refused) {
 						releaseResponse();

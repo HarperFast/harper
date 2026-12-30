@@ -275,7 +275,13 @@ This is called for MQTT publish commands. The default behavior records the messa
 
 Called for MQTT subscribe commands. Returns a `Subscription` — an `AsyncIterable` of messages/changes.
 
-When the client unsubscribes, subscribes to the same topic again, or disconnects, Harper releases the subscription: it calls its `end()` if it has one, otherwise `return()` on the iterator it reads (or on the subscription itself), otherwise `close()` (the default stream's). Release is best effort and isolated: a stream whose own methods throw or misbehave may stay open, but cannot stop Harper from releasing the session's other subscriptions or ending the session. Return a new stream for each call, since releasing it ends it for every reader. An async generator cannot be stopped while it waits for its next value; it runs its `finally` only once that wait settles, and Harper does not send what it yields then. To release a source at once, return a table subscription, or the default stream from `super.subscribe()` and detach your source when that stream emits `close`.
+When the client unsubscribes, subscribes to the same topic again, or disconnects, Harper releases the subscription: it destroys a Node.js stream, and otherwise calls the subscription's `end()` if it has one, else `return()` on the iterator it reads (or on the subscription itself), else `close()` (the default stream's). Release is best effort and isolated: a stream whose own methods throw or misbehave may stay open, but cannot stop Harper from releasing the session's other subscriptions or ending the session. Return a new stream for each call, since releasing it ends it for every reader. An async generator cannot be stopped while it waits for its next value; it runs its `finally` only once that wait settles, and Harper does not send what it yields then. To release a source at once, return a table subscription, or the default stream from `super.subscribe()` and detach your source when that stream emits `close`.
+
+<VersionBadge type="changed" version="v5.5.0" />
+
+When the subscriber's user is dropped or loses access, or its token expires, Harper stops sending from the stream at once and then releases it in the same way. This holds for any stream, including a generator that is still waiting for its next value; a message Harper had already read from the stream may still be sent. The same applies to what `connect()` returns, and to a stream in the `body` or `data` of a response object; a `Blob` there is content rather than a stream, and is sent whole. It does not apply to a resource that overrides the static `subscribe()` or `connect()`, which does its own authorization: such a stream stays open until its client disconnects.
+
+Harper destroys a Node.js stream without calling its `end()`, so clean up in its `destroy` or on its `close` event.
 
 #### `SubscriptionRequest` options
 
@@ -355,7 +361,7 @@ The check covers retention and database replacement, not ordering. A transaction
 
 ### `connect(target: RequestTarget, incomingMessages?: AsyncIterable): AsyncIterable`
 
-Called for WebSocket and Server-Sent Events connections. `incomingMessages` is provided for WebSocket connections (not SSE). Returns an `AsyncIterable` of messages to send to the client.
+Called for WebSocket and Server-Sent Events connections. `incomingMessages` is provided for WebSocket connections (not SSE). Returns an `AsyncIterable` of messages to send to the client. Harper stops sending from it when the user loses access or the token expires, as it does for [`subscribe`](#subscribesubscriptionrequest-subscriptionrequest-context-promisesubscription). It does not do so for a static `connect()`, which does its own authorization.
 
 ---
 

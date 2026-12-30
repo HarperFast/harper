@@ -38,6 +38,7 @@ import {
 	type SubscriptionCheckpoint,
 } from '../resources/subscriptionCheckpoint.ts';
 import { LATENCY_SAMPLE_STRIDE, MQTT_REASON, markClose, type BacklogTotals } from './mqttMetrics.ts';
+import { releaseStream, returnIterator } from './liveStream.ts';
 
 const SETTLED: Promise<void> = Promise.resolve();
 const AWAITING_ACKS_HIGH_WATER_MARK = 100;
@@ -813,8 +814,10 @@ class SubscriptionsSession {
 			if (!subscription) {
 				return; // if no subscription, nothing to return
 			}
-			if (!subscription[Symbol.asyncIterator])
+			if (!subscription[Symbol.asyncIterator]) {
+				this.releaseSubscription(subscription);
 				throw new Error(`Subscription is not (async) iterable for topic ${topic}`);
+			}
 			if (this.terminated) {
 				this.releaseSubscription(subscription);
 				return;
@@ -1335,25 +1338,6 @@ class SubscriptionsSession {
 			}
 		}
 	}
-}
-/** The stream's own release, in the order MCP releases a custom one (harper#3257). */
-function releaseStream(subscription: any, delivery: Delivery | undefined) {
-	if (typeof subscription.end === 'function') return subscription.end();
-	if (delivery) {
-		const iterator = delivery.iterator;
-		if (iterator) {
-			if (typeof iterator.return === 'function') return returnIterator(subscription, delivery);
-		} else if (iterator === undefined || delivery.returned) return;
-	} else if (typeof subscription.return === 'function') return subscription.return();
-	if (typeof subscription.close === 'function') return subscription.close();
-}
-
-function returnIterator(_subscription: any, delivery: Delivery) {
-	const iterator = delivery.iterator;
-	delivery.iterator = null;
-	if (typeof iterator?.return !== 'function') return;
-	delivery.returned = true;
-	return iterator.return();
 }
 
 function stopListening(subscription: any, delivery: Delivery) {
