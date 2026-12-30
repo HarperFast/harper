@@ -35,6 +35,7 @@ import { startHarper, teardownHarper, targz, type ContextWithHarper } from '@har
 
 const PROJECT = 'pkg-loaded-probe';
 const PLUGIN = 'pkg-loaded-plugin';
+const SCOPED_PLUGIN = `@fixture/${PLUGIN}`;
 
 // Skipped on Windows for the same reason as the sibling `deploy-dangling-symlink` suite: `restart: true`
 // restarts there consistently miss even a 45s readiness deadline (harper#1813 — `canPreStartReplacement` is
@@ -44,20 +45,21 @@ const PLUGIN = 'pkg-loaded-plugin';
 // packer broken when it is fine.
 const skipSuite = process.platform === 'win32';
 
-async function operation(ctx: ContextWithHarper, body: Record<string, unknown>): Promise<any> {
+async function operation(ctx: ContextWithHarper, body: Record<string, unknown>, expectedStatus = 200): Promise<any> {
 	const auth = 'Basic ' + Buffer.from(`${ctx.harper.admin.username}:${ctx.harper.admin.password}`).toString('base64');
 	const response = await fetch(ctx.harper.operationsAPIURL, {
 		method: 'POST',
 		headers: { 'Content-Type': 'application/json', 'Authorization': auth },
 		body: JSON.stringify(body),
 	});
-	strictEqual(response.status, 200, `${body.operation} failed with ${response.status}`);
-	return response.json();
+	const result = await response.json();
+	strictEqual(response.status, expectedStatus, JSON.stringify(result));
+	return result;
 }
 
 /** A real `harperdb` at the root and under the sub-component: the loader turns an existing one into the install link. */
-async function seedLegacyHarperdb(dir: string): Promise<void> {
-	for (const base of [dir, join(dir, 'node_modules', PLUGIN)]) {
+async function seedLegacyHarperdb(dir: string, plugin: string): Promise<void> {
+	for (const base of [dir, join(dir, 'node_modules', plugin)]) {
 		const legacy = join(base, 'node_modules', 'harperdb');
 		await mkdir(legacy, { recursive: true });
 		await writeFile(join(legacy, 'package.json'), JSON.stringify({ name: 'harperdb', version: '4.0.0' }));
@@ -94,13 +96,13 @@ async function waitFor(what: string, condition: () => Promise<boolean>): Promise
 }
 
 /** A component with a loadable resource, so a worker actually loads it and plants the links. */
-async function buildPayload(): Promise<string> {
+async function buildPayload({ plugin = PLUGIN, version = 1, broken = false } = {}): Promise<string> {
 	const dir = await mkdtemp(join(tmpdir(), 'pkg-loaded-fixture-'));
 	try {
-		await writeFile(join(dir, 'package.json'), JSON.stringify({ name: PROJECT, version: '1.0.0' }));
+		await writeFile(join(dir, 'package.json'), JSON.stringify({ name: PROJECT, version: `${version}.0.0` }));
 		await writeFile(
 			join(dir, 'config.yaml'),
-			`rest: true\njsResource:\n  files: resource.js\n${PLUGIN}:\n  package: ${PLUGIN}\n`
+			`rest: true\njsResource:\n  files: resource.js\n"${plugin}":\n  package: "${plugin}"\n`
 		);
 		await writeFile(
 			join(dir, 'resource.js'),
@@ -108,15 +110,16 @@ async function buildPayload(): Promise<string> {
 		);
 		await mkdir(join(dir, 'web'), { recursive: true });
 		await writeFile(join(dir, 'web', 'index.html'), '<!doctype html><title>probe</title>\n');
-		const pluginDir = join(dir, 'node_modules', PLUGIN);
+		const pluginDir = join(dir, 'node_modules', plugin);
 		await mkdir(pluginDir, { recursive: true });
-		await writeFile(join(pluginDir, 'package.json'), JSON.stringify({ name: PLUGIN, version: '1.0.0' }));
+		await writeFile(join(pluginDir, 'package.json'), JSON.stringify({ name: plugin, version: '1.0.0' }));
 		await writeFile(join(pluginDir, 'config.yaml'), 'jsResource:\n  files: plugin.js\n');
 		await writeFile(
 			join(pluginDir, 'plugin.js'),
-			'export class PkgLoadedPlugin extends Resource {\n\tget() {\n\t\treturn { ok: true };\n\t}\n}\n'
+			(broken ? "throw new Error('test package component failed to load');\n" : '') +
+				`export class PkgLoadedPlugin extends Resource {\n\tget() {\n\t\treturn { version: ${version} };\n\t}\n}\n`
 		);
-		await seedLegacyHarperdb(dir);
+		await seedLegacyHarperdb(dir, plugin);
 		return await targz(dir);
 	} finally {
 		await rm(dir, { recursive: true, force: true });
@@ -124,13 +127,16 @@ async function buildPayload(): Promise<string> {
 }
 
 /** Deploys the fixture and returns its live path once a worker has loaded it and planted every link under test. */
-async function deployLoaded(ctx: ContextWithHarper): Promise<string> {
+async function deployLoaded(
+	ctx: ContextWithHarper,
+	plugin = PLUGIN
+): Promise<{ livePath: string; deploymentId: string }> {
 	// `restart: true` is the whole point: it makes a serving worker load the component, which is what
 	// creates the link. Without the restart nothing has loaded it and the bug is unreachable.
-	await operation(ctx, {
+	const { deployment_id: deploymentId } = await operation(ctx, {
 		operation: 'deploy_component',
 		project: PROJECT,
-		payload: await buildPayload(),
+		payload: await buildPayload({ plugin }),
 		restart: true,
 	});
 
@@ -148,17 +154,26 @@ async function deployLoaded(ctx: ContextWithHarper): Promise<string> {
 	ok(existsSync(installLink), 'a worker load planted the harper link');
 	// The route can answer before the loader reaches the sub-component's entry, so wait for its links as well.
 	await waitFor('the sub-component harper link', async () =>
-		existsSync(join(livePath, 'node_modules', PLUGIN, 'node_modules', 'harper'))
+		existsSync(join(livePath, 'node_modules', plugin, 'node_modules', 'harper'))
 	);
-	for (const base of [livePath, join(livePath, 'node_modules', PLUGIN)]) {
+	for (const base of [livePath, join(livePath, 'node_modules', plugin)]) {
 		const legacy = join(base, 'node_modules', 'harperdb');
 		await waitFor(`${legacy} to be linked`, () => linksToInstall(legacy, installLink));
 	}
-	return livePath;
+	return { livePath, deploymentId };
+}
+
+async function expectPluginVersion(ctx: ContextWithHarper, version: number): Promise<void> {
+	await waitFor(`the plugin to serve version ${version}`, async () => {
+		const response = await fetch(`${ctx.harper.httpURL}/PkgLoadedPlugin/`).catch(() => undefined);
+		if (response?.ok) return (await response.json()).version === version;
+		await response?.body?.cancel();
+		return false;
+	});
 }
 
 suite(
-	'package_component does not follow a loaded component into the install',
+	'package or reactivate a release whose package component linked to the Harper install',
 	{ skip: skipSuite },
 	(ctx: ContextWithHarper) => {
 		before(async () => {
@@ -169,7 +184,7 @@ suite(
 		});
 
 		test('a component a worker has loaded packages as itself, not as Harper', async () => {
-			const livePath = await deployLoaded(ctx);
+			const { livePath } = await deployLoaded(ctx);
 
 			const estimate = await operation(ctx, { operation: 'package_component', project: PROJECT, estimate: true });
 			ok(
@@ -204,7 +219,7 @@ suite(
 		});
 
 		test('deploying that package to a fresh component relinks the legacy harperdb', async () => {
-			const livePath = await deployLoaded(ctx);
+			const { livePath } = await deployLoaded(ctx);
 			const { payload } = await operation(ctx, { operation: 'package_component', project: PROJECT });
 
 			await operation(ctx, { operation: 'drop_component', project: PROJECT, restart: true });
@@ -219,6 +234,60 @@ suite(
 				const legacy = join(base, 'node_modules', 'harperdb');
 				await waitFor(`${legacy} to be relinked`, () => linksToInstall(legacy, installLink));
 			}
+		});
+
+		test('a rejected canary restores the release whose package component Harper loaded', async () => {
+			const { livePath, deploymentId } = await deployLoaded(ctx, SCOPED_PLUGIN);
+			const refusal = await operation(
+				ctx,
+				{
+					operation: 'deploy_component',
+					project: PROJECT,
+					payload: await buildPayload({ plugin: SCOPED_PLUGIN, version: 2, broken: true }),
+					restart: true,
+				},
+				400
+			);
+			strictEqual(refusal.certification.status, 'rejected');
+			strictEqual(refusal.certification.restored, deploymentId);
+			strictEqual(refusal.certification.failed_closed, false);
+			const livePackage = JSON.parse(await readFile(join(livePath, 'package.json'), 'utf8'));
+			strictEqual(livePackage.version, '1.0.0', 'restore put the predecessor back on disk');
+			await expectPluginVersion(ctx, 1);
+		});
+
+		test('activating a kept release by id preserves both Harper runtime links in its package component', async () => {
+			const { livePath, deploymentId } = await deployLoaded(ctx, SCOPED_PLUGIN);
+			await operation(ctx, {
+				operation: 'deploy_component',
+				project: PROJECT,
+				payload: await buildPayload({ plugin: SCOPED_PLUGIN, version: 2 }),
+				restart: true,
+			});
+			await expectPluginVersion(ctx, 2);
+			const keptModules = join(
+				ctx.harper.dataRootDir,
+				'components',
+				'.deploy-staging',
+				deploymentId,
+				PROJECT,
+				'node_modules',
+				SCOPED_PLUGIN,
+				'node_modules'
+			);
+			const installLink = join(livePath, 'node_modules', 'harper');
+			for (const moduleName of ['harper', 'harperdb']) {
+				ok(await linksToInstall(join(keptModules, moduleName), installLink), `kept release still links ${moduleName}`);
+			}
+			await operation(ctx, {
+				operation: 'deploy_component',
+				project: PROJECT,
+				deployment_id: deploymentId,
+				restart: true,
+			});
+			const livePackage = JSON.parse(await readFile(join(livePath, 'package.json'), 'utf8'));
+			strictEqual(livePackage.version, '1.0.0', 'activation put the kept tree back on disk');
+			await expectPluginVersion(ctx, 1);
 		});
 	}
 );
