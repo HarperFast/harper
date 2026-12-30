@@ -1,5 +1,4 @@
-// Seeds, then reopens, a database whose catalog holds an attribute-derived sharding policy and whose rows carry stored
-// slot headers. No release can declare one, so the seed writes both below the declaration path.
+// No release can declare an attribute-derived policy, so the seed writes it and the slot headers below the declaration path.
 const assert = require('node:assert');
 const { mkdirSync } = require('node:fs');
 const { join } = require('node:path');

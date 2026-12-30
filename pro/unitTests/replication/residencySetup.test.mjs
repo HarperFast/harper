@@ -28,6 +28,7 @@ import {
 	recordResidencyConfiguration,
 	recordResidencyPolicyAgreement,
 	recordShardingRecoveryCapability,
+	registerResidencySender,
 	residencyConfigurationDigest,
 } from '#src/pro/replication/residencyTopology';
 import { buildLocalCapabilities, resolvePeerCapabilities } from '#src/pro/replication/protocolCapabilities';
@@ -1044,6 +1045,44 @@ describe('sharding setup authority', function () {
 		} finally {
 			if (self) await Nodes.put(server.hostname, self);
 			else await Nodes.delete(server.hostname);
+			server.nodes = priorNodes;
+			server.shards = priorShards;
+		}
+	});
+	it('refuses a non-owner write only while every owner refuses replication from this node', async () => {
+		const database = 'slot_setup_refusing_owners';
+		const owners = ['refusing-owner-1', 'refusing-owner-2'];
+		const priorNodes = server.nodes,
+			priorShards = server.shards;
+		await installResidencyMap(createResidencyMap(database, 2, [{ start: 0, end: 2, shard: 1 }], 1));
+		const Records = table({
+			database,
+			table: 'Rows',
+			audit: true,
+			residency: { slots: 2 },
+			attributes: [{ name: 'id', isPrimaryKey: true }, { name: 'tag', indexed: true }, { name: 'body' }],
+		});
+		const senders = owners.map((owner) => registerResidencySender(Records.auditStore, database, owner));
+		const put = async (id) => Records.put(id, { id, tag: 'indexed', body: 'complete' });
+		try {
+			server.nodes = owners.map((name) => ({ name }));
+			server.shards = new Map([[1, server.nodes]]);
+			await put('both-accept');
+			senders[0].refused();
+			await put('one-accepts');
+			senders[1].refused();
+			await assert.rejects(put('none-accepts'), (error) => {
+				assert.equal(error.statusCode, 503);
+				assert.match(error.message, /Every owner of a record in slot_setup_refusing_owners is refusing replication/);
+				return true;
+			});
+			assert.equal(Records.primaryStore.getEntry('none-accepts'), undefined);
+			senders[0].close();
+			senders[0] = registerResidencySender(Records.auditStore, database, owners[0]);
+			senders[0].replaying();
+			await put('one-accepts-again');
+		} finally {
+			for (const sender of senders) sender.close();
 			server.nodes = priorNodes;
 			server.shards = priorShards;
 		}

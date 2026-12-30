@@ -175,7 +175,8 @@ const env = require('#src/utility/environment/environmentManager');
 			const database = `sharded_attribute_${sequence++}`;
 			await assert.rejects(
 				loadGQLSchema(
-					`type Rows @table(database: "${database}") @sharded(${directive}) { id: ID @primaryKey ${attribute} }`
+					`type Earlier @table(database: "${database}") { id: ID @primaryKey }
+					type Rows @table(database: "${database}") @sharded(${directive}) { id: ID @primaryKey ${attribute} }`
 				),
 				{
 					statusCode: 400,
@@ -183,7 +184,7 @@ const env = require('#src/utility/environment/environmentManager');
 				}
 			);
 			assert.equal(readResidencyMap(database), undefined);
-			assert.equal(databases[database]?.Rows, undefined);
+			assert.equal(databases[database], undefined, 'a refused schema creates none of its tables');
 		});
 	it('classifies source-applied map conflicts and busy fences without changing local validation errors', async () => {
 		const database = `sharded_policy_${sequence++}`;

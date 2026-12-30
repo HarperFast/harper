@@ -8,7 +8,7 @@ const env = require('#src/utility/environment/environmentManager');
 const { INVALIDATED, REPLICA } = require('#src/resources/Table');
 const { setResidencyPlacementGuard } = require('#src/resources/residencyMaps');
 const { hashResidencyKey } = require('#src/resources/residencyPolicy');
-const { transaction, contextStorage } = require('#src/resources/transaction');
+const { transaction } = require('#src/resources/transaction');
 
 // The key alone places a record, so a retried commit keeps the placement it was admitted with, whatever the
 // retried base, the abort-marker signal or the live membership says by then.
@@ -75,7 +75,8 @@ const { transaction, contextStorage } = require('#src/resources/transaction');
 			);
 
 		/** Runs `write`, whose first native commit fails with TryAgain after another transaction moved the base. */
-		async function commitThroughRetry(Records, id, write, baseMoved) {
+		async function commitThroughRetry(Records, id, write, { concurrently, baseMoved } = {}) {
+			concurrently ??= () => Records.put(id, { id, tag: 'concurrent', body: 'concurrent' });
 			assert.ok(binding, 'the rocksdb-js test hook is available');
 			const attempts = [];
 			let guardCallsAfterSubmission = 0;
@@ -85,7 +86,8 @@ const { transaction, contextStorage } = require('#src/resources/transaction');
 				const result = nativeCommit.apply(this, args);
 				if (attempts.length > 1) return result;
 				const moveBase = async () => {
-					await transaction({}, () => Records.put(id, { id, tag: 'concurrent', body: 'concurrent' }));
+					const concurrent = {};
+					await transaction(concurrent, () => concurrently(concurrent));
 					// from here a recomputed placement would differ from the admitted one, and a second admission would throw
 					server.shards = membership(REMOTE);
 					baseMoved?.();
@@ -187,17 +189,14 @@ const { transaction, contextStorage } = require('#src/resources/transaction');
 			try {
 				const Records = await declareTable('PlacedOnce', 0, 'slots: 2, slotFrom: "globalThis.placeForRetryTest()"');
 				await Records.put('row', { id: 'row', tag: 'original', body: 'original' });
-				await commitThroughRetry(
-					Records,
-					'row',
-					() => Records.patch('row', { tag: 'written' }),
-					() => {
+				await commitThroughRetry(Records, 'row', () => Records.patch('row', { tag: 'written' }), {
+					baseMoved() {
 						assert.ok(placements > 0);
 						globalThis.placeForRetryTest = () => {
 							throw new Error('a retry must not place the record again');
 						};
-					}
-				);
+					},
+				});
 				globalThis.placeForRetryTest = () => LOCAL;
 				assert.deepEqual(
 					{ ...Records.primaryStore.getEntry('row').value },
@@ -214,17 +213,13 @@ const { transaction, contextStorage } = require('#src/resources/transaction');
 			const id = idInSlot(REMOTE);
 			await Records.put(id, { id, tag: 'original', body: 'original' });
 			await Records.delete(id);
-			await transaction({ timestamp: Date.now() + 60_000 }, async () => {
-				await Records.patch(id, { tag: 'written', body: 'written' });
-				const other = {};
-				await contextStorage.exit(() =>
-					transaction(other, async () => {
-						(await Records.getResource(id, other))._writeRelocate(id, {});
-					})
-				);
-				const stub = Records.primaryStore.getEntry(id);
-				assert.equal(stub.value, null);
-				assert.ok(stub.metadataFlags & INVALIDATED);
+			await commitThroughRetry(Records, id, () => Records.patch(id, { tag: 'written', body: 'written' }), {
+				concurrently: (context) => verbs.relocate(Records, id, context),
+				baseMoved() {
+					const stub = Records.primaryStore.getEntry(id);
+					assert.equal(stub.value, null);
+					assert.ok(stub.metadataFlags & INVALIDATED);
+				},
 			});
 			const row = Records.primaryStore.getEntry(id);
 			assert.deepEqual({ ...row.value }, { id, tag: 'written', body: 'written' });

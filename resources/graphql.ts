@@ -578,8 +578,12 @@ async function processGraphQLSchema(
 					if (property.decide) property.decide = parseDecideDirective(property.decide, property);
 				}
 				assertDerivedFieldOwnership(attributes as any[]);
-				if (shardedDeclarations.has(typeDef) && !typeDef.table)
-					throw new ClientError('@sharded is only supported on a @table type', 400);
+				const sharded = shardedDeclarations.get(typeDef);
+				if (sharded) {
+					if (!typeDef.table) throw new ClientError('@sharded is only supported on a @table type', 400);
+					const unsupported = unsupportedResidencyPolicy(sharded, `${typeDef.database || 'data'}.${typeDef.table}`);
+					if (unsupported) throw new ClientError(unsupported, 400);
+				}
 				if (typeDef.fullTextIndexes.length > 0 && !typeDef.table)
 					throw new ClientError('@fullText is only supported on a @table type', 400);
 				typeDef.fullTextIndexes = compileFullTextDefinitions(typeDef.fullTextIndexes, attributes);
@@ -631,10 +635,6 @@ async function processGraphQLSchema(
 	// any tables that are defined in the schema can now be registered
 	for (const typeDef of tables) {
 		const declaration = shardedDeclarations.get(typeDef);
-		if (declaration) {
-			const unsupported = unsupportedResidencyPolicy(declaration, `${typeDef.database || 'data'}.${typeDef.table}`);
-			if (unsupported) throw new ClientError(unsupported, 400);
-		}
 		if (declaration && branches?.has(typeDef.database || 'data'))
 			throw new ClientError('Cannot use sharding in application database branches', 400);
 		// a bad @rowAccess rule fails the load before the declaration changes the table

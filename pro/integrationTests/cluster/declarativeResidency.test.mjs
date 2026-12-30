@@ -250,6 +250,13 @@ suite(`Sharding (replication pool ${POOL ? 'on' : 'off'})`, { timeout: 600_000 }
 		const owners = nodes().slice(2);
 		const pids = await Promise.all(owners.map(readNodePid));
 		for (const pid of pids) assert.ok(Number.isInteger(pid));
+		const resume = (pid) => {
+			try {
+				process.kill(pid, 'SIGCONT');
+			} catch (error) {
+				if (error.code !== 'ESRCH') throw error;
+			}
+		};
 		const id = 'bounded1';
 		const headers = { 'X-Replicate-To': '*;confirm=1' };
 		const body = (text) => ({ id, tag: 'bounded', body: text });
@@ -277,7 +284,7 @@ suite(`Sharding (replication pool ${POOL ? 'on' : 'off'})`, { timeout: 600_000 }
 			try {
 				await request(writer, 'SlotFreezeOnCommit/', { method: 'POST', body: { id, pids: [] } });
 			} finally {
-				for (const pid of pids) process.kill(pid, 'SIGCONT');
+				for (const pid of pids) resume(pid);
 			}
 		}
 		await waitForCondition(
