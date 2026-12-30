@@ -459,6 +459,13 @@ function normalizeExpr(node: AlaSqlNode | null | undefined): ExprNode {
 
 	if (typeof node.op === 'string') {
 		const op = node.op.toUpperCase();
+		if ((op === '-' || op === '+') && node.left == null) {
+			const right = normalizeExpr(node.right as AlaSqlNode);
+			if (right.kind === 'literal' && typeof right.value === 'number') {
+				return { kind: 'literal', value: op === '-' ? 0 - right.value : 0 + right.value, sqlType: 'number' };
+			}
+			throw new EngineUnsupportedError(`unary ${op} is supported only on a numeric literal`, node);
+		}
 		switch (op) {
 			case '=':
 			case '==':

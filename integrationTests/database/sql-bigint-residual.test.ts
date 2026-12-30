@@ -108,6 +108,21 @@ for (const engine of ['auto', 'new'] as const) {
 				deepStrictEqual(ids((await accounts()).filter((row) => row.id < 10)), [1, 2, 3, 5, 6, 7]);
 			});
 
+			test('DELETE ... bigBalance NOT IN (-100, 9) keeps the -100 and 9 rows', async () => {
+				const result = await sql("DELETE FROM data.Account WHERE category = 'a' AND bigBalance NOT IN (-100, 9)");
+				deepStrictEqual(
+					[...result.deleted_hashes].sort((a: number, b: number) => a - b),
+					[3, 4, 5, 6, 7]
+				);
+				deepStrictEqual(
+					(await accounts()).filter((row) => row.id < 10).map((row) => [row.id, row.bigBalance]),
+					[
+						[1, -100n],
+						[2, 9n],
+					]
+				);
+			});
+
 			test('UPDATE with a quoted integer beyond 2^53 changes that row and not its neighbour', async () => {
 				const result = await sql(
 					"UPDATE data.Account SET flag = 'hit' WHERE category = 'a' AND bigBalance = '9007199254740993'"
