@@ -2,7 +2,7 @@ const assert = require('node:assert');
 const { setupTestDBPath } = require('../testUtils');
 const { databases, tables, table, resolveBranchPath } = require('#src/resources/databases');
 const { closeBranchAt, getOrCreateBranch, removeBranches } = require('#src/resources/branchDatabase');
-const { computeRecordHash, loadDataFile } = require('#src/resources/dataLoader');
+const { computeRecordHash, loadDataFile, RecordProcessingError } = require('#src/resources/dataLoader');
 const {
 	captureSeedHashes,
 	branchHashTable,
@@ -228,7 +228,12 @@ function load(records, branch) {
 		const root = base.primaryStore.rootStore;
 		await assert.rejects(
 			withSeedLock(root, () => withSeedLock(root, async () => assert.fail('ran under contention'), 0)),
-			/Timed out waiting for the data loader/
+			(error) => {
+				const failure = new RecordProcessingError(name, error);
+				assert.strictEqual(failure.statusCode, 503);
+				assert.match(failure.message, /Timed out waiting for the data loader.*may have committed/);
+				return true;
+			}
 		);
 		assert.strictEqual(await withSeedLock(root, async () => 'acquired'), 'acquired');
 	});
@@ -253,5 +258,7 @@ function load(records, branch) {
 		await target.patch(row.sku, { note: 'manual' });
 		const tracking = branchHashTable(fork.rootStore, target);
 		assert.strictEqual((await tracking.get(key, await target.get(row.sku), row.sku)).hash, hash);
+		for (let i = 0; i < 64; i++) await target.patch(row.sku, { note: i });
+		assert.strictEqual(tracking.get(key, await target.get(row.sku), row.sku).hash, null);
 	});
 });
