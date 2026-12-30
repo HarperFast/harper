@@ -28,8 +28,8 @@ let certCacheTable: ReturnType<typeof getSharedCertificateCacheTable>;
 function getCertificateCacheTable() {
 	if (!certCacheTable) {
 		certCacheTable = getSharedCertificateCacheTable();
-		// Configure the caching source using the shared CertificateVerificationSource class
-		(certCacheTable as any).sourcedFrom(CertificateVerificationSource);
+		// no fetch timeout: the source enforces crl.timeout and ocsp.timeout
+		(certCacheTable as any).sourcedFrom(CertificateVerificationSource, { timeout: 0 });
 	}
 	return certCacheTable;
 }
