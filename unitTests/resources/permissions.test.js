@@ -1,6 +1,7 @@
 require('../testUtils');
 const assert = require('assert');
 const { setupTestDBPath } = require('../testUtils');
+const { waitFor } = require('../waitFor.js');
 const { table } = require('#src/resources/databases');
 const { RequestTarget } = require('#src/resources/RequestTarget');
 const { Resource } = require('#src/resources/Resource');
@@ -780,6 +781,8 @@ describe('Attribute permissions that omit the primary key (harper#3284)', () => 
 	for (const loadAsInstance of [true, false]) {
 		for (const shape of [
 			'class-put',
+			'class-put-needs-id',
+			'class-put-field',
 			'class-patch',
 			'static-patch',
 			'inherited-patch',
@@ -816,6 +819,12 @@ describe('Attribute permissions that omit the primary key (harper#3284)', () => 
 						put(record);
 					}
 				}
+				class PutFieldSource extends Resource {
+					put = (record) => put(record);
+					get() {
+						return get();
+					}
+				}
 				class PatchSource extends PutSource {
 					patch(changes) {
 						patch(changes);
@@ -827,8 +836,16 @@ describe('Attribute permissions that omit the primary key (harper#3284)', () => 
 					}
 				}
 				class InheritedPatchSource extends PatchSource {}
+				class NeedsIdSource extends PutSource {
+					constructor(id, context) {
+						super(id, context);
+						if (id == null) throw new Error('needs an id');
+					}
+				}
 				const source = {
 					'class-put': PutSource,
+					'class-put-needs-id': NeedsIdSource,
+					'class-put-field': PutFieldSource,
 					'class-patch': PatchSource,
 					'static-patch': StaticPatchSource,
 					'inherited-patch': InheritedPatchSource,
@@ -847,6 +864,8 @@ describe('Attribute permissions that omit the primary key (harper#3284)', () => 
 				Cached.loadAsInstance = loadAsInstance;
 				Cached.sourcedFrom(source);
 				assert.equal((await Cached.get(id)).secret, 'protected');
+				// the fill keeps the record lock until its commit settles, and a write that finds it taken reads the source
+				await waitFor(() => !Cached.primaryStore.hasLock(id));
 				await Cached.put(id, { ...stored, title: 'unrestricted' });
 				assert.deepEqual(calls, { get: 1, put: 1, patch: 0 });
 				const permission = title_owner_user.role.permission.attribute_permissions.tables.AttrPermDoc;
@@ -864,16 +883,38 @@ describe('Attribute permissions that omit the primary key (harper#3284)', () => 
 					assert.ok(!Object.hasOwn(sourceChanges, 'secret'));
 				}
 				if (shape === 'class-put') {
-					const before = { ...calls };
-					await assert.rejects(
-						async () => Cached.patch(id, { title: 'ordinary patch' }),
-						(error) => error.statusCode === 405
-					);
-					assert.deepEqual(calls, before);
+					await Cached.patch(id, { title: 'ordinary patch' });
+					assert.deepEqual(calls, { get: 1, put: 3, patch: 0 });
+					assert.deepEqual(JSON.parse(JSON.stringify(stored)), { id, title: 'ordinary patch', secret: 'protected' });
 				}
 			});
 		}
 	}
+
+	it('refuses a restricted replacement to a source without put before it reads the source', async function () {
+		let gets = 0;
+		class ReadOnlySource extends Resource {
+			get() {
+				gets++;
+				return { id: this.getId(), title: 'seed' };
+			}
+		}
+		const Cached = table({
+			table: 'AttrPermReadOnlySource',
+			database: 'attribute_permissions',
+			attributes: [{ name: 'id', isPrimaryKey: true }, { name: 'title' }, { name: 'owner' }, { name: 'secret' }],
+		});
+		Cached.sourcedFrom(ReadOnlySource);
+		const permission = title_owner_user.role.permission.attribute_permissions.tables.AttrPermDoc;
+		const user = {
+			role: { permission: { attribute_permissions: { tables: { AttrPermReadOnlySource: permission } } } },
+		};
+		await assert.rejects(
+			async () => Cached.put('read-only', { title: 'restricted' }, { user, authorize: true }),
+			(error) => error.statusCode === 405
+		);
+		assert.strictEqual(gets, 0);
+	});
 
 	for (const loadAsInstance of [true, false]) {
 		it(`keeps a permitted non-callable then field (loadAsInstance=${loadAsInstance})`, async function () {
