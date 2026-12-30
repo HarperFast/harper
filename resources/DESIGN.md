@@ -136,9 +136,9 @@ Closing the owning handle releases the fill's lock (`releaseRecordLock` ignores 
 
 ## Blob compression: policy at `saveBlob`, completeness from the writer lock
 
-**Completeness comes from the writer lock, never the length**, and the header byte is per-file truth. Inflate verifiers settle on `error`/`close` (a `Z_DATA_ERROR` skips the `write` callback); repair never inflates on the event loop (`blobCompression.test.js`).
+**Completeness comes from the writer lock, never the length**, and the header byte is per-file truth. Inflate verifiers settle on `error`/`close`; repair never inflates on the event loop (`blobCompression.test.js`).
 
-An aborted receive can overwrite an open inode, even after the write-lock timeout. `FileBackedBlob.stream` checks the header at EOF and after body-only reads starting within the maximum marker length. If a continuation loses its header, a relay retry on the same blob instance still treats a short header as retryable.
+**An abort marker overwrites the inode a reader has open**, even after the write-lock timeout, so `FileBackedBlob.stream` rechecks the header at EOF and after body reads starting within `MAX_PENDING_MESSAGE_BYTES`. A header lost mid-read stays retryable on that blob instance (`blob.test.js`).
 
 ## Over-time transactions are aborted, not force-committed
 
@@ -253,7 +253,11 @@ A bare `<table>/` row may lack `name` and `isPrimaryKey` (#3225), so use `isPrim
 
 `put` can resolve before the commit saves the blob: finalize source-derived state after `storageInfo.saving` settles.
 
+<<<<<<< HEAD
 **On RocksDB a write is encoded before its stream ends**, record and log entry both without the size, and a staged log entry cannot be replaced. So once a commit has waited for a blob `save()` noted as unsized (`blobsAwaitingSize`), it re-stages that handle's writes on a fresh one (`stagedBeforeBlobSizes`, `openReplayTransaction`) and aborts the original unsubmitted. A copy decoded from the first staging is a separate instance: `withRestagedBlobSizes` sizes it by file id, in the re-stage and in the replacement's retry rounds (`streamedBlobDescriptorSize.test.js`). Nested blobs, which no commit waits for, stay unsized, and a `sourceApply` is never re-staged, a policy until harper#4329: most of its writes do not await their blobs.
+=======
+**On RocksDB a write is encoded before its stream ends**, record and log entry both without the size, and a staged log entry cannot be replaced. So once a commit has waited for an unsized blob (`blobsAwaitingSize`), it re-stages the writes on a fresh handle (`stagedBeforeBlobSizes`). A copy decoded from the first staging is a separate instance: `withRestagedBlobSizes` sizes it by file id, retries included (`streamedBlobDescriptorSize.test.js`). Nested blobs, which no commit waits for, stay unsized, and a `sourceApply` is never re-staged, a policy until #4329: most of its writes do not await their blobs.
+>>>>>>> fde1ceb30 (Trim the blob notes so resources/DESIGN.md fits its byte budget)
 
 ## Table drops, the `dropping` tombstone, ghost tables, and lifecycle stamps
 
