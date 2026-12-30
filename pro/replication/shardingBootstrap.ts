@@ -693,9 +693,8 @@ function localSeed(current: View): void {
 	for (const Table of Object.values(databases[current.database])) {
 		if (!Table.residency) continue;
 		for (const entry of Table.primaryStore.getRange({ start: true })) {
-			const slot = Table.residency.byAttribute ? entry.residencySlot : Table.getResidencySlot(entry.key);
+			const slot = Table.getResidencySlot(entry.key);
 			if (
-				slot === undefined ||
 				readResidencyMap(current.database).ranges.some(
 					(range) => range.shard === current.shard && range.start <= slot && range.end > slot
 				)

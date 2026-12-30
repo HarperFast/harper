@@ -580,14 +580,6 @@ async function processGraphQLSchema(
 				assertDerivedFieldOwnership(attributes as any[]);
 				if (shardedDeclarations.has(typeDef) && !typeDef.table)
 					throw new ClientError('@sharded is only supported on a @table type', 400);
-				if (
-					shardedDeclarations.get(typeDef)?.by !== undefined &&
-					!attributes.some((attribute) => attribute.indexed && !attribute.isPrimaryKey)
-				)
-					throw new ClientError(
-						'@sharded by requires a secondary index until slot-bearing id-only stubs are supported',
-						400
-					);
 				if (typeDef.fullTextIndexes.length > 0 && !typeDef.table)
 					throw new ClientError('@fullText is only supported on a @table type', 400);
 				typeDef.fullTextIndexes = compileFullTextDefinitions(typeDef.fullTextIndexes, attributes);
@@ -642,13 +634,6 @@ async function processGraphQLSchema(
 		if (declaration) {
 			const unsupported = unsupportedResidencyPolicy(declaration, `${typeDef.database || 'data'}.${typeDef.table}`);
 			if (unsupported) throw new ClientError(unsupported, 400);
-		}
-		if (declaration?.by !== undefined) {
-			const attribute = typeDef.attributes.find((attribute) => attribute.name === declaration.by);
-			if (!attribute || attribute.computed || attribute.relationship)
-				throw new ClientError('@sharded by must name a declared stored attribute', 400);
-			if (!declaration.slotFrom && !['ID', 'String', 'Int', 'Float', 'Long', 'Any'].includes(attribute.type))
-				throw new ClientError('@sharded by must name a string or number attribute unless slotFrom is provided', 400);
 		}
 		if (declaration && branches?.has(typeDef.database || 'data'))
 			throw new ClientError('Cannot use sharding in application database branches', 400);

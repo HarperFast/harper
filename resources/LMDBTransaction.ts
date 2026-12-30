@@ -375,7 +375,7 @@ export class LMDBTransaction extends DatabaseTransaction {
 						doWrite(write);
 					}
 					this.refuseUnconfirmable();
-					if (this.confirmationCount) {
+					if (this.requestedConfirmationCount) {
 						const afterPosition = latestAuditPosition(auditStore);
 						// This child holds the writer lock: a new audit key belongs to this batch, even
 						// when non-owner placement omitted every primary row.
@@ -400,7 +400,7 @@ export class LMDBTransaction extends DatabaseTransaction {
 						if (store) completions.push(store.flushed);
 					}
 					let confirmation: Promise<void>;
-					if (this.confirmationCount) {
+					if (this.requestedConfirmationCount) {
 						// if we want to wait for replication confirmation, we need to track the transaction times
 						// and when replication notifications come in, we count the number of confirms until we reach the desired number
 						const confirmReplication = registeredReplicationConfirmation();
@@ -413,9 +413,9 @@ export class LMDBTransaction extends DatabaseTransaction {
 									return confirmReplication(
 										databaseName,
 										position,
-										this.confirmationCount,
+										this.requestedConfirmationCount,
 										target?.residentPeerLists,
-										!this.requestedConfirmationCount
+										false
 									);
 							});
 					}
@@ -433,7 +433,7 @@ export class LMDBTransaction extends DatabaseTransaction {
 					this.timestamp = 0;
 					while (this.next) this.detachNext();
 					const completed =
-						confirmation || writeConfirmationDefaultConfigured() || (this.root ?? this).confirmationCount
+						confirmation || writeConfirmationDefaultConfigured() || (this.root ?? this).requestedConfirmationCount
 							? settleCommitCompletions(completions, confirmation)
 							: Promise.all(completions);
 					return completed.then(() => {

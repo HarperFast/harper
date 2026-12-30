@@ -19,17 +19,12 @@ const env = require('#src/utility/environment/environmentManager');
 
 (process.env.HARPER_STORAGE_ENGINE === 'lmdb' ? describe.skip : describe)('Sharding policy validation', function () {
 	this.timeout(15000);
-	let priorShards, priorList, priorShard, priorExperimental, priorMarkers;
-	const { Transaction } = require('../rocksdbBindings.mts').rocksdbBindings();
-	// Preserve the unsupported attribute cases for #1178 without bypassing native marker admission.
-	const attributeIt = typeof Transaction.prototype.usesAbortMarkers === 'function' ? it : it.skip;
+	let priorShards, priorList, priorShard, priorExperimental;
 	let sequence = 0;
 	before(() => {
 		setupTestDBPath();
 		priorExperimental = env.get('replication_experimentalAttributeSlots');
-		priorMarkers = env.get('storage_rocks_transactionLogAbortMarkers');
 		env.setProperty('replication_experimentalAttributeSlots', true);
-		env.setProperty('storage_rocks_transactionLogAbortMarkers', true);
 		priorShards = server.shards;
 		priorList = env.get('replication_shards');
 		priorShard = env.get('replication_shard');
@@ -43,7 +38,6 @@ const env = require('#src/utility/environment/environmentManager');
 	after(() => {
 		server.shards = priorShards;
 		env.setProperty('replication_experimentalAttributeSlots', priorExperimental);
-		env.setProperty('storage_rocks_transactionLogAbortMarkers', priorMarkers);
 		env.setProperty('replication_shards', priorList);
 		env.setProperty('replication_shard', priorShard);
 	});
@@ -169,78 +163,28 @@ const env = require('#src/utility/environment/environmentManager');
 		assert.equal(policy.slots, 64);
 		assert.equal((await declare('@sharded', database)).residency.slots, 64);
 	});
-	attributeIt('accepts a declared stored primary key as the by field', async () => {
-		const Rows = await declare('@sharded(by: "id")');
-		await Rows.put('key1', { id: 'key1', body: 'complete' });
-		assert.equal(Rows.primaryStore.getEntry('key1').residencySlot, hashResidencyKey('key1') % 1024);
-	});
-	for (const field of ['missing', 'derived'])
-		attributeIt(`refuses a by field that is not stored: ${field}`, async () => {
+	for (const [directive, attribute] of [
+		['by: "id"', ''],
+		['by: "missing"', ''],
+		['by: "tenantId"', 'tenantId: String @indexed'],
+		['by: "tenantId"', 'tenantId: String'],
+		['by: "tenantId"', 'tenantId: Date @indexed'],
+		['by: "tenantId", slotFrom: "0"', 'tenantId: String @indexed'],
+	])
+		it(`refuses an attribute policy before installing a map, even with the test switch on (${directive}; ${attribute || 'no attribute'})`, async () => {
+			const database = `sharded_attribute_${sequence++}`;
 			await assert.rejects(
-				loadGQLSchema(`type Rows @table(database: "sharded_virtual_${field}") @sharded(by: "${field}") {
-				id: ID @primaryKey tenantId: String @indexed derived: String @computed(from: "tenantId")
-			}`),
-				/declared stored attribute/
-			);
-		});
-	for (const type of ['Date', 'Boolean', 'BigInt', 'Bytes', 'Blob', '[String]', 'Payload'])
-		attributeIt(`refuses a default by type that cannot be hashed before installing a map: ${type}`, async () => {
-			const database = `sharded_type_${sequence++}`;
-			await assert.rejects(
-				loadGQLSchema(`type Payload { value: String }
-				type Rows @table(database: "${database}") @sharded(by: "tenantId") {
-					id: ID @primaryKey tenantId: ${type} tag: String @indexed
-				}`),
-				/@sharded.*(type|string|number)/
+				loadGQLSchema(
+					`type Rows @table(database: "${database}") @sharded(${directive}) { id: ID @primaryKey ${attribute} }`
+				),
+				{
+					statusCode: 400,
+					message: `Attribute-derived sharding is not supported yet for ${database}.Rows; see https://github.com/HarperFast/harper-pro/issues/1178`,
+				}
 			);
 			assert.equal(readResidencyMap(database), undefined);
 			assert.equal(databases[database]?.Rows, undefined);
 		});
-	attributeIt('refuses a relationship as the by field even with an explicit expression', async () => {
-		const database = `sharded_type_${sequence++}`;
-		await assert.rejects(
-			loadGQLSchema(`type Tenant @table(database: "${database}") { id: ID @primaryKey }
-			type Rows @table(database: "${database}") @sharded(by: "tenant", slotFrom: "0") {
-				id: ID @primaryKey tenantId: ID @indexed tenant: Tenant @relationship(from: "tenantId")
-			}`),
-			/declared stored attribute/
-		);
-		assert.equal(readResidencyMap(database), undefined);
-	});
-	attributeIt('allows a stored date when an explicit expression chooses the slot', async () => {
-		const database = `sharded_type_${sequence++}`;
-		await loadGQLSchema(`type Rows @table(database: "${database}")
-			@sharded(by: "createdAt", slotFrom: "createdAt.getUTCMonth()") {
-			id: ID @primaryKey createdAt: Date tag: String @indexed
-		}`);
-		const Rows = databases[database].Rows;
-		await Rows.put('row', { id: 'row', createdAt: new Date('2026-01-01T00:00:00Z'), tag: 'date' });
-		assert.equal(Rows.primaryStore.getEntry('row').residencySlot, 0);
-	});
-	attributeIt('keeps negative-zero affinity through native encoding, source apply and patch', async () => {
-		const database = `sharded_zero_${sequence++}`;
-		await initializeResidencySlots({ database, slots: 1024, ranges: [{ start: 0, end: 1024, shard: 0 }] });
-		const Origin = await declare('@sharded(by: "tenantId")', database, 'Origin');
-		const Peer = await declare('@sharded(by: "tenantId")', database, 'Peer');
-		await Origin.put('row', { id: 'row', tenantId: -0, body: 'complete' });
-		const encoded = Origin.primaryStore.getBinary('row');
-		const native = Origin.primaryStore.decoder.decode(encoded);
-		const decoded = Origin.primaryStore.decoder.isRocksDB ? native.value : native;
-		assert.ok(Object.is(decoded.tenantId, 0), 'record encoding canonicalizes negative zero');
-		await transaction({ sourceApply: true }, () => Peer.put('row', decoded));
-		const slot = Origin.primaryStore.getEntry('row').residencySlot;
-		assert.equal(slot, hashResidencyKey(0) % 1024);
-		assert.equal(Peer.primaryStore.getEntry('row').residencySlot, slot);
-		await Origin.patch('row', { body: 'updated' });
-		assert.equal(Origin.primaryStore.getEntry('row').residencySlot, slot);
-	});
-	attributeIt('refuses oversized hashed attributes before commit', async () => {
-		const Rows = await declare('@sharded(by: "tenantId")');
-		for (const size of [2100, 100000]) {
-			await assert.rejects(async () => Rows.put('bad', { id: 'bad', tenantId: 'x'.repeat(size) }), /sharding/);
-			assert.equal(Rows.primaryStore.getEntry('bad'), undefined);
-		}
-	});
 	it('classifies source-applied map conflicts and busy fences without changing local validation errors', async () => {
 		const database = `sharded_policy_${sequence++}`;
 		const before = await initializeResidencySlots({ database, slots: 2, ranges: [{ start: 0, end: 2, shard: 0 }] });
@@ -282,37 +226,10 @@ const env = require('#src/utility/environment/environmentManager');
 		);
 	});
 
-	attributeIt('refuses unindexed attribute sharding before initializing its map', async () => {
-		const database = `sharded_no_index_${sequence++}`;
-		await assert.rejects(
-			loadGQLSchema(
-				`type Rows @table(database: "${database}") @sharded(by: "tenantId") { id: ID @primaryKey tenantId: String }`
-			),
-			/secondary index/
-		);
-		assert.equal(readResidencyMap(database), undefined);
-	});
-
 	it('rejects the old directive without registering an alias', async () => {
 		await assert.rejects(declare('@residency(slots: 1024)'), /Unknown.*@residency/);
 	});
-	for (const value of ['tenant-a', 'asia', 42, -12.5, 0])
-		attributeIt(`hashes the attribute value ${JSON.stringify(value)} with the key hash`, async () => {
-			const Rows = await declare('@sharded(by: "tenantId")');
-			const expected = hashResidencyKey(value) % 1024;
-			for (const id of ['first', 'second']) {
-				await Rows.put(id, { id, tenantId: value, body: 'complete' });
-				assert.equal(Rows.primaryStore.getEntry(id).residencySlot, expected);
-			}
-		});
-	for (const slotFrom of ['', ', slotFrom: "1"'])
-		for (const tenantId of [null, undefined])
-			attributeIt(`refuses ${tenantId} attribute values before commit (${slotFrom || 'hash'})`, async () => {
-				const Rows = await declare(`@sharded(by: "tenantId"${slotFrom})`);
-				await assert.rejects(async () => Rows.put('bad', { id: 'bad', tenantId }), /tenantId.*null|tenantId.*missing/);
-				assert.equal(Rows.primaryStore.getEntry('bad'), undefined);
-			});
-	attributeIt('uses regional expression results as logical slots resolved by the map', async () => {
+	it('uses key expression results as logical slots resolved by the map', async () => {
 		const database = `sharded_policy_${sequence++}`;
 		await initializeResidencySlots({
 			database,
@@ -322,20 +239,21 @@ const env = require('#src/utility/environment/environmentManager');
 				{ start: 2, end: 3, shard: 1 },
 			],
 		});
-		const Rows = await declare('@sharded(by: "region", slotFrom: "region == \'asia\' ? 1 : 2")', database);
-		for (const [region, slot, owner] of [
+		const Rows = await declare('@sharded(slotFrom: "id == \'asia\' ? 1 : 2")', database);
+		for (const [id, slot, owner] of [
 			['asia', 1, server.hostname],
 			['europe', 2, 'sharded-owner'],
 		]) {
-			await Rows.put(region, { id: region, region, body: region });
-			const entry = Rows.primaryStore.getEntry(region);
-			assert.equal(entry.residencySlot, slot);
+			await Rows.put(id, { id, region: id, body: id });
+			const entry = Rows.primaryStore.getEntry(id);
+			assert.equal(Rows.getResidencySlot(id), slot);
+			assert.equal(entry.residencySlot, undefined);
 			assert.deepEqual(Rows.getRecordResidency(entry), [owner]);
 		}
 	});
 	for (const expression of ['-1', '3', '1.5', '"2"', 'NaN', 'Infinity', 'undefined'])
-		attributeIt(`refuses expression result ${expression} with the result and slot count before commit`, async () => {
-			const Rows = await declare(`@sharded(slots: 3, by: "region", slotFrom: ${JSON.stringify(expression)})`);
+		it(`refuses expression result ${expression} with the result and slot count before commit`, async () => {
+			const Rows = await declare(`@sharded(slots: 3, slotFrom: ${JSON.stringify(expression)})`);
 			await assert.rejects(
 				async () => Rows.put('bad', { id: 'bad', region: 'asia' }),
 				(error) => {
@@ -353,8 +271,8 @@ const env = require('#src/utility/environment/environmentManager');
 			);
 		});
 	for (const expression of ['Object.create(null)', 'Symbol("bad")', '(() => { throw undefined; })()'])
-		attributeIt(`refuses unusual expression results safely: ${expression}`, async () => {
-			const Rows = await declare(`@sharded(slots: 3, by: "region", slotFrom: ${JSON.stringify(expression)})`);
+		it(`refuses unusual expression results safely: ${expression}`, async () => {
+			const Rows = await declare(`@sharded(slots: 3, slotFrom: ${JSON.stringify(expression)})`);
 			await assert.rejects(
 				async () => Rows.put('bad', { id: 'bad', region: 'asia' }),
 				(error) => {
@@ -365,10 +283,10 @@ const env = require('#src/utility/environment/environmentManager');
 			);
 			assert.equal(Rows.primaryStore.getEntry('bad'), undefined);
 		});
-	attributeIt('refuses a throwing expression before committing a primary or audit row', async () => {
-		const expression = '(() => { throw new Error("region expression failed"); })()';
-		const Rows = await declare(`@sharded(slots: 3, by: "region", slotFrom: ${JSON.stringify(expression)})`);
-		await assert.rejects(async () => Rows.put('bad', { id: 'bad', region: 'asia' }), /region expression failed/);
+	it('refuses a throwing expression before committing a primary or audit row', async () => {
+		const expression = '(() => { throw new Error("key expression failed"); })()';
+		const Rows = await declare(`@sharded(slots: 3, slotFrom: ${JSON.stringify(expression)})`);
+		await assert.rejects(async () => Rows.put('bad', { id: 'bad', region: 'asia' }), /key expression failed/);
 		assert.equal(Rows.primaryStore.getEntry('bad'), undefined);
 		assert.equal(
 			Array.from(Rows.auditStore.getRange({ start: 1 })).filter(
@@ -378,19 +296,15 @@ const env = require('#src/utility/environment/environmentManager');
 		);
 	});
 	for (const [before, after] of [
-		['by: "tenantId"', 'by: "otherTenant"'],
-		['by: "tenantId"', 'by: "tenantId", slotFrom: "0"'],
-		['by: "tenantId", slotFrom: "0"', 'by: "tenantId"'],
-		['by: "tenantId", slotFrom: "0"', 'by: "tenantId", slotFrom: "1"'],
-		['by: "tenantId", slotFrom: "0"', 'by: "otherTenant", slotFrom: "0"'],
+		['', '(slotFrom: "0")'],
+		['(slotFrom: "0")', ''],
+		['(slotFrom: "0")', '(slotFrom: "1")'],
 	])
-		attributeIt(`refuses changing populated placement from ${before} to ${after}`, async () => {
-			const Rows = await declare(`@sharded(${before})`);
-			await Rows.put('row', { id: 'row', tenantId: 'tenant-a', otherTenant: 'tenant-b', body: 'complete' });
+		it(`refuses changing populated placement from @sharded${before} to @sharded${after}`, async () => {
+			const Rows = await declare(`@sharded${before}`);
+			await Rows.put('row', { id: 'row', tenantId: 'tenant-a', body: 'complete' });
 			const original = Rows.residency;
-			const slot = Rows.primaryStore.getEntry('row').residencySlot;
-			await assert.rejects(declare(`@sharded(${after})`, Rows.databaseName), /changed|immutable/);
+			await assert.rejects(declare(`@sharded${after}`, Rows.databaseName), /changed|immutable/);
 			assert.deepEqual(Rows.residency, original);
-			assert.equal(Rows.primaryStore.getEntry('row').residencySlot, slot);
 		});
 });

@@ -43,7 +43,7 @@ Each element gets its own target (`elementTargetFactory`) without `checkPermissi
 
 ## Sharding resolves fixed slots through an authoritative database map
 
-- `@sharded` hashes primary keys; `by`/`slotFrom` are test-only (harper-pro#1178). Needs RocksDB, auditing, replication.
+- `@sharded` hashes primary keys; `by` is refused (harper-pro#1178), key-only `slotFrom` is test-only. Needs RocksDB, auditing, replication.
 - The slot map is never rebuilt from config; map writes serialize on `acquireResidencyMapFence`. `installResidencyMap` imports lazily: an eager import reorders boot.
 - `captureResidencyOwners` pins owners for a commit and its retries; replicas never own.
 - Quarantines clear only on restart; live holds are retryable (`DatabaseShardingHeldError`) and replay bypasses them.

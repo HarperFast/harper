@@ -36,7 +36,6 @@ import {
 	getResidencyMapTable,
 	acquireResidencyMapFence,
 	getResidencyConfiguration,
-	requireConnectedResidencyOwner,
 } from '#src/resources/residencyMaps';
 import { createResidencyMap } from '#src/resources/residencyPolicy';
 import { setReplicator } from '#src/pro/replication/replicator';
@@ -56,6 +55,7 @@ import {
 import { buildLocalCapabilities } from '#src/pro/replication/protocolCapabilities';
 import { getHDBNodeTable } from '#src/pro/replication/knownNodes';
 import {
+	countSendingTo,
 	residencyTopologyErrors,
 	registerResidencySender,
 	residencyStatus,
@@ -146,29 +146,22 @@ function recordFrame(Table, type, recordId, value, version, residencyId, overrid
 }
 
 describe('Declarative tables keep control and event traffic independent of placement', function () {
-	let priorExperimental, priorMarkers, priorSyncWal;
+	let priorExperimental, priorSyncWal;
 	before(() => {
 		// These tests count the end_txn events of sharding traffic; an engine that syncs its WAL also sends the
 		// route-state updates of checkpoint certification, which originFloors.test.mjs covers.
 		priorSyncWal = Object.getOwnPropertyDescriptor(RocksDatabase.prototype, 'syncWal');
 		Object.defineProperty(RocksDatabase.prototype, 'syncWal', { value: undefined, configurable: true, writable: true });
 		priorExperimental = env.get('replication_experimentalAttributeSlots');
-		priorMarkers = env.get('storage_rocks_transactionLogAbortMarkers');
 		env.setProperty('replication_experimentalAttributeSlots', true);
-		env.setProperty('storage_rocks_transactionLogAbortMarkers', true);
 	});
 	after(() => {
 		if (priorSyncWal) Object.defineProperty(RocksDatabase.prototype, 'syncWal', priorSyncWal);
 		else delete RocksDatabase.prototype.syncWal;
 		env.setProperty('replication_experimentalAttributeSlots', priorExperimental);
-		env.setProperty('storage_rocks_transactionLogAbortMarkers', priorMarkers);
 	});
 	this.timeout(15_000);
 	let oldShards, oldList, oldShard;
-	let testContext;
-	beforeEach(function () {
-		testContext = this;
-	});
 	const sockets = [];
 	before(() => {
 		env.setHdbBasePath(process.env.STORAGE_PATH);
@@ -191,7 +184,7 @@ describe('Declarative tables keep control and event traffic independent of place
 		env.setProperty('replication_shard', oldShard);
 	});
 	async function connect(
-		byAttribute,
+		slotFrom,
 		direction,
 		legacy = false,
 		capabilities = buildLocalCapabilities(90_000, true, true),
@@ -201,8 +194,7 @@ describe('Declarative tables keep control and event traffic independent of place
 		keyHash = false,
 		handshake = () => ({})
 	) {
-		if (byAttribute && typeof NativeTransaction.prototype.usesAbortMarkers !== 'function') testContext.skip();
-		const database = `slot_control_${direction}_${byAttribute}`;
+		const database = `slot_control_${direction}`;
 		await initializeResidencySlots({ database, slots: 2, ranges });
 		const Records = table({
 			database,
@@ -212,7 +204,7 @@ describe('Declarative tables keep control and event traffic independent of place
 				? undefined
 				: keyHash
 					? { slots: 2, byAttribute: false }
-					: { slots: 2, byAttribute, slotFrom: byAttribute ? 'region' : 'id.length % 2' },
+					: { slots: 2, byAttribute: false, slotFrom: slotFrom || 'id.length % 2' },
 			attributes: [{ name: 'id', isPrimaryKey: true }, { name: 'region', indexed: true }, { name: 'body' }],
 		});
 		if (!legacy)
@@ -1624,66 +1616,61 @@ describe('Declarative tables keep control and event traffic independent of place
 			}
 			assert.deepEqual(socket.closes, []);
 		});
-	for (const byAttribute of [false, true])
-		for (const stubCapable of [false, true])
-			it(`copies declarative stubs safely (attribute=${byAttribute}, stub capability=${stubCapable})`, async () => {
-				const capabilities = { ...buildLocalCapabilities(90_000, false, true), residencyStubCopy: stubCapable ? 1 : 0 };
-				const priorList = env.get('replication_shards');
-				const prior = server.shards;
-				try {
-					env.setProperty('replication_shards', [0, 1]);
-					const { Records, socket } = await connect(
-						byAttribute,
-						`copy_${stubCapable}`,
-						false,
-						capabilities,
-						undefined,
-						undefined,
-						[
-							{ start: 0, end: 1, shard: 0 },
-							{ start: 1, end: 2, shard: 1 },
-						]
+	for (const stubCapable of [false, true])
+		it(`copies declarative stubs safely (stub capability=${stubCapable})`, async () => {
+			const capabilities = { ...buildLocalCapabilities(90_000, false, true), residencyStubCopy: stubCapable ? 1 : 0 };
+			const priorList = env.get('replication_shards');
+			const prior = server.shards;
+			try {
+				env.setProperty('replication_shards', [0, 1]);
+				const { Records, socket } = await connect(
+					false,
+					`copy_${stubCapable}`,
+					false,
+					capabilities,
+					undefined,
+					undefined,
+					[
+						{ start: 0, end: 1, shard: 0 },
+						{ start: 1, end: 2, shard: 1 },
+					]
+				);
+				const context = { sourceApply: true, [REPLICATION_APPLY]: true };
+				await transaction(context, async () => {
+					const row = await Records.getResource('stubx', context, { ensureLoaded: false });
+					row._writeInvalidate('stubx', { id: 'stubx', region: 1 });
+				});
+				assert.ok(Records.primaryStore.getEntry('stubx').metadataFlags & INVALIDATED);
+				Records.setTTLExpiration(3600);
+				await Records.put('full', { id: 'full', region: 0, body: 'canonical' });
+				server.shards = new Map([
+					[0, [{ name: server.hostname }, { name: 'slot-control-peer' }]],
+					[1, [{ name: 'third-slot-owner' }]],
+				]);
+				socket.emit(
+					'message',
+					encode([129, [{ name: 'slot-control-peer', startTime: 0, tables: [], replicateByDefault: true }], []])
+				);
+				await until(() => socket.sent.some((frame) => frame[0] === 149) || socket.closes.length);
+				assert.deepEqual(socket.closes, []);
+				const copied = entries(socket);
+				const stub = copied.find((entry) => entry.recordId === 'stubx');
+				if (stubCapable) assert.equal(stub?.type, 'invalidate');
+				else
+					assert.notEqual(
+						stub?.type,
+						'put',
+						'a peer without safe invalidations must not receive a partial canonical put'
 					);
-					const context = { sourceApply: true, [REPLICATION_APPLY]: true };
-					await transaction(context, async () => {
-						const row = await Records.getResource('stubx', context, { ensureLoaded: false });
-						row._writeInvalidate('stubx', { id: 'stubx', region: 1 }, { residencySlot: byAttribute ? 1 : undefined });
-					});
-					assert.ok(Records.primaryStore.getEntry('stubx').metadataFlags & INVALIDATED);
-					Records.setTTLExpiration(3600);
-					await Records.put('full', { id: 'full', region: 0, body: 'canonical' });
-					server.shards = new Map([
-						[0, [{ name: server.hostname }, { name: 'slot-control-peer' }]],
-						[1, [{ name: 'third-slot-owner' }]],
-					]);
-					socket.emit(
-						'message',
-						encode([129, [{ name: 'slot-control-peer', startTime: 0, tables: [], replicateByDefault: true }], []])
-					);
-					await until(() => socket.sent.some((frame) => frame[0] === 149) || socket.closes.length);
-					assert.deepEqual(socket.closes, []);
-					const copied = entries(socket);
-					const stub = copied.find((entry) => entry.recordId === 'stubx');
-					if (stubCapable) assert.equal(stub?.type, 'invalidate');
-					else
-						assert.notEqual(
-							stub?.type,
-							'put',
-							'a peer without safe invalidations must not receive a partial canonical put'
-						);
-					const full = copied.find((entry) => entry.recordId === 'full');
-					assert.equal(full?.type, 'put');
-					assert.equal(full.getValue(Records.primaryStore).body, 'canonical');
-					assert.equal(
-						full.extendedType & 0x0e000000,
-						0,
-						'primary metadata action bits must not enter the audit header'
-					);
-				} finally {
-					server.shards = prior;
-					env.setProperty('replication_shards', priorList);
-				}
-			});
+				const full = copied.find((entry) => entry.recordId === 'full');
+				assert.equal(full?.type, 'put');
+				assert.equal(full.getValue(Records.primaryStore).body, 'canonical');
+				assert.equal(full.extendedType & 0x0e000000, 0, 'primary metadata action bits must not enter the audit header');
+			} finally {
+				server.shards = prior;
+				env.setProperty('replication_shards', priorList);
+			}
+		});
 
 	for (const liveMode of ['blobless', 'blob-success', 'blob-source-failure', 'blob-classification-failure'])
 		it(`retains a completed owned-blob walk while a live commit drains (${liveMode})`, async () => {
@@ -2030,7 +2017,7 @@ describe('Declarative tables keep control and event traffic independent of place
 					await until(() => socket.sent.some((frame) => frame[0] === 149) || socket.closes.length);
 					assert.deepEqual(socket.closes, []);
 				}
-				assert.doesNotThrow(() => requireConnectedResidencyOwner(first.database, ['slot-control-peer']));
+				assert.equal(countSendingTo(first.database, ['slot-control-peer']), 1);
 				const state = new BigUint64Array(
 					first.Records.auditStore.getUserSharedBuffer(
 						['residency-sending', first.database, 'slot-control-peer'],
@@ -2042,9 +2029,9 @@ describe('Declarative tables keep control and event traffic independent of place
 					1,
 					(Atomics.load(state, 1) & 0xffffffff00000000n) | BigInt((Date.now() - PING_TIMEOUT - 1) >>> 0)
 				);
-				assert.throws(() => requireConnectedResidencyOwner(first.database, ['slot-control-peer']), /connected/);
+				assert.equal(countSendingTo(first.database, ['slot-control-peer']), 0);
 				first.socket.emit('pong');
-				assert.doesNotThrow(() => requireConnectedResidencyOwner(first.database, ['slot-control-peer']));
+				assert.equal(countSendingTo(first.database, ['slot-control-peer']), 1);
 				const second = await connect(false, `sender_liveness_${closeNewest}`);
 				second.socket.emit(
 					'message',
@@ -2055,14 +2042,14 @@ describe('Declarative tables keep control and event traffic independent of place
 				if (closeNewest) {
 					second.socket.close();
 					first.socket.emit('pong');
-					assert.doesNotThrow(() => requireConnectedResidencyOwner(first.database, ['slot-control-peer']));
+					assert.equal(countSendingTo(first.database, ['slot-control-peer']), 1);
 					first.socket.close();
 				} else {
 					first.socket.close();
-					assert.doesNotThrow(() => requireConnectedResidencyOwner(first.database, ['slot-control-peer']));
+					assert.equal(countSendingTo(first.database, ['slot-control-peer']), 1);
 					second.socket.close();
 				}
-				assert.throws(() => requireConnectedResidencyOwner(first.database, ['slot-control-peer']), /connected/);
+				assert.equal(countSendingTo(first.database, ['slot-control-peer']), 0);
 			} finally {
 				server.nodes = priorNodes;
 			}
@@ -2076,13 +2063,13 @@ describe('Declarative tables keep control and event traffic independent of place
 		try {
 			const { Records, database } = await connect(false, 'atomic_sender');
 			first = registerResidencySender(Records.auditStore, database, 'slot-control-peer');
-			assert.doesNotThrow(() => requireConnectedResidencyOwner(database, ['slot-control-peer']));
+			assert.equal(countSendingTo(database, ['slot-control-peer']), 1);
 			let observed = false;
 			Atomics.store = (state, index, value) => {
 				const result = store(state, index, value);
 				if (index === 1 && !observed) {
 					observed = true;
-					assert.throws(() => requireConnectedResidencyOwner(database, ['slot-control-peer']), /connected/);
+					assert.equal(countSendingTo(database, ['slot-control-peer']), 0);
 				}
 				return result;
 			};
@@ -2133,13 +2120,13 @@ describe('Declarative tables keep control and event traffic independent of place
 			subscribe(second.socket);
 			await until(() => second.socket.sent.some((frame) => frame[0] === 149) || second.socket.closes.length);
 			assert.deepEqual(second.socket.closes, []);
-			assert.doesNotThrow(() => requireConnectedResidencyOwner(first.database, ['slot-control-peer']));
+			assert.equal(countSendingTo(first.database, ['slot-control-peer']), 1);
 			resume(subscription);
 			for (let n = 0; n < 30; n++) await new Promise(setImmediate);
 			first.socket.close();
-			assert.doesNotThrow(() => requireConnectedResidencyOwner(first.database, ['slot-control-peer']));
+			assert.equal(countSendingTo(first.database, ['slot-control-peer']), 1);
 			second.socket.close();
-			assert.throws(() => requireConnectedResidencyOwner(first.database, ['slot-control-peer']), /connected/);
+			assert.equal(countSendingTo(first.database, ['slot-control-peer']), 0);
 		} finally {
 			resume(subscription);
 			databaseSubscriptions.set(first.database, subscription);
@@ -2152,10 +2139,16 @@ describe('Declarative tables keep control and event traffic independent of place
 		const gate = new Promise((resolve) => {
 			resume = resolve;
 		});
-		const { Records, socket, database } = await connect(true, 'closed_receive', false, undefined, (database) => {
-			subscription = databaseSubscriptions.get(database);
-			databaseSubscriptions.set(database, gate);
-		});
+		const { Records, socket, database } = await connect(
+			"id === 'late' ? 99 : 0",
+			'closed_receive',
+			false,
+			undefined,
+			(database) => {
+				subscription = databaseSubscriptions.get(database);
+				databaseSubscriptions.set(database, gate);
+			}
+		);
 		const priorNodes = server.nodes;
 		server.nodes = [{ name: 'slot-control-peer' }];
 		try {
@@ -2178,7 +2171,7 @@ describe('Declarative tables keep control and event traffic independent of place
 			);
 			socket.emit(
 				'message',
-				recordFrame(Records, 'put', 'late', { id: 'late', region: 99, body: 'invalid' }, Date.now())
+				recordFrame(Records, 'put', 'late', { id: 'late', region: 0, body: 'invalid' }, Date.now())
 			);
 			await until(() => socket.paused || socket.closes.length);
 			assert.deepEqual(socket.closes, []);
@@ -2327,67 +2320,65 @@ describe('Declarative tables keep control and event traffic independent of place
 		assert.ok(snapshot >= 0 && snapshot < reference, 'new snapshot must precede its reference');
 	});
 
-	for (const byAttribute of [false, true]) {
-		it(`sends control and root-topic events without a record slot (byAttribute=${byAttribute})`, async () => {
-			const { Records, socket, database } = await connect(byAttribute, 'send');
-			socket.emit(
-				'message',
-				encode([129, [{ name: 'slot-control-peer', startTime: 0, tables: [], replicateByDefault: true }], []])
-			);
-			await until(() => socket.sent.some((frame) => frame[0] === 149) || socket.closes.length);
-			assert.deepEqual(socket.closes, []);
-			await writeLockBarrier(database, Records.tableName, 17);
-			await until(() => entries(socket).some((entry) => entry.type === 'lockBarrier') || socket.closes.length);
-			assert.deepEqual(socket.closes, []);
-			const barrier = entries(socket).find((entry) => entry.type === 'lockBarrier');
-			assert.equal(barrier.recordId, null);
-			assert.equal(barrier.residencyId, undefined);
-			assert.equal(barrier.residencySlot, undefined);
-			await Records.publish(null, { event: 'notice' });
-			await until(() => entries(socket).some((entry) => entry.type === 'message') || socket.closes.length);
-			assert.deepEqual(socket.closes, []);
-			const event = entries(socket).find((entry) => entry.type === 'message');
-			assert.equal(event.recordId, null);
-			assert.equal(event.residencyId, undefined);
-			await Records.put('published', { id: 'published', region: 0, body: 'complete' });
-			await Records.publish('published', { event: 'record-notice' });
-			await until(() => entries(socket).some((entry) => entry.type === 'message' && entry.recordId === 'published'));
-			const recordEvent = entries(socket).find((entry) => entry.type === 'message' && entry.recordId === 'published');
-			assert.equal(recordEvent.residencySlot, undefined);
-			assert.equal(recordEvent.previousResidencySlot, undefined);
-			assert.equal(recordEvent.residencyId, undefined);
-		});
-		it(`receives control traffic before the next record (byAttribute=${byAttribute})`, async () => {
-			const { Records, socket } = await connect(byAttribute, 'receive');
-			const version = Date.now();
-			const frames = [
-				recordFrame(Records, 'lockBarrier', null, [1, 18], version),
-				recordFrame(Records, 'message', 'notice', { event: 'notice' }, version + 1),
-				recordFrame(Records, 'put', 'after-control', { id: 'after-control', region: 0, body: 'complete' }, version + 2),
-			];
-			const encoder = Records.primaryStore.encoder;
-			socket.emit('message', encode([141, { 'slot-control-peer': 0 }, ['slot-control-peer']]));
-			socket.emit(
-				'message',
-				encode([
-					132,
-					{
-						structures: encoder.structures,
-						typedStructs: encoder.typedStructs,
-						attributes: Records.attributes,
-						schemaDefined: true,
-						residency: Records.residency,
-					},
-					Records.tableId,
-					Records.tableName,
-				])
-			);
-			for (const frame of frames) socket.emit('message', frame);
-			await until(() => Records.primaryStore.getEntry('after-control')?.value || socket.closes.length);
-			assert.deepEqual(socket.closes, []);
-			assert.equal(Records.primaryStore.getEntry('after-control').value.body, 'complete');
-		});
-	}
+	it('sends control and root-topic events without a record slot', async () => {
+		const { Records, socket, database } = await connect(false, 'send');
+		socket.emit(
+			'message',
+			encode([129, [{ name: 'slot-control-peer', startTime: 0, tables: [], replicateByDefault: true }], []])
+		);
+		await until(() => socket.sent.some((frame) => frame[0] === 149) || socket.closes.length);
+		assert.deepEqual(socket.closes, []);
+		await writeLockBarrier(database, Records.tableName, 17);
+		await until(() => entries(socket).some((entry) => entry.type === 'lockBarrier') || socket.closes.length);
+		assert.deepEqual(socket.closes, []);
+		const barrier = entries(socket).find((entry) => entry.type === 'lockBarrier');
+		assert.equal(barrier.recordId, null);
+		assert.equal(barrier.residencyId, undefined);
+		assert.equal(barrier.residencySlot, undefined);
+		await Records.publish(null, { event: 'notice' });
+		await until(() => entries(socket).some((entry) => entry.type === 'message') || socket.closes.length);
+		assert.deepEqual(socket.closes, []);
+		const event = entries(socket).find((entry) => entry.type === 'message');
+		assert.equal(event.recordId, null);
+		assert.equal(event.residencyId, undefined);
+		await Records.put('published', { id: 'published', region: 0, body: 'complete' });
+		await Records.publish('published', { event: 'record-notice' });
+		await until(() => entries(socket).some((entry) => entry.type === 'message' && entry.recordId === 'published'));
+		const recordEvent = entries(socket).find((entry) => entry.type === 'message' && entry.recordId === 'published');
+		assert.equal(recordEvent.residencySlot, undefined);
+		assert.equal(recordEvent.previousResidencySlot, undefined);
+		assert.equal(recordEvent.residencyId, undefined);
+	});
+	it('receives control traffic before the next record', async () => {
+		const { Records, socket } = await connect(false, 'receive');
+		const version = Date.now();
+		const frames = [
+			recordFrame(Records, 'lockBarrier', null, [1, 18], version),
+			recordFrame(Records, 'message', 'notice', { event: 'notice' }, version + 1),
+			recordFrame(Records, 'put', 'after-control', { id: 'after-control', region: 0, body: 'complete' }, version + 2),
+		];
+		const encoder = Records.primaryStore.encoder;
+		socket.emit('message', encode([141, { 'slot-control-peer': 0 }, ['slot-control-peer']]));
+		socket.emit(
+			'message',
+			encode([
+				132,
+				{
+					structures: encoder.structures,
+					typedStructs: encoder.typedStructs,
+					attributes: Records.attributes,
+					schemaDefined: true,
+					residency: Records.residency,
+				},
+				Records.tableId,
+				Records.tableName,
+			])
+		);
+		for (const frame of frames) socket.emit('message', frame);
+		await until(() => Records.primaryStore.getEntry('after-control')?.value || socket.closes.length);
+		assert.deepEqual(socket.closes, []);
+		assert.equal(Records.primaryStore.getEntry('after-control').value.body, 'complete');
+	});
 
 	it('reads no shard map per received frame for a database without sharded tables', async () => {
 		const database = 'slot_control_unsharded';

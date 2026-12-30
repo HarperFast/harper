@@ -46,14 +46,14 @@ let placementGuard:
 	| ((
 			database: string,
 			owners?: readonly string[],
-			requireConnected?: boolean,
+			/** `false` for a write admitted here; absent when owners are only being resolved */
+			localWrite?: false,
 			shard?: number,
 			root?: object,
 			forDeclaration?: boolean
 	  ) => void)
 	| undefined;
 const ownerShards = new WeakMap<readonly string[], number>();
-const ownerPlacements = new WeakMap<readonly string[], { shards: Uint16Array; localShard: number }>();
 
 export function setResidencyPlacementGuard(guard: typeof placementGuard): void {
 	placementGuard = guard;
@@ -482,27 +482,15 @@ export function residencyOwners(database: string, slot: number, slots: number): 
 			residencyFailure(database, 'local shard membership disagrees with replication.shard');
 		map.owners.set(shard, owners);
 		ownerShards.set(owners, shard);
-		ownerPlacements.set(owners, { shards: map.shards, localShard });
 	}
 	placementGuard?.(database, owners, undefined, shard);
 	return owners;
-}
-
-export function capturedResidencyIsLocal(owners: readonly string[], slot: number): boolean {
-	const placement = ownerPlacements.get(owners);
-	if (!placement) throw new Error('Missing captured shard placement for an admitted write');
-	return placement.shards[slot] === placement.localShard;
 }
 
 export function residencyIsLocal(database: string, slot: number, slots: number): boolean {
 	if (!Number.isInteger(slot) || slot < 0 || slot >= slots)
 		residencyFailure(database, 'missing or invalid record sharding slot');
 	return getResidencyMap(database, slots, true).shards[slot] === getResidencyConfiguration().shard;
-}
-
-export function requireConnectedResidencyOwner(database: string, owners: readonly string[]): void {
-	if (!placementGuard) residencyFailure(database, 'new-owner confirmation requires a replication connection');
-	placementGuard(database, owners, true, ownerShards.get(owners));
 }
 
 export function assertResidencyWriteRoute(database: string, owners: readonly string[], root?: object): void {

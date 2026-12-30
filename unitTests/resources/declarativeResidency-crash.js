@@ -7,7 +7,6 @@ if (require.main === module) {
 	const database = mode.endsWith('system-first') ? 'zzslotcrash' : 'slotcrash';
 	const env = require('#src/utility/environment/environmentManager');
 	env.setProperty('replication_experimentalAttributeSlots', true);
-	env.setProperty('storage_rocks_transactionLogAbortMarkers', true);
 	const terms = require('#src/utility/hdbTerms');
 	env.setProperty(terms.HDB_SETTINGS_NAMES.HDB_ROOT_KEY, root);
 	env.setProperty(terms.CONFIG_PARAMS.STORAGE_PATH, path.join(root, 'database'));
@@ -62,7 +61,7 @@ if (require.main === module) {
 			const completion = once(worker, 'exit');
 			await once(worker, 'message');
 			await loadGQLSchema(
-				`type RuntimeSlots @table(database: "${database}") @sharded(slots: 2, by: "region", slotFrom: "region") { id: ID @primaryKey region: Int @indexed body: String }`
+				`type RuntimeSlots @table(database: "${database}") @sharded(slots: 2, slotFrom: "id === 'remote' ? 1 : 0") { id: ID @primaryKey region: Int @indexed body: String }`
 			);
 			await getDatabases()[database].RuntimeSlots.put('local', { id: 'local', region: 0, body: 'complete' });
 			worker.postMessage('load');
@@ -80,7 +79,7 @@ if (require.main === module) {
 				[1, [{ name: 'other' }]],
 			]);
 			await loadGQLSchema(
-				`type RuntimeSlots @table(database: "${database}") @sharded(slots: 2, by: "region", slotFrom: "region") { id: ID @primaryKey region: Int @indexed body: String }`
+				`type RuntimeSlots @table(database: "${database}") @sharded(slots: 2, slotFrom: "id === 'remote' ? 1 : 0") { id: ID @primaryKey region: Int @indexed body: String }`
 			);
 			const Table = getDatabases()[database].RuntimeSlots;
 			await Table.put('local', { id: 'local', region: 0, body: 'complete' });
@@ -105,7 +104,7 @@ if (require.main === module) {
 				[1, [{ name: 'other' }]],
 			]);
 			await loadGQLSchema(
-				`type CrashSlots @table(database: "${database}") @sharded(slots: 2, by: "region", slotFrom: "region") { id: ID @primaryKey region: Int @indexed body: String }`
+				`type CrashSlots @table(database: "${database}") @sharded(slots: 2, slotFrom: "id === 'remote' ? 1 : 0") { id: ID @primaryKey region: Int @indexed body: String }`
 			);
 			if (mode === 'write') await getResidencyMapTable().primaryStore.rootStore.flush();
 			const Table = getDatabases()[database].CrashSlots;
@@ -237,7 +236,7 @@ if (require.main === module) {
 				assert.deepEqual(tail(), before, 'healthy flush must not consume the blocked tail');
 				if (mode === 'replay-bad-config') {
 					env.setProperty('replication_shards', [0, 1]);
-					await loadGQLSchema(`type CrashSlots @table(database: "${database}") @sharded(slots: 2, by: "region", slotFrom: "region") { id: ID @primaryKey region: Int @indexed body: String }
+					await loadGQLSchema(`type CrashSlots @table(database: "${database}") @sharded(slots: 2, slotFrom: "id === 'remote' ? 1 : 0") { id: ID @primaryKey region: Int @indexed body: String }
 						type NewBlocked @table(database: "${database}") { id: ID @primaryKey }
 						type HealthyReload @table(database: "healthy") { id: ID @primaryKey }`);
 					assert.throws(() => Blocked.get('local'), /replication.shard/);
@@ -297,7 +296,7 @@ if (require.main === module) {
 			const rows = Object.fromEntries(
 				['local', 'remote', 'deleted'].map((id) => {
 					const entry = Table.primaryStore.getEntry(id);
-					return [id, { slot: entry?.residencySlot, body: entry?.value?.body, region: entry?.value?.region }];
+					return [id, { body: entry?.value?.body, region: entry?.value?.region }];
 				})
 			);
 			writeFileSync(marker, JSON.stringify({ replayed, rows }));

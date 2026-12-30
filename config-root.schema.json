@@ -475,7 +475,7 @@
 					"type": "integer",
 					"minimum": 1,
 					"maximum": 2147483647,
-					"description": "Max time (ms) to wait for automatic new-owner confirmation after an attribute-slot change. Default: 30000. Timeout reports an uncertain committed outcome."
+					"description": "No longer used. Accepted so that a configuration that sets it stays valid."
 				},
 				"blobTimeout": { "type": "number", "description": "Max time (ms) to wait for blob transfer. Default: 120000" },
 				"blobGapReconnectMs": {

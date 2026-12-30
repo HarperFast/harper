@@ -147,16 +147,6 @@ export function residencyOwnerRefusing(store: any, database: string, peer: strin
 	return refused !== 0 && refused >= Atomics.load(refusal, REPLAYED);
 }
 
-function acceptingOwnerReachable(store: any, database: string, reachable: { name: string }[], connected: boolean) {
-	for (const node of reachable)
-		if (
-			!residencyOwnerRefusing(store, database, node.name) &&
-			(!connected || residencySenderConnected(store, database, node.name))
-		)
-			return true;
-	return false;
-}
-
 function databaseAuditStore(database: string): any {
 	const tables = databases[database];
 	for (const name in tables) if (tables[name].auditStore) return tables[name].auditStore;
@@ -318,23 +308,17 @@ export function residencyTopologyErrors(database = '*', includeRecovery = true, 
 	return forDeclaration ? declarationErrors : includeRecovery ? errors : agreementErrors;
 }
 
-setResidencyPlacementGuard((database, owners, requireConnected, shard, root, forDeclaration) => {
-	const errors = residencyTopologyErrors(database, requireConnected !== undefined, forDeclaration);
+setResidencyPlacementGuard((database, owners, localWrite, shard, root, forDeclaration) => {
+	const errors = residencyTopologyErrors(database, localWrite !== undefined, forDeclaration);
 	if (errors.length) throw new ResidencyPlacementError(`Sharding blocked for ${database}: ${errors.join('; ')}`, 503);
-	if (requireConnected !== undefined && shard !== undefined) assertShardingStartupReady(database, shard, root);
-	if (requireConnected === undefined || !owners || owners.includes(server.hostname)) return;
+	if (localWrite !== undefined && shard !== undefined) assertShardingStartupReady(database, shard, root);
+	if (localWrite === undefined || !owners || owners.includes(server.hostname)) return;
 	const recipients = getReplicationRecipients(database);
 	const reachable = recipients.filter((node) => owners.includes(node.name));
 	if (!reachable.length)
 		throw new ResidencyPlacementError(`No replication route reaches the owners of a record in ${database}`, 503);
 	const auditStore = (root as any)?.auditStore ?? databaseAuditStore(database);
-	if (requireConnected) {
-		if (!auditStore || !acceptingOwnerReachable(auditStore, database, reachable, true))
-			throw new ResidencyPlacementError(
-				`No new shard owner is connected and accepting replication from this node for ${database}; attribute-slot change refused`,
-				503
-			);
-	} else if (auditStore && !acceptingOwnerReachable(auditStore, database, reachable, false))
+	if (auditStore && reachable.every((node) => residencyOwnerRefusing(auditStore, database, node.name)))
 		throw new ResidencyPlacementError(
 			`Every owner of a record in ${database} is refusing replication from this node; retry the write once one accepts it`,
 			503

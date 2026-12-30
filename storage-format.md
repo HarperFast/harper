@@ -10,13 +10,13 @@ This document describes the binary format used to store audit/transaction log en
 
 The replica deadline flag (`0x200000`) adds an eight-byte big-endian float64 epoch in milliseconds. For RocksDB replicas, the deadline starts at offset 12, or 20 when the row also carries its own expiration.
 
-Only the experimental attribute-slot implementation writes the slot field. Public schemas reject `by` and `slotFrom` pending [harper-pro#1178](https://github.com/HarperFast/harper-pro/issues/1178). Key-derived policies compute the slot from the key and add no primary/audit field or flag. Historical legacy IDs remain decodable but declarative placement ignores them. Default key hashing is FNV-1a 32-bit over the ordered-binary key encoding (offset `2166136261`, multiplier `16777619`, unsigned result modulo the database's fixed slot count).
+No policy this build accepts writes the slot field; it is read and carried forward for rows that already hold one. Public schemas reject `by` and `slotFrom` pending [harper-pro#1178](https://github.com/HarperFast/harper-pro/issues/1178). Key-derived policies compute the slot from the key and add no primary/audit field or flag. Historical legacy IDs remain decodable but declarative placement ignores them. Default key hashing is FNV-1a 32-bit over the ordered-binary key encoding (offset `2166136261`, multiplier `16777619`, unsigned result modulo the database's fixed slot count).
 
-The persisted table policy retains `slots`, `slotFrom`, and the internal `byAttribute` flag; the optional `by` attribute name selects default attribute hashing and the non-null guard. Explicit expressions remain unchanged strings in catalog/schema metadata. The public directive rename changes no record fields or wire framing.
+The persisted table policy retains `slots`, `slotFrom`, and the internal `byAttribute` flag; the optional `by` attribute name marks an attribute-derived policy, which holds its database at startup. Explicit expressions remain unchanged strings in catalog/schema metadata. The public directive rename changes no record fields or wire framing.
 
 The primary `0x200` flag and audit `0x200` flag have different meanings. A copy sender must translate metadata, not copy the primary flags directly into an audit entry.
 
-Attribute slots require a decoder that understands the added fields. Downgrade requires a preactivation backup and can lose subsequent writes. Key-derived conversion needs no record rewrite and supports previous-binary rollback with equivalent legacy schema and placement function. Wire fallback strips the new audit fields and sends connection-only residency references; it does not make the old local decoder compatible.
+Stored slots require a decoder that understands the added fields. Key-derived conversion needs no record rewrite and supports previous-binary rollback with equivalent legacy schema and placement function. Wire fallback strips the new audit fields and sends connection-only residency references; it does not make the old local decoder compatible.
 
 ## Primary-record null marker
 

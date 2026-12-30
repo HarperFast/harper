@@ -18,8 +18,6 @@ import {
 	residencyOwners,
 	registerResidencyRoot,
 	residencyIsLocal,
-	capturedResidencyIsLocal,
-	requireConnectedResidencyOwner,
 	validateResidencyMapWrite,
 	acquireResidencyMapFence,
 	assertResidencyWriteRoute,
@@ -1716,7 +1714,7 @@ interface TableResourceClass {
 	_setResidencyPolicy(policy: ResidencyPolicy): void;
 	_adoptCatalogExpiration(expiration?: number, eviction?: number, expiryScan?: boolean): void;
 	_armCleanupScan(): void;
-	getResidencySlot(id: Id, record?: object): number;
+	getResidencySlot(id: Id): number;
 	getRecordResidency(entry: Partial<Entry>): readonly string[] | undefined;
 	get expirationMS(): any;
 	get evictionMS(): any;
@@ -3801,14 +3799,12 @@ export function makeTable(options): TableResourceClass {
 			if (replicaEvictionArmed) armReplicaEviction();
 			armExpiryMaintenance();
 		}
-		static getResidencySlot(id: Id, record?: object): number {
-			return calculateResidencySlot(id, record);
+		static getResidencySlot(id: Id): number {
+			return calculateResidencySlot(id);
 		}
 		static getRecordResidency(entry: Partial<Entry>): readonly string[] | undefined {
-			if (residencyPolicy) {
-				const slot = residencyPolicy.byAttribute ? entry.residencySlot : calculateResidencySlot(entry.key);
-				return residencyOwners(databaseName, slot, residencyPolicy.slots);
-			}
+			if (residencyPolicy)
+				return residencyOwners(databaseName, calculateResidencySlot(entry.key), residencyPolicy.slots);
 			return entry.residencyId ? TableResource.getResidencyRecord(entry.residencyId) : undefined;
 		}
 		static get expirationMS() {
@@ -3936,7 +3932,6 @@ export function makeTable(options): TableResourceClass {
 					event.source = source;
 					const options = {
 						residencyId: Table.residency ? undefined : getResidencyId(event.residencyList),
-						residencySlot: event.residencySlot,
 						isNotification: true,
 						ensureLoaded: false,
 						nodeId: event.nodeId,
@@ -6380,23 +6375,8 @@ export function makeTable(options): TableResourceClass {
 					const existingRecord = priorStagedOp ? priorStagedOp.stagedEntry.value : existingEntry?.value;
 					const receivedIdentityRefs =
 						audit || isCopyApply ? undefined : (priorStagedOp?.stagedEntry ?? existingEntry)?.receivedIdentityRefs;
-					const residencySlot = residencyPolicy?.byAttribute
-						? retryResidencySlot(
-								write,
-								options?.residencySlot ?? priorStagedOp?.stagedEntry.residencySlot ?? existingEntry?.residencySlot,
-								transaction,
-								localShardingWrite
-							)
-						: undefined;
 					const owners =
-						residencyPolicy &&
-						captureResidencyOwners(
-							write,
-							residencyPolicy.byAttribute ? residencySlot : calculateResidencySlot(id),
-							options?.isReplay,
-							localShardingWrite,
-							transaction
-						);
+						residencyPolicy && captureResidencyOwners(write, options?.isReplay, localShardingWrite, transaction);
 					const precedesExisting = precedesExistingVersion(txnTime, existingEntry, writerNodeId);
 					// A base copy from a stub holder must not downgrade the same full record at a resident.
 					if (
@@ -6485,7 +6465,6 @@ export function makeTable(options): TableResourceClass {
 						{
 							user: (context as any)?.user,
 							residencyId: residencyPolicy ? undefined : options?.residencyId,
-							residencySlot,
 							nodeId: options?.nodeId,
 							viaNodeId: options?.viaNodeId,
 							transaction,
@@ -6519,7 +6498,6 @@ export function makeTable(options): TableResourceClass {
 						metadataFlags: INVALIDATED | (options?.localOnly ? LOCAL_ONLY : 0),
 						receivedIdentityRefs,
 						residencyId: residencyPolicy ? undefined : options?.residencyId,
-						residencySlot,
 					};
 					write.blobsAuditReferenced = !isCopyApply && Boolean(audit);
 					if (priorStagedOp) priorStagedOp.superseded = true;
@@ -6580,22 +6558,8 @@ export function makeTable(options): TableResourceClass {
 						write.skipped = true;
 						return;
 					}
-					const residencySlot = residencyPolicy?.byAttribute
-						? retryResidencySlot(
-								write,
-								options?.residencySlot ?? existingEntry?.residencySlot,
-								transaction,
-								localShardingWrite
-							)
-						: undefined;
 					const residency = residencyPolicy
-						? captureResidencyOwners(
-								write,
-								residencyPolicy.byAttribute ? residencySlot : calculateResidencySlot(id),
-								options?.isReplay,
-								localShardingWrite,
-								transaction
-							)
+						? captureResidencyOwners(write, options?.isReplay, localShardingWrite, transaction)
 						: TableResource.getRecordResidency({ key: id, ...options });
 					let metadata = 0;
 					let newRecord = null;
@@ -6619,7 +6583,6 @@ export function makeTable(options): TableResourceClass {
 						{
 							user: (context as any)?.user,
 							residencyId: residencyPolicy ? undefined : options.residencyId,
-							residencySlot,
 							nodeId: options.nodeId,
 							viaNodeId: options?.viaNodeId,
 							expiresAt: options.expiresAt,
@@ -7600,35 +7563,6 @@ export function makeTable(options): TableResourceClass {
 			);
 
 			checkValidId(id);
-			if (
-				residencyPolicy?.byAttribute &&
-				writtenHere &&
-				!fullUpdate &&
-				(recordUpdate !== undefined || this.#changes !== undefined) &&
-				this.#entry?.metadataFlags & INVALIDATED &&
-				!hasExpired(this.#entry)
-			) {
-				const tail = transaction.writesByKey?.get(primaryStore)?.get(writeKeyId(id));
-				const prior = tail && (tail.stagedEntry ? tail : priorStagedWrite(tail));
-				let replacement = transaction.stagesWriteOnSave ? undefined : tail;
-				while (replacement && 'fullUpdate' in replacement && !replacement.fullUpdate)
-					replacement = replacement.priorWrite;
-				if (!prior?.completeResidencyRecord && !replacement?.fullUpdate) {
-					if (
-						!sourceLoad ||
-						(context && 'replicateFrom' in context && context.replicateFrom === false) ||
-						(context && 'onlyIfCached' in context && context.onlyIfCached)
-					)
-						throw new ClientError('An attribute sharding patch requires the complete resident record', 503);
-					const updates = recordUpdate === undefined ? this.#changes : recordUpdate;
-					transaction.disregardReadTxn();
-					return when(this.ensureLoaded(), () => {
-						if (!this.#entry?.value || this.#entry.metadataFlags & INVALIDATED)
-							throw new ClientError('An attribute sharding patch requires the complete resident record', 503);
-						return this._writeUpdate(id, updates, fullUpdate, options);
-					});
-				}
-			}
 			if (fullUpdate && recordUpdate == null && options?.isNotification) {
 				// A source/replication-applied put must carry the record; these applies skip record
 				// validation, so this is the one path a nullish full update reaches (isNotification scopes
@@ -7834,7 +7768,6 @@ export function makeTable(options): TableResourceClass {
 						(write.appendedUnmarkedAuditEntry === true || !auditHistoryAbortMarked(auditStore, options?.nodeId));
 					write.skipped = false; // reset on each retry; cleanup happens after commit if still true
 					write.stagedEntry = undefined; // likewise: only set once this round actually stores a record
-					write.completeResidencyRecord = undefined;
 					write.superseded = false; // likewise: a later write to this key re-marks it this round
 					// The record a preceding write in this transaction left for this key is what this write
 					// applies to (see priorStagedWrite): a staged write is not visible to a read, so without
@@ -7847,8 +7780,7 @@ export function makeTable(options): TableResourceClass {
 					// past (identityBase).
 					const priorStagedOp = priorStagedWrite(write);
 					const priorStaged = priorStagedOp?.stagedEntry;
-					let existingRecord =
-						priorStagedOp?.completeResidencyRecord ?? (priorStaged ? priorStaged.value : existingEntry?.value);
+					const existingRecord = priorStaged ? priorStaged.value : existingEntry?.value;
 					// A batch re-logged after a refusal can commit under a new version (a fresh key) and onto a
 					// base the retry reloaded, neither of which validate stamped against.
 					if (
@@ -7881,31 +7813,6 @@ export function makeTable(options): TableResourceClass {
 								throw Object.assign(new ResidencyPlacementError(error.message, error.statusCode), { cause: error });
 							throw error;
 						}
-					}
-					if (
-						residencyPolicy?.byAttribute &&
-						writtenHere &&
-						!fullUpdate &&
-						!priorStagedOp?.completeResidencyRecord &&
-						(priorStaged ?? existingEntry)?.metadataFlags & INVALIDATED
-					) {
-						if (
-							priorStaged ||
-							!loadedEntry?.value ||
-							loadedEntry.metadataFlags & INVALIDATED ||
-							loadedEntry.version !== existingEntry.version ||
-							((loadedEntry as Entry & { originNode?: string }).originNode
-								? (loadedEntry as Entry & { originNode?: string }).originNode !==
-									((existingEntry.nodeId ?? 0) === (thisNodeId ??= getThisNodeId(auditStore))
-										? server.hostname
-										: getNodeNameForId(auditStore, existingEntry.nodeId ?? 0, true))
-								: loadedEntry.nodeId !== existingEntry.nodeId)
-						)
-							throw new ClientError(
-								'Load the current complete record before changing attribute sharding; retry the write',
-								409
-							);
-						existingRecord = loadedEntry.value;
 					}
 					const priorChange = priorStaged?.unchanged ? undefined : priorStaged;
 					if (retry) {
@@ -7951,9 +7858,8 @@ export function makeTable(options): TableResourceClass {
 					let precedesExisting = precedesExistingVersion(txnTime, existingEntry, writerNodeId);
 					if (priorChange && precedesExisting >= 0) precedesExisting = 1;
 					let auditRecordToStore: any; // what to store in the audit record. For a full update, this can be left undefined in which case it is the same as full record update and optimized to use a binary copy
-					let type = fullUpdate ? 'put' : 'patch';
+					const type = fullUpdate ? 'put' : 'patch';
 					let residencyId: number | undefined;
-					let residencySlot: number | undefined;
 					if (options?.residencyId != undefined) residencyId = options.residencyId;
 					// options/context expiresAt are the most specific overrides, except that a source-applied write
 					// skips the context's: the apply loop shares one context (its first event, or the transaction
@@ -8899,73 +8805,13 @@ export function makeTable(options): TableResourceClass {
 						!(
 							residencyPolicy &&
 							writtenHere &&
-							(priorStagedOp?.completeResidencyRecord ||
-								(existingRecord === loadedEntry?.value && !(loadedEntry?.metadataFlags & INVALIDATED)))
+							existingRecord === loadedEntry?.value &&
+							!(loadedEntry?.metadataFlags & INVALIDATED)
 						);
-					if (residencyPolicy?.byAttribute && !patchesStub) write.completeResidencyRecord = recordToStore;
 					if (residencyPolicy) {
-						if (!transaction?.isRetry) write.requiresOwnerConfirmation = false;
-						let slot =
-							residencyPolicy.byAttribute && patchesStub
-								? retryResidencySlot(
-										write,
-										options?.residencySlot ?? baseEntry.residencySlot,
-										transaction,
-										localShardingWrite
-									)
-								: calculateWriteResidencySlot(write, recordToStore, transaction, localShardingWrite);
-						if (isRetainedResidencyWrite(write, transaction, localShardingWrite)) {
-							if (write.residencyBaseSlot === write.residencyOwnerSlot && baseEntry?.residencySlot !== slot)
-								slot = retryResidencySlot(
-									write,
-									slot,
-									transaction,
-									localShardingWrite,
-									'the retry base now requires a slot move'
-								);
-						} else write.residencyBaseSlot = baseEntry?.residencySlot;
-						const owners = captureResidencyOwners(write, slot, options?.isReplay, localShardingWrite, transaction);
+						const owners = captureResidencyOwners(write, options?.isReplay, localShardingWrite, transaction);
 						residencyId = undefined;
-						if (residencyPolicy.byAttribute) residencySlot = slot;
 						omitLocalRecord = patchesStub || !owners.includes(server.hostname);
-						if (
-							residencyPolicy.byAttribute &&
-							baseEntry?.residencySlot !== undefined &&
-							baseEntry.residencySlot !== slot
-						) {
-							if (writtenHere && omitLocalRecord) {
-								if (options?.localOnly) {
-									if (
-										!isCopyApply &&
-										localShardingWrite &&
-										!transaction?.isRetry &&
-										!owners.includes(server.hostname)
-									) {
-										const error = new ResidencyPlacementError(
-											`Cannot move record ${String(keyArrayToString(id)).slice(0, 256)} in table ${databaseName}.${tableName}: a local-only write cannot deliver the moved record to its new owners`,
-											400
-										);
-										const refuse = () => {
-											throw error;
-										};
-										write.commit = write.checkResidency = refuse;
-										throw error;
-									}
-								} else if (!transaction?.isRetry) {
-									requireConnectedResidencyOwner(databaseName, owners);
-									const committer = committedBy ?? transaction;
-									write.requiresOwnerConfirmation = true;
-									committer.requiresOwnerConfirmation = true;
-									const checkOwners = write.checkResidency;
-									write.checkResidency = () => {
-										checkOwners();
-										requireConnectedResidencyOwner(databaseName, owners);
-									};
-								}
-							}
-							auditRecordToStore = recordToStore;
-							type = 'put';
-						}
 					} else if (patchesStub) {
 						omitLocalRecord = true;
 						residencyId ??= baseEntry.residencyId;
@@ -9026,7 +8872,7 @@ export function makeTable(options): TableResourceClass {
 						auditExpiresAt = expiresAt;
 						expiresAt = (priorStaged ?? existingEntry).expiresAt ?? -1;
 					}
-					if (!fullUpdate && type !== 'put') {
+					if (!fullUpdate) {
 						// we use our own data as the basis for the audit record, which will include information about the incremental updates, even if it was overwritten by CRDT resolution
 						auditRecordToStore = recordUpdate;
 					}
@@ -9149,7 +8995,6 @@ export function makeTable(options): TableResourceClass {
 								omitLocalRecord,
 								user: (context as any)?.user,
 								residencyId,
-								residencySlot,
 								replicaDeadline,
 								expiresAt,
 								auditExpiresAt,
@@ -9199,7 +9044,6 @@ export function makeTable(options): TableResourceClass {
 								if (stagedFlags) staged.metadataFlags = stagedFlags;
 								if (residencyId !== undefined && !keepWriterReplica) staged.residencyId = residencyId;
 								if (expiresAt >= 0) staged.expiresAt = expiresAt;
-								if (residencySlot !== undefined) staged.residencySlot = residencySlot;
 								if (!audit && receivedIdentityRefs) staged.receivedIdentityRefs = receivedIdentityRefs;
 								write.stagedEntry = staged;
 								// any record an earlier write in this transaction stored is now replaced, so mark those
@@ -9493,30 +9337,12 @@ export function makeTable(options): TableResourceClass {
 						return;
 					}
 					rowWriteCheck?.(existingRecord, null);
-					let residencySlot: number | undefined;
-					if (residencyPolicy) {
-						residencySlot = residencyPolicy.byAttribute
-							? retryResidencySlot(
-									write,
-									options?.residencySlot ?? priorStaged?.residencySlot ?? existingEntry?.residencySlot,
-									transaction,
-									localShardingWrite
-								)
-							: undefined;
-						if (residencyPolicy.byAttribute && residencySlot === undefined)
-							throw new ClientError(
-								'Attribute sharding slot is unknown; retry the delete after placement is available',
-								503
-							);
-						const slot = residencySlot ?? calculateResidencySlot(id);
-						captureResidencyOwners(write, slot, options?.isReplay, localShardingWrite, transaction);
-					}
+					if (residencyPolicy) captureResidencyOwners(write, options?.isReplay, localShardingWrite, transaction);
 					const stagedRemoval = {
 						value: undefined,
 						localTime: isCopyApply ? txnTime : txnLogKey,
 						nodeId: writerNodeId,
 						metadataFlags: options?.localOnly ? LOCAL_ONLY : 0,
-						residencySlot,
 					};
 					if (
 						existingRecord == null &&
@@ -9545,7 +9371,6 @@ export function makeTable(options): TableResourceClass {
 							isCopyApply ? false : audit,
 							{
 								user: (context as any)?.user,
-								residencySlot,
 								nodeId: options?.nodeId,
 								viaNodeId: options?.viaNodeId,
 								transaction,
@@ -12462,7 +12287,6 @@ export function makeTable(options): TableResourceClass {
 				commit: (txnTime, existingEntry, retry, transaction: any, committedBy?: DatabaseTransaction) => {
 					write.skipped = false;
 					write.stagedEntry = undefined;
-					write.completeResidencyRecord = undefined;
 					write.superseded = false;
 					const precedes =
 						existingEntry?.version !== undefined ? precedesExistingVersion(txnTime, existingEntry, writerNodeId) : 1;
@@ -12544,9 +12368,6 @@ export function makeTable(options): TableResourceClass {
 							// the message's residency routes it; the record keeps its own
 							residencyId: residencyPolicy ? undefined : options?.residencyId,
 							recordResidencyId: base?.residencyId ?? 0,
-							residencySlot: residencyPolicy?.byAttribute
-								? (base?.residencySlot ?? existingEntry?.residencySlot)
-								: undefined,
 							expiresAt: base?.expiresAt,
 							replicaDeadline: base?.replicaDeadline,
 							nodeId: options?.nodeId,
@@ -12583,16 +12404,12 @@ export function makeTable(options): TableResourceClass {
 							residencyId: base?.residencyId,
 							expiresAt: base?.expiresAt,
 							replicaDeadline: base?.replicaDeadline,
-							residencySlot: residencyPolicy?.byAttribute
-								? (base?.residencySlot ?? existingEntry?.residencySlot)
-								: undefined,
 							localTime: removal?.localTime,
 							nodeId: removal?.nodeId,
 							additionalAuditRefs: removal?.additionalAuditRefs,
 							unchanged: !priorStagedOp || priorStagedOp.stagedEntry.unchanged === true,
 							receivedIdentityRefs: audit ? undefined : base?.receivedIdentityRefs,
 						};
-						write.completeResidencyRecord = priorStagedOp?.completeResidencyRecord;
 						write.blobsAuditReferenced = true;
 						if (priorStagedOp) priorStagedOp.superseded = true;
 						if (write.trackRecordVersion) write.recordVersionApplied = true;
@@ -14872,7 +14689,7 @@ export function makeTable(options): TableResourceClass {
 	}
 	function loadLocalRecord(id, context, options, sync, withEntry) {
 		if (
-			(residencyPolicy ? !residencyPolicy.byAttribute && !hasSecondaryIndices() : TableResource.getResidencyById) &&
+			(residencyPolicy ? !hasSecondaryIndices() : TableResource.getResidencyById) &&
 			options.ensureLoaded &&
 			context?.replicateFrom !== false
 		) {
@@ -14989,13 +14806,10 @@ export function makeTable(options): TableResourceClass {
 		if (options.transaction?.isDone) return withEntry(null, id);
 		if (residencyPolicy && (!entry?.value || entry.metadataFlags & INVALIDATED)) {
 			const reason = databaseBaselineHoldReason(tableRootStore, context?.transaction);
-			if (reason) {
-				const slot = residencyPolicy.byAttribute ? entry?.residencySlot : calculateResidencySlot(id);
-				if (slot === undefined || residencyIsLocal(databaseName, slot, residencyPolicy.slots)) {
-					if (slot !== undefined && options.ensureLoaded && sourceLoad && context?.replicateFrom !== false)
-						return loadResidentRecord({ ...entry, key: id, residencySlot: slot }, id, options, withEntry);
-					throw new DatabaseShardingHeldError(databaseName, reason);
-				}
+			if (reason && residencyIsLocal(databaseName, calculateResidencySlot(id), residencyPolicy.slots)) {
+				if (options.ensureLoaded && sourceLoad && context?.replicateFrom !== false)
+					return loadResidentRecord({ ...entry, key: id }, id, options, withEntry);
+				throw new DatabaseShardingHeldError(databaseName, reason);
 			}
 		}
 		// skip recording reads for most system tables except hdb_analytics
@@ -15009,13 +14823,7 @@ export function makeTable(options): TableResourceClass {
 		// but we only do this when users have opted into loadAsInstance/freezeRecords to avoid back-compat
 		// issues
 		freezeRecord(entry?.value);
-		if (
-			!entry?.value &&
-			residencyPolicy &&
-			!residencyPolicy.byAttribute &&
-			options.ensureLoaded &&
-			context?.replicateFrom !== false
-		) {
+		if (!entry?.value && residencyPolicy && options.ensureLoaded && context?.replicateFrom !== false) {
 			const owners = residencyOwners(databaseName, calculateResidencySlot(id), residencyPolicy.slots);
 			if (!owners.includes(server.hostname) && sourceLoad)
 				return loadResidentRecord({ key: id, residency: owners }, id, options, withEntry);
@@ -16822,11 +16630,7 @@ export function makeTable(options): TableResourceClass {
 	function needsOwnerBody(id: Id, entry: Partial<Entry> | undefined): boolean {
 		if (!(entry?.metadataFlags & INVALIDATED)) return false;
 		try {
-			if (residencyPolicy) {
-				const slot = residencyPolicy.byAttribute ? entry.residencySlot : calculateResidencySlot(id);
-				if (!Number.isInteger(slot) || slot < 0 || slot >= residencyPolicy.slots) return true;
-				return residencyIsLocal(databaseName, slot, residencyPolicy.slots);
-			}
+			if (residencyPolicy) return residencyIsLocal(databaseName, calculateResidencySlot(id), residencyPolicy.slots);
 			return !entry.residencyId || TableResource.getRecordResidency({ key: id, ...entry })?.includes(server.hostname);
 		} catch {
 			return true;
@@ -17142,9 +16946,7 @@ export function makeTable(options): TableResourceClass {
 						if (primaryKey && updatedRecord[primaryKey] !== id) updatedRecord[primaryKey] = id;
 					}
 					if (residencyPolicy && updatedRecord)
-						assertLocalShardWrite(
-							residencyOwners(databaseName, calculateResidencySlot(id, updatedRecord), residencyPolicy.slots)
-						);
+						assertLocalShardWrite(residencyOwners(databaseName, calculateResidencySlot(id), residencyPolicy.slots));
 					// a reload can rebind createdTimeProperty before the commit below runs
 					createdTimeToAssign =
 						createdTimeProperty && updatedRecord?.[createdTimeProperty.name] == null ? createdTimeProperty : undefined;
@@ -17296,7 +17098,6 @@ export function makeTable(options): TableResourceClass {
 						let auditRecord: any;
 						let omitLocalRecord = false;
 						let residencyId: number;
-						let slot: number;
 						if (updatedRecord) {
 							// a first fill replacing a record that landed during the source call keeps its created time,
 							// as a put would; copied, since the caller already holds updatedRecord
@@ -17311,9 +17112,8 @@ export function makeTable(options): TableResourceClass {
 							if (existingEntry && !residencyPolicy) {
 								context.previousResidency = TableResource.getResidencyRecord(existingEntry.residencyId);
 							}
-							slot = residencyPolicy && calculateWriteResidencySlot(sourceWrite, recordToStore, transaction, true);
 							const residency = residencyPolicy
-								? captureResidencyOwners(sourceWrite, slot, false, true, transaction)
+								? captureResidencyOwners(sourceWrite, false, true, transaction)
 								: residencyFromFunction(TableResource.getResidency(recordToStore, context));
 							if (residency) {
 								if (!residency.includes(server.hostname)) {
@@ -17355,7 +17155,6 @@ export function makeTable(options): TableResourceClass {
 									user: (sourceContext as any)?.user,
 									expiresAt: sourceContext.expiresAt,
 									residencyId,
-									residencySlot: residencyPolicy?.byAttribute ? slot : undefined,
 									transaction,
 									write: sourceWrite,
 									tableToTrack: tableName,
@@ -18085,63 +17884,16 @@ export function makeTable(options): TableResourceClass {
 			if (reason) throw new DatabaseShardingHeldError(databaseName, reason);
 		}
 	}
-	function isRetainedResidencyWrite(write: any, txn: any, localWrite: boolean): boolean {
-		return localWrite && txn?.isRetry && write.residencyTransaction === txn && Boolean(write.residencyOwners);
-	}
-	function retryResidencySlot(write: any, slot: number, txn: any, localWrite: boolean, reason?: string): number {
-		if (!isRetainedResidencyWrite(write, txn, localWrite) || (!reason && slot === write.residencyOwnerSlot))
-			return slot;
-		if (typeof txn.usesAbortMarkers === 'function' && txn.usesAbortMarkers() === true) {
-			const error = new ResidencyPlacementError(
-				`Slot changed during native retry for table ${databaseName}.${tableName} record ${String(keyArrayToString(write.key)).slice(0, 256)}; retry the write`,
-				409
-			);
-			(error as any).retryable = true;
-			throw error;
-		}
-		// Without abort markers the logged placement cannot be retracted.
-		if (write.warnedResidencyRetry !== txn) {
-			write.warnedResidencyRetry = txn;
-			logger.warn?.(
-				`Logged retry without abort markers for table ${databaseName}.${tableName} record ${String(keyArrayToString(write.key)).slice(0, 256)} keeps admitted slot ${write.residencyOwnerSlot}: ${reason ?? `merged slot ${slot}`}`
-			);
-		}
-		return write.residencyOwnerSlot;
-	}
-	function calculateWriteResidencySlot(write: any, record: any, txn: any, localWrite: boolean): number {
-		if (!isRetainedResidencyWrite(write, txn, localWrite)) return calculateResidencySlot(write.key, record);
-		let slot: number;
-		try {
-			slot = calculateResidencySlot(write.key, record);
-		} catch (error) {
-			return retryResidencySlot(
-				write,
-				undefined,
-				txn,
-				localWrite,
-				`invalid merged slot: ${String(error.message).slice(0, 256)}`
-			);
-		}
-		return retryResidencySlot(write, slot, txn, localWrite);
-	}
-	function captureResidencyOwners(
-		write: any,
-		slot: number,
-		replay = false,
-		localWrite = false,
-		txn?: any
-	): readonly string[] {
+	function captureResidencyOwners(write: any, replay = false, localWrite = false, txn?: any): readonly string[] {
+		const slot = calculateResidencySlot(write.key);
 		// Crash replay restores local rows before peer discovery.
 		if (replay) return residencyIsLocal(databaseName, slot, residencyPolicy.slots) ? [server.hostname] : [];
-		if (txn?.isRetry && write.residencyTransaction === txn && write.residencyOwners) {
-			if (write.residencyOwnerSlot === slot) return write.residencyOwners;
-			return capturedResidencyIsLocal(write.residencyOwners, slot) ? [server.hostname] : [];
-		}
+		// The log may already hold this write under the owners it was admitted with.
+		if (txn?.isRetry && write.residencyTransaction === txn && write.residencyOwners) return write.residencyOwners;
 		write.residencyTransaction = txn;
 		const owners = residencyOwners(databaseName, slot, residencyPolicy.slots);
 		if (localWrite) assertLocalShardWrite(owners);
 		write.residencyOwners = owners;
-		write.residencyOwnerSlot = slot;
 		write.checkResidency = () => {
 			const current = residencyOwners(databaseName, slot, residencyPolicy.slots);
 			if (localWrite) assertLocalShardWrite(current);
@@ -18369,8 +18121,6 @@ export function makeTable(options): TableResourceClass {
 			)
 				return Promise.resolve(false);
 			if (residencyPolicy && TableResource.getRecordResidency(current).includes(server.hostname))
-				return Promise.resolve(false);
-			if (residencyPolicy?.byAttribute && calculateResidencySlot(id, body) !== current.residencySlot)
 				return Promise.resolve(false);
 			const rowExpiresAt = rowExpiresAtFor(body, residentExpiresAt);
 			const deadline = replicaDeadlineFor(rowExpiresAt);

@@ -14,21 +14,13 @@ const env = require('#src/utility/environment/environmentManager');
 const isLMDB = process.env.HARPER_STORAGE_ENGINE === 'lmdb';
 
 (process.env.HARPER_STORAGE_ENGINE === 'lmdb' ? describe.skip : describe)('Declarative writer replicas', function () {
-	let priorExperimental, priorMarkers, testContext;
-	const markerBinding = require('../rocksdbBindings.mts').rocksdbBindings().Transaction;
+	let priorExperimental;
 	before(() => {
+		// for key-only slotFrom, which places a row by its name here
 		priorExperimental = env.get('replication_experimentalAttributeSlots');
-		priorMarkers = env.get('storage_rocks_transactionLogAbortMarkers');
 		env.setProperty('replication_experimentalAttributeSlots', true);
-		env.setProperty('storage_rocks_transactionLogAbortMarkers', true);
 	});
-	beforeEach(function () {
-		testContext = this;
-	});
-	after(() => {
-		env.setProperty('replication_experimentalAttributeSlots', priorExperimental);
-		env.setProperty('storage_rocks_transactionLogAbortMarkers', priorMarkers);
-	});
+	after(() => env.setProperty('replication_experimentalAttributeSlots', priorExperimental));
 	this.timeout(10000);
 	let priorShards, priorList, priorShard;
 	let sequence = 0;
@@ -57,10 +49,9 @@ const isLMDB = process.env.HARPER_STORAGE_ENGINE === 'lmdb';
 		env.setProperty('replication_shard', priorShard);
 	});
 	async function declare(expiration = 3600) {
-		if (typeof markerBinding.prototype.usesAbortMarkers !== 'function') testContext.skip();
 		const name = `WriterReplica${++sequence}`;
 		await loadGQLSchema(`type ${name} @table(database: "writer_replicas", replicaExpiration: ${expiration})
-			@sharded(slots: 2, by: "region", slotFrom: "region") {
+			@sharded(slots: 2, slotFrom: "id.startsWith('owned') ? 0 : 1") {
 			id: ID @primaryKey region: Int @indexed body: Any
 		}`);
 		return databases.writer_replicas[name];
@@ -69,7 +60,7 @@ const isLMDB = process.env.HARPER_STORAGE_ENGINE === 'lmdb';
 		const context = { timestamp: version };
 		await transaction(context, async () => {
 			const row = await Rows.getResource(id, context, { ensureLoaded: false });
-			row._writeInvalidate(id, { id, region: 1 }, { version, residencySlot: 1 });
+			row._writeInvalidate(id, { id, region: 1 }, { version });
 		});
 	}
 	for (const logOffset of [0, 1])
@@ -77,45 +68,45 @@ const isLMDB = process.env.HARPER_STORAGE_ENGINE === 'lmdb';
 			if (isLMDB) return this.skip();
 			const { getIdOfRemoteNode } = require('#src/resources/nodeIdMapping');
 			const Rows = await declare();
-			await Rows.put('copy-target', { id: 'copy-target', region: 0, body: 'old' });
+			await Rows.put('owned-copy-target', { id: 'owned-copy-target', region: 0, body: 'old' });
 			const nodeId = getIdOfRemoteNode('writer-origin', Rows.auditStore);
 			const version = Date.now() + 100;
 			const context = { source: {}, sourceApply: true, timestamp: version + logOffset };
 			await transaction(context, async () => {
-				const row = await Rows.getResource('copy-target', context, { ensureLoaded: false });
+				const row = await Rows.getResource('owned-copy-target', context, { ensureLoaded: false });
 				row._writeInvalidate(
-					'copy-target',
-					{ id: 'copy-target', region: 0 },
-					{ nodeId, version, residencySlot: 0, isCopyApply: true }
+					'owned-copy-target',
+					{ id: 'owned-copy-target', region: 0 },
+					{ nodeId, version, isCopyApply: true }
 				);
 			});
-			const before = Rows.primaryStore.getEntry('copy-target');
+			const before = Rows.primaryStore.getEntry('owned-copy-target');
 			assert.ok(before.metadataFlags & INVALIDATED);
 			assert.equal(before.version, version);
 			assert.equal(before.nodeId, nodeId);
 			const originEntries = () =>
 				Array.from(Rows.auditStore.getRange({ start: 1, log: nodeId })).filter(
-					(entry) => entry.tableId === Rows.tableId && entry.recordId === 'copy-target'
+					(entry) => entry.tableId === Rows.tableId && entry.recordId === 'owned-copy-target'
 				);
 			assert.equal(originEntries().length, 0, 'a snapshot projection cannot occupy an origin-log identity');
 			const apply = async () => {
 				const context = { source: {}, sourceApply: true, timestamp: version + logOffset };
 				await transaction(context, async () => {
-					const row = await Rows.getResource('copy-target', context, { ensureLoaded: false });
-					row._writeUpdate('copy-target', { id: 'copy-target', region: 0, body: 'canonical body' }, true, {
+					const row = await Rows.getResource('owned-copy-target', context, { ensureLoaded: false });
+					row._writeUpdate('owned-copy-target', { id: 'owned-copy-target', region: 0, body: 'canonical body' }, true, {
 						nodeId,
 						version,
 					});
 				});
 			};
 			await apply();
-			const complete = Rows.primaryStore.getEntry('copy-target');
+			const complete = Rows.primaryStore.getEntry('owned-copy-target');
 			assert.equal(complete.value.body, 'canonical body');
 			assert.ok(!(complete.metadataFlags & (INVALIDATED | REPLICA)));
 			assert.equal(complete.version, version);
 			assert.equal(complete.nodeId, nodeId);
 			await apply();
-			assert.equal((await Rows.get('copy-target')).body, 'canonical body');
+			assert.equal((await Rows.get('owned-copy-target')).body, 'canonical body');
 			assert.equal(originEntries().length, 1, 'only one canonical origin transaction exists');
 		});
 	for (const slot of [0, 1])
@@ -123,19 +114,20 @@ const isLMDB = process.env.HARPER_STORAGE_ENGINE === 'lmdb';
 			if (isLMDB) return this.skip();
 			const { getIdOfRemoteNode } = require('#src/resources/nodeIdMapping');
 			const Rows = await declare();
+			const id = slot === 0 ? 'owned-snapshot' : 'snapshot';
 			const nodeId = getIdOfRemoteNode('snapshot-source', Rows.auditStore);
 			const version = Date.now() + 100;
 			const apply = async (copy, invalidated) => {
 				const context = { source: {}, sourceApply: true, timestamp: version };
 				await transaction(context, async () => {
-					const row = await Rows.getResource('snapshot', context, { ensureLoaded: false });
-					const options = { nodeId, version, residencySlot: slot, isCopyApply: copy };
-					if (invalidated) row._writeInvalidate('snapshot', { id: 'snapshot', region: slot }, options);
-					else row._writeUpdate('snapshot', { id: 'snapshot', region: slot, body: 'complete' }, true, options);
+					const row = await Rows.getResource(id, context, { ensureLoaded: false });
+					const options = { nodeId, version, isCopyApply: copy };
+					if (invalidated) row._writeInvalidate(id, { id, region: slot }, options);
+					else row._writeUpdate(id, { id, region: slot, body: 'complete' }, true, options);
 				});
 			};
 			await apply(true, true);
-			assert.ok(Rows.primaryStore.getEntry('snapshot').metadataFlags & INVALIDATED);
+			assert.ok(Rows.primaryStore.getEntry(id).metadataFlags & INVALIDATED);
 			const originalGet = Rows.auditStore.getSync;
 			const originalRange = Rows.auditStore.getRange;
 			let logReads = 0;
@@ -155,12 +147,11 @@ const isLMDB = process.env.HARPER_STORAGE_ENGINE === 'lmdb';
 				Rows.auditStore.getSync = originalGet;
 				Rows.auditStore.getRange = originalRange;
 			}
-			const entry = Rows.primaryStore.getEntry('snapshot');
+			const entry = Rows.primaryStore.getEntry(id);
 			assert.equal(Boolean(entry.metadataFlags & INVALIDATED), slot === 1);
 			assert.equal(entry.value.body, slot === 0 ? 'complete' : undefined);
 			assert.equal(
-				Array.from(Rows.auditStore.getRange({ start: 1, log: nodeId })).filter((entry) => entry.recordId === 'snapshot')
-					.length,
+				Array.from(Rows.auditStore.getRange({ start: 1, log: nodeId })).filter((entry) => entry.recordId === id).length,
 				0
 			);
 		});
@@ -226,10 +217,9 @@ const isLMDB = process.env.HARPER_STORAGE_ENGINE === 'lmdb';
 		assert.equal(entry.value.body, undefined);
 		assert.equal(Rows.primaryStore.getEntry('row')?.replicaDeadline, undefined);
 	});
-	it('keeps staged patches complete and still requires a real new-owner confirmation', async function () {
+	it('does not count its own replica as an owner confirmation', async function () {
 		if (isLMDB) return this.skip();
 		const Rows = await declare();
-		await Rows.put('row', { id: 'row', region: 0, body: 'first' });
 		setResidencyPlacementGuard(() => {});
 		let release;
 		let confirmation;
@@ -240,16 +230,15 @@ const isLMDB = process.env.HARPER_STORAGE_ENGINE === 'lmdb';
 			});
 		});
 		let completed = false;
-		const writing = transaction({}, async () => {
-			await Rows.patch('row', { region: 1 });
-			await Rows.patch('row', { body: 'second' });
+		const writing = transaction({ replicatedConfirmation: 1 }, async () => {
+			await Rows.put('row', { id: 'row', region: 1, body: 'second' });
 		}).then(() => {
 			completed = true;
 		});
 		try {
 			await waitFor(() => release, { timeout: 2000 });
 			assert.equal(completed, false);
-			assert.deepEqual(confirmation, { count: 1, owners: [['writer-replica-owner']], automatic: true });
+			assert.deepEqual(confirmation, { count: 1, owners: [['writer-replica-owner']], automatic: false });
 			assert.ok(Rows.primaryStore.getEntry('row').metadataFlags & REPLICA);
 			assert.equal((await Rows.get('row')).body, 'second');
 		} finally {
@@ -376,6 +365,7 @@ const isLMDB = process.env.HARPER_STORAGE_ENGINE === 'lmdb';
 						cleanup: await createBlob(randomBytes(32768)),
 					},
 					version: stub.version,
+					fullWriteHead: stub.version,
 					originNode: server.hostname,
 				}),
 				true
@@ -421,78 +411,67 @@ const isLMDB = process.env.HARPER_STORAGE_ENGINE === 'lmdb';
 			env.setProperty('storage_blobRetention', priorRetention);
 		}
 	});
-	for (const operation of ['refresh', 'demote']) {
-		it(`retains later canonical blobs across raw ${operation} completion`, async function () {
-			if (isLMDB) return this.skip();
-			const { createBlob, getFilePathForBlob, deleteBlobAndWait } = require('#src/resources/blob');
-			const { randomBytes } = require('node:crypto');
-			const { existsSync } = require('node:fs');
-			const { Transaction } = require('../rocksdbBindings.mts').rocksdbBindings();
-			const originalCommit = Transaction.prototype.commit;
-			const priorRetention = env.get('storage_blobRetention');
-			env.setProperty('storage_blobRetention', 0);
-			try {
-				const Rows = await declare();
-				const bytes = randomBytes(32768);
-				await Rows.put('blob', { id: 'blob', region: 1, body: await createBlob(bytes) });
-				const original = Rows.primaryStore.getEntry('blob');
-				await Rows.evict('blob', original.value, original.version);
-				const stub = Rows.primaryStore.getEntry('blob');
-				assert.equal(
-					await Rows._storeReplica(stub, {
-						key: 'blob',
-						value: { id: 'blob', region: 1, body: await createBlob(Buffer.from(bytes)) },
-						version: stub.version,
-						originNode: server.hostname,
-					}),
-					true
-				);
-				const replica = Rows.primaryStore.getEntry('blob');
-				const fetched = replica.value.body;
-				const path = getFilePathForBlob(fetched);
-				let crossedCommit = false;
-				Transaction.prototype.commit = function (...args) {
-					if (this.store?.db !== Rows.primaryStore.store.db) return originalCommit.apply(this, args);
-					Transaction.prototype.commit = originalCommit;
-					return originalCommit.apply(this, args).then(async (result) => {
-						crossedCommit = true;
-						await Rows.put('blob', { id: 'blob', region: 1, body: fetched }, { timestamp: stub.version + 101 });
-						await Rows.put(
-							'blob',
-							{ id: 'blob', region: 1, body: await createBlob(randomBytes(32768)) },
-							{ timestamp: stub.version + 102 }
-						);
-						return result;
-					});
-				};
-				if (operation === 'demote') await Rows.evict('blob', replica.value, replica.version);
-				else
-					assert.equal(
-						await Rows._storeReplica(replica, {
-							key: 'blob',
-							value: { id: 'blob', region: 1, body: await createBlob(randomBytes(32768)) },
-							version: stub.version + 1,
-							originNode: server.hostname,
-						}),
-						true
-					);
-				assert.ok(crossedCommit);
-				const referenced = Array.from(Rows.auditStore.getRange({ start: 1 })).find(
-					(entry) => entry.tableId === Rows.tableId && entry.type === 'put' && entry.version === stub.version + 101
-				);
-				assert.ok(referenced, 'the later canonical body is durable');
-				await Rows.closeMaintenance();
-				Rows.resumeMaintenance();
-				await Rows.put('barrier', { id: 'barrier', region: 1, body: await createBlob(randomBytes(32768)) });
-				await deleteBlobAndWait(Rows.primaryStore.getEntry('barrier').value.body);
-				assert.ok(existsSync(path), 'a later canonical audit entry retains the fetched file');
-				assert.deepEqual(Buffer.from(await referenced.getValue(Rows.primaryStore).body.arrayBuffer()), bytes);
-			} finally {
+	it('retains later canonical blobs across raw demote completion', async function () {
+		if (isLMDB) return this.skip();
+		const { createBlob, getFilePathForBlob, deleteBlobAndWait } = require('#src/resources/blob');
+		const { randomBytes } = require('node:crypto');
+		const { existsSync } = require('node:fs');
+		const { Transaction } = require('../rocksdbBindings.mts').rocksdbBindings();
+		const originalCommit = Transaction.prototype.commit;
+		const priorRetention = env.get('storage_blobRetention');
+		env.setProperty('storage_blobRetention', 0);
+		try {
+			const Rows = await declare();
+			const bytes = randomBytes(32768);
+			await Rows.put('blob', { id: 'blob', region: 1, body: await createBlob(bytes) });
+			const original = Rows.primaryStore.getEntry('blob');
+			await Rows.evict('blob', original.value, original.version);
+			const stub = Rows.primaryStore.getEntry('blob');
+			assert.equal(
+				await Rows._storeReplica(stub, {
+					key: 'blob',
+					value: { id: 'blob', region: 1, body: await createBlob(Buffer.from(bytes)) },
+					version: stub.version,
+					fullWriteHead: stub.version,
+					originNode: server.hostname,
+				}),
+				true
+			);
+			const replica = Rows.primaryStore.getEntry('blob');
+			const fetched = replica.value.body;
+			const path = getFilePathForBlob(fetched);
+			let crossedCommit = false;
+			Transaction.prototype.commit = function (...args) {
+				if (this.store?.db !== Rows.primaryStore.store.db) return originalCommit.apply(this, args);
 				Transaction.prototype.commit = originalCommit;
-				env.setProperty('storage_blobRetention', priorRetention);
-			}
-		});
-	}
+				return originalCommit.apply(this, args).then(async (result) => {
+					crossedCommit = true;
+					await Rows.put('blob', { id: 'blob', region: 1, body: fetched }, { timestamp: stub.version + 101 });
+					await Rows.put(
+						'blob',
+						{ id: 'blob', region: 1, body: await createBlob(randomBytes(32768)) },
+						{ timestamp: stub.version + 102 }
+					);
+					return result;
+				});
+			};
+			await Rows.evict('blob', replica.value, replica.version);
+			assert.ok(crossedCommit);
+			const referenced = Array.from(Rows.auditStore.getRange({ start: 1 })).find(
+				(entry) => entry.tableId === Rows.tableId && entry.type === 'put' && entry.version === stub.version + 101
+			);
+			assert.ok(referenced, 'the later canonical body is durable');
+			await Rows.closeMaintenance();
+			Rows.resumeMaintenance();
+			await Rows.put('barrier', { id: 'barrier', region: 1, body: await createBlob(randomBytes(32768)) });
+			await deleteBlobAndWait(Rows.primaryStore.getEntry('barrier').value.body);
+			assert.ok(existsSync(path), 'a later canonical audit entry retains the fetched file');
+			assert.deepEqual(Buffer.from(await referenced.getValue(Rows.primaryStore).body.arrayBuffer()), bytes);
+		} finally {
+			Transaction.prototype.commit = originalCommit;
+			env.setProperty('storage_blobRetention', priorRetention);
+		}
+	});
 	for (const fault of ['earlier callback throws', 'native attempt retries'])
 		it(`reclaims fetched files after commit when ${fault}`, async function () {
 			if (isLMDB) return this.skip();
@@ -523,6 +502,7 @@ const isLMDB = process.env.HARPER_STORAGE_ENGINE === 'lmdb';
 						key: 'blob',
 						value: { id: 'blob', region: 1, body: fetched },
 						version: stub.version,
+						fullWriteHead: stub.version,
 						originNode: server.hostname,
 					}),
 					true
@@ -575,91 +555,88 @@ const isLMDB = process.env.HARPER_STORAGE_ENGINE === 'lmdb';
 				env.setProperty('storage_blobRetention', priorRetention);
 			}
 		});
-	for (const references of [false, true])
-		it(`bounds fetched-replica cleanup and automatically reclaims files (references=${references})`, async function () {
-			if (isLMDB) return this.skip();
-			const { createBlob, getFilePathForBlob } = require('#src/resources/blob');
-			const { randomBytes } = require('node:crypto');
-			const { existsSync } = require('node:fs');
-			const priorRetention = env.get('storage_blobRetention');
-			env.setProperty('storage_blobRetention', 0);
-			try {
-				for (const replacement of [false, true]) {
-					const Rows = await declare();
-					const bytes = randomBytes(32768);
-					const canonical = await createBlob(bytes);
-					await Rows.put('blob', { id: 'blob', region: 1, body: canonical });
-					const base = Date.now() + 60_000;
-					for (let i = 0; i < 100; i++)
-						await Rows.patch('blob', { marker: i }, references ? { timestamp: base + i } : undefined);
-					const written = Rows.primaryStore.getEntry('blob');
-					if (references)
-						assert.ok(written.additionalAuditRefs?.length, 'native patches carry distinct audit log keys');
-					const original = Rows.auditStore.getSync;
-					let sawPut = false;
+	it('bounds fetched-replica cleanup and automatically reclaims files', async function () {
+		if (isLMDB) return this.skip();
+		const { createBlob, getFilePathForBlob } = require('#src/resources/blob');
+		const { randomBytes } = require('node:crypto');
+		const { existsSync } = require('node:fs');
+		const priorRetention = env.get('storage_blobRetention');
+		env.setProperty('storage_blobRetention', 0);
+		try {
+			for (const replacement of [false, true]) {
+				const Rows = await declare();
+				const bytes = randomBytes(32768);
+				const canonical = await createBlob(bytes);
+				await Rows.put('blob', { id: 'blob', region: 1, body: canonical });
+				for (let i = 0; i < 100; i++) await Rows.patch('blob', { marker: i });
+				const written = Rows.primaryStore.getEntry('blob');
+				const original = Rows.auditStore.getSync;
+				let sawPut = false;
+				Rows.auditStore.getSync = function (...args) {
+					const record = original.apply(this, args);
+					if (record?.type === 'put' && record.recordId === 'blob') sawPut = true;
+					return record;
+				};
+				try {
+					await Rows.evict('blob', written.value, written.version);
+					await waitFor(() => sawPut, { timeout: 3000 });
+				} finally {
+					Rows.auditStore.getSync = original;
+				}
+				// a replacing projection leaves an audit ref, and a stub with one takes no replica
+				for (let cycle = 0; cycle < (replacement ? 1 : 3); cycle++) {
+					const stub = Rows.primaryStore.getEntry('blob');
+					const fetched = await createBlob(Buffer.from(bytes));
+					assert.equal(
+						await Rows._storeReplica(stub, {
+							key: 'blob',
+							value: { id: 'blob', region: 1, body: fetched },
+							version: stub.version,
+							fullWriteHead: stub.version,
+							originNode: server.hostname,
+						}),
+						true
+					);
+					let reads = 0,
+						maximum = 0,
+						turns = 0,
+						timer;
+					const reset = () => {
+						reads = 0;
+						turns++;
+						timer = setImmediate(reset);
+					};
+					timer = setImmediate(reset);
 					Rows.auditStore.getSync = function (...args) {
-						const record = original.apply(this, args);
-						if (record?.type === 'put' && record.recordId === 'blob') sawPut = true;
-						return record;
+						maximum = Math.max(maximum, ++reads);
+						return original.apply(this, args);
 					};
 					try {
-						await Rows.evict('blob', written.value, written.version);
-						await waitFor(() => sawPut, { timeout: 3000 });
+						if (replacement) await invalidate(Rows, 'blob', stub.version + 100);
+						else await Rows.evict('blob', stub.value, stub.version);
+						await waitFor(() => !existsSync(getFilePathForBlob(fetched)), { timeout: 3000 }).catch((error) => {
+							throw new Error(
+								`replacement=${replacement}, cycle=${cycle}, reads=${maximum}, flags=${Rows.primaryStore.getEntry('blob').metadataFlags}`,
+								{ cause: error }
+							);
+						});
+						assert.ok(maximum <= 40, `cleanup performed ${maximum} native reads in one event-loop turn`);
+						assert.ok(turns > 0, 'long-chain cleanup yields and automatically reclaims without orphan scanning');
 					} finally {
+						clearImmediate(timer);
 						Rows.auditStore.getSync = original;
 					}
-					for (let cycle = 0; cycle < 3; cycle++) {
-						const stub = Rows.primaryStore.getEntry('blob');
-						const fetched = await createBlob(Buffer.from(bytes));
-						assert.equal(
-							await Rows._storeReplica(stub, {
-								key: 'blob',
-								value: { id: 'blob', region: 1, body: fetched },
-								version: stub.version,
-								originNode: server.hostname,
-							}),
-							true
-						);
-						let reads = 0,
-							maximum = 0,
-							turns = 0,
-							timer;
-						const reset = () => {
-							reads = 0;
-							turns++;
-							timer = setImmediate(reset);
-						};
-						timer = setImmediate(reset);
-						Rows.auditStore.getSync = function (...args) {
-							maximum = Math.max(maximum, ++reads);
-							return original.apply(this, args);
-						};
-						try {
-							if (replacement) await invalidate(Rows, 'blob', stub.version + 100);
-							else await Rows.evict('blob', stub.value, stub.version);
-							await waitFor(() => !existsSync(getFilePathForBlob(fetched)), { timeout: 3000 }).catch((error) => {
-								throw new Error(
-									`references=${references}, replacement=${replacement}, cycle=${cycle}, reads=${maximum}, flags=${Rows.primaryStore.getEntry('blob').metadataFlags}`,
-									{ cause: error }
-								);
-							});
-							assert.ok(maximum <= 40, `cleanup performed ${maximum} native reads in one event-loop turn`);
-							assert.ok(turns > 0, 'long-chain cleanup yields and automatically reclaims without orphan scanning');
-						} finally {
-							clearImmediate(timer);
-							Rows.auditStore.getSync = original;
-						}
-						assert.ok(existsSync(getFilePathForBlob(canonical)), 'canonical delivery still needs its original file');
-					}
-					const full = Array.from(Rows.auditStore.getRange({ start: 1 })).find(
-						(entry) => entry.tableId === Rows.tableId && entry.type === 'put'
-					);
-					assert.deepEqual(Buffer.from(await full.getValue(Rows.primaryStore).body.arrayBuffer()), bytes);
+					assert.ok(existsSync(getFilePathForBlob(canonical)), 'canonical delivery still needs its original file');
 				}
-			} finally {
-				env.setProperty('storage_blobRetention', priorRetention);
+				const full = Array.from(Rows.auditStore.getRange({ start: 1 })).find(
+					(entry) => entry.tableId === Rows.tableId && entry.type === 'put'
+				);
+				assert.deepEqual(Buffer.from(await full.getValue(Rows.primaryStore).body.arrayBuffer()), bytes);
 			}
-		});
+		} finally {
+			env.setProperty('storage_blobRetention', priorRetention);
+		}
+	});
 	it('keeps earlier audit blobs after patches and replica eviction or replacement', async function () {
 		if (isLMDB) return this.skip();
 		const { createBlob, getFilePathForBlob, cleanupOrphans } = require('#src/resources/blob');
@@ -722,6 +699,7 @@ const isLMDB = process.env.HARPER_STORAGE_ENGINE === 'lmdb';
 						key: 'blob',
 						value: { id: 'blob', region: 1, body: fetched },
 						version: written.version,
+						fullWriteHead: written.version,
 						originNode: server.hostname,
 					}),
 					true

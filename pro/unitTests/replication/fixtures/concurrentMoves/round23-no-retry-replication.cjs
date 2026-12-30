@@ -8,14 +8,11 @@ const [mode, root, output, sourceFile] = process.argv.slice(2);
 process.env.ROOTPATH = root;
 process.env.STORAGE_PATH = path.join(root, 'database');
 const env = req('#src/utility/environment/environmentManager');
-const keyDerived = process.env.PROBE_KEY_DERIVED === '1';
-env.setProperty('replication_experimentalAttributeSlots', !keyDerived);
-env.setProperty('storage_rocks_transactionLogAbortMarkers', true);
 const terms = req('#src/utility/hdbTerms');
 env.setProperty(terms.HDB_SETTINGS_NAMES.HDB_ROOT_KEY, root);
 env.setProperty(terms.CONFIG_PARAMS.STORAGE_PATH, path.join(root, 'database'));
 env.setProperty('replication_shards', [0, 1]);
-env.setProperty('replication_shard', keyDerived || mode === 'send' ? 0 : 1);
+env.setProperty('replication_shard', 0);
 env.setProperty(terms.CONFIG_PARAMS.LOGGING_AUDITLOG, true);
 env.setProperty(terms.CONFIG_PARAMS.NODE_HOSTNAME, mode === 'send' ? 'abort-source' : 'slot1-owner');
 mkdirSync(path.join(root, 'database'), { recursive: true });
@@ -24,7 +21,7 @@ assert.equal(env.get(terms.CONFIG_PARAMS.STORAGE_PATH), path.join(root, 'databas
 const { server } = req('#src/server/Server');
 req('#src/server/threads/manageThreads').setMainIsWorker(true);
 const { transaction } = req('#src/resources/transaction');
-const { replicationConfirmation, getOutstandingCommits } = req('#src/resources/DatabaseTransaction');
+const { getOutstandingCommits } = req('#src/resources/DatabaseTransaction');
 const { table } = req('#src/resources/databases');
 const { initializeResidencySlots, setResidencyPlacementGuard, getResidencyConfiguration } =
 	req('#src/resources/residencyMaps');
@@ -35,12 +32,6 @@ const { advanceShardingHistory } = req('#src/pro/replication/shardingBootstrapSt
 const { shardingLayout } = req('#src/pro/replication/shardingRecovery');
 const { encode, decode } = req('msgpackr');
 const { Decoder, readAuditEntry } = req('#src/resources/auditStore');
-const native = req('@harperfast/rocksdb-js');
-if (
-	process.env.HARPER_TEST_ATTRIBUTE_MOVE_LEGACY_RED === '1' &&
-	typeof native.Transaction.prototype.usesAbortMarkers !== 'function'
-)
-	Object.defineProperty(native.Transaction.prototype, 'usesAbortMarkers', { configurable: true, value: () => false });
 const helper = require('./round23-no-retry-native-helper.cjs');
 class Socket extends EventEmitter {
 	readyState = 1;
@@ -97,7 +88,7 @@ function records(socket, Records) {
 }
 (async () => {
 	server.shards = new Map([
-		[0, [{ name: 'abort-source' }, { name: keyDerived ? 'slot1-owner' : 'slot0-peer' }]],
+		[0, [{ name: 'abort-source' }, { name: 'slot1-owner' }]],
 		[1, [{ name: 'slot1-owner' }]],
 	]);
 	server.nodes = [{ name: mode === 'send' ? 'slot1-owner' : 'abort-source', replicates: true }];
@@ -106,19 +97,14 @@ function records(socket, Records) {
 	await initializeResidencySlots({
 		database,
 		slots: 2,
-		ranges: [
-			{ start: 0, end: 1, shard: 0 },
-			{ start: 1, end: 2, shard: keyDerived ? 0 : 1 },
-		],
+		ranges: [{ start: 0, end: 2, shard: 0 }],
 	});
 	const Records = table({
 		database,
 		table: 'RetryRows',
 		audit: true,
 		replicaExpiration: 0,
-		residency: keyDerived
-			? { slots: 2, byAttribute: false }
-			: { slots: 2, by: 'region', byAttribute: true, slotFrom: 'region === 0 ? 0 : zone' },
+		residency: { slots: 2, byAttribute: false },
 		attributes: [
 			{ name: 'id', isPrimaryKey: true },
 			{ name: 'region', indexed: true },
@@ -169,12 +155,9 @@ function records(socket, Records) {
 	await until(() => socket.sent.some((f) => f[0] > 127 && decode(f)[0] === 140) || socket.closes.length);
 	assert.deepEqual(socket.closes, []);
 	if (mode === 'send') {
-		const api = { transaction, replicationConfirmation, setResidencyPlacementGuard };
 		// Resolve the exact binding used by the compiled Pro core.
-		const native = req('@harperfast/rocksdb-js');
-		api.Transaction = native.Transaction;
-		api.constants = native.constants;
-		const result = await helper.abortMove(Records, api);
+		const { Transaction } = req('@harperfast/rocksdb-js');
+		const result = await helper.commitPatch(Records, { transaction, Transaction, setResidencyPlacementGuard });
 		socket.emit(
 			'message',
 			encode([
@@ -208,17 +191,14 @@ function records(socket, Records) {
 				nodeId: fromSource,
 				version: initial.version,
 				isCopyApply: true,
-				residencySlot: 0,
 			});
 			await row.save();
 		});
-		assert.equal(helper.snapshot(Records).slot, keyDerived ? undefined : 0);
+		assert.equal(helper.snapshot(Records).slot, undefined);
 		await transaction({ timestamp: seed.version }, () => Records.put('retry-abort', seed.value));
 		const ownerAuditBefore = helper.audit(Records);
 		assert.ok(
-			ownerAuditBefore.some(
-				(e) => e.type === 'put' && e.slot === (keyDerived ? undefined : 1) && e.value.other === 'concurrent-other'
-			)
+			ownerAuditBefore.some((e) => e.type === 'put' && e.slot === undefined && e.value.other === 'concurrent-other')
 		);
 		const beforeReceive = helper.snapshot(Records);
 		const frames = source.frames.map((f) => Buffer.from(f, 'base64'));

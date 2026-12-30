@@ -1,7 +1,7 @@
 require('../testUtils');
 const assert = require('node:assert');
 const { setupTestDBPath } = require('../testUtils');
-const { loadGQLSchema: actualLoadGQLSchema } = require('#src/resources/graphql');
+const { loadGQLSchema } = require('#src/resources/graphql');
 const { databases, table } = require('#src/resources/databases');
 const { server } = require('#src/server/Server');
 const env = require('#src/utility/environment/environmentManager');
@@ -24,26 +24,13 @@ const { replicationConfirmation } = require('#src/resources/DatabaseTransaction'
 const { transaction } = require('#src/resources/transaction');
 
 (process.env.HARPER_STORAGE_ENGINE === 'lmdb' ? describe.skip : describe)('Sharding', function () {
-	let priorExperimental, priorMarkers, testContext;
-	const markerBinding = require('../rocksdbBindings.mts').rocksdbBindings().Transaction;
+	let priorExperimental;
 	before(() => {
+		// for key-only slotFrom, which picks a slot per key without searching for one that hashes there
 		priorExperimental = env.get('replication_experimentalAttributeSlots');
-		priorMarkers = env.get('storage_rocks_transactionLogAbortMarkers');
 		env.setProperty('replication_experimentalAttributeSlots', true);
-		env.setProperty('storage_rocks_transactionLogAbortMarkers', true);
 	});
-	beforeEach(function () {
-		testContext = this;
-	});
-	after(() => {
-		env.setProperty('replication_experimentalAttributeSlots', priorExperimental);
-		env.setProperty('storage_rocks_transactionLogAbortMarkers', priorMarkers);
-	});
-	async function loadGQLSchema(schema, ...args) {
-		if (/@sharded\([^)]*\bby:/.test(schema) && typeof markerBinding.prototype.usesAbortMarkers !== 'function')
-			testContext.skip();
-		return actualLoadGQLSchema(schema, ...args);
-	}
+	after(() => env.setProperty('replication_experimentalAttributeSlots', priorExperimental));
 	this.timeout(20_000);
 	let oldShards, oldConfiguredShards, oldShard;
 	before(() => {
@@ -116,11 +103,7 @@ const { transaction } = require('#src/resources/transaction');
 	});
 
 	it('keeps an external fill complete through a native retry before projecting it', async () => {
-		const Records = await declare(
-			'SlotFillRetry',
-			'@sharded(slots: 10, by: "region", slotFrom: "region")',
-			'region: Int\ntag: String @indexed\nbody: String'
-		);
+		const Records = await declare('SlotFillRetry', '@sharded(slots: 10, slotFrom: "1")');
 		const binding = Object.values(require.cache).find(
 			(module) => module.filename?.endsWith('.node') && typeof module.exports.forceTryAgainForTesting === 'function'
 		)?.exports;
@@ -154,7 +137,7 @@ const { transaction } = require('#src/resources/transaction');
 		Records.sourcedFrom({
 			async get(id, context) {
 				sourceTransaction = context.transaction;
-				return { id, region: 1, tag: 'indexed', body: 'source-complete' };
+				return { id, tag: 'indexed', body: 'source-complete' };
 			},
 		});
 		try {
@@ -167,7 +150,7 @@ const { transaction } = require('#src/resources/transaction');
 			assert.ok(attempts.length >= 2, 'the native fill retried');
 			assert.equal(new Set(attempts).size, 1, 'the fill retains its native handle');
 			const stored = Records.primaryStore.getEntry('source-retry');
-			assert.equal(stored.residencySlot, 1);
+			assert.equal(stored.residencySlot, undefined);
 			assert.ok(stored.metadataFlags & INVALIDATED);
 			assert.equal(stored.value.id, 'source-retry');
 			assert.equal(stored.value.tag, 'indexed');
@@ -291,114 +274,6 @@ const { transaction } = require('#src/resources/transaction');
 			}
 		});
 
-	it('keeps the admitted slot on an unmarked changed-slot retry', async function () {
-		if (
-			typeof require('../rocksdbBindings.mts').rocksdbBindings().Transaction.prototype.usesAbortMarkers === 'function'
-		)
-			return this.skip();
-		const Records = await declare(
-			'SlotRetryOnlyTransition',
-			'@sharded(slots: 10, by: "region", slotFrom: "region === 0 ? 0 : zone")',
-			'region: Int @indexed\nzone: Int @indexed\nbody: String'
-		);
-		const id = 'retry-only';
-		await Records.put(id, { id, region: 0, zone: 0, body: 'original' });
-		const binding = Object.values(require.cache).find(
-			(module) => module.filename?.endsWith('.node') && typeof module.exports.forceTryAgainForTesting === 'function'
-		)?.exports;
-		assert.ok(binding);
-		const { Transaction, constants } = require('../rocksdbBindings.mts').rocksdbBindings();
-		const original = Transaction.prototype.commit;
-		let originalId;
-		const attempts = [],
-			confirmations = [];
-		Transaction.prototype.commit = function (...args) {
-			if (this.store?.db !== Records.primaryStore.store.db) return original.apply(this, args);
-			attempts.push(this.id);
-			const first = originalId === undefined;
-			if (first) originalId = this.id;
-			const result = original.apply(this, args);
-			if (!first) return result;
-			const changeBase = () => transaction({}, () => Records.put(id, { id, region: 2, zone: 0, body: 'concurrent' }));
-			return result.then(
-				async (outcome) => {
-					assert.equal(outcome, constants.RETRY_NOW_VALUE);
-					await changeBase();
-					return outcome;
-				},
-				async (error) => {
-					assert.equal(error.code, 'ERR_TRY_AGAIN');
-					await changeBase();
-					throw error;
-				}
-			);
-		};
-		setResidencyPlacementGuard(() => {});
-		replicationConfirmation((_database, version, count, owners) => {
-			confirmations.push({ version, count, owners });
-			return Promise.resolve();
-		});
-		try {
-			await Promise.race([
-				transaction({ timestamp: Date.now() + 60_000 }, async () => {
-					await Records.patch(id, { zone: 1 });
-					binding.forceTryAgainForTesting(1);
-				}),
-				new Promise((_, reject) =>
-					setTimeout(() => reject(new Error('retry-only transition did not settle')), 5000).unref()
-				),
-			]);
-			assert.ok(attempts.filter((id) => id === originalId).length >= 2);
-			const row = Records.primaryStore.getEntry(id);
-			const audit = [...Records.auditStore.getRange({ start: 1, log: 0 })]
-				.filter((entry) => entry.tableId === Records.tableId && entry.recordId === id)
-				.map((entry) => ({ type: entry.type, slot: entry.residencySlot, value: entry.getValue(Records.primaryStore) }));
-			console.log(
-				'RETRY_ONLY_TRANSITION',
-				JSON.stringify({ slot: row.residencySlot, flags: row.metadataFlags, value: row.value, audit, confirmations })
-			);
-			assert.equal(row.residencySlot, 0);
-			assert.equal(row.metadataFlags & INVALIDATED, 0);
-			assert.equal(row.value.body, 'concurrent');
-			assert.ok(
-				audit.every((entry) => entry.slot === 0),
-				'every durable append targets the original local slot'
-			);
-			assert.ok(
-				audit.some((entry) => entry.type === 'patch' && entry.value.zone === 1 && entry.value.body === undefined)
-			);
-		} finally {
-			binding.forceTryAgainForTesting(0);
-			Transaction.prototype.commit = original;
-			setResidencyPlacementGuard(undefined);
-		}
-	});
-
-	for (const markers of [undefined, false, true])
-		it(`refuses a changed-slot native retry only with captured abort markers (${markers})`, async () => {
-			const Records = await declare(
-				'SlotRetryMarkerGate' + String(markers),
-				'@sharded(slots: 10, by: "region", slotFrom: "region === 0 ? 0 : zone")',
-				'region: Int @indexed\nzone: Int @indexed\nbody: String'
-			);
-			const native = require('../rocksdbBindings.mts').rocksdbBindings();
-			const descriptor = Object.getOwnPropertyDescriptor(native.Transaction.prototype, 'usesAbortMarkers');
-			Object.defineProperty(native.Transaction.prototype, 'usesAbortMarkers', {
-				configurable: true,
-				value: markers === undefined ? undefined : () => markers,
-			});
-			try {
-				await require('./fixtures/slotRetryAbort.cjs').abortMove(
-					Records,
-					{ transaction, ...native, setResidencyPlacementGuard, replicationConfirmation },
-					markers === true
-				);
-			} finally {
-				if (descriptor) Object.defineProperty(native.Transaction.prototype, 'usesAbortMarkers', descriptor);
-				else delete native.Transaction.prototype.usesAbortMarkers;
-			}
-		});
-
 	it('persists the policy and places a main-thread write without an application hook', async () => {
 		const Records = await declare('SlotKeys', '@sharded(slots: 10, slotFrom: "Number(id.slice(-1))")');
 		await Records.put('key1', { id: 'key1', tag: 'indexed', body: 'complete' });
@@ -494,21 +369,24 @@ const { transaction } = require('#src/resources/transaction');
 	});
 
 	for (const context of [{ onlyIfCached: true }, { replicateFrom: false }])
-		it(`refuses a cold attribute patch without source access ${JSON.stringify(context)}`, async () => {
+		it(`patches a non-owner stub without loading its owner ${JSON.stringify(context)}`, async () => {
 			const Records = await declare(
 				`SlotCachedOnly_${context.onlyIfCached ? 'cached' : 'source_disabled'}`,
-				'@sharded(slots: 10, by: "region", slotFrom: "region")',
-				'region: Int @indexed\nbody: String'
+				'@sharded(slots: 10, slotFrom: "1")'
 			);
-			await Records.put('remote', { id: 'remote', region: 1, body: 'complete' });
+			await Records.put('remote', { id: 'remote', tag: 'first', body: 'complete' });
 			Records.sourcedFrom(
 				{ load: () => assert.fail('disabled source access must not fetch') },
 				{ intermediateSource: true }
 			);
-			await assert.rejects(
-				async () => Records.patch('remote', { body: 'changed' }, context),
-				/complete resident record/
+			await Records.patch('remote', { tag: 'second', body: 'changed' }, context);
+			const entry = Records.primaryStore.getEntry('remote');
+			assert.ok(entry.metadataFlags & INVALIDATED);
+			assert.deepEqual({ ...entry.value }, { id: 'remote', tag: 'second' });
+			const patch = [...Records.auditStore.getRange({ start: 1, log: 0 })].find(
+				(row) => row.tableId === Records.tableId && row.type === 'patch'
 			);
+			assert.deepEqual({ ...patch.getValue(Records.primaryStore) }, { tag: 'second', body: 'changed' });
 		});
 
 	it('refuses a conversion comparison after its table is dropped during a yield', async () => {
@@ -674,27 +552,6 @@ const { transaction } = require('#src/resources/transaction');
 			clearTimeout(timer);
 			release();
 		}
-	});
-
-	it('refuses a cold attribute patch when its source returns another projection', async () => {
-		const Records = await declare(
-			'SlotIncompleteSource',
-			'@sharded(slots: 10, by: "region", slotFrom: "region")',
-			'region: Int @indexed\nbody: String'
-		);
-		await Records.put('row', { id: 'row', region: 1, body: 'complete' });
-		let calls = 0;
-		Records.sourcedFrom(
-			{
-				load: async (entry) => {
-					assert.equal(++calls, 1, 'a projection must not start another load');
-					return entry;
-				},
-			},
-			{ intermediateSource: true }
-		);
-		await assert.rejects(async () => Records.patch('row', { body: 'changed' }), /complete resident record/);
-		assert.equal(calls, 1);
 	});
 
 	it('checks active slots when another thread created the database after its scan', async () => {
@@ -874,97 +731,58 @@ const { transaction } = require('#src/resources/transaction');
 		assert.equal(calls[0].position, entry.txnLogKey ?? entry.key);
 	});
 
-	it('stores attribute slot zero independently of legacy residency IDs', async () => {
-		const Records = await declare(
-			'SlotAttributes',
-			'@sharded(slots: 10, slotFrom: "region", by: "region")',
-			'tag: String @indexed\nregion: Int\nbody: String'
+	it('returns absent records with a replication source', async () => {
+		const Records = await declare('SlotMissing', '@sharded(slots: 10, slotFrom: "0")');
+		Records.sourcedFrom(
+			{ load: () => assert.fail('An absent local row is not an invalidation') },
+			{ intermediateSource: true }
 		);
-		await Records.put('zero', { id: 'zero', region: 0, tag: 'zero', body: 'complete' });
-		const entry = Records.primaryStore.getEntry('zero');
-		assert.equal(entry.residencySlot, 0);
-		assert.equal(entry.residencyId, undefined);
-		assert.equal(entry.value.body, 'complete');
+		assert.equal(await Records.get('absent'), undefined);
+		await Records.put('present', { id: 'present', tag: 'indexed', body: 'complete' });
+		assert.equal((await Records.get('present')).body, 'complete');
 	});
 
-	for (const byAttribute of [false, true])
-		it(`returns absent records with a replication source (byAttribute=${byAttribute})`, async () => {
-			const Records = await declare(
-				`SlotMissing${byAttribute}`,
-				`@sharded(slots: 10, slotFrom: "0"${byAttribute ? ', by: "tag"' : ''})`
-			);
-			Records.sourcedFrom(
-				{ load: () => assert.fail('An absent local row is not an invalidation') },
-				{ intermediateSource: true }
-			);
-			assert.equal(await Records.get('absent'), undefined);
-			await Records.put('present', { id: 'present', tag: 'indexed', body: 'complete' });
-			assert.equal((await Records.get('present')).body, 'complete');
-		});
-
-	for (const region of [0, 1])
-		it(`publishes an event without changing attribute placement (slot=${region})`, async () => {
-			const Records = await declare(
-				`SlotPublished${region}`,
-				'@sharded(slots: 10, slotFrom: "region", by: "region")',
-				'region: Int @indexed\nbody: String'
-			);
-			await Records.put('published', { id: 'published', region, body: 'complete' });
+	for (const slot of [0, 1])
+		it(`publishes an event without changing placement (slot=${slot})`, async () => {
+			const Records = await declare(`SlotPublished${slot}`, `@sharded(slots: 10, slotFrom: "${slot}")`);
+			await Records.put('published', { id: 'published', tag: 'indexed', body: 'complete' });
 			const before = Records.primaryStore.getEntry('published');
 			await Records.publish('published', { event: 'notice' });
 			const after = Records.primaryStore.getEntry('published');
-			assert.equal(after.residencySlot, region);
+			assert.equal(Boolean(after.metadataFlags & INVALIDATED), slot === 1);
+			assert.equal(after.residencySlot, undefined);
 			assert.equal(after.metadataFlags & INVALIDATED, before.metadataFlags & INVALIDATED);
 			assert.deepEqual({ ...after.value }, { ...before.value });
 		});
 
-	it('refuses an attribute-slot transition before commit without a connected new owner', async () => {
-		const Records = await declare(
-			'SlotOffline',
-			'@sharded(slots: 10, by: "region", slotFrom: "region")',
-			'region: Int @indexed\nbody: String'
-		);
-		await Records.put('moved', { id: 'moved', region: 0, body: 'retained' });
-		const before = Records.primaryStore.getEntry('moved');
-		await assert.rejects(
-			async () => Records.put('moved', { id: 'moved', region: 1, body: 'changed' }),
-			/confirmation requires a replication connection/
-		);
-		const after = Records.primaryStore.getEntry('moved');
-		assert.equal(after.version, before.version);
-		assert.equal(after.residencySlot, 0);
-		assert.equal(after.value.body, 'retained');
-	});
-
-	it('waits for the new owner, records both slots, and retains only an index stub', async () => {
-		const Records = await declare(
-			'SlotConfirmed',
-			'@sharded(slots: 10, by: "region", slotFrom: "region")',
-			'region: Int @indexed\nbody: String'
-		);
-		await Records.put('moved', { id: 'moved', region: 0, body: 'complete' });
+	it('waits for an explicitly requested owner confirmation and retains only an index stub', async () => {
+		const Records = await declare('SlotConfirmed', '@sharded(slots: 10, slotFrom: "1")');
 		let acknowledge, observed, admitted;
 		const requested = new Promise((resolve) => {
 			observed = resolve;
 		});
-		setResidencyPlacementGuard((database, owners, connected) => {
-			if (connected) {
+		setResidencyPlacementGuard((database, owners, localWrite) => {
+			if (localWrite === false) {
 				assert.deepEqual(owners, ['slot-owner']);
 				admitted = true;
 			}
 		});
-		replicationConfirmation((database, version, count, groups) => {
+		replicationConfirmation((database, version, count, groups, automatic, lockGoverned) => {
 			assert.equal(database, 'slots_test');
 			assert.equal(count, 1);
 			assert.deepEqual(groups, [['slot-owner']]);
 			assert.ok(version > 0);
+			assert.equal(automatic, false);
+			assert.equal(lockGoverned, false);
 			observed();
 			return new Promise((resolve) => {
 				acknowledge = resolve;
 			});
 		});
 		let completed = false;
-		const write = Promise.resolve(Records.patch('moved', { region: 1 })).then(() => {
+		const write = transaction({ replicatedConfirmation: 1 }, () =>
+			Records.put('remote', { id: 'remote', tag: 'indexed', body: 'complete' })
+		).then(() => {
 			completed = true;
 		});
 		try {
@@ -976,56 +794,49 @@ const { transaction } = require('#src/resources/transaction');
 			]);
 			assert.equal(admitted, true);
 			assert.equal(completed, false);
-			const entry = Records.primaryStore.getEntry('moved');
-			assert.equal(entry.residencySlot, 1);
+			const entry = Records.primaryStore.getEntry('remote');
+			assert.equal(entry.residencySlot, undefined);
+			assert.equal(entry.value.tag, 'indexed');
 			assert.ok(entry.metadataFlags & INVALIDATED);
 			assert.equal(entry.value.body, undefined);
 			const rows = Array.from(Records.auditStore.getRange({ start: 1, log: 0 })).filter(
-				(row) => row.tableId === Records.tableId && row.recordId === 'moved'
+				(row) => row.tableId === Records.tableId && row.recordId === 'remote'
 			);
-			const moved = rows.find((row) => row.residencySlot === 1);
-			assert.equal(moved.previousResidencySlot, 0);
-			assert.equal(moved.type, 'put');
-			assert.equal(moved.getValue(Records.primaryStore).body, 'complete');
+			assert.deepEqual(
+				rows.map((row) => [row.type, row.residencySlot, row.getValue(Records.primaryStore).body]),
+				[['put', undefined, 'complete']]
+			);
 		} finally {
 			acknowledge?.();
 		}
 		await write;
 	});
 
-	it('confirms attribute changes at their durable local audit position', async () => {
-		const Records = await declare(
-			'SlotAckPosition',
-			'@sharded(slots: 10, by: "region", slotFrom: "region")',
-			'region: Int @indexed'
-		);
-		await Records.put('moved', { id: 'moved', region: 0, body: 'complete' });
+	it('confirms a non-owner patch at its durable local audit position', async () => {
+		const Records = await declare('SlotAckPosition', '@sharded(slots: 10, slotFrom: "1")');
+		await Records.put('moved', { id: 'moved', tag: 'first', body: 'complete' });
 		setResidencyPlacementGuard(() => {});
 		let confirmed;
 		replicationConfirmation((_database, position) => {
 			confirmed = position;
 			return Promise.resolve();
 		});
-		await transaction({}, () => Records.patch('moved', { region: 1 }));
+		await transaction({ replicatedConfirmation: 1 }, () => Records.patch('moved', { tag: 'second' }));
 		const entry = Records.primaryStore.getEntry('moved');
 		const position = process.env.HARPER_STORAGE_ENGINE === 'lmdb' ? entry.localTime : entry.version;
 		assert.equal(confirmed, position, 'confirmation must include the committed audit entry');
 	});
-	it('confirms an attribute transition followed by deletion in the same batch', async () => {
-		const Records = await declare(
-			'SlotAckThenDelete',
-			'@sharded(slots: 10, by: "region", slotFrom: "region")',
-			'region: Int @indexed'
-		);
-		await Records.put('moved', { id: 'moved', region: 0 });
+	it('confirms a non-owner patch followed by deletion in the same batch', async () => {
+		const Records = await declare('SlotAckThenDelete', '@sharded(slots: 10, slotFrom: "1")');
+		await Records.put('moved', { id: 'moved', tag: 'first' });
 		setResidencyPlacementGuard(() => {});
 		const confirmations = [];
 		replicationConfirmation((_database, position, count, owners) => {
 			confirmations.push({ position, count, owners });
 			return Promise.resolve();
 		});
-		await transaction({}, async () => {
-			await Records.patch('moved', { region: 1 });
+		await transaction({ replicatedConfirmation: 1 }, async () => {
+			await Records.patch('moved', { tag: 'second' });
 			await Records.delete('moved');
 		});
 		assert.equal(Records.primaryStore.getEntry('moved')?.value, undefined);
@@ -1038,280 +849,65 @@ const { transaction } = require('#src/resources/transaction');
 		assert.equal(confirmations[0].position, last.txnLogKey ?? last.key);
 	});
 
-	(typeof markerBinding.prototype.usesAbortMarkers === 'function' ? describe : describe.skip)(
-		'local-only attribute-slot updates',
-		() => {
-			let Records, localSlot, otherLocalSlot, remoteSlot;
-			before(async () => {
-				Records = await declare(
-					'SlotLocalOnly',
-					'@sharded(slots: 10, by: "region", slotFrom: "region")',
-					'region: Int @indexed\nbody: String'
-				);
-				const slots = Array.from({ length: 10 }, (_, slot) => slot);
-				[localSlot, otherLocalSlot] = slots.filter((slot) => residencyIsLocal('slots_test', slot, 10));
-				remoteSlot = slots.find((slot) => !residencyIsLocal('slots_test', slot, 10));
-				assert.notEqual(otherLocalSlot, undefined);
-				assert.notEqual(remoteSlot, undefined);
-			});
-			async function stage(context, id, region, options) {
-				const resource = await Records.getResource(id, context);
-				await resource._writeUpdate(id, { region, body: 'changed' }, false, options);
+	describe('local-only updates', () => {
+		let Records;
+		before(async () => {
+			Records = await declare(
+				'SlotLocalOnly',
+				`@sharded(slots: 10, slotFrom: "id.startsWith('remote') ? 1 : 0")`,
+				'tag: String @indexed\nbody: String'
+			);
+		});
+		it('commits a writer-owned update without confirmation', async () => {
+			await Records.put('owned', { id: 'owned', tag: 'first', body: 'original' });
+			replicationConfirmation(() => assert.fail('a local-only update cannot wait on replication'));
+			const context = { replicatedConfirmation: 1 };
+			await transaction(context, async () => {
+				const resource = await Records.getResource('owned', context);
+				await resource._writeUpdate('owned', { body: 'changed' }, false, { localOnly: true });
 				await resource.save();
-			}
-			for (const caught of [false, true])
-				it(`refuses an unsendable slot move before native submission (caught=${caught})`, async () => {
-					const id = 'local-only-refused-' + caught;
-					await Records.put(id, { id, region: localSlot, body: 'original' });
-					const before = Buffer.from(Records.primaryStore.getBinary(id));
-					const auditEntries = () =>
-						Array.from(Records.auditStore.getRange({ start: 1 }), (entry) => [
-							entry.txnLogKey ?? entry.key,
-							entry.nodeId,
-							entry.tableId,
-							entry.recordId,
-							entry.type,
-						]);
-					const history = auditEntries();
-					const index = Array.from(Records.indices.region.getRange({}));
-					const { Transaction } = require('../rocksdbBindings.mts').rocksdbBindings();
-					const commit = Transaction.prototype.commit;
-					let submitted = 0;
-					Transaction.prototype.commit = function (...args) {
-						if (this.store?.db === Records.primaryStore.store.db) submitted++;
-						return commit.apply(this, args);
-					};
-					setResidencyPlacementGuard(() => {});
-					replicationConfirmation(() => Promise.resolve());
-					const context = {};
-					let refusal;
-					const rejected = (error) => {
-						if (refusal) assert.equal(error, refusal);
-						refusal = error;
-						assert.equal(error.statusCode, 400);
-						assert.match(error.message, /SlotLocalOnly/);
-						assert.ok(error.message.includes(id));
-						assert.match(error.message, /local-only write cannot deliver.*new owners/);
-						return true;
-					};
-					try {
-						if (caught) {
-							await assert.rejects(
-								transaction(context, async () => {
-									await Records.put('rolled-back', { id: 'rolled-back', region: localSlot });
-									await assert.rejects(stage(context, id, remoteSlot, { localOnly: true }), rejected);
-									await Records.put('after-refusal', { id: 'after-refusal', region: localSlot });
-								}),
-								rejected
-							);
-						} else {
-							await assert.rejects(
-								transaction(context, async () => {
-									await Records.put('rolled-back', { id: 'rolled-back', region: localSlot });
-									await stage(context, id, remoteSlot, { localOnly: true });
-								}),
-								rejected
-							);
-						}
-						assert.equal(submitted, 0, 'the refused transaction never reaches native submission');
-						assert.deepEqual(Buffer.from(Records.primaryStore.getBinary(id)), before);
-						assert.equal(Records.primaryStore.getEntry('rolled-back'), undefined);
-						assert.equal(Records.primaryStore.getEntry('after-refusal'), undefined);
-						assert.deepEqual(auditEntries(), history);
-						assert.deepEqual(Array.from(Records.indices.region.getRange({})), index);
-					} finally {
-						Transaction.prototype.commit = commit;
-					}
-				});
-			for (const move of [false, true])
-				it(`commits a local-only writer-owned update without confirmation (move=${move})`, async () => {
-					const id = 'local-only-owned-' + move;
-					await Records.put(id, { id, region: localSlot, body: 'original' });
-					replicationConfirmation(() => assert.fail('a local-only update cannot wait on replication'));
-					const context = { replicatedConfirmation: 1 };
-					await transaction(context, () => stage(context, id, move ? otherLocalSlot : localSlot, { localOnly: true }));
-					assert.equal(Records.primaryStore.getSync(id).body, 'changed');
-				});
-			for (const existing of [false, true])
-				it(`keeps a non-owner local-only full write without a slot transition unconfirmed (existing=${existing})`, async () => {
-					const id = 'local-only-nonowner-' + existing;
-					if (existing) await Records.put(id, { id, region: remoteSlot, body: 'original' });
-					replicationConfirmation(() => assert.fail('no transition means no new owner confirmation'));
-					const context = { replicatedConfirmation: 1 };
-					await transaction(context, async () => {
-						const resource = await Records.getResource(id, context);
-						await resource._writeUpdate(id, { id, region: remoteSlot, body: 'local-only' }, true, { localOnly: true });
-					});
-					const entry = Records.primaryStore.getEntry(id);
-					assert.equal(entry.residencySlot, remoteSlot);
-					assert.ok(entry.metadataFlags & INVALIDATED);
-					assert.equal(entry.value.body, undefined);
-				});
-			it('refuses an away move even when the writer could retain a temporary replica', async () => {
-				await loadGQLSchema(`type SlotLocalOnlyReplica @table(database: "slots_test", replicaExpiration: 60)
-				@sharded(slots: 10, by: "region", slotFrom: "region") {
-				id: ID @primaryKey region: Int @indexed body: String
-			}`);
-				const Replica = databases.slots_test.SlotLocalOnlyReplica;
-				await Replica.put('replica-refused', { id: 'replica-refused', region: localSlot, body: 'original' });
-				const before = Buffer.from(Replica.primaryStore.getBinary('replica-refused'));
-				const resource = await Replica.getResource('replica-refused', {});
-				await assert.rejects(async () => {
-					await resource._writeUpdate('replica-refused', { region: remoteSlot }, false, { localOnly: true });
-					await resource.save();
-				}, /local-only write cannot deliver/);
-				assert.deepEqual(Buffer.from(Replica.primaryStore.getBinary('replica-refused')), before);
 			});
-			for (const [fullUpdate, localOnly] of [
-				[true, true],
-				[false, true],
-				[true, false],
-				[false, false],
-			])
-				it(`refuses a marked native retry after its base slot changes (full=${fullUpdate}, localOnly=${localOnly})`, async () => {
-					if (!fullUpdate)
-						await loadGQLSchema(`type SlotLocalOnlyRetryReplica${localOnly} @table(database: "slots_test", replicaExpiration: 60)
-					@sharded(slots: 10, by: "region", slotFrom: "region") {
-					id: ID @primaryKey region: Int @indexed body: String
-				}`);
-					const RetryRecords = fullUpdate ? Records : databases.slots_test['SlotLocalOnlyRetryReplica' + localOnly];
-					const id = 'local-only-retry-' + fullUpdate + '-' + localOnly;
-					await RetryRecords.put(id, { id, region: remoteSlot, body: 'original' });
-					const binding = Object.values(require.cache).find(
-						(module) =>
-							module.filename?.endsWith('.node') && typeof module.exports.forceTryAgainForTesting === 'function'
-					)?.exports;
-					assert.ok(binding);
-					const { Transaction, constants } = require('../rocksdbBindings.mts').rocksdbBindings();
-					const original = Transaction.prototype.commit;
-					const originalAbort = Transaction.prototype.abort;
-					const aborts = [];
-					let concurrentBytes, concurrentIndex;
-					Transaction.prototype.abort = function (...args) {
-						aborts.push(this.id);
-						return originalAbort.apply(this, args);
-					};
-					let originalId,
-						changedBase = false,
-						laterGuardCalls = 0;
-					const attempts = [];
-					Transaction.prototype.commit = function (...args) {
-						if (this.store?.db !== RetryRecords.primaryStore.store.db) return original.apply(this, args);
-						attempts.push(this.id);
-						const first = originalId === undefined;
-						if (first) originalId = this.id;
-						const result = original.apply(this, args);
-						if (!first) return result;
-						const changeBase = async () => {
-							await transaction({}, () => RetryRecords.put(id, { id, region: localSlot, body: 'concurrent' }));
-							assert.equal(RetryRecords.primaryStore.getEntry(id).residencySlot, localSlot);
-							concurrentBytes = Buffer.from(RetryRecords.primaryStore.getBinary(id));
-							concurrentIndex = Array.from(RetryRecords.indices.region.getRange({}));
-							setResidencyPlacementGuard(() => {
-								laterGuardCalls++;
-								throw new Error('placement changed after native submission');
-							});
-							changedBase = true;
-						};
-						return result.then(
-							async (outcome) => {
-								assert.equal(outcome, constants.RETRY_NOW_VALUE);
-								await changeBase();
-								return outcome;
-							},
-							async (error) => {
-								assert.equal(error.code, 'ERR_TRY_AGAIN');
-								await changeBase();
-								throw error;
-							}
-						);
-					};
-					setResidencyPlacementGuard(() => {});
-					replicationConfirmation(() =>
-						assert.fail('a retry must preserve its admission-time no-confirmation decision')
-					);
-					const context = { timestamp: Date.now() + 60_000 };
-					const retryBases = [];
-					try {
-						await assert.rejects(
-							Promise.race([
-								transaction(context, async () => {
-									const resource = await RetryRecords.getResource(id, context);
-									await resource._writeUpdate(
-										id,
-										fullUpdate ? { id, region: remoteSlot, body: 'submitted' } : { body: 'submitted' },
-										fullUpdate,
-										{ localOnly }
-									);
-									await resource.save();
-									const write = context.transaction.writes.find((write) => write?.key === id);
-									const commit = write.commit;
-									write.commit = function (...args) {
-										if (args[3]?.isRetry) retryBases.push(args[1]?.residencySlot);
-										return commit.apply(this, args);
-									};
-									binding.forceTryAgainForTesting(1);
-								}),
-								new Promise((_, reject) =>
-									setTimeout(() => reject(new Error('local-only retry did not settle')), 5000).unref()
-								),
-							]),
-							(error) => {
-								assert.equal(error.statusCode, 409);
-								assert.equal(error.retryable, true);
-								assert.ok(error.message.includes(RetryRecords.tableName));
-								assert.ok(error.message.includes(id));
-								return true;
-							}
-						);
-						assert.equal(laterGuardCalls, 0, 'native retry does not re-enter live admission');
-						assert.equal(changedBase, true, JSON.stringify({ attempts, originalId, retryBases }));
-						assert.ok(retryBases.includes(localSlot), 'the retry sees the concurrently changed slot');
-						assert.equal(
-							attempts.filter((id) => id === originalId).length,
-							1,
-							'the changed retry is never resubmitted'
-						);
-						assert.ok(aborts.includes(originalId), 'the marked handle is aborted');
-						assert.deepEqual(Buffer.from(RetryRecords.primaryStore.getBinary(id)), concurrentBytes);
-						assert.deepEqual(Array.from(RetryRecords.indices.region.getRange({})), concurrentIndex);
-					} finally {
-						binding.forceTryAgainForTesting(0);
-						Transaction.prototype.commit = original;
-						Transaction.prototype.abort = originalAbort;
-						setResidencyPlacementGuard(undefined);
-					}
+			assert.equal(Records.primaryStore.getSync('owned').body, 'changed');
+		});
+		for (const existing of [false, true])
+			it(`keeps a non-owner full write unconfirmed (existing=${existing})`, async () => {
+				const id = 'remote-' + existing;
+				if (existing) await Records.put(id, { id, tag: 'first', body: 'original' });
+				replicationConfirmation(() => assert.fail('a local-only write cannot wait on replication'));
+				const context = { replicatedConfirmation: 1 };
+				await transaction(context, async () => {
+					const resource = await Records.getResource(id, context);
+					await resource._writeUpdate(id, { id, tag: 'second', body: 'local-only' }, true, { localOnly: true });
 				});
-			for (const mode of ['copy', 'replication', 'source'])
-				it(`preserves the internal ${mode} apply path across a slot change`, async () => {
-					const id = 'local-only-apply-' + mode;
-					await Records.put(id, { id, region: localSlot, body: 'original' });
-					const { REPLICATION_APPLY } = require('#src/resources/databaseLiveGuard');
-					const context = { sourceApply: true, [REPLICATION_APPLY]: mode !== 'source' };
-					replicationConfirmation(() => assert.fail('internal apply does not request owner confirmation'));
-					await transaction(context, async () => {
-						const resource = await Records.getResource(id, context);
-						await resource._writeUpdate(id, { id, region: remoteSlot, body: 'copied' }, true, {
-							localOnly: true,
-							isCopyApply: mode === 'copy',
-							isNotification: true,
-						});
+				const entry = Records.primaryStore.getEntry(id);
+				assert.ok(entry.metadataFlags & INVALIDATED);
+				assert.deepEqual({ ...entry.value }, { id, tag: 'second' });
+			});
+		for (const mode of ['copy', 'replication', 'source'])
+			it(`keeps the internal ${mode} apply path unconfirmed`, async () => {
+				const id = 'remote-apply-' + mode;
+				await Records.put(id, { id, tag: 'first', body: 'original' });
+				const { REPLICATION_APPLY } = require('#src/resources/databaseLiveGuard');
+				const context = { sourceApply: true, [REPLICATION_APPLY]: mode !== 'source' };
+				replicationConfirmation(() => assert.fail('internal apply does not request owner confirmation'));
+				await transaction(context, async () => {
+					const resource = await Records.getResource(id, context);
+					await resource._writeUpdate(id, { id, tag: 'second', body: 'copied' }, true, {
+						localOnly: true,
+						isCopyApply: mode === 'copy',
+						isNotification: true,
 					});
-					const entry = Records.primaryStore.getEntry(id);
-					assert.equal(entry.residencySlot, remoteSlot);
-					assert.ok(entry.metadataFlags & INVALIDATED);
 				});
-		}
-	);
+				const entry = Records.primaryStore.getEntry(id);
+				assert.ok(entry.metadataFlags & INVALIDATED);
+				assert.deepEqual({ ...entry.value }, { id, tag: 'second' });
+			});
+	});
 
-	it('keeps mandatory owner confirmation through a native RocksDB TryAgain retry', async function () {
+	it('keeps an explicit owner confirmation through a native RocksDB TryAgain retry', async function () {
 		if (process.env.HARPER_STORAGE_ENGINE === 'lmdb') return this.skip();
-		const Records = await declare(
-			'SlotRetryConfirmation',
-			'@sharded(slots: 10, by: "region", slotFrom: "region")',
-			'region: Int @indexed'
-		);
-		await Records.put('moved', { id: 'moved', region: 0 });
+		const Records = await declare('SlotRetryConfirmation', '@sharded(slots: 10, slotFrom: "1")');
+		await Records.put('moved', { id: 'moved', tag: 'first' });
 		const binding = Object.values(require.cache).find(
 			(module) => module.filename?.endsWith('.node') && typeof module.exports.forceTryAgainForTesting === 'function'
 		)?.exports;
@@ -1336,8 +932,8 @@ const { transaction } = require('#src/resources/transaction');
 		});
 		try {
 			await Promise.race([
-				transaction({}, async () => {
-					await Records.patch('moved', { region: 1 });
+				transaction({ replicatedConfirmation: 1 }, async () => {
+					await Records.patch('moved', { tag: 'second' });
 					binding.forceTryAgainForTesting(1);
 				}),
 				new Promise((_, reject) => setTimeout(() => reject(new Error('native retry did not settle')), 5000).unref()),
@@ -1354,14 +950,10 @@ const { transaction } = require('#src/resources/transaction');
 		}
 	});
 
-	it('keeps the admitted confirmation after a concurrent base removes its slot transition', async function () {
+	it('keeps the admitted confirmation after a concurrent write replaces its base', async function () {
 		if (process.env.HARPER_STORAGE_ENGINE === 'lmdb') return this.skip();
-		const Records = await declare(
-			'SlotRetryConfirmationBase',
-			'@sharded(slots: 10, by: "region", slotFrom: "region")',
-			'region: Int @indexed'
-		);
-		await Records.put('moved', { id: 'moved', region: 0 });
+		const Records = await declare('SlotRetryConfirmationBase', '@sharded(slots: 10, slotFrom: "1")');
+		await Records.put('moved', { id: 'moved', tag: 'first' });
 		const binding = Object.values(require.cache).find(
 			(module) => module.filename?.endsWith('.node') && typeof module.exports.forceTryAgainForTesting === 'function'
 		)?.exports;
@@ -1383,12 +975,12 @@ const { transaction } = require('#src/resources/transaction');
 				const context = { sourceApply: true, [REPLICATION_APPLY]: true };
 				await transaction(context, async () => {
 					const resource = await Records.getResource('moved', context);
-					await resource._writeUpdate('moved', { id: 'moved', region: 1 }, true, {
+					await resource._writeUpdate('moved', { id: 'moved', tag: 'concurrent' }, true, {
 						localOnly: true,
 						isNotification: true,
 					});
 				});
-				assert.equal(Records.primaryStore.getEntry('moved').residencySlot, 1);
+				assert.equal(Records.primaryStore.getEntry('moved').value.tag, 'concurrent');
 				setResidencyPlacementGuard(() => {
 					laterGuardCalls++;
 					throw new Error('placement changed after native submission');
@@ -1415,8 +1007,8 @@ const { transaction } = require('#src/resources/transaction');
 		});
 		try {
 			await Promise.race([
-				transaction({ timestamp: Date.now() + 60_000 }, async () => {
-					await Records.put('moved', { id: 'moved', region: 1 });
+				transaction({ timestamp: Date.now() + 60_000, replicatedConfirmation: 1 }, async () => {
+					await Records.put('moved', { id: 'moved', tag: 'submitted' });
 					binding.forceTryAgainForTesting(1);
 				}),
 				new Promise((_, reject) => setTimeout(() => reject(new Error('native retry did not settle')), 5000).unref()),
@@ -1431,7 +1023,7 @@ const { transaction } = require('#src/resources/transaction');
 				(entry) =>
 					entry.tableId === Records.tableId &&
 					entry.recordId === 'moved' &&
-					entry.getValue(Records.primaryStore).region === 1
+					entry.getValue(Records.primaryStore).tag === 'submitted'
 			);
 			assert.ok(moved);
 			assert.equal(confirmations[0].version, moved.txnLogKey, 'confirmation follows the durable audit position');
@@ -1442,29 +1034,26 @@ const { transaction } = require('#src/resources/transaction');
 		}
 	});
 
-	it('rolls back every write when the new owner disconnects at the final admission check', async () => {
-		const Records = await declare(
-			'SlotLateRefusal',
-			'@sharded(slots: 10, by: "region", slotFrom: "region")',
-			'region: Int @indexed\nbody: String'
-		);
-		for (const id of ['local', 'moved']) await Records.put(id, { id, region: 0, body: 'original' });
+	it('rolls back every write when an owner becomes unreachable at the final admission check', async () => {
+		const Records = await declare('SlotLateRefusal', `@sharded(slots: 10, slotFrom: "id === 'local' ? 0 : 1")`);
+		for (const id of ['local', 'moved']) await Records.put(id, { id, tag: 'first', body: 'original' });
 		const before = ['local', 'moved'].map((id) => ({
 			id,
 			version: Records.primaryStore.getEntry(id).version,
 			bytes: Buffer.from(Records.primaryStore.getBinary(id)),
 		}));
 		let admissions = 0;
-		setResidencyPlacementGuard((_database, _owners, connected) => {
-			if (connected && ++admissions === 2) throw new Error('new owner disconnected before submission');
+		setResidencyPlacementGuard((_database, owners, localWrite) => {
+			if (localWrite === false && owners[0] === 'slot-owner' && ++admissions === 2)
+				throw new Error('owner unreachable before submission');
 		});
 		replicationConfirmation(() => assert.fail('A refused commit must not request confirmation'));
 		await assert.rejects(
 			transaction({}, async () => {
 				await Records.patch('local', { body: 'changed' });
-				await Records.patch('moved', { region: 1 });
+				await Records.patch('moved', { tag: 'second' });
 			}),
-			/new owner disconnected before submission/
+			/owner unreachable before submission/
 		);
 		assert.equal(admissions, 2, 'the refusal occurs at the final check, after staging');
 		await Records.primaryStore.committed;
@@ -1475,147 +1064,47 @@ const { transaction } = require('#src/resources/transaction');
 	});
 
 	for (const first of ['put', 'patch'])
-		for (const returnLocal of [false, true])
-			it(`retains the complete same-batch attribute write through a non-owner projection (${first}, return=${returnLocal})`, async () => {
-				const Records = await declare(
-					`SlotChained_${first}_${returnLocal}`,
-					'@sharded(slots: 10, by: "region", slotFrom: "region")',
-					'region: Int @indexed\nbody: String\nextra: String'
-				);
-				await Records.put('row', { id: 'row', region: 0, body: 'original', extra: 'retained' });
-				setResidencyPlacementGuard(() => {});
-				replicationConfirmation(() => Promise.resolve());
-				await transaction({}, async () => {
-					if (first === 'put') await Records.put('row', { id: 'row', region: 1, body: 'first', extra: 'retained' });
-					else await Records.patch('row', { region: 1 });
-					await Records.patch('row', { body: 'second' });
-					if (returnLocal) await Records.patch('row', { region: 0 });
-				});
-				const entry = Records.primaryStore.getEntry('row');
-				assert.equal(entry.residencySlot, returnLocal ? 0 : 1);
-				assert.equal(Boolean(entry.metadataFlags & INVALIDATED), !returnLocal);
-				if (returnLocal) {
-					assert.equal(entry.value.body, 'second');
-					assert.equal(entry.value.extra, 'retained');
-				} else assert.equal(entry.value.body, undefined);
-				const rows = Array.from(Records.auditStore.getRange({ start: 1, log: 0 })).filter(
-					(row) => row.tableId === Records.tableId && row.recordId === 'row'
-				);
-				assert.ok(rows.some((row) => row.getValue(Records.primaryStore)?.body === 'second'));
-			});
-
-	for (const context of [{ onlyIfCached: true }, { replicateFrom: false }])
-		it(`patches a queued full replacement of an existing attribute stub ${JSON.stringify(context)}`, async () => {
-			const Records = await declare(
-				`SlotQueuedStub_${context.onlyIfCached ? 'cached' : 'source_disabled'}`,
-				'@sharded(slots: 10, by: "region", slotFrom: "region")',
-				'region: Int @indexed\nbody: String\nextra: String'
-			);
-			await Records.put('row', { id: 'row', region: 1, body: 'old', extra: 'old' });
-			assert.ok(Records.primaryStore.getEntry('row').metadataFlags & INVALIDATED);
-			Records.sourcedFrom(
-				{ load: () => assert.fail('the queued replacement supplies the complete body') },
-				{
-					intermediateSource: true,
-				}
-			);
-			await transaction(context, async () => {
-				await Records.put('row', { id: 'row', region: 1, body: 'first', extra: 'retained' });
+		it(`logs both writes of a same-batch update through a non-owner projection (${first})`, async () => {
+			const Records = await declare(`SlotChained_${first}`, '@sharded(slots: 10, slotFrom: "1")');
+			await Records.put('row', { id: 'row', tag: 'original', body: 'original' });
+			await transaction({}, async () => {
+				if (first === 'put') await Records.put('row', { id: 'row', tag: 'first', body: 'first' });
+				else await Records.patch('row', { tag: 'first', body: 'first' });
 				await Records.patch('row', { body: 'second' });
-				await Records.patch('row', { region: 0 });
 			});
 			const entry = Records.primaryStore.getEntry('row');
-			assert.equal(entry.residencySlot, 0);
-			assert.ok(!(entry.metadataFlags & INVALIDATED));
-			assert.equal(entry.value.body, 'second');
-			assert.equal(entry.value.extra, 'retained');
+			assert.ok(entry.metadataFlags & INVALIDATED);
+			assert.deepEqual({ ...entry.value }, { id: 'row', tag: 'first' });
+			const rows = Array.from(Records.auditStore.getRange({ start: 1, log: 0 })).filter(
+				(row) => row.tableId === Records.tableId && row.recordId === 'row'
+			);
+			assert.deepEqual(
+				rows.map((row) => [row.type, row.getValue(Records.primaryStore).body]),
+				[
+					['put', 'original'],
+					[first, 'first'],
+					['patch', 'second'],
+				]
+			);
 		});
-
-	it('requires mandatory confirmation only for transitioning records in a mixed transaction', async () => {
-		const Records = await declare(
-			'SlotMixedConfirmation',
-			'@sharded(slots: 10, by: "region", slotFrom: "region")',
-			'region: Int @indexed\nbody: String'
-		);
-		await Records.put('moved', { id: 'moved', region: 0, body: 'original' });
-		await Records.put('local', { id: 'local', region: 0, body: 'original' });
-		setResidencyPlacementGuard(() => {});
-		let groups;
-		replicationConfirmation((_database, _version, count, owners) => {
-			assert.equal(count, 1);
-			groups = owners;
-			return Promise.resolve();
-		});
-		await transaction({}, async () => {
-			await Records.patch('moved', { region: 1 });
-			await Records.patch('local', { body: 'changed' });
-		});
-		assert.deepEqual(groups, [['slot-owner']]);
-		assert.equal(Records.primaryStore.getEntry('local').value.body, 'changed');
-		assert.equal(Records.primaryStore.getEntry('moved').residencySlot, 1);
-	});
 
 	it('keeps explicit confirmation requirements for every record in a mixed transaction', async () => {
 		const Records = await declare(
 			'SlotExplicitConfirmation',
-			'@sharded(slots: 10, by: "region", slotFrom: "region")',
-			'region: Int @indexed\nbody: String'
+			`@sharded(slots: 10, slotFrom: "id === 'local' ? 0 : 1")`
 		);
-		await Records.put('moved', { id: 'moved', region: 0, body: 'original' });
-		await Records.put('local', { id: 'local', region: 0, body: 'original' });
+		await Records.put('moved', { id: 'moved', tag: 'first', body: 'original' });
+		await Records.put('local', { id: 'local', tag: 'first', body: 'original' });
 		setResidencyPlacementGuard(() => {});
 		await assert.rejects(
 			transaction({ replicatedConfirmation: 1 }, async () => {
-				await Records.patch('moved', { region: 1 });
+				await Records.patch('moved', { tag: 'second' });
 				await Records.patch('local', { body: 'changed' });
 			}),
 			/0 other owners/
 		);
 		assert.equal(Records.primaryStore.getEntry('local').value.body, 'original');
-		assert.equal(Records.primaryStore.getEntry('moved').residencySlot, 0);
-	});
-
-	it('does not carry mandatory owner confirmation into a later commit in the same scope', async () => {
-		const Records = await declare(
-			'SlotConfirmationReuse',
-			'@sharded(slots: 10, by: "region", slotFrom: "region")',
-			'region: Int @indexed\nbody: String'
-		);
-		await Records.put('moved', { id: 'moved', region: 0, body: 'original' });
-		setResidencyPlacementGuard(() => {});
-		let calls = 0;
-		replicationConfirmation(() => {
-			calls++;
-			return Promise.resolve();
-		});
-		await transaction({}, async (txn) => {
-			await Records.patch('moved', { region: 1 });
-			await txn.commit();
-			await Records.put('local', { id: 'local', region: 0, body: 'complete' });
-		});
-		assert.equal(calls, 1);
-		assert.equal(Records.primaryStore.getEntry('local').value.body, 'complete');
-	});
-
-	it('preserves slot zero on an invalidation and a later delete', async () => {
-		const Records = await declare(
-			'SlotInvalidation',
-			'@sharded(slots: 10, by: "region", slotFrom: "region")',
-			'region: Int @indexed\nbody: String'
-		);
-		const context = {};
-		await transaction(context, async () => {
-			const resource = await Records.getResource('stub', context);
-			resource._writeInvalidate('stub', { id: 'stub', region: 0 }, { residencySlot: 0 });
-		});
-		assert.equal(Records.primaryStore.getEntry('stub').residencySlot, 0);
-		await Records.delete('stub');
-		assert.equal(Records.primaryStore.getEntry('stub')?.value, undefined);
-		const removed = Array.from(Records.auditStore.getRange({ start: 1, log: 0 })).find(
-			(row) => row.tableId === Records.tableId && row.recordId === 'stub' && row.type === 'delete'
-		);
-		assert.equal(removed.residencySlot, 0);
-		assert.equal(removed.previousResidencySlot, 0);
+		assert.equal(Records.primaryStore.getEntry('moved').value.tag, 'first');
 	});
 
 	it('converts an existing by-id table with its custom map without changing any record', async () => {
@@ -1709,7 +1198,7 @@ const { transaction } = require('#src/resources/transaction');
 		}
 	});
 
-	it('refuses attribute-policy adoption because existing rows have no stored slots', async () => {
+	it('refuses an attribute policy on an existing table without changing it', async () => {
 		const Legacy = table({
 			database: 'slot_attribute_adoption',
 			table: 'Legacy',
@@ -1726,7 +1215,7 @@ const { transaction } = require('#src/resources/transaction');
 			loadGQLSchema(`type Legacy @table(database: "slot_attribute_adoption")
 				@sharded(slots: 2, by: "region", slotFrom: "region") {
 				id: ID @primaryKey region: Int @indexed body: String }`),
-			/existing table.*attribute|attribute.*existing table/i
+			/Attribute-derived sharding is not supported yet for slot_attribute_adoption.Legacy;.*1178/
 		);
 		assert.equal(Legacy.residency, undefined);
 		assert.equal(Legacy.dbisDB.getSync('Legacy/').residency, undefined);
@@ -1739,10 +1228,10 @@ const { transaction } = require('#src/resources/transaction');
 		assert.equal(Records.primaryStore.getEntry('invalid')?.value, undefined);
 	});
 
-	it('rejects attribute placement without an index', async () => {
+	it('refuses attribute placement as unsupported before checking its index', async () => {
 		await assert.rejects(
 			declare('SlotUnindexedAttributes', '@sharded(slots: 10, by: "region", slotFrom: "region")', 'region: Int'),
-			/index/
+			/Attribute-derived sharding is not supported yet.*1178/
 		);
 	});
 
@@ -1850,16 +1339,6 @@ const { transaction } = require('#src/resources/transaction');
 		await assert.rejects(installResidencyMap(conflict), /incompatible|reassigned|newer/);
 	});
 
-	it('refuses an attribute delete until its placement is known', async () => {
-		const Records = await declare(
-			'SlotAbsentDelete',
-			'@sharded(slots: 10, by: "region", slotFrom: "region")',
-			'region: Int @indexed'
-		);
-		await assert.rejects(Records.delete('not-yet-received'), /slot|placement/);
-		assert.equal(Records.primaryStore.getEntry('not-yet-received'), undefined);
-	});
-
 	it('preserves legacy indexed fields during an invalidation without residency', async () => {
 		const Legacy = table({
 			database: 'legacy_projection',
@@ -1919,29 +1398,49 @@ const { transaction } = require('#src/resources/transaction');
 		}
 	});
 
-	it('round-trips slot 65535 and preserves it through local invalidation and deletion', async () => {
-		await initializeResidencySlots({
-			database: 'max_slot',
-			slots: 65536,
-			ranges: [{ start: 0, end: 65536, shard: 0 }],
+	for (const slot of [0, 65535])
+		it(`carries a stored slot ${slot} header through later invalidations and deletes`, async () => {
+			const { recordUpdater } = require('#src/resources/RecordEncoder');
+			const { reserveLocalKey } = require('#src/resources/originClosedFloor');
+			const Records = table({
+				database: 'stored_slot_headers',
+				table: `Slot${slot}`,
+				audit: true,
+				attributes: [{ name: 'id', isPrimaryKey: true }, { name: 'tag', indexed: true }, { name: 'body' }],
+			});
+			const root = Records.primaryStore.rootStore;
+			await root.transaction((native) => {
+				reserveLocalKey(root, native);
+				recordUpdater(Records.primaryStore, Records.tableId, Records.auditStore)(
+					'row',
+					{ id: 'row', tag: 'indexed', body: 'body' },
+					undefined,
+					native.getTimestamp(),
+					0,
+					true,
+					{ residencySlot: slot, transaction: native },
+					'put'
+				);
+			});
+			assert.equal(Records.primaryStore.getEntry('row').residencySlot, slot);
+			const context = {};
+			await transaction(context, async () => (await Records.getResource('row', context)).invalidate('row'));
+			const entry = Records.primaryStore.getEntry('row');
+			assert.equal(entry.residencySlot, slot);
+			assert.equal(entry.value.tag, 'indexed');
+			await Records.delete('row');
+			const audit = Array.from(Records.auditStore.getRange({ start: 1, log: 0 })).filter(
+				(row) => row.tableId === Records.tableId
+			);
+			assert.deepEqual(
+				audit.map((row) => [row.type, row.residencySlot, row.previousResidencySlot]),
+				[
+					['put', slot, undefined],
+					['invalidate', slot, undefined],
+					['delete', slot, slot],
+				]
+			);
 		});
-		await loadGQLSchema(`type MaxSlot @table(database: "max_slot") @sharded(slots: 65536, by: "region", slotFrom: "region") {
-			id: ID @primaryKey region: Int @indexed body: String }`);
-		const Records = databases.max_slot.MaxSlot;
-		await Records.put('max', { id: 'max', region: 65535, body: 'body' });
-		assert.equal(Records.primaryStore.getEntry('max').residencySlot, 65535);
-		const context = {};
-		await transaction(context, async () => (await Records.getResource('max', context)).invalidate('max'));
-		const entry = Records.primaryStore.getEntry('max');
-		assert.equal(entry.residencySlot, 65535);
-		assert.equal(entry.value.region, 65535);
-		await Records.delete('max');
-		const audit = Array.from(Records.auditStore.getRange({ start: 1, log: 0 })).filter(
-			(row) => row.tableId === Records.tableId
-		);
-		assert.ok(audit.length >= 3);
-		for (const row of audit) assert.equal(row.residencySlot, 65535);
-	});
 
 	(process.env.HARPER_STORAGE_ENGINE === 'lmdb' ? it.skip : it)(
 		'refuses branching a database with declarative ownership',
@@ -1958,7 +1457,6 @@ const { transaction } = require('#src/resources/transaction');
 	for (const mode of ['runtime-open-rescan', 'runtime-worker-rescan'])
 		it(`does not quarantine a runtime-opened root on a later catalog rescan (${mode})`, function () {
 			this.timeout(45_000);
-			if (typeof markerBinding.prototype.usesAbortMarkers !== 'function') this.skip();
 			const { mkdtempSync, rmSync } = require('node:fs');
 			const { join } = require('node:path');
 			const { tmpdir } = require('node:os');
@@ -1986,10 +1484,9 @@ const { transaction } = require('#src/resources/transaction');
 		'write-initial-guard',
 	])
 		(process.env.HARPER_STORAGE_ENGINE === 'lmdb' ? it.skip : it)(
-			`replays attribute slots before peer discovery after an unclean exit (${mode})`,
+			`replays sharded writes before peer discovery after an unclean exit (${mode})`,
 			async function () {
 				this.timeout(90_000);
-				if (typeof markerBinding.prototype.usesAbortMarkers !== 'function') this.skip();
 				const { mkdtempSync, readFileSync, rmSync } = require('node:fs');
 				const { join } = require('node:path');
 				const { tmpdir } = require('node:os');
@@ -2043,8 +1540,8 @@ const { transaction } = require('#src/resources/transaction');
 					assert.equal(replay.code, 0, replay.stderr);
 					const result = JSON.parse(readFileSync(marker, 'utf8'));
 					assert.ok(result.replayed >= 4, JSON.stringify(result));
-					assert.deepEqual(result.rows.local, { slot: 0, body: 'complete', region: 0 }, replay.stderr);
-					assert.deepEqual(result.rows.remote, { slot: 1, region: 1 });
+					assert.deepEqual(result.rows.local, { body: 'complete', region: 0 }, replay.stderr);
+					assert.deepEqual(result.rows.remote, { region: 1 });
 					assert.equal(result.rows.deleted.body, undefined);
 				} finally {
 					rmSync(root, { recursive: true, force: true });
