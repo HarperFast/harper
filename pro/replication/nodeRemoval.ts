@@ -32,7 +32,8 @@ import { ClientError, ServerError } from '../../utility/errors/hdbError.js';
 import { CONFIG_PARAMS } from '../../utility/hdbTerms.ts';
 import * as env from '../../utility/environment/environmentManager.js';
 import * as hdbLogger from '../../utility/logging/harper_logger.js';
-import { getHDBNodeTable, getReplicationRecipients } from './knownNodes.ts';
+import { getHDBNodeTable } from './knownNodes.ts';
+import { getDrainPeers, routeOnlyPeer } from './recipients.ts';
 import { ownLineage, recoveryEpochKeptPageCache, type OwnLineage } from './ownOriginRecovery.ts';
 import { receivesDirectlyFrom } from './subscriptionManager.ts';
 import { principalNodeName } from './recordLockRpc.ts';
@@ -142,7 +143,10 @@ function isSuperUser(request: any): boolean {
 
 function authorize(request: any, operation: string): void {
 	if (!isSuperUser(request) && !principalNodeName(request))
-		throw new ClientError(`${operation} is accepted from cluster nodes and super users only`, 403);
+		throw new ClientError(
+			`${operation} is accepted from cluster nodes and super users only; to remove a node that does not know this caller, run remove_node on that node`,
+			403
+		);
 }
 
 /** Every native root of each database other than `system`: a database can keep tables in more than one. */
@@ -181,10 +185,12 @@ function requiredPeers(
 	// writes to tables that do not replicate never leave this node
 	if (!Object.values(databases[database] ?? {}).some((table: any) => tableReplicates(table)))
 		return { peers: [], sharded: false };
-	const peers = getReplicationRecipients(database)
-		.filter((node: any) => node?.name && node.name !== thisNode)
-		.map((node: any) => node.name)
-		.sort();
+	const { peers, notReceiving } = getDrainPeers(database);
+	if (peers.length === 0 && notReceiving.length > 0)
+		throw new ClientError(
+			`${thisNode} is configured to send database ${database} to ${notReceiving.join(', ')}, but no peer receives it, so its writes may exist only on it. Use force: true to remove it anyway`,
+			409
+		);
 	const map = readResidencyMap(database);
 	if (!map) return { peers, sharded: false };
 	const shardOwners: string[][] = [];
@@ -516,7 +522,8 @@ export async function liftFenceForOwnRecovery(): Promise<void> {
  * operation envelope owns its top-level keys (`requestId`, `error`, `statusCode`, `results`) and a database can bear any of them.
  */
 export async function getReceivedOriginFloors(request: any): Promise<{ databases: Record<string, ReceivedFloor> }> {
-	authorize(request, RECEIPT_OPERATION);
+	// it reads, and syncs the WAL, but unlike the fence changes no membership: a peer known here only by its route may ask
+	if (!routeOnlyPeer(request?.hdb_user?.name)) authorize(request, RECEIPT_OPERATION);
 	const { origin } = request;
 	if (typeof origin !== 'string' || !origin) throw new ClientError('origin is required', 400);
 	if (!Array.isArray(request.databases) || request.databases.some((name: unknown) => typeof name !== 'string'))
@@ -687,7 +694,14 @@ export async function drainNode(
 			}
 			let answers: Record<string, ReceivedFloor> | undefined;
 			try {
-				const receipt = await call(peer, peer === thisNode ? undefined : await withinBudget(nodeRecord(peer)), {
+				const peerRecord = peer === thisNode ? undefined : await withinBudget(nodeRecord(peer));
+				if (peer !== thisNode && !peerRecord) {
+					round.push(
+						`${peer} could not be asked for its receipt (${thisNode} has no address for it; run remove_node on ${name} instead)`
+					);
+					continue;
+				}
+				const receipt = await call(peer, peerRecord, {
 					operation: RECEIPT_OPERATION,
 					origin: name,
 					databases: peerDatabases,

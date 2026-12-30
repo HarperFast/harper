@@ -75,6 +75,7 @@ import {
 	catalogCreatedBefore,
 	catalogCreatedTime,
 	catalogExpiration,
+	catalogReplicatesTable,
 	tableDropEpoch,
 	stampTableCreatedTime,
 	tableLifecycleTime,
@@ -166,6 +167,8 @@ import {
 	LAST_SEND_LOG_BREAK_RECONNECT_TIME_POSITION,
 	ACKED_CONFIRMATION_MARKER_POSITION,
 	PEER_CONFIRMATION_MARKERS_POSITION,
+	noteSendCoverageLost,
+	setSendCoverage,
 	CONFIRMATION_MARKERS_SUPPORTED,
 	CONFIRMATION_MARKERS_UNKNOWN,
 	CONFIRMATION_MARKERS_UNSUPPORTED,
@@ -302,6 +305,7 @@ import { PassThrough, Transform, pipeline, type Readable } from 'node:stream';
 import { createInflate } from 'node:zlib';
 import { FrameWriter } from './frameWriter.ts';
 import { isExplicitDatabaseSubscription, tableReplicates } from './replicatedDatabases.ts';
+import { routeAuthorizesSend, rowAuthorizesSend } from './recipients.ts';
 import {
 	cloneAttemptSource,
 	cloneHoldsNewDatabases,
@@ -1552,17 +1556,7 @@ export async function shouldCloseSendAuthWatch(
 		node = undefined;
 	}
 	if (deps.isClosed()) return false;
-	return !(
-		node?.replicates === true ||
-		node?.replicates?.receives ||
-		// routeEntriesIncludePeer (not a strict source+database match): a self-record entry may omit
-		// `database` (a wildcard for all databases — what a full-replication neighbor's directional
-		// self-record advertises), and absent source means any peer. A strict `sub.database ===
-		// databaseName` here would reject a full-replication neighbor's per-database subscription once
-		// this node is opted-in to directional routing, silently stopping replication and
-		// reconnect-churning. (PR #572 review — Chris Barber.)
-		routeEntriesIncludePeer(node?.replicates?.receivesFrom, getThisNodeName(), databaseName)
-	);
+	return !rowAuthorizesSend(node, getThisNodeName(), databaseName);
 }
 
 /**
@@ -7682,6 +7676,9 @@ export function replicateOverWS(
 	// Sender: the highest marker sent on this socket, the bound on an acknowledgement it accepts. Receiver: a marker
 	// whose acknowledgement waits for blobs.
 	let lastConfirmationMarkerSent = 0;
+	// both set only while a subscription sends this node's own log
+	let publishSendCoverage: (() => void) | undefined;
+	let sendCoverageStatus: Float64Array | undefined;
 	let heldConfirmationMarkerAck = 0;
 	let lastPostedPeerCapabilities: ResolvedPeerCapabilities | undefined;
 	let peerSupportsSubscriptionSetupAck = false;
@@ -8087,7 +8084,11 @@ export function replicateOverWS(
 			lastBackPressureCheck = now;
 		}
 	}
-	const backPressureInterval = setInterval(updateBackPressureRatio, BACK_PRESSURE_INTERVAL).unref();
+	const backPressureInterval = setInterval(() => {
+		updateBackPressureRatio();
+		// no event tells this thread that a left-out table is gone from its catalog, or that a dying subscription wrote last
+		publishSendCoverage?.();
+	}, BACK_PRESSURE_INTERVAL).unref();
 	function getSharedStatus() {
 		if (!remoteNodeName || !databaseName || !auditStore) {
 			return;
@@ -11073,12 +11074,7 @@ export function replicateOverWS(
 							// server-side handler has no subscription payload to read routeReplicates from, but it does
 							// have the raw replication `options` (with routes). A boolean/subscriptions-only route yields
 							// undefined here and keeps the existing dynamic hdb_nodes path. harper-pro#498.
-							const configSendDecision = sendRouteDirectional
-								? !!(
-										sendRouteDirectional.sends ||
-										routeEntriesIncludePeer(sendRouteDirectional.sendsTo, remoteNodeName, databaseName)
-									)
-								: undefined;
+							const configSendDecision = routeAuthorizesSend(sendRoute, remoteNodeName, databaseName);
 							if (configSendDecision === false) {
 								// Our config route to this peer does not authorize sending to them for this database;
 								// reject up front rather than optimistically wiring up the send path.
@@ -11226,6 +11222,22 @@ export function replicateOverWS(
 								return { table };
 							}
 						};
+						const neverOwed = new Set<number>();
+						// Only a table that replicates joins the subscription's `tableById`, so an id missing there is of a local or
+						// dropped table, whose records no peer is owed, or of one this thread has not loaded yet.
+						const mayBeOwed = (tableId: number) => {
+							if (neverOwed.has(tableId)) return false;
+							const live: any[] = Object.values(getDatabases()[databaseName] ?? {});
+							const table = live.find((candidate) => candidate.tableId === tableId);
+							const { dbisDB } = tableSubscriptionToReplicator;
+							if (table ? tableReplicates(table) : catalogReplicatesTable(dbisDB, tableId)) return true;
+							neverOwed.add(tableId);
+							return false;
+						};
+						const markLeftOut = (skipped: any) => {
+							const table = skipped && liveDeclaration(skipped, skipped.tableName);
+							if (sendCoverageStatus && table && tableReplicates(table)) setSendCoverage(sendCoverageStatus, false);
+						};
 						const liveTableSet = (included: (table: any) => unknown) => {
 							const live = getDatabases()[databaseName] ?? {};
 							return Object.keys(live)
@@ -11320,8 +11332,11 @@ export function replicateOverWS(
 							const tableId = auditRecord.tableId;
 							let tableEntry = tableById[tableId];
 							if (!tableEntry) {
-								tableEntry = tableById[tableId] = tableToTableEntry(tableSubscriptionToReplicator.tableById[tableId]);
+								const known = tableSubscriptionToReplicator.tableById[tableId];
+								tableEntry = tableById[tableId] = tableToTableEntry(known);
 								if (!tableEntry) {
+									if (known) markLeftOut(known);
+									else if (sendCoverageStatus && mayBeOwed(tableId)) noteSendCoverageLost(sendCoverageStatus);
 									logger.debug?.('Not subscribed to table', tableId);
 									return skipAuditRecord();
 								}
@@ -12043,7 +12058,21 @@ export function replicateOverWS(
 									? confirmationDemand(auditStore, databaseName, () => wakeSender?.())
 									: undefined;
 								lastConfirmationMarkerSent = 0;
+								publishSendCoverage = undefined;
+								sendCoverageStatus = undefined;
 								if (sendsOwnLog && confirmationStatus) {
+									sendCoverageStatus = confirmationStatus;
+									const alwaysPartial = !!sendExcludedTables || !firstNode.replicateByDefault;
+									// a table the peer left out by name can be created, or begin to replicate, later
+									const replicatesHere = (name: string) => {
+										const table = getDatabases()[databaseName]?.[name];
+										return table && tableReplicates(liveDeclaration(table, name));
+									};
+									publishSendCoverage = () => {
+										if (closed || supersededOrClosed()) return;
+										setSendCoverage(confirmationStatus, !alwaysPartial && !firstNode.tables.some(replicatesHere));
+									};
+									publishSendCoverage();
 									confirmationStatus[PEER_CONFIRMATION_MARKERS_POSITION] = !peerCapabilitiesLearned
 										? CONFIRMATION_MARKERS_UNKNOWN
 										: markersSupported
@@ -12738,7 +12767,10 @@ export function replicateOverWS(
 												}
 												for (const tableName of legacyCopy ? [] : orderedTableNames) {
 													const table = tables[tableName];
-													if (!tableToTableEntry(table)) continue; // if we aren't replicating this table, skip it
+													if (!tableToTableEntry(table)) {
+														markLeftOut(table);
+														continue; // if we aren't replicating this table, skip it
+													}
 													if (!reachedResumeTable) {
 														if (tableName !== resumeCurrentTable) continue; // already committed on the follower
 														reachedResumeTable = true;
@@ -15601,13 +15633,12 @@ export function replicateOverWS(
 					}
 					replicateByDefault = false; // now turn off the default replication because it was an explicit list of subscriptions
 				} else {
-					// note that if replicateByDefault is enabled, we are listing the *excluded* tables
+					// note that if replicateByDefault is enabled, we are listing the *excluded* tables. The route's own are
+					// named before they exist here: the sender cannot see this route, and this request is not sent again.
+					if (replicateByDefault && receiverExcludedTables) tableSubs.push(...receiverExcludedTables);
 					for (const tableName in tables) {
-						if (
-							replicateByDefault
-								? !tableReplicates(tables[tableName]) || receiverExcludedTables?.has(tableName)
-								: tables[tableName].replicate && !receiverExcludedTables?.has(tableName)
-						) {
+						if (receiverExcludedTables?.has(tableName)) continue;
+						if (replicateByDefault ? !tableReplicates(tables[tableName]) : tables[tableName].replicate) {
 							tableSubs.push(tableName);
 						}
 					}
@@ -16369,6 +16400,7 @@ export function replicateOverWS(
 		if (digest && ws.readyState === WebSocket.OPEN) ws.send(encode([RECORD_LOCK_HOMES_DIGEST, digest, databaseName]));
 	}
 	function sendDBSchema(databaseName, subscriptionSetupRequestId?) {
+		publishSendCoverage?.();
 		const database = getDatabases()?.[databaseName];
 		const tableDefinitions = tableDefinitionsForPeer(databaseName, tableSentToPeer);
 		// The stamp rides only the DB_SCHEMA frame, not the shared NODE_NAME[3] definitions, so it is

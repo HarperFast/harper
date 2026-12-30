@@ -38,7 +38,6 @@ import {
 	createConfirmationWaiter,
 	notifyConfirmedWaiters,
 	countAlreadyConfirmedPeers,
-	filterReplicationRecipients,
 	assertResidentsReachable,
 } from '#src/pro/replication/knownNodes';
 
@@ -50,6 +49,10 @@ import {
 	CONFIRMATION_STATUS_POSITION,
 	PEER_CONFIRMATION_MARKERS_POSITION,
 	REPLICATION_SHARED_STATUS_SLOTS,
+	fullSendCoverage,
+	noteSendCoverageLost,
+	resetReplicationSharedStatus,
+	setSendCoverage,
 } from '#src/pro/replication/sharedStatusSlots';
 
 function keyStatus(confirmed) {
@@ -397,6 +400,106 @@ describe('createConfirmationWaiter', () => {
 	});
 });
 
+describe('a peer the write was not checked against', () => {
+	const recipients = new Map([['recipient', undefined]]);
+
+	it('is not credited by its status when the wait starts', () => {
+		const confirmationsByNode = new Map([
+			['recipient', new Map([['data', keyStatus(100)]])],
+			['other', new Map([['data', keyStatus(100)]])],
+		]);
+		expect(countAlreadyConfirmedPeers(confirmationsByNode, 'data', 100, 0, recipients)).to.deep.equal(
+			new Set(['recipient'])
+		);
+	});
+
+	it('does not settle the wait by acknowledging', async () => {
+		const awaiting = new Set();
+		const wait = createConfirmationWaiter(
+			awaiting,
+			'data',
+			100,
+			1,
+			5000,
+			new Set(),
+			undefined,
+			undefined,
+			0,
+			undefined,
+			recipients
+		);
+		notifyConfirmedWaiters(awaiting, 'other', keyStatus(100));
+		expect(awaiting.size).to.equal(1);
+		notifyConfirmedWaiters(awaiting, 'recipient', keyStatus(100));
+		await wait;
+		expect(awaiting.size).to.equal(0);
+	});
+});
+
+describe('a peer whose sender may have skipped a table since the check', () => {
+	const credited = (status, coverage) =>
+		countAlreadyConfirmedPeers(
+			new Map([['peer', new Map([['data', status]])]]),
+			'data',
+			100,
+			0,
+			new Map([['peer', coverage]])
+		).size;
+
+	it('is credited only if it has a row or its coverage has not moved', () => {
+		const status = keyStatus(100);
+		const before = fullSendCoverage(status);
+		expect(credited(status, before)).to.equal(1);
+		setSendCoverage(status, false);
+		expect(credited(status, before)).to.equal(0);
+		expect(credited(status, undefined)).to.equal(1);
+		// a table left out for part of the wait, and nothing left out any more
+		setSendCoverage(status, true);
+		expect(credited(status, before)).to.equal(0);
+		expect(credited(status, fullSendCoverage(status))).to.equal(1);
+	});
+
+	it('is not credited after a record of an unknown table was skipped', async () => {
+		const awaiting = new Set();
+		const status = keyStatus(100);
+		const checked = new Map([['peer', fullSendCoverage(status)]]);
+		const wait = createConfirmationWaiter(
+			awaiting,
+			'data',
+			100,
+			1,
+			20,
+			new Set(),
+			undefined,
+			undefined,
+			0,
+			undefined,
+			checked
+		);
+		noteSendCoverageLost(status);
+		notifyConfirmedWaiters(awaiting, 'peer', status);
+		const error = await wait.then(
+			() => undefined,
+			(error) => error
+		);
+		expect(error?.statusCode).to.equal(504);
+		expect(fullSendCoverage(status), 'the next write counts the peer').to.not.equal(undefined);
+	});
+
+	it('is not credited after its name was removed and added again', () => {
+		const status = keyStatus(100);
+		const before = fullSendCoverage(status);
+		noteSendCoverageLost(status);
+		expect(resetReplicationSharedStatus(status)).to.equal(true);
+		status[CONFIRMATION_STATUS_POSITION] = 100;
+		expect(credited(status, before)).to.equal(0);
+		setSendCoverage(status, false);
+		expect(resetReplicationSharedStatus(status)).to.equal(true);
+		expect(fullSendCoverage(status), 'nothing is left out for the peer that joins').to.be.greaterThan(before);
+		expect(resetReplicationSharedStatus(status), 'nothing left to clear').to.equal(false);
+	});
+});
+
 describe('createConfirmationWaiter with resident peer lists', () => {
 	const timedOut = (promise) =>
 		promise.then(
@@ -502,28 +605,6 @@ describe('countAlreadyConfirmedPeers', () => {
 
 	it('returns an empty set when nothing is tracked yet', () => {
 		expect(countAlreadyConfirmedPeers(new Map(), 'data', 100)).to.deep.equal(new Set());
-	});
-});
-
-describe('filterReplicationRecipients', () => {
-	const nodes = [{ name: 'a' }, { name: 'b' }, { name: 'c' }];
-
-	it('returns every node for the legacy full-mesh self-record (true)', () => {
-		expect(filterReplicationRecipients(nodes, true, 'data')).to.deep.equal(nodes);
-	});
-
-	it('returns every node when there is no self-record at all', () => {
-		expect(filterReplicationRecipients(nodes, undefined, 'data')).to.deep.equal(nodes);
-	});
-
-	it('restricts to peers named in a directional sendsTo list', () => {
-		const selfReplicates = { sendsTo: [{ target: 'a' }, { target: 'c' }] };
-		expect(filterReplicationRecipients(nodes, selfReplicates, 'data')).to.deep.equal([nodes[0], nodes[2]]);
-	});
-
-	it('honors a database-scoped sendsTo entry', () => {
-		const selfReplicates = { sendsTo: [{ target: 'a', database: 'other-db' }] };
-		expect(filterReplicationRecipients(nodes, selfReplicates, 'data')).to.deep.equal([]);
 	});
 });
 

@@ -59,10 +59,10 @@ import {
 	type Route,
 	getNodeURL,
 	selfNodeReplicates,
-	ownWriteRecipientNames,
 } from './knownNodes.ts';
 import { resetReplicationSharedStatus } from './sharedStatusSlots.ts';
 import { isExplicitDatabaseSubscription, isReplicatedDatabase } from './replicatedDatabases.ts';
+import { getRecoveryPeers, routeOnlyPeer } from './recipients.ts';
 import { ownPrivateUrls, samePrivateUrls } from './privatePaths.ts';
 import {
 	RECEIVING_STATUS_POSITION,
@@ -1531,12 +1531,11 @@ export function computeExclusionOrigins(databaseName: string): string[] {
 }
 
 /**
- * Whether this node subscribes to `databaseName` directly from `nodeName`. Off the main thread the configured routes,
- * which take precedence over the peer's row, are not loaded, so it answers false only for what routes cannot change
- * (no row for the peer, a database this node does not replicate with it) and undefined otherwise.
+ * Whether this node subscribes to `databaseName` directly from `nodeName`, by the decision its main thread makes.
+ * Undefined for a database it replicates with that peer but does not have yet.
  */
 export function receivesDirectlyFrom(nodeName: string, databaseName: string): boolean | undefined {
-	const node = getHDBNodeTable().primaryStore.getSync(nodeName);
+	const node = getHDBNodeTable().primaryStore.getSync(nodeName) ?? routeOnlyPeer(nodeName);
 	if (!node) return false;
 	// a database it does not replicate with that peer never arrives from it, whether or not it exists here
 	if (
@@ -1553,8 +1552,12 @@ export function receivesDirectlyFrom(nodeName: string, databaseName: string): bo
 		return false;
 	// a database not created here yet may still arrive, so its absence is not an answer
 	if (!getDatabases()[databaseName]) return undefined;
-	if (!isMainThread) return undefined;
-	const matchingRoute = routes.find((route) => route.name === nodeName);
+	let configured: Iterable<any> = routes;
+	if (!isMainThread) {
+		const startRoutes = env.get(CONFIG_PARAMS.REPLICATION_ROUTES);
+		configured = iterateRoutes({ routes: Array.isArray(startRoutes) ? startRoutes : [] });
+	}
+	const matchingRoute = Array.from(configured).find((route) => route.name === nodeName);
 	const routeReplicates =
 		typeof matchingRoute?.replicates === 'object'
 			? matchingRoute.replicates
@@ -1736,7 +1739,7 @@ export async function startOnMainThread(options) {
 				selfCatchupOfDatabase.set(dbName, lastTimeInAuditStore(table.auditStore) as number);
 				try {
 					const synced = openOwnOriginRecoveryEpoch(dbName, table.auditStore, table.dbisDB, continuity, () =>
-						ownWriteRecipientNames(dbName)
+						getRecoveryPeers(dbName)
 					);
 					if (synced) epochSyncs.push({ database: dbName, synced });
 				} catch (error) {

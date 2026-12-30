@@ -20,6 +20,7 @@ const {
 	isDroppedPeerGeneration,
 	isNodeLocalTable,
 	catalogCreatedBefore,
+	catalogReplicatesTable,
 	tableDropEpoch,
 } = require('#src/resources/databases');
 const { REPLICATED_FROM } = require('#src/utility/hdbTerms');
@@ -718,6 +719,30 @@ describe('table lifecycle stamps (harper#1212)', () => {
 		assert.equal(catalogCreatedBefore(getDatabases()[TEST_DB].LifecycleCreatedBeforeStamped), undefined);
 		void Old;
 		void Stamped;
+	});
+
+	it('tells by id whether the saved catalog holds a replicating table, loaded here or not', async () => {
+		const Kept = defineTable('LifecycleOwedKept');
+		const Local = table({
+			table: 'LifecycleOwedLocal',
+			database: TEST_DB,
+			replicate: false,
+			attributes: [{ name: 'id', type: 'Int', isPrimaryKey: true }],
+		});
+		const Dropped = defineTable('LifecycleOwedDropped');
+		const { dbisDB } = Kept;
+		assert.equal(catalogReplicatesTable(dbisDB, Dropped.tableId), true);
+		await Dropped.dropTable();
+		const loaded = databases[TEST_DB];
+		const unloaded = loaded.LifecycleOwedKept;
+		delete loaded.LifecycleOwedKept;
+		try {
+			assert.equal(catalogReplicatesTable(dbisDB, Kept.tableId), true);
+		} finally {
+			loaded.LifecycleOwedKept = unloaded;
+		}
+		assert.equal(catalogReplicatesTable(dbisDB, Local.tableId), false);
+		assert.equal(catalogReplicatesTable(dbisDB, Dropped.tableId), false, 'the newest table, so no id is higher');
 	});
 
 	it('advances the drop epoch whenever a marker is recorded, and only then', async () => {

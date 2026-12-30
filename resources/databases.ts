@@ -2084,6 +2084,15 @@ export function nonReplicatingCatalogTables(attributesDbi: any): string[] {
 	return names;
 }
 
+/** Whether the saved catalog, which a thread's loaded tables can trail, holds a replicating table with this id. */
+export function catalogReplicatesTable(attributesDbi: any, tableId: number): boolean {
+	for (const tableDef of collectCatalogTables(attributesDbi).values()) {
+		const primary = catalogPrimary(tableDef);
+		if (primary?.tableId === tableId) return !(tableDef.tombstone ?? primary).dropping && primary.replicate !== false;
+	}
+	return false;
+}
+
 /**
  * Every column family `initStores` opens for this catalogue, by the same rules it opens them with:
  * a table mid-drop or without a primary-key row is never loaded, and only indexed attributes have a

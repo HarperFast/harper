@@ -244,6 +244,45 @@ describe('Replication confirmation defaults', () => {
 			assert.equal(await First.get(id), null);
 		});
 
+		it('hands each wait what the check before its commit returned', async () => {
+			const waited = {};
+			registerConfirmation(
+				(databaseName, ...rest) => {
+					waited[databaseName] = rest.at(-1);
+				},
+				(databaseName) => [`peer of ${databaseName}`]
+			);
+			setReplicationConfirmationDefaults({ writes: 1 });
+			await transaction({}, async () => {
+				await First.put({ id: nextId() });
+				await Second.put({ id: nextId() });
+			});
+			assert.deepStrictEqual(waited, {
+				'confirmation-default-first': ['peer of confirmation-default-first'],
+				'confirmation-default-second': ['peer of confirmation-default-second'],
+			});
+		});
+
+		it('keeps what was checked for each of two overlapping commits', async function () {
+			if (isLMDB) this.skip();
+			const id = nextId();
+			await First.put({ id });
+			let checks = 0;
+			registerConfirmation(
+				() => {},
+				() => ++checks
+			);
+			const context = { replicatedConfirmation: 1 };
+			await transaction(context, async () => {
+				await First.put({ id, name: 'again' });
+				const [first, second] = [{}, {}];
+				context.transaction.refuseUnconfirmable(first);
+				context.transaction.refuseUnconfirmable(second);
+				assert.strictEqual(context.transaction.confirmationTarget(1, first).checkedPeers, 1);
+				assert.strictEqual(context.transaction.confirmationTarget(1, second).checkedPeers, 2);
+			});
+		});
+
 		it('refuses a default outside the non-negative integers', () => {
 			for (const value of [-1, 1.5, Number.NaN, '1'])
 				assert.throws(() => setReplicationConfirmationDefaults({ writes: value }), TypeError);

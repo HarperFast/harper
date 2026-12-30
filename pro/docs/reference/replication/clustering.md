@@ -116,14 +116,14 @@ A request for an existing `hostname` record that carries `revoked_certificates` 
 
 ### Remove Node
 
-Removes a Harper node from the cluster and stops all replication to and from that node. Run it on any member, naming the node to remove.
+Removes a Harper node from the cluster and stops all replication to and from that node. Run it on any member, naming the node to remove. If the node to remove knows that member only through a configured route, run it on the node to remove instead.
 
 <VersionBadge type="changed" version="v5.5.0" />
 
 A node accepts writes locally and sends them to its peers afterward, so a live node can hold writes no peer has received yet: writes accepted just before removal, while a peer link was down, or, for a sharded table, writes to records it does not own. `remove_node` does not delete the node's membership until those writes are on its peers:
 
 1. The node being removed stops accepting local writes. A write to it returns `503` ("This node is being removed from its cluster"). Transactions it already started commit. This fence is persisted, so the node stays fenced across a restart, except a restart that could have lost its latest writes (below). Writes it receives from peers still apply. The `system` database is not fenced.
-2. `remove_node` waits until every peer the node sends a database to reports that it has committed all of the node's writes to that database. A peer that does not subscribe to the database from the node says so and is not waited for. A database the node sends to no peer (configured local-only) is not drained. For a sharded database, a peer on another shard reports the records it owns. Each peer confirms with the next delivery checkpoint the node sends it, every 30 seconds, so even a node with nothing left to send takes up to 30 seconds to remove.
+2. `remove_node` waits until every peer the node sends a database to reports that it has committed all of the node's writes to that database. A peer that does not subscribe to the database from the node says so and is not waited for. A database the node sends to no peer is not drained: one left out of `replication.databases`, or any database on a node [configured](./overview.md#controlling-replication-flow) only to receive. For a sharded database, a peer on another shard reports the records it owns. Each peer confirms with the next delivery checkpoint the node sends it, every 30 seconds, so even a node with nothing left to send takes up to 30 seconds to remove.
 3. Then the node's membership is deleted, as before. The removed node accepts local writes again once it receives the removal notice, or when it is added to a cluster again with `add_node`.
 
 The wait has a limit (`timeout`, five minutes by default). When it runs out, the removal fails with `504` and names each peer that has not confirmed. The node stays fenced and stays a member until the removal completes or is cancelled. An `add_node` or `set_node` run on the node, or naming it from another node, also lifts a fence that was not finalized. Run `remove_node` again to resume the wait, or cancel the removal with `cancel: true`, which lets the node accept writes again.
@@ -132,11 +132,12 @@ The wait has a limit (`timeout`, five minutes by default). When it runs out, the
 
 - the node cannot be reached (it keeps retrying until `timeout`, since a restarting node is briefly unreachable),
 - the node runs a version that cannot fence its writes,
+- a peer it sends a database to knows the node only through a configured route, as in a cluster set up with routes that does not replicate `system`: that peer cannot show that it receives every table, so the wait runs until `timeout`,
 - the node is the only owner of a shard in a database's [shard map](./residency.md#installed-maps), so its records exist nowhere else,
 - a database is stored on LMDB, which keeps no origin floors to confirm delivery with,
 - a database keeps its tables in more than one storage root (per-table `path`),
 - the node's peers have yet to return its own writes after a start that could have lost the latest ones: one that followed an operating-system crash, power loss or reboot, or its first start on v5.5 ([cluster record locks](./overview.md#cluster-record-locks) wait for the same thing), or
-- no peer the node sends a database to subscribes to it, or, for a sharded database, no owner of one of its shards receives it from the node, so some of its writes exist only on that node.
+- no peer the node is configured to send a database to receives it, or, for a sharded database, no owner of one of its shards receives it from the node, so some of its writes exist only on that node.
 
 In the last five cases the node accepts local writes again, even when an earlier `remove_node` that timed out left it fenced, unless that removal was finalized.
 

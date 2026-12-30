@@ -70,6 +70,9 @@ export const CONFIRMATION_MARKERS_UNKNOWN = 0;
 export const CONFIRMATION_MARKERS_UNSUPPORTED = 1;
 export const CONFIRMATION_MARKERS_SUPPORTED = 2;
 export const RECORD_LOCK_HOMES_DIGEST_CHANGES_POSITION = allocate();
+// One Int32, written by that same connection: a count that only rises, odd while the connection leaves out a
+// replicating table.
+export const SEND_COVERAGE_POSITION = allocate();
 
 export const REPLICATION_SHARED_STATUS_SLOTS = 64;
 export const ALLOCATED_SLOTS = cursor;
@@ -93,14 +96,42 @@ export function homesDigestChangeWords(status: Float64Array): Int32Array {
 	return new Int32Array(status.buffer, status.byteOffset, status.length * 2);
 }
 
+const SEND_COVERAGE_WORD = SEND_COVERAGE_POSITION * 2;
+const coverageWords = (status: Float64Array) => new Int32Array(status.buffer, status.byteOffset, status.length * 2);
+
 /**
- * Zeroes every slot but the digest change word, whose count moves on instead: threads cache the digest
- * against it (`peerHomesDigestReader`), so a count set back could match a cache taken before the reset.
+ * The count, or undefined while a table is left out. A count that moved during a wait means a write may have been
+ * skipped, even if nothing is left out any more.
+ */
+export function fullSendCoverage(status: Float64Array): number | undefined {
+	const count = Atomics.load(coverageWords(status), SEND_COVERAGE_WORD);
+	return count & 1 ? undefined : count;
+}
+
+export function setSendCoverage(status: Float64Array, full: boolean): void {
+	const words = coverageWords(status);
+	for (;;) {
+		const count = Atomics.load(words, SEND_COVERAGE_WORD);
+		if (!(count & 1) === full) return;
+		if (Atomics.compareExchange(words, SEND_COVERAGE_WORD, count, count + 1) === count) return;
+	}
+}
+
+/** No count saved before this is trusted again: the sending thread skipped a record of a table it has not loaded. */
+export function noteSendCoverageLost(status: Float64Array): void {
+	Atomics.add(coverageWords(status), SEND_COVERAGE_WORD, 2);
+}
+
+/**
+ * Zeroes every slot but two counts, which move on instead, since a count set back could match one saved before the
+ * reset: the digest change word (`peerHomesDigestReader`) and the send coverage a confirmed write was checked with.
  */
 export function resetReplicationSharedStatus(status: Float64Array): boolean {
-	// Object.is: a digest prefix can read as -0 through the Float64 view.
-	if (status.every((slot, position) => position === RECORD_LOCK_HOMES_DIGEST_CHANGES_POSITION || Object.is(slot, 0)))
-		return false;
+	const isClear = (slot: number, position: number) =>
+		position === RECORD_LOCK_HOMES_DIGEST_CHANGES_POSITION ||
+		(position === SEND_COVERAGE_POSITION && fullSendCoverage(status) !== undefined) ||
+		Object.is(slot, 0); // a digest prefix can read as -0 through the Float64 view
+	if (status.every(isClear)) return false;
 	const words = homesDigestChangeWords(status);
 	const changeWord = RECORD_LOCK_HOMES_DIGEST_CHANGES_POSITION * 2;
 	// In flight like a writer, so no reader trusts a cached digest while the reset runs.
@@ -110,12 +141,16 @@ export function resetReplicationSharedStatus(status: Float64Array): boolean {
 		if (
 			position === RECORD_LOCK_HOMES_DIGEST_CHANGES_POSITION ||
 			position === RECORD_LOCK_HOMES_DIGEST_POSITION ||
+			position === SEND_COVERAGE_POSITION ||
 			status[position] === 0
 		)
 			continue;
 		status[position] = 0;
 		cleared = true;
 	}
+	if (fullSendCoverage(status) === undefined) cleared = true;
+	noteSendCoverageLost(status);
+	setSendCoverage(status, true);
 	// After the capability slot, so homeMap() refuses during the reset, and a publish before this exchange is cleared.
 	const record = new BigInt64Array(status.buffer, status.byteOffset, status.length);
 	if (Atomics.exchange(record, RECORD_LOCK_HOMES_DIGEST_POSITION, 0n) !== 0n) cleared = true;
