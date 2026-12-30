@@ -191,7 +191,7 @@ The native estimator can undercount (`getRecordCountCallerImpact.test.js`); only
 
 ## Source transactions are delimited per connection, and a transaction log holds one origin
 
-`Table.sourcedFrom` keeps one transaction per `txnStream` token (#1162). Each origin has its own log, keeping keys unique for exact resume. `onFailure` returning true holds the stream; `originFloors` merge only from streams passing it (`sourceTxnStreams.test.js`).
+`Table.sourcedFrom` keeps one transaction per `txnStream` token (#1162). Each origin has its own log, keeping keys unique for exact resume. `onFailure` returning true holds the stream; `originFloors` merge only from streams passing it (`sourceTxnStreams.test.js`). A held stream still commits later frames but calls neither `onCommit` nor `onFailure` for them; `onHeldSettle(committed)` tells the source whether such a frame's writes landed.
 
 ## Repeat writes to the same key in one transaction carry their state forward
 

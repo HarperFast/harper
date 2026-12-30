@@ -5,6 +5,8 @@
 import assert from 'node:assert';
 import { createRequire } from 'node:module';
 import { setTimeout as delay } from 'node:timers/promises';
+import { setFlagsFromString } from 'node:v8';
+import { runInNewContext } from 'node:vm';
 import { table } from '#src/resources/databases';
 import { transaction } from '#src/resources/transaction';
 import {
@@ -20,12 +22,16 @@ import {
 	recoveryStart,
 } from '#src/pro/replication/ownOriginRecovery';
 import {
+	claimRecoveredOwnMessage,
+	heldReturnedOwnEntry,
 	findOwnOriginRecoveryRange,
 	ORIGIN_CURSOR_OVERLAP_MS,
 	returnedByOwnOriginRecovery,
 	isHeldOwnMessage,
 	isHeldOwnWrite,
+	nextOwnMessageOccurrence,
 	ownMessagesLoggedAt,
+	settleRecoveredOwnMessage,
 } from '#src/pro/replication/replicationConnection';
 import {
 	buildLocalCapabilities,
@@ -321,6 +327,146 @@ describe('a returned own message', () => {
 			},
 		};
 		assert.strictEqual(ownMessagesLoggedAt(throwing, 5).size, 0);
+	});
+
+	describe('that the own log lost', () => {
+		// claims outlive a test in this process, so each test claims under its own epoch
+		let epoch = NOW;
+		beforeEach(() => epoch++);
+		const claim = (id, version, { key = 1000, tableId = Topics.tableId, db = database, at = epoch, occurrence } = {}) =>
+			claimRecoveredOwnMessage(auditStore, db, at, key, tableId, id, version, occurrence);
+		const fresh = (result, message) => assert.ok(result instanceof Int32Array, message);
+
+		it('is applied by the first return only, though it is found at no key', async () => {
+			await Topics.publish('lost', { n: 1 });
+			const { txnLogKey, version } = messageAt(logged(), 'lost');
+			assert.strictEqual(
+				isHeldOwnMessage(ownMessagesLoggedAt(auditStore, txnLogKey + 0.25), Topics.tableId, 'lost', version),
+				false
+			);
+			const first = claim('lost', version, { key: txnLogKey });
+			fresh(first, 'the first return applies it');
+			assert.strictEqual(claim('lost', version, { key: txnLogKey }), 'applying', 'a second peer returns it meanwhile');
+			settleRecoveredOwnMessage(first, true);
+			assert.strictEqual(claim('lost', version, { key: txnLogKey }), 'applied', 'a repeated pass returns it after');
+			settleRecoveredOwnMessage(first, false);
+			assert.strictEqual(
+				claim('lost', version, { key: txnLogKey }),
+				'applied',
+				'a late hand-back does not undo a commit'
+			);
+		});
+
+		it('keeps every other message, transaction, table, database and epoch apart', () => {
+			fresh(claim('news', 10));
+			fresh(claim('news', 11), 'another version');
+			fresh(claim('news', 10, { key: 1001 }), 'another transaction with the same explicit timestamp');
+			fresh(claim('sport', 10), 'another topic of the transaction, which a peer may return without the first');
+			fresh(claim(['room', 7], 10), 'a compound topic');
+			fresh(claim('news', 10, { tableId: Other.tableId }), 'another table of the transaction');
+			fresh(claim('news', 10, { db: 'otherDatabase' }), 'another database');
+			fresh(claim('news', 10, { at: epoch + 0.5 }), 'another epoch');
+			fresh(claim('news', 10, { occurrence: 1 }), 'the next same-topic message of the transaction');
+			assert.strictEqual(claim(['room', 7], 10), 'applying');
+		});
+
+		it('tells apart same-topic messages of one transaction, which share a version', async () => {
+			await transaction({}, async () => {
+				await Topics.publish('twice', { n: 1 });
+				await Topics.publish('twice', { n: 2 });
+			});
+			const entries = logged().filter((entry) => entry.type === 'message' && entry.recordId === 'twice');
+			assert.strictEqual(entries.length, 2);
+			assert.strictEqual(entries[0].version, entries[1].version, 'one version for the transaction');
+			const returned = () => {
+				const occurrences = new Map();
+				return entries.map((entry) =>
+					claim('twice', entry.version, {
+						key: entry.txnLogKey,
+						occurrence: nextOwnMessageOccurrence(occurrences, entry.tableId, entry.recordId, entry.version),
+					})
+				);
+			};
+			for (const result of returned()) fresh(result, 'each message of the first return applies');
+			assert.deepStrictEqual(returned(), ['applying', 'applying'], 'a second peer returns each');
+		});
+
+		it('is not held by a row that a put to the same id in its transaction wrote', async () => {
+			await transaction({}, async () => {
+				await Topics.put('shared', { id: 'shared' });
+				await Topics.publish('shared', { n: 1 });
+			});
+			const message = messageAt(logged(), 'shared');
+			const row = Topics.primaryStore.getEntry('shared');
+			assert.strictEqual(row.version, message.version, "the row carries the transaction's version");
+			const held = (type) =>
+				heldReturnedOwnEntry(
+					type,
+					row,
+					message.version,
+					ownMessagesLoggedAt(auditStore, message.txnLogKey + 0.25),
+					Topics.tableId,
+					'shared'
+				);
+			assert.strictEqual(held('put'), true, 'the put is held by its row');
+			assert.strictEqual(held('message'), false, 'the message the log lost is not');
+			const ownedBy = (nodeId, ownId) =>
+				heldReturnedOwnEntry('put', { ...row, nodeId }, row.version, undefined, Topics.tableId, 'shared', ownId);
+			assert.strictEqual(ownedBy(7, 7), true, 'a row written under a non-zero own id is held by that id');
+			assert.strictEqual(ownedBy(7, 0), false, "another node's row is not");
+			assert.strictEqual(
+				heldReturnedOwnEntry(
+					'message',
+					{ version: message.version },
+					message.version,
+					ownMessagesLoggedAt(auditStore, message.txnLogKey),
+					Topics.tableId,
+					'shared'
+				),
+				true,
+				'the message is held where the log still has it'
+			);
+		});
+
+		it('stays applied after its views are collected', async () => {
+			setFlagsFromString('--expose-gc');
+			const gc = runInNewContext('gc');
+			settleRecoveredOwnMessage(claim('collected', 10), true);
+			for (let i = 0; i < 3; i++) {
+				gc();
+				await new Promise(setImmediate);
+			}
+			assert.strictEqual(claim('collected', 10), 'applied');
+		});
+
+		it('is handed back to the next return when its frame fails or it is not queued', () => {
+			const first = claim('failed', 10);
+			assert.strictEqual(claim('failed', 10), 'applying');
+			settleRecoveredOwnMessage(first, false);
+			const retried = claim('failed', 10);
+			fresh(retried, 'the next return applies it');
+			assert.strictEqual(claim('failed', 10), 'applying');
+			settleRecoveredOwnMessage(retried, true);
+			assert.strictEqual(claim('failed', 10), 'applied');
+		});
+
+		it('is applied unclaimed when it cannot be claimed', () => {
+			assert.strictEqual(
+				claimRecoveredOwnMessage(auditStore, database, epoch, 1000, undefined, 'news', 10),
+				undefined,
+				'an unknown table'
+			);
+			assert.strictEqual(claimRecoveredOwnMessage({}, database, epoch, 1000, Topics.tableId, 'news', 10), undefined);
+			const failing = {
+				getUserSharedBuffer() {
+					throw new Error('no shared memory');
+				},
+			};
+			assert.strictEqual(
+				claimRecoveredOwnMessage(failing, database, epoch, 1000, Topics.tableId, 'news', 10),
+				undefined
+			);
+		});
 	});
 });
 
