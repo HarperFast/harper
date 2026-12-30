@@ -361,7 +361,7 @@ The check covers retention and database replacement, not ordering. A transaction
 
 ### `connect(target: RequestTarget, incomingMessages?: AsyncIterable): AsyncIterable`
 
-Called for WebSocket and Server-Sent Events connections. `incomingMessages` is provided for WebSocket connections (not SSE). Returns an `AsyncIterable` of messages to send to the client.
+Called for WebSocket and Server-Sent Events connections. `incomingMessages` is provided for WebSocket connections (not SSE). Returns an `AsyncIterable` of messages to send to the client. Harper stops sending from it when the user loses access, as it does for [`subscribe`](#subscribesubscriptionrequest-subscriptionrequest-context-promisesubscription).
 
 ---
 

@@ -26,7 +26,7 @@ import { parseQuery } from './search.ts';
 import { RequestTarget } from './RequestTarget.ts';
 import { when, promiseNormalize } from '../utility/when.ts';
 import { registerLiveSubscription } from '../server/liveSubscriptionAuth.ts';
-import { gateResult } from '../server/liveStream.ts';
+import { gateResult, settledResult } from '../server/liveStream.ts';
 import { rowAccessRulesVersion } from './rowAccess.ts';
 import type { JsonSchemaFragment } from './jsonSchemaTypes.ts';
 import { makeSchemaClass, type Contract, type SchemaClass } from './defineResource.ts';
@@ -1092,7 +1092,7 @@ function transactional(
 				if (loadAsInstance === false && options.method === 'publish') markStaticResourceInstance(resource);
 				const result = action(resource, query, context, data);
 				if (!isSubscribeAction) return result;
-				return when(result, (subscription: any) =>
+				return when(when(result, settledResult), (subscription: any) =>
 					registerLiveSubscriptionForContext(
 						subscription,
 						resource,

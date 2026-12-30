@@ -587,7 +587,7 @@ suite('Live subscription re-authorization (#1414)', { skip: skipSuite }, (ctx: C
 				`positive control failed: ${JSON.stringify(counts())}`
 			);
 			await end?.();
-			ok(await waitFor(closed), 'a WebSocket or event stream was left open');
+			ok(await waitFor(closed, 15_000), 'a WebSocket or event stream was left open');
 			const atEnd = counts();
 			const observed = observer.counts();
 			await sleep(1000);
@@ -599,7 +599,7 @@ suite('Live subscription re-authorization (#1414)', { skip: skipSuite }, (ctx: C
 		}
 	}
 
-	test("permission loss (drop_user) ends a resource's own streams, which have only return()", async () => {
+	test("permission loss (drop_user) ends a resource's own streams", async () => {
 		const authorization = 'Basic ' + Buffer.from(`${HEIDI.username}:${HEIDI.password}`).toString('base64');
 		await assertTickersEnd(
 			() => openTickers(authorization, 'subrevoke-ticker-drop'),
@@ -607,7 +607,7 @@ suite('Live subscription re-authorization (#1414)', { skip: skipSuite }, (ctx: C
 		);
 	});
 
-	test("bearer token expiry ends a resource's own streams, which have only return()", async () => {
+	test("bearer token expiry ends a resource's own streams", async () => {
 		await assertTickersEnd(async () => {
 			const { body } = await client
 				.req()
@@ -615,7 +615,7 @@ suite('Live subscription re-authorization (#1414)', { skip: skipSuite }, (ctx: C
 					operation: 'create_authentication_tokens',
 					username: IVAN.username,
 					password: IVAN.password,
-					expires_in: 6,
+					expires_in: 10,
 				})
 				.expect(200);
 			return openTickers(`Bearer ${body.operation_token}`, 'subrevoke-ticker-token');

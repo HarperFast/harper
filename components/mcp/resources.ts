@@ -538,9 +538,7 @@ async function acquireChangeStream(
 		throw err;
 	}
 	if (isChangeStream(result)) return result;
-	// one that can only be iterated synchronously
-	if (typeof (result as Iterable<unknown> | null)?.[Symbol.iterator] === 'function')
-		release(uri, () => releaseStream(result));
+	if (result) release(uri, () => releaseStream(result));
 	return null;
 }
 
