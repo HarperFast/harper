@@ -1,0 +1,17 @@
+type ShortTtlMedia @table(expiration: 2, eviction: 1) @export {
+	id: String @primaryKey
+	label: String @indexed
+	payload: Blob
+}
+
+type LongTtlMedia @table(expiration: 600, eviction: 600) @export {
+	id: String @primaryKey
+	label: String @indexed
+	payload: Blob
+}
+
+type PlainExpiryAsset @table @export {
+	id: String @primaryKey
+	tag: String @indexed
+	payload: Blob
+}

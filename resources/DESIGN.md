@@ -163,7 +163,7 @@ Every write producer passes `DatabaseTransaction.admitRequestWrite()` (405); pro
 
 ## A past-expiry record stays queryable until eviction
 
-Eviction trails expiry (`ttlCleanupInterval.test.js`): search returns expired rows (caching tables' loaded selects refresh); with no source get, get, only-if-cached (504) and subscribe hide them (`isHiddenExpiry`, `onlyIfCachedExpiry.test.js`).
+Eviction trails expiry (`ttlCleanupInterval.test.js`): search returns expired rows (caching tables' loaded selects refresh); with no source get, get, only-if-cached (504) and subscribe hide them (`isHiddenExpiry`, `onlyIfCachedExpiry.test.js`). An audit entry's `expiresAt` of -1 states no expiry; one with none takes the applying node's default (`explicitNoExpiryAudit.test.js`).
 
 ## RocksDB range activity and snapshot expiration
 

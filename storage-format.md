@@ -133,7 +133,7 @@ byte, and it precedes this word, so a reader cannot consult a flag before decidi
 | 512 (0x200)      | HAS_CURRENT_RESIDENCY_ID     | Current residency ID included            |
 | 1024 (0x400)     | HAS_PREVIOUS_RESIDENCY_ID    | Previous residency ID included           |
 | 2048 (0x800)     | HAS_ORIGINATING_OPERATION    | Originating operation type included      |
-| 4096 (0x1000)    | HAS_EXPIRATION_EXTENDED_TYPE | Expiration timestamp included            |
+| 4096 (0x1000)    | HAS_EXPIRATION_EXTENDED_TYPE | Expiration timestamp included; -1: never |
 | 8192 (0x2000)    | HAS_BLOBS                    | Binary blob data included                |
 | 16384 (0x4000)   | HAS_ADDITIONAL_AUDIT_REFS    | Additional audit references included     |
 | 32768 (0x8000)   | LOCAL_ONLY                   | Never forwarded to replication peers     |
