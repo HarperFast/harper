@@ -847,7 +847,8 @@ export type TransactionWrite = {
 	// a retry round that takes an early return doesn't leave the prior round's state behind.
 	// `unchanged`: staged by a write that left the record as it found it (a publish), with no earlier
 	// write in this transaction having changed it either.
-	stagedEntry?: Partial<Entry> & { unchanged?: boolean };
+	// `invalidates`: staged by an invalidate, which bounds an older full update staged after it.
+	stagedEntry?: Partial<Entry> & { unchanged?: boolean; invalidates?: boolean };
 	// A later attribute patch needs the complete write even when stagedEntry is a local index stub.
 	completeResidencyRecord?: any;
 	// a later write to the same key in this transaction replaced (or deleted) the record this write
