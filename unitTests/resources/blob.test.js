@@ -1929,13 +1929,27 @@ describe('Blob test', () => {
 
 		it('retries a short header until the PENDING marker is visible', async () => {
 			await startReceive(20000);
-			await readPrefix();
-			truncateSync(filePath, 4);
-			const reading = reader.read();
-			const stillWaiting = Symbol();
-			assert.strictEqual(await Promise.race([reading, delay(60).then(() => stillWaiting)]), stillWaiting);
-			await abortReceive();
-			await assert.rejects(reading, { statusCode: 503, message: /Blob pending replication/ });
+			const readingBlob = new AsyncLocalStorage();
+			const headerRetried = Promise.withResolvers();
+			let retries = 0;
+			const hook = createHook({
+				init(_id, type) {
+					// a read already in flight at the truncation can schedule the first retry
+					if (type === 'Timeout' && readingBlob.getStore() && ++retries === 2) headerRetried.resolve();
+				},
+			});
+			try {
+				reader = readingBlob.run(true, () => blob.stream().getReader());
+				await readingBlob.run(true, () => readPrefix());
+				truncateSync(filePath, 4);
+				hook.enable();
+				const reading = reader.read();
+				await Promise.race([reading, headerRetried.promise]);
+				await abortReceive();
+				await assert.rejects(reading, { statusCode: 503, message: /Blob pending replication/ });
+			} finally {
+				hook.disable();
+			}
 		});
 
 		it('keeps a short header retryable for a read that started during the write', async () => {
