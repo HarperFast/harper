@@ -35,14 +35,14 @@ jobs:
     runs-on: ubuntu-latest
     # A job that hits this cap is reported as `cancelled`, not `failure`, so it reads as non-red
     # on a required check. Every step below is capped in its own right and this sits above the
-    # largest shard's sum (48 on `main`, crash backtraces included), so a stall surfaces as a step
+    # largest shard's sum (46 on `main`, crash backtraces included), so a stall surfaces as a step
     # failure and this stays a backstop.
     timeout-minutes: 50
     strategy:
       fail-fast: false
       matrix:
         node-version: ${{ fromJSON((github.event_name == 'schedule' || github.event.inputs.node-version == 'all' || github.event_name == 'push' && github.ref_name != 'main') && '[22, 24, 26]' || github.event.inputs.node-version && format('[{0}]', github.event.inputs.node-version) || '[24, 26]') }}
-        shard: [main, components, server, resources-core-a-n, resources-core-o-z, resources-indexes, lmdb]
+        shard: [main, components, server, dataLayer, resources-core-a-n, resources-core-o-z, resources-indexes, lmdb]
         # harper#3349: LMDB segfaults intermittently in this shard, and every leg gates `Unit Test`.
         exclude: ${{ fromJSON(github.event_name == 'pull_request' && '[{"shard":"lmdb","node-version":24}]' || '[]') }}
         # `.mocharc.json` sets `timeout: 0`, so nothing inside a suite can time out on its own —
@@ -61,17 +61,21 @@ jobs:
         # The resources shards partition the suite by file name, so a file added later lands in
         # exactly one of them; AGENTS.md carries the pattern. They are the only default-engine run
         # of that tree as a whole — `hnsw-plane` below and the Windows gate each run one file out
-        # of it — so `check:unit-partition` in the lint job fails a glob edit that drops or doubles a file.
+        # of it — so `check:unit-partition` in the lint job fails a glob edit that drops or doubles a file,
+        # here or in the directory split of `test:unit:main`.
         include:
           - shard: main
             script: test:unit:main:core
-            timeout: 12
+            timeout: 10
           - shard: components
             script: test:unit:main:components
             timeout: 8
           - shard: server
             script: test:unit:main:server
             timeout: 13
+          - shard: dataLayer
+            script: test:unit:main:dataLayer
+            timeout: 12
           - shard: resources-core-a-n
             script: test:unit:resources:core:a-n
             timeout: 11
