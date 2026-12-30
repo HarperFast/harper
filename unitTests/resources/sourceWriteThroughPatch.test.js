@@ -384,11 +384,16 @@ describe('Incremental writes through a caching table to its source', function ()
 				assert.strictEqual(origin.puts.length, 0);
 			});
 
-			it('gives a reader a Buffer the source answers with, and does not cache it', async function () {
+			it('does not merge into a Buffer that a read cached', async function () {
 				origin.answer = Buffer.from('original');
-				assert.strictEqual((await Table.get('buffer', {})).type, 'Buffer');
-				await waitFor(() => !Table.primaryStore.hasLock('buffer'));
-				assert.strictEqual(Table.primaryStore.getEntry('buffer')?.value, undefined);
+				await Table.get('buffer');
+				await filled(Table, 'buffer');
+				assert.strictEqual(Table.primaryStore.getEntry('buffer').value.type, 'Buffer');
+				origin.answer = undefined;
+				seed(origin, 'buffer');
+				await Table.patch('buffer', { title: 'patched' });
+				assert.strictEqual(origin.gets, 2);
+				await assertOrigin(origin, 'buffer', { title: 'patched' });
 			});
 
 			it('does not tell the writer what the source answered with an error', async function () {
@@ -1604,6 +1609,31 @@ describe('Incremental writes through a caching table to its source', function ()
 			);
 			assert.strictEqual(origin.puts.length, 0);
 			await assertOrigin(origin, 'field', { title: 'patched', price: 20 });
+		});
+
+		it('is given the change when its constructor needs a request', async function () {
+			const origin = makeOrigin();
+			const context = { user: { username: 'ann' } };
+			class NeedsUser extends classSource(origin, ['put']) {
+				constructor(id, context) {
+					super(id, context);
+					this.caller = context.user.username;
+				}
+			}
+			const Table = cachingTable(
+				class extends NeedsUser {
+					patch = (update) => merge(origin, this.getId(), { ...update, revision: this.caller });
+				}
+			);
+			seed(origin, 'called');
+			await Table.patch('called', { title: 'patched' }, context);
+			await assertOrigin(origin, 'called', { title: 'patched', revision: 'ann' });
+			// without a patch, it is refused as any class whose patch cannot be found
+			await assert.rejects(
+				async () => cachingTable(NeedsUser).patch('called', { title: 'again' }, context),
+				(error) => error.statusCode === 405
+			);
+			assert.strictEqual(origin.puts.length, 0);
 		});
 	});
 

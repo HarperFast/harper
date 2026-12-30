@@ -808,6 +808,12 @@ function isStoredResponse(record: any, computed?: Set<string>): boolean {
 		('data' in record || computed?.has('body') || record.body instanceof Blob)
 	);
 }
+// What it stores for one that answers with a Buffer, whose toJSON returns an object.
+function isStoredBuffer(record: any, computed?: Set<string>): boolean {
+	return Boolean(
+		(computed?.has('type') || record.type === 'Buffer') && (computed?.has('data') || Array.isArray(record.data))
+	);
+}
 // A list, bytes, a Map, a Blob and any fetch's Response have a tag of their own.
 function holdsFields(value: any): boolean {
 	return Object.prototype.toString.call(value) === '[object Object]';
@@ -861,7 +867,7 @@ function patchesByField(source: any): boolean {
 		try {
 			patches = source.getResource === defaultGetResource && Boolean(new source(null, {}).patch);
 		} catch {
-			patches = false; // its constructor needs a request
+			patches = true; // its constructor needs the request, which the static gives it: that finds the `patch` or refuses
 		}
 		fieldPatchers.set(source, patches);
 	}
@@ -16024,10 +16030,12 @@ export function makeTable(options): TableResourceClass {
 			try {
 				// the count is read first: a write counts itself out after its commit, which the read below then sees
 				if (!sourceWritePending(id, write, transaction)) local = latestCommittedEntry(id);
+				const computed = primaryStore.encoder.resolvedAttributeNames;
 				servable =
 					isServableToWaiter(local) &&
 					holdsFields(local.value) &&
-					!isStoredResponse(local.value, primaryStore.encoder.resolvedAttributeNames);
+					!isStoredResponse(local.value, computed) &&
+					!isStoredBuffer(local.value, computed);
 			} catch (error) {
 				releaseRecordLock(id);
 				throw error;
@@ -17513,13 +17521,10 @@ export function makeTable(options): TableResourceClass {
 								if (status !== 200 && !writeBase) updatedRecord.status = status;
 							}
 						}
-						const answer = updatedRecord;
-						if (writeBase) assertHoldsFields(id, answer);
-						if (typeof answer.toJSON === 'function') {
-							updatedRecord = answer.toJSON();
+						if (writeBase) assertHoldsFields(id, updatedRecord);
+						if (typeof updatedRecord.toJSON === 'function') {
+							updatedRecord = updatedRecord.toJSON();
 							if (writeBase) assertHoldsFields(id, updatedRecord);
-							// a Buffer's is an object, which a later partial update would take for the record
-							else if (!holdsFields(answer) && takesWholeRecords(source)) sourceContext.noCacheStore = true;
 						}
 						// updatedRecord may still be a frozen record (e.g. a reused existingRecord); copy-on-mutate
 						// before stamping the primary key and created/updated times below (records are immutable —
