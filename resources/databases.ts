@@ -113,8 +113,12 @@ import {
 	databaseCommitsSuspended,
 	getDatabaseCommitDrainTimeoutMilliseconds,
 	permanentlySuspendDatabaseCommits,
+	settleCommitsStagedBefore,
 	suspendDatabaseCommits,
 } from './DatabaseTransaction.ts';
+import { adoptIndexDescriptor, indexHandleSuperseded, publishClearedBuild } from './indexHandoff.ts';
+import { derivedIndexRunnerLockKey, requireDerivedIndexRebuild } from './derivedIndexRuntime.ts';
+import { DERIVED_INDEX_CURSOR_KEY } from './indexes/hnswDerivedIndex.ts';
 import { replayLogs } from './replayLogs.ts';
 import {
 	assertFullTextActivationSupported,
@@ -127,6 +131,7 @@ import {
 	acquireFullTextRetirementFence,
 	fullTextClearInProgress,
 	fullTextRetirementInProgress,
+	waitForFullTextClear,
 } from './derivedIndexRegistry.ts';
 import { RocksIndexStore } from './RocksIndexStore.ts';
 import {
@@ -2460,20 +2465,18 @@ function initStores(
 				// now load the non-primary keys, opening the dbs as necessary for indices
 				if (opensIndexStore(attribute)) {
 					const current = indices[attribute.name];
-					// A thread that never declares the schema learns of a change between a plain and a custom
-					// index only here; keeping its old store would write entries the other kind cannot read.
+					let index = current;
 					// The superseded store stays open for any operation still using it, as indexFor leaves it.
 					if (
 						!current ||
 						(rootStore instanceof RocksDatabase &&
-							current.customIndex?.constructor !== CUSTOM_INDEXES[attribute.indexed.type])
+							indexHandleSuperseded(current, indexDefinitionOf(attribute.indexed), attribute.indexFormat))
 					) {
-						const dbi = openIndex(attribute.key, rootStore, attribute, primaryAttribute.generation, openedStores);
-						indices[attribute.name] = dbi;
-						indices[attribute.name].indexNulls = attribute.indexNulls;
-					}
-					// the only way a thread that never declares the schema reaches Table.indices
-					indices[attribute.name].isIndexing = !!attribute.indexingPID;
+						index = openIndex(attribute.key, rootStore, attribute, primaryAttribute.generation, openedStores);
+						indices[attribute.name] = index;
+					} else current.customIndex?.applySearchOptions?.(attribute.indexed);
+					index.indexNulls = attribute.indexNulls;
+					adoptIndexDescriptor(index, attribute, current);
 					const existingAttribute = existingAttributes.find(
 						(existingAttribute) => existingAttribute.name === attribute.name
 					);
@@ -4497,13 +4500,14 @@ function openIndex(
 		installCustomIndex(dbi);
 	}
 	function installCustomIndex(indexStore: any) {
+		indexStore.definition = indexDefinitionOf(attribute.indexed);
+		indexStore.indexFormat = attribute.indexFormat;
+		indexStore.awaitingClear = false;
+		indexStore.changedAt = 0;
 		if (!attribute.indexed.type) return;
 		const CustomIndex = CUSTOM_INDEXES[attribute.indexed.type];
 		if (CustomIndex) {
 			indexStore.customIndex = new CustomIndex(indexStore, attribute.indexed);
-			// derived state whose maintaining option is now off must not linger to be adopted
-			// stale on a later re-enable
-			indexStore.customIndex.cleanupDisabledPlane?.();
 		} else {
 			logger.error(`The indexing type '${attribute.indexed.type}' is unknown`);
 		}
@@ -5797,7 +5801,7 @@ function declareTable<TableResourceType>(target: TableTarget, tableDefinition: T
 								attributesDbi.put(dbiKey, { ...durableDescriptor, indexFormat: attribute.indexFormat });
 							}
 						}
-						if (attributeDescriptor.indexingPID) dbi.isIndexing = true;
+						adoptIndexDescriptor(dbi, attributeDescriptor, indices[attribute.name]);
 						dbi.indexNulls = attribute.indexNulls;
 						indices[attribute.name] = dbi;
 					}
@@ -5806,21 +5810,7 @@ function declareTable<TableResourceType>(target: TableTarget, tableDefinition: T
 			}
 
 			// note that non-indexed attributes do not need a dbi
-			// Some index options affect only search, not the stored structure (e.g. HNSW's
-			// efConstructionSearch). Changing those should persist the new metadata but NOT trigger a
-			// reindex. A custom index declares such keys via a static `searchOnlyOptions`.
 			const indexType = attribute.indexed && typeof attribute.indexed === 'object' ? attribute.indexed.type : undefined;
-			const searchOnlyOptions: string[] = (indexType && CUSTOM_INDEXES[indexType]?.searchOnlyOptions) || [];
-			const stripSearchOnly = (indexed: any): any => {
-				if (!indexed || typeof indexed !== 'object' || searchOnlyOptions.length === 0) return indexed;
-				const copy = { ...indexed };
-				for (const key of searchOnlyOptions) delete copy[key];
-				return copy;
-			};
-			// Canonical key for the structural (reindex-triggering) comparison only: strip search-only
-			// options, then sort keys and coerce numeric-looking string scalars so a representation-only
-			// difference (key order, string-vs-number) does not force a needless rebuild. harper#1357
-			const canonicalIndexKey = (indexed: any) => JSON.stringify(canonicalizeIndexOptions(stripSearchOnly(indexed)));
 			// A checkpoint certifies rows indexed under the old computation (`version` is how application code signals one)
 			// `true` and `{}` both mean a bare @computed
 			const computedShape = (computed: any) =>
@@ -5849,9 +5839,9 @@ function declareTable<TableResourceType>(target: TableTarget, tableDefinition: T
 				JSON.stringify(attributeDescriptor?.decide) !== JSON.stringify(attribute.decide) ||
 				fieldsDiffer(attributeDescriptor, attribute, DECLARED_METADATA_FIELDS);
 			// structure-affecting difference (drives reindex) — ignores search-only option changes and
-			// representation-only differences (key order, string-vs-number) via canonicalIndexKey
+			// representation-only differences (key order, string-vs-number) via structuralIndexKey
 			const indexOptionsStructurallyChanged =
-				canonicalIndexKey(attributeDescriptor?.indexed) !== canonicalIndexKey(attribute.indexed);
+				structuralIndexKey(attributeDescriptor?.indexed) !== structuralIndexKey(attribute.indexed);
 			const structurallyChanged = commonChanged || indexOptionsStructurallyChanged;
 			if (attribute.indexed) {
 				// The restart generation that owns any in-progress build of this index. Use the
@@ -5871,6 +5861,7 @@ function declareTable<TableResourceType>(target: TableTarget, tableDefinition: T
 				// 'versioned', write versioned nodes, and on the next load re-derive 'legacy' from the
 				// now-non-empty store, opening versioned data with the legacy decoder (silent corruption).
 				// (Scoped by attribute.indexFormat != null: only RocksDB custom-object indexes set it.)
+				let storedRow = attributeDescriptor ?? attribute;
 				const indexFormatNeedsPersist =
 					attribute.indexFormat != null && attributeDescriptor?.indexFormat !== attribute.indexFormat;
 				if (
@@ -5897,7 +5888,16 @@ function declareTable<TableResourceType>(target: TableTarget, tableDefinition: T
 						// an index left unregistered while records changed still holds their old entries, and only a
 						// build clears them
 						if (!hasExistingData) for (const _key of dbi.getKeys({ limit: 1 })) hasExistingData = true;
-						if (hasExistingData) {
+						const indexOptionsChanged =
+							structuralIndexKey(attributeDescriptor?.indexed) !== structuralIndexKey(attribute.indexed);
+						// until its reload, another thread writes the first records under the previous options
+						const previousType = attributeDescriptor?.indexed?.type;
+						const definitionChanged =
+							rootStore instanceof RocksDatabase &&
+							Boolean(attributeDescriptor?.indexed) &&
+							Boolean(indexType || previousType) &&
+							indexOptionsChanged;
+						if (hasExistingData || definitionChanged) {
 							// When the index definition itself has structurally changed (different distance
 							// metric, M, quantization, etc.), any
 							// previous lastIndexedKey checkpoint is for a graph built under the old options —
@@ -5906,8 +5906,6 @@ function declareTable<TableResourceType>(target: TableTarget, tableDefinition: T
 							// For pure crash-recovery (same options, different PID/restartNumber) — including a
 							// representation-only option difference — preserve the checkpoint so the backfill
 							// resumes rather than restarts. Canonicalized to match structurallyChanged above.
-							const indexOptionsChanged =
-								canonicalIndexKey(attributeDescriptor?.indexed) !== canonicalIndexKey(attribute.indexed);
 							// Only a checkpoint runIndexing stamped with its own key resumes: earlier releases advanced
 							// lastIndexedKey past failed and unflushed index writes, so any other is a full rebuild.
 							const uncertifiedCheckpoint =
@@ -5940,7 +5938,7 @@ function declareTable<TableResourceType>(target: TableTarget, tableDefinition: T
 								!hnswAutoVersionDisabled() &&
 								attribute.lastIndexedKey === undefined
 							) {
-								attribute.indexFormat = 'versioned';
+								attribute.indexFormat = dbi.indexFormat = 'versioned';
 								armVersionedIndexEncoder(dbi, rootStore);
 							}
 							claimIndexBuild(attribute, dbi, currentRestartGeneration);
@@ -5986,14 +5984,12 @@ function declareTable<TableResourceType>(target: TableTarget, tableDefinition: T
 					if (attribute.indexNulls === undefined && attributeDescriptor?.indexNulls !== undefined)
 						attribute.indexNulls = attributeDescriptor.indexNulls;
 					attributesDbi.put(dbiKey, attribute);
+					storedRow = attribute;
 				}
 				if (attribute.checkpointAlgorithm === undefined && attributeDescriptor?.checkpointAlgorithm !== undefined)
 					attribute.checkpointAlgorithm = attributeDescriptor.checkpointAlgorithm;
-				// If a migration is in progress (indexingPID set), any newly opened dbi must also
-				// reflect isIndexing = true. A resetDatabases() during an active runIndexing creates
-				// a new dbi object; without this, queries could use the new dbi (isIndexing = false)
-				// and return incomplete results while the backfill is still running.
-				if (attributeDescriptor?.indexingPID) dbi.isIndexing = true;
+				// A build in progress, claimed here or by another thread, holds queries off a newly opened handle too.
+				adoptIndexDescriptor(dbi, storedRow, indices[attribute.name]);
 				if (attributeDescriptor?.indexNulls && attribute.indexNulls === undefined) attribute.indexNulls = true;
 				dbi.indexNulls = attribute.indexNulls;
 				indices[attribute.name] = dbi;
@@ -6341,6 +6337,23 @@ function declareTable<TableResourceType>(target: TableTarget, tableDefinition: T
 	}
 }
 /**
+ * Canonical key of the options that shape what an index stores. It leaves out search-only options (a custom
+ * index's static `searchOnlyOptions`), sorts keys and coerces numeric-looking string scalars, so neither a
+ * search setting nor a representation-only difference forces a rebuild. harper#1357
+ */
+function structuralIndexKey(indexed: any): string {
+	const searchOnlyOptions: string[] | undefined = CUSTOM_INDEXES[indexed?.type]?.searchOnlyOptions;
+	if (searchOnlyOptions) {
+		indexed = { ...indexed };
+		for (const key of searchOnlyOptions) delete indexed[key];
+	}
+	return JSON.stringify(canonicalizeIndexOptions(indexed));
+}
+/** What an open handle of the index is for; every plain index stores the same thing. */
+function indexDefinitionOf(indexed: any): string {
+	return indexed?.type ? structuralIndexKey(indexed) : '';
+}
+/**
  * Stable structural form for deciding whether an index must be rebuilt. `coerceZero` extends numeric
  * coercion to zero; a truthiness-sensitive numeric option must normalize its value before using it.
  */
@@ -6373,19 +6386,19 @@ export function canonicalizeIndexOptions(value: any, coerceZero = false): any {
 // Bumped when a change alters which keys a checkpoint may certify. A descriptor stamped by any other
 // version resumes as uncertified (full rebuild) rather than being trusted, and a completed index keeps
 // the stamp of the build that wrote it.
-export const CHECKPOINT_ALGORITHM = 4;
+export const CHECKPOINT_ALGORITHM = 6;
 // CHECKPOINT_ALGORITHM's certification, plus: every row it covers of an application-computed attribute was
 // computed by a registered resolver. An unresolved stamp on such an attribute is rebuilt once a resolver registers.
-export const RESOLVED_CHECKPOINT_ALGORITHM = 5;
-// The resolved stamp of builds that could write an entry from a row a writer had since replaced (harper#2099).
-// Their rows were still computed by a resolver, so a completed index is not rebuilt for one; their checkpoints
-// are not resumed.
-export const UNGUARDED_RESOLVED_CHECKPOINT_ALGORITHM = 3;
+export const RESOLVED_CHECKPOINT_ALGORITHM = 7;
+// The resolved stamps of builds that could write an entry from a row a writer had since replaced (3, harper#2099),
+// and that could lose a custom index's row to a concurrent write (5, harper#5724). Their rows were still computed
+// by a resolver, so a completed index is not rebuilt for one; their checkpoints are not resumed.
+const EARLIER_RESOLVED_CHECKPOINT_ALGORITHMS: readonly unknown[] = [3, 5];
 function isCertifiedCheckpointAlgorithm(algorithm: unknown): boolean {
 	return algorithm === CHECKPOINT_ALGORITHM || algorithm === RESOLVED_CHECKPOINT_ALGORITHM;
 }
 function isResolvedCheckpointAlgorithm(algorithm: unknown): boolean {
-	return algorithm === RESOLVED_CHECKPOINT_ALGORITHM || algorithm === UNGUARDED_RESOLVED_CHECKPOINT_ALGORITHM;
+	return algorithm === RESOLVED_CHECKPOINT_ALGORITHM || EARLIER_RESOLVED_CHECKPOINT_ALGORITHMS.includes(algorithm);
 }
 // Computed by code the catalog does not hold (a function `from` or a setComputedAttribute resolver), so a
 // thread without that code builds its index with undefined values.
@@ -6560,6 +6573,7 @@ export function requestComputedIndexRepair(Table: any): void {
 			for (const field of ['lastIndexedKey', 'checkpointCertified', 'indexingFailed']) delete attribute[field];
 			Object.defineProperty(attribute, 'key', { value: key, configurable: true });
 			armIndexBuild(attribute, Table.indices[attribute.name]);
+			adoptIndexDescriptor(Table.indices[attribute.name], attribute);
 			logger.info(`reindex ${Table.databaseName}.${Table.tableName}.${attribute.name}: reason=resolver-registered`);
 			building.push(attribute);
 		}
@@ -6695,6 +6709,222 @@ async function markAbandonedIndexBuild(Table, rootStore, buildIds: Map<any, stri
 		}
 	}
 }
+let indexHandoffTimeoutMs = 10 * 60_000;
+export function setIndexHandoffTimeout(ms: number): number {
+	const previous = indexHandoffTimeoutMs;
+	indexHandoffTimeoutMs = ms;
+	return previous;
+}
+const INDEX_HANDOFF_RETRY_MS = 5000;
+const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** One thread's part in an index build handoff (index-build-handoff.md); it throws rather than acknowledge a reload that did not take. */
+export async function adoptIndexBuilds(message: {
+	schema: string;
+	table: string;
+	branchPath?: string;
+	rootPath?: string;
+	indexBuilds: Record<string, string>;
+}): Promise<void> {
+	const { schema, table: tableName, branchPath, rootPath, indexBuilds } = message;
+	let loaded: any;
+	try {
+		loaded = branchPath ? { [schema]: reloadBranchAt(branchPath) } : resetDatabases();
+	} catch (error) {
+		// a finished build has no further round
+		if (Object.keys(indexBuilds).length === 0) void reloadUntilLoaded(schema, tableName, branchPath);
+		throw error;
+	}
+	// another name of the same directory has index handles of its own
+	for (const databaseName of new Set([schema, ...(rootPath ? loadedDatabaseNamesAt([rootPath]) : [])])) {
+		const Table = loaded[databaseName]?.[tableName];
+		if (!Table) continue;
+		let changedAt = 0;
+		for (const name in indexBuilds) {
+			const descriptor = Table.dbisDB.getSync(`${tableName}/${name}`);
+			// a later claim has its own round
+			if (descriptor?.indexingBuildId !== indexBuilds[name]) continue;
+			const index = Table.indices[name];
+			if (
+				index?.buildId !== indexBuilds[name] ||
+				indexHandleSuperseded(index, indexDefinitionOf(descriptor.indexed), descriptor.indexFormat)
+			)
+				throw new Error(`Index ${databaseName}.${tableName}.${name} could not be reopened for its rebuild`);
+			changedAt = Math.max(changedAt, index.changedAt);
+		}
+		if (changedAt > 0) await settleCommitsStagedBefore(Table.primaryStore.rootStore, changedAt);
+	}
+}
+
+async function reloadUntilLoaded(schema: string, tableName: string, branchPath?: string): Promise<void> {
+	const held: any = databases[schema]?.[tableName];
+	for (let retryDelay = 100; ; retryDelay = Math.min(retryDelay * 2, 30_000)) {
+		await new Promise((resolve) => setTimeout(resolve, retryDelay).unref());
+		if (!branchPath && held?.primaryStore.rootStore.status === 'closed') return;
+		try {
+			if (branchPath) reloadBranchAt(branchPath);
+			else getDatabases();
+			return;
+		} catch (error) {
+			logger.warn(`Could not reload ${schema}.${tableName} since an index build of it finished`, error);
+		}
+	}
+}
+
+/** Returns the attributes left to scan. See index-build-handoff.md. */
+async function handOffIndexStores(Table, attributes, buildIds: Map<any, string>, branchPath?: string): Promise<any[]> {
+	const { rootStore } = Table.primaryStore;
+	const deadline = Date.now() + indexHandoffTimeoutMs;
+	const label = `${Table.databaseName}.${Table.tableName}`;
+	const isOwned = (attribute) =>
+		!generationSuperseded(Table) && Table.dbisDB.getSync(attribute.key)?.indexingBuildId === buildIds.get(attribute);
+	const adoptOnEveryThread = async (building: any[]): Promise<any[]> => {
+		let retryDelay = 50;
+		for (;;) {
+			building = building.filter(isOwned);
+			if (building.length === 0) return building;
+			const message = new SchemaEventMsg(
+				process.pid,
+				'schema-change',
+				Table.databaseName,
+				Table.tableName,
+				undefined,
+				branchPath
+			);
+			message.rootPath = rootStore.path;
+			message.indexBuilds = Object.fromEntries(building.map((attribute) => [attribute.name, buildIds.get(attribute)]));
+			try {
+				await signalling.signalIndexBuilds(message, Math.max(1, Math.min(30_000, deadline - Date.now())));
+				return building.filter(isOwned);
+			} catch (error) {
+				if (!building.some(isOwned)) return [];
+				if (Date.now() + retryDelay >= deadline)
+					throw new Error(`Not every thread released the indexes of ${label} for their rebuild`, { cause: error });
+				logger.warn(`Waiting for every thread to release the indexes of ${label} before rebuilding them`, error);
+				await delay(retryDelay);
+				retryDelay = Math.min(retryDelay * 2, INDEX_HANDOFF_RETRY_MS);
+			}
+		}
+	};
+	// The runner lock also excludes a superseded build whose clear is still running. It is polled because
+	// rocksdb-js aborts the process on an unlock callback left by a terminated worker.
+	const lockStore = async (attribute, lockKey: string): Promise<boolean> => {
+		let retryDelay = 5;
+		while (isOwned(attribute)) {
+			if (rootStore.tryLock(lockKey)) return true;
+			if (Date.now() + retryDelay >= deadline)
+				throw new Error(`The previous owner of index ${label}.${attribute.name} did not release it for its rebuild`);
+			await delay(retryDelay);
+			retryDelay = Math.min(retryDelay * 2, 250);
+		}
+		return false;
+	};
+	const whileOwningStore = async (attribute, run: () => Promise<void>) => {
+		const lockKey = derivedIndexRunnerLockKey(`hnsw:${attribute.dbi.name}`);
+		if (!(await lockStore(attribute, lockKey))) return;
+		try {
+			if (isOwned(attribute)) await run();
+		} finally {
+			rootStore.unlock(lockKey);
+		}
+	};
+	const clearStore = (index) => (index.clearAsync ? index.clearAsync() : index.clear());
+
+	for (const attribute of attributes) {
+		if (attribute.lastIndexedKey == null) continue;
+		// with a checkpoint on its row the store would look filled, to other threads and to a build after a crash
+		delete attribute.lastIndexedKey;
+		delete attribute.checkpointCertified;
+		putIndexBuildRow(Table, attribute, buildIds.get(attribute));
+	}
+	const cleared = [];
+	const rebuiltByRunner = [];
+	for (const attribute of await adoptOnEveryThread(attributes)) {
+		const index = attribute.dbi;
+		await whileOwningStore(attribute, async () => {
+			await waitForFullTextClear(rootStore, Table.tableId, {
+				timeoutMilliseconds: Math.max(1, deadline - Date.now()),
+			});
+			if (!isOwned(attribute)) return;
+			if (index.customIndex?.postCommit) {
+				// Its runner resets the native file and mappings itself. Without a cursor it cannot adopt them, and
+				// the removal must be durable before the row stops saying that the index is being built.
+				index.removeSync(DERIVED_INDEX_CURSOR_KEY);
+				requireDerivedIndexRebuild(Table.auditStore, `hnsw:${index.name}`);
+				await flushIndexStores(rootStore);
+				rebuiltByRunner.push(attribute);
+			} else {
+				index.customIndex?.cleanupDisabledPlane?.();
+				await clearStore(index);
+				publishClearedBuild(index, buildIds.get(attribute));
+				cleared.push(attribute);
+			}
+		});
+	}
+	if (rebuiltByRunner.length > 0)
+		await completeIndexBuilds(Table, rebuiltByRunner, buildIds, () => CHECKPOINT_ALGORITHM, branchPath);
+	const admitted = await adoptOnEveryThread(cleared);
+	// A graph is not cleared again: a write staged before the clear could commit links to nodes that are gone.
+	for (const attribute of admitted)
+		if (!attribute.dbi.customIndex) await whileOwningStore(attribute, () => clearStore(attribute.dbi));
+	return admitted.filter(isOwned);
+}
+
+async function completeIndexBuilds(
+	Table,
+	attributes,
+	buildIds: Map<any, string>,
+	checkpointAlgorithmOf: (i: number) => number,
+	branchPath?: string
+): Promise<boolean> {
+	let completedAny = false;
+	let failure: unknown;
+	for (let i = 0; i < attributes.length; i++) {
+		const attribute = attributes[i];
+		// `checkpointAlgorithm` survives completion, unlike the other build fields: without it an index built here is
+		// indistinguishable from one a release that could skip a failed record declared complete.
+		// The attribute keeps its claim until the row is written, so a failed write still marks it failed.
+		const completed = { checkpointAlgorithm: checkpointAlgorithmOf(i) };
+		try {
+			if (!putIndexBuildRow(Table, attribute, buildIds.get(attribute), completed)) continue;
+		} catch (error) {
+			failure ??= error;
+			continue;
+		}
+		completedAny = true;
+		copyFields(attribute, completed, INDEX_BUILD_FIELDS);
+		attribute.dbi.isIndexing = false;
+		// Also clear isIndexing on the currently-active dbi in Table.indices, which may
+		// differ from attribute.dbi if a resetDatabases() call during this migration
+		// opened a new dbi and registered it there.
+		const activeDbi = Table.indices[attribute.name];
+		if (activeDbi) activeDbi.isIndexing = false;
+	}
+	if (!completedAny) {
+		if (failure) throw failure;
+		return false;
+	}
+	const message = new SchemaEventMsg(
+		process.pid,
+		'indexing-finished',
+		Table.databaseName,
+		Table.tableName,
+		undefined,
+		branchPath
+	);
+	if (Table.primaryStore.rootStore instanceof RocksDatabase) {
+		message.indexBuilds = {};
+		try {
+			await signalling.signalIndexBuilds(message);
+		} catch (error) {
+			logger.warn(`Not every thread has reloaded since indexing ${Table.tableName} finished`, error);
+		}
+	} else await signalling.signalSchemaChange(message);
+	if (failure) throw failure;
+	logger.info(`Finished indexing ${Table.tableName} attributes`, attributes);
+	return true;
+}
+
 async function runIndexing(Table, attributes, buildIds: Map<any, string>, branchPath?: string) {
 	const writeBuildRow = (attribute, state = attribute) =>
 		putIndexBuildRow(Table, attribute, buildIds.get(attribute), state);
@@ -6707,12 +6937,23 @@ async function runIndexing(Table, attributes, buildIds: Map<any, string>, branch
 		attributeErrorReported[property] = true;
 		logger.error(`Error indexing attribute ${property}`, error);
 	};
-	const putRejectionHandlers = attributes.map((attribute) => (error) => onIndexPutRejected(attribute.name, error));
+	const isRocks = Table.primaryStore.rootStore instanceof RocksDatabase;
 	try {
 		logger.info(`Indexing ${Table.tableName} attributes`, attributes);
-		await signalling.signalSchemaChange(
-			new SchemaEventMsg(process.pid, 'schema-change', Table.databaseName, Table.tableName, undefined, branchPath)
-		);
+		const rebuiltByRunner = isRocks ? attributes.filter((attribute) => attribute.dbi.customIndex?.postCommit) : [];
+		const scanned = attributes.filter((attribute) => !rebuiltByRunner.includes(attribute));
+		const startsFromNothing = isRocks && scanned.length > 0 && resumeStartKey(scanned) === undefined;
+		if (startsFromNothing) attributes = await handOffIndexStores(Table, attributes, buildIds, branchPath);
+		else {
+			if (rebuiltByRunner.length > 0) await handOffIndexStores(Table, rebuiltByRunner, buildIds, branchPath);
+			attributes = scanned;
+		}
+		if (attributes.length === 0 && isRocks) return;
+		if (!startsFromNothing)
+			await signalling.signalSchemaChange(
+				new SchemaEventMsg(process.pid, 'schema-change', Table.databaseName, Table.tableName, undefined, branchPath)
+			);
+		const putRejectionHandlers = attributes.map((attribute) => (error) => onIndexPutRejected(attribute.name, error));
 		// The checkpoint and completion barriers have to cover every mutation still in flight: any of them
 		// may reject after those barriers read hadIndexingErrors.
 		const pendingMutations = new Set();
@@ -6802,11 +7043,11 @@ async function runIndexing(Table, attributes, buildIds: Map<any, string>, branch
 					logger.warn(`Could not persist the indexing checkpoint for ${Table.tableName}`, error);
 				}
 			};
-			let attributesToClear = start === undefined ? attributes : [];
+			let attributesToClear = start === undefined && !isRocks ? attributes : [];
 			let restarted = false;
 			const primaryStore = Table.primaryStore;
-			const isRocks = primaryStore.rootStore instanceof RocksDatabase;
-			// a custom index (e.g. HNSW) maintains its own storage, outside the transactions below
+			const isSuperseded = (i: number) =>
+				isRocks && Table.indices[attributes[i].name]?.buildId !== buildIds.get(attributes[i]);
 			const plainIndexes: number[] = [];
 			const customIndexes: number[] = [];
 			for (let i = 0; i < attributesLength; i++) (attributes[i].dbi.customIndex ? customIndexes : plainIndexes).push(i);
@@ -6826,16 +7067,71 @@ async function runIndexing(Table, attributes, buildIds: Map<any, string>, branch
 				const resolver = attributes[i].resolve;
 				return resolver ? resolver(record) : record[attributes[i].name];
 			};
+			const isRefusal = (error) => error?.code === 'ERR_BUSY' || error?.code === 'ERR_TRY_AGAIN';
+			const feedCustomIndex = (i: number, key, record, transaction?: RocksTransaction) => {
+				if (!record || isSuperseded(i)) return;
+				attributes[i].dbi.customIndex.index(key, indexedValueOf(i, record), undefined, transaction && { transaction });
+			};
 			const feedCustomIndexes = (key, record) => {
 				for (const i of customIndexes) {
 					try {
-						attributes[i].dbi.customIndex.index(key, indexedValueOf(i, record));
+						feedCustomIndex(i, key, record);
 					} catch (error) {
 						onIndexingThrew(attributes[i].name, error);
 					}
 				}
 			};
-			const isRefusal = (error) => error?.code === 'ERR_BUSY' || error?.code === 'ERR_TRY_AGAIN';
+			const commitStaged = async (i: number, stage: (transaction: RocksTransaction) => void) => {
+				for (let refusals = 0; ;) {
+					const transaction = new RocksTransaction(primaryStore.store);
+					try {
+						stage(transaction);
+						transaction.commitSync();
+						return true;
+					} catch (error) {
+						try {
+							transaction.abort();
+						} catch {}
+						if (!isRefusal(error)) {
+							onIndexingThrew(attributes[i].name, error);
+							return true;
+						}
+					}
+					if (++refusals === INDEXING_REFUSALS_WARNING) warnOfRefusals();
+					await yieldEventTurn();
+					if (ownsNoRow() || restartSignalled()) return false;
+				}
+			};
+			const readForCommit = (key, transaction: RocksTransaction) =>
+				primaryStore.getEntry(key, { transaction, uncachedRead: true })?.value;
+			const commitCustomIndexes = async (key, writtenKey) => {
+				for (const i of customIndexes) {
+					const stage = (transaction) => feedCustomIndex(i, key, readForCommit(writtenKey, transaction), transaction);
+					if (!(await commitStaged(i, stage))) return;
+				}
+			};
+			const dropNodesOfMissingRows = async () => {
+				for (const i of customIndexes) {
+					const { customIndex } = attributes[i].dbi;
+					let visited = 0;
+					for (const primaryKey of customIndex.indexedPrimaryKeys()) {
+						const committed = await commitStaged(i, (transaction) => {
+							if (isSuperseded(i) || readForCommit(primaryKey, transaction)) return;
+							customIndex.index(primaryKey, undefined, undefined, { transaction });
+						});
+						if (!committed) return false;
+						if (++visited % INDEXING_YIELD_INTERVAL === 0) {
+							await yieldEventTurn();
+							if (ownsNoRow() || restartSignalled()) return false;
+						}
+					}
+				}
+				return true;
+			};
+			const warnOfRefusals = () =>
+				logger.warn(
+					`Indexing ${Table.tableName} is waiting on one record that concurrent writes keep changing; its index stays incomplete until a read of the record commits`
+				);
 			// A decoded key does not always encode back to the bytes it was read from: a one-element array decodes
 			// to its element. Such a key neither finds its row nor marks its place for the next chunk's seek. The
 			// id a record carries is its key as written, and a lookup shows whether either form finds the row.
@@ -6897,6 +7193,7 @@ async function runIndexing(Table, attributes, buildIds: Map<any, string>, branch
 					lastVersion = version;
 					if (record) {
 						for (const i of plainIndexes) {
+							if (isSuperseded(i)) continue;
 							const index = attributes[i].dbi;
 							let values;
 							try {
@@ -6916,7 +7213,7 @@ async function runIndexing(Table, attributes, buildIds: Map<any, string>, branch
 							}
 						}
 						if (customIndexes.length > 0) {
-							if (transactional) chunk.customKeys.push(key, writtenKeyOf(key, record));
+							if (transactional || isRocks) chunk.customKeys.push(key, writtenKeyOf(key, record));
 							else {
 								feedCustomIndexes(key, record);
 								chunk.fedCustomIndexes = true;
@@ -6969,6 +7266,15 @@ async function runIndexing(Table, attributes, buildIds: Map<any, string>, branch
 			// A resolver that registers mid-scan restarts the scan from the first record, so the rows scanned
 			// before it are recomputed rather than sealed into the index.
 			for (;;) {
+				if (restarted && isRocks) {
+					for (const attribute of attributes) {
+						const clearedBuildId = buildIds.get(attribute);
+						attribute.indexingBuildId = randomBytes(8).toString('hex');
+						if (!putIndexBuildRow(Table, attribute, clearedBuildId)) return;
+						buildIds.set(attribute, attribute.indexingBuildId);
+					}
+					if ((await handOffIndexStores(Table, attributes, buildIds, branchPath)).length < attributesLength) return;
+				}
 				for (const attribute of attributesToClear) {
 					if (restarted ? buildSuperseded(Table, attributes) : ownsNoRow()) return;
 					// if we are starting from the beginning, clear out any previous index entries since we are rewriting
@@ -6977,6 +7283,7 @@ async function runIndexing(Table, attributes, buildIds: Map<any, string>, branch
 					await (attribute.dbi.clearAsync ? attribute.dbi.clearAsync() : attribute.dbi.clear());
 				}
 				if (restarted ? buildSuperseded(Table, attributes) : attributesToClear.length > 0 && ownsNoRow()) return;
+				if (isRocks && start === undefined && !(await dropNodesOfMissingRows())) return;
 				let nextCheckpointAt = performance.now() + indexingCheckpointPeriodMs;
 				let nextCheckpointRecord = indexed + indexingCheckpointMinRecords;
 				let restart = false;
@@ -6999,10 +7306,7 @@ async function runIndexing(Table, attributes, buildIds: Map<any, string>, branch
 					);
 					if (!chunk) {
 						// skipping it would leave its rows unindexed
-						if (chunkLimit === 1 && ++refusalsOfOneRow === INDEXING_REFUSALS_WARNING)
-							logger.warn(
-								`Indexing ${Table.tableName} is waiting on one record that concurrent writes keep changing; its index stays incomplete until a read of the record commits`
-							);
+						if (chunkLimit === 1 && ++refusalsOfOneRow === INDEXING_REFUSALS_WARNING) warnOfRefusals();
 						chunkLimit = Math.max(chunkLimit >> 1, 1);
 						await yieldEventTurn();
 						if (ownsNoRow()) return;
@@ -7017,12 +7321,10 @@ async function runIndexing(Table, attributes, buildIds: Map<any, string>, branch
 					refusalsOfOneRow = 0;
 					chunkLimit = Math.min(chunkLimit << 1, INDEXING_YIELD_INTERVAL);
 					for (let i = 0; i < chunk.errors.length; i += 2) onIndexingThrew(chunk.errors[i], chunk.errors[i + 1]);
-					// A custom index is fed each row once, so not inside a transaction that may be read again, and
-					// from the row as it is now: once the chunk commits, the writers it excluded can replace the row.
 					let fedEveryKey = true;
 					for (let i = 0; i < chunk.customKeys.length; i += 2) {
-						const record = primaryStore.getEntry(chunk.customKeys[i + 1])?.value;
-						if (record) feedCustomIndexes(chunk.customKeys[i], record);
+						if (isRocks) await commitCustomIndexes(chunk.customKeys[i], chunk.customKeys[i + 1]);
+						else feedCustomIndexes(chunk.customKeys[i], primaryStore.getEntry(chunk.customKeys[i + 1])?.value);
 						await yieldEventTurn();
 						if (restartSignalled()) {
 							fedEveryKey = false;
@@ -7087,7 +7389,7 @@ async function runIndexing(Table, attributes, buildIds: Map<any, string>, branch
 				}
 				if (buildSuperseded(Table, attributes)) return;
 				// every index restarts, since a custom index is not known to accept a key indexed twice
-				attributesToClear = attributes;
+				if (!isRocks) attributesToClear = attributes;
 				start = undefined;
 				restarted = true;
 			}
@@ -7117,29 +7419,7 @@ async function runIndexing(Table, attributes, buildIds: Map<any, string>, branch
 			);
 		} else {
 			// update the attributes to indicate that we are finished
-			let completedAny = false;
-			for (let i = 0; i < attributesLength; i++) {
-				const attribute = attributes[i];
-				// `checkpointAlgorithm` survives completion, unlike the other build fields: without it an index built here is
-				// indistinguishable from one a release that could skip a failed record declared complete.
-				// The attribute keeps its claim until the row is written, so a failed write still marks it failed.
-				const completed = { checkpointAlgorithm: checkpointAlgorithmOf(i) };
-				if (!writeBuildRow(attribute, completed)) continue;
-				completedAny = true;
-				copyFields(attribute, completed, INDEX_BUILD_FIELDS);
-				attribute.dbi.isIndexing = false;
-				// Also clear isIndexing on the currently-active dbi in Table.indices, which may
-				// differ from attribute.dbi if a resetDatabases() call during this migration
-				// opened a new dbi and registered it there.
-				const activeDbi = Table.indices[attribute.name];
-				if (activeDbi) activeDbi.isIndexing = false;
-			}
-			if (!completedAny) return;
-			// now notify all the threads that we are done and the index is ready to use
-			await signalling.signalSchemaChange(
-				new SchemaEventMsg(process.pid, 'indexing-finished', Table.databaseName, Table.tableName, undefined, branchPath)
-			);
-			logger.info(`Finished indexing ${Table.tableName} attributes`, attributes);
+			if (!(await completeIndexBuilds(Table, attributes, buildIds, checkpointAlgorithmOf, branchPath))) return;
 			// a resolver registered while this build was finishing found it still claimed
 			if (tracksResolvers && !branchPath && !generationSuperseded(Table)) requestComputedIndexRepair(Table);
 		}

@@ -2693,6 +2693,7 @@ export function makeTable(options): TableResourceClass {
 	let { expirationMS: expirationMs, evictionMS: evictionMs, audit, trackDeletes } = options;
 	if (!audit) revokeOwnLogWhole(tableRootStore);
 	const isRocksDB = primaryStore instanceof RocksDatabase;
+	(primaryStore as any).indexStores = indices;
 	let residencyPolicy: Readonly<ResidencyPolicy> | undefined =
 		options.residency && normalizeResidencyPolicy(options.residency);
 	let calculateResidencySlot = residencyPolicy && compileResidencyPolicy(residencyPolicy);
@@ -14705,6 +14706,11 @@ export function makeTable(options): TableResourceClass {
 							: resolver(existingRecord)
 						: existingRecord[key];
 			if (value === existingValue && !isIndexing && !overStub) {
+				continue;
+			}
+			// The build that clears this store reads the record afterwards, or the commit re-stages it.
+			if (index.awaitingClear || index.changedAt > options?.transaction?.indexEpoch) {
+				index.customIndex?.validateWrite?.(id, value, existingValue);
 				continue;
 			}
 			if (index.customIndex) {

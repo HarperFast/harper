@@ -28,6 +28,7 @@ critical  resources/derivedIndexes.ts
 critical  resources/derivedIndexRuntime.ts
 critical  resources/derivedIndexRegistry.ts
 critical  resources/indexes/
+critical  resources/indexHandoff.ts
 critical  resources/longLivedTransactions.ts
 critical  resources/nodeIdMapping.ts
 critical  resources/recordLock.ts

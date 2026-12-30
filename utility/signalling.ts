@@ -3,7 +3,12 @@
 import * as hdbTerms from './hdbTerms.ts';
 import hdbLogger from '../utility/logging/harper_logger.ts';
 import ITCEventObject from '../server/itc/utility/ITCEventObject.js';
-import { getServerItcHandlers, sendItcEvent, sendItcEventStrict } from '../server/threads/itc.ts';
+import {
+	getServerItcHandlers,
+	sendItcEvent,
+	sendItcEventStrict,
+	sendItcEventToEveryThread,
+} from '../server/threads/itc.ts';
 
 // Starts the leg in the caller's turn, as a direct call would; a synchronous throw (a failed first
 // load of the handlers) must not stop the other leg from starting.
@@ -76,6 +81,15 @@ export async function signalSchemaChangeToPeers(message: any): Promise<void> {
 		await sendItcEventStrict(itcEventSchema, 210_000, true);
 		if (round === 0) await new Promise(setImmediate);
 	}
+}
+
+export async function signalIndexBuilds(message: any, timeout?: number): Promise<void> {
+	const itcEventSchema = new ITCEventObject(hdbTerms.ITC_EVENT_TYPES.SCHEMA, message);
+	const legs = await Promise.allSettled([
+		settleable(() => getServerItcHandlers().default.schema(itcEventSchema)),
+		settleable(() => sendItcEventToEveryThread(itcEventSchema, timeout)),
+	]);
+	for (const leg of legs) if (leg.status === 'rejected') throw leg.reason;
 }
 
 /**

@@ -403,7 +403,9 @@ describe('an index build whose row another thread rewrites at a chosen point', f
 	// thread commit its next write before the scan goes on: after the build read the row, and before the
 	// build's own index entries for it are committed. Returns how often the scan opened a range.
 	async function buildWhileWriting(name, heldId, writes, holding = (visits) => visits === 1) {
-		const writeFromOtherThread = startWriter(name, writes);
+		// a thread terminated while it opens the database keeps the lock that dropping the database needs, so a
+		// build with nothing to write starts no writer
+		const writeFromOtherThread = writes.length > 0 ? startWriter(name, writes) : undefined;
 		const Table = await declare(name, true);
 		assert.ok(Table.indexingOperation, 'declaring the index starts a backfill');
 		const store = Table.primaryStore;
@@ -434,22 +436,20 @@ describe('an index build whose row another thread rewrites at a chosen point', f
 		} finally {
 			store.getRange = original;
 		}
-		writeFromOtherThread.assertSucceeded();
+		writeFromOtherThread?.assertSucceeded();
 		return observed;
 	}
 
-	// LMDB reads and writes a chunk inside one exclusive transaction, so no write can land inside it
+	// LMDB reads and writes a chunk inside one exclusive transaction, so no write can land inside it. It inserts
+	// into a graph outside any transaction, so the graph tests below do not hold there.
 	const rocksOnly = process.env.HARPER_STORAGE_ENGINE === 'lmdb' ? it.skip : it;
 
 	// how often a build of these rows opens a range when no chunk is read again
 	let quietOpens;
 	async function chunksOfQuietBuild() {
 		if (quietOpens === undefined) {
-			const active = worker;
 			await populated('HeldQuiet');
 			quietOpens = (await buildWhileWriting('HeldQuiet', rowId(120), [], () => false)).opens;
-			await worker.terminate();
-			worker = active;
 		}
 		return quietOpens;
 	}
@@ -531,9 +531,13 @@ describe('an index build whose row another thread rewrites at a chosen point', f
 		const vectors = Mixed.indices.v.customIndex;
 		const original = vectors.index;
 		const fed = [];
+		let written = false;
 		vectors.index = function (key, ...rest) {
 			// the chunk holding `id` has committed, and its custom indexes are being fed in key order
-			if (key === rowId(119)) writeFromOtherThread();
+			if (key === rowId(119) && !written) {
+				written = true;
+				writeFromOtherThread();
+			}
 			if (key === id) fed.push(rest[0]);
 			return original.call(this, key, ...rest);
 		};
@@ -545,5 +549,47 @@ describe('an index build whose row another thread rewrites at a chosen point', f
 		writeFromOtherThread.assertSucceeded();
 		assert.deepStrictEqual(fed, [rewritten], 'the build fed the row once, as rewritten');
 		assert.deepStrictEqual(rawIndexEntries(Mixed, 'a'), expectedIndexEntries(Mixed, 'a'));
+	});
+
+	// An insert draws its level once it has found no entry point, so `write` commits after that read.
+	async function buildGraphWhileWriting(name, write) {
+		const schemaOf = (indexed) =>
+			`type ${name} @table(database: "${DATABASE}") { id: ID @primaryKey v: [Float]${indexed ? ' @indexed(type: "HNSW", nativePlane: false)' : ''} }`;
+		await loadGQLSchema(schemaOf(false));
+		let Graph = getDatabases()[DATABASE][name];
+		for (let i = 0; i < 20; i++) await Graph.put({ id: rowId(i), v: [1 + (i % 7), 1 + (i % 5), 1 + (i % 3), 1] });
+		const writeFromOtherThread = startWriter(name, [write]);
+		await loadGQLSchema(schemaOf(true));
+		Graph = getDatabases()[DATABASE][name];
+		assert.ok(Graph.indexingOperation, 'declaring the index starts a backfill');
+		const vectors = Graph.indices.v.customIndex;
+		const { random } = vectors;
+		let written = false;
+		vectors.random = () => {
+			if (!written) {
+				written = true;
+				writeFromOtherThread();
+			}
+			return random.call(vectors);
+		};
+		await Graph.indexingOperation;
+		assert.ok(written, 'the write landed during an insert');
+		writeFromOtherThread.assertSucceeded();
+		return Graph;
+	}
+
+	// A build that overwrites the writer's entry point cuts the written row off, and the scan is already past it.
+	rocksOnly('links its rows to the graph that a writer started while the build read it as empty', async () => {
+		const Graph = await buildGraphWhileWriting('HeldGraph', { put: { id: 'before-row-0', v: [-1, -1, -1, -1] } });
+		const found = [];
+		for await (const { id } of Graph.search({ sort: { attribute: 'v', target: [1, 1, 1, 1] }, limit: 50 }))
+			found.push(id);
+		assert.deepStrictEqual(found.sort(), ['before-row-0', ...Array.from({ length: 20 }, (_, i) => rowId(i))]);
+	});
+
+	rocksOnly('leaves out a row that a writer deletes while the build inserts it', async () => {
+		const Graph = await buildGraphWhileWriting('HeldGraphDelete', { delete: rowId(0) });
+		assert.strictEqual(Graph.indices.v.getSync(rowId(0)), undefined);
+		assert.notStrictEqual(Graph.indices.v.getSync(rowId(1)), undefined);
 	});
 });

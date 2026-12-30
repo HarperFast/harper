@@ -1,0 +1,69 @@
+import { RocksDatabase } from '@harperfast/rocksdb-js';
+
+/** What this thread knows about an index store (index-build-handoff.md); only `clearedBuild` is shared. */
+interface IndexHandleState {
+	definition?: string;
+	indexFormat?: string;
+	buildId?: string;
+	awaitingClear?: boolean;
+	changedAt?: number;
+	isIndexing?: boolean;
+	name?: string;
+	rootStore?: any;
+	clearedBuild?: BigUint64Array;
+}
+
+/**
+ * Advances whenever a handle on this thread is replaced, fenced or admitted, so a transaction that recorded it
+ * at its snapshot can tell whether its index entries were staged for the store as it is now.
+ */
+export let indexEpoch = 0;
+
+function clearedBuildOf(index: IndexHandleState): BigUint64Array {
+	return (index.clearedBuild ??= new BigUint64Array(
+		index.rootStore.getUserSharedBuffer(`index-cleared-build:${index.name}`, new ArrayBuffer(8))
+	));
+}
+
+export function publishClearedBuild(index: IndexHandleState, buildId: string): void {
+	Atomics.store(clearedBuildOf(index), 0, BigInt(`0x${buildId}`));
+}
+
+function awaitsClear(index: IndexHandleState, descriptor: any): boolean {
+	// A checkpoint is only written past the clear, and a build that has none starts by clearing.
+	if (!descriptor.indexingPID || descriptor.lastIndexedKey != null) return false;
+	if (!(index.rootStore instanceof RocksDatabase)) return false;
+	const { indexingBuildId } = descriptor;
+	return !indexingBuildId || Atomics.load(clearedBuildOf(index), 0) !== BigInt(`0x${indexingBuildId}`);
+}
+
+export function indexHandleSuperseded(index: IndexHandleState, definition: string, indexFormat?: string): boolean {
+	return (
+		index.definition !== definition ||
+		(indexFormat != null && index.indexFormat != null && index.indexFormat !== indexFormat)
+	);
+}
+
+export function adoptIndexDescriptor(
+	index: IndexHandleState,
+	descriptor: any,
+	previous: IndexHandleState = index
+): void {
+	const awaitingClear = awaitsClear(index, descriptor);
+	const buildId = descriptor.indexingBuildId ?? previous.buildId;
+	const changed =
+		indexHandleSuperseded(previous, index.definition, index.indexFormat) ||
+		Boolean(previous.awaitingClear) !== awaitingClear ||
+		// a build that resumes keeps the entries before its checkpoint, a retried write's included
+		(previous.buildId !== buildId && descriptor.lastIndexedKey == null);
+	index.changedAt = changed ? ++indexEpoch : previous.changedAt;
+	index.awaitingClear = awaitingClear;
+	index.buildId = buildId;
+	index.isIndexing = Boolean(descriptor.indexingPID);
+}
+
+export function indexesChangedSince(store: any, epoch: number): boolean {
+	const indexStores: Record<string, IndexHandleState> | undefined = store?.indexStores;
+	for (const name in indexStores) if (indexStores[name].changedAt > epoch) return true;
+	return false;
+}
