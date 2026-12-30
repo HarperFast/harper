@@ -760,18 +760,20 @@ describe('A live subscription to a stream that closing does not stop', function 
 	});
 
 	it('gates both what HTTP sends of a result and what others iterate of it', async () => {
-		const user = await nextUser();
-		const sources = [new Source(), new Source()];
-		const result = Object.assign(values(sources[0]), { headers: {}, body: values(sources[1]) });
-		const view = await resourceReturning(() => result).connect('a', null, { user, authorize: true });
-		assert.strictEqual(view.body, view.body);
-		const reads = [view.next(), view.body.next()];
-		await drop(user);
-		assert.deepStrictEqual(await Promise.all(reads), [
-			{ value: undefined, done: true },
-			{ value: undefined, done: true },
-		]);
-		assert.strictEqual(tracked(), 0);
+		const over = { value: undefined, done: true };
+		for (const makeOuter of [() => values(new Source()), () => new IterableEventQueue()]) {
+			for (const promised of [false, true]) {
+				const user = await nextUser();
+				const body = values(new Source());
+				const result = Object.assign(makeOuter(), { headers: {}, body: promised ? Promise.resolve(body) : body });
+				const view = await resourceReturning(() => result).connect('a', null, { user, authorize: true });
+				assert.strictEqual(view.body, view.body);
+				const reads = [view[Symbol.asyncIterator]().next(), (await view.body).next()];
+				await drop(user);
+				assert.deepStrictEqual(await Promise.all(reads), [over, over]);
+				assert.strictEqual(tracked(), 0);
+			}
+		}
 	});
 
 	it('writes the head of a response whose body it gates', async () => {

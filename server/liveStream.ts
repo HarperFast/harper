@@ -247,6 +247,8 @@ class StreamGate {
 	 * iterating it, so each is replaced by a real one of its kind, which reads no further ahead than it must.
 	 */
 	view(source: any = this.source): any {
+		if (typeof source.then === 'function')
+			return source.then((settled: any) => (isStream(settled) ? this.view(settled) : settled));
 		if (source instanceof ReadableStream) {
 			const reader = this.#read(source, () => openIterator(source));
 			const stream = new ReadableStream(
@@ -292,7 +294,8 @@ class StreamGate {
 				if (Object.hasOwn(own, key)) return own[key];
 				const member = source[key];
 				// HTTP sends these of a result that has headers, though others iterate it
-				if ((key === 'body' || key === 'data') && isStream(member)) return (contents[key] ??= this.view(member));
+				if ((key === 'body' || key === 'data') && (isStream(member) || typeof member?.then === 'function'))
+					return (contents[key] ??= this.view(member));
 				if (typeof member !== 'function' || key === 'constructor') return member;
 				switch (key) {
 					case Symbol.asyncIterator:
@@ -549,12 +552,13 @@ function holdPromised(promise: any): { result: Promise<any>; gate: StreamGate } 
  */
 export function gateResult(result: any, depth = 0): { result: any; queue?: IterableEventQueue; gate?: StreamGate } {
 	if (!result || typeof result !== 'object') return { result };
-	if (stopsWhenClosed(result)) return { result, queue: result };
+	const { headers, contentType } = result;
+	// a queue that has a body as well is gated, as closing it does not stop that
+	if (stopsWhenClosed(result) && !(headers && (result.body || result.data))) return { result, queue: result };
 	if (isStream(result)) {
 		const gate = new StreamGate(result);
 		return { result: gate.view(), gate };
 	}
-	const { headers, contentType } = result;
 	// `data` with a content type can itself be the `data` of a response
 	if ((!headers && typeof contentType !== 'string') || depth > 1) return { result };
 	const carrier = headers && result.body ? 'body' : 'data';
