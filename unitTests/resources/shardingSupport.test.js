@@ -1,5 +1,8 @@
 require('../testUtils');
 const assert = require('node:assert');
+const { spawnSync } = require('node:child_process');
+const { mkdtempSync, rmSync } = require('node:fs');
+const { join } = require('node:path');
 const { loadGQLSchema } = require('#src/resources/graphql');
 const { table, getDatabases } = require('#src/resources/databases');
 const { server } = require('#src/server/Server');
@@ -87,9 +90,6 @@ const { Transaction } = require('../rocksdbBindings.mts').rocksdbBindings();
 	});
 	it('quarantines only persisted experimental databases and restores them after restart with the switch', function () {
 		this.timeout(30_000);
-		const { spawnSync } = require('node:child_process');
-		const { mkdtempSync, rmSync } = require('node:fs');
-		const { join } = require('node:path');
 		const root = mkdtempSync(join(__dirname, '../envDir/policy-recovery-'));
 		try {
 			for (const mode of ['seed', 'refuse', 'restore']) {
@@ -98,6 +98,21 @@ const { Transaction } = require('../rocksdbBindings.mts').rocksdbBindings();
 					[join(__dirname, 'fixtures/shardingPolicyRecovery.cjs'), mode, root],
 					{ timeout: 9000, encoding: 'utf8' }
 				);
+				assert.equal(child.status, 0, child.stderr);
+			}
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+	it('holds a stored attribute-derived policy with its refusal and still reads its slot headers', function () {
+		this.timeout(30_000);
+		const root = mkdtempSync(join(__dirname, '../envDir/stored-policy-'));
+		try {
+			for (const mode of ['seed', 'refused']) {
+				const child = spawnSync(process.execPath, [join(__dirname, 'fixtures/storedAttributePolicy.cjs'), mode, root], {
+					timeout: 9000,
+					encoding: 'utf8',
+				});
 				assert.equal(child.status, 0, child.stderr);
 			}
 		} finally {
