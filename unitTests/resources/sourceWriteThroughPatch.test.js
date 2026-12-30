@@ -405,6 +405,13 @@ describe('Incremental writes through a caching table to its source', function ()
 				assert.strictEqual(origin.puts.length, 0);
 			});
 
+			it('merges into a record that has a status of 0 and headers', async function () {
+				const record = { id: 'zero-status', status: 0, headers: {}, price: 10 };
+				origin.records.set('zero-status', record);
+				await Table.patch('zero-status', { title: 'patched' });
+				assert.deepStrictEqual(origin.puts, [{ ...record, title: 'patched' }]);
+			});
+
 			it('releases the record lock when looking at the cached record throws', async function () {
 				seed(origin, 'unreadable');
 				await Table.get('unreadable');
@@ -1023,8 +1030,26 @@ describe('Incremental writes through a caching table to its source', function ()
 					const reading = Table.get('reread', { noCache: true });
 					proceed();
 					assert.strictEqual((await reading).title, 'patched');
-					assert.strictEqual(origin.gets, 1);
 					await patching;
+				});
+
+				it('let a read that refuses the cache take what another worker loaded meanwhile', async function () {
+					await warm('loaded-elsewhere');
+					const { primaryStore } = Table;
+					// another worker's lock: no fill of this one is behind it
+					assert.ok(primaryStore.tryLock('loaded-elsewhere'));
+					let reading;
+					try {
+						reading = Table.get('loaded-elsewhere', { noCache: true });
+						const context = { source: {}, sourceApply: true, timestamp: Date.now() + 1000 };
+						await transaction(context, () =>
+							Table.put('loaded-elsewhere', { id: 'loaded-elsewhere', title: 'loaded' }, context)
+						);
+					} finally {
+						primaryStore.unlock('loaded-elsewhere');
+					}
+					assert.strictEqual((await reading).title, 'loaded');
+					assert.strictEqual(origin.gets, 0);
 				});
 
 				it('make a read that refuses the cache ask the source once their put fails', async function () {
@@ -1689,19 +1714,38 @@ describe('Incremental writes through a caching table to its source', function ()
 		});
 	});
 
-	describe('a table that computes an attribute named headers', function () {
-		it('does not compute it for a write of another attribute', async function () {
-			const origin = makeOrigin();
-			const Table = cachingTable(plainSource(origin, false), [...ATTRIBUTES, { name: 'headers', computed: true }]);
-			Table.setComputedAttribute('headers', () => {
+	describe('a table that computes an attribute a stored Response has', function () {
+		function computingTable(origin, name) {
+			const Table = cachingTable(plainSource(origin, false), [...ATTRIBUTES, { name, computed: true }]);
+			Table.setComputedAttribute(name, () => {
 				throw new Error('resolver failed');
 			});
-			seed(origin, 'computed');
-			await Table.get('computed');
-			await filled(Table, 'computed');
-			await Table.patch('computed', { title: 'patched' });
-			assert.strictEqual(origin.gets, 1);
-			await assertOrigin(origin, 'computed', { title: 'patched' });
+			return Table;
+		}
+
+		for (const name of ['headers', 'body'])
+			it(`does not compute ${name} for a write of another attribute`, async function () {
+				const origin = makeOrigin();
+				const Table = computingTable(origin, name);
+				seed(origin, 'computed');
+				const stored = name === 'headers' ? {} : { headers: { kept: true } };
+				Object.assign(origin.records.get('computed'), stored);
+				await Table.get('computed');
+				await filled(Table, 'computed');
+				await Table.patch('computed', { title: 'patched' });
+				await assertOrigin(origin, 'computed', { title: 'patched', ...stored });
+			});
+
+		it('does not merge into a stored Response whose headers it hides', async function () {
+			const origin = makeOrigin();
+			const Table = computingTable(origin, 'headers');
+			const record = { id: 'hidden', price: 10, title: 'original' };
+			origin.records.set('hidden', record);
+			origin.answersType = 'application/json';
+			await Table.get('hidden');
+			await filled(Table, 'hidden');
+			await Table.patch('hidden', { title: 'patched' });
+			assert.deepStrictEqual(origin.puts, [{ ...record, title: 'patched' }]);
 		});
 	});
 

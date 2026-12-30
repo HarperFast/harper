@@ -545,7 +545,7 @@ class MySource extends Resource {
 
 Harper waits for the source to confirm the write before committing to the local cache (two-phase write).
 
-An incremental write (an HTTP `PATCH`, `Table.patch()`, a saved `update()`, or a SQL `UPDATE`) goes to the source's `patch` when the source defines one. When it defines `put` and no `patch`, Harper merges the change into the whole record and calls `put` with the result. A source that extends `Resource` and defines neither, or `put` without `get`, refuses the write with `405`. Any other source with `put` and no `get` receives the table's own record with the change merged in.
+An incremental write (an HTTP `PATCH`, `Table.patch()`, a saved `update()`, or a SQL `UPDATE`) goes to the source's `patch` when the source defines one. When it defines `put` and no `patch`, Harper merges the change into the whole record and calls `put` with the result. A source that extends `Resource` and defines neither, or `put` without `get`, refuses the write with `405`. For such a source only a method or a static counts, not a class field or a function assigned to an instance. Any other source with `put` and no `get` receives the table's own record with the change merged in.
 
 <VersionBadge type="changed" version="v5.4.7" />
 
