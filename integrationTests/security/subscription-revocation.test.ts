@@ -637,15 +637,24 @@ suite('Live subscription re-authorization (#1414)', { skip: skipSuite }, (ctx: C
 			return (await response.json()).released;
 		};
 		const events = openSse(restURL, '/Held/any', { Authorization: authorization });
+		const ws = await openWs(wsBase, '/Held/any', authorization);
+		wsSubs.add(ws);
+		const disconnects = [() => events.close(), () => ws.terminate()];
 		try {
-			ok(await waitFor(() => events.count() === 1), `no event was delivered (status ${events.status()})`);
-			strictEqual(await releases(), 0);
+			ok(
+				await waitFor(() => events.count() === 1 && ws.frames.length === 1),
+				`no event was delivered (${events.status()}, ${ws.frames.length})`
+			);
+			for (const [before, disconnect] of disconnects.entries()) {
+				strictEqual(await releases(), before);
+				disconnect();
+				const deadline = Date.now() + 6000;
+				while ((await releases()) === before && Date.now() < deadline) await sleep(50);
+				strictEqual(await releases(), before + 1);
+			}
 		} finally {
-			events.close();
+			for (const disconnect of disconnects) disconnect();
 		}
-		const deadline = Date.now() + 6000;
-		while ((await releases()) === 0 && Date.now() < deadline) await sleep(50);
-		strictEqual(await releases(), 1);
 	});
 
 	test('a scoped-token subscription survives rechecks and terminates at token expiry', async () => {

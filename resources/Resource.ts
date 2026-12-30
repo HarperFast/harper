@@ -26,7 +26,7 @@ import { parseQuery } from './search.ts';
 import { RequestTarget } from './RequestTarget.ts';
 import { when, promiseNormalize } from '../utility/when.ts';
 import { registerLiveSubscription } from '../server/liveSubscriptionAuth.ts';
-import { gateResult } from '../server/liveStream.ts';
+import { carriesContent, gateResult } from '../server/liveStream.ts';
 import { rowAccessRulesVersion } from './rowAccess.ts';
 import type { JsonSchemaFragment } from './jsonSchemaTypes.ts';
 import { makeSchemaClass, type Contract, type SchemaClass } from './defineResource.ts';
@@ -1285,8 +1285,7 @@ function registerLiveSubscriptionForContext(
 	if (!username || securityUser!.isLocalPrincipal(user)) return subscription;
 	if (!subscription || typeof subscription !== 'object') return subscription;
 	// already closed (a refused resume): nothing will be delivered to revoke. A stream's own `closed` can be a promise
-	const carriesContent = subscription.headers && (subscription.body || subscription.data);
-	if (subscription.closed === true && !carriesContent) return subscription;
+	if (subscription.closed === true && !carriesContent(subscription)) return subscription;
 	const {
 		cloneUserView,
 		hasRecordProvenance,

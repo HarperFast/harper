@@ -760,17 +760,21 @@ describe('A live subscription to a stream that closing does not stop', function 
 	});
 
 	it('ends a stream whose own `closed` is a promise or a method, and the body of a queue that is closed', async () => {
-		const closedQueue = Object.assign(new IterableEventQueue(), { headers: {}, body: values(new Source()) });
-		closedQueue.close();
+		const closedQueue = (content) => {
+			const queue = Object.assign(new IterableEventQueue(), content);
+			queue.close();
+			return queue;
+		};
 		for (const result of [
 			Object.assign(values(new Source()), { closed: new Promise(() => {}) }),
 			Object.assign(values(new Source()), { closed: () => false }),
-			closedQueue,
+			closedQueue({ headers: {}, body: values(new Source()) }),
+			closedQueue({ contentType: 'text/plain', data: values(new Source()) }),
 		]) {
 			const user = await nextUser();
 			const view = await resourceReturning(() => result).connect('a', null, { user, authorize: true });
 			assert.strictEqual(tracked(), 1);
-			const pending = (view.body ?? view).next();
+			const pending = (view.body ?? view.data ?? view).next();
 			await drop(user);
 			assert.deepStrictEqual(await pending, { value: undefined, done: true });
 			assert.strictEqual(tracked(), 0);
@@ -780,13 +784,17 @@ describe('A live subscription to a stream that closing does not stop', function 
 	it('gates both what HTTP sends of a result and what others iterate of it', async () => {
 		const over = { value: undefined, done: true };
 		for (const makeOuter of [() => values(new Source()), () => new IterableEventQueue()]) {
-			for (const promised of [false, true]) {
+			for (const makeContent of [
+				(body) => ({ headers: {}, body }),
+				(body) => ({ headers: {}, body: Promise.resolve(body) }),
+				(data) => ({ contentType: 'text/plain', data }),
+			]) {
 				const user = await nextUser();
-				const body = values(new Source());
-				const result = Object.assign(makeOuter(), { headers: {}, body: promised ? Promise.resolve(body) : body });
+				const result = Object.assign(makeOuter(), makeContent(values(new Source())));
 				const view = await resourceReturning(() => result).connect('a', null, { user, authorize: true });
 				assert.strictEqual(view.body, view.body);
-				const reads = [view[Symbol.asyncIterator]().next(), (await view.body).next()];
+				const content = await (view.body ?? view.data);
+				const reads = [view[Symbol.asyncIterator]().next(), content.next()];
 				await drop(user);
 				assert.deepStrictEqual(await Promise.all(reads), [over, over]);
 				assert.strictEqual(tracked(), 0);

@@ -130,7 +130,7 @@ function openIterator(stream: any): any {
 		},
 		return: async (value: any) => {
 			const destroying = destroyNodeStream(stream);
-			readable.destroy();
+			if (readable !== stream) readable.destroy();
 			await destroying;
 			return { value, done: true };
 		},
@@ -545,6 +545,12 @@ function holdPromised(promise: any): { result: Promise<any>; gate: StreamGate } 
 	return { result, gate };
 }
 
+/** Whether HTTP sends something other than what the result yields, which closing the result does not stop. */
+export function carriesContent(result: any): boolean {
+	if (result.headers) return Boolean(result.body || result.data);
+	return typeof result.contentType === 'string' && isStream(result.data);
+}
+
 /**
  * Finds the stream that a `subscribe()` or `connect()` result delivers: the result itself or, over HTTP, the `body` or
  * `data` of a response-like one. Returns the `queue` if closing it stops it and otherwise the `gate` on the stream, with
@@ -552,13 +558,12 @@ function holdPromised(promise: any): { result: Promise<any>; gate: StreamGate } 
  */
 export function gateResult(result: any, depth = 0): { result: any; queue?: IterableEventQueue; gate?: StreamGate } {
 	if (!result || typeof result !== 'object') return { result };
-	const { headers, contentType } = result;
-	// a queue that has a body as well is gated, as closing it does not stop that
-	if (stopsWhenClosed(result) && !(headers && (result.body || result.data))) return { result, queue: result };
+	if (stopsWhenClosed(result) && !carriesContent(result)) return { result, queue: result };
 	if (isStream(result)) {
 		const gate = new StreamGate(result);
 		return { result: gate.view(), gate };
 	}
+	const { headers, contentType } = result;
 	// `data` with a content type can itself be the `data` of a response
 	if ((!headers && typeof contentType !== 'string') || depth > 1) return { result };
 	const body = headers && result.body;

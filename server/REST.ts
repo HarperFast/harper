@@ -1137,12 +1137,12 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 				} catch (error) {
 					harperLogger.warn('A WebSocket close listener failed:', errorForLog(error));
 				} finally {
-					releaseResponse();
 					try {
 						request._abort?.();
 					} catch (error) {
 						harperLogger.warn('Aborting a closed WebSocket request failed:', errorForLog(error));
 					}
+					releaseResponse();
 				}
 			});
 			// runs from the subscription's 'close', which must reach its other listeners
