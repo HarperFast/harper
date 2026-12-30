@@ -34,6 +34,10 @@ const origin = {
 		if (!response.ok) {
 			const body = await response.text();
 			if (response.status === 403) await readsParked(id, 1);
+			if (id === 'members-only-response') {
+				context.requestContext.response.status = response.status;
+				throw new Error(body);
+			}
 			const error = Object.assign(new Error(`The origin answered ${response.status}: ${body}`), {
 				statusCode: response.status,
 			});
