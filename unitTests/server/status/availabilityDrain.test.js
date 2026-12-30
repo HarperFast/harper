@@ -64,7 +64,7 @@ describe('availability with drainOnLoadFailure', () => {
 		});
 
 		it('a dedicated worker failure main records holds until the worker reports running', async () => {
-			lifecycle.workerFailed('isolated-app', new Error('did not become ready in time'));
+			lifecycle.dedicatedWorkerFailed('isolated-app', new Error('did not become ready in time'));
 			assert.strictEqual(componentStatusRegistry.getStatus('isolated-app')?.loadFailedOnWorker, true);
 			statusForComponent('isolated-app').healthy('reported anyway');
 			assert.strictEqual(componentStatusRegistry.getStatus('isolated-app')?.loadFailedOnWorker, true);
@@ -75,7 +75,7 @@ describe('availability with drainOnLoadFailure', () => {
 
 		it('clears a dedicated worker failure when the worker runs, even after another report on its key', async () => {
 			const { markDedicatedWorkerRunning } = require('#src/server/threads/socketRouter');
-			lifecycle.workerFailed('isolated-app', new Error('did not become ready in time'));
+			lifecycle.dedicatedWorkerFailed('isolated-app', new Error('did not become ready in time'));
 			statusForComponent('isolated-app').warning('reported by someone else in between');
 			markDedicatedWorkerRunning('isolated-app');
 			const entry = componentStatusRegistry.getStatus('isolated-app');
@@ -188,14 +188,14 @@ describe('availability with drainOnLoadFailure', () => {
 		});
 
 		it("keeps a worker's failure through main's own later failure on the key", async () => {
-			lifecycle.workerFailed('iso-then-main', new Error('dedicated worker did not start'));
+			lifecycle.dedicatedWorkerFailed('iso-then-main', new Error('dedicated worker did not start'));
 			lifecycle.failed('iso-then-main', new Error('a root reload recorded the same refusal'));
 			assert.strictEqual(componentStatusRegistry.getStatus('iso-then-main')?.loadFailedOnWorker, true);
 			assert.strictEqual((await freshAvailability())?.status, 'Unavailable');
 		});
 
 		it('only the current slot coming up clears the failure', async () => {
-			lifecycle.workerFailed('iso-replaced', new Error('first worker failed'));
+			lifecycle.dedicatedWorkerFailed('iso-replaced', new Error('first worker failed'));
 			const current = slot(new Promise(() => {}));
 			router().setIsolatedSlotForTests('iso-replaced', current);
 			await router().watchDedicatedStart('iso-replaced', slot(Promise.resolve()));

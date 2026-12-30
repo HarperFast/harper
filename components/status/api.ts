@@ -148,8 +148,8 @@ export const lifecycle = {
 	/**
 	 * Mark component as successfully loaded
 	 */
-	loaded(componentName: string, message?: string, keepLoadFailed = false): void {
-		componentStatusRegistry.markLoaded(componentName, message, keepLoadFailed);
+	loaded(componentName: string, message?: string): void {
+		componentStatusRegistry.markLoaded(componentName, message);
 	},
 
 	completed(componentName: string): void {
@@ -163,21 +163,40 @@ export const lifecycle = {
 		componentStatusRegistry.markFailed(componentName, error, message);
 	},
 
-	/**
-	 * Mark a component failed on behalf of a worker that cannot report it, such as a dedicated worker that did not start
-	 */
-	workerFailed(componentName: string, error: Error | string, message?: string): void {
-		componentStatusRegistry.markFailed(componentName, error, message, true);
-	},
-
 	cleared(componentName: string): void {
 		componentStatusRegistry.remove(componentName);
 	},
 
-	retired(componentName: string, keepUnder?: string[]): void {
-		componentStatusRegistry.retire(componentName, keepUnder);
+	retired(componentName: string, keepUnder?: string[], keep?: string[]): void {
+		componentStatusRegistry.retire(componentName, keepUnder, keep);
+	},
+
+	/**
+	 * Mark a component failed on behalf of a dedicated worker that cannot report it, such as one that did not start.
+	 * Claimed: another application's load leaves this report standing.
+	 */
+	dedicatedWorkerFailed(componentName: string, error: Error | string, message?: string): void {
+		componentStatusRegistry.markFailed(componentName, error, message, true);
+		claimForDedicatedWorker(componentName);
+	},
+
+	dedicatedWorkerRunning(componentName: string, message?: string): void {
+		componentStatusRegistry.markLoaded(componentName, message);
+		claimForDedicatedWorker(componentName);
+	},
+
+	isClaimedByDedicatedWorker(componentName: string): boolean {
+		const current = componentStatusRegistry.getStatus(componentName);
+		return current !== undefined && dedicatedWorkerRevisions.has(current.lastChecked);
 	},
 };
+
+// by revision: every status write replaces `lastChecked`, so a later report on the key is no longer claimed
+const dedicatedWorkerRevisions = new WeakSet<Date>();
+
+function claimForDedicatedWorker(componentName: string): void {
+	dedicatedWorkerRevisions.add(componentStatusRegistry.getStatus(componentName)!.lastChecked);
+}
 
 /**
  * Reset all component statuses (useful for testing)
