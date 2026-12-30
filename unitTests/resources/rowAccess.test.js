@@ -37,8 +37,30 @@ describe('@rowAccess (#5166)', () => {
 			['an unknown attribute', { read: 'nope==x' }, /not an attribute/],
 			['a chained range', { read: 'level=gt=1&=lt=5' }, /chained range/],
 			['a chained $user range', { read: '$user.claims.level=gt=1&=lt=5' }, /chained range/],
-			['a one-value =between=', { read: 'level=between=5' }, /=between= takes two values/],
-			['a three-value $user =between=', { read: '$user.claims.level=between=(1,2,3)' }, /=between= takes two values/],
+			[
+				'a one-value =between=',
+				{ read: 'level=between=5' },
+				/takes two values, as \(low,high\), or one \$user\.claims/,
+			],
+			[
+				'a three-value $user =between=',
+				{ read: '$user.claims.level=between=(1,2,3)' },
+				/takes two values, as \(low,high\)$/,
+			],
+			['=between= $user.id alone', { read: 'level=between=$user.id' }, /=between= takes two values/],
+			['=between= $user.provider alone', { read: 'level=between=$user.provider' }, /=between= takes two values/],
+			[
+				'=between= an unknown $user value',
+				{ read: 'level=between=$user.email' },
+				/\$user.id, \$user.provider or \$user.claims/,
+			],
+			['a negated claim range', { read: 'level=not_between=$user.claims.range' }, /cannot take a bound from \$user/],
+			[
+				'a negated range with a claim bound',
+				{ read: 'level=not_between=(1,$user.claims.max)' },
+				/cannot take a bound from \$user/,
+			],
+			['a one-value =not_between=', { read: 'level=not_between=5' }, /takes two values, as \(low,high\)$/],
 			['a relationship path', { read: 'owner.name==x' }, /nested path or relationship/],
 			['select()', { read: 'select(id)&ownerId==$user.id' }, /select\(\) is not a condition/],
 			['an unknown $user reference', { read: 'ownerId==$user.email' }, /\$user.id, \$user.provider or \$user.claims/],
@@ -216,7 +238,7 @@ describe('@rowAccess (#5166)', () => {
 			const upTo = compileRowAccess({ read: 'level=between=(1,$user.claims.max)' }, ATTRIBUTES);
 			assert.strictEqual(bindRowAccess(upTo, 'read', principal('u1')), false);
 			// a list in a list literal would change the range's arity
-			for (const max of [[], [2, 10], { value: 2 }])
+			for (const max of [[], [2, 10], { value: 2 }, '', true])
 				assert.strictEqual(bindRowAccess(upTo, 'read', principal('u1', { max })), false, JSON.stringify(max));
 			const listed = compileRowAccess({ read: 'tenantId=in=(t0,$user.claims.tenants)' }, ATTRIBUTES);
 			assert.strictEqual(bindRowAccess(listed, 'read', principal('u1', { tenants: ['t1'] })), false);
@@ -225,6 +247,44 @@ describe('@rowAccess (#5166)', () => {
 				comparator: 'between',
 				value: ['1', 5],
 			});
+		});
+
+		it('binds =between= to one claim that holds the low and the high', () => {
+			const ranged = compileRowAccess({ read: 'level=between=$user.claims.range' }, ATTRIBUTES);
+			const claim = [2, 4];
+			const bound = bindRowAccess(ranged, 'read', principal('u1', { range: claim }));
+			assert.deepStrictEqual(bound, { attribute: 'level', comparator: 'between', value: [2, 4] });
+			assert.notStrictEqual(bound.value, claim, 'the condition holds a copy of the claim');
+			assert.deepStrictEqual(bindRowAccess(ranged, 'read', principal('u1', { range: ['b', 'm'] })), {
+				attribute: 'level',
+				comparator: 'between',
+				value: ['b', 'm'],
+			});
+		});
+
+		it('fails a one-claim =between= closed unless the claim is a low and a high', () => {
+			const ranged = compileRowAccess({ read: 'level=between=$user.claims.range' }, ATTRIBUTES);
+			for (const range of [
+				undefined,
+				null,
+				3,
+				'3',
+				[],
+				[1],
+				[1, 2, 3],
+				[null, 5],
+				[1, null],
+				[true, 5],
+				[1, [5]],
+				[{}, 5],
+				new Array(2),
+				Object.assign(new Array(2), { 1: 5 }),
+				['', 5],
+				[2, ''],
+			]) {
+				const claims = range === undefined ? {} : { range };
+				assert.strictEqual(bindRowAccess(ranged, 'read', principal('u1', claims)), false, JSON.stringify(range));
+			}
 		});
 
 		it('reads only claims the token itself carries', () => {
@@ -274,6 +334,10 @@ describe('@rowAccess (#5166)', () => {
 					featured: RowAccessNote @relationship(from: featuredId) @enumerable
 					notes: [RowAccessNote] @relationship(to: ownerId) @enumerable
 				}
+				type RowAccessLevel @table(database: "row_access_test") @rowAccess(read: "level=between=$user.claims.range") {
+					id: ID @primaryKey
+					level: Int @indexed
+				}
 				type RowAccessCached @table(database: "row_access_test") @rowAccess(read: "ownerId==$user.id") {
 					id: ID @primaryKey
 					ownerId: String @indexed
@@ -300,6 +364,31 @@ describe('@rowAccess (#5166)', () => {
 		it('scopes a search to the rows the principal can read', async () => {
 			const ids = (await collect(Notes.search({ conditions: [] }, { user: bob }))).map((row) => row.id).sort();
 			assert.deepStrictEqual(ids, ['a2', 'b1']);
+		});
+
+		it('scopes rows to the range one claim holds', async () => {
+			const Levels = databases.row_access_test.RowAccessLevel;
+			for (let level = 1; level <= 5; level++) await Levels.put(`l${level}`, { level });
+			const ranged = principal('carol', { range: [2, 4] });
+			const ids = (await collect(Levels.search({ conditions: [] }, { user: ranged }))).map((row) => row.id).sort();
+			assert.deepStrictEqual(ids, ['l2', 'l3', 'l4']);
+			assert.strictEqual((await Levels.get('l3', { user: ranged }))?.level, 3);
+			assert.equal(await Levels.get('l5', { user: ranged }), undefined);
+			const scalar = principal('dave', { range: 3 });
+			assert.deepStrictEqual(await collect(Levels.search({ conditions: [] }, { user: scalar })), []);
+			assert.equal(await Levels.get('l3', { user: scalar }), undefined);
+			const inverted = principal('erin', { range: [4, 2] });
+			assert.deepStrictEqual(await collect(Levels.search({ conditions: [] }, { user: inverted })), []);
+			assert.equal(await Levels.get('l3', { user: inverted }), undefined);
+			assert.throws(
+				() => Levels.setRowAccess({ read: 'level=not_between=$user.claims.range' }),
+				/cannot take a bound from \$user/
+			);
+			assert.strictEqual(
+				(await Levels.get('l3', { user: ranged }))?.level,
+				3,
+				'a refused rule leaves the rules as they were'
+			);
 		});
 
 		it('ANDs the scope with an OR query rather than widening it', async () => {
