@@ -11,6 +11,7 @@ const {
 } = require('#src/resources/dataLoaderHashes');
 const { transaction } = require('#src/resources/transaction');
 const { setMainIsWorker } = require('#src/server/threads/manageThreads');
+const { __setReadOnlyModeForTest } = require('#src/resources/readOnlyMode');
 
 const database = 'seedbase';
 const name = 'SeedProduct';
@@ -34,6 +35,28 @@ function load(records, branch) {
 		base = table({ database, table: name, attributes: [{ name: 'sku', isPrimaryKey: true }, { name: 'label' }] });
 	});
 	afterEach(async () => removeBranches());
+
+	it('checks existing seeds without writing in read-only mode', async function () {
+		const branch = await getOrCreateBranch(database, app);
+		const row = { sku: 'readonly', label: 'original' };
+		await load([row], branch);
+		__setReadOnlyModeForTest(true);
+		try {
+			assert.strictEqual((await load([row], branch)).status, 'skipped');
+			await load([{ ...row, label: 'refused' }], branch);
+		} finally {
+			__setReadOnlyModeForTest(undefined);
+		}
+		assert.strictEqual((await branch.tables[name].get(row.sku)).label, 'original');
+		await load([{ ...row, label: 'accepted' }], branch);
+		assert.strictEqual((await branch.tables[name].get(row.sku)).label, 'accepted');
+	});
+
+	it('keeps invalid seed IDs on the per-record error path', async function () {
+		const branch = await getOrCreateBranch(database, app);
+		await load([{ sku: false }, { sku: 'valid' }], branch);
+		assert.ok(await branch.tables[name].get('valid'));
+	});
 
 	it('uses fork-time hashes even if the base reseeds before the first branch load', async function () {
 		const original = [

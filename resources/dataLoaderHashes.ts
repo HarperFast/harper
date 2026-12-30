@@ -16,6 +16,7 @@ import {
 import { resolveAuditPosition } from './crdt.ts';
 import { DEFAULT_DATABASE_NAME } from '../utility/hdbTerms.ts';
 import { entryMap } from './RecordEncoder.ts';
+import { isReadOnlyMode, readOnlyModeError } from './readOnlyMode.ts';
 import { COMMIT_BRANCH_SEED } from './Table.ts';
 import { transaction } from './transaction.ts';
 import { ClientError, ServerError } from '../utility/errors/hdbError.ts';
@@ -158,11 +159,9 @@ export function branchHashTable(root: RocksDatabase, target: Table) {
 			if (!saved) return;
 			const entry = entryMap.get(row);
 			if (!entry) return { hash: null };
-			if (entry.version === saved.previousVersion) return { hash: saved.previousHash };
-			if (saved.committed) return { hash: saved.hash };
+			if (saved.committed && entry.version !== saved.previousVersion) return { hash: saved.hash };
 			const hash = recoveredHash(target, recordId, entry, saved);
-			// The row lock still covers this synchronous proof. Pin it before history can expire.
-			if (hash) writeHash(root, branchHashKey(id), hash);
+			if (hash && !isReadOnlyMode()) writeHash(root, branchHashKey(id), hash);
 			return { hash };
 		},
 	};
@@ -176,6 +175,12 @@ export async function seedBranchRecord(
 	id: any,
 	load: (save: SaveHash) => Promise<unknown>
 ) {
+	// A read-only restart can compare unchanged seeds, but can't lock rows or upgrade legacy keys.
+	if (isReadOnlyMode()) {
+		return load((_key, hash, previous) => {
+			if (previous?.hash !== hash) throw readOnlyModeError();
+		});
+	}
 	let pending: { key: string; intent: SeedIntent } | undefined;
 	let original: Record<string, any> | undefined;
 	const context = {
@@ -191,6 +196,7 @@ export async function seedBranchRecord(
 		try {
 			await target.lock(Array.isArray(id) ? { id } : id, { scope: 'node' });
 		} catch (error) {
+			if (error instanceof ClientError && error.statusCode === 400) throw error;
 			throw new BranchHashWriteError(
 				'Could not lock the branch seed row. Other records in this file may have committed.',
 				error.statusCode
