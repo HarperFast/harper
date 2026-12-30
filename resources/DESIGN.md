@@ -288,7 +288,7 @@ Replay starts at the recorded flush position, which can trail the store, so it r
 
 Branched applications declare via `scopedTableFactory`; branch classes keep the logical name, so schema statics stay refused (`assertSchemaMutable`) and never emit `updateTable` (`branchDatabase.test.js`).
 
-A checkpoint and local seed batches share `withSeedLock`. Pin the hash iterator under that lock, link blobs, then drain it into the private `dataLoader:` keys. A branch write stages its digest against the reserved row version before commit. The keys leave with the fork (`dataLoaderBranch.test.js`). Replication and base row/hash writes can still arrive separately.
+Checkpoints and local seed batches share `withSeedLock`: pin the hash iterator under it, link blobs, then drain it into private `dataLoader:` keys. A branch write stages its digest against the reserved row version before commit (`dataLoaderBranch.test.js`).
 
 ## Ordering an in-memory result set reads each record at most twice
 
