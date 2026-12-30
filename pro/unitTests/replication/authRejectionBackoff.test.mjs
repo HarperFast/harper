@@ -6,10 +6,12 @@ import {
 	NodeReplicationConnection,
 	isAuthRejection,
 	authorizationFailureClose,
+	truncateCloseReason,
 	AUTH_RETRY_MAX_MS,
 } from '#src/pro/replication/replicationConnection';
 import { inRejectionWait, findWedgedNodeUrls } from '#src/pro/replication/subscriptionManager';
-import { retireDroppedDatabase, certificateRejectReason } from '#src/pro/replication/replicator';
+import { retireDroppedDatabase, certificateRejectReason, upgradePrincipal } from '#src/pro/replication/replicator';
+import { markAuthenticationRejectedInPlace } from '#src/security/deferredAuthentication';
 import { notifyShardingRecoveryChange } from '#src/pro/replication/shardingRecovery';
 import { componentStatusRegistry } from '#src/components/status/registry';
 import { initLogBridge, handleStatusLog } from '#src/components/status/logBridge';
@@ -74,6 +76,16 @@ describe('isAuthRejection', () => {
 		assert.strictEqual(isAuthRejection(1006, 'connect ECONNREFUSED', 'ECONNREFUSED'), false);
 	});
 
+	it('classifies a database denial whose long name pushes the denial past the close-reason cap', () => {
+		// 250 characters is the longest legal database name
+		for (const name of ['data', 'd'.repeat(120), 'd'.repeat(250)]) {
+			const reason = truncateCloseReason(`Access to database "${name}" is not permitted`);
+			assert.ok(Buffer.byteLength(reason) <= 123);
+			assert.strictEqual(isAuthRejection(1008, reason), true, `${name.length}-character name`);
+		}
+		assert.strictEqual(isAuthRejection(1008, 'Access to database'), false);
+	});
+
 	it('closes a refused credential as a policy refusal and an internal authorization fault as transient', () => {
 		for (const statusCode of [401, 403])
 			assert.deepStrictEqual(authorizationFailureClose(Object.assign(new Error('refused'), { statusCode })), [
@@ -92,6 +104,37 @@ describe('isAuthRejection', () => {
 			assert.strictEqual(isAuthRejection(code, reason), false, String(error));
 		}
 		assert.strictEqual(isAuthRejection(...authorizationFailureClose({ statusCode: 401 })), true);
+	});
+
+	it('settles an upgrade whose credential check faulted on this node as a fault, before any reject reason', () => {
+		const ws = () => {
+			const closes = [];
+			return { closes, close: (code, reason) => closes.push([code, reason]), terminate() {} };
+		};
+		// a peer not in hdb_nodes always carries a reject reason; one whose credentials faulted is also marked internal
+		const unregistered = (cause) => {
+			const request = { ip: '10.0.0.9', _replicationAuthRejectReason: 'no hdb_nodes entry for 10.0.0.9' };
+			if (cause) markAuthenticationRejectedInPlace(request, 401, 'Login failed', cause);
+			return request;
+		};
+		const faulted = ws();
+		let thrown;
+		try {
+			upgradePrincipal(faulted, unregistered('internal'));
+		} catch (error) {
+			thrown = error;
+		}
+		assert.deepStrictEqual(faulted.closes, []);
+		assert.deepStrictEqual(authorizationFailureClose(thrown), [1011, 'Authorization failed']);
+		for (const cause of ['credentials', undefined]) {
+			const refused = ws();
+			assert.strictEqual(upgradePrincipal(refused, unregistered(cause)), undefined);
+			assert.deepStrictEqual(refused.closes, [[1008, 'no hdb_nodes entry for 10.0.0.9']], String(cause));
+		}
+		const user = { username: 'peer', replicates: true };
+		const admitted = { ip: '10.0.0.9', user };
+		markAuthenticationRejectedInPlace(admitted, 401, 'Login failed', 'internal');
+		assert.strictEqual(upgradePrincipal(ws(), admitted), user);
 	});
 
 	it('sends a certificate refusal whole, with the remedy that fits its code', () => {
@@ -649,6 +692,35 @@ describe('NodeReplicationConnection against a real peer', () => {
 		await until(() => connection.authRejection === undefined, "acceptance on the live socket's timer");
 		connection.intentionallyUnsubscribed = true;
 		replaced.terminate();
+	});
+
+	it("a replaced socket's late open neither starts a session on nor terminates the replacement", async () => {
+		closeWith = undefined;
+		for (const readyState of [WebSocket.CONNECTING, WebSocket.OPEN]) {
+			const { connection } = dial();
+			connection.nodeSubscriptions = [{ name: 'peer.example.com', url }];
+			await connection.connect();
+			const replaced = connection.socket;
+			await until(() => replaced.readyState === WebSocket.OPEN, 'the first socket to open');
+			const touched = [];
+			const replacement = {
+				readyState,
+				get _socket() {
+					touched.push('_socket');
+					return readyState === WebSocket.OPEN ? { unref() {} } : null;
+				},
+				on: () => touched.push('on'),
+				once: () => touched.push('once'),
+				send: () => touched.push('send'),
+				terminate: () => touched.push('terminate'),
+				close: () => touched.push('close'),
+			};
+			connection.socket = replacement;
+			replaced.emit('open');
+			assert.deepStrictEqual(touched, [], `replacement in readyState ${readyState}`);
+			await until(() => replaced.readyState === WebSocket.CLOSED, 'the stale socket to be closed');
+			connection.intentionallyUnsubscribed = true;
+		}
 	});
 
 	it('a session the peer keeps open past the rejection window counts as accepted', async () => {
