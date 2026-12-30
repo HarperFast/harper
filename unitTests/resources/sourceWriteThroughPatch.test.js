@@ -18,7 +18,7 @@ const {
 } = require('#src/resources/DatabaseTransaction');
 const { RequestTarget } = require('#src/resources/RequestTarget');
 const { logger } = require('#src/utility/logging/logger');
-const { REPLICATION_APPLY } = require('#src/resources/databaseLiveGuard');
+const { REPLICATION_APPLY, setDatabaseLiveGuard } = require('#src/resources/databaseLiveGuard');
 
 const isLMDB = process.env.HARPER_STORAGE_ENGINE === 'lmdb';
 
@@ -61,6 +61,7 @@ describe('Incremental writes through a caching table to its source', function ()
 		// a gated read answers with what the origin held when it was asked
 		await origin.gates.shift();
 		if (origin.failure) throw origin.failure;
+		if (origin.answer) return origin.answer;
 		if (origin.answersStatus) return { status: origin.answersStatus, headers: {}, body: 'part' };
 		if (origin.answersType)
 			return new Response(JSON.stringify(record), { headers: { 'Content-Type': origin.answersType } });
@@ -215,6 +216,7 @@ describe('Incremental writes through a caching table to its source', function ()
 				origin.stale = false;
 				origin.failure = undefined;
 				origin.unavailable = false;
+				origin.answer = undefined;
 				origin.answersStatus = undefined;
 				origin.answersType = undefined;
 				origin.unconvertible = false;
@@ -355,6 +357,18 @@ describe('Incremental writes through a caching table to its source', function ()
 				assert.strictEqual(origin.puts.length, 0);
 			});
 
+			it('does not write an answer that has no fields', async function () {
+				seed(origin, 'fieldless');
+				const answers = [Buffer.from('original'), new Uint8Array(4), new ArrayBuffer(4), [{ title: 'original' }]];
+				// a Response that carries a network error has the status 0
+				for (origin.answer of [...answers, Response.error()])
+					await assert.rejects(
+						async () => Table.patch('fieldless', { title: 'patched' }),
+						(error) => error.statusCode === 502
+					);
+				assert.strictEqual(origin.puts.length, 0);
+			});
+
 			it('does not write a part of the record that a read cached', async function () {
 				seed(origin, 'cached-part');
 				origin.answersStatus = 206;
@@ -377,6 +391,17 @@ describe('Incremental writes through a caching table to its source', function ()
 				origin.records.set('unconvertible', { id: 'unconvertible', title: 'original' });
 				origin.unconvertible = true;
 				await assert.rejects(async () => Table.patch('unconvertible', { title: 'patched' }), /no related record/);
+				assert.strictEqual(origin.puts.length, 0);
+			});
+
+			it('does not take a 404 thrown by a getter of the record as a missing record', async function () {
+				origin.answer = {
+					price: 10,
+					get status() {
+						throw Object.assign(new Error('no related record'), { statusCode: 404 });
+					},
+				};
+				await assert.rejects(async () => Table.patch('unreadable-status', { title: 'patched' }), /no related record/);
 				assert.strictEqual(origin.puts.length, 0);
 			});
 
@@ -680,6 +705,25 @@ describe('Incremental writes through a caching table to its source', function ()
 				await assertOrigin(origin, 'closing', { title: 'patched' });
 			});
 
+			it('sends nothing to the source while its database is held', async function () {
+				seed(origin, 'held');
+				const answer = gate(origin);
+				const patching = Promise.resolve(Table.patch('held', { title: 'patched' }));
+				patching.catch(() => {});
+				await waitFor(() => origin.gets === 1);
+				let reason = 'not agreed yet';
+				setDatabaseLiveGuard(Table.primaryStore.rootStore, () => reason);
+				try {
+					answer();
+					await assert.rejects(patching, /not agreed yet/);
+				} finally {
+					reason = undefined;
+				}
+				assert.strictEqual(origin.puts.length, 0);
+				await Table.patch('held', { title: 'patched' });
+				await assertOrigin(origin, 'held', { title: 'patched' });
+			});
+
 			it('makes a read wait for the put, so it does not cache what the source held before', async function () {
 				seed(origin, 'raced');
 				const land = gate(origin, origin.putGates);
@@ -971,6 +1015,32 @@ describe('Incremental writes through a caching table to its source', function ()
 					await assertCached(Table, 'read', { title: 'patched' });
 				});
 
+				it('make a read that refuses the cache ask the source once their put ends', async function () {
+					await warm('reread');
+					const proceed = holdPut('reread');
+					const patching = Table.patch('reread', { title: 'patched' });
+					await waitFor(() => origin.putsStarted === 1);
+					const reading = Table.get('reread', { noCache: true });
+					proceed();
+					assert.strictEqual((await reading).title, 'patched');
+					assert.strictEqual(origin.gets, 1);
+					await patching;
+				});
+
+				it('make a read that refuses the cache ask the source once their put fails', async function () {
+					await warm('reread-refused');
+					let refuse;
+					origin.putHolds.set('reread-refused', new Promise((resolve, reject) => (refuse = reject)));
+					const patching = Table.patch('reread-refused', { title: 'patched' });
+					patching.catch(() => {});
+					await waitFor(() => origin.putsStarted === 1);
+					const reading = Table.get('reread-refused', { noCache: true });
+					seed(origin, 'reread-refused', 'v2');
+					refuse(new Error('origin refused'));
+					assert.strictEqual((await reading).revision, 'v2');
+					await assert.rejects(patching, /origin refused/);
+				});
+
 				it('refuse an only-if-cached write while an earlier write has not committed', async function () {
 					await warm('cached-only');
 					await warm('cached-only-held');
@@ -1219,6 +1289,15 @@ describe('Incremental writes through a caching table to its source', function ()
 					assert.deepStrictEqual(records.get('disjoint'), { id: 'disjoint', title: 'last', price: 20 });
 				});
 
+				it('keeps a record that took a NaN of the write it was resequenced behind', async function () {
+					await Table.put('not-a-number', { id: 'not-a-number', title: 'original' });
+					const { version } = Table.primaryStore.getEntry('not-a-number');
+					await Table.patch('not-a-number', { title: 'newer' });
+					const newer = Table.primaryStore.getEntry('not-a-number').version;
+					await Table.patch('not-a-number', { price: NaN }, { timestamp: (version + newer) / 2 });
+					assert.strictEqual(isStub(Table, 'not-a-number'), false);
+				});
+
 				it('invalidates a record whose key has a part that is an object', async function () {
 					const id = ['part', Buffer.from('key')];
 					const target = Object.assign(new RequestTarget(), { id });
@@ -1342,7 +1421,7 @@ describe('Incremental writes through a caching table to its source', function ()
 					await Table.get(id);
 					await filled(Table, id);
 				}
-				await transaction(async (context) => {
+				await transaction({ noCache: !cached }, async (context) => {
 					const record = await Table.update(id, context);
 					await record.ensureLoaded();
 					record.details = { ...record.details, note: 'checked' };
@@ -1591,6 +1670,50 @@ describe('Incremental writes through a caching table to its source', function ()
 			assert.strictEqual(origin.records.get('aged').created, 1000);
 			await Table.patch('new', { title: 'created' });
 			assert.ok(origin.records.get('new').created > 1000);
+		});
+
+		it('gives one to a record the source lost, whose cached entry is invalidated', async function () {
+			const origin = makeOrigin();
+			const Table = cachingTable(plainSource(origin, false), [
+				...ATTRIBUTES,
+				{ name: 'created', type: 'Float', assignCreatedTime: true },
+			]);
+			seed(origin, 'lost');
+			await Table.patch('lost', { title: 'patched' });
+			assert.ok(isStub(Table, 'lost'));
+			origin.records.delete('lost');
+			await Table.patch('lost', { title: 'created' });
+			const { created, ...fields } = origin.records.get('lost');
+			assert.deepStrictEqual(fields, { id: 'lost', title: 'created' });
+			assert.ok(created > 1000);
+		});
+	});
+
+	describe('a table that computes an attribute named headers', function () {
+		it('does not compute it for a write of another attribute', async function () {
+			const origin = makeOrigin();
+			const Table = cachingTable(plainSource(origin, false), [...ATTRIBUTES, { name: 'headers', computed: true }]);
+			Table.setComputedAttribute('headers', () => {
+				throw new Error('resolver failed');
+			});
+			seed(origin, 'computed');
+			await Table.get('computed');
+			await filled(Table, 'computed');
+			await Table.patch('computed', { title: 'patched' });
+			assert.strictEqual(origin.gets, 1);
+			await assertOrigin(origin, 'computed', { title: 'patched' });
+		});
+	});
+
+	describe('a table without a primary key attribute', function () {
+		it('puts a record for an update that names no field and creates it', async function () {
+			const puts = [];
+			const Table = cachingTable(
+				{ get: () => undefined, put: (id, record) => void puts.push([id, record && { ...record }]) },
+				[{ name: 'title' }]
+			);
+			await Table.patch('keyless', {});
+			assert.deepStrictEqual(puts, [['keyless', {}]]);
 		});
 	});
 });

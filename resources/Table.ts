@@ -413,6 +413,8 @@ type SourceTxnStream = {
 };
 type SourceFill = {
 	source: unknown;
+	// read for a write, which holds the lock until its put has ended
+	writeBase?: boolean;
 	outcome?: Entry;
 	unstoredRecord?: boolean;
 	sharable?: boolean;
@@ -712,6 +714,16 @@ function isServableToWaiter(entry: Partial<Entry> | undefined): boolean {
 // What getFromSource stores for a source that answers with a Response: a reader is given its body.
 function isStoredResponse(record: any): boolean {
 	return Boolean(record.headers && ('data' in record || record.body instanceof Blob));
+}
+// Bytes and lists have no fields a put could be merged from.
+function holdsFields(value: any): boolean {
+	return (
+		value !== null &&
+		typeof value === 'object' &&
+		!Array.isArray(value) &&
+		!ArrayBuffer.isView(value) &&
+		!utilTypes.isAnyArrayBuffer(value)
+	);
 }
 // A put that first reads the source would otherwise land after a later write of its transaction to the key.
 function afterPriorSourceWrite(
@@ -7236,6 +7248,7 @@ export function makeTable(options): TableResourceClass {
 			let putsMergedRecord = false;
 			let putsOwnRecord = false;
 			let ownRecord: any;
+			let writeTime: number;
 			const writeToSource = () => {
 				if (!source || (context as any)?.source) return;
 				if (fullUpdate) {
@@ -7275,12 +7288,11 @@ export function makeTable(options): TableResourceClass {
 								} finally {
 									this.#record = held;
 								}
-								// validation stamped a created time for a key it found no local record for
+								// validation stamps a created time only where it finds no local record
 								const created = createdTimeProperty?.name;
-								if (created && baseRecord?.[created] != null && merged[created] !== baseRecord[created])
+								if (!baseRecord) merged = completeCreatedRecord(merged ?? {}, id, writeTime);
+								else if (created && baseRecord[created] != null && merged[created] !== baseRecord[created])
 									merged = Object.freeze({ ...merged, [created]: baseRecord[created] });
-								else if (!baseRecord && primaryKey && merged?.[primaryKey] === undefined)
-									merged = Object.freeze({ [primaryKey]: id, ...merged });
 								putSettled = noteSourceWritePending(write, id, transaction);
 								written = source.put(id, merged, context);
 							} catch (error) {
@@ -7343,6 +7355,7 @@ export function makeTable(options): TableResourceClass {
 				captureChanges,
 				releaseChanges,
 				validate: (txnTime, committedBy = transaction) => {
+					writeTime = txnTime;
 					write.captureChanges?.();
 					const rootUpdate = tracksInstance ? instanceChanges : recordUpdate;
 					if (!(context as any)?.source && (fullUpdate || rootUpdate !== undefined)) {
@@ -14842,9 +14855,11 @@ export function makeTable(options): TableResourceClass {
 		if (!transaction.poisonedMidCommit) {
 			if (transaction.timedOut) throw transactionOpenTooLongError();
 			if (transaction.disconnected || (context as any)?.signal?.aborted) throw requestAbortedError();
-			if (databaseCommitsSuspended(tableRootStore, true))
-				throw new DatabaseClosingError(databaseName, !transaction.root && !transaction.snapshotFree);
 		}
+		const held = transaction.isReplay ? undefined : databaseLiveHoldReason(tableRootStore);
+		if (held) throw new DatabaseShardingHeldError(databaseName, held);
+		if (databaseCommitsSuspended(tableRootStore, true))
+			throw new DatabaseClosingError(databaseName, !transaction.root && !transaction.snapshotFree);
 		if (droppingTable) throw new ServerError(`Table ${tableName} is being dropped`, 503);
 		if (transaction.open === TRANSACTION_STATE.CLOSED && transaction.writes?.length === 0)
 			throw new ServerError('Transaction was aborted while a write to its source was waiting', 500);
@@ -14930,7 +14945,7 @@ export function makeTable(options): TableResourceClass {
 	function keepsOtherValue(update: any, applied: any, record: any): boolean {
 		for (const name in update) {
 			const kept = Object.hasOwn(applied, name) ? applied[name] : record?.[name];
-			if (kept !== update[name] && name !== updatedTimeProperty?.name) return true;
+			if (!Object.is(kept, update[name]) && name !== updatedTimeProperty?.name) return true;
 		}
 		return false;
 	}
@@ -14957,7 +14972,6 @@ export function makeTable(options): TableResourceClass {
 		if (!isRocksDB) (primaryStore as any).resetReadTxn?.();
 		return primaryStore.getEntry(id);
 	}
-	/** Keeps a record lock this thread took until `release` or the fill lock's tenure. */
 	function heldRecordLock(id: Id): () => void {
 		let released = false;
 		const release = () => {
@@ -14994,8 +15008,10 @@ export function makeTable(options): TableResourceClass {
 			try {
 				// the count is read first: a write counts itself out after its commit, which the read below then sees
 				if (!sourceWritePending(id, write, transaction)) local = latestCommittedEntry(id);
-				// an attribute's resolver can throw from the second check
-				servable = isServableToWaiter(local) && !isStoredResponse(local.value);
+				// a resolver of that name keeps a Response from being stored, and must not run for this write
+				servable =
+					isServableToWaiter(local) &&
+					(primaryStore.encoder.resolvedAttributeNames?.has('headers') || !isStoredResponse(local.value));
 			} catch (error) {
 				releaseRecordLock(id);
 				throw error;
@@ -15912,6 +15928,9 @@ export function makeTable(options): TableResourceClass {
 			if (heldFill) heldFill.waiters--;
 			// a write's base is the source's answer to this request, not another request's fill
 			if (writeBase) return getFromSource(source, id, undefined, context, target, false, true);
+			// what a write that held the lock left in the cache is no answer of the source
+			if (context?.noCache && (!heldFill || heldFill.writeBase))
+				return getFromSource(source, id, primaryStore.getEntry(id), context, target);
 			const entry = primaryStore.getEntry(id);
 			if (!isServableToWaiter(entry)) {
 				const outcome = heldFill?.source === source ? heldFill.outcome : undefined;
@@ -15936,7 +15955,7 @@ export function makeTable(options): TableResourceClass {
 		}
 		// lock acquired — this request will actually load from source
 		setLoadedFromSource(target, true);
-		const fill: SourceFill = { source };
+		const fill: SourceFill = writeBase ? { source, writeBase } : { source };
 		(sourceFills ??= new Map()).set(fillKey, fill);
 		let tenure: ReturnType<typeof setTimeout>;
 		let lockReleased = false;
@@ -16000,7 +16019,7 @@ export function makeTable(options): TableResourceClass {
 				let answeredRecord = false;
 				try {
 					updatedRecord = await throttledCallToSource(source, id, sourceContext, existingEntry);
-					answeredRecord = writeBase && !(NOT_FOUND_STATUSES.has(updatedRecord?.status) && updatedRecord.headers);
+					answeredRecord = true;
 					// the call sets the context's source only once the source agreed to be asked
 					if (writeBase && sourceContext.source !== source)
 						throw new ServerError(
@@ -16041,11 +16060,14 @@ export function makeTable(options): TableResourceClass {
 					if (expirationMs && sourceContext.expiresAt == undefined) sourceContext.expiresAt = Date.now() + expirationMs;
 					if (updatedRecord) {
 						if (typeof updatedRecord !== 'object') throw new Error('Only objects can be cached and stored in tables');
-						if (updatedRecord.status > 0 && updatedRecord.headers) {
+						// fetch gives a Response that carries only a network error the status 0
+						if ((updatedRecord.status > 0 || (writeBase && updatedRecord.status === 0)) && updatedRecord.headers) {
 							// if the source has a status code and headers, treat it as a response
 							const status = updatedRecord.status;
-							if (writeBase && NOT_FOUND_STATUSES.has(status))
+							if (writeBase && NOT_FOUND_STATUSES.has(status)) {
+								answeredRecord = false;
 								throw new ServerError(`The source holds no record ${id} of ${tableName}`, status);
+							}
 							// not the whole record: a 304 here names no cached one, a 206 is part of one, any other status a
 							// read would cache is an answer about the record, and one below 400 would report the write as made
 							if (writeBase && status !== 200 && status !== 203 && (status < 400 || CACHEABLE_STATUS_CODES.has(status)))
@@ -16087,11 +16109,6 @@ export function makeTable(options): TableResourceClass {
 								}
 								if (writeBase) {
 									// a put replaces the record, which is the body and not the response stored for it
-									if (!data || typeof data !== 'object' || Array.isArray(data) || ArrayBuffer.isView(data))
-										throw new ServerError(
-											`The source answered a read of record ${id} of ${tableName} with a body that is not a record`,
-											502
-										);
 									updatedRecord = data;
 								} else if (data !== undefined) {
 									// we have structured data that we have parsed
@@ -16103,7 +16120,14 @@ export function makeTable(options): TableResourceClass {
 								if (status !== 200 && !writeBase) updatedRecord.status = status;
 							}
 						}
-						if (typeof updatedRecord.toJSON === 'function') updatedRecord = updatedRecord.toJSON();
+						const answer = updatedRecord;
+						if (typeof answer?.toJSON === 'function') updatedRecord = answer.toJSON();
+						// the toJSON of a Buffer returns an object
+						if (writeBase && !(holdsFields(answer) && holdsFields(updatedRecord)))
+							throw new ServerError(
+								`The source answered a read of record ${id} of ${tableName} with something that is not a record`,
+								502
+							);
 						// updatedRecord may still be a frozen record (e.g. a reused existingRecord); copy-on-mutate
 						// before stamping the primary key and created/updated times below (records are immutable —
 						// 5.2 record caching relies on it — so we must not write through the frozen object).
@@ -16209,7 +16233,6 @@ export function makeTable(options): TableResourceClass {
 					try {
 						appendErrorContext(error, ` while resolving record ${id} for ${tableName}`);
 						if (writeBase && sourceContext.source === source && !answeredRecord && isNotFoundFailure(error)) {
-							// the source was asked and holds no record: the write creates it
 							if (lockReleased) reject(sourceReadOutlivedLock(id));
 							else resolve(handToWrite({ key: id, value: undefined }));
 						} else if (
