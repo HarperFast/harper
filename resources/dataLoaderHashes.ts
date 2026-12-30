@@ -25,13 +25,20 @@ export const DATA_LOADER_HASH_TABLE = 'hdb_dataloader_hash';
 const DEFAULT_TABLES = 'dataLoader:defaultTables';
 const SEED_LOCK = 'dataLoader:checkpoint';
 
-export async function withSeedLock<T>(root: unknown, run: () => Promise<T>, timeoutMs = 10 * 60 * 1000): Promise<T> {
+export async function withSeedLock<T>(
+	root: unknown,
+	run: () => Promise<T>,
+	{ timeoutMs = 10 * 60 * 1000, cancelled }: { timeoutMs?: number; cancelled?: () => boolean } = {}
+): Promise<T> {
 	if (!(root instanceof RocksDatabase)) return run();
 	// Bound one checkpoint or batch like a branch claim. A native unlock callback can't be
 	// cancelled on timeout and would keep a waiting worker alive until the stalled holder exits.
 	const deadline = performance.now() + timeoutMs;
 	let pause = 1;
-	while (!root.tryLock(SEED_LOCK)) {
+	while (true) {
+		if (cancelled?.())
+			throw new BranchHashWriteError('Seed load cancelled. Other records in this file may have committed.', 503);
+		if (root.tryLock(SEED_LOCK)) break;
 		if (performance.now() >= deadline)
 			throw new BranchHashWriteError(
 				'Timed out waiting for the data loader or checkpoint. Other records in this file may have committed.',
@@ -123,7 +130,13 @@ function recoveredHash(target: Table, recordId: any, entry, saved: SeedIntent) {
 	let { version, nodeId, additionalAuditRefs } = entry;
 	const { auditStore, tableId } = target;
 	// Never hold a whole batch for an unbounded history walk. If proof is missing, preserve the row.
-	for (let depth = 0; auditStore && version > saved.version && depth < 64; depth++) {
+	for (let depth = 0; auditStore && depth < 64; depth++) {
+		if (
+			version === saved.version ||
+			version === saved.previousVersion ||
+			version < (saved.previousVersion ?? saved.version)
+		)
+			break;
 		const head = resolveAuditPosition(auditStore, tableId, recordId, version, nodeId, additionalAuditRefs);
 		const record = auditStore.getSync(head.txnLogKey, tableId, recordId, head.nodeId, true);
 		if (!record || record.version !== version || !(record.previousVersion < version)) return null;
@@ -146,7 +159,11 @@ export function branchHashTable(root: RocksDatabase, target: Table) {
 			const entry = entryMap.get(row);
 			if (!entry) return { hash: null };
 			if (entry.version === saved.previousVersion) return { hash: saved.previousHash };
-			return { hash: saved.committed ? saved.hash : recoveredHash(target, recordId, entry, saved) };
+			if (saved.committed) return { hash: saved.hash };
+			const hash = recoveredHash(target, recordId, entry, saved);
+			// The row lock still covers this synchronous proof. Pin it before history can expire.
+			if (hash) writeHash(root, branchHashKey(id), hash);
+			return { hash };
 		},
 	};
 }
