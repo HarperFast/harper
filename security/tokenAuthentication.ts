@@ -15,7 +15,14 @@ const { HTTP_STATUS_CODES, AUTHENTICATION_ERROR_MSGS } = hdbErrors;
 import logger from '../utility/logging/harper_logger.ts';
 import { withoutSystemGrants } from './systemRolePermissions.ts';
 import * as password from '../utility/password.ts';
-import { findAndValidateUser, getSuperUser, isLocalPrincipal, type User } from './user.ts';
+import {
+	findAndValidateUser,
+	getSuperUser,
+	isLocalPrincipal,
+	isRecordBacked,
+	userCredentialsSince,
+	type User,
+} from './user.ts';
 import { attachScopeToToken, attachScopeToUser, hasOperationScope } from './operationScope.ts';
 import {
 	WORKLOAD_IDENTITY_CLAIM,
@@ -46,6 +53,8 @@ const refreshTokenTimeout = (): StringValue => env.get(CONFIG_PARAMS.AUTHENTICAT
 // still override via expires_in.
 const LOGIN_TOKEN_TIMEOUT: StringValue = '1m';
 const RSA_ALGORITHM: Algorithm = 'RS256';
+// The `credentials_since` of the user record a token was issued against: one recreated under the name has another
+const CREDENTIALS_CLAIM = 'credentials_since';
 
 const TOKEN_TYPE = {
 	OPERATION: 'operation',
@@ -218,6 +227,15 @@ export async function createTokens(authObj: AuthObject): Promise<JWTTokens> {
 			validatePassword = false;
 		}
 		user = await findAndValidateUser(authObj.username, authObj.password, validatePassword);
+		// a self-mint is for the record the request authenticated as, not one recreated under its name since
+		if (
+			credentialFree &&
+			!localMintUsername &&
+			isRecordBacked(authObj.hdb_user) &&
+			userCredentialsSince(authObj.hdb_user) !== userCredentialsSince(user)
+		) {
+			throw new ClientError(AUTHENTICATION_ERROR_MSGS.INVALID_CREDENTIALS, HTTP_STATUS_CODES.UNAUTHORIZED);
+		}
 	} catch (err) {
 		logger.error(err);
 		throw new ClientError(AUTHENTICATION_ERROR_MSGS.INVALID_CREDENTIALS, HTTP_STATUS_CODES.UNAUTHORIZED);
@@ -233,7 +251,12 @@ export async function createTokens(authObj: AuthObject): Promise<JWTTokens> {
 		username: string;
 		super_user: boolean;
 		role?: any;
-	} = { username: authObj.username, super_user: superUser };
+		[CREDENTIALS_CLAIM]: number;
+	} = {
+		username: authObj.username,
+		super_user: superUser,
+		[CREDENTIALS_CLAIM]: userCredentialsSince(user) ?? 0,
+	};
 	if (authObj.role) payload.role = authObj.role;
 
 	const keys: JWTRSAKeys = await getJWTRSAKeys();
@@ -242,7 +265,7 @@ export async function createTokens(authObj: AuthObject): Promise<JWTTokens> {
 		// Login-scoped exchange token: no refresh token, no user record update — it's a one-shot
 		// ticket for the `login` operation to trade for a session cookie, not a standing credential.
 		const loginToken = jwt.sign(
-			{ username: authObj.username },
+			{ username: authObj.username, [CREDENTIALS_CLAIM]: payload[CREDENTIALS_CLAIM] },
 			{ key: keys.privateKey, passphrase: keys.passphrase } satisfies Secret,
 			{
 				expiresIn: (authObj.expires_in ?? LOGIN_TOKEN_TIMEOUT) as StringValue,
@@ -355,13 +378,19 @@ export async function refreshOperationToken(tokenObj: TokenObject): Promise<JWTT
 	const validation: any = validateBySchema(tokenObj, Joi.object({ refresh_token: Joi.string().required() }).required());
 	if (validation) throw new ClientError(validation.message);
 	const { refresh_token } = tokenObj;
-	await validateRefreshToken(refresh_token);
+	const refreshUser = await validateRefreshToken(refresh_token);
 
 	const keys: JWTRSAKeys = await getJWTRSAKeys();
 	const decodedJWT = jwt.decode(refresh_token, { json: true });
-	const refreshedPayload: { username: string; super_user: boolean; operations?: string[] } = {
+	const refreshedPayload: {
+		username: string;
+		super_user: boolean;
+		operations?: string[];
+		[CREDENTIALS_CLAIM]: number;
+	} = {
 		username: decodedJWT.username,
 		super_user: decodedJWT.super_user,
+		[CREDENTIALS_CLAIM]: userCredentialsSince(refreshUser) ?? 0,
 	};
 	// Refreshing a scoped refresh token must not widen back to the full role.
 	attachScopeToToken(refreshedPayload, decodedJWT.operations);
@@ -389,14 +418,15 @@ export async function refreshOperationToken(tokenObj: TokenObject): Promise<JWTT
  * to this token — nothing here re-checks that.
  */
 export async function createOperationToken(
-	user: { username: string; super_user: boolean; operations?: string[] },
+	user: { username: string; super_user: boolean; operations?: string[]; credentialsSince: number },
 	expiresIn: StringValue,
 	deploySource?: Record<string, unknown>
 ): Promise<string> {
 	const keys: JWTRSAKeys = await getJWTRSAKeys();
-	const payload: { username: string; super_user: boolean; operations?: string[] } = {
+	const payload: { username: string; super_user: boolean; operations?: string[]; [CREDENTIALS_CLAIM]: number } = {
 		username: user.username,
 		super_user: user.super_user,
+		[CREDENTIALS_CLAIM]: user.credentialsSince,
 	};
 	if (deploySource) payload[DEPLOY_SOURCE_CLAIM] = deploySource;
 	// A narrowing scope, never a grant: verifyPerms intersects it with the user's role. An empty scope
@@ -417,6 +447,16 @@ export async function createOperationToken(
 			subject: TOKEN_TYPE.OPERATION,
 		} satisfies SignOptions
 	);
+}
+
+/** Whether a token was issued against another user record than the one its name resolves to (security/DESIGN.md). */
+function issuedToEarlierUser(token: JwtPayload, user: User): boolean {
+	const since = userCredentialsSince(user);
+	if (since === undefined) return false;
+	const issuedAgainst = token[CREDENTIALS_CLAIM];
+	if (typeof issuedAgainst === 'number') return issuedAgainst !== since;
+	// minted before the claim existed (an earlier release, or an older node): by whole-second issue time
+	return since > 0 && typeof token.iat === 'number' && (token.iat + 1) * 1000 <= since;
 }
 
 const DEFERRED_WARN_CAUSE = Symbol('deferredWarnCause');
@@ -473,6 +513,9 @@ async function validateToken(token: string, tokenType: string, deferInvalidToken
 		}
 
 		const user: any = await findAndValidateUser(tokenVerified.username, undefined, false);
+		if (issuedToEarlierUser(tokenVerified, user)) {
+			throw credentialRejectionError(AUTHENTICATION_ERROR_MSGS.INVALID_TOKEN, HTTP_STATUS_CODES.UNAUTHORIZED);
+		}
 		if (tokenType === TOKEN_TYPE.REFRESH && !password.validate(user.refresh_token, token)) {
 			throw credentialRejectionError(AUTHENTICATION_ERROR_MSGS.INVALID_TOKEN, HTTP_STATUS_CODES.UNAUTHORIZED);
 		}
