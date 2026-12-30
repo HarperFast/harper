@@ -315,8 +315,8 @@ describe('A live subscription to a stream that closing does not stop', function 
 		const request = { method: 'GET', url: `/${path}/a`, user, headers: new HarperHeaders(headers) };
 		request.headers.asObject = headers;
 		const response = await httpHandler(request, () => ({ status: 404 }));
-		// as server/http.ts sends each kind of body
-		let { body } = response;
+		// as server/http.ts sends each kind of body; only its uWebSockets listener streams a promised one
+		let body = await response.body;
 		if (body instanceof ReadableStream) body = Readable.fromWeb(body);
 		else if (!(body instanceof Readable)) body = Readable.from(body);
 		let text = '';
@@ -639,6 +639,8 @@ describe('A live subscription to a stream that closing does not stop', function 
 				return new Results(({ value }) => value);
 			}
 		}
+		// the text serializer reads what map() returns
+		assert.strictEqual(typeof gateResult({ [Symbol.asyncIterator]() {}, map: () => [1] }).result.map()[0], 'number');
 		const path = `LiveStream${++sequence}`;
 		resources.set(
 			path,
@@ -657,6 +659,47 @@ describe('A live subscription to a stream that closing does not stop', function 
 		assert.strictEqual(tracked(), 0);
 		await waitFor(() => body.readableEnded);
 		assert.doesNotMatch(text, /"value"/, 'it was read without mapError()');
+	});
+
+	it('holds a promised body until it settles, without waiting for it', async () => {
+		const user = await nextUser();
+		const { promise, resolve } = Promise.withResolvers();
+		const context = { user, authorize: true };
+		const ResourceClass = resourceReturning(() => ({ headers: {}, body: promise }));
+		const { body } = await ResourceClass.connect('a', null, context);
+		assert.strictEqual(tracked(), 1);
+		await drop(user);
+		assert.strictEqual(tracked(), 0);
+		const source = new Source();
+		const late = values(source);
+		resolve(late);
+		assert.strictEqual(await body, null);
+		assert.strictEqual((await late.next()).done, true, 'the late stream was not released');
+
+		const settling = [
+			[Promise.resolve('text'), 0],
+			[Promise.resolve(new IterableEventQueue()), 1],
+			[Promise.resolve(values(source)), 1],
+		];
+		for (const [content, count] of settling) {
+			const { body } = await resourceReturning(() => ({ headers: {}, body: content })).connect('a', null, {
+				user: await keptUser(),
+				authorize: true,
+			});
+			const settled = await body;
+			assert.strictEqual(tracked(), count);
+			if (count) await releaseStream(settled);
+			assert.strictEqual(tracked(), 0);
+		}
+		const failing = resourceReturning(() => ({ headers: {}, body: Promise.reject(new Error('no body')) }));
+		const response = await failing.connect('a', null, { user: await keptUser(), authorize: true });
+		await assert.rejects(response.body, /no body/);
+		assert.strictEqual(tracked(), 0);
+	});
+
+	it('leaves data that HTTP serializes as a value alone', () => {
+		const result = { contentType: 'text/plain', data: new URLSearchParams('a=1') };
+		assert.deepStrictEqual(gateResult(result), { result });
 	});
 
 	it('does not track a synchronous generator that the transport refuses', async () => {
@@ -888,7 +931,7 @@ describe('liveStream.ts', () => {
 		});
 
 		it('delivers nothing after its owner ends it, whatever the stream does', async () => {
-			for (const method of ['end', 'close', 'onDone']) {
+			for (const method of ['end', 'close', 'onDone', 'destroy', 'cancel']) {
 				const source = new Source();
 				const { view } = gated(Object.assign(values(source), { [method]() {} }));
 				const pending = view.next();
@@ -908,6 +951,9 @@ describe('liveStream.ts', () => {
 			const { view, finished } = gated({ [Symbol.asyncIterator]: () => ({ next: async () => step }) });
 			await assert.rejects(view[Symbol.asyncIterator]().next(), /no step/);
 			assert.strictEqual(finished(), 1);
+			const settled = gated({ [Symbol.asyncIterator]: () => ({ next: () => step }) });
+			assert.throws(() => settled.view[Symbol.asyncIterator]().next(), /no step/);
+			assert.strictEqual(settled.finished(), 1);
 		});
 
 		it('hands on itself, and not the stream, from a method that returns the stream', () => {
@@ -1098,6 +1144,11 @@ describe('liveStream.ts', () => {
 		source.destroy(new Error('no such file'));
 		await waitFor(() => source.closed);
 		await assert.rejects(view[Symbol.asyncIterator]().next(), /no such file/);
+
+		const legacy = new Stream();
+		gated(legacy);
+		legacy.emit('error', new Error('no such file'));
+		await turn();
 	});
 
 	it('tells whether the stream behind a gated iterator can be returned', () => {

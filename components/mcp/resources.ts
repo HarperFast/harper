@@ -534,7 +534,7 @@ async function acquireChangeStream(
 			try {
 				changeStreamSubscription(uri, acquired, false).stop();
 			} catch {}
-		}
+		} else if (acquired) release(uri, () => releaseStream(acquired));
 		throw err;
 	}
 	if (isChangeStream(result)) return result;

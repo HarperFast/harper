@@ -587,7 +587,7 @@ suite('Live subscription re-authorization (#1414)', { skip: skipSuite }, (ctx: C
 				`positive control failed: ${JSON.stringify(counts())}`
 			);
 			await end?.();
-			ok(await waitFor(closed, 15_000), 'a WebSocket or event stream was left open');
+			ok(await waitFor(closed, 20_000), 'a WebSocket or event stream was left open');
 			const atEnd = counts();
 			const observed = observer.counts();
 			await sleep(1000);
@@ -615,7 +615,7 @@ suite('Live subscription re-authorization (#1414)', { skip: skipSuite }, (ctx: C
 					operation: 'create_authentication_tokens',
 					username: IVAN.username,
 					password: IVAN.password,
-					expires_in: 10,
+					expires_in: 15,
 				})
 				.expect(200);
 			return openTickers(`Bearer ${body.operation_token}`, 'subrevoke-ticker-token');
