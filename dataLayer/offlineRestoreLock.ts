@@ -138,16 +138,16 @@ export function holdServerAdmission(): string | undefined {
 	}
 }
 
-export function holdOfflineArchiveRestore(databaseName: string): () => void {
+export function holdOfflineArchiveRestore(
+	databaseName: string,
+	refusal = 'Harper is running or starting on this instance; stop it and run restore_backup again, or, except for the system database, run it again once Harper has started, which restores through it'
+): () => void {
 	const base = getHdbBasePath();
 	const record = join(base, `${OWNER_PREFIX}${process.pid}-${randomUUID()}.json`);
 	const temp = `${record}.tmp`;
 	const token = lockFile(base, true);
 	if (token === 0) {
-		throw new ClientError(
-			'Harper is running or starting on this instance; stop it and run restore_backup again, or, except for the system database, run it again once Harper has started, which restores through it',
-			409
-		);
+		throw new ClientError(refusal, 409);
 	}
 	try {
 		// readable by a Harper that runs as another account than the restore
