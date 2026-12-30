@@ -719,8 +719,7 @@ function isStoredResponse(record: any, computed?: Set<string>): boolean {
 		('data' in record || computed?.has('body') || record.body instanceof Blob)
 	);
 }
-// Every built-in that keeps its content elsewhere than in fields (a list, bytes, a Map, a Blob, any fetch's
-// Response) has a tag of its own.
+// A list, bytes, a Map, a Blob and any fetch's Response have a tag of their own.
 function holdsFields(value: any): boolean {
 	return Object.prototype.toString.call(value) === '[object Object]';
 }
@@ -761,21 +760,26 @@ function earlierRecordWrite(write: any) {
 // An inherited static verb only dispatches to an instance method, so a class that defines none does not answer it.
 function sourceImplements(source: any, verb: string): boolean {
 	const handler = source?.[verb];
-	return Boolean(handler && (!handler.reliesOnPrototype || source.prototype?.[verb]));
+	return Boolean(
+		handler && (!handler.reliesOnPrototype || source.prototype?.[verb] || (verb === 'patch' && patchesByField(source)))
+	);
 }
-// Every write names the whole record to such a source, so a partial update has to find the rest of it.
+const fieldPatchers = new WeakMap<object, boolean>();
+/** Whether the instances of a source class have a `patch` of their own, which its inherited static calls. */
+function patchesByField(source: any): boolean {
+	let patches = fieldPatchers.get(source);
+	if (patches === undefined) {
+		try {
+			patches = source.getResource === defaultGetResource && Boolean(new source(null, {}).patch);
+		} catch {
+			patches = false; // its constructor needs a request
+		}
+		fieldPatchers.set(source, patches);
+	}
+	return patches;
+}
 function takesWholeRecords(source: any): boolean {
 	return sourceImplements(source, 'get') && sourceImplements(source, 'put') && !sourceImplements(source, 'patch');
-}
-/** Whether what a class source dispatches to has a `patch` its prototype does not: a class field, or a subclass's. */
-function instancePatches(source: any, id: Id, context: Context) {
-	// an object can borrow the static without having instances
-	if (!source.patch?.reliesOnPrototype || !source.getResource) return false;
-	const target = new RequestTarget();
-	target.id = id;
-	return when(source.getResource(target, context, { type: 'update', method: 'patch' }), (resource: any) =>
-		Boolean(resource?.patch)
-	);
 }
 const NOT_FOUND_STATUSES = new Set([404, 410]);
 // Not a thrown Response: REST serves it as the response, reading its body once and merging into its headers.
@@ -7282,7 +7286,7 @@ export function makeTable(options): TableResourceClass {
 				}
 				if (takesWholeRecords(source)) {
 					putsMergedRecord = true;
-					const putMerged = () =>
+					return () =>
 						when(sourceWriteBase(source, id, context, write, transaction), (base: any) => {
 							// held since the read of the source: a fill in between would cache the record from before
 							const release: (() => void) | undefined = base?.releaseWriteBase;
@@ -7324,10 +7328,6 @@ export function makeTable(options): TableResourceClass {
 							}
 							return written;
 						});
-					return () =>
-						when(instancePatches(source, id, context), (patches: boolean) =>
-							patches ? source.patch(id, recordUpdate, context) : putMerged()
-						);
 				}
 				if (source.patch) return () => source.patch(id, recordUpdate, context);
 			};
@@ -14890,11 +14890,14 @@ export function makeTable(options): TableResourceClass {
 <<<<<<< HEAD
 <<<<<<< HEAD
 <<<<<<< HEAD
+<<<<<<< HEAD
 >>>>>>> ec4749985 (Allocate the write hand-off only for a read that is a write's base)
 	/** The entry a put to a source without `patch` is merged onto; see resources/DESIGN.md, source versions. */
 >>>>>>> fd1433fc6 (Order source writes per key, keep the write-base read strict, and log every origin-held stub as an invalidation)
 =======
 =======
+=======
+>>>>>>> 8cf6e5054 (Find a class source's patch field once, and cache lists and bytes again)
 	function assertHoldsFields(id: Id, answer: any) {
 		if (!holdsFields(answer))
 			throw new ServerError(
@@ -14902,9 +14905,12 @@ export function makeTable(options): TableResourceClass {
 				502
 			);
 	}
+<<<<<<< HEAD
 >>>>>>> a3a4db334 (Recognize a cached Response where the table computes one of its fields)
 =======
 >>>>>>> d669ab5c9 (Keep an answer that is no record out of the cache, and call an instance's patch)
+=======
+>>>>>>> 8cf6e5054 (Find a class source's patch field once, and cache lists and bytes again)
 	function pendingSourceWriteCounts(): Int32Array {
 		return (pendingSourceWrites ??= new Int32Array(
 			(primaryStore as any).getUserSharedBuffer(
@@ -16111,7 +16117,7 @@ export function makeTable(options): TableResourceClass {
 								sourceVersion = existingVersion;
 							} else if (!CACHEABLE_STATUS_CODES.has(status)) {
 								// non-cacheable status - propagate to client without caching
-								throw new ServerError(updatedRecord.body || 'Error from source', status);
+								throw new ServerError((!writeBase && updatedRecord.body) || 'Error from source', status);
 							} else {
 								let headers: any;
 								const sourceHeaders = updatedRecord.headers;
@@ -16149,20 +16155,13 @@ export function makeTable(options): TableResourceClass {
 								if (status !== 200 && !writeBase) updatedRecord.status = status;
 							}
 						}
-						const checkAnswer = () => {
-							if (holdsFields(updatedRecord)) return;
-							if (writeBase)
-								throw new ServerError(
-									`The source answered a read of record ${id} of ${tableName} with something that is not a record`,
-									502
-								);
-							// stored, a later partial update would be merged into it
-							if (takesWholeRecords(source)) sourceContext.noCacheStore = true;
-						};
-						checkAnswer(); // the toJSON of a Buffer returns an object
-						if (typeof updatedRecord.toJSON === 'function') {
-							updatedRecord = updatedRecord.toJSON();
-							checkAnswer();
+						const answer = updatedRecord;
+						if (writeBase) assertHoldsFields(id, answer);
+						if (typeof answer.toJSON === 'function') {
+							updatedRecord = answer.toJSON();
+							if (writeBase) assertHoldsFields(id, updatedRecord);
+							// a Buffer's is an object, which a later partial update would take for the record
+							else if (!holdsFields(answer) && takesWholeRecords(source)) sourceContext.noCacheStore = true;
 						}
 						// updatedRecord may still be a frozen record (e.g. a reused existingRecord); copy-on-mutate
 						// before stamping the primary key and created/updated times below (records are immutable —
