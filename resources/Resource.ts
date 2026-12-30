@@ -1336,7 +1336,7 @@ function registerLiveSubscriptionForContext(
 	} catch {
 		stale = true;
 	}
-	const { result, queue, gate } = gateResult(subscription);
+	const { result, queue, gate } = gateResult(subscription, context);
 	// nothing is delivered after such a result, and nothing would tell the registry it is over
 	const deliveredAtOnce =
 		!queue &&
@@ -1418,15 +1418,27 @@ function registerLiveSubscriptionForContext(
 			return true;
 		},
 	});
-	const unregisterWhenOver = () => (deliveredAtOnce ? handle.unregister() : gate?.whenFinished(handle.unregister));
+	return handOn(result, handle, deliveredAtOnce ? DELIVERED : gate, stale, user);
+}
+
+const DELIVERED = { whenFinished: (unregister: () => void) => unregister() };
+
+/** Apart from the registration, whose `recheck` would keep what a closure here names for as long as the subscription. */
+function handOn(
+	result: any,
+	handle: ReturnType<typeof registerLiveSubscription>,
+	delivery: { whenFinished(onFinished: () => void): void } | undefined,
+	stale: boolean,
+	user: any
+) {
 	if (!stale) {
-		unregisterWhenOver();
+		delivery?.whenFinished(handle.unregister);
 		return result;
 	}
 	// Admitted by records that changed before it registered, so the notification for that change may already
 	// have run without it: recheck before any delivery, and do not unregister one that is over by then unchecked.
 	return handle.verify().then((outcome) => {
-		unregisterWhenOver();
+		delivery?.whenFinished(handle.unregister);
 		if (outcome === 'revoked') throw new AccessViolation(user);
 		// closed by its owner meanwhile, perhaps with a terminal error the caller acts on
 		return result;

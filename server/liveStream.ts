@@ -109,16 +109,25 @@ function openIterator(stream: any): any {
 	// it listens for an error only once it is read, and then still reports an earlier one
 	ignoreErrors(stream);
 	let readable = stream;
+	let start = ignore;
 	if (!stream[Symbol.asyncIterator]) {
-		// not Readable.wrap(), which only listens: such a stream may not start until it is piped
 		readable = new PassThrough({ objectMode: true });
 		ignoreErrors(readable);
-		stream.on('error', (error: any) => readable.destroy(error));
-		stream.pipe(readable);
+		const fail = (error: any) => readable.destroy(error);
+		stream.on('error', fail);
+		readable.on('close', () => stream.removeListener?.('error', fail));
+		// not Readable.wrap(), which only listens: being piped can be what starts such a stream
+		start = () => {
+			start = ignore;
+			stream.pipe(readable);
+		};
 	}
 	const iterator = readable[Symbol.asyncIterator]();
 	return {
-		next: () => iterator.next(),
+		next: () => {
+			start();
+			return iterator.next();
+		},
 		return: async (value: any) => {
 			destroyNodeStream(stream);
 			readable.destroy();
@@ -138,7 +147,8 @@ class StreamGate {
 	#onFinished: (() => void) | undefined;
 	readonly #readers = new Set<GatedReader>();
 	#lastReader: GatedReader | undefined;
-	#emitter: any;
+	/** What was put on the stream's emitter for the subscriber, by [emitter, event, listener]. */
+	#listeners: [any, string, any][] = [];
 	#released = false;
 	finished = false;
 
@@ -156,10 +166,13 @@ class StreamGate {
 	readonly release = (): any => {
 		if (this.#released) return;
 		this.#released = true;
-		const readers = this.#readers.size > 0 ? Array.from(this.#readers) : [this.#lastReader];
+		const readers = this.#readers.size > 0 ? Array.from(this.#readers) : this.#lastReader ? [this.#lastReader] : [];
 		this.finish();
-		if (readers.length === 1) return releaseStream(this.source, readers[0]);
-		return Promise.all(readers.map(async (reader) => releaseStream(this.source, reader)));
+		const releases: [any, GatedReader?][] = readers.map((reader) => [reader.source, reader]);
+		// one that map() returned does not end what it was made from
+		if (!readers.some((reader) => reader.source === this.source)) releases.push([this.source]);
+		if (releases.length === 1) return releaseStream(...releases[0]);
+		return Promise.all(releases.map(async (release) => releaseStream(...release)));
 	};
 
 	finish(): void {
@@ -171,10 +184,12 @@ class StreamGate {
 		const onFinished = this.#onFinished;
 		this.#onFinished = undefined;
 		onFinished?.();
-		try {
-			this.#emitter?.removeListener('close', this.#onClose);
-		} catch (error) {
-			harperLogger.trace('Could not stop listening to a subscription stream', error);
+		for (const [emitter, event, listener] of this.#listeners.splice(0)) {
+			try {
+				emitter.removeListener(event, listener);
+			} catch (error) {
+				harperLogger.trace('Could not stop listening to a subscription stream', error);
+			}
 		}
 	}
 
@@ -186,13 +201,21 @@ class StreamGate {
 		return true;
 	}
 
+	#listen(emitter: any, listener: any): void {
+		if (this.#listeners.length === 0) {
+			emitter.on('close', this.#onClose);
+			this.#listeners.push([emitter, 'close', this.#onClose]);
+		}
+		this.#listeners.push([emitter, 'data', listener]);
+	}
+
 	// one that iterates the stream may have more to read
 	readonly #onClose = (): void => {
 		if (this.#readers.size === 0) this.finish();
 	};
 
-	#read(iterate: () => any, sync = false): GatedReader {
-		const reader = new GatedReader(this, sync);
+	#read(source: any, iterate: () => any, sync = false): GatedReader {
+		const reader = new GatedReader(this, source, sync);
 		if (this.finished) return reader;
 		this.#readers.add(reader);
 		reader.open = true;
@@ -211,7 +234,7 @@ class StreamGate {
 	 */
 	view(source: any = this.source): any {
 		if (source instanceof ReadableStream) {
-			const reader = this.#read(() => openIterator(source));
+			const reader = this.#read(source, () => openIterator(source));
 			const stream = new ReadableStream(
 				{
 					async pull(controller) {
@@ -226,7 +249,7 @@ class StreamGate {
 			return this.#replace(source, stream, reader);
 		}
 		if (isNodeStream(source)) {
-			const reader = this.#read(() => openIterator(source));
+			const reader = this.#read(source, () => openIterator(source));
 			const objectMode = source.readableObjectMode ?? true;
 			return this.#replace(source, Readable.from(reader, { objectMode, highWaterMark: 0 }), reader);
 		}
@@ -256,14 +279,14 @@ class StreamGate {
 				if (typeof member !== 'function' || key === 'constructor') return member;
 				switch (key) {
 					case Symbol.asyncIterator:
-						return () => this.#read(() => openIterator(source));
+						return () => this.#read(source, () => openIterator(source));
 					case Symbol.iterator:
-						return () => this.#read(() => source[Symbol.iterator](), true);
+						return () => this.#read(source, () => source[Symbol.iterator](), true);
 					case 'next':
 					case 'throw':
 					case 'return':
 						return (value: any) => {
-							ownReader ??= this.#read(() => source, typeof source[Symbol.asyncIterator] !== 'function');
+							ownReader ??= this.#read(source, () => source, typeof source[Symbol.asyncIterator] !== 'function');
 							return (ownReader as any)[key](value);
 						};
 					case 'end':
@@ -285,15 +308,9 @@ class StreamGate {
 						};
 				}
 				return (...args: any[]) => {
-					if (args[0] === 'data' && (key === 'on' || key === 'addListener') && typeof args[1] === 'function') {
-						const listener = args[1];
-						const gated = (...values: any[]) => void (this.finished || listener.apply(view, values));
-						// as once() marks its own, so that removeListener() finds it
-						args[1] = Object.assign(gated, { listener });
-						if (!this.#emitter && !this.finished) {
-							this.#emitter = source;
-							source.on('close', this.#onClose);
-						}
+					if (args[0] === 'data' && ADDS_LISTENER.has(key)) {
+						if (this.finished) return view;
+						this.#listen(source, args[1]);
 					}
 					const returned = member.apply(source, args);
 					return returned === source ? view : returned;
@@ -307,12 +324,14 @@ class StreamGate {
 	}
 }
 
+const ADDS_LISTENER = new Set<string | symbol>(['on', 'addListener', 'once', 'prependListener', 'prependOnceListener']);
 const DONE = Object.freeze({ value: undefined, done: true });
 
 /** The iterator a subscriber reads through; it has the protocol of the one it reads, settled or async. */
 class GatedReader implements StreamReader {
 	readonly #gate: StreamGate;
 	readonly #sync: boolean;
+	readonly source: any;
 	// a resolver per pending read, rather than a race with one promise that every read would add a reaction to
 	readonly #pending = new Set<(step: any) => void>();
 	/** Whether what the iterator yields may still be delivered. */
@@ -321,10 +340,11 @@ class GatedReader implements StreamReader {
 	declare returned: boolean | undefined;
 	declare throw: ((error: any) => any) | undefined;
 
-	constructor(gate: StreamGate, sync: boolean) {
+	constructor(gate: StreamGate, source: any, sync: boolean) {
 		this.#gate = gate;
 		this.#sync = sync;
-		this.#describe(gate.source);
+		this.source = source;
+		this.#describe(source);
 	}
 
 	attach(iterator: any): void {
@@ -404,7 +424,7 @@ class GatedReader implements StreamReader {
 	async #returnLate(): Promise<void> {
 		if (!this.iterator) return;
 		try {
-			await returnIterator(this.#gate.source, this);
+			await returnIterator(this.source, this);
 		} catch (error) {
 			logLateFailure(error);
 		}
@@ -461,54 +481,57 @@ function withContent(result: any, carrier: 'body' | 'data', content: any): any {
 	if (result instanceof Response) return new Response(content, result);
 	// these can be accessors, as on another library's Response
 	const { status, headers, contentType } = result;
-	return { ...result, status, headers, contentType, [carrier]: content };
+	// a body that is read through a gate does not write the response's head itself
+	return { ...result, status, headers, contentType, handlesHeaders: undefined, [carrier]: content };
 }
 
 const queueHold = (queue: IterableEventQueue) => ({ release: () => releaseQueue(queue) });
 
-/** A hold on a body that is still a promise, as a listener may stream what it settles to. */
-function holdPromised(promise: any): { result: Promise<any>; gate: StreamGate } {
-	const gate = new StreamGate({});
-	const settled = async (body: any) => {
+/**
+ * A hold on a body that is still a promise, as a listener may stream what it settles to. It may never settle, so what is
+ * handed on settles, with no body, once its subscriber is gone.
+ */
+function holdPromised(promise: any, signal: AbortSignal | undefined): { result: Promise<any>; gate: StreamGate } {
+	const { promise: result, resolve, reject } = Promise.withResolvers<any>();
+	const gate = new StreamGate({ [HOLD]: { release: () => resolve(null) } });
+	const finish = () => gate.finish();
+	const settled = (body: any) => {
 		const { result, queue, gate: inner } = gateResult(body);
 		const hold = inner ?? (queue && queueHold(queue));
-		if (gate.finished) {
-			new Promise((resolve) => resolve(hold?.release())).catch(logLateFailure);
-			return null;
-		}
+		if (gate.finished) return hold?.release();
 		gate.source = { [HOLD]: hold };
-		if (inner) inner.whenFinished(() => gate.finish());
-		else if (queue && !queue.closed) queue.on('close', () => gate.finish());
-		else gate.finish();
-		return result;
+		if (inner) inner.whenFinished(finish);
+		else if (queue && !queue.closed) queue.prependListener('close', finish);
+		else finish();
+		resolve(result);
 	};
-	const result: any = Promise.resolve(promise)
+	Promise.resolve(promise)
+		.finally(() => signal?.removeEventListener('abort', gate.release))
 		.then(settled)
 		.catch((error) => {
-			gate.finish();
-			throw error;
+			if (gate.finished) logLateFailure(error);
+			finish();
+			reject(error);
 		});
 	// what reads the body reports this; a response that is refused is read by nothing
 	result.catch(ignore);
-	result[HOLD] = gate;
-	return { result, gate };
-}
-
-/** A body that writes the response's head must be piped as it is, and stops when it is destroyed. */
-function holdSelfHeaded(result: any): { result: any; gate?: StreamGate } {
-	const { body } = result;
-	if (!body || !isNodeStream(body)) return { result };
-	const gate = new StreamGate(body);
-	for (const over of ['end', 'close']) body.on(over, () => gate.finish());
+	Object.assign(result, { [HOLD]: gate });
+	if (signal?.aborted) gate.release();
+	else signal?.addEventListener('abort', gate.release);
 	return { result, gate };
 }
 
 /**
  * Finds the stream that a `subscribe()` or `connect()` result delivers: the result itself or, over HTTP, the `body` or
  * `data` of a response-like one. Returns the `queue` if closing it stops it and otherwise the `gate` on the stream, with
- * the `result` to hand on in place of the resource's own.
+ * the `result` to hand on in place of the resource's own. `context` is the request's, whose `signal` tells of its client's
+ * disconnect.
  */
-export function gateResult(result: any, depth = 0): { result: any; queue?: IterableEventQueue; gate?: StreamGate } {
+export function gateResult(
+	result: any,
+	context?: any,
+	depth = 0
+): { result: any; queue?: IterableEventQueue; gate?: StreamGate } {
 	if (!result || typeof result !== 'object') return { result };
 	if (stopsWhenClosed(result)) return { result, queue: result };
 	if (isStream(result)) {
@@ -518,14 +541,15 @@ export function gateResult(result: any, depth = 0): { result: any; queue?: Itera
 	const { headers, contentType } = result;
 	// `data` with a content type can itself be the `data` of a response
 	if ((!headers && typeof contentType !== 'string') || depth > 1) return { result };
-	if (result.handlesHeaders) return holdSelfHeaded(result);
 	const carrier = headers && result.body ? 'body' : 'data';
 	const content = result[carrier];
 	// without headers, HTTP sends only this kind of `data` as a body, and serializes any other as a value
 	if (!headers && typeof content?.[Symbol.asyncIterator] !== 'function' && typeof content?.next !== 'function')
 		return { result };
 	const held: ReturnType<typeof gateResult> =
-		carrier === 'body' && typeof content.then === 'function' ? holdPromised(content) : gateResult(content, depth + 1);
+		carrier === 'body' && typeof content.then === 'function'
+			? holdPromised(content, context?.signal)
+			: gateResult(content, context, depth + 1);
 	const { queue, gate } = held;
 	if (!queue && !gate) return { result };
 	const response = withContent(result, carrier, held.result);

@@ -163,6 +163,8 @@ export class MyResource extends Resource {
 
 The default `connect()` behavior subscribes to the resource and streams changes automatically.
 
+Harper ends the stream that an instance `connect()` returns when the user loses access or the token expires. A `static` `connect()`, as in some examples on this page, does its own authorization: Harper does not end its stream then, so it must check for itself whether the user may still read.
+
 ## Reading the request in `connect()`
 
 To read the incoming request (query parameters, headers, the path), define `connect()` as a **`static`** method. Its first argument is the `RequestTarget`, which exposes the query string via `target.get()`. Because `target` is an ordinary argument, it is captured in the generator's scope — read it directly inside the `async *connect()` body:
@@ -179,7 +181,7 @@ export class Search extends Resource {
 
 This works even though the generator body doesn't begin executing until the first event is requested — the `target` argument is already bound when `connect()` is called.
 
-> **Note:** the `RequestTarget` argument is only passed to a **`static`** `connect()`. An instance method's first argument is not the target, so define `connect()` as `static`. A static `connect()` does its own authorization, and Harper does not end its stream when the user loses access or the token expires; an instance `connect()`'s stream it does end.
+> **Note:** the `RequestTarget` argument is only passed to a **`static`** `connect()`. An instance method's first argument is not the target, so define `connect()` as `static`.
 
 ### Doing synchronous work before streaming
 

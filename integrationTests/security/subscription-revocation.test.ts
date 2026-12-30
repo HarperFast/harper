@@ -543,6 +543,10 @@ suite('Live subscription re-authorization (#1414)', { skip: skipSuite }, (ctx: C
 
 	async function openTickers(authorization: string, clientId: string) {
 		const headers = { Authorization: authorization };
+		const events = openSse(restURL, '/Ticker/tick', headers);
+		const nodeBody = openSse(restURL, '/TickerBody/tick', headers);
+		const webBody = openSse(restURL, '/TickerResponse/tick', headers);
+		const streams = [events, nodeBody, webBody];
 		let messages = 0;
 		const [mqttClient, ws] = await Promise.all([
 			mqttConnect(mqttURL, { wsOptions: { headers } }, clientId).then(async (mqttClient) => {
@@ -556,10 +560,6 @@ suite('Live subscription re-authorization (#1414)', { skip: skipSuite }, (ctx: C
 				return ws;
 			}),
 		]);
-		const events = openSse(restURL, '/Ticker/tick', headers);
-		const nodeBody = openSse(restURL, '/TickerBody/tick', headers);
-		const webBody = openSse(restURL, '/TickerResponse/tick', headers);
-		const streams = [events, nodeBody, webBody];
 		return {
 			counts: () => ({
 				mqtt: messages,
