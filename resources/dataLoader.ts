@@ -15,7 +15,6 @@ import {
 } from './dataLoaderHashes.ts';
 import { isApplicationPrimaryWorker } from '../server/threads/manageThreads.ts';
 import { thisThreadOwnsApplication } from '../server/threads/isolatedApplications.ts';
-import type { ApplicationScope } from '../components/ApplicationScope.ts';
 import type { Scope } from '../components/Scope.ts';
 import { HTTP_STATUS_CODES } from '../utility/errors/commonErrors.ts';
 import { ClientError } from '../utility/errors/hdbError.ts';
@@ -194,9 +193,12 @@ async function storeHash(trackingTable: any, hashKey: string, hash: string): Pro
 	}
 }
 
-/**
- * Set up file handlers for data files and loads them into the appropriate tables
- */
+const cancelledLoads = new WeakSet<Scope>();
+
+export function cancelPendingSeeds(scope: Scope) {
+	cancelledLoads.add(scope);
+}
+
 export function handleApplication(scope: Scope) {
 	// only the application's primary worker loads data: pool worker 0, or an isolated application's own worker
 	if (!isApplicationPrimaryWorker(scope.applicationScope?.name)) {
@@ -214,7 +216,7 @@ export function handleApplication(scope: Scope) {
 			return Promise.resolve();
 		}
 
-		return loadDataFile(entry, tables, databases, scope.applicationScope).then((result) => {
+		return loadDataFile(entry, tables, databases, scope).then((result) => {
 			dataLoaderLogger.debug?.('Data loader processed file: %s: %s', basename(entry.absolutePath), result.message);
 		});
 	});
@@ -229,7 +231,7 @@ export async function loadDataFile(
 	{ contents, absolutePath }: FileEntry,
 	tablesRef: Tables,
 	databasesRef: Databases,
-	application?: ApplicationScope
+	scope?: Scope
 ) {
 	const fileExt = extname(absolutePath) || 'unknown';
 	let data: DataFileFormat;
@@ -282,6 +284,7 @@ export async function loadDataFile(
 	}
 
 	try {
+		const application = scope?.applicationScope;
 		const branch = application?.branches?.get(database || DEFAULT_DATABASE_NAME);
 		const target = branch ? branch.tables : database ? databasesRef[database] : tablesRef;
 		let tableRef = target?.[tableName];
@@ -426,7 +429,8 @@ export async function loadDataFile(
 						return await load();
 					} catch (error) {
 						if (error instanceof BranchHashWriteError) {
-							hashError = error;
+							if (!hashError) hashError = error;
+							else dataLoaderLogger.error?.(error.message);
 							return;
 						}
 						// For individual record errors, we log but continue processing other records
@@ -445,7 +449,9 @@ export async function loadDataFile(
 			}
 
 			try {
-				await withSeedLock(tableRef.primaryStore?.rootStore, () => Promise.all(batchPromises.map((fn) => fn())));
+				await withSeedLock(tableRef.primaryStore?.rootStore, () => Promise.all(batchPromises.map((fn) => fn())), {
+					cancelled: () => scope?.closed || cancelledLoads.has(scope),
+				});
 			} catch (error) {
 				if (error instanceof BranchHashWriteError) throw error;
 				throw new BranchHashWriteError(

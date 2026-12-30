@@ -906,6 +906,8 @@ function sequentiallyHandleApplication(scope: Scope, plugin: PluginModule) {
 			startedLoads.set(scope, handling);
 			await withDeployAwareTimeout(handling, scope, timeout);
 		} catch (error) {
+			// Failed loads get a grace period before scope.close(). A queued seed must not start during it.
+			if (plugin.handleApplication === dataLoader.handleApplication) dataLoader.cancelPendingSeeds(scope);
 			scope.disposeBearerValidators();
 			throw error;
 		} finally {

@@ -21,7 +21,7 @@ function load(records, branch) {
 		{ contents: Buffer.from(JSON.stringify({ database, table: name, records })), absolutePath: '/seed.json' },
 		tables,
 		databases,
-		branch && { name: app, branches: new Map([[database, branch]]) }
+		branch && { applicationScope: { name: app, branches: new Map([[database, branch]]) } }
 	);
 }
 
@@ -180,7 +180,7 @@ function load(records, branch) {
 		const staged = Promise.withResolvers();
 		const finish = Promise.withResolvers();
 		const edit = transaction({}, async () => {
-			await target.patch('earlier', { label: 'user' });
+			await target.patch('earlier', { note: 'user' });
 			staged.resolve();
 			await finish.promise;
 		});
@@ -199,7 +199,14 @@ function load(records, branch) {
 			}),
 			/changed while checking seed ownership/
 		);
-		assert.strictEqual((await target.get('earlier')).label, 'user');
+		const current = await target.get('earlier');
+		assert.strictEqual(current.label, 'original');
+		assert.strictEqual(current.note, 'user');
+		const tracking = branchHashTable(branch.rootStore, target);
+		assert.strictEqual(
+			tracking.get('c'.repeat(64), current, 'earlier').hash,
+			computeRecordHash({ sku: 'earlier', label: 'original' })
+		);
 	});
 
 	it('reads record metadata when a field is named getUpdatedTime', async function () {
@@ -227,7 +234,7 @@ function load(records, branch) {
 	it('reports a stalled seed batch and releases the lock after failure', async function () {
 		const root = base.primaryStore.rootStore;
 		await assert.rejects(
-			withSeedLock(root, () => withSeedLock(root, async () => assert.fail('ran under contention'), 0)),
+			withSeedLock(root, () => withSeedLock(root, async () => assert.fail('ran under contention'), { timeoutMs: 0 })),
 			(error) => {
 				const failure = new RecordProcessingError(name, error);
 				assert.strictEqual(failure.statusCode, 503);
@@ -257,8 +264,11 @@ function load(records, branch) {
 		);
 		await target.patch(row.sku, { note: 'manual' });
 		const tracking = branchHashTable(fork.rootStore, target);
+		const unconfirmed = fork.rootStore.getSync('dataLoader:' + key);
 		assert.strictEqual((await tracking.get(key, await target.get(row.sku), row.sku)).hash, hash);
 		for (let i = 0; i < 64; i++) await target.patch(row.sku, { note: i });
+		assert.strictEqual(tracking.get(key, await target.get(row.sku), row.sku).hash, hash);
+		fork.rootStore.putSync('dataLoader:' + key, unconfirmed);
 		assert.strictEqual(tracking.get(key, await target.get(row.sku), row.sku).hash, null);
 	});
 });
