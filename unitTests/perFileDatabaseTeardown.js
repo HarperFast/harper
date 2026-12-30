@@ -19,6 +19,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { PID_DIR_PATH } = require('./perPidRoot.js');
+const { headerlessPrimaryValues, clearHeaderlessExpectations } = require('./recordHeaderCheck.js');
 
 const databasesModulePath = require.resolve('#src/resources/databases');
 const globalsModulePath = require.resolve('#src/globals');
@@ -139,6 +140,14 @@ async function dropCreatedSince(atStart, file, runStartEntries) {
 			);
 			if (relativeRoots.some((entry) => runStartEntries.has(entry))) continue;
 			if (!isDisposable(databasesModule, configuredDatabases, name)) continue;
+			const headerless = headerlessPrimaryValues(databasesModule, databases[name]);
+			if (headerless.length > 0) {
+				failures.push(
+					new Error(
+						`database '${name}' is stamped as holding only headered primary values, but ${headerless.length} have no header: ${headerless.slice(0, 5).join(', ')}`
+					)
+				);
+			}
 			await databasesModule.dropDatabase(name);
 		} catch (error) {
 			failures.push(new Error(`could not drop database '${name}'`, { cause: error }));
@@ -203,6 +212,7 @@ function installPerFileDatabaseTeardown(rootSuite) {
 			} catch (error) {
 				failures.push(error);
 			}
+			clearHeaderlessExpectations();
 			try {
 				// report a database that could not be dropped once, not again after every later file
 				atStart = census();

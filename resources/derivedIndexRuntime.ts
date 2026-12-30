@@ -233,11 +233,16 @@ export type DerivedIndexRecord = { version: number; value: unknown; size?: numbe
 /** A scan record whose `value` is null or undefined is a tombstone, and one whose `recordId` is a symbol is a Harper-internal store entry; neither is indexed. */
 export type DerivedIndexScanRecord = { recordId: Id; version: number; value: unknown; size?: number };
 
+/** Iterates every current record of a table for a rebuild. `prepare` is awaited before each table's scan. */
+export type DerivedIndexScan = ((tableId: number) => Iterable<DerivedIndexScanRecord>) & {
+	prepare?: (tableId: number) => Promise<void>;
+};
+
 export type DerivedIndexRuntimeOptions = DerivedIndexRunnerOptions & {
 	idleGraceMilliseconds?: number;
 	now?: () => number;
 	/** Iterates every current record of a table for the rebuild scan; without it a rebuild cannot run. */
-	scanRecords?: (tableId: number) => Iterable<DerivedIndexScanRecord>;
+	scanRecords?: DerivedIndexScan;
 };
 
 export type DerivedIndexRunnerStatus =
@@ -328,7 +333,7 @@ class RunnerError extends Error {
 export class DerivedIndexRuntime {
 	#logStore: RocksTransactionLogStore;
 	#resolveRecord: (tableId: number, recordId: Id) => DerivedIndexRecord;
-	#scanRecords?: (tableId: number) => Iterable<DerivedIndexScanRecord>;
+	#scanRecords?: DerivedIndexScan;
 	#options: ResolvedRunnerOptions;
 	#runners = new Map<string, DerivedIndexRunner>();
 	#pendingStops = new Set<Promise<void>>();
@@ -661,7 +666,7 @@ const CONTINUE = null;
 class DerivedIndexRunner {
 	#logStore: RocksTransactionLogStore;
 	#resolveRecord: (tableId: number, recordId: Id) => DerivedIndexRecord;
-	#scanRecords?: (tableId: number) => Iterable<DerivedIndexScanRecord>;
+	#scanRecords?: DerivedIndexScan;
 	#registration: DerivedIndexRegistration;
 	#options: ResolvedRunnerOptions;
 	#lockKey: string;
@@ -763,7 +768,7 @@ class DerivedIndexRunner {
 	constructor(
 		logStore: RocksTransactionLogStore,
 		resolveRecord: (tableId: number, recordId: Id) => DerivedIndexRecord,
-		scanRecords: ((tableId: number) => Iterable<DerivedIndexScanRecord>) | undefined,
+		scanRecords: DerivedIndexScan | undefined,
 		registration: DerivedIndexRegistration,
 		options: ResolvedRunnerOptions,
 		admission: RunnerAdmission
@@ -2238,6 +2243,10 @@ class DerivedIndexRunner {
 		let chunk = this.#newChunk(true);
 		let indexed = 0;
 		for (const [tableId] of this.#registration.projections) {
+			if (this.#scanRecords!.prepare) {
+				await this.#scanRecords!.prepare(tableId);
+				if (!this.#live(generation)) return;
+			}
 			for (const record of this.#scanRecords!(tableId)) {
 				if (this.#addScanRecord(chunk, tableId, record)) indexed++;
 				// Filtered entries (tombstones, symbol keys) count against the turn too: a long run of them

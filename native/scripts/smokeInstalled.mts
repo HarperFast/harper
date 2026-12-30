@@ -54,7 +54,12 @@ try {
 	);
 	const load = spawnSync(
 		process.execPath,
-		['-e', 'if (typeof require(process.argv[1]).uws.appCreate !== "function") process.exit(1)', addon],
+		[
+			'-e',
+			'const { uws, compaction } = require(process.argv[1]);' +
+				'if (typeof uws.appCreate !== "function" || typeof compaction.createRecordFilter !== "function") process.exit(1)',
+			addon,
+		],
 		{ cwd: harper, encoding: 'utf8', timeout: 60_000 }
 	);
 	check(load.status === 0, `loading ${addon} failed (${load.status ?? load.signal}): ${load.stderr}`);

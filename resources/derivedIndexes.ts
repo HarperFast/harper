@@ -161,13 +161,20 @@ function runtimeFor(auditStore: RocksTransactionLogStore): Registered {
 			return entry?.value == null ? undefined : { version: entry.version, value: entry.value, size: entry.size };
 		},
 		{
-			scanRecords: (tableId) => {
-				const Table = tables.get(tableId)?.current.Table;
-				if (!Table) throw new Error(`Derived-index table ${tableId} is no longer registered`);
-				return Table.primaryStore
-					.getRange({ versions: true, snapshot: false })
-					.map(({ key, value, version, size }) => ({ recordId: key, version, value, size }));
-			},
+			scanRecords: Object.assign(
+				(tableId: number) => {
+					const Table = tables.get(tableId)?.current.Table;
+					if (!Table) throw new Error(`Derived-index table ${tableId} is no longer registered`);
+					return Table.primaryStore
+						.getRange({ versions: true, snapshot: false })
+						.map(({ key, value, version, size }) => ({ recordId: key, version, value, size }));
+				},
+				{
+					// The registration stopped compactions removing expired rows, but one already running
+					// still can, and would leave the entry of a row this scan read without its row.
+					prepare: (tableId: number) => tables.get(tableId)?.current.Table._rewriteRowsCompactionMayRemove(),
+				}
+			),
 		}
 	);
 	registered = {

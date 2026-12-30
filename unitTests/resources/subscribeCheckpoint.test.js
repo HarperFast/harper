@@ -1,6 +1,7 @@
 const assert = require('node:assert');
 const { setTimeout: sleep } = require('node:timers/promises');
 const { setupTestDBPath } = require('../testUtils');
+const { expectHeaderlessValues } = require('../recordHeaderCheck');
 const { table } = require('#src/resources/databases');
 const { getDatabaseGeneration, persistOriginClosedFloor } = require('#src/resources/auditStore');
 const { certifyOriginFloor, publishOriginFloor, getOriginClosedFloor } = require('#src/resources/originClosedFloor');
@@ -513,6 +514,7 @@ describe('Per-origin subscription checkpoints (harper-pro#922 items 3–4)', fun
 				return markerKey;
 			}
 			async function backfill(T, count) {
+				expectHeaderlessValues(T);
 				for (let i = 0; i < count; i++)
 					await T.primaryStore.put(`copied${i}`, { id: `copied${i}`, value: `copied${i}` });
 			}

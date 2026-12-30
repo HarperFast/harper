@@ -14,6 +14,7 @@ export const whenComponentsLoaded: any = new Promise<any>((resolve) => {
 });
 
 import harperLogger from '../../utility/logging/harper_logger.ts';
+import { tablesAreSettled } from '../../resources/recordFilter.ts';
 import { recordTlsRefusal } from '../mqttMetrics.ts';
 import * as env from '../../utility/environment/environmentManager.ts';
 import * as terms from '../../utility/hdbTerms.ts';
@@ -422,6 +423,7 @@ function startServers() {
 		if (isProcessShuttingDown()) return shutdownServers();
 		// not in loadRootComponents: a held worker's deferred components are still loading when that returns
 		await loadRuntimeModule('security/jsLoader').finishLockdown();
+		tablesAreSettled();
 		reportStartupPhase('binding listeners');
 		listening = listenOnPorts();
 	});
