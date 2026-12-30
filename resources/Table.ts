@@ -7281,7 +7281,8 @@ export function makeTable(options): TableResourceClass {
 					putsOwnRecord = true;
 					return () => source.put(id, ownRecord, context);
 				}
-				if (readable && sourceImplements(source, 'put')) {
+				// a restricted replacement is a put, which a `put` that is a class field takes too
+				if (readable && (options === RESTRICTED_REPLACEMENT ? source.put : sourceImplements(source, 'put'))) {
 					putsMergedRecord = true;
 					return () =>
 						when(sourceWriteBase(source, id, context, write, transaction), (base: any) => {
@@ -14897,7 +14898,11 @@ export function makeTable(options): TableResourceClass {
 >>>>>>> 8cf6e5054 (Find a class source's patch field once, and cache lists and bytes again)
 =======
 	function replacedAfterRead(name: string): boolean {
-		return name === primaryKey || Boolean(primaryStore.encoder.resolvedAttributeNames?.has(name));
+		return (
+			name === primaryKey ||
+			name === updatedTimeProperty?.name ||
+			Boolean(primaryStore.encoder.resolvedAttributeNames?.has(name))
+		);
 	}
 >>>>>>> eca8cf854 (Cache only answers that cannot pass for a record)
 	function assertHoldsFields(id: Id, answer: any) {
@@ -16157,11 +16162,12 @@ export function makeTable(options): TableResourceClass {
 						}
 						if (writeBase) assertHoldsFields(id, updatedRecord);
 						else if (
-							sourceImplements(source, 'put') &&
-							!sourcePatches(source) &&
 							!holdsFields(updatedRecord) &&
 							!Array.isArray(updatedRecord) &&
-							!ArrayBuffer.isView(updatedRecord)
+							!ArrayBuffer.isView(updatedRecord) &&
+							sourceImplements(source, 'put') &&
+							// a restricted replacement is put past a `patch` that is a class field
+							!sourceImplements(source, 'patch')
 						)
 							sourceContext.noCacheStore = true; // stored as an object, a later partial update would take it for the record
 						if (typeof updatedRecord.toJSON === 'function') {
