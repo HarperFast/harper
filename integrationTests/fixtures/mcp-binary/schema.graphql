@@ -1,0 +1,7 @@
+type BinaryDoc @table @export {
+	id: ID @primaryKey
+	name: String
+	data: Bytes
+	chunks: [Bytes]
+	body: Blob
+}

@@ -107,7 +107,7 @@ const PENDING_TYPE = 0xfe;
 const BLOB_REPAIR_SUFFIX = '.repair';
 const DEFAULT_HEADER = new Uint8Array([0, UNCOMPRESSED_TYPE, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]);
 const COMPRESS_HEADER = new Uint8Array([0, DEFLATE_TYPE, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]);
-const UNKNOWN_SIZE = 0xffffffffffff;
+export const UNKNOWN_SIZE = 0xffffffffffff;
 const storageInfoForBlob = new WeakMap<any, StorageInfo>();
 
 // Cross-thread receive-in-flight signal. The lock lives on the shared store (same primitive

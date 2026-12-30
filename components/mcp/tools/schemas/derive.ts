@@ -99,6 +99,20 @@ function harperTypeToJsonSchema(
 	}
 }
 
+// Table stores and addresses a key as the value it is given and refuses a byte-view id, so no part of a key is base64.
+function asKeySchema<T>(schema: T): T {
+	if (!schema || typeof schema !== 'object') return schema;
+	const { contentEncoding: _contentEncoding, ...keySchema } = schema as Record<string, unknown>;
+	if (keySchema.items) keySchema.items = asKeySchema(keySchema.items);
+	if (Array.isArray(keySchema.anyOf)) keySchema.anyOf = keySchema.anyOf.map(asKeySchema);
+	if (keySchema.properties && typeof keySchema.properties === 'object') {
+		keySchema.properties = Object.fromEntries(
+			Object.entries(keySchema.properties).map(([name, property]) => [name, asKeySchema(property)])
+		);
+	}
+	return keySchema as T;
+}
+
 /**
  * Emit an attribute as an MCP property schema. The traversal (nesting, arrays, `hidden` suppression,
  * hint propagation, nullability) is shared with the OpenAPI generator so the two can't describe the
@@ -107,7 +121,7 @@ function harperTypeToJsonSchema(
  * Returns `undefined` for a `hidden` attribute — callers skip it.
  */
 function attributeToProperty(attr: HarperAttribute, valueConstraints = true): object | undefined {
-	return attributeToSchema(attr as AttributeLike, {
+	const schema = attributeToSchema(attr as AttributeLike, {
 		dialect: 'json-schema',
 		valueConstraints,
 		mapPrimitive: (type, a) =>
@@ -117,6 +131,7 @@ function attributeToProperty(attr: HarperAttribute, valueConstraints = true): ob
 				Boolean(!valueConstraints || (a as HarperAttribute).relationship || (a as HarperAttribute).definition)
 			) as JsonSchemaFragment,
 	});
+	return attr.isPrimaryKey ? asKeySchema(schema) : schema;
 }
 
 /**
@@ -126,7 +141,7 @@ function attributeToProperty(attr: HarperAttribute, valueConstraints = true): ob
  */
 function primaryKeySchema(pk: HarperAttribute | undefined, valueConstraints: boolean): object {
 	if (!pk) return { type: 'string' };
-	return (
+	return asKeySchema(
 		attributeToSchema(pk as AttributeLike, {
 			dialect: 'json-schema',
 			valueConstraints,
@@ -297,7 +312,13 @@ export function deriveUpdateSchema(
 	permissions: AttributePermissionEntry[] | undefined
 ): object {
 	const pk = findPrimaryKey(attributes);
-	const { properties } = buildPropertiesObject(attributes, permissions, 'update', (a) => !a.isPrimaryKey);
+	// `id` is the record's address in these tools.
+	const { properties } = buildPropertiesObject(
+		attributes,
+		permissions,
+		'update',
+		(a) => !a.isPrimaryKey && a.name !== 'id'
+	);
 	return {
 		type: 'object',
 		properties: {
