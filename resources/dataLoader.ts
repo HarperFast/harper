@@ -2,8 +2,20 @@ import { basename, extname } from 'node:path';
 import { createHash } from 'node:crypto';
 import { parseDocument } from 'yaml';
 import { toBufferKey } from 'ordered-binary';
-import { type Databases, databases, table, type Tables, tables } from './databases.ts';
+import type { RocksDatabase } from '@harperfast/rocksdb-js';
+import { RequestTarget } from './RequestTarget.ts';
+import { type Databases, databases, scopedTableFactory, table, type Tables, tables } from './databases.ts';
+import {
+	DATA_LOADER_HASH_TABLE,
+	BranchHashWriteError,
+	branchHashTable,
+	seedBranchRecord,
+	withSeedLock,
+	type SaveHash,
+} from './dataLoaderHashes.ts';
 import { isApplicationPrimaryWorker } from '../server/threads/manageThreads.ts';
+import { thisThreadOwnsApplication } from '../server/threads/isolatedApplications.ts';
+import type { Scope } from '../components/Scope.ts';
 import { HTTP_STATUS_CODES } from '../utility/errors/commonErrors.ts';
 import { ClientError } from '../utility/errors/hdbError.ts';
 import { DEFAULT_DATABASE_NAME } from '../utility/hdbTerms.ts';
@@ -28,9 +40,6 @@ const dataLoaderLogger = new Proxy(
 		},
 	}
 ) as any;
-
-/** System table name for storing data loader hashes */
-const DATA_LOADER_HASH_TABLE = 'hdb_dataloader_hash';
 
 /** Lazy-initialized cache for the hash tracking table */
 let _hashTrackingTable: ReturnType<typeof table>;
@@ -126,11 +135,11 @@ function legacyHashReader(
 	trackingTable: any,
 	database: string | undefined,
 	tableName: string,
-	tablesRef: Tables
+	hasDefaultTable: (name: string) => boolean
 ): (recordId: any, existingRecordSubset: Record<string, any>) => Promise<string[]> {
 	const isDefaultDatabase = !database || database === DEFAULT_DATABASE_NAME;
 	const unambiguous =
-		!tableName.includes(':') && (isDefaultDatabase || !(database.includes(':') || tablesRef?.[tableName]));
+		!tableName.includes(':') && (isDefaultDatabase || !(database.includes(':') || hasDefaultTable(tableName)));
 	// a default-database table named `data:table` or `database:table` wrote keys of the same form
 	const prefixes = (
 		!unambiguous
@@ -139,7 +148,7 @@ function legacyHashReader(
 				? [tableName, `${DEFAULT_DATABASE_NAME}:${tableName}`]
 				: [`${database}:${tableName}`]
 	)
-		.filter((prefix) => prefix === tableName || !tablesRef?.[prefix])
+		.filter((prefix) => prefix === tableName || !hasDefaultTable(prefix))
 		.map((prefix) => prefix + ':');
 	// promises, so the records of one file share each read of their table's `undefined` slot
 	const slotEntries = new Map<string, Promise<any>>();
@@ -184,10 +193,13 @@ async function storeHash(trackingTable: any, hashKey: string, hash: string): Pro
 	}
 }
 
-/**
- * Set up file handlers for data files and loads them into the appropriate tables
- */
-export function handleApplication(scope) {
+const cancelledLoads = new WeakSet<Scope>();
+
+export function cancelPendingSeeds(scope: Scope) {
+	cancelledLoads.add(scope);
+}
+
+export function handleApplication(scope: Scope) {
 	// only the application's primary worker loads data: pool worker 0, or an isolated application's own worker
 	if (!isApplicationPrimaryWorker(scope.applicationScope?.name)) {
 		// debug and return
@@ -204,7 +216,7 @@ export function handleApplication(scope) {
 			return Promise.resolve();
 		}
 
-		return loadDataFile(entry, tables, databases).then((result) => {
+		return loadDataFile(entry, tables, databases, scope).then((result) => {
 			dataLoaderLogger.debug?.('Data loader processed file: %s: %s', basename(entry.absolutePath), result.message);
 		});
 	});
@@ -213,11 +225,14 @@ export function handleApplication(scope) {
 /**
  * This component handles data loading from YAML or JSON files into user-defined tables.
  * @param { contents, absolutePath, stats } - File entry content buffer, absolute path, and stats
- * @param tablesRef - Reference to tables object (local const for testing)
- * @param databasesRef - Reference to databases object (local const for testing)
  */
 
-export async function loadDataFile({ contents, absolutePath }: FileEntry, tablesRef: Tables, databasesRef: Databases) {
+export async function loadDataFile(
+	{ contents, absolutePath }: FileEntry,
+	tablesRef: Tables,
+	databasesRef: Databases,
+	scope?: Scope
+) {
 	const fileExt = extname(absolutePath) || 'unknown';
 	let data: DataFileFormat;
 
@@ -269,19 +284,11 @@ export async function loadDataFile({ contents, absolutePath }: FileEntry, tables
 	}
 
 	try {
-		// Try to get the table from global tables if it exists
-		let tableRef;
-
-		// If a database is specified, check if the table exists in that database
-		if (database && databasesRef[database]?.[tableName]) {
-			dataLoaderLogger.debug?.(`Using existing table ${tableIdentifier} from database tables`);
-			tableRef = databasesRef[database][tableName];
-		}
-		// If no database is specified, check if the table exists in the global tables
-		else if (!database && tablesRef?.[tableName]) {
-			dataLoaderLogger.debug?.(`Using existing table ${tableIdentifier} from global tables`);
-			tableRef = tablesRef[tableName];
-		} else {
+		const application = scope?.applicationScope;
+		const branch = application?.branches?.get(database || DEFAULT_DATABASE_NAME);
+		const target = branch ? branch.tables : database ? databasesRef[database] : tablesRef;
+		let tableRef = target?.[tableName];
+		if (!tableRef) {
 			// Table doesn't exist. Try to infer the schema from the first record
 			dataLoaderLogger.debug?.(`Table ${tableIdentifier} not found, creating new table`);
 
@@ -303,7 +310,10 @@ export async function loadDataFile({ contents, absolutePath }: FileEntry, tables
 					});
 			}
 
-			tableRef = await table({
+			const declareTable = branch
+				? scopedTableFactory(application.branches, thisThreadOwnsApplication(application.name))
+				: table;
+			tableRef = await declareTable({
 				database,
 				table: tableName,
 				attributes,
@@ -311,8 +321,15 @@ export async function loadDataFile({ contents, absolutePath }: FileEntry, tables
 		}
 
 		const primaryKey = tableRef.primaryKey ?? 'id';
-		const trackingTable = getHashTrackingTable(databasesRef);
-		const getLegacyHashes = legacyHashReader(trackingTable, database, tableName, tablesRef);
+		const root = branch?.rootStore as RocksDatabase;
+		const privateHashes = branch && branchHashTable(root, tableRef);
+		const trackingTable = privateHashes ?? getHashTrackingTable(databasesRef);
+		const getLegacyHashes = legacyHashReader(
+			trackingTable,
+			database,
+			tableName,
+			privateHashes?.hasDefaultTable ?? ((name) => !!tablesRef?.[name])
+		);
 
 		// Process records with timestamp comparison
 		// Count metrics
@@ -327,76 +344,95 @@ export async function loadDataFile({ contents, absolutePath }: FileEntry, tables
 		for (let i = 0; i < records.length; i += batchSize) {
 			const batch = records.slice(i, i + batchSize);
 			const batchPromises: Array<() => Promise<any>> = [];
+			let hashError: BranchHashWriteError | undefined;
 
 			for (const newRecord of batch) {
-				// Wrap in an async function to handle errors individually
+				const recordId = newRecord?.[primaryKey];
+				// A bare array is a query path and can stop at the first nested component.
+				const recordTarget =
+					branch && Array.isArray(recordId) ? Object.assign(new RequestTarget(), { id: recordId }) : recordId;
+				const load = async (stageHash?: SaveHash) => {
+					// Get existing record with the same ID if it exists
+					let existingRecord: Record<string, any> | null = null;
+
+					if (recordId !== undefined) {
+						existingRecord = await tableRef.get(recordTarget);
+					}
+
+					const hashKey = recordId === undefined ? undefined : getHashKey(database, tableName, recordId);
+
+					if (!existingRecord) {
+						// If the record doesn't exist yet, insert it
+						// (hashed before the put, which stamps @createdTime/@updatedTime fields into the record it is given)
+						const newRecordHash = computeRecordHash(newRecord);
+						newRecords++;
+						if (hashKey) stageHash?.(hashKey, newRecordHash);
+						const result = await tableRef.put(newRecord as any);
+						// A record without a primary key value can't be looked up again, so there is nothing to track
+						if (hashKey && !stageHash) await storeHash(trackingTable, hashKey, newRecordHash);
+						return result;
+					}
+
+					// Compute hash of only the fields that exist in the data file
+					// This allows users to add extra fields without triggering a "modified" detection
+					const existingRecordSubset: Record<string, any> = {};
+					for (const key of Object.keys(newRecord)) {
+						if (key in existingRecord) {
+							existingRecordSubset[key] = existingRecord[key];
+						}
+					}
+					const existingRecordHash = computeRecordHash(existingRecordSubset);
+
+					const storedHash = privateHashes
+						? privateHashes.get(hashKey, existingRecord, recordId)?.hash
+						: (await trackingTable.get(hashKey))?.hash;
+					let loadedByDataLoader: boolean;
+					if (storedHash !== undefined) {
+						loadedByDataLoader = storedHash === existingRecordHash;
+					} else {
+						const legacyHashes = await getLegacyHashes(recordId, existingRecordSubset);
+						loadedByDataLoader =
+							legacyHashes.length > 0 &&
+							(legacyHashes.includes(existingRecordHash) ||
+								legacyHashes.includes(computeLegacyRecordHash(existingRecordSubset)));
+					}
+
+					if (!loadedByDataLoader) {
+						skippedRecords++;
+						return Promise.resolve({ inserted: 0, updated: 0 });
+					}
+
+					const newRecordHash = computeRecordHash(newRecord);
+					if (newRecordHash !== existingRecordHash) {
+						// Hash differs - the data file content has changed
+						// Use patch to update only the fields from the data file,
+						// preserving any additional fields the user may have added
+						updatedRecords++;
+						stageHash?.(hashKey, newRecordHash, { row: existingRecord, hash: existingRecordHash });
+						await tableRef.patch(recordTarget, newRecord);
+						if (!stageHash) await storeHash(trackingTable, hashKey, newRecordHash);
+						// Return a result indicating update (patch doesn't return a value)
+						return { updated: 1 };
+					} else {
+						// Hash matches - content hasn't changed, skip update
+						skippedRecords++;
+						if (storedHash === undefined) {
+							if (stageHash) stageHash(hashKey, newRecordHash, { row: existingRecord, hash: existingRecordHash });
+							else await storeHash(trackingTable, hashKey, newRecordHash);
+						}
+						return Promise.resolve({ inserted: 0, updated: 0 });
+					}
+				};
 				batchPromises.push(async () => {
 					try {
-						// Get existing record with the same ID if it exists
-						let existingRecord: Record<string, any> | null = null;
-						const recordId = newRecord[primaryKey];
-
-						if (recordId !== undefined) {
-							existingRecord = await tableRef.get(recordId);
-						}
-
-						const hashKey = recordId === undefined ? undefined : getHashKey(database, tableName, recordId);
-
-						if (!existingRecord) {
-							// If the record doesn't exist yet, insert it
-							// (hashed before the put, which stamps @createdTime/@updatedTime fields into the record it is given)
-							const newRecordHash = computeRecordHash(newRecord);
-							newRecords++;
-							const result = await tableRef.put(newRecord);
-							// A record without a primary key value can't be looked up again, so there is nothing to track
-							if (hashKey) await storeHash(trackingTable, hashKey, newRecordHash);
-							return result;
-						}
-
-						// Compute hash of only the fields that exist in the data file
-						// This allows users to add extra fields without triggering a "modified" detection
-						const existingRecordSubset: Record<string, any> = {};
-						for (const key of Object.keys(newRecord)) {
-							if (key in existingRecord) {
-								existingRecordSubset[key] = existingRecord[key];
-							}
-						}
-						const existingRecordHash = computeRecordHash(existingRecordSubset);
-
-						const storedHash = (await trackingTable.get(hashKey))?.hash;
-						let loadedByDataLoader: boolean;
-						if (storedHash !== undefined) {
-							loadedByDataLoader = storedHash === existingRecordHash;
-						} else {
-							const legacyHashes = await getLegacyHashes(recordId, existingRecordSubset);
-							loadedByDataLoader =
-								legacyHashes.length > 0 &&
-								(legacyHashes.includes(existingRecordHash) ||
-									legacyHashes.includes(computeLegacyRecordHash(existingRecordSubset)));
-						}
-
-						if (!loadedByDataLoader) {
-							skippedRecords++;
-							return Promise.resolve({ inserted: 0, updated: 0 });
-						}
-
-						const newRecordHash = computeRecordHash(newRecord);
-						if (newRecordHash !== existingRecordHash) {
-							// Hash differs - the data file content has changed
-							// Use patch to update only the fields from the data file,
-							// preserving any additional fields the user may have added
-							updatedRecords++;
-							await tableRef.patch(recordId, newRecord);
-							await storeHash(trackingTable, hashKey, newRecordHash);
-							// Return a result indicating update (patch doesn't return a value)
-							return { updated: 1 };
-						} else {
-							// Hash matches - content hasn't changed, skip update
-							skippedRecords++;
-							if (storedHash === undefined) await storeHash(trackingTable, hashKey, newRecordHash);
-							return Promise.resolve({ inserted: 0, updated: 0 });
-						}
+						if (branch && recordId !== undefined) return await seedBranchRecord(root, tableRef, recordId, load);
+						return await load();
 					} catch (error) {
+						if (error instanceof BranchHashWriteError) {
+							if (!hashError) hashError = error;
+							else dataLoaderLogger.error?.(error.message);
+							return;
+						}
 						// For individual record errors, we log but continue processing other records
 						// This allows partial success in data loading
 						if (error instanceof DataLoaderError) {
@@ -412,8 +448,18 @@ export async function loadDataFile({ contents, absolutePath }: FileEntry, tables
 				});
 			}
 
-			// Execute batch promises. Currently not doing anything about errors or the put() results.
-			await Promise.all(batchPromises.map((fn) => fn()));
+			try {
+				await withSeedLock(tableRef.primaryStore?.rootStore, () => Promise.all(batchPromises.map((fn) => fn())), {
+					cancelled: () => scope?.closed || cancelledLoads.has(scope),
+				});
+			} catch (error) {
+				if (error instanceof BranchHashWriteError) throw error;
+				throw new BranchHashWriteError(
+					'Could not complete the seed batch. Other records in this file may have committed.',
+					error.statusCode
+				);
+			}
+			if (hashError) throw hashError;
 		}
 
 		// Return a single result object
@@ -535,7 +581,7 @@ export class RecordProcessingError extends DataLoaderError {
 	constructor(tableIdentifier: string, originalError: Error) {
 		super(
 			`Failed to process record in ${tableIdentifier}: ${originalError.message}`,
-			HTTP_STATUS_CODES.INTERNAL_SERVER_ERROR
+			originalError instanceof BranchHashWriteError ? originalError.statusCode : HTTP_STATUS_CODES.INTERNAL_SERVER_ERROR
 		);
 		this.name = 'RecordProcessingError';
 	}

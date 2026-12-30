@@ -1077,6 +1077,7 @@ const RELOAD_REFUSAL =
 export const RESENDS_RELOAD_IN_BAND = Symbol('resendsReloadInBand');
 /** Set on a subscribe request by an in-process consumer that cannot resubscribe, so no queued event limit applies. */
 export const UNLIMITED_QUEUE = Symbol('unlimitedQueue');
+export const COMMIT_BRANCH_SEED = Symbol('commitBranchSeed');
 const RESEND_FAILURE = 'The current records could not be sent again after a bulk reload; resubscribe to resynchronize';
 const PORTABLE_HISTORY_REFUSAL =
 	'This node holds no complete history of the table after this resume position; resubscribe to resynchronize';
@@ -9119,6 +9120,9 @@ export function makeTable(options): TableResourceClass {
 						}
 					}
 					function writeCommit(storeRecord: boolean) {
+						// A seed's confirmation must commit or abort with the row, including on retries.
+						if (isBranch && storeRecord && recordToStore !== undefined)
+							context?.[COMMIT_BRANCH_SEED]?.(primaryStore, id, existingEntry?.value, transaction);
 						const replicaDeadline = storeRecord && keepWriterReplica ? replicaDeadlineFor(expiresAt) : undefined;
 						// we need to write the commit. if storeRecord then we need to store the record, otherwise we just need to store the audit record
 						updateRecord(

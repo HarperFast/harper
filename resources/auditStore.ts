@@ -2122,11 +2122,13 @@ export function stampDatabaseGeneration(
  */
 export async function stampDatabaseDirectory(
 	path: string,
-	options: { carriesLog: boolean; generation?: DatabaseGeneration }
+	options: { carriesLog: boolean; generation?: DatabaseGeneration },
+	initialize?: (database: RocksDatabase) => Promise<void>
 ): Promise<DatabaseGeneration> {
 	const database = openRocksDatabase(path, { disableWAL: false });
 	try {
 		const generation = stampDatabaseGeneration(database, options);
+		await initialize?.(database);
 		await database.flush({ allowWriteStall: true });
 		return generation;
 	} finally {

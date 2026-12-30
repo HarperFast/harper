@@ -9,6 +9,8 @@ const { statusForComponent, internal: statusInternal } = require('#src/component
 const { Resources } = require('#src/resources/Resources');
 const { table, databases } = require('#src/resources/databases');
 const { removeBranches } = require('#src/resources/branchDatabase');
+const { withSeedLock } = require('#src/resources/dataLoaderHashes');
+const { setTimeout: delay } = require('node:timers/promises');
 const { bindIsolatedApplicationGlobals, scopedBindings } = require('#src/security/jsLoader');
 const { server } = require('#src/server/Server');
 const { setMainIsWorker, getWorkerIndex } = require('#src/server/threads/manageThreads');
@@ -51,6 +53,24 @@ describe('componentLoader branch scope ownership', () => {
 		await writeFile(join(dir, 'config.yaml'), `pluginModule: probe.js\nrunOnMainThread: true\n${config}`);
 		await writeFile(join(dir, 'probe.js'), source);
 	}
+
+	(isLMDB ? it.skip : it)('cancels a base seed waiting on a checkpoint when the component times out', async () => {
+		await writeFile(join(directory, 'config.yaml'), "dataLoader:\n  files: 'seed.json'\n  timeout: 500\n");
+		await writeFile(
+			join(directory, 'seed.json'),
+			JSON.stringify({ database: BASE, table: 'Records', records: [{ id: 'delayed' }] })
+		);
+		const appName = basename(directory);
+		const applicationScope = new ApplicationScope(appName, resources, server);
+		await withSeedLock(Source.primaryStore.rootStore, async () => {
+			const loaded = await loadComponent(directory, resources, 'test', { applicationScope, appName });
+			assert.strictEqual(loaded, undefined);
+			assert.ok(resources.get(''), 'the timeout must fail the component load');
+		});
+		// No queued seed may wake after the checkpoint releases its lock.
+		await delay(200);
+		assert.strictEqual(await Source.get('delayed'), null);
+	});
 
 	(isLMDB ? it.skip : it)('prepares a supplied application scope and preserves its map on nested loads', async () => {
 		await moduleAt(directory);

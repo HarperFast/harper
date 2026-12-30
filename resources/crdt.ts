@@ -449,7 +449,7 @@ function reconstructAtTimestamp(
 }
 const STATE_TYPES = new Set(['put', 'patch', 'delete']);
 
-function resolveAuditPosition(auditStore, tableId: number, recordId: any, version, nodeId, refs) {
+export function resolveAuditPosition(auditStore, tableId: number, recordId: any, version, nodeId, refs) {
 	if (!refs?.length) return { txnLogKey: version, nodeId };
 	const visited = new Set<string>();
 	const pending = refs.slice().reverse();
