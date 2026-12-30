@@ -782,6 +782,7 @@ describe('Attribute permissions that omit the primary key (harper#3284)', () => 
 		for (const shape of [
 			'class-put',
 			'class-put-needs-id',
+			'class-put-field',
 			'class-patch',
 			'static-patch',
 			'inherited-patch',
@@ -818,6 +819,12 @@ describe('Attribute permissions that omit the primary key (harper#3284)', () => 
 						put(record);
 					}
 				}
+				class PutFieldSource extends Resource {
+					put = (record) => put(record);
+					get() {
+						return get();
+					}
+				}
 				class PatchSource extends PutSource {
 					patch(changes) {
 						patch(changes);
@@ -838,6 +845,7 @@ describe('Attribute permissions that omit the primary key (harper#3284)', () => 
 				const source = {
 					'class-put': PutSource,
 					'class-put-needs-id': NeedsIdSource,
+					'class-put-field': PutFieldSource,
 					'class-patch': PatchSource,
 					'static-patch': StaticPatchSource,
 					'inherited-patch': InheritedPatchSource,

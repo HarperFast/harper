@@ -1607,6 +1607,33 @@ describe('Incremental writes through a caching table to its source', function ()
 			});
 	});
 
+	describe('a table whose updated time has a name that a stored answer has', function () {
+		for (const [name, answerOf] of [
+			['type', () => Buffer.from('original')],
+			['data', () => Buffer.from('original')],
+			['body', () => new Response('original', { headers: { 'content-type': 'application/octet-stream' } })],
+		])
+			it(`does not merge into a cached answer whose ${name} it replaced`, async function () {
+				const puts = [];
+				let answer = answerOf();
+				const Table = cachingTable({ get: () => answer, put: (id, record) => void puts.push({ ...record }) }, [
+					{ name: 'id', isPrimaryKey: true },
+					{ name, assignUpdatedTime: true },
+					{ name: 'title' },
+					{ name: 'price' },
+				]);
+				await Table.get('stamped');
+				await filled(Table, 'stamped');
+				assert.strictEqual(typeof Table.primaryStore.getEntry('stamped').value[name], 'number');
+				answer = { id: 'stamped', title: 'original', price: 10 };
+				await Table.patch('stamped', { title: 'patched' });
+				assert.deepStrictEqual(
+					puts.map(({ id, title, price, headers }) => ({ id, title, price, headers })),
+					[{ id: 'stamped', title: 'patched', price: 10, headers: undefined }]
+				);
+			});
+	});
+
 	describe('a Resource subclass source whose patch is a class field', function () {
 		for (const ownFactory of [false, true])
 			it(`is given the change${ownFactory ? ' when it has its own getResource' : ''}`, async function () {
@@ -1636,6 +1663,27 @@ describe('Incremental writes through a caching table to its source', function ()
 				assert.strictEqual(origin.puts.length, 0);
 				await assertOrigin(origin, 'field', { title: 'patched', price: 20 });
 			});
+
+		it('is not constructed without an id by a read, and an answer without fields is not cached', async function () {
+			const origin = makeOrigin();
+			const ids = [];
+			const Table = cachingTable(
+				class extends classSource(origin, ['put']) {
+					constructor(id, context) {
+						super(id, context);
+						ids.push(id);
+					}
+					patch = (update) => merge(origin, this.getId(), update);
+				}
+			);
+			ids.length = 0; // sourcedFrom() looks for a subscription with an instance of its own
+			origin.answer = new Map([['title', 'original']]);
+			assert.ok(await Table.get('mapped', {}));
+			await waitFor(() => !Table.primaryStore.hasLock('mapped'));
+			// a replacement by a user with attribute permissions is put, merged into what the cache holds
+			assert.strictEqual(Table.primaryStore.getEntry('mapped')?.value, undefined);
+			assert.deepStrictEqual(ids, ['mapped']);
+		});
 
 		it('is given the change when its constructor needs a request', async function () {
 			const origin = makeOrigin();
