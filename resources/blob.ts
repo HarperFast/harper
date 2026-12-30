@@ -3841,7 +3841,8 @@ function isFileGone(storageInfo: StorageInfo): boolean {
  * Hold the files of the blobs that a commit's writes bring, so that none can be claimed before its encode marks it, and
  * refuse the commit if one is already gone: LMDB, unlike RocksDB, pins no file for an open transaction. Call before the
  * commit queues anything, as LMDB keeps what was queued ahead of a throw. Release the holds once every write is encoded.
- * A blob that a write keeps from its row is not among them.
+ * A blob that a write keeps from its row is not among them. Log replay does not call this: a refusal would drop a write
+ * that the log holds.
  * @param storedRecord the row stored now, as a write's version can name another one than it read
  * @param sourceApply whether the writes come from a peer or a source
  */

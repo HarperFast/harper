@@ -645,6 +645,44 @@ describe('a removal reclaims a blob file only while no later write references it
 		});
 	}
 
+	// RocksDB keeps these callbacks on the native handle of each commit
+	(isLmdb ? it : it.skip)(
+		'a commit that fails keeps the file of its delete when an earlier one lands',
+		async function () {
+			const { Table, bytes } = await seeded(removals[0]);
+			const store = Table.primaryStore;
+			const context = {};
+			let attempts = 0;
+			await assert.rejects(
+				transaction(context, async () => {
+					await Table.put({ id: 'other', tag: 'earlier' }, context);
+					let link = context.transaction;
+					while (link.db?.path !== store.path) link = link.next;
+					const earlier = link.commit({});
+					link.addWrite({
+						key: null,
+						store,
+						commit() {
+							if (++attempts > 1) throw new Error('refused on its retry');
+						},
+					});
+					await Table.delete('row', context);
+					// it repeats the write of the earlier commit at the version before it, so it conflicts and retries
+					const later = link.commit({});
+					await earlier;
+					assert.equal(store.getEntry('other')?.value.tag, 'earlier', 'precondition: the earlier commit landed');
+					await later;
+				}),
+				/refused on its retry/
+			);
+			assert.equal(attempts, 2, 'precondition: the later commit staged its delete, then retried');
+			await delay(RECLAMATION_SETTLE_MS);
+			const record = store.getEntry('row')?.value;
+			assert.equal(record?.tag, 'resident');
+			assert.ok(bytes.equals(Buffer.from(await record.blob.bytes())), "the stored record's blob must be readable");
+		}
+	);
+
 	// LMDB encodes a write inside the batch that commits it, so a removal cannot land between the two
 	(isLmdb ? it.skip : it)('evict() keeps the file of a write encoded before the eviction started', async function () {
 		const [eviction] = removals;

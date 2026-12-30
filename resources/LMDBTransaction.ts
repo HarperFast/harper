@@ -299,7 +299,7 @@ export class LMDBTransaction extends DatabaseTransaction {
 		let writeIndex = 0;
 		let committed: TransactionWrite[] = [];
 		this.writes = this.writes.filter((write) => write); // filter out removed entries
-		this.postCommitNotifications?.clear();
+		let notifications: Set<() => void> | undefined;
 		const doWrite = (write) => {
 			let completion;
 			write.stagedAudit = 'none';
@@ -329,6 +329,9 @@ export class LMDBTransaction extends DatabaseTransaction {
 				}
 			} finally {
 				releaseBlobs?.();
+				// taken by the attempt that staged them: another attempt of this transaction can land first
+				notifications = this.postCommitNotifications;
+				this.postCommitNotifications = undefined;
 			}
 			committed = this.writes.slice();
 			unusedBlobs = captureUnusedBlobs(committed);
@@ -411,8 +414,6 @@ export class LMDBTransaction extends DatabaseTransaction {
 		if (resolution) {
 			return resolution.then((resolution) => {
 				if (resolution) {
-					const notifications = this.postCommitNotifications;
-					this.postCommitNotifications = undefined;
 					if (notifications)
 						for (const notify of notifications) {
 							try {
@@ -612,7 +613,6 @@ export class LMDBTransaction extends DatabaseTransaction {
 		} finally {
 			try {
 				this.open = TRANSACTION_STATE.CLOSED;
-				this.postCommitNotifications = undefined;
 				this.endScopeOwnership();
 				this.clearWrites();
 				this.releaseContext(!this.timedOut && !this.disconnected);
