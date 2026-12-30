@@ -318,11 +318,11 @@ function compileOp(node: any, cc: CompileContext): Evaluator {
 		const left = ref(node.left);
 		const right = ref(node.right);
 		body = (y) => '' + (y[left] || '') + (y[right] || '');
-	} else if (node.op === 'LIKE' || node.op === 'NOT LIKE') {
+	} else if (ast.LIKE_OPS.has(node.op)) {
 		const right = ref(node.right);
 		const left = ref(node.left);
 		const escape = node.escape ? ref(node.escape) : undefined;
-		const negate = node.op === 'NOT LIKE';
+		const negate = node.op.startsWith('NOT ');
 		body =
 			escape === undefined
 				? (y) => negate !== legacyLike(y[right], y[left])

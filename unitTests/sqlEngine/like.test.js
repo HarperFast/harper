@@ -475,6 +475,82 @@ describe('sqlEngine LIKE ESCAPE normalization', () => {
 	});
 });
 
+describe('sqlEngine ILIKE', () => {
+	const ilikeExpr = (pattern, escape, negated = false) => ({
+		...likeExpr(pattern, escape, negated),
+		caseInsensitive: true,
+	});
+	const ATTRS = [{ name: 'v', type: 'String', indexed: true }];
+	const where = (sql) => normalizeStatement(parseSql(sql).statements[0], 'select').where;
+
+	it('normalizes ILIKE, NOT ILIKE, ~~* and !~~* to a case-insensitive like, and LIKE, ~~ and !~~ to a case-sensitive one', () => {
+		for (const [op, negated, caseInsensitive] of [
+			['ILIKE', false, true],
+			['ilike', false, true],
+			['~~*', false, true],
+			['NOT ILIKE', true, true],
+			['not\n\tIlike', true, true],
+			['!~~*', true, true],
+			['LIKE', false, undefined],
+			['~~', false, undefined],
+			['NOT LIKE', true, undefined],
+			['!~~', true, undefined],
+		]) {
+			const like = where(`SELECT id FROM dev.t WHERE ip ${op} 't0!%' ESCAPE '!'`);
+			assert.strictEqual(like.kind, 'like', op);
+			assert.strictEqual(like.negated, negated, op);
+			assert.strictEqual(like.caseInsensitive, caseInsensitive, op);
+			assert.strictEqual(like.escape, '!', op);
+		}
+	});
+
+	it('matches case-insensitively with literal and column-valued patterns, and keeps NULL unknown', () => {
+		const match = (pattern, value, escape) => compileExpr(ilikeExpr(pattern, escape)).eval({ v: value });
+		assert.strictEqual(match('keep%', 'KEEP-1'), true);
+		assert.strictEqual(match('%EP-_', 'keep-1'), true);
+		assert.strictEqual(match('σοφ%', 'ΣΟΦΙΑ'), true);
+		assert.strictEqual(match('s', 'ſ'), false);
+		assert.strictEqual(match('k!%%', 'K%x', '!'), true);
+		assert.strictEqual(match('keep%', null), null);
+		assert.strictEqual(compileExpr(ilikeExpr('keep%', undefined, true)).eval({ v: 'KEEP' }), false);
+		const dynamic = compileExpr({ ...ilikeExpr('', '!', true), pattern: { kind: 'column', name: 'p' } });
+		assert.strictEqual(dynamic.eval({ v: 'KEEP-1', p: 'keep%' }), false);
+		assert.strictEqual(dynamic.eval({ v: 'drop', p: 'keep%' }), true);
+		assert.throws(() => dynamic.eval({ v: 'x', p: 'x!' }), EngineRuntimeError);
+		assert.strictEqual(v2Like('keep%', 'KEEP-1'), false);
+	});
+
+	describe('index conditions', () => {
+		const driver = {
+			kind: 'binop',
+			op: '=',
+			left: { kind: 'column', name: 'v' },
+			right: { kind: 'literal', value: 'x', sqlType: 'string' },
+		};
+
+		it('never pushes an ILIKE, whose index condition would compare case-sensitively', () => {
+			for (const pattern of ['ab%', 'ab', '%ab', '%ab%', '%', '', '12%', 'k!%%']) {
+				const expr = ilikeExpr(pattern, pattern === 'k!%%' ? '!' : undefined);
+				const result = whereToConditions(expr, ATTRS);
+				assert.deepStrictEqual(result.conditions, [], pattern);
+				assert.strictEqual(result.residual, expr, pattern);
+				const like = { ...expr, caseInsensitive: undefined };
+				assert.strictEqual(whereToConditions(like, ATTRS).conditions.length, 1, `LIKE ${pattern} still pushes`);
+			}
+		});
+
+		it('leaves an AND beside it pushed and an OR holding it residual, as any unpushable leg', () => {
+			const ilike = ilikeExpr('ab%');
+			const and = whereToConditions({ kind: 'logical', op: 'and', args: [driver, ilike] }, ATTRS);
+			assert.deepStrictEqual(and.conditions, [{ attribute: 'v', comparator: 'equals', value: 'x' }]);
+			assert.strictEqual(and.residual, ilike);
+			const or = { kind: 'logical', op: 'or', args: [driver, ilike] };
+			assert.deepStrictEqual(whereToConditions(or, ATTRS).conditions, []);
+			assert.strictEqual(whereToConditions(or, ATTRS).residual, or);
+		});
+	});
+});
+
 describe('legacy LIKE', () => {
 	const rows = ['t_0', 'tx0', 't!x0', 't!_0', 't0%', 't0!z', 't0a', 'T0%'].map((c) => ({ c }));
 	const select = (where) => runLegacySql(`SELECT c FROM ? WHERE ${where}`, [rows]).map((row) => row.c);

@@ -516,7 +516,9 @@ function normalizeExpr(node: AlaSqlNode | null | undefined): ExprNode {
 				};
 			case 'LIKE':
 			case 'NOT LIKE':
-				return normalizeLike(node, op === 'NOT LIKE');
+			case 'ILIKE':
+			case 'NOT ILIKE':
+				return normalizeLike(node, op.startsWith('NOT '), op.endsWith('ILIKE'));
 			case 'IS': {
 				let right = node.right as AlaSqlNode | undefined;
 				let negated = !!node.not;
@@ -538,13 +540,14 @@ function normalizeExpr(node: AlaSqlNode | null | undefined): ExprNode {
 	throw new EngineUnsupportedError(`could not normalize expression`, node);
 }
 
-function normalizeLike(node: AlaSqlNode, negated: boolean): ExprNode {
+function normalizeLike(node: AlaSqlNode, negated: boolean, caseInsensitive: boolean): ExprNode {
 	const like: Extract<ExprNode, { kind: 'like' }> = {
 		kind: 'like',
 		expr: normalizeExpr(node.left as AlaSqlNode),
 		pattern: normalizeExpr(node.right as AlaSqlNode),
 		negated,
 	};
+	if (caseInsensitive) like.caseInsensitive = true;
 	if (node.escape != null) {
 		const escape = normalizeExpr(node.escape as AlaSqlNode);
 		if (escape.kind !== 'literal') {

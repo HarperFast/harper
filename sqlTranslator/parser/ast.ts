@@ -177,9 +177,7 @@ export class Table extends Node {
 export class Op extends Node {
 	toString() {
 		const text = this.baseText();
-		return this.escape && (this.op === 'LIKE' || this.op === 'NOT LIKE')
-			? `${text} ESCAPE ${this.escape.toString()}`
-			: text;
+		return this.escape && LIKE_OPS.has(this.op) ? `${text} ESCAPE ${this.escape.toString()}` : text;
 	}
 
 	private baseText(): string {
@@ -264,6 +262,8 @@ export class UniOp extends Node {
 		}
 	}
 }
+
+export const LIKE_OPS = new Set(['LIKE', 'NOT LIKE', 'ILIKE', 'NOT ILIKE']);
 
 const NEEDS_BRACKETS = /[\s.\-[\]]/;
 

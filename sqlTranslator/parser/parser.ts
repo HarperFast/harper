@@ -108,6 +108,8 @@ const INFIX = new Set([
 	'EXCLAMATION',
 	'DOUBLECOLON',
 ]);
+// The keyword ILIKE, NOT ILIKE, or the symbol ~~* / !~~*: the lexer gives them the LIKE token types.
+const CASE_INSENSITIVE_LIKE = /ILIKE$|~~\*$/i;
 const COND_OPS = new Set(['GT', 'GE', 'LT', 'LE', 'EQ', 'NE']);
 const ALL_SOME = new Set(['ALL', 'SOME', 'ANY']);
 const AGGREGATORS: Record<string, string> = {
@@ -1075,7 +1077,7 @@ class Parser {
 			case 'LIKE':
 			case 'NOT_LIKE': {
 				this.next();
-				const op = type === 'LIKE' ? 'LIKE' : 'NOT LIKE';
+				const op = (type === 'LIKE' ? '' : 'NOT ') + (CASE_INSENSITIVE_LIKE.test(token.text) ? 'ILIKE' : 'LIKE');
 				const right = this.parseExpression(precedence);
 				if (this.accept('ESCAPE')) {
 					return new ast.Op({ left, op, right, escape: this.parseExpression(precedence) });
