@@ -781,6 +781,7 @@ describe('Attribute permissions that omit the primary key (harper#3284)', () => 
 	for (const loadAsInstance of [true, false]) {
 		for (const shape of [
 			'class-put',
+			'class-put-needs-id',
 			'class-patch',
 			'static-patch',
 			'inherited-patch',
@@ -828,8 +829,15 @@ describe('Attribute permissions that omit the primary key (harper#3284)', () => 
 					}
 				}
 				class InheritedPatchSource extends PatchSource {}
+				class NeedsIdSource extends PutSource {
+					constructor(id, context) {
+						super(id, context);
+						if (id == null) throw new Error('needs an id');
+					}
+				}
 				const source = {
 					'class-put': PutSource,
+					'class-put-needs-id': NeedsIdSource,
 					'class-patch': PatchSource,
 					'static-patch': StaticPatchSource,
 					'inherited-patch': InheritedPatchSource,

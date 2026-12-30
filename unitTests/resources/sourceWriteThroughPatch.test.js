@@ -358,31 +358,35 @@ describe('Incremental writes through a caching table to its source', function ()
 				assert.strictEqual(origin.puts.length, 0);
 			});
 
-			it('does not write an answer that has no fields', async function () {
-				seed(origin, 'fieldless');
-				const answers = [
-					Buffer.from('original'),
-					new Uint8Array(4),
-					new ArrayBuffer(4),
-					[{ title: 'original' }],
-					new Map([['title', 'original']]),
-					new Set(['original']),
-					new Blob(['original']),
-					createBlob(Buffer.from('original')),
-					Response.error(),
-					UndiciResponse.error(),
-				];
-				for (origin.answer of answers)
-					for (const readFirst of [false, true]) {
-						// some of these cannot be read either
-						if (readFirst) await Promise.allSettled([Table.get('fieldless', {})]);
-						await assert.rejects(
-							async () => Table.patch('fieldless', { title: 'patched' }),
+			const FIELDLESS = {
+				'Buffer': Buffer.from('original'),
+				'Uint8Array': new Uint8Array(4),
+				'list': [{ title: 'original' }],
+				'ArrayBuffer': new ArrayBuffer(4),
+				'Map': new Map([['title', 'original']]),
+				'Set': new Set(['original']),
+				'Blob': new Blob(['original']),
+				'file-backed Blob': createBlob(Buffer.from('original')),
+				'Response.error()': Response.error(),
+				'Response.error() of undici': UndiciResponse.error(),
+				'Headers': new Headers({ title: 'original' }),
+			};
+			for (const name in FIELDLESS)
+				it(`does not write a source's ${name}, also after a read of it`, async function () {
+					origin.answer = FIELDLESS[name];
+					const refused = () =>
+						assert.rejects(
+							async () => Table.patch(name, { title: 'patched' }),
 							(error) => error.statusCode === 502
 						);
-					}
-				assert.strictEqual(origin.puts.length, 0);
-			});
+					await refused();
+					assert.ok(await Table.get(name, {}));
+					await waitFor(() => !Table.primaryStore.hasLock(name));
+					const cached = Boolean(Table.primaryStore.getEntry(name)?.value);
+					assert.strictEqual(cached, ['Buffer', 'Uint8Array', 'list'].includes(name));
+					await refused();
+					assert.strictEqual(origin.puts.length, 0);
+				});
 
 			it('does not merge into a Buffer that a read cached', async function () {
 				origin.answer = Buffer.from('original');
@@ -1585,31 +1589,53 @@ describe('Incremental writes through a caching table to its source', function ()
 		});
 	}
 
+	describe('a table whose primary key has a name that a Buffer has when stored', function () {
+		for (const key of ['type', 'data'])
+			it(`does not merge into a cached Buffer whose ${key} is the key`, async function () {
+				const puts = [];
+				let answer = Buffer.from('original');
+				const Table = cachingTable({ get: () => answer, put: (id, record) => void puts.push({ ...record }) }, [
+					{ name: key, isPrimaryKey: true },
+					{ name: 'title' },
+					{ name: 'price' },
+				]);
+				await Table.get('stamped');
+				await filled(Table, 'stamped');
+				answer = { [key]: 'stamped', title: 'original', price: 10 };
+				await Table.patch('stamped', { title: 'patched' });
+				assert.deepStrictEqual(puts, [{ [key]: 'stamped', title: 'patched', price: 10 }]);
+			});
+	});
+
 	describe('a Resource subclass source whose patch is a class field', function () {
-		it('is given the change', async function () {
-			const origin = makeOrigin();
-			const Table = cachingTable(
-				class extends classSource(origin, ['put']) {
+		for (const ownFactory of [false, true])
+			it(`is given the change${ownFactory ? ' when it has its own getResource' : ''}`, async function () {
+				const origin = makeOrigin();
+				const Source = class extends classSource(origin, ['put']) {
 					patch = (update) => merge(origin, this.getId(), update);
-				}
-			);
-			seed(origin, 'field');
-			await Table.patch('field', { title: 'patched' });
-			assert.ok(isStub(Table, 'field'));
-			await assertCached(Table, 'field', { title: 'patched', price: 10 });
-			await filled(Table, 'field');
-			await Table.patch('field', { price: 20 });
-			assert.ok(!isStub(Table, 'field'));
-			assert.deepStrictEqual(
-				origin.patches.map(({ title, price }) => ({ title, price })),
-				[
-					{ title: 'patched', price: undefined },
-					{ title: undefined, price: 20 },
-				]
-			);
-			assert.strictEqual(origin.puts.length, 0);
-			await assertOrigin(origin, 'field', { title: 'patched', price: 20 });
-		});
+				};
+				if (ownFactory)
+					Source.getResource = async function (target, context) {
+						return new this(target.id, context);
+					};
+				const Table = cachingTable(Source);
+				seed(origin, 'field');
+				await Table.patch('field', { title: 'patched' });
+				assert.ok(isStub(Table, 'field'));
+				await assertCached(Table, 'field', { title: 'patched', price: 10 });
+				await filled(Table, 'field');
+				await Table.patch('field', { price: 20 });
+				assert.ok(!isStub(Table, 'field'));
+				assert.deepStrictEqual(
+					origin.patches.map(({ title, price }) => ({ title, price })),
+					[
+						{ title: 'patched', price: undefined },
+						{ title: undefined, price: 20 },
+					]
+				);
+				assert.strictEqual(origin.puts.length, 0);
+				await assertOrigin(origin, 'field', { title: 'patched', price: 20 });
+			});
 
 		it('is given the change when its constructor needs a request', async function () {
 			const origin = makeOrigin();

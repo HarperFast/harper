@@ -711,21 +711,17 @@ function isServableToWaiter(entry: Partial<Entry> | undefined): boolean {
 		!(entry.expiresAt != undefined && entry.expiresAt < Date.now())
 	);
 }
-// What getFromSource stores for a source that answers with a Response: a reader is given its body.
-// A computed name hides what was stored under it, and its resolver can throw: it counts as a Response's.
-function isStoredResponse(record: any, computed?: Set<string>): boolean {
+/**
+ * Whether a cached record can be what getFromSource stores for a source that answers with a Response, whose body a
+ * reader is given, or with a Buffer. A name that is `replaced` after the source answered cannot tell: it counts as theirs.
+ */
+function isStoredAnswer(record: any, replaced: (name: string) => boolean): boolean {
 	return Boolean(
-		(computed?.has('headers') || record.headers) &&
-		('data' in record || computed?.has('body') || record.body instanceof Blob)
+		((replaced('headers') || record.headers) &&
+			('data' in record || replaced('body') || record.body instanceof Blob)) ||
+		((replaced('type') || record.type === 'Buffer') && (replaced('data') || Array.isArray(record.data)))
 	);
 }
-// What it stores for one that answers with a Buffer, whose toJSON returns an object.
-function isStoredBuffer(record: any, computed?: Set<string>): boolean {
-	return Boolean(
-		(computed?.has('type') || record.type === 'Buffer') && (computed?.has('data') || Array.isArray(record.data))
-	);
-}
-// A list, bytes, a Map, a Blob and any fetch's Response have a tag of their own.
 function holdsFields(value: any): boolean {
 	return Object.prototype.toString.call(value) === '[object Object]';
 }
@@ -766,26 +762,23 @@ function earlierRecordWrite(write: any) {
 // An inherited static verb only dispatches to an instance method, so a class that defines none does not answer it.
 function sourceImplements(source: any, verb: string): boolean {
 	const handler = source?.[verb];
-	return Boolean(
-		handler && (!handler.reliesOnPrototype || source.prototype?.[verb] || (verb === 'patch' && patchesByField(source)))
-	);
+	return Boolean(handler && (!handler.reliesOnPrototype || source.prototype?.[verb]));
 }
 const fieldPatchers = new WeakMap<object, boolean>();
-/** Whether the instances of a source class have a `patch` of their own, which its inherited static calls. */
-function patchesByField(source: any): boolean {
+// Decided once and synchronously: RocksDB stages the write while an async source hook still waits.
+function sourcePatches(source: any): boolean {
+	if (sourceImplements(source, 'patch')) return true;
+	if (!source?.patch) return false;
 	let patches = fieldPatchers.get(source);
 	if (patches === undefined) {
 		try {
-			patches = source.getResource === defaultGetResource && Boolean(new source(null, {}).patch);
+			patches = Boolean(new source(null, {}).patch);
 		} catch {
-			patches = true; // its constructor needs the request, which the static gives it: that finds the `patch` or refuses
+			patches = true; // its constructor needs a request, which the inherited static gives it: that finds a `patch` or refuses
 		}
 		fieldPatchers.set(source, patches);
 	}
 	return patches;
-}
-function takesWholeRecords(source: any): boolean {
-	return sourceImplements(source, 'get') && sourceImplements(source, 'put') && !sourceImplements(source, 'patch');
 }
 const NOT_FOUND_STATUSES = new Set([404, 410]);
 // Not a thrown Response: REST serves it as the response, reading its body once and merging into its headers.
@@ -7279,18 +7272,16 @@ export function makeTable(options): TableResourceClass {
 					if (source.put) return () => source.put(id, recordUpdate, context);
 					return;
 				}
-				if (sourceImplements(source, 'patch')) return () => source.patch(id, recordUpdate, context);
+				if (options === RESTRICTED_REPLACEMENT ? sourceImplements(source, 'patch') : sourcePatches(source))
+					return () => source.patch(id, recordUpdate, context);
+				const readable = sourceImplements(source, 'get');
 				// A source that cannot be read is not a cache's: the table's own record is the whole one. A Resource
 				// subclass, whose inherited patch answers 405, is given only a restricted replacement this way.
-				if (
-					!sourceImplements(source, 'get') &&
-					source.put &&
-					(!source.patch?.reliesOnPrototype || options === RESTRICTED_REPLACEMENT)
-				) {
+				if (!readable && source.put && (!source.patch?.reliesOnPrototype || options === RESTRICTED_REPLACEMENT)) {
 					putsOwnRecord = true;
 					return () => source.put(id, ownRecord, context);
 				}
-				if (takesWholeRecords(source)) {
+				if (readable && sourceImplements(source, 'put')) {
 					putsMergedRecord = true;
 					return () =>
 						when(sourceWriteBase(source, id, context, write, transaction), (base: any) => {
@@ -7344,8 +7335,7 @@ export function makeTable(options): TableResourceClass {
 					(source !== undefined &&
 						((context as any)?.source === source ||
 							// the peer it replicated from forwarded it, as this node would
-							(isReplicationApply(transaction) &&
-								(sourceImplements(source, 'patch') || sourceImplements(source, 'put'))))));
+							(isReplicationApply(transaction) && (sourcePatches(source) || sourceImplements(source, 'put'))))));
 
 			const receiverId = this.getId();
 			const closesReceiver =
@@ -14897,6 +14887,7 @@ export function makeTable(options): TableResourceClass {
 <<<<<<< HEAD
 <<<<<<< HEAD
 <<<<<<< HEAD
+<<<<<<< HEAD
 >>>>>>> ec4749985 (Allocate the write hand-off only for a read that is a write's base)
 	/** The entry a put to a source without `patch` is merged onto; see resources/DESIGN.md, source versions. */
 >>>>>>> fd1433fc6 (Order source writes per key, keep the write-base read strict, and log every origin-held stub as an invalidation)
@@ -14904,6 +14895,11 @@ export function makeTable(options): TableResourceClass {
 =======
 =======
 >>>>>>> 8cf6e5054 (Find a class source's patch field once, and cache lists and bytes again)
+=======
+	function replacedAfterRead(name: string): boolean {
+		return name === primaryKey || Boolean(primaryStore.encoder.resolvedAttributeNames?.has(name));
+	}
+>>>>>>> eca8cf854 (Cache only answers that cannot pass for a record)
 	function assertHoldsFields(id: Id, answer: any) {
 		if (!holdsFields(answer))
 			throw new ServerError(
@@ -15050,12 +15046,8 @@ export function makeTable(options): TableResourceClass {
 			try {
 				// the count is read first: a write counts itself out after its commit, which the read below then sees
 				if (!sourceWritePending(id, write, transaction)) local = latestCommittedEntry(id);
-				const computed = primaryStore.encoder.resolvedAttributeNames;
 				servable =
-					isServableToWaiter(local) &&
-					holdsFields(local.value) &&
-					!isStoredResponse(local.value, computed) &&
-					!isStoredBuffer(local.value, computed);
+					isServableToWaiter(local) && holdsFields(local.value) && !isStoredAnswer(local.value, replacedAfterRead);
 			} catch (error) {
 				releaseRecordLock(id);
 				throw error;
@@ -16164,6 +16156,14 @@ export function makeTable(options): TableResourceClass {
 							}
 						}
 						if (writeBase) assertHoldsFields(id, updatedRecord);
+						else if (
+							sourceImplements(source, 'put') &&
+							!sourcePatches(source) &&
+							!holdsFields(updatedRecord) &&
+							!Array.isArray(updatedRecord) &&
+							!ArrayBuffer.isView(updatedRecord)
+						)
+							sourceContext.noCacheStore = true; // stored as an object, a later partial update would take it for the record
 						if (typeof updatedRecord.toJSON === 'function') {
 							updatedRecord = updatedRecord.toJSON();
 							if (writeBase) assertHoldsFields(id, updatedRecord);
