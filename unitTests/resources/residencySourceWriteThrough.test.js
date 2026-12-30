@@ -522,6 +522,13 @@ describe('Residency-backed partial writes in put-only source fallback (harper#57
 			async () => Cache.patch('page', { title: 'network' }),
 			(err) => err.statusCode === 502
 		);
+		for (const value of [false, 0, '', 'text', [stored], new Map([['id', 'page']]), new ArrayBuffer(8), new Date()]) {
+			sourced = () => value;
+			await assert.rejects(
+				async () => Cache.patch('page', { title: 'not a record' }),
+				(err) => err.statusCode === 502
+			);
+		}
 		assert.strictEqual(received.length, 1);
 
 		sourced = () => ({ id: 'other', title: 't', sku: 's' });
@@ -873,6 +880,18 @@ describe('Residency-backed partial writes in put-only source fallback (harper#57
 		assert.strictEqual(origin.records.get('seq').title, 'final');
 		assert.strictEqual(origin.records.get('seq').price, 20);
 		assert.strictEqual(origin.records.get('seq').sku, 'new-sku');
+
+		origin.errorOnPut = Object.assign(new Error('origin down'), { statusCode: 503 });
+		const { gets, puts } = origin;
+		await assert.rejects(
+			transaction({}, async () => {
+				await Table.put('seq', { id: 'seq', title: 'lost', price: 0, sku: 'lost' });
+				await Table.patch('seq', { price: 30 });
+			}),
+			{ statusCode: 503 }
+		);
+		assert.strictEqual(origin.puts, puts + 1, 'a write after a failed one must not reach the source');
+		assert.strictEqual(origin.gets, gets);
 	});
 
 	it('does not invert with an in-flight GET fill lock on either loadAsInstance mode', async () => {

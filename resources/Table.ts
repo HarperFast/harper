@@ -111,6 +111,7 @@ import {
 } from './originClosedFloor.ts';
 import {
 	acquireRecordKey,
+	lockKeyWithin,
 	admissionFloor,
 	admissionStamp,
 	lockAttemptKey,
@@ -803,7 +804,6 @@ const NOT_FOUND_STATUSES = new Set([404, 410]);
 const SOURCE_WRITE_LOCK_KEY = Symbol.for('source-write');
 type SourceWriteLockControl = {
 	isHeld: () => boolean;
-	// false once the lock has lapsed
 	refreshTenure: () => boolean;
 	lapsed: Promise<void>;
 };
@@ -820,6 +820,19 @@ type SourceWriteLockFrame = {
 	lock: SourceWriteLockControl;
 	reentrantTail?: Promise<unknown>;
 };
+// spreading any of the others loses its content
+function isRecordShaped(value: any): boolean {
+	return (
+		value !== null &&
+		typeof value === 'object' &&
+		!Array.isArray(value) &&
+		!ArrayBuffer.isView(value) &&
+		!utilTypes.isAnyArrayBuffer(value) &&
+		!utilTypes.isMap(value) &&
+		!utilTypes.isSet(value) &&
+		!utilTypes.isDate(value)
+	);
+}
 function isActiveSourceCall(write: any): boolean {
 	for (let hook = currentCommitHook(); hook; hook = hook.parent) {
 		if (hook.active && hook.write === write) return true;
@@ -14345,8 +14358,7 @@ export function makeTable(options): TableResourceClass {
 			if (source && source.get && (!source.get.reliesOnPrototype || source.prototype.get)) {
 				if (source.available?.(existingEntry) !== false) {
 					sourceContext.source = source;
-					const resolvedData = await source.get(id, sourceContext);
-					if (resolvedData) return resolvedData;
+					return await source.get(id, sourceContext);
 				}
 			}
 		},
@@ -17177,38 +17189,10 @@ export function makeTable(options): TableResourceClass {
 				}
 			}
 		}
+		assertSourceWriteWanted(transaction, context, write);
 		const lockKey = [SOURCE_WRITE_LOCK_KEY, tableName, id];
-		const deadline = performance.now() + sourceFillLockTimeout;
-		while (true) {
-			assertSourceWriteWanted(transaction, context, write);
-			let wake: (() => void) | undefined;
-			if (primaryStore.tryLock(lockKey, () => wake?.())) break;
-			const remaining = deadline - performance.now();
-			if (remaining <= 0) {
-				throw new ServerError(`Timed out waiting to write record ${id} of ${tableName} to its source`, 503);
-			}
-			await new Promise<void>((resolve) => {
-				let timer: ReturnType<typeof setTimeout>;
-				let done = false;
-				const finish = () => {
-					if (done) return;
-					done = true;
-					clearTimeout(timer);
-					resolve();
-				};
-				wake = finish;
-				const recheck = () => {
-					if (done) return;
-					const left = deadline - performance.now();
-					if (left <= 0 || !recordLockHeld(lockKey)) finish();
-					else {
-						timer = setTimeout(recheck, Math.min(left, sourceFillLockTimeout));
-						timer.unref?.();
-					}
-				};
-				timer = setTimeout(recheck, Math.min(remaining, sourceFillLockTimeout));
-				timer.unref?.();
-			});
+		if (!(await lockKeyWithin(primaryStore, lockKey, sourceFillLockTimeout, () => true))) {
+			throw new ServerError(`Timed out waiting to write record ${id} of ${tableName} to its source`, 503);
 		}
 		let lockReleased = false;
 		let tenure: ReturnType<typeof setTimeout>;
@@ -17293,6 +17277,7 @@ export function makeTable(options): TableResourceClass {
 		}
 		if (raw == null) return undefined;
 		if (typeof raw !== 'object') {
+			// `false` or '' included: a cache fill takes those for a missing record, but a write would replace the record
 			throw new ServerError(`The source answered a read of record ${id} of ${tableName} with a non-object value`, 502);
 		}
 		const isResponse = !(raw instanceof RecordObject) && typeof raw.status === 'number' && raw.headers;
@@ -17323,7 +17308,7 @@ export function makeTable(options): TableResourceClass {
 				);
 			}
 			const data = await deserializeSourceResponseBody(raw, raw.headers, true);
-			if (!data || typeof data !== 'object' || Array.isArray(data) || ArrayBuffer.isView(data)) {
+			if (!isRecordShaped(data)) {
 				throw new ServerError(
 					`The source answered a read of record ${id} of ${tableName} with a body that is not a record`,
 					502
@@ -17333,7 +17318,7 @@ export function makeTable(options): TableResourceClass {
 		}
 		if (raw instanceof RecordObject) raw = storedFields(raw);
 		else if (typeof raw.toJSON === 'function') raw = raw.toJSON();
-		if (!raw || typeof raw !== 'object' || Array.isArray(raw) || ArrayBuffer.isView(raw)) {
+		if (!isRecordShaped(raw)) {
 			throw new ServerError(
 				`The source answered a read of record ${id} of ${tableName} with a value that is not a record`,
 				502
@@ -17532,7 +17517,7 @@ export function makeTable(options): TableResourceClass {
 				let reusedCachedRecord = false;
 				let hasChanges, invalidated;
 				try {
-					updatedRecord = await throttledCallToSource(source, id, sourceContext, existingEntry);
+					updatedRecord = (await throttledCallToSource(source, id, sourceContext, existingEntry)) || undefined;
 					invalidated = metadataFlags & INVALIDATED;
 					const reportedVersion = sourceContext.lastModified;
 					const validReportedVersion =

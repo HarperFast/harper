@@ -20,7 +20,7 @@
  * populated); cold = key was NEVER read from origin before the write.
  */
 import { suite, test, before, after } from 'node:test';
-import { ok, strictEqual } from 'node:assert';
+import { deepStrictEqual, ok, strictEqual } from 'node:assert';
 import { resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import * as http from 'node:http';
@@ -523,21 +523,21 @@ suite('sourcedFrom cache WRITE semantics', { skip: skipSuite }, (ctx: ContextWit
 		strictEqual(originStillSeed, true, 'origin value must remain unchanged');
 	});
 
+	// client.headers already carries 'Content-Type': 'application/json'; lowercase would duplicate it in fetch()
+	const jsonRest = async (method: string, path: string, body?: unknown, extra?: Record<string, string>) => {
+		const res = await fetch(restURL + path, {
+			method,
+			headers: { ...headers, ...extra },
+			body: body == null ? undefined : JSON.stringify(body),
+		});
+		return { status: res.status, body: await res.text() };
+	};
+
 	test('RES-1 two sequential cold PATCHes on residency put-only table preserve untouched origin fields (harper#5709)', async () => {
 		const id = 'res-cold-1';
 		recordStore.set(id, { id, title: 'orig', price: 1, sku: 'keep-sku' });
 		recordHits.get.delete(id);
 		recordHits.put.delete(id);
-
-		// client.headers already carries 'Content-Type': 'application/json'; lowercase would duplicate it in fetch()
-		const jsonRest = async (method: string, path: string, body?: unknown, extra?: Record<string, string>) => {
-			const res = await fetch(restURL + path, {
-				method,
-				headers: { ...headers, ...extra },
-				body: body == null ? undefined : JSON.stringify(body),
-			});
-			return { status: res.status, body: await res.text() };
-		};
 
 		const r1 = await jsonRest('PATCH', `/CacheResidencyPutOnly/${id}`, { title: 'one' });
 		strictEqual(r1.status, 204);
@@ -578,5 +578,25 @@ suite('sourcedFrom cache WRITE semantics', { skip: skipSuite }, (ctx: ContextWit
 		strictEqual(recordHits.get.get(id), 2);
 		strictEqual(recordHits.put.get(id), 3);
 		strictEqual(recordStore.get(id)?.sku, 'new-sku');
+	});
+
+	test('RES-2 concurrent PATCHes of different fields on residency put-only table lose none of them (harper#5709)', async () => {
+		const id = 'res-concurrent';
+		recordStore.set(id, { id, title: 'orig', price: -1, sku: 'keep-sku' });
+		const statuses = await Promise.all(
+			Array.from({ length: 16 }, async (_, i) => {
+				const { status } = await jsonRest(
+					'PATCH',
+					`/CacheResidencyPutOnly/${id}`,
+					i % 2 ? { title: `t${i}` } : { price: i }
+				);
+				return status;
+			})
+		);
+		deepStrictEqual([...new Set(statuses)], [204]);
+		const stored = recordStore.get(id);
+		ok(/^t\d+$/.test(String(stored?.title)), `a title PATCH was lost: ${JSON.stringify(stored)}`);
+		ok(Number(stored?.price) >= 0, `a price PATCH was lost: ${JSON.stringify(stored)}`);
+		strictEqual(stored?.sku, 'keep-sku');
 	});
 });
