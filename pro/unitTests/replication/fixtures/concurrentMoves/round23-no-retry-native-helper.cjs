@@ -24,7 +24,6 @@ exports.audit = (Records, options = {}) =>
 			endTxn: e.endTxn,
 			value: e.getValue(Records.primaryStore),
 		}));
-/** Commits a PATCH over a base another node has since replaced, and returns what this node logged. */
 exports.commitPatch = async (Records, { transaction, Transaction, setResidencyPlacementGuard }) => {
 	const id = 'retry-abort';
 	const start = Date.now();

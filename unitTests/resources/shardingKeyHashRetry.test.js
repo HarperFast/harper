@@ -5,10 +5,10 @@ const { loadGQLSchema } = require('#src/resources/graphql');
 const { databases } = require('#src/resources/databases');
 const { server } = require('#src/server/Server');
 const env = require('#src/utility/environment/environmentManager');
-const { INVALIDATED } = require('#src/resources/Table');
+const { INVALIDATED, REPLICA } = require('#src/resources/Table');
 const { setResidencyPlacementGuard } = require('#src/resources/residencyMaps');
 const { hashResidencyKey } = require('#src/resources/residencyPolicy');
-const { transaction } = require('#src/resources/transaction');
+const { transaction, contextStorage } = require('#src/resources/transaction');
 
 // The key alone places a record, so a retried commit keeps the placement it was admitted with, whatever the
 // retried base, the abort-marker signal or the live membership says by then.
@@ -21,7 +21,8 @@ const { transaction } = require('#src/resources/transaction');
 		const { Transaction, constants } = require('../rocksdbBindings.mts').rocksdbBindings();
 		const nativeCommit = Transaction.prototype.commit;
 		const markerDescriptor = Object.getOwnPropertyDescriptor(Transaction.prototype, 'usesAbortMarkers');
-		let priorShards, priorList, priorShard, priorSwitch, binding;
+		let restoreSettings = () => {};
+		let binding;
 		const membership = (localShard) =>
 			new Map([
 				[localShard, [{ name: server.hostname }]],
@@ -30,10 +31,13 @@ const { transaction } = require('#src/resources/transaction');
 
 		before(() => {
 			setupTestDBPath();
-			priorShards = server.shards;
-			priorList = env.get('replication_shards');
-			priorShard = env.get('replication_shard');
-			priorSwitch = env.get('replication_experimentalAttributeSlots');
+			const priorShards = server.shards;
+			const settings = ['replication_shards', 'replication_shard', 'replication_experimentalAttributeSlots'];
+			const priorSettings = settings.map((name) => [name, env.get(name)]);
+			restoreSettings = () => {
+				server.shards = priorShards;
+				for (const [name, value] of priorSettings) env.setProperty(name, value);
+			};
 			env.setProperty('replication_shards', [LOCAL, REMOTE]);
 			env.setProperty('replication_shard', LOCAL);
 			env.setProperty('replication_experimentalAttributeSlots', false);
@@ -50,15 +54,10 @@ const { transaction } = require('#src/resources/transaction');
 			setResidencyPlacementGuard(undefined);
 			server.shards = membership(LOCAL);
 		});
-		after(() => {
-			server.shards = priorShards;
-			env.setProperty('replication_shards', priorList);
-			env.setProperty('replication_shard', priorShard);
-			env.setProperty('replication_experimentalAttributeSlots', priorSwitch);
-		});
+		after(() => restoreSettings());
 
-		async function declareTable(name) {
-			await loadGQLSchema(`type ${name} @table(database: "key_hash_retry", replicaExpiration: 0) @sharded(slots: 2) {
+		async function declareTable(name, replicaExpiration = 0, policy = 'slots: 2') {
+			await loadGQLSchema(`type ${name} @table(database: "key_hash_retry", replicaExpiration: ${replicaExpiration}) @sharded(${policy}) {
 			id: ID @primaryKey
 			tag: String @indexed
 			body: String
@@ -76,7 +75,7 @@ const { transaction } = require('#src/resources/transaction');
 			);
 
 		/** Runs `write`, whose first native commit fails with TryAgain after another transaction moved the base. */
-		async function commitThroughRetry(Records, id, write) {
+		async function commitThroughRetry(Records, id, write, baseMoved) {
 			assert.ok(binding, 'the rocksdb-js test hook is available');
 			const attempts = [];
 			let guardCallsAfterSubmission = 0;
@@ -89,6 +88,7 @@ const { transaction } = require('#src/resources/transaction');
 					await transaction({}, () => Records.put(id, { id, tag: 'concurrent', body: 'concurrent' }));
 					// from here a recomputed placement would differ from the admitted one, and a second admission would throw
 					server.shards = membership(REMOTE);
+					baseMoved?.();
 					setResidencyPlacementGuard(() => {
 						guardCallsAfterSubmission++;
 						throw new Error('a retry must not be admitted again');
@@ -176,5 +176,60 @@ const { transaction } = require('#src/resources/transaction');
 							assert.equal(entry.previousResidencySlot, undefined);
 						}
 					});
+
+		it('does not place a record again on a retry', async () => {
+			env.setProperty('replication_experimentalAttributeSlots', true);
+			let placements = 0;
+			globalThis.placeForRetryTest = () => {
+				placements++;
+				return LOCAL;
+			};
+			try {
+				const Records = await declareTable('PlacedOnce', 0, 'slots: 2, slotFrom: "globalThis.placeForRetryTest()"');
+				await Records.put('row', { id: 'row', tag: 'original', body: 'original' });
+				await commitThroughRetry(
+					Records,
+					'row',
+					() => Records.patch('row', { tag: 'written' }),
+					() => {
+						assert.ok(placements > 0);
+						globalThis.placeForRetryTest = () => {
+							throw new Error('a retry must not place the record again');
+						};
+					}
+				);
+				globalThis.placeForRetryTest = () => LOCAL;
+				assert.deepEqual(
+					{ ...Records.primaryStore.getEntry('row').value },
+					{ id: 'row', tag: 'written', body: 'concurrent' }
+				);
+			} finally {
+				delete globalThis.placeForRetryTest;
+				env.setProperty('replication_experimentalAttributeSlots', false);
+			}
+		});
+
+		it('a patch that loaded a deleted record is complete over the empty stub a relocate left meanwhile', async () => {
+			const Records = await declareTable('PatchOverRelocatedDelete', 60);
+			const id = idInSlot(REMOTE);
+			await Records.put(id, { id, tag: 'original', body: 'original' });
+			await Records.delete(id);
+			await transaction({ timestamp: Date.now() + 60_000 }, async () => {
+				await Records.patch(id, { tag: 'written', body: 'written' });
+				const other = {};
+				await contextStorage.exit(() =>
+					transaction(other, async () => {
+						(await Records.getResource(id, other))._writeRelocate(id, {});
+					})
+				);
+				const stub = Records.primaryStore.getEntry(id);
+				assert.equal(stub.value, null);
+				assert.ok(stub.metadataFlags & INVALIDATED);
+			});
+			const row = Records.primaryStore.getEntry(id);
+			assert.deepEqual({ ...row.value }, { id, tag: 'written', body: 'written' });
+			assert.ok(row.metadataFlags & REPLICA);
+			assert.equal(row.metadataFlags & INVALIDATED, 0);
+		});
 	}
 );

@@ -309,20 +309,21 @@ export function residencyTopologyErrors(database = '*', includeRecovery = true, 
 }
 
 setResidencyPlacementGuard((database, owners, localWrite, shard, root, forDeclaration) => {
-	const errors = residencyTopologyErrors(database, localWrite !== undefined, forDeclaration);
+	const errors = residencyTopologyErrors(database, localWrite === true, forDeclaration);
 	if (errors.length) throw new ResidencyPlacementError(`Sharding blocked for ${database}: ${errors.join('; ')}`, 503);
-	if (localWrite !== undefined && shard !== undefined) assertShardingStartupReady(database, shard, root);
-	if (localWrite === undefined || !owners || owners.includes(server.hostname)) return;
+	if (localWrite && shard !== undefined) assertShardingStartupReady(database, shard, root);
+	if (!localWrite || !owners || owners.includes(server.hostname)) return;
 	const recipients = getReplicationRecipients(database);
 	const reachable = recipients.filter((node) => owners.includes(node.name));
 	if (!reachable.length)
 		throw new ResidencyPlacementError(`No replication route reaches the owners of a record in ${database}`, 503);
 	const auditStore = (root as any)?.auditStore ?? databaseAuditStore(database);
-	if (auditStore && reachable.every((node) => residencyOwnerRefusing(auditStore, database, node.name)))
-		throw new ResidencyPlacementError(
-			`Every owner of a record in ${database} is refusing replication from this node; retry the write once one accepts it`,
-			503
-		);
+	if (!auditStore) return;
+	for (const node of reachable) if (!residencyOwnerRefusing(auditStore, database, node.name)) return;
+	throw new ResidencyPlacementError(
+		`Every owner of a record in ${database} is refusing replication from this node; retry the write once one accepts it`,
+		503
+	);
 });
 
 server.registerOperation?.({

@@ -17885,11 +17885,12 @@ export function makeTable(options): TableResourceClass {
 		}
 	}
 	function captureResidencyOwners(write: any, replay = false, localWrite = false, txn?: any): readonly string[] {
+		// The log may already hold this write under the owners it was admitted with.
+		if (!replay && txn?.isRetry && write.residencyTransaction === txn && write.residencyOwners)
+			return write.residencyOwners;
 		const slot = calculateResidencySlot(write.key);
 		// Crash replay restores local rows before peer discovery.
 		if (replay) return residencyIsLocal(databaseName, slot, residencyPolicy.slots) ? [server.hostname] : [];
-		// The log may already hold this write under the owners it was admitted with.
-		if (txn?.isRetry && write.residencyTransaction === txn && write.residencyOwners) return write.residencyOwners;
 		write.residencyTransaction = txn;
 		const owners = residencyOwners(databaseName, slot, residencyPolicy.slots);
 		if (localWrite) assertLocalShardWrite(owners);

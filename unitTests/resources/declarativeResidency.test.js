@@ -24,13 +24,13 @@ const { replicationConfirmation } = require('#src/resources/DatabaseTransaction'
 const { transaction } = require('#src/resources/transaction');
 
 (process.env.HARPER_STORAGE_ENGINE === 'lmdb' ? describe.skip : describe)('Sharding', function () {
-	let priorExperimental;
+	let restoreSwitch;
 	before(() => {
-		// for key-only slotFrom, which picks a slot per key without searching for one that hashes there
-		priorExperimental = env.get('replication_experimentalAttributeSlots');
+		const prior = env.get('replication_experimentalAttributeSlots');
+		restoreSwitch = () => env.setProperty('replication_experimentalAttributeSlots', prior);
 		env.setProperty('replication_experimentalAttributeSlots', true);
 	});
-	after(() => env.setProperty('replication_experimentalAttributeSlots', priorExperimental));
+	after(() => restoreSwitch?.());
 	this.timeout(20_000);
 	let oldShards, oldConfiguredShards, oldShard;
 	before(() => {
@@ -762,7 +762,7 @@ const { transaction } = require('#src/resources/transaction');
 			observed = resolve;
 		});
 		setResidencyPlacementGuard((database, owners, localWrite) => {
-			if (localWrite === false) {
+			if (localWrite) {
 				assert.deepEqual(owners, ['slot-owner']);
 				admitted = true;
 			}
@@ -1044,7 +1044,7 @@ const { transaction } = require('#src/resources/transaction');
 		}));
 		let admissions = 0;
 		setResidencyPlacementGuard((_database, owners, localWrite) => {
-			if (localWrite === false && owners[0] === 'slot-owner' && ++admissions === 2)
+			if (localWrite && owners[0] === 'slot-owner' && ++admissions === 2)
 				throw new Error('owner unreachable before submission');
 		});
 		replicationConfirmation(() => assert.fail('A refused commit must not request confirmation'));

@@ -274,7 +274,11 @@ suite(`Sharding (replication pool ${POOL ? 'on' : 'off'})`, { timeout: 600_000 }
 			assert.ok(local.flags & 4, 'committed writer body is a replica');
 			assert.equal((await get(writer, `SlotKeys/${id}`)).body, 'must reach the owner');
 		} finally {
-			for (const pid of pids) process.kill(pid, 'SIGCONT');
+			try {
+				await request(writer, 'SlotFreezeOnCommit/', { method: 'POST', body: { id, pids: [] } });
+			} finally {
+				for (const pid of pids) process.kill(pid, 'SIGCONT');
+			}
 		}
 		await waitForCondition(
 			async (signal) =>
@@ -430,7 +434,7 @@ suite('Sharding quarantine on restart', { timeout: 300_000 }, (ctx) => {
 			join(process.env.HARPER_INTEGRATION_TEST_INSTALL_PARENT_DIR || tmpdir(), 'harper-integration-test-')
 		);
 		await cp(FIXTURE, join(target.harper.dataRootDir, 'components', basename(FIXTURE)), { recursive: true });
-		// this suite runs without the test switch, so key expressions become the supported hash
+		// key expressions need the test switch, which this suite leaves off
 		const schema = join(target.harper.dataRootDir, 'components', basename(FIXTURE), 'schema.graphql');
 		await writeFile(schema, (await readFile(schema, 'utf8')).replace(/@sharded\([^\n]*\)/g, '@sharded(slots: 10)'));
 	}

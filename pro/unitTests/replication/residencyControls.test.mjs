@@ -17,7 +17,7 @@ import { transaction } from '#src/resources/transaction';
 import { REPLICATION_APPLY } from '#src/resources/databaseLiveGuard';
 import { getIdOfRemoteNode } from '#src/resources/nodeIdMapping';
 import { INVALIDATED, FULL_WRITE_HEAD } from '#src/resources/Table';
-import { table, isDroppedPeerGeneration } from '#src/resources/databases';
+import { databases, table, isDroppedPeerGeneration } from '#src/resources/databases';
 import { createAuditEntry, readAuditEntry, Decoder, HAS_BLOBS, LOCAL_ONLY } from '#src/resources/auditStore';
 import { readCopyBounds } from '#src/resources/subscriptionCheckpoint';
 import {
@@ -2381,7 +2381,7 @@ describe('Declarative tables keep control and event traffic independent of place
 	});
 
 	it('reads no shard map per received frame for a database without sharded tables', async () => {
-		const database = 'slot_control_unsharded';
+		const database = 'slot_control_no_sharded_tables';
 		const Plain = table({
 			database,
 			table: 'Plain',
@@ -2389,6 +2389,7 @@ describe('Declarative tables keep control and event traffic independent of place
 			attributes: [{ name: 'id', isPrimaryKey: true }, { name: 'body' }],
 		});
 		const Idle = table({ database, table: 'Idle', audit: true, attributes: [{ name: 'id', isPrimaryKey: true }] });
+		assert.ok(Object.values(databases[database]).every((Table) => !Table.residency));
 		setReplicator(database, Plain, {});
 		await until(() => databaseSubscriptions.get(database)?.auditStore);
 		const socket = new Socket();

@@ -46,8 +46,8 @@ let placementGuard:
 	| ((
 			database: string,
 			owners?: readonly string[],
-			/** `false` for a write admitted here; absent when owners are only being resolved */
-			localWrite?: false,
+			/** Set for a write admitted here, absent when owners are only being resolved. */
+			localWrite?: true,
 			shard?: number,
 			root?: object,
 			forDeclaration?: boolean
@@ -494,5 +494,5 @@ export function residencyIsLocal(database: string, slot: number, slots: number):
 }
 
 export function assertResidencyWriteRoute(database: string, owners: readonly string[], root?: object): void {
-	placementGuard?.(database, owners, false, ownerShards.get(owners), root);
+	placementGuard?.(database, owners, true, ownerShards.get(owners), root);
 }

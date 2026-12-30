@@ -14,13 +14,13 @@ const env = require('#src/utility/environment/environmentManager');
 const isLMDB = process.env.HARPER_STORAGE_ENGINE === 'lmdb';
 
 (process.env.HARPER_STORAGE_ENGINE === 'lmdb' ? describe.skip : describe)('Declarative writer replicas', function () {
-	let priorExperimental;
+	let restoreSwitch;
 	before(() => {
-		// for key-only slotFrom, which places a row by its name here
-		priorExperimental = env.get('replication_experimentalAttributeSlots');
+		const prior = env.get('replication_experimentalAttributeSlots');
+		restoreSwitch = () => env.setProperty('replication_experimentalAttributeSlots', prior);
 		env.setProperty('replication_experimentalAttributeSlots', true);
 	});
-	after(() => env.setProperty('replication_experimentalAttributeSlots', priorExperimental));
+	after(() => restoreSwitch?.());
 	this.timeout(10000);
 	let priorShards, priorList, priorShard;
 	let sequence = 0;
