@@ -270,7 +270,7 @@ function untrack(entry: LiveSubscription): boolean {
  *
  * Without `revoke`, teardown is `releaseStream`'s (or emit('close')) on `subscription`, and the subscription's own
  * teardown unregisters the entry so callers need not. That is for a queue, which its close stops; any other stream is
- * registered through a `StreamGate`, whose `revoke` stops delivery without the stream's help.
+ * registered with its `StreamGate`'s `release` as the `revoke`, which stops delivery without the stream's help.
  *
  * With `revoke`, that becomes the teardown and `subscription` is never touched — no `end` wrapping,
  * no 'close' listener — because a feed shared by many subscribers must stay revocable per subscriber,
@@ -362,8 +362,16 @@ function endSubscription(subscription: any) {
 	try {
 		return releaseStream(subscription);
 	} finally {
-		// a queue's own end() or return() may fail or leave it open, and only its close stops delivery
-		if (subscription instanceof IterableEventQueue && !subscription.closed) subscription.close();
+		if (subscription instanceof IterableEventQueue && !subscription.closed) closeQueue(subscription);
+	}
+}
+
+/** A queue's own end(), return() or close() may fail or leave it open, and only the base close() stops delivery. */
+function closeQueue(queue: IterableEventQueue) {
+	try {
+		IterableEventQueue.prototype.close.call(queue);
+	} catch (error) {
+		safeLog(hdbLogger.trace, `liveSubscriptionAuth: closing a subscription queue failed: ${errorMessage(error)}`);
 	}
 }
 

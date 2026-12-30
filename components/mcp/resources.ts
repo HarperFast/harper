@@ -57,7 +57,7 @@ import {
 import type { McpProfile } from './transport.ts';
 import { canRoleInvokeOperation } from './operationVisibility.ts';
 import type { RecheckPass } from '../../server/liveSubscriptionAuth.ts';
-import { releaseStream, type StreamReader } from '../../server/liveStream.ts';
+import { releaseStream, sourceIterator, type StreamReader } from '../../server/liveStream.ts';
 import type { User } from '../../security/user.ts';
 
 interface ParamRouteEntry {
@@ -537,7 +537,11 @@ async function acquireChangeStream(
 		}
 		throw err;
 	}
-	return isChangeStream(result) ? result : null;
+	if (isChangeStream(result)) return result;
+	// one that can only be iterated synchronously
+	if (typeof (result as Iterable<unknown> | null)?.[Symbol.iterator] === 'function')
+		release(uri, () => releaseStream(result));
+	return null;
 }
 
 function isChangeStream(value: unknown): value is ResourceChangeStream {
@@ -554,19 +558,19 @@ function changeStreamSubscription(
 	try {
 		iterator = stream[Symbol.asyncIterator]();
 	} catch (err) {
-		release(uri, () => stream.end?.());
+		release(uri, () => releaseStream(stream));
 		throw err;
 	}
 	const reader: StreamReader = { iterator };
 	if (requireRelease && typeof stream.end !== 'function') {
 		const unreleasable =
-			typeof iterator.return !== 'function'
+			typeof sourceIterator(iterator)?.return !== 'function'
 				? 'a stream with neither end() nor an iterator return()'
 				: Object.prototype.toString.call(iterator) === '[object AsyncGenerator]'
 					? 'an async generator with no end()'
 					: undefined;
 		if (unreleasable) {
-			release(uri, () => iterator.return?.());
+			release(uri, () => releaseStream(stream, reader));
 			throw new UnsubscribableError(
 				`subscribe for ${uri} returned ${unreleasable}; return a stream whose end() releases its source, such as a Table.subscribe() result`
 			);

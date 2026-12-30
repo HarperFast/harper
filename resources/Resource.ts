@@ -1326,6 +1326,16 @@ function registerLiveSubscriptionForContext(
 			: UNWATCHED_ATTRIBUTES;
 	// the last current set found to hold every admitted attribute; the sets are shared and never mutated
 	let verifiedAttributes = admittedAttributes;
+	let stale: boolean;
+	try {
+		// a latched principal with no role would otherwise deliver until its first recheck; a provider's principal may
+		// have been verified before a change whose recheck has already run
+		stale = fixedPrincipal
+			? user._identityProvider === true
+			: (latched && !user.role) || !isCurrentUser(user, admitted);
+	} catch {
+		stale = true;
+	}
 	const { result, queue, gate } = gateResult(subscription);
 	// nothing is delivered after such a result, and nothing would tell the registry it is over
 	const deliveredAtOnce =
@@ -1334,8 +1344,10 @@ function registerLiveSubscriptionForContext(
 		typeof subscription.end !== 'function' &&
 		typeof subscription.close !== 'function' &&
 		typeof subscription.on !== 'function';
+	if (deliveredAtOnce && !stale) return subscription;
 	const handle = registerLiveSubscription({
-		...(gate ? { revoke: gate.revoke } : { subscription: queue ?? subscription }),
+		subscription: gate ? undefined : (queue ?? subscription),
+		revoke: gate?.release,
 		username,
 		// JWT exp of the bearer credential (set by the auth layer); undefined for password/mTLS/session.
 		authExpiresAt: user.authExpiresAt,
@@ -1408,20 +1420,7 @@ function registerLiveSubscriptionForContext(
 	});
 	if (gate) gate.onFinished = handle.unregister;
 	subscription = result;
-	let stale: boolean;
-	try {
-		// a latched principal with no role would otherwise deliver until its first recheck; a provider's principal may
-		// have been verified before a change whose recheck has already run
-		stale = fixedPrincipal
-			? user._identityProvider === true
-			: (latched && !user.role) || !isCurrentUser(user, admitted);
-	} catch {
-		stale = true;
-	}
-	if (!stale) {
-		if (deliveredAtOnce) handle.unregister();
-		return subscription;
-	}
+	if (!stale) return subscription;
 	// Admitted by records that changed before it registered, so the notification for that change may already
 	// have run without it: recheck before any delivery.
 	const verifying = deliveredAtOnce ? handle.verify().finally(handle.unregister) : handle.verify();

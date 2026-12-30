@@ -1,6 +1,6 @@
 const assert = require('node:assert');
 const { EventEmitter } = require('node:events');
-const { PassThrough, Readable } = require('node:stream');
+const { PassThrough, Readable, Stream } = require('node:stream');
 const { types } = require('node:util');
 const testUtils = require('../testUtils');
 
@@ -14,7 +14,7 @@ const { IterableEventQueue } = require('#src/resources/IterableEventQueue');
 const { subscribeToResource } = require('#src/components/mcp/resources');
 const REST = require('#src/server/REST');
 const { Headers: HarperHeaders } = require('#src/server/serverHelpers/Headers');
-const { gateResult, releaseStream } = require('#src/server/liveStream');
+const { gateResult, releaseStream, sourceIterator } = require('#src/server/liveStream');
 const { _liveSubscriptionCount, _notifyUserChange, _sweepNow } = require('#src/server/liveSubscriptionAuth');
 const { findAndValidateUser } = require('#src/security/user');
 const { setMainIsWorker } = require('#src/server/threads/manageThreads');
@@ -26,7 +26,7 @@ const turn = () => new Promise((resolve) => setImmediate(resolve));
 const message = (n) => ({ type: 'message', id: 'a', value: { n } });
 const eventFrame = ({ value }) => `data: ${JSON.stringify(value)}\n\n`;
 
-/** What feeds a resource's stream: it waits for each value until the test yields or fails it. */
+/** Feeds a resource's stream, which waits for each value until the test yields or fails it. */
 class Source {
 	waits = 0;
 	released = false;
@@ -45,6 +45,16 @@ class Source {
 		resolve(value);
 		// by now a value on its way to the client has been sent
 		for (let i = 0; i < 5; i++) await turn();
+	}
+	/** The values as a synchronous iterator, whose steps the event-stream serializer awaits like any others. */
+	steps() {
+		return {
+			next: async () => {
+				const value = await this.next();
+				return value === END ? { value: undefined, done: true } : { value, done: false };
+			},
+			return: () => ((this.released = true), { value: undefined, done: true }),
+		};
 	}
 	async fail(error) {
 		await this.waiting();
@@ -98,7 +108,20 @@ const STREAMS = {
 			{ highWaterMark: 0 }
 		),
 };
-/** HTTP results that carry their stream; Harper sends the last four as the body, without serializing them. */
+/** A stream from before Node's streams were iterable. */
+function legacyStream(chunks) {
+	const stream = new Stream();
+	stream.destroy = () => (stream.destroyed = true);
+	void (async () => {
+		for await (const chunk of chunks) {
+			if (stream.destroyed) return;
+			stream.emit('data', Buffer.from(chunk));
+		}
+		stream.emit('end');
+	})();
+	return stream;
+}
+/** HTTP results that carry their stream, in `data` to be serialized or in `body` to be sent as it is. */
 const RESPONSES = {
 	'{ headers, data }': (source) => ({ headers: { 'x-custom': 'kept' }, data: values(source) }),
 	'{ contentType, data }': (source) => ({ contentType: 'text/event-stream', data: values(source, eventFrame) }),
@@ -110,6 +133,28 @@ const RESPONSES = {
 		headers: { 'x-custom': 'kept' },
 		body: Readable.from(values(source, eventFrame), { objectMode: false }),
 	}),
+	'{ headers, body } of a stream that can only be piped': (source) => ({
+		headers: { 'x-custom': 'kept' },
+		body: legacyStream(values(source, eventFrame)),
+	}),
+	'{ headers, data } of a synchronous iterable': (source) => ({
+		headers: { 'x-custom': 'kept' },
+		data: { [Symbol.iterator]: () => source.steps() },
+	}),
+	'a response whose fields are accessors': (source) => {
+		const body = values(source, eventFrame);
+		return new (class {
+			get status() {
+				return 202;
+			}
+			get headers() {
+				return new Headers({ 'x-custom': 'kept' });
+			}
+			get body() {
+				return body;
+			}
+		})();
+	},
 	'a Response': (source) =>
 		new Response(
 			new ReadableStream({
@@ -204,7 +249,10 @@ describe('A live subscription to a stream that closing does not stop', function 
 		return {
 			socket,
 			received: () => payloads(socket).map(({ n }) => n),
-			ended: () => true,
+			ended: () => {
+				const { subscriptions, iterated } = socket.session;
+				return subscriptions.every((subscription) => !iterated?.get(subscription)?.iterator);
+			},
 			async unsubscribe() {
 				send(socket, { cmd: 'unsubscribe', messageId: 2, unsubscriptions: [topic] });
 				await waitFor(() => ofCommand(socket, 'unsuback').length > 0);
@@ -450,7 +498,7 @@ describe('A live subscription to a stream that closing does not stop', function 
 	it('keeps the status and headers of a response whose stream it gates', async () => {
 		for (const [shape, make] of Object.entries(RESPONSES)) {
 			const { client } = await deliverOne({ transport: EVENT_STREAM, make }, await keptUser());
-			assert.strictEqual(client.response.status, 200);
+			assert.strictEqual(client.response.status, shape.includes('accessors') ? 202 : 200, shape);
 			if (shape !== '{ contentType, data }')
 				assert.strictEqual(new Headers(client.response.headers).get('x-custom'), 'kept', shape);
 			await client.disconnect();
@@ -458,16 +506,46 @@ describe('A live subscription to a stream that closing does not stop', function 
 		}
 	});
 
-	it('ends a queue whose own end() fails once the user is dropped', async () => {
+	const failing = (what) => () => {
+		throw new Error(`${what} failed`);
+	};
+	for (const [how, sabotage] of Object.entries({
+		'end() throws': (queue) => (queue.end = failing('end()')),
+		'close() throws': (queue) => (queue.close = failing('close()')),
+		'close() does nothing': (queue) => (queue.close = () => {}),
+		'end() rejects and a close listener throws': (queue) => {
+			queue.end = async () => failing('end()')();
+			queue.on('close', failing('the listener'));
+		},
+	})) {
+		it(`ends a queue whose ${how} once the user is dropped`, async () => {
+			const user = await nextUser();
+			const queue = new IterableEventQueue();
+			sabotage(queue);
+			const client = await openWebSocket(
+				resourceReturning(() => queue),
+				user
+			);
+			queue.send(message(1));
+			await waitFor(() => client.received().length === 1);
+
+			await drop(user);
+			assert.strictEqual(queue.closed, true);
+			queue.send(message(2));
+			await turn();
+			assert.deepStrictEqual(client.received(), [1]);
+			assert.strictEqual(tracked(), 0);
+		});
+	}
+
+	it('ends a queue whose own end() fails on every transport once the user is dropped', async () => {
 		for (const transport of Object.keys(TRANSPORTS)) {
 			const user = await nextUser();
 			let queue;
 			const client = await TRANSPORTS[transport](
 				resourceReturning(() => {
 					queue = new IterableEventQueue();
-					queue.end = () => {
-						throw new Error('end() failed');
-					};
+					queue.end = failing('end()');
 					return queue;
 				}),
 				user
@@ -498,6 +576,37 @@ describe('A live subscription to a stream that closing does not stop', function 
 		await drop(user);
 		assert.strictEqual(queue.closed, true);
 		await waitFor(() => client.ended());
+		assert.strictEqual(tracked(), 0);
+	});
+
+	it('does not track a synchronous generator that the transport refuses', async () => {
+		let returned = 0;
+		const ResourceClass = resourceReturning(() => {
+			const generator = (function* () {
+				yield message(1);
+			})();
+			const giveUp = generator.return.bind(generator);
+			return Object.assign(generator, { return: (value) => (returned++, giveUp(value)) });
+		});
+		const user = await keptUser();
+
+		const socket = await mqtt.connect('live-stream-synchronous', true, user);
+		ResourceRegistry.resources.set('LiveStreamSynchronous', ResourceClass, { mqtt: true });
+		registered.push('LiveStreamSynchronous');
+		send(socket, { cmd: 'subscribe', messageId: 1, subscriptions: [{ topic: 'LiveStreamSynchronous/a', qos: 0 }] });
+		await waitFor(() => ofCommand(socket, 'suback').length > 0);
+		assert.strictEqual(returned, 1);
+		socket.close();
+
+		const client = await openWebSocket(ResourceClass, user);
+		await waitFor(() => client.ended());
+		assert.strictEqual(returned, 2);
+
+		assert.strictEqual(
+			await subscribeToResource('http://localhost/LiveStreamSynchronous/a', user, 'application'),
+			null
+		);
+		assert.strictEqual(returned, 3);
 		assert.strictEqual(tracked(), 0);
 	});
 
@@ -635,7 +744,7 @@ describe('liveStream.ts', () => {
 			);
 			const iterator = view[Symbol.iterator]();
 			assert.deepStrictEqual(iterator.next(), { value: 1, done: false });
-			gate.revoke();
+			gate.release();
 			assert.deepStrictEqual(iterator.next(), { value: undefined, done: true });
 			assert.strictEqual(finished(), 1);
 		});
@@ -672,26 +781,101 @@ describe('liveStream.ts', () => {
 			}
 		});
 
-		it('is finished by a close event only while nothing is reading it', async () => {
+		it('is finished by a close event only if its events are what is taken', async () => {
 			class Feed extends EventEmitter {
 				async *[Symbol.asyncIterator]() {
 					yield 'left to read';
 				}
 			}
-			const unread = new Feed();
-			const listened = gated(unread);
-			unread.emit('close');
+			const taken = new Feed();
+			const listened = gated(taken);
+			listened.view.on('data', () => {});
+			taken.emit('close');
 			assert.strictEqual(listened.finished(), 1);
-			assert.strictEqual(unread.listenerCount('close'), 0);
+			assert.strictEqual(taken.listenerCount('close'), 0);
 
-			const read = new Feed();
-			const reading = gated(read);
-			const iterator = reading.view[Symbol.asyncIterator]();
-			read.emit('close');
-			assert.strictEqual(reading.finished(), 0);
-			assert.deepStrictEqual(await iterator.next(), { value: 'left to read', done: false });
-			assert.strictEqual((await iterator.next()).done, true);
-			assert.strictEqual(reading.finished(), 1);
+			for (const readFirst of [true, false]) {
+				const feed = new Feed();
+				const { view, finished } = gated(feed);
+				let iterator = readFirst && view[Symbol.asyncIterator]();
+				feed.emit('close');
+				assert.strictEqual(finished(), 0);
+				iterator ||= view[Symbol.asyncIterator]();
+				assert.deepStrictEqual(await iterator.next(), { value: 'left to read', done: false });
+				assert.strictEqual((await iterator.next()).done, true);
+				assert.strictEqual(finished(), 1);
+			}
+		});
+
+		it('delivers nothing after its owner ends it, whatever the stream does', async () => {
+			for (const method of ['end', 'close', 'onDone']) {
+				const source = new Source();
+				const { view } = gated(Object.assign(values(source), { [method]() {} }));
+				const pending = view.next();
+				view[method]();
+				assert.strictEqual((await pending).done, true, method);
+				await source.yield(1);
+				assert.strictEqual((await view[Symbol.asyncIterator]().next()).done, true, method);
+			}
+		});
+
+		it('settles its other reads when one of them ends the stream', async () => {
+			const steps = [];
+			const { view, finished } = gated({
+				[Symbol.asyncIterator]: () => ({ next: () => new Promise((resolve) => steps.push(resolve)) }),
+			});
+			const iterator = view[Symbol.asyncIterator]();
+			const first = iterator.next();
+			const second = iterator.next();
+			steps[1]({ value: undefined, done: true });
+			assert.strictEqual((await second).done, true);
+			assert.strictEqual(finished(), 1);
+			steps[0]({ value: 'late', done: false });
+			assert.deepStrictEqual(await first, { value: undefined, done: true });
+		});
+
+		it('drops what a next() yields that ends the read itself', async () => {
+			for (const step of [
+				{ value: 1, done: false },
+				Promise.resolve({ value: 1, done: false }),
+				new Promise(() => {}),
+			]) {
+				let iterator;
+				const { view, finished } = gated({
+					[Symbol.asyncIterator]: () => ({
+						next() {
+							void iterator.return();
+							return step;
+						},
+						return: async () => ({ value: undefined, done: true }),
+					}),
+				});
+				iterator = view[Symbol.asyncIterator]();
+				assert.deepStrictEqual(await iterator.next(), { value: undefined, done: true });
+				assert.strictEqual(finished(), 1);
+			}
+		});
+
+		it('is finished, and settles its read, though the stream’s emitter hooks throw', async () => {
+			class Feed extends EventEmitter {
+				async *[Symbol.asyncIterator]() {}
+			}
+			const feed = new Feed();
+			feed.on('removeListener', () => {
+				throw new Error('hook failed');
+			});
+			const { view, finished } = gated(feed);
+			assert.strictEqual((await view[Symbol.asyncIterator]().next()).done, true);
+			assert.strictEqual(finished(), 1);
+		});
+
+		it('keeps the protocol of the stream once it is over', async () => {
+			const { view, gate } = gated(values(new Source()));
+			gate.release();
+			assert.ok(types.isPromise(view.next()));
+			assert.ok(types.isPromise(view.throw(new Error('late'))));
+			assert.ok(types.isPromise(view.return()));
+			await view.next();
 		});
 	});
 
@@ -704,7 +888,7 @@ describe('liveStream.ts', () => {
 			});
 			const iterator = view[Symbol.asyncIterator]();
 			const reads = [iterator.next(), iterator.next()];
-			gate.revoke();
+			gate.release();
 			assert.deepStrictEqual(await Promise.all(reads), [
 				{ value: undefined, done: true },
 				{ value: undefined, done: true },
@@ -712,6 +896,22 @@ describe('liveStream.ts', () => {
 			assert.strictEqual(ends, 1);
 			view.end();
 			assert.strictEqual(ends, 1, 'the owner’s own release does not end it again');
+		});
+
+		it('leaves the stream’s own end() to run once, also after the stream ended by itself', async () => {
+			let ends = 0;
+			const { view } = gated({ async *[Symbol.asyncIterator]() {}, end: () => ends++ });
+			await view[Symbol.asyncIterator]().next();
+			assert.strictEqual(ends, 0);
+			releaseStream(view);
+			releaseStream(view);
+			assert.strictEqual(ends, 1);
+		});
+
+		it('ends the hold on a stream that was never read and has nothing to call', () => {
+			const { view, finished } = gated({ [Symbol.asyncIterator]: () => ({ next: () => new Promise(() => {}) }) });
+			releaseStream(view);
+			assert.strictEqual(finished(), 1);
 		});
 
 		it('reports a release that fails, and still revokes', async () => {
@@ -722,7 +922,7 @@ describe('liveStream.ts', () => {
 				},
 			});
 			const pending = view[Symbol.asyncIterator]().next();
-			await assert.rejects(async () => gate.revoke(), /end\(\) failed/);
+			await assert.rejects(async () => gate.release(), /end\(\) failed/);
 			assert.deepStrictEqual(await pending, { value: undefined, done: true });
 		});
 
@@ -732,7 +932,7 @@ describe('liveStream.ts', () => {
 				new ReadableStream({ pull: () => new Promise(() => {}), cancel: () => void (cancelled = true) })
 			);
 			const webRead = web.view.getReader().read();
-			web.gate.revoke();
+			web.gate.release();
 			assert.deepStrictEqual(await webRead, { value: undefined, done: true });
 			assert.strictEqual(cancelled, true);
 
@@ -741,13 +941,13 @@ describe('liveStream.ts', () => {
 			assert.ok(node.view instanceof Readable);
 			node.view.resume();
 			await turn();
-			node.gate.revoke();
+			node.gate.release();
 			assert.strictEqual(source.destroyed, true);
 			await waitFor(() => node.view.readableEnded);
 		});
 	});
 
-	it('pulls from a gated web or Node stream only as it is read', async () => {
+	it('reads at most one value ahead of a web or Node stream’s consumer', async () => {
 		let pulls = 0;
 		const web = gated(
 			new ReadableStream({ pull: (controller) => controller.enqueue(++pulls) }, { highWaterMark: 0 })
@@ -757,6 +957,40 @@ describe('liveStream.ts', () => {
 		assert.strictEqual((await web.read()).value, 1);
 		await turn();
 		assert.strictEqual(pulls, 1);
+
+		let made = 0;
+		const node = gated(
+			Readable.from(
+				(async function* () {
+					while (true) yield ++made;
+				})()
+			)
+		);
+		const stalled = new PassThrough({ objectMode: true, highWaterMark: 1 });
+		node.view.pipe(stalled);
+		await waitFor(() => stalled.readableLength > 0);
+		for (let i = 0; i < 10; i++) await turn();
+		assert.ok(node.view.readableLength <= 1, `${node.view.readableLength} are held`);
+	});
+
+	it('cancels a web stream with its consumer’s reason, and unlocks it when it is over', async () => {
+		let reason;
+		const cancelled = new ReadableStream({ cancel: (given) => void (reason = given) });
+		await gated(cancelled).view.cancel('enough');
+		assert.strictEqual(reason, 'enough');
+		assert.strictEqual(cancelled.locked, false);
+
+		const ended = new ReadableStream({ start: (controller) => controller.close() });
+		assert.strictEqual((await gated(ended).view.getReader().read()).done, true);
+		assert.strictEqual(ended.locked, false);
+	});
+
+	it('tells whether the stream behind a gated iterator can be returned', () => {
+		const iterator = (own) => gated({ [Symbol.asyncIterator]: () => own }).view[Symbol.asyncIterator]();
+		const returnable = { next() {}, return() {} };
+		assert.strictEqual(sourceIterator(iterator(returnable)), returnable);
+		assert.strictEqual(sourceIterator(iterator({ next() {} })).return, undefined);
+		assert.strictEqual(sourceIterator(returnable), returnable);
 	});
 
 	describe('releaseStream()', () => {

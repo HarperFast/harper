@@ -814,8 +814,10 @@ class SubscriptionsSession {
 			if (!subscription) {
 				return; // if no subscription, nothing to return
 			}
-			if (!subscription[Symbol.asyncIterator])
+			if (!subscription[Symbol.asyncIterator]) {
+				this.releaseSubscription(subscription);
 				throw new Error(`Subscription is not (async) iterable for topic ${topic}`);
+			}
 			if (this.terminated) {
 				this.releaseSubscription(subscription);
 				return;

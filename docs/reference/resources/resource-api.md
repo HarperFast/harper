@@ -279,7 +279,9 @@ When the client unsubscribes, subscribes to the same topic again, or disconnects
 
 <VersionBadge type="changed" version="v5.5.0" />
 
-When the subscriber's user is dropped or loses access, or its token expires, Harper stops sending from the stream at once and then releases it in the same way. This holds for any stream, including a generator that is still waiting for its next value; a message Harper had already read from the stream may still be sent. The same applies to what `connect()` returns, and to a stream in the `body` or `data` of a response object.
+When the subscriber's user is dropped or loses access, or its token expires, Harper stops sending from the stream at once and then releases it in the same way. This holds for any stream, including a generator that is still waiting for its next value; a message Harper had already read from the stream may still be sent. The same applies to what `connect()` returns, and to a stream in the `body` or `data` of a response object. It does not apply to a resource that overrides the static `subscribe()` or `connect()`, which does its own authorization: such a stream stays open until its client disconnects.
+
+Harper destroys a Node.js stream without calling its `end()`, so clean up in its `destroy` or on its `close` event.
 
 #### `SubscriptionRequest` options
 
