@@ -270,6 +270,7 @@ import {
 	resolveNodeForSendAuth,
 	isGenuineNodeDeletion,
 	probeNodeRow,
+	qualifiesForMultiHopExclusion,
 	SEND_AUTH_UNCHANGED,
 	confirmationDemand,
 	DEMAND_MARKER,
@@ -2479,10 +2480,11 @@ export function markSourceBlobUnavailable(error: Error, escalation?: BlobGapEsca
 /**
  * Whether a never-received blob (`BLOB_NEVER_RECEIVED_FRAME`) is skipped, or held as the 503 it is.
  * Skipped only for a base-copy row whose origin another route is known to deliver to this node: the
- * origin is in the connection's exclusion set and still a cluster node (a removed one leaves that set
- * late), this connection does not itself carry it, and the direct route has no start cutoff, below which
- * it never delivers a row. A route that may be the only one carrying the origin holds, this node's own
- * rows included, and the escalation budget bounds it.
+ * origin is in the connection's exclusion set and its row still advertises the database to this node (a
+ * removed or narrowed origin leaves that set late), this connection does not itself carry it, and the
+ * direct route has no start cutoff, below which it never delivers a row. A route that may be the only
+ * one carrying the origin holds, this node's own rows included, and the escalation budget bounds it. So
+ * does a row this node owns in a copy it must certify: certifying waits for the bytes, skipped or not.
  */
 export function skipsNeverReceivedBlob(route: {
 	copyFrame: boolean;
@@ -2491,20 +2493,26 @@ export function skipsNeverReceivedBlob(route: {
 	peer: string | undefined;
 	subscribedHere: boolean;
 	directOrigins: readonly string[];
-	originIsNode: boolean;
+	originSendsHere: boolean;
 	originHasCutoff: boolean;
+	certificationNeedsRow: boolean;
 }): boolean {
-	if (!route.copyFrame || !route.origin || route.subscribedHere) return false;
-	if (!route.originIsNode || route.originHasCutoff) return false;
+	if (!route.copyFrame || !route.origin || route.subscribedHere || route.certificationNeedsRow) return false;
+	if (!route.originSendsHere || route.originHasCutoff) return false;
 	if (route.origin === route.thisNode || route.origin === route.peer) return false;
 	return route.directOrigins.includes(route.origin);
 }
 
+/** A node row's or route's start time in ms. Not finite when it does not parse, and then a subscription ignores it. */
+function startTimeInMs(startTime: any): number {
+	return typeof startTime === 'string' ? new Date(startTime).getTime() : startTime;
+}
+
 /** Whether the direct route to an origin starts at a cutoff: `add_node`'s `start_time` on its row, or a config route's `startTime`. */
 export function directRouteHasCutoff(origin: string, nodeRow: any, routes: any[] | undefined): boolean {
-	if ((nodeRow?.startTime ?? nodeRow?.start_time) != null) return true;
+	if (Number.isFinite(startTimeInMs(nodeRow?.startTime ?? nodeRow?.start_time))) return true;
 	for (const route of iterateRoutes({ routes: routes ?? [] })) {
-		if (route.name === origin && route.startTime != null) return true;
+		if (route.name === origin && Number.isFinite(startTimeInMs(route.startTime))) return true;
 	}
 	return false;
 }
@@ -15194,9 +15202,23 @@ export function replicateOverWS(
 		// copy mode or while blobs/gaps remain. This is the copy analog of the watermark advance above.
 		flushDurableCopyCursor();
 	}
+	// Whether certifying this copy waits for the row's blob, because this node owns the row.
+	function certificationNeedsRow(tableName: string | undefined, id: any): boolean {
+		if (!copyCertification) return false;
+		const table = getDatabases()[databaseName]?.[tableName!];
+		return Boolean(
+			table?.residency &&
+			(table.residency.byAttribute || residencyIsLocal(databaseName, table.getResidencySlot(id), table.residency.slots))
+		);
+	}
 	// Only a base-copy row can be skipped: for any other delivery nothing says another route owes the
 	// blob. A route lookup that fails holds: both callers run where a throw would strand the receive.
-	function neverReceivedBlobIsSkipped(copyFrame: boolean, originId: number | undefined): boolean {
+	function neverReceivedBlobIsSkipped(
+		copyFrame: boolean,
+		originId: number | undefined,
+		tableName: string | undefined,
+		id: any
+	): boolean {
 		if (!copyFrame || originId === undefined) return false;
 		try {
 			const origin = getNodeNameForId(auditStore, originId, true);
@@ -15208,12 +15230,13 @@ export function replicateOverWS(
 				peer: remoteNodeName,
 				subscribedHere: receivingDataFromNodeIds.includes(originId),
 				directOrigins: options.connection?.exclusionOrigins ?? [],
-				originIsNode: Boolean(originRow),
+				originSendsHere: qualifiesForMultiHopExclusion(originRow, getThisNodeName(), databaseName),
 				// the system database ignores the cutoff, as the subscription does
 				originHasCutoff:
 					origin !== undefined &&
 					databaseName !== 'system' &&
 					directRouteHasCutoff(origin, originRow, env.get(CONFIG_PARAMS.REPLICATION_ROUTES)),
+				certificationNeedsRow: certificationNeedsRow(tableName, id),
 			});
 		} catch (error) {
 			logger.debug?.('Could not resolve the route of a never-received blob', error);
@@ -15221,10 +15244,15 @@ export function replicateOverWS(
 		}
 	}
 	// A repair of this node's own row is fed by an echo, never by the route that carries its origin.
-	function repairCountsAsInFlight(copyFrame: boolean, originId: number | undefined): boolean {
+	function repairCountsAsInFlight(
+		copyFrame: boolean,
+		originId: number | undefined,
+		tableName: string | undefined,
+		id: any
+	): boolean {
 		return (
 			originId !== undefined &&
-			!neverReceivedBlobIsSkipped(copyFrame, originId) &&
+			!neverReceivedBlobIsSkipped(copyFrame, originId, tableName, id) &&
 			getNodeNameForId(auditStore, originId, true) !== getThisNodeName()
 		);
 	}
@@ -15324,7 +15352,7 @@ export function replicateOverWS(
 					// would answer the other 503 on every cycle. A sweep asks each peer once, so it always counts.
 					// Registered before the repair takes the writer lock: see placeholderIsAbandoned.
 					try {
-						if (sweepDelivery || repairCountsAsInFlight(copyFrameIndex !== undefined, originId)) {
+						if (sweepDelivery || repairCountsAsInFlight(copyFrameIndex !== undefined, originId, tableName, id)) {
 							const key = localBlobReceiveKey(databaseName, getFileId(repairTarget));
 							const rootStore = auditStore?.rootStore;
 							registerBlobReceiveInFlight(key, rootStore);
@@ -15471,7 +15499,7 @@ export function replicateOverWS(
 					try {
 						if (
 							isSourceBlobNeverReceivedTagged(err) &&
-							neverReceivedBlobIsSkipped(copyFrameIndex !== undefined, originId) &&
+							neverReceivedBlobIsSkipped(copyFrameIndex !== undefined, originId, tableName, id) &&
 							copyRow?.oneBlob === true &&
 							isIdlePendingPlaceholder(localBlob) === true
 						)
@@ -15602,13 +15630,7 @@ export function replicateOverWS(
 					if (sweepDelivery) return;
 					if (saveFailed && !copyBlobGapped && copyCertification) {
 						try {
-							const table = getDatabases()[databaseName]?.[tableName];
-							if (
-								table?.residency &&
-								(table.residency.byAttribute ||
-									residencyIsLocal(databaseName, table.getResidencySlot(id), table.residency.slots))
-							)
-								failedOwnedBlobSaves++;
+							if (certificationNeedsRow(tableName, id)) failedOwnedBlobSaves++;
 						} catch (error) {
 							failedOwnedBlobSaves++;
 							logger.warn?.(`Could not classify failed blob for ${databaseName}.${tableName} record ${id}`, error);
@@ -15896,7 +15918,7 @@ export function replicateOverWS(
 				// setNode persists the operator's start point as `start_time` (snake); routes/the Node type use
 				// `startTime` (camel). Read both, else an add_node start point is dropped and the join full-copies.
 				const nodeStartTime = node.startTime ?? (node as any).start_time;
-				const parsedStartTime = typeof nodeStartTime === 'string' ? new Date(nodeStartTime).getTime() : nodeStartTime;
+				const parsedStartTime = startTimeInMs(nodeStartTime);
 				// setNode validates start_time at the boundary, so a non-finite value here is a legacy/corrupt
 				// stored row: warn and ignore it rather than letting NaN poison the resume bound.
 				if (nodeStartTime != null && !Number.isFinite(parsedStartTime))

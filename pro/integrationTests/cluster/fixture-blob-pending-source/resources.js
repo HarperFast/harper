@@ -44,6 +44,8 @@ if (Number.isFinite(modulus) && modulus > 0) {
 	let healed = false;
 	const shouldStamp = (p) => {
 		if (typeof p !== 'string' || !p.includes('/blobs/')) return false;
+		// a longer id is split over the directories, and setInFlight needs the whole id
+		if (path.basename(path.dirname(p)) !== '0') return false;
 		const id = Number.parseInt(path.basename(p), 16);
 		return Number.isFinite(id) && id % modulus === 0;
 	};
@@ -66,8 +68,7 @@ if (Number.isFinite(modulus) && modulus > 0) {
 			fs.closeSync(fd);
 		}
 	};
-	// The lock registerBlobReceiveInFlight takes for replication's localBlobReceiveKey. The fixture only
-	// stamps ids short enough that the file name is the whole file id.
+	// The lock registerBlobReceiveInFlight takes for replication's localBlobReceiveKey.
 	const setInFlight = (p, held) => {
 		const database = path.basename(path.resolve(p, '../../..'));
 		// the root store, where the sender looks: an LMDB table store prefixes its lock keys
@@ -87,7 +88,12 @@ if (Number.isFinite(modulus) && modulus > 0) {
 				return;
 			}
 			if (inFlight) setInFlight(p, true);
-			rewriteHeaderType(p, PENDING_HEADER_TYPE);
+			try {
+				rewriteHeaderType(p, PENDING_HEADER_TYPE);
+			} catch (err) {
+				if (inFlight) setInFlight(p, false);
+				throw err;
+			}
 			stamped.set(p, header.subarray(0, 2));
 			console.log('[blob-pending-source] stamped ' + p + ' as PENDING #' + stamped.size);
 		} catch (err) {
@@ -110,8 +116,11 @@ if (Number.isFinite(modulus) && modulus > 0) {
 			let restored = 0;
 			for (const [p, original] of stamped) {
 				try {
-					rewriteHeaderType(p, original);
-					if (inFlight) setInFlight(p, false);
+					try {
+						rewriteHeaderType(p, original);
+					} finally {
+						if (inFlight) setInFlight(p, false);
+					}
 					restored++;
 				} catch (err) {
 					console.log('[blob-pending-source] heal skipped for ' + p + ': ' + err.message);

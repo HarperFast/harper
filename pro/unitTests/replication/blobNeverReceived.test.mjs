@@ -47,14 +47,20 @@ describe('the never-received blob frame (#5527)', () => {
 				peer: 'relay',
 				subscribedHere: false,
 				directOrigins: ['origin'],
-				originIsNode: true,
+				originSendsHere: true,
 				originHasCutoff: false,
+				certificationNeedsRow: false,
 				...overrides,
 			});
 		assert.equal(route({}), true, 'the origin reaches this node directly');
 		assert.equal(route({ directOrigins: [] }), false, 'this may be the only route carrying the origin');
 		assert.equal(route({ originHasCutoff: true }), false, 'the direct route may start after the row was written');
-		assert.equal(route({ originIsNode: false }), false, 'a removed origin has no direct route any more');
+		assert.equal(
+			route({ originSendsHere: false }),
+			false,
+			'the origin was removed, or stopped sending the database here'
+		);
+		assert.equal(route({ certificationNeedsRow: true }), false, 'certifying the copy waits for the bytes either way');
 		assert.equal(route({ copyFrame: false }), false, 'a live delivery or a point fetch holds, as before');
 		assert.equal(route({ origin: undefined }), false, 'an unnamed origin holds');
 		// a failover relay: the exclusion set still lists the origin, but this connection is what carries it
@@ -71,6 +77,9 @@ describe('the never-received blob frame (#5527)', () => {
 		assert.equal(directRouteHasCutoff('origin', { startTime: 5 }, undefined), true);
 		assert.equal(directRouteHasCutoff('origin', { name: 'origin' }, routes), true);
 		assert.equal(directRouteHasCutoff('other', { name: 'other' }, routes), false);
+		// the subscription ignores a start time that does not parse, so the direct route has no cutoff
+		assert.equal(directRouteHasCutoff('origin', { start_time: 'yesterday' }, undefined), false);
+		assert.equal(directRouteHasCutoff('origin', {}, [{ hostname: 'origin', startTime: 'yesterday' }]), false);
 	});
 
 	it('is skipped only on a row in-place repair can pair: exactly one blob', async () => {
