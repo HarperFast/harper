@@ -10,6 +10,7 @@ import {
 	toRocksCompression,
 } from '../resources/databases.ts';
 import { asBinary } from '../resources/asBinary.ts';
+import { isReadOnlyMode } from '../resources/readOnlyMode.ts';
 import { isAbsolute, join, relative, sep } from 'node:path';
 import _typestrip_fs_extra from 'fs-extra';
 const { move, remove } = _typestrip_fs_extra;
@@ -45,7 +46,14 @@ import {
 	VERSION_REUSED,
 } from '../resources/RecordEncoder.ts';
 
+function skipsJobInReadOnlyMode(setting: string): boolean {
+	if (!isReadOnlyMode()) return false;
+	hdbLogger.notify(`Read-only mode: skipping storage.${setting}; it stays set for the next writable start`);
+	return true;
+}
+
 export async function compactOnStart() {
+	if (skipsJobInReadOnlyMode('compactOnStart')) return;
 	hdbLogger.notify('Running compact on start');
 	console.log('Running compact on start');
 
@@ -676,6 +684,7 @@ function openRocksDb(path: string, options: RocksDatabaseOptions & { dupSort?: b
 }
 
 export async function migrateOnStart() {
+	if (skipsJobInReadOnlyMode('migrateOnStart')) return;
 	hdbLogger.notify('Running migrate on start (LMDB to RocksDB)');
 	console.log('Running migrate on start (LMDB to RocksDB)');
 

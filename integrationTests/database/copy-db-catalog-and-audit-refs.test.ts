@@ -1,8 +1,10 @@
 import { suite, test, before, after } from 'node:test';
 import { deepStrictEqual, ok, strictEqual } from 'node:assert';
+import { createHash } from 'node:crypto';
 import { once } from 'node:events';
-import { stat } from 'node:fs/promises';
+import { readdir, readFile, stat } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
+import { parse } from 'yaml';
 import {
 	setupHarperWithFixture,
 	sendOperation,
@@ -20,6 +22,22 @@ const NEXT_TABLE_ID = 50;
 const BOOT_TIMEOUT_MS = 300_000;
 const READY_TIMEOUT_MS = 60_000;
 const LMDB_ENV = { HARPER_STORAGE_ENGINE: 'lmdb', HARPER_EXIT_ON_RESTART: 'true' };
+const REFUSE_CONFIG_STATE = resolve(import.meta.dirname, 'refuse-config-state-writes-preload.cjs');
+let keepAliveTimeout = 30_000;
+const READ_ONLY_STARTS = [
+	{ name: 'HARPER_READONLY=1', options: () => ({ env: { HARPER_READONLY: '1' } }) },
+	{
+		// a full volume refuses to save the env config, then an unrelated changed option rewrites and reloads the file
+		name: 'an unsaved storage.readOnly and a changed option',
+		options: () => ({
+			config: { storage: { readOnly: true } },
+			env: {
+				NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ''} --require=${JSON.stringify(REFUSE_CONFIG_STATE)}`.trim(),
+				HTTP_KEEPALIVETIMEOUT: String(++keepAliveTimeout),
+			},
+		}),
+	},
+];
 
 interface Verification {
 	engine: string;
@@ -85,18 +103,91 @@ suite(
 			strictEqual(result.nextTableId, NEXT_TABLE_ID, `next-table-id ${label}`);
 		}
 
-		async function restartLmdb() {
+		async function exitLmdb() {
 			const databasePath = join(ctx.harper.dataRootDir, 'database', 'data.mdb');
 			const { ino } = await stat(databasePath);
 			const exited = once(ctx.harper.process, 'exit', { signal: AbortSignal.timeout(READY_TIMEOUT_MS) });
 			const [, exit] = await Promise.all([sendOperation(ctx.harper, { operation: 'restart' }), exited]);
 			deepStrictEqual(exit, [0, null], 'the previous process should exit cleanly');
 			strictEqual((await stat(databasePath)).ino, ino, 'the outgoing process must leave the database file in place');
-			await startHarper(ctx, {
-				config: { threads: { count: 1 } },
-				env: LMDB_ENV,
+		}
+
+		const startLmdb = ({ config = {}, env = {} } = {}) =>
+			startHarper(ctx, {
+				config: { threads: { count: 1 }, ...config },
+				env: { ...LMDB_ENV, ...env },
 				startupTimeoutMs: BOOT_TIMEOUT_MS,
 			});
+
+		async function restartLmdb() {
+			await exitLmdb();
+			await startLmdb();
+		}
+
+		async function storageFiles() {
+			const files: Record<string, string> = {};
+			for (const directory of ['database', 'backup']) {
+				const root = join(ctx.harper.dataRootDir, directory);
+				for (const entry of await readdir(root, { recursive: true, withFileTypes: true }).catch(() => [])) {
+					// LMDB rewrites its reader table on every open, and backup/ also holds config state
+					if (
+						!entry.isFile() ||
+						entry.name.endsWith('-lock') ||
+						(directory === 'backup' && !entry.name.endsWith('.mdb'))
+					)
+						continue;
+					const path = join(entry.parentPath, entry.name);
+					files[path] = createHash('sha256')
+						.update(await readFile(path))
+						.digest('hex');
+				}
+			}
+			return files;
+		}
+
+		/** Leaves Harper stopped. */
+		async function assertReadOnlyStartSkips(setting: 'compactOnStart' | 'migrateOnStart') {
+			await sendOperation(ctx.harper, { operation: 'set_configuration', [`storage_${setting}`]: true });
+			await exitLmdb();
+			const before = await storageFiles();
+			ok(
+				before[join(ctx.harper.dataRootDir, 'database', 'data.mdb')],
+				'precondition: the data database is one LMDB file'
+			);
+
+			for (const { name, options } of READ_ONLY_STARTS) {
+				const label = `on a read-only start with ${setting} (${name})`;
+				// a start logs to the saved directory, the previous start's, until it applies its own
+				const logDirs = new Set([ctx.harper.logDir, join(ctx.harper.dataRootDir, 'log')]);
+				const count = async (text: string) => {
+					let total = 0;
+					for (const directory of logDirs)
+						if (directory)
+							total += (await readFile(join(directory, 'hdb.log'), 'utf8').catch(() => '')).split(text).length - 1;
+					return total;
+				};
+				const skipLine = `Read-only mode: skipping storage.${setting}`;
+				const skipsBefore = await count(skipLine);
+				const refusalsBefore = await count('Storage exhausted');
+
+				await startLmdb(options());
+				const result = await verify(label);
+				ok(!/Rocks/.test(result.engine), `expected an LMDB store ${label}, got ${result.engine}`);
+				assertComplete(result, label);
+				logDirs.add(ctx.harper.logDir);
+				await killHarper(ctx);
+
+				deepStrictEqual(await storageFiles(), before, `database files must not change ${label}`);
+				const config = parse(await readFile(join(ctx.harper.dataRootDir, 'harper-config.yaml'), 'utf8'));
+				strictEqual(config.storage[setting], true, `${setting} must stay requested ${label}`);
+				strictEqual((await count(skipLine)) - skipsBefore, 1, `one line for the skipped job ${label}`);
+				// Bun ignores NODE_OPTIONS, so nothing is refused there
+				if (options().env.NODE_OPTIONS && process.env.HARPER_RUNTIME !== 'bun')
+					ok(
+						(await count('Storage exhausted')) > refusalsBefore,
+						`precondition: the env config was not saved ${label}`
+					);
+			}
 		}
 
 		before(
@@ -128,11 +219,11 @@ suite(
 		});
 
 		test(
-			'compactOnStart keeps them and Operations API writes survive another restart',
-			{ timeout: 2 * (BOOT_TIMEOUT_MS + READY_TIMEOUT_MS) },
+			'compactOnStart skips a read-only start, keeps them on the next, and Operations API writes survive another restart',
+			{ timeout: 4 * (BOOT_TIMEOUT_MS + READY_TIMEOUT_MS) },
 			async () => {
-				await sendOperation(ctx.harper, { operation: 'set_configuration', storage_compactOnStart: true });
-				await restartLmdb();
+				await assertReadOnlyStartSkips('compactOnStart');
+				await startLmdb();
 				ok(
 					/Moving copy compacted data to/.test(ctx.harper.startupOutput?.stdout ?? ''),
 					'compactOnStart did not compact the data database on the next boot'
@@ -167,20 +258,24 @@ suite(
 			}
 		);
 
-		test('migrateOnStart keeps them', { timeout: BOOT_TIMEOUT_MS + 60_000 }, async () => {
-			await killHarper(ctx);
-			await startHarper(ctx, {
-				config: { storage: { migrateOnStart: true }, threads: { count: 1 } },
-				env: {},
-				startupTimeoutMs: BOOT_TIMEOUT_MS,
-			});
-			ok(
-				/migrated database data to RocksDB/.test(ctx.harper.startupOutput?.stdout ?? ''),
-				'migrateOnStart did not migrate the data database'
-			);
-			const result = await verify('after migration');
-			ok(/Rocks/.test(result.engine), `expected a RocksDB store, got ${result.engine}`);
-			assertComplete(result, 'after migration');
-		});
+		test(
+			'migrateOnStart skips a read-only start and keeps them on the next',
+			{ timeout: 3 * (BOOT_TIMEOUT_MS + READY_TIMEOUT_MS) },
+			async () => {
+				await assertReadOnlyStartSkips('migrateOnStart');
+				await startHarper(ctx, {
+					config: { threads: { count: 1 } },
+					env: {},
+					startupTimeoutMs: BOOT_TIMEOUT_MS,
+				});
+				ok(
+					/migrated database data to RocksDB/.test(ctx.harper.startupOutput?.stdout ?? ''),
+					'migrateOnStart did not migrate the data database'
+				);
+				const result = await verify('after migration');
+				ok(/Rocks/.test(result.engine), `expected a RocksDB store, got ${result.engine}`);
+				assertComplete(result, 'after migration');
+			}
+		);
 	}
 );

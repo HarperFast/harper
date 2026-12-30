@@ -8,13 +8,14 @@
  * dataLayer/DESIGN.md.
  */
 import { existsSync, readdirSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { getEnvironmentData, isMainThread, setEnvironmentData } from 'node:worker_threads';
 import { loadRuntimeModule } from '../utility/packageUtils.js';
 import { ClientError, ServerError } from '../utility/errors/hdbError.ts';
 import * as hdbTerms from '../utility/hdbTerms.ts';
 import logger from '../utility/logging/harper_logger.ts';
 import { databaseRoots, resetDatabases } from '../resources/databases.ts';
+import { isReadOnlyMode } from '../resources/readOnlyMode.ts';
 import { acquireMembershipFence, assertNoReplicationPeers } from '../server/replicationMembership.ts';
 import { JobCompletion } from '../server/jobs/deferredJobCompletion.ts';
 import { pinBackup, readBackupPin, unpinBackup, type BackupPin } from './backupRepository.ts';
@@ -568,7 +569,7 @@ async function applyAndPublish(
 				? 'rerun restore_backup to recover'
 				: restoreMarkerPresent(databaseDir)
 					? 'restore_backup resume=true to recover'
-					: 'nothing was replaced; restore_backup resume=true tries again, and the next Harper startup withdraws it';
+					: 'nothing was replaced; restore_backup resume=true tries again, and the next writable Harper startup withdraws it';
 			throw withRecoveryGuidance(
 				error,
 				`Restore of database '${targetDatabase}' from ${describeRestoreSource(receipt)} failed (${recover}): ${error.message}`
@@ -772,6 +773,11 @@ export function scanRestoreReceipts(roots: string[] = databaseRoots()): ScannedR
 	return scanned;
 }
 
+/** A copied root's receipt still names the original database path. */
+function scannedDatabasePath(file: string, receipt: RestoreReceipt): string {
+	return join(dirname(dirname(file)), basename(receipt.database_path));
+}
+
 /** An online or offline attempt that did not commit leaves its job to the process that ran it, or to the sweep. */
 function receiptSettlesJob(receipt: RestoreReceipt): boolean {
 	return Boolean(receipt.job_id) && (receipt.route === 'on_restart' || receipt.state === 'committed');
@@ -803,7 +809,7 @@ export function interruptedArchiveRestoreJobs(scanned: ScannedReceipt[] = scanRe
 		// with no marker the claim lasts only until startup drops it (`dropAbandonedClaim`)
 		const message = restoreMarkerPresent(database_path)
 			? `Its restore of database '${database}' from an archive is unfinished: ${actions}.`
-			: `Its restore of database '${database}' from an archive stopped before replacing anything: ${actions}, as the next Harper startup also does.`;
+			: `Its restore of database '${database}' from an archive stopped before replacing anything: ${actions}, as the next writable Harper startup also does.`;
 		for (const jobId of [job_id, interrupted_job_id]) if (jobId) guidance.set(jobId, message);
 	}
 	return guidance;
@@ -815,6 +821,22 @@ export function interruptedArchiveRestoreJobs(scanned: ScannedReceipt[] = scanRe
  * leave startup refusing a `system` it cannot load.
  */
 export async function finishCommittedRestoresBeforeStartup(roots?: string[]): Promise<void> {
+	if (isReadOnlyMode()) {
+		for (const { file, read } of scanRestoreReceipts(roots)) {
+			if (read.kind !== 'valid') continue;
+			const receipt = { ...read.receipt, database_path: scannedDatabasePath(file, read.receipt) };
+			const { database, database_path, route, state } = receipt;
+			if (
+				(database === 'system' && state === 'committed' && restoreMarkerPresent(database_path)) ||
+				claimAbandonedBeforeDestruction(receipt)
+			) {
+				logger.error(
+					`Read-only mode: skipping pre-startup restore settlement for '${database}' (${route}, ${state}); a writable boot is required before '${database}' can load`
+				);
+			}
+		}
+		return;
+	}
 	for (const { read } of scanRestoreReceipts(roots)) {
 		if (read.kind !== 'valid') continue;
 		try {
@@ -912,7 +934,37 @@ export function recoverRestoresAtStartup(): Promise<Set<string>> {
 	return (startupRecovery ??= recoverRestoresOnce());
 }
 
+function describePendingRestores(scanned: ScannedReceipt[]): string[] {
+	const pending: string[] = [];
+	for (const { file, read } of scanned) {
+		if (read.kind === 'absent') continue;
+		if (read.kind === 'unreadable')
+			pending.push(`${file} (unreadable, so it needs cancel=true, then a restore if still blocked: ${read.reason})`);
+		else if (read.receipt.state === 'terminal') {
+			const databasePath = scannedDatabasePath(file, read.receipt);
+			pending.push(
+				`'${read.receipt.database}' (${read.receipt.route}, terminal, so it needs another restore${restoreMarkerPresent(databasePath) ? '' : ' or cancel=true'})`
+			);
+		} else pending.push(`'${read.receipt.database}' (${read.receipt.route}, ${read.receipt.state})`);
+	}
+	return pending;
+}
+
 async function recoverRestoresOnce(): Promise<Set<string>> {
+	if (isReadOnlyMode()) {
+		const scanned = scanRestoreReceipts();
+		const pending = describePendingRestores(scanned);
+		if (pending.length > 0) {
+			logger.warn(
+				`Read-only mode: skipping startup restore recovery for ${pending.join(', ')}; restore recovery is deferred to the next writable boot`
+			);
+		}
+		setEnvironmentData(
+			HELD_AT_BOOT_KEY,
+			scanned.filter(({ read }) => receiptBlocksDiscovery(read)).map(({ file }) => resolve(file))
+		);
+		return jobsOwnedByRestoreReceipts(scanned);
+	}
 	const owned = new Set<string>();
 	let published = false;
 	for (const { file, read } of scanRestoreReceipts()) {

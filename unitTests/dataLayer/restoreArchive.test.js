@@ -2147,7 +2147,7 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 			const job = await jobTable().get(jobId);
 			assert.ok(
 				job.message.endsWith(
-					`its worker thread exited before it finished. Its restore of database '${fixture.name}' from an archive stopped before replacing anything: finish it with restore_backup database=${fixture.name} resume=true, or withdraw it with cancel=true, as the next Harper startup also does.`
+					`its worker thread exited before it finished. Its restore of database '${fixture.name}' from an archive stopped before replacing anything: finish it with restore_backup database=${fixture.name} resume=true, or withdraw it with cancel=true, as the next writable Harper startup also does.`
 				),
 				job.message
 			);
@@ -2189,7 +2189,9 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 				await assert.rejects(requestRestore(fixture.name, { resume: true }), (error) => {
 					assert.strictEqual(error.statusCode, 500);
 					assert.ok(
-						error.message.endsWith(`resume=true tries again, and the next Harper startup withdraws it): ${refusal}`),
+						error.message.endsWith(
+							`resume=true tries again, and the next writable Harper startup withdraws it): ${refusal}`
+						),
 						error.message
 					);
 					let flush = error;

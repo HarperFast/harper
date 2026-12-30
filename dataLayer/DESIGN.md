@@ -178,9 +178,10 @@ restored generation is usable.
   relies on harper-pro's `add_node_back` also running through `chooseOperation`.
 - **Startup.** `finishCommittedRestoresBeforeStartup` (`bin/run.ts`) finishes committed receipts with
   no job row before `system` loads, and drops `applying` receipts with no marker (never a restart
-  receipt, which is its request). `recoverRestoresAtStartup` runs once, first on the main thread in
+  receipt, which is its request). `recoverRestoresAtStartup` runs once on the main thread, first in
   `loadRootComponents` (before secret custody, application install or any component, never from a
-  worker-replacing reload), settling the rest and running restart restores. Without directory fsync
+  worker-replacing reload), settling the rest and running restart restores. In read-only mode
+  (`isReadOnlyMode`) both only log what the next writable boot must settle. Without directory fsync
   (Windows) the evidence says `durability: 'no-directory-fsync'`.
 
 ### Restart restores (`dataLayer/restoreIntent.ts`)
@@ -194,11 +195,12 @@ restore and the next startup applies it, before anything can open the target.
   row is written. A supersede (another `backup_id` with `on_restart`) inherits the displaced receipt's
   pins as `superseded_pin_ids`, retired only when the successor commits, and its rollback copy, both
   only from its own repository (`rollbackCopyToInherit`): pins in another lapse with the receipt.
-- **Job ownership.** The receipt, not the row, decides the outcome. The boot sweep skips the job ids
-  `recoverRestoresAtStartup` returns, as its last scan finds them owned, and every `deferred_to` row, while a receipt still owns them, and `settleAbandonedJob` skips a `deferred_to` row only while
-  `restoreReceiptOwnsJob` finds a receipt that settles it (`receiptSettlesJob`, committed ones
-  included), so a crash between receipt and row cannot strand a job. A `cancel` with Harper stopped (`cancelRestartRestoreOffline`) can reach neither
-  the row nor a restart; it changes the files only, and the next boot's sweep settles the row as withdrawn, which it says only of a deferred row no receipt names, every receipt being readable.
+- **Job ownership.** The receipt, not the row, decides the outcome. While a receipt still owns them, the
+  boot sweep skips the job ids `recoverRestoresAtStartup` returns and every `deferred_to` row, and
+  `settleAbandonedJob` skips a `deferred_to` row only while `restoreReceiptOwnsJob` finds a receipt that
+  settles it (`receiptSettlesJob`, committed ones included), so a crash between receipt and row cannot
+  strand a job. A `cancel` with Harper stopped (`cancelRestartRestoreOffline`) changes only the files; the
+  next writable boot's sweep settles the row as withdrawn, if every receipt is readable and none names it.
   An interrupted archive restore's receipt settles no job, but the row's message comes from it
   (`interruptedArchiveRestoreJobs`): it refuses the operation run again, and only `resume` or `cancel` moves it.
 - **A throwing receipt write or removal may have landed.** `writeFileDurably` renames and
