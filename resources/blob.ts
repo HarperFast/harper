@@ -694,7 +694,6 @@ class FileBackedBlob extends (Blob as unknown as { new (): Blob }) implements Bl
 		// reading once the consumer has cancelled (e.g. an aborted ranged response) (#1457).
 		let cancelled = false;
 		const store = storageInfo.store;
-		let writeLockKey: string;
 		let isBeingWritten: boolean;
 		const canCheckWriter = () => store.status !== 'closed' && store.status !== 'closing';
 		// Close the descriptor at most once. Without nulling `fd`, a later close()/cancel() (e.g. a
@@ -1049,13 +1048,15 @@ class FileBackedBlob extends (Blob as unknown as { new (): Blob }) implements Bl
 							return enqueueContent(buffer.subarray(HEADER_SIZE, bytesRead));
 						} else if (bytesRead === 0 || position < HEADER_SIZE + MAX_PENDING_MESSAGE_BYTES) {
 							const header = Buffer.allocUnsafe(HEADER_SIZE);
+							// a reader waiting at EOF must not keep the 256KB read buffer reachable
+							const content = bytesRead > 0 ? buffer.subarray(0, bytesRead) : undefined;
 							return read(fd, header, 0, HEADER_SIZE, 0, (error, headerBytes) => {
 								if (settled || cancelled) return resolve();
 								if (error) return onError(error);
 								if (headerBytes < HEADER_SIZE) return retryShortHeader();
 								const decodedSize = decodeBlobReadSize(header, filePath);
 								if (decodedSize instanceof BlobReadError) return onError(decodedSize);
-								if (bytesRead > 0) return enqueueContent(buffer.subarray(0, bytesRead));
+								if (content) return enqueueContent(content);
 								size = decodedSize;
 								if (size > totalContentRead) {
 									if (checkIfIsBeingWritten()) {
@@ -1257,10 +1258,11 @@ class FileBackedBlob extends (Blob as unknown as { new (): Blob }) implements Bl
 		function checkIfIsBeingWritten() {
 			if (!canCheckWriter()) return;
 			if (isBeingWritten === undefined) {
-				isBeingWritten = !store.tryLock((writeLockKey ??= storageInfo.fileId + ':blob'), () => {
+				const lockKey = storageInfo.fileId + ':blob';
+				isBeingWritten = !store.tryLock(lockKey, () => {
 					isBeingWritten = false;
 				});
-				if (!isBeingWritten) store.unlock(writeLockKey);
+				if (!isBeingWritten) store.unlock(lockKey);
 			}
 			return isBeingWritten;
 		}
@@ -2616,7 +2618,6 @@ function writeBlobWithStream(
 							),
 					});
 					try {
-						// The reader checks for diagnostic bytes only at offsets within this bound.
 						const messageBuffer = Buffer.from(String(error)).subarray(0, MAX_PENDING_MESSAGE_BYTES);
 						const header = new Uint8Array(HEADER_SIZE);
 						new DataView(header.buffer).setBigInt64(0, BigInt(messageBuffer.length) | (BigInt(PENDING_TYPE) << 48n));

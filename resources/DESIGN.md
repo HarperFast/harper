@@ -140,7 +140,7 @@ Closing the owning handle releases the fill's lock (`releaseRecordLock` ignores 
 
 **Completeness comes from the writer lock, never the length**, and the header byte is per-file truth. Inflate verifiers settle on `error`/`close`; repair never inflates on the event loop (`blobCompression.test.js`).
 
-**An abort marker overwrites the inode a reader has open**, even after the write-lock timeout, so `FileBackedBlob.stream` rechecks the header at EOF and after body reads starting within `MAX_PENDING_MESSAGE_BYTES`. A header lost mid-read stays retryable on that blob instance (`blob.test.js`).
+**An abort marker overwrites the inode a reader has open**, even after the write-lock timeout, so `FileBackedBlob.stream` rechecks the header at EOF and after body reads starting within `MAX_PENDING_MESSAGE_BYTES`. Once a read loses its header, later `stream()` reads of that blob instance stay retryable (`blob.test.js`).
 
 ## Over-time transactions are aborted, not force-committed
 
