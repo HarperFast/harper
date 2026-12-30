@@ -857,6 +857,10 @@ export type TransactionWrite = {
 	// Audit pruning owns blobs referenced by an appended audit entry once its handle commits or
 	// has a durable log; a staged entry in an unsubmitted handle owns none.
 	blobsAuditReferenced?: boolean;
+	sourceWritten?: Promise<unknown>;
+	sourceWaitingOn?: TransactionWrite;
+	sourceWriteLockFrame?: any;
+	aborted?: boolean;
 	// The record lock covering this write's key, whichever instance staged it; DatabaseTransaction.save()
 	// applies the lock's stamps, floor and liveness checks through it.
 	lockHandle?: RecordLockHandle;
@@ -1069,7 +1073,7 @@ export function commitHooksRunning(): boolean {
 	return activeCommitHooks > 0;
 }
 
-function runCommitHook(link: DatabaseTransaction, write: TransactionWrite): void | Promise<void> {
+export function runCommitHook(link: DatabaseTransaction, write: TransactionWrite): void | Promise<void> {
 	const invocation: CommitHookInvocation = {
 		root: link.root ?? link,
 		link,
@@ -1092,7 +1096,7 @@ function runCommitHook(link: DatabaseTransaction, write: TransactionWrite): void
 	} finally {
 		syncCommitHooks.pop();
 	}
-	if ((result as Promise<void>)?.then) (result as Promise<void>).then(settled, settled);
+	if (typeof (result as Promise<void>)?.then === 'function') (result as Promise<void>).then(settled, settled);
 	else settled();
 	return result;
 }
@@ -2390,7 +2394,10 @@ export class DatabaseTransaction implements Transaction {
 				if (!write || this.isWriteOwnedByActiveCommit(write, committedTransaction, hasSiblingInFlight, fromAbort))
 					continue;
 				write.releaseResidencyMapFence?.();
-				if (fromAbort && !write.saved) write.dropped = true;
+				if (fromAbort) {
+					write.aborted = true;
+					if (!write.saved) write.dropped = true;
+				}
 				this.detachWrite(write);
 			}
 			this.writes = this.writes.filter((write) => write);
@@ -2409,7 +2416,10 @@ export class DatabaseTransaction implements Transaction {
 			if (!write) continue;
 			write.releaseResidencyMapFence?.();
 			// a hold instance still pointing at it restages its changes at its next save()
-			if (fromAbort && !write.saved) write.dropped = true;
+			if (fromAbort) {
+				write.aborted = true;
+				if (!write.saved) write.dropped = true;
+			}
 			if (write.stagedIn === this) write.stagedIn = undefined;
 			this.ownedWrites?.delete(write);
 		}

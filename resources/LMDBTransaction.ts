@@ -14,6 +14,7 @@ import {
 	writeConfirmationDefaultConfigured,
 	explicitConfirmation,
 	registeredReplicationConfirmation,
+	runCommitHook,
 	settleCommitCompletions,
 	type CommitOptions,
 	type TransactionWrite,
@@ -252,7 +253,10 @@ export class LMDBTransaction extends DatabaseTransaction {
 								if (!write) continue;
 								const before = write[phase === 0 ? 'before' : 'beforeIntermediate'];
 								if (before) {
-									const nextCompletion = before();
+									const nextCompletion = phase === 0 ? runCommitHook(this, write) : before();
+									// a later hook can throw synchronously before the await below observes this one
+									if (typeof (nextCompletion as Promise<void> | undefined)?.then === 'function')
+										(nextCompletion as Promise<void>).then(undefined, () => {});
 									if (completion) {
 										if (completion.push) completion.push(nextCompletion);
 										else completion = [completion, nextCompletion];
@@ -561,7 +565,7 @@ export class LMDBTransaction extends DatabaseTransaction {
 			try {
 				this.open = TRANSACTION_STATE.CLOSED;
 				this.endScopeOwnership();
-				this.clearWrites();
+				this.clearWrites(undefined, true);
 				this.releaseContext(!this.timedOut && !this.disconnected);
 				if (!this.root) this.releaseRequestAbortListener();
 			} finally {

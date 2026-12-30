@@ -15,7 +15,7 @@
 
 const http = require('node:http');
 
-const { CacheWT, CacheRO } = tables;
+const { CacheWT, CacheRO, CacheResidencyPutOnly } = tables;
 
 function originPort() {
 	return Number(process.env.QA147_ORIGIN_PORT || 0);
@@ -111,3 +111,53 @@ CacheRO.sourcedFrom(
 		}
 	}
 );
+
+function recordOriginRequest(method, id, body) {
+	return new Promise((resolve, reject) => {
+		const data = body == null ? null : Buffer.from(JSON.stringify(body), 'utf8');
+		const req = http.request(
+			{
+				host: '127.0.0.1',
+				port: originPort(),
+				method,
+				path: `/record/${encodeURIComponent(id)}`,
+				agent: false,
+				headers: data ? { 'content-type': 'application/json', 'content-length': data.length } : {},
+			},
+			(res) => {
+				const chunks = [];
+				res.on('data', (c) => chunks.push(c));
+				res.on('end', () => {
+					const text = Buffer.concat(chunks).toString('utf8');
+					if (res.statusCode >= 200 && res.statusCode < 300) {
+						try {
+							resolve({ statusCode: res.statusCode, parsed: text ? JSON.parse(text) : undefined });
+						} catch (error) {
+							reject(error);
+						}
+					} else if (res.statusCode === 404) {
+						resolve({ statusCode: 404, parsed: undefined });
+					} else {
+						const err = new Error(`origin ${method} returned ${res.statusCode}`);
+						err.statusCode = res.statusCode;
+						reject(err);
+					}
+				});
+			}
+		);
+		req.on('error', (err) => reject(err));
+		if (data) req.write(data);
+		req.end();
+	});
+}
+
+CacheResidencyPutOnly.setResidencyById(() => undefined);
+CacheResidencyPutOnly.sourcedFrom({
+	async get(id) {
+		const { statusCode, parsed } = await recordOriginRequest('GET', id);
+		return statusCode === 404 ? undefined : parsed;
+	},
+	async put(id, record) {
+		await recordOriginRequest('PUT', id, record);
+	},
+});

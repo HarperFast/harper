@@ -589,22 +589,16 @@ export function makeKeyLockHandle(
 }
 
 /**
- * Acquire the native key lock for a record, looping until acquired or deadline passes. Re-entrant
- * within a transaction: if the transaction already holds this key (non-expired handle in its
- * recordLocks map) the existing handle is returned without a second tryLock.
+ * Take the native lock on `key`, waiting up to `waitMs` for its holder and then throwing `timeoutError()`. `onAcquired`
+ * runs in the turn that takes the lock, which is released if it throws.
  */
-export async function acquireRecordKey(
-	txn: { recordLockFor(store: any, keyId: unknown): RecordLockHandle | undefined },
+export async function lockKeyWithin<T>(
 	store: any,
-	key: any[],
-	keyId: unknown,
+	key: any,
 	waitMs: number,
-	lease?: number,
-	hold = false
-): Promise<RecordLockHandle> {
-	const existing = txn.recordLockFor(store, keyId);
-	if (existing && !existing.isExpired()) return existing;
-
+	onAcquired: () => T,
+	timeoutError: () => Error
+): Promise<T> {
 	const deadline = Date.now() + waitMs;
 	// One persistent wake slot: at most one onUnlocked callback is registered per waiter at any
 	// time.  After the callback fires (holder released), hasCallback is cleared so the next
@@ -623,7 +617,7 @@ export async function acquireRecordKey(
 		const acquired = store.tryLock(key, onUnlocked);
 		if (acquired) {
 			try {
-				return makeKeyLockHandle(store, key, keyId, lease, hold, freshLocalKey(store.rootStore ?? store));
+				return onAcquired();
 			} catch (error) {
 				store.unlock(key);
 				throw error;
@@ -631,7 +625,7 @@ export async function acquireRecordKey(
 		}
 		if (onUnlocked) hasCallback = true; // callback now registered; do not register another until it fires
 		const remaining = deadline - Date.now();
-		if (remaining <= 0) throw new ClientError(`Record is locked and was not released in time`, 423);
+		if (remaining <= 0) throw timeoutError();
 		await new Promise<void>((resolve) => {
 			const t = setTimeout(resolve, remaining).unref();
 			wakeResolve = () => {
@@ -641,4 +635,29 @@ export async function acquireRecordKey(
 		});
 		wakeResolve = undefined;
 	}
+}
+
+/**
+ * Acquire the native key lock for a record, looping until acquired or deadline passes. Re-entrant
+ * within a transaction: if the transaction already holds this key (non-expired handle in its
+ * recordLocks map) the existing handle is returned without a second tryLock.
+ */
+export function acquireRecordKey(
+	txn: { recordLockFor(store: any, keyId: unknown): RecordLockHandle | undefined },
+	store: any,
+	key: any[],
+	keyId: unknown,
+	waitMs: number,
+	lease?: number,
+	hold = false
+): Promise<RecordLockHandle> {
+	const existing = txn.recordLockFor(store, keyId);
+	if (existing && !existing.isExpired()) return Promise.resolve(existing);
+	return lockKeyWithin(
+		store,
+		key,
+		waitMs,
+		() => makeKeyLockHandle(store, key, keyId, lease, hold, freshLocalKey(store.rootStore ?? store)),
+		() => new ClientError(`Record is locked and was not released in time`, 423)
+	);
 }

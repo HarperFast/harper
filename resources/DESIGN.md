@@ -126,7 +126,7 @@ Same-thread waiters reuse only a committed, kept, plain-data fill (`isSharableRe
 
 ## getFromSource() record locks outlive neither their handle nor a close
 
-Closing the owning handle releases the fill's lock (`releaseRecordLock` ignores closed stores); otherwise `releaseFill` frees it once, at commit or `LOCK_TIMEOUT`. Waiters never unlock; they recheck on timeout, as a close notifies no other thread (`cacheFillClose.test.js`, `sourceFillLockTenure.test.js`).
+A close releases the fill's lock (`releaseRecordLock` ignores closed stores); else `releaseFill` does, once, at commit or `LOCK_TIMEOUT`. Waiters never unlock; they recheck on timeout, as a close notifies no other thread (`cacheFillClose.test.js`, `sourceFillLockTenure.test.js`). Residency's put-fallback writes (PATCH, PUT, DELETE) lock `SOURCE_WRITE_LOCK_KEY` instead: the fill lock would invert with a fill's commit (`residencySourceWriteThrough.test.js`).
 
 ## Blob orphan cleanup: pre-saved files outlive cancelled commits
 
