@@ -18,8 +18,6 @@ const { setResidencyPlacementGuard, setResidencyBaselineGuard } = require('#src/
 
 const isLMDB = process.env.HARPER_STORAGE_ENGINE === 'lmdb';
 const SELF = server.hostname;
-// on RocksDB each nested commit that conflicts under the outer transaction parks for 5 s
-const itOnLMDB = isLMDB ? it : it.skip;
 
 describe('Residency-backed partial writes in put-only source fallback (harper#5709)', function () {
 	this.timeout(20_000);
@@ -411,6 +409,17 @@ describe('Residency-backed partial writes in put-only source fallback (harper#57
 		assert.strictEqual(origin.records.get('snap').title, 'one');
 		assert.deepStrictEqual(Buffer.from(origin.records.get('snap').payload), Buffer.from('original-bytes'));
 		assert.strictEqual(origin.records.get('snap').sku, 's');
+
+		const releasePut = gate(origin.putGates);
+		const holding = Table.patch('snap', { price: 2 });
+		await waitFor(() => origin.puts === 2);
+		const nested = { kept: true };
+		const replacing = Table.put('snap', { id: 'snap', title: 'two', sku: nested });
+		await new Promise((resolve) => setImmediate(resolve));
+		nested.kept = false;
+		releasePut();
+		await Promise.all([holding, replacing]);
+		assert.deepStrictEqual(origin.records.get('snap').sku, { kept: true });
 	});
 
 	it('preserves CRDT add on a missing source record, createdTime, source-owned object immutability, and computed-shadowed fields', async () => {
@@ -511,18 +520,26 @@ describe('Residency-backed partial writes in put-only source fallback (harper#57
 
 		// a plain object can be either, so nothing is written
 		for (const status of [404, 200]) {
-			sourced = () => ({ ...stored, status });
-			await assert.rejects(
-				async () => Cache.patch('page', { title: 'guess' }),
-				(err) => err.statusCode === 502
-			);
+			for (const headers of [{ etag: 'x' }, new Headers({ etag: 'x' }), new Map([['etag', 'x']])]) {
+				sourced = () => ({ ...stored, status, headers });
+				await assert.rejects(
+					async () => Cache.patch('page', { title: 'guess' }),
+					(err) => err.statusCode === 502
+				);
+			}
 		}
 		sourced = () => Response.error();
 		await assert.rejects(
 			async () => Cache.patch('page', { title: 'network' }),
 			(err) => err.statusCode === 502
 		);
-		for (const value of [false, 0, '', 'text', [stored], new Map([['id', 'page']]), new ArrayBuffer(8), new Date()]) {
+		sourced = () => new Response('{"sku":"private', { headers: { 'Content-Type': 'application/json' } });
+		await assert.rejects(
+			async () => Cache.patch('page', { title: 'cut short' }),
+			(err) => err.statusCode === 502 && !err.message.includes('private')
+		);
+		const notRecords = [false, 0, '', 'text', [stored], new Map([['id', 'page']]), new Date()];
+		for (const value of [...notRecords, new ArrayBuffer(8), Buffer.from('bytes')]) {
 			sourced = () => value;
 			await assert.rejects(
 				async () => Cache.patch('page', { title: 'not a record' }),
@@ -582,7 +599,6 @@ describe('Residency-backed partial writes in put-only source fallback (harper#57
 		origin.records.set('hung-get', { id: 'hung-get', title: 't', price: 1, sku: 's' });
 		const getsBeforeHung = origin.gets;
 		const releaseHungGet = gate(origin.getGates);
-		// the refusal does not wait for the source to answer
 		const hungGetRefused = assert.rejects(Table.patch('hung-get', { title: 'lapsed' }), { statusCode: 503 });
 		await waitFor(
 			() =>
@@ -801,7 +817,7 @@ describe('Residency-backed partial writes in put-only source fallback (harper#57
 			put: async (id, record, ctx) => {
 				records.set(id, { ...record });
 				await new Promise((resolve) => setImmediate(resolve));
-				if (!nestedSaved) {
+				if (id === 'self' && !nestedSaved) {
 					nestedSaved = true;
 					const inst = await Table.getResource({ id }, ctx, {});
 					inst.update({ price: 55 }, false);
@@ -812,10 +828,18 @@ describe('Residency-backed partial writes in put-only source fallback (harper#57
 
 		const started = performance.now();
 		const ctx = {};
+		// an unfinished read keeps the closed transaction on the context, where a RocksDB save() waits for its commit
+		const rows = await transaction(ctx, async () => {
+			await Table.put('other', { id: 'other', title: 'o' }, ctx);
+			const iterator = (await Table.search({ conditions: [] }, ctx))[Symbol.asyncIterator]();
+			await iterator.next();
+			return iterator;
+		});
 		const row = await Table.getResource({ id: 'self' }, ctx, {});
 		row.update({ title: 'outer' }, false);
 		await row.save();
 		assert.ok(performance.now() - started < 2000, 'instance save inside source hook self-waited');
+		await rows.return();
 		assert.strictEqual(records.get('self').title, 'outer');
 		assert.strictEqual(records.get('self').price, 55);
 		assert.strictEqual(records.get('self').sku, 's');
@@ -976,10 +1000,11 @@ describe('Residency-backed partial writes in put-only source fallback (harper#57
 		assert.strictEqual(records.get('reent').count, 9);
 	});
 
-	itOnLMDB('runs two concurrent writes made inside one source call one after the other', async () => {
+	it('runs two concurrent writes made inside one source call one after the other', async () => {
 		const Table = makeTable({ audit: false });
 		const records = new Map([['pair', { id: 'pair', title: 't', price: 1, sku: 's' }]]);
-		let nested = false;
+		let puts = 0;
+		let siblings;
 		Table.setResidencyById(() => undefined);
 		Table.sourcedFrom({
 			get: async (id) => {
@@ -990,25 +1015,28 @@ describe('Residency-backed partial writes in put-only source fallback (harper#57
 			},
 			put: async (id, record) => {
 				records.set(id, { ...record });
-				if (nested) return;
-				nested = true;
-				await Promise.all([
+				if (++puts > 1) return;
+				siblings = Promise.all([
 					transaction({}, () => Table.patch(id, { price: 2 })),
 					transaction({}, () => Table.patch(id, { sku: 'both' })),
 				]);
+				// not awaited to their commits: on RocksDB those wait for the outer write's
+				await waitFor(() => puts === 3);
 			},
 		});
 		await Table.patch('pair', { title: 'outer' });
+		await siblings;
+		assert.strictEqual(puts, 3);
 		const { title, price, sku } = records.get('pair');
 		assert.deepStrictEqual({ title, price, sku }, { title: 'outer', price: 2, sku: 'both' });
 	});
 
-	itOnLMDB('does not stall a write nested in one that outlasts the source call it was made in', async () => {
+	it('does not stall a write nested in one that outlasts the source call it was made in', async () => {
 		setSourceFillLockTimeoutForTesting(3000);
 		const Table = makeTable({ audit: false });
 		const records = new Map([['outlast', { id: 'outlast', title: 't', price: 1, sku: 's' }]]);
 		let depth = 0;
-		let unawaited;
+		let nested, innermost;
 		Table.setResidencyById(() => undefined);
 		Table.sourcedFrom({
 			get: async (id) => ({ ...records.get(id) }),
@@ -1017,30 +1045,33 @@ describe('Residency-backed partial writes in put-only source fallback (harper#57
 				depth++;
 				await new Promise((resolve) => setImmediate(resolve));
 				if (depth === 1) {
-					unawaited = transaction({}, () => Table.patch(id, { price: 2 }));
+					nested = transaction({}, () => Table.patch(id, { price: 2 }));
 					await waitFor(() => depth === 2);
 				} else if (depth === 2) {
 					await new Promise((resolve) => setTimeout(resolve, 40));
-					await transaction({}, () => Table.patch(id, { sku: 'inner' }));
+					innermost = transaction({}, () => Table.patch(id, { sku: 'inner' }));
+					await waitFor(() => depth === 3, 5000);
 				}
 			},
 		});
 		const started = performance.now();
 		await Table.patch('outlast', { title: 'outer' });
-		await unawaited;
+		await nested;
+		await innermost;
 		const { title, price, sku } = records.get('outlast');
 		assert.deepStrictEqual({ title, price, sku }, { title: 'outer', price: 2, sku: 'inner' });
 		const elapsed = performance.now() - started;
 		assert.ok(elapsed < 2000, `the inner write waited for the lock its own holder keeps (${elapsed}ms)`);
 	});
 
-	itOnLMDB('takes the lock for a nested write made after the lock of the call it runs in lapsed', async () => {
+	it('takes the lock for a nested write made after the lock of the call it runs in lapsed', async () => {
 		setSourceFillLockTimeoutForTesting(80);
 		const Table = makeTable({ audit: false });
 		const records = new Map([['lapse', { id: 'lapse', title: 't', price: 1, sku: 's' }]]);
 		let depth = 0;
 		let holdNextGet = false;
 		let releaseCompetingGet;
+		let nested, innermost;
 		let writeInnermost;
 		const innermostGate = new Promise((resolve) => (writeInnermost = resolve));
 		Table.setResidencyById(() => undefined);
@@ -1056,11 +1087,12 @@ describe('Residency-backed partial writes in put-only source fallback (harper#57
 			put: async (id, record) => {
 				records.set(id, { ...record });
 				depth++;
-				if (depth === 1) await transaction({}, () => Table.patch(id, { price: 2 }));
+				if (depth === 1) nested = transaction({}, () => Table.patch(id, { price: 2 }));
 				else if (depth === 2) {
 					await innermostGate;
-					await transaction({}, () => Table.put(id, { id, title: 'innermost', price: 3, sku: 'i' }));
-				}
+					innermost = transaction({}, () => Table.put(id, { id, title: 'innermost', price: 3, sku: 'i' }));
+				} else return;
+				await waitFor(() => records.get(id).title === 'innermost', 5000);
 			},
 		});
 		const outer = Table.patch('lapse', { title: 'outer' });
@@ -1075,7 +1107,8 @@ describe('Residency-backed partial writes in put-only source fallback (harper#57
 		await new Promise((resolve) => setTimeout(resolve, 40));
 		assert.strictEqual(records.get('lapse').title, 'outer', 'the nested PUT must wait for the competing PATCH');
 		releaseCompetingGet();
-		await Promise.all([outer, competing]);
+		await Promise.all([outer, competing, nested]);
+		await innermost;
 		assert.strictEqual(records.get('lapse').title, 'innermost');
 	});
 

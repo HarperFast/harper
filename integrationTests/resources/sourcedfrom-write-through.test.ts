@@ -133,7 +133,13 @@ suite('sourcedFrom cache WRITE semantics', { skip: skipSuite }, (ctx: ContextWit
 					}
 					if (req.method === 'PUT') {
 						recordHits.put.set(id, (recordHits.put.get(id) ?? 0) + 1);
-						const parsed = raw ? JSON.parse(raw) : {};
+						let parsed: any;
+						try {
+							parsed = JSON.parse(raw);
+						} catch {
+							res.writeHead(400).end('not JSON');
+							return;
+						}
 						recordStore.set(id, { ...parsed });
 						res.writeHead(200, { 'content-type': 'application/json' });
 						res.end(JSON.stringify(parsed));

@@ -820,7 +820,7 @@ type SourceWriteLockFrame = {
 	lock: SourceWriteLockControl;
 	reentrantTail?: Promise<unknown>;
 };
-// spreading any of the others loses its content
+// a list, buffer, map, set or date is an object too, but spreading it into a record loses its content
 function isRecordShaped(value: any): boolean {
 	return (
 		value !== null &&
@@ -7831,10 +7831,7 @@ export function makeTable(options): TableResourceClass {
 						return () => {
 							const activeTxn = write.stagedIn ?? transaction;
 							if (sourceUsesPutFallback(source) && writeHasResidency(write, loadedEntry, context)) {
-								const payload =
-									recordUpdate && typeof recordUpdate === 'object' && !Object.isFrozen(recordUpdate)
-										? clonePatchValue(recordUpdate)
-										: recordUpdate;
+								const payload = clonePatchValue(recordUpdate);
 								return afterPriorSourceWrite(
 									write,
 									() => withSourceWriteLock(id, write, activeTxn, context, () => source.put(id, payload, context)),
@@ -17191,9 +17188,13 @@ export function makeTable(options): TableResourceClass {
 		}
 		assertSourceWriteWanted(transaction, context, write);
 		const lockKey = [SOURCE_WRITE_LOCK_KEY, tableName, id];
-		if (!(await lockKeyWithin(primaryStore, lockKey, sourceFillLockTimeout, () => true))) {
-			throw new ServerError(`Timed out waiting to write record ${id} of ${tableName} to its source`, 503);
-		}
+		await lockKeyWithin(
+			primaryStore,
+			lockKey,
+			sourceFillLockTimeout,
+			() => {},
+			() => new ServerError(`Timed out waiting to write record ${id} of ${tableName} to its source`, 503)
+		);
 		let lockReleased = false;
 		let tenure: ReturnType<typeof setTimeout>;
 		let markLapsed!: () => void;
@@ -17281,7 +17282,7 @@ export function makeTable(options): TableResourceClass {
 			throw new ServerError(`The source answered a read of record ${id} of ${tableName} with a non-object value`, 502);
 		}
 		const isResponse = !(raw instanceof RecordObject) && typeof raw.status === 'number' && raw.headers;
-		if (isResponse && typeof raw.headers.get !== 'function') {
+		if (isResponse && (typeof raw.headers.get !== 'function' || typeof raw.text !== 'function')) {
 			// a cache fill reads this shape as a response, but a record can have both fields, and a wrong guess here
 			// would replace the source's record
 			throw new ServerError(
@@ -17307,7 +17308,16 @@ export function makeTable(options): TableResourceClass {
 					code
 				);
 			}
-			const data = await deserializeSourceResponseBody(raw, raw.headers, true);
+			let data: any;
+			try {
+				data = await deserializeSourceResponseBody(raw, raw.headers, true);
+			} catch {
+				// a decoder's message can quote the body
+				throw new ServerError(
+					`The source answered a read of record ${id} of ${tableName} with a body that could not be decoded`,
+					502
+				);
+			}
 			if (!isRecordShaped(data)) {
 				throw new ServerError(
 					`The source answered a read of record ${id} of ${tableName} with a body that is not a record`,
@@ -17317,7 +17327,7 @@ export function makeTable(options): TableResourceClass {
 			raw = data;
 		}
 		if (raw instanceof RecordObject) raw = storedFields(raw);
-		else if (typeof raw.toJSON === 'function') raw = raw.toJSON();
+		else if (typeof raw.toJSON === 'function' && isRecordShaped(raw)) raw = raw.toJSON();
 		if (!isRecordShaped(raw)) {
 			throw new ServerError(
 				`The source answered a read of record ${id} of ${tableName} with a value that is not a record`,

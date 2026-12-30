@@ -130,7 +130,11 @@ function recordOriginRequest(method, id, body) {
 				res.on('end', () => {
 					const text = Buffer.concat(chunks).toString('utf8');
 					if (res.statusCode >= 200 && res.statusCode < 300) {
-						resolve({ statusCode: res.statusCode, parsed: text ? JSON.parse(text) : undefined });
+						try {
+							resolve({ statusCode: res.statusCode, parsed: text ? JSON.parse(text) : undefined });
+						} catch (error) {
+							reject(error);
+						}
 					} else if (res.statusCode === 404) {
 						resolve({ statusCode: 404, parsed: undefined });
 					} else {

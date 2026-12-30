@@ -552,7 +552,35 @@ Harper waits for the source to confirm the write before committing to the local 
 
 <VersionBadge type="changed" version="v5.5.0" />
 
-When a partial update (`PATCH`, `patch()`, a tracked `update()`/`save()`, or an attribute-restricted `PUT`) falls back to `source.put` (a plain-object source defining `get` and `put` without `patch`, or a `Resource` subclass without `patch` on an attribute-restricted `PUT`) on a table or entry with a residency (`@sharded`, `setResidency`, `setResidencyById`, database `replicateTo`, per-request `replicateTo`, or an entry carrying a residency), Harper reads the current record from `source.get` in an isolated non-storing transaction, merges the update onto that source record, and sends the complete record to `source.put`. Each such partial update costs one `source.get` call in addition to `source.put` (two on a cold, expired, or invalidated `PATCH` or attribute-restricted `PUT` when `loadAsInstance = false`, because loading the record also reads the source), fails if `source.get` throws, returns an error `Response` or is unavailable (a returned `404` or `410` counts as a missing record), and fails with `504` before contacting the source when `Cache-Control: only-if-cached` (`context.onlyIfCached`) is set. On tables or entries with a residency, concurrent `PATCH`, `PUT`, and `DELETE` writes to the same key serialize per node up to the source lock timeout (default 10 s), returning `503` if a waiting write or slow read exceeds that bound; a source call whose promise never settles logs a warning and releases its lock after that tenure so later writes are not blocked until restart, though a slow `source.put` that finishes after its tenure can overwrite a newer write unless the source enforces preconditions. On residency tables using the `source.put` fallback, multiple source writes to the same key within a single transaction run sequentially in write order; if one of those calls fails, the later ones are not made. A `source.get` that returns the body of an error response as if it were the record has that body merged and written back, so throw or return the `Response` instead; a plain object with both a numeric `status` and `headers` could be either, and is refused with `502`, as is a value that is not a record (only `undefined` and `null` mean the record is missing). A `source.put` that writes the same record again through Harper must store its own copy first. Put-only sources that omit `get` still merge against the local record. Per-request `replicateTo` on an otherwise non-residency table does not serialize against concurrent `PUT`/`DELETE` requests that omit `replicateTo`; table-backed `source.put` handlers that stage into the caller's transaction are not serialized past `source.put`'s return (commit inside `transaction({}, ...)` to serialize); and cross-node concurrent writes still require source-side preconditions. The local cache commit still merges onto the prior local base, so a subsequent local `GET` after a cold or expired residency `PATCH` can return partial or stale fields until refreshed or evicted (tracked in [harper#5755](https://github.com/HarperFast/harper/issues/5755)). Sources that implement `patch`, unrestricted `PUT` requests, and tables without residency do not perform this read.
+A partial update that Harper sends to the source as a complete record starts with a read of the source when the table or entry has a residency, because the local record can then be missing or incomplete. This applies when both of these hold:
+
+- The update is a `PATCH`, `patch()`, a tracked `update()`/`save()`, or an attribute-restricted `PUT`, and it goes to `source.put`: the source is a plain object that defines `get` and `put` but not `patch`, or, for an attribute-restricted `PUT`, a `Resource` subclass without `patch`.
+- The table or entry has a residency: `@sharded`, `setResidency`, `setResidencyById`, `replicateTo` on the database or the request, or an entry that already carries one.
+
+Harper calls `source.get`, merges the update onto that record, and sends the result to `source.put`. This costs one `source.get` call for each partial update, or two on a cold, expired, or invalidated record when `loadAsInstance = false`, because loading the record also reads the source. A source that implements `patch`, an unrestricted `PUT`, and a table without a residency do not make this read. A source with `put` and no `get` still gets the update merged onto the local record, so fields the local record lacks are removed at the source.
+
+The read follows these rules:
+
+- `undefined`, `null`, or a `404` or `410` that is returned or thrown means the record is missing, and the update creates it.
+- If `source.get` throws anything else, returns another error `Response`, or is unavailable, the update fails and nothing is written.
+- A value that is not a record is refused with `502`. So is a plain object with both a numeric `status` and `headers`, which could be a record or a response.
+- The body of an error response, returned as if it were the record, is merged and written back. Throw, or return the `Response`, instead.
+- With `Cache-Control: only-if-cached` (`context.onlyIfCached`) the update fails with `504` before the source is contacted.
+- The read runs in a transaction that is never committed. If `source.get` writes to a table, it must commit in its own `transaction({}, ...)`.
+
+With such a source and a residency, `PATCH`, `PUT`, and `DELETE` writes to one key take turns on each node:
+
+- A write that waits longer than the source lock timeout (10 s by default), or whose `source.get` takes longer than that, fails with `503`. The limit does not cover a wait for an earlier write to the same key in the same transaction.
+- A source call that never settles logs a warning and gives up its turn after the same time, once its worker thread is free to run the timer. A slow `source.put` that finishes later can overwrite a newer write unless the source checks preconditions.
+- Writes to the same key in one transaction reach the source in order. If one of those calls fails, the later ones are not made.
+- A `source.put` that writes to another table must commit inside `transaction({}, ...)`. If it joins the caller's transaction, its write is not visible to the next read of the source, so a concurrent update, or a second update of the same key in that transaction, can undo it.
+- A `source.put` that writes the same record again through Harper must store its own copy first.
+- When only one request sets `replicateTo` on a table without another residency, a concurrent `PUT` or `DELETE` that omits it does not take a turn.
+- Writes on different nodes do not take turns. They need preconditions at the source.
+
+If Harper stops after `source.put` succeeds and before the local commit, the source has the update and the cache does not.
+
+The local commit still merges onto the local record, so a `GET` after a `PATCH` of a cold or expired record can return partial or stale fields until the record is refreshed or evicted ([harper#5755](https://github.com/HarperFast/harper/issues/5755)).
 
 <VersionBadge type="changed" version="v5.4.0" />
 
