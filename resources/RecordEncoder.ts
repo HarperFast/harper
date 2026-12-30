@@ -347,9 +347,7 @@ export class RecordEncoder extends StructonEncoder {
 		options.maxOwnStructures ??= DEFAULT_MAX_TYPED_STRUCTURES;
 		/**
 		 * The base class for records that provides the read-only methods for accessing
-		 * metadata and will be assigned computed property getters. On its own, these instances
-		 * are usually frozen, but this can be extended (by the Updatable class) for providing
-		 * mutation methods.
+		 * metadata and will be assigned computed property getters. These instances are usually frozen.
 		 */
 		class StoreRecordObject extends RecordObject {}
 

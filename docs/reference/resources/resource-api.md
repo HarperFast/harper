@@ -224,7 +224,7 @@ product.save();
 
 Only the properties you assign or change are written. Reading a property, including a sub-object or an array element, is not a write: nothing is saved for it, nothing is added to the audit history, and on a [write-through caching](#write-through-caching) table nothing is sent to the source's `patch`. A sub-object or array you change is written as its whole new value.
 
-A `Date`, `Bytes` (`Buffer` / `Uint8Array`), or other value that is not a plain object or array (such as a `Map`) must be reassigned to be saved. Reading a `Date` or `Bytes` property returns a copy, so changing it in place, such as `product.when.setTime(...)` or `product.bytes[0] = 9`, is not saved. Build a new value and assign it:
+A `Date`, `Bytes` (`Buffer` / `Uint8Array`), or other value that is not a plain object or array (such as a `Map`) must be reassigned to be saved. Reading a `Date` or `Bytes` property returns a copy, so changing it in place, such as `product.when.setTime(...)` or `product.bytes[0] = 9`, is not saved. (A value you assigned in the same update is returned as you assigned it.) Build a new value and assign it:
 
 ```javascript
 product.when = new Date(product.when.getTime() + 60_000);
@@ -236,6 +236,26 @@ product.bytes = bytes;
 `Date` and `Bytes` elements of an array property are the exception: changing one in place, such as `product.dates[0].setTime(...)`, saves the array.
 
 On a table that is not [`@sealed`](../database/schema.md#sealed), assigning a property the schema does not declare (`product.extra = 'x'`) saves it, even when nothing else changed.
+
+<VersionBadge type="changed" version="v5.4.7" />
+
+A sub-object, including one inside an array, works like the plain object it stands for: spread, `Object.keys()`, `Object.entries()`, `Object.assign()`, `Object.hasOwn()`, `in` and `delete` all act on its stored properties. Listing or copying them saves nothing; only an assignment or a `delete` does.
+
+```javascript
+product.details = { ...product.details, note: 'checked' }; // keeps the other properties
+delete product.details.draft; // removes the property from the stored record
+```
+
+As in any JavaScript, a spread is shallow: a sub-object it carries along is still the original record's, so changing it changes that record too.
+
+It differs from a plain object in four ways:
+
+- `structuredClone(product.details)` throws a `DataCloneError`. Clone the sub-object of a record read with `Product.get()` instead.
+- `Object.freeze(product.details)`, `Object.seal()` and `Object.preventExtensions()` throw a `TypeError`, and so does `Object.defineProperty()` unless it defines a writable, enumerable and configurable value.
+- A stored property hides a sub-object method of the same name, such as `set` or `getProperty`.
+- Logging it, with `logger` or `console.log()`, does not show its properties. Log `JSON.stringify(product.details)` instead.
+
+The record itself is a Resource instance, not a sub-object, so `{ ...product }` does not copy its stored properties.
 
 ---
 

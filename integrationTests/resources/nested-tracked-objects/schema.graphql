@@ -1,0 +1,12 @@
+type Address {
+	street: String
+	city: String
+	movedAt: Date
+}
+type Person @table @export {
+	id: ID @primaryKey
+	name: String
+	profile: Any
+	address: Address
+	pets: [Any]
+}

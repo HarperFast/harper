@@ -7,6 +7,9 @@ import { isDeepStrictEqual } from 'node:util';
 export const ASSERT_TRACKED_WRITABLE = Symbol('assert-tracked-writable');
 export const GET_TRACKED_WRITE_GENERATION = Symbol('get-tracked-write-generation');
 const EXACT_NUMBER_DELTA = Symbol('exact-number-delta');
+const TRACKED_STATE = Symbol('tracked-state');
+const DECLARED_ACCESSORS = Symbol('declared-accessors');
+const RESOLVED_ACCESSORS = Symbol('resolved-accessors');
 // the largest integer magnitude a number holds exactly, the bound for converting a bigint to a number attribute
 const MAX_EXACT_INTEGER = 2n ** 53n;
 
@@ -16,15 +19,24 @@ function exactNumber(name: string, value: bigint) {
 	return Number(value);
 }
 
-function assertWritable(target, generation?) {
-	target[ASSERT_TRACKED_WRITABLE]?.(generation);
+function stateOf(value) {
+	return value[TRACKED_STATE] ?? value;
 }
 
+function assertWritable(target, generation?) {
+	stateOf(target)[ASSERT_TRACKED_WRITABLE]?.(generation);
+}
+
+// like Object.create(null), but V8 keeps its instances in fast mode
+function ChangeSet() {}
+ChangeSet.prototype = Object.freeze(Object.create(null));
+
 function getChanges(target) {
+	target = stateOf(target);
 	assertWritable(target);
 	let changes = target.getChanges();
 	if (!changes) {
-		changes = Object.create(null);
+		changes = new ChangeSet();
 		target._setChanges(changes);
 	}
 	return changes;
@@ -40,10 +52,13 @@ function getChanges(target) {
  * @param Target Class to add accessors to
  * @param typeDef Type definition for determining property
  */
-export function assignTrackedAccessors(Target, typeDef, useFullPropertyProxy = false) {
+export function assignTrackedAccessors(Target, typeDef) {
 	const prototype = Target.prototype;
-	const descriptors = Object.create(null);
+	const isNested = prototype === GenericTrackedObject.prototype || prototype instanceof GenericTrackedObject;
+	const inherited = isNested ? Object.getPrototypeOf(prototype) : undefined;
+	const descriptors = Object.create(inherited?.[DECLARED_ACCESSORS] ?? null);
 	const numberAttributes = new Set<string>();
+	let resolved = inherited?.[RESOLVED_ACCESSORS];
 	// Read the Array form. `typeDef.properties` is now a Record<string, JsonSchemaFragment>
 	// after the schema-metadata alignment; iterating it with for...of would throw.
 	// For typeDefs that only carry the Record (e.g. a programmatic Resource that declared
@@ -73,6 +88,8 @@ export function assignTrackedAccessors(Target, typeDef, useFullPropertyProxy = f
 				},
 				configurable: true,
 			};
+			if (resolved === inherited?.[RESOLVED_ACCESSORS]) resolved = Object.create(resolved ?? null);
+			resolved[name] = descriptor;
 		} else {
 			switch (attribute.type) {
 				case 'String':
@@ -213,7 +230,7 @@ export function assignTrackedAccessors(Target, typeDef, useFullPropertyProxy = f
 					let changes = this.getChanges?.();
 					if (changes && name in changes) {
 						const value = changes[name];
-						return value?.__op__ ? resolveOperation(value, this.getRecord()?.[name]) : value;
+						return isOperation(value) ? resolveOperation(value, this.getRecord()?.[name]) : value;
 					}
 					const sourceValue = this.getRecord()?.[name];
 					if (sourceValue && typeof sourceValue === 'object') {
@@ -221,7 +238,7 @@ export function assignTrackedAccessors(Target, typeDef, useFullPropertyProxy = f
 						// a Date, Bytes or Blob comes back untracked; caching it would make the read a change
 						if (updatedValue !== sourceValue) {
 							if (!changes) {
-								this._setChanges((changes = Object.create(null)));
+								this._setChanges((changes = new ChangeSet()));
 							}
 							return (changes[name] = updatedValue);
 						}
@@ -230,7 +247,7 @@ export function assignTrackedAccessors(Target, typeDef, useFullPropertyProxy = f
 					return sourceValue;
 				},
 				set,
-				enumerable: true,
+				enumerable: !isNested, // for-in would list the declared names a nested object does not hold
 				configurable: true, // we need to be able to reconfigure these as schemas change (attributes can be added/removed at runtime)
 			};
 		}
@@ -248,8 +265,11 @@ export function assignTrackedAccessors(Target, typeDef, useFullPropertyProxy = f
 		if ((Object.getOwnPropertyDescriptor(prototype, name).get as any)?.isAttribute && !(name in descriptors))
 			delete prototype[name];
 	}
+	setMethod(TRACKED_STATE, undefined);
+	setMethod(DECLARED_ACCESSORS, descriptors);
+	setMethod(RESOLVED_ACCESSORS, resolved);
 	setMethod('getProperty', function (name) {
-		if (hasOwnChange(this, name)) return this[name];
+		if (this[TRACKED_STATE] || hasOwnChange(this, name)) return this[name];
 		const descriptor = descriptors[name];
 		if (descriptor) {
 			return descriptor.get.call(this);
@@ -263,9 +283,13 @@ export function assignTrackedAccessors(Target, typeDef, useFullPropertyProxy = f
 			if (typeDef.sealed) throw new ClientError('Can not add a property to a sealed table schema');
 			getChanges(this)[name] = value;
 		}
-		removeOwnProperty(this, name);
+		removeOwnProperty(stateOf(this), name);
 	});
 	setMethod('deleteProperty', function (name) {
+		if (this[TRACKED_STATE]) {
+			delete this[name];
+			return;
+		}
 		getChanges(this)[name] = undefined;
 		removeOwnProperty(this, name);
 	});
@@ -273,21 +297,22 @@ export function assignTrackedAccessors(Target, typeDef, useFullPropertyProxy = f
 		return numberAttributes.has(name) ? exactNumber(name, value) : value;
 	});
 	setMethod('toJSON', function () {
-		const changes = this.getChanges?.();
-		let copiedSource;
+		const target = stateOf(this);
+		const changes = target.getChanges?.();
+		let copiedSource = copyWithoutDeletedKeys(target);
 		for (const key in changes) {
 			// copy the source first so we have properties in the right order and can override them
-			if (!copiedSource) copiedSource = { ...this.getRecord() };
+			if (!copiedSource) copiedSource = { ...target.getRecord() };
 			let value = changes[key];
-			if (value?.__op__) value = resolveOperation(value, copiedSource[key]);
+			if (isOperation(value)) value = resolveOperation(value, copiedSource[key]);
 			copiedSource[key] = value; // let recursive calls to toJSON handle sub-objects
 		}
-		for (const key of Object.keys(this)) {
-			if (!hasOwnChange(this, key)) continue;
-			if (!copiedSource) copiedSource = { ...this.getRecord() };
-			copiedSource[key] = this[key];
+		for (const key of Object.keys(target)) {
+			if (!hasOwnChange(target, key)) continue;
+			if (!copiedSource) copiedSource = { ...target.getRecord() };
+			copiedSource[key] = target[key];
 		}
-		return copiedSource || this.getRecord();
+		return copiedSource || target.getRecord();
 	});
 	if (!prototype.get) setMethod('get', prototype.getProperty);
 	if (!prototype.delete) setMethod('delete', prototype.deleteProperty);
@@ -298,24 +323,24 @@ export function assignTrackedAccessors(Target, typeDef, useFullPropertyProxy = f
 			configurable: true,
 		});
 	}
+	if (isNested) return;
 	// walk the prototype chain and set the prototype of the last object to the proxy that forwards to get
 	let lastPrototype = prototype;
 	do {
 		const nextPrototype = Object.getPrototypeOf(lastPrototype);
 		if (nextPrototype === Object.prototype) {
-			Object.setPrototypeOf(lastPrototype, useFullPropertyProxy ? fullPropertyProxy : getOnMissingProperty);
+			Object.setPrototypeOf(lastPrototype, getOnMissingProperty);
 			break;
 		}
 		lastPrototype = nextPrototype;
-	} while (lastPrototype && lastPrototype !== getOnMissingProperty && lastPrototype !== fullPropertyProxy);
+	} while (lastPrototype && lastPrototype !== getOnMissingProperty);
 }
 const ObjectPrototype = Object.prototype;
 // Here we define a proxy that will handle any missing property access as a getter, that will attempt
 // get the property value from the tracked object's changes or record. This is set as a prototype of
-// any tracked objects (including Table/Resource instances), so that any property access will be
-// intercepted by the proxy and the value will be returned from the changes or record.
+// Table/Resource instances, so that any property access will be intercepted by the proxy and the value
+// will be returned from the changes or record.
 const getOnMissingProperty = new Proxy({}, { get: getProxiedProperty });
-const fullPropertyProxy = new Proxy({}, { get: getProxiedProperty, set: setProxiedProperty });
 function getProxiedProperty(target, name, receiver) {
 	if (typeof name === 'string') {
 		if (name === 'then' || name === 'getRecord' || name === 'getChanges') return undefined; // shortcut
@@ -327,14 +352,14 @@ function getUndeclaredProperty(receiver, name: string) {
 	let changes = receiver.getChanges?.();
 	if (changes && name in changes) {
 		const value = changes[name];
-		return value?.__op__ ? resolveOperation(value, receiver.getRecord?.()?.[name]) : value;
+		return isOperation(value) ? resolveOperation(value, receiver.getRecord?.()?.[name]) : value;
 	}
 	const sourceValue = receiver.getRecord?.()?.[name];
 	if (sourceValue && typeof sourceValue === 'object') {
 		const updatedValue = trackObject(sourceValue, undefined, receiver);
 		if (updatedValue !== sourceValue) {
 			if (!changes) {
-				changes = Object.create(null);
+				changes = new ChangeSet();
 				receiver._setChanges(changes);
 			}
 			changes[name] = updatedValue;
@@ -343,6 +368,10 @@ function getUndeclaredProperty(receiver, name: string) {
 		return readCopy(receiver, name, sourceValue);
 	}
 	return sourceValue;
+}
+// a nested object read from the record is data, whatever its keys are named
+function isOperation(value): boolean {
+	return typeof value === 'object' && value !== null && value[TRACKED_STATE] === undefined && Boolean(value.__op__);
 }
 // through the registry, like the apply path: a patch can carry a plain `{ __op__, value }` envelope
 function resolveOperation(operation, sourceValue) {
@@ -353,21 +382,6 @@ function resolveOperation(operation, sourceValue) {
 	apply(scratch, 'value', operation);
 	return scratch.value;
 }
-function setProxiedProperty(target: any, name: string | symbol, value, receiver) {
-	if (typeof name === 'string') {
-		assertWritable(receiver);
-		let changes = receiver.getChanges?.();
-		if (!changes) {
-			changes = {};
-			receiver._setChanges(changes);
-		}
-		changes[name] = value;
-	} else {
-		Object.defineProperty(receiver, name, { value, configurable: true, writable: true });
-	}
-	return true;
-}
-
 const readCopies = new WeakMap<object, Map<string, { source: any; copy: any }>>();
 /**
  * A Date or Bytes value read from the record, as a copy: these mutate in place but are not tracked, so
@@ -388,10 +402,15 @@ function readCopy(owner: any, name: string, sourceValue: any) {
 	copies.set(name, { source: sourceValue, copy });
 	return copy;
 }
+function detached(value) {
+	if (value instanceof Date) return new Date(value.getTime());
+	if (value instanceof Uint8Array) return Uint8Array.prototype.slice.call(value);
+	return value;
+}
 function trackObject(sourceObject: any, typeDef?: any, writableOwner?: any) {
 	// lazily instantiate in case of recursive structures
 	let TrackedObject;
-	switch (sourceObject.constructor) {
+	switch (Array.isArray(sourceObject) ? Array : isPlainObject(sourceObject) ? Object : undefined) {
 		case Object:
 			if (typeDef) {
 				TrackedObject = typeDef.TrackedObject;
@@ -444,17 +463,122 @@ function trackObject(sourceObject: any, typeDef?: any, writableOwner?: any) {
 			return sourceObject;
 	}
 }
+let hasDeletedKeys: (state: any) => boolean;
+/**
+ * A nested object of a tracked record. Its constructor returns a proxy that presents the data as own properties, so
+ * that spread, `Object.keys`, `in` and `delete` act as on the plain object it stands for. A stored key shadows a method
+ * of the same name, as an own property does, so code here reads the state behind the proxy with `stateOf`.
+ */
 export class GenericTrackedObject<T extends object = any> {
 	#record: T;
 	#changes: Partial<T>;
+	#hasDeletedKeys = false;
 	#writableOwner: any;
 	#writableGeneration: any;
+	#proxy: this;
+	static {
+		hasDeletedKeys = (state) => typeof state === 'object' && #hasDeletedKeys in state && state.#hasDeletedKeys;
+	}
+	static #proxyHandler: ProxyHandler<GenericTrackedObject> = {
+		get(target, name, receiver) {
+			if (typeof name === 'symbol') {
+				if (name === TRACKED_STATE) return receiver === target.#proxy ? target : undefined;
+				return Reflect.get(target, name, receiver);
+			}
+			const resolved = target[RESOLVED_ACCESSORS];
+			if (resolved && name in resolved) return resolved[name].get.call(receiver);
+			const changes = target.#changes;
+			const record = target.#record;
+			if (changes && name in changes) {
+				const value = changes[name];
+				return isOperation(value) ? resolveOperation(value, record?.[name]) : value;
+			}
+			const sourceValue = record?.[name];
+			const type = typeof sourceValue;
+			// Object.prototype holds only functions and an object, so any other value is the record's own
+			if (sourceValue === null || (type !== 'object' && type !== 'function' && type !== 'undefined'))
+				return sourceValue;
+			if (!record || !Object.hasOwn(record, name)) return target[name];
+			if (type === 'undefined') return undefined;
+			const accessor = target[DECLARED_ACCESSORS][name];
+			return accessor ? accessor.get.call(target) : getUndeclaredProperty(target, name);
+		},
+		set(target, name, value, receiver) {
+			if (receiver !== target.#proxy)
+				return Reflect.defineProperty(receiver, name, { value, writable: true, enumerable: true, configurable: true });
+			if (typeof name === 'symbol') return Reflect.set(target, name, value);
+			const accessor = target[DECLARED_ACCESSORS][name];
+			if (accessor) accessor.set.call(target[RESOLVED_ACCESSORS]?.[name] ? receiver : target, value);
+			else getChanges(target)[name] = value;
+			return true;
+		},
+		has(target, name) {
+			return typeof name === 'symbol' ? Reflect.has(target, name) : target.#holds(name) || name in ObjectPrototype;
+		},
+		ownKeys(target) {
+			const record = target.#record;
+			const changes = target.#changes;
+			let listed: any = record;
+			for (const name in changes) {
+				if (record && Object.hasOwn(record, name)) continue;
+				// a key was added: let an object order them, since integer keys come first
+				listed = { ...record, ...changes };
+				break;
+			}
+			const names: (string | symbol)[] = listed ? Object.keys(listed) : [];
+			const symbols = Object.getOwnPropertySymbols(target);
+			return symbols.length > 0 ? names.concat(symbols) : names;
+		},
+		getOwnPropertyDescriptor(target, name) {
+			if (typeof name === 'symbol') return Reflect.getOwnPropertyDescriptor(target, name);
+			if (!target.#holds(name)) return undefined;
+			// listing keys reads every descriptor, so it must not run a resolver, which may list the keys itself
+			let value = target[RESOLVED_ACCESSORS]?.[name]
+				? getUndeclaredProperty(target, name)
+				: GenericTrackedObject.#proxyHandler.get(target, name, target.#proxy);
+			// an assigned Date or Bytes must not be editable through its descriptor
+			if (target.#changes?.[name] === value) value = detached(value);
+			return { value, writable: true, enumerable: true, configurable: true };
+		},
+		defineProperty(target, name, descriptor) {
+			if (typeof name === 'symbol') return Reflect.defineProperty(target, name, descriptor);
+			// refused unless it is what an assignment makes, which is all a record can hold
+			const held = target.#holds(name);
+			const { writable = held, enumerable = held, configurable = held } = descriptor;
+			if (!('value' in descriptor && writable && enumerable && configurable)) return false;
+			target.#proxy[name] = descriptor.value;
+			return true;
+		},
+		deleteProperty(target, name) {
+			if (typeof name === 'symbol') return Reflect.deleteProperty(target, name);
+			assertWritable(target);
+			if (target.#changes) delete target.#changes[name];
+			if (target.#record && Object.hasOwn(target.#record, name)) {
+				if (!target.#hasDeletedKeys) {
+					target.#record = { ...target.#record };
+					target.#hasDeletedKeys = true;
+				}
+				delete target.#record[name];
+			}
+			return true;
+		},
+		// a target that is not extensible may report only its own keys, and the data is not on the target
+		preventExtensions: () => false,
+	};
+	#holds(name: string): boolean {
+		const changes = this.#changes;
+		const record = this.#record;
+		return (Boolean(changes) && Object.hasOwn(changes, name)) || (Boolean(record) && Object.hasOwn(record, name));
+	}
 	constructor(sourceObject?: GenericTrackedObject<T> | T, writableOwner?: any) {
 		if (isTracked(sourceObject))
 			throw new Error('Can not track an already tracked object, check for circular references');
-		this.#record = sourceObject as any;
+		// without an owner this is not read from a stored record, so it can hold tracked objects
+		this.#record = (writableOwner ? sourceObject : plainData(sourceObject)) as any;
 		this.#writableOwner = writableOwner;
 		this.#writableGeneration = writableOwner?.[GET_TRACKED_WRITE_GENERATION]?.();
+		hasTrackedValues = true;
+		return (this.#proxy = new Proxy<any>(this, GenericTrackedObject.#proxyHandler));
 	}
 	[ASSERT_TRACKED_WRITABLE]() {
 		this.#writableOwner?.[ASSERT_TRACKED_WRITABLE]?.(this.#writableGeneration);
@@ -463,19 +587,23 @@ export class GenericTrackedObject<T extends object = any> {
 		return this.#writableGeneration;
 	}
 	getRecord(): T {
-		return this.#record;
+		return stateOf(this).#record;
 	}
 	setRecord(record: T) {
-		this.#record = record;
+		stateOf(this).#record = record;
 	}
 	getChanges() {
-		return this.#changes;
+		return stateOf(this).#changes;
 	}
 	_setChanges(changes: Partial<T>) {
-		this.#changes = changes;
+		stateOf(this).#changes = changes;
 	}
 }
-assignTrackedAccessors(GenericTrackedObject, {}, true);
+assignTrackedAccessors(GenericTrackedObject, {});
+// later deletes edit this object's private record, so save a copy
+function copyWithoutDeletedKeys(state) {
+	return hasDeletedKeys(state) ? { ...state.getRecord() } : undefined;
+}
 /**
  * Collapse the changed and transitive and source/record data into single object that
  * can be directly serialized. Performed recursively
@@ -483,16 +611,23 @@ assignTrackedAccessors(GenericTrackedObject, {}, true);
  * @returns
  */
 export function collapseData(target) {
+	target = stateOf(target);
 	if (target.constructor === Array) return collapseArray(target);
-	const changes = target.getChanges?.();
-	let copiedSource;
+	const changes = isTracked(target) ? target.getChanges?.() : undefined;
+	let copiedSource = copyWithoutDeletedKeys(target);
 	for (const key in changes) {
 		// copy the source first so we have properties in the right order and can override them
 		if (!copiedSource) copiedSource = isTracked(target) ? { ...target.getRecord() } : {};
 		let value = changes[key];
 		if (value && typeof value === 'object') {
-			if (value.__op__) value = resolveOperation(value, copiedSource[key]);
-			else value = collapseData(value);
+			if (isOperation(value)) value = resolveOperation(value, copiedSource[key]);
+			else if (isTracked(value)) value = collapseData(value);
+			// copying the enumerable keys of binary data would make an object of its bytes
+			else if (!ArrayBuffer.isView(value)) {
+				const data = plainData(value);
+				if (data !== value) value = data;
+				else value = Array.isArray(value) ? copyByIndex(value) : collapseData(value);
+			}
 		}
 		copiedSource[key] = value;
 	}
@@ -502,7 +637,7 @@ export function collapseData(target) {
 			if (!hasOwnChange(target, key)) continue;
 			if (!copiedSource) copiedSource = { ...target.getRecord() };
 			const value = target[key];
-			copiedSource[key] = isTracked(value) ? collapseData(value) : value;
+			copiedSource[key] = isTracked(value) ? collapseData(value) : plainData(value);
 		}
 	} else if (keys.length > 0) {
 		if (!copiedSource) copiedSource = {};
@@ -518,14 +653,90 @@ function materializeArray(target) {
 	const collapsed = new Array(target.length);
 	for (let i = 0, l = target.length; i < l; i++) {
 		const element = target[i];
-		collapsed[i] = isTracked(element) ? collapseData(element) : element;
+		collapsed[i] = isTracked(element) ? collapseData(element) : plainData(element);
 	}
 	return collapsed;
+}
+// until this thread tracks a value nothing can hold one, so writes that never use one are not walked
+let hasTrackedValues = false;
+const TOO_DEEP = Symbol('too-deep');
+const MAX_DEPTH = 1000;
+/**
+ * The value with each nested tracked object and array in it, as a spread carries along, replaced by a copy of its data,
+ * since validation converts values in place and a stored record is frozen. Only plain objects and arrays are walked; a
+ * value that holds none, or is deeper than MAX_DEPTH (it may refer to itself), is returned as it is.
+ */
+function plainData(value) {
+	if (!hasTrackedValues) return value;
+	try {
+		return withoutTracked(value, 0);
+	} catch (error) {
+		if (error === TOO_DEEP) return value;
+		throw error;
+	}
+}
+function withoutTracked(value, depth: number) {
+	if (value === null || typeof value !== 'object') return value;
+	const prototype = Object.getPrototypeOf(value);
+	let isArray = prototype === Array.prototype;
+	if (!isArray && prototype !== ObjectPrototype) {
+		if (value[TRACKED_STATE] || value instanceof TrackedArray) return editableData(value, depth);
+		isArray = Array.isArray(value);
+		if (!isArray && prototype !== ChangeSet.prototype && !isPlainObject(value)) return value;
+	}
+	if (depth === MAX_DEPTH) throw TOO_DEEP;
+	let copy;
+	if (isArray) {
+		for (let i = 0, l = value.length; i < l; i++) {
+			const element = value[i];
+			if (element === null || typeof element !== 'object') continue;
+			const data = withoutTracked(element, depth + 1);
+			if (data !== element) (copy ??= copyByIndex(value))[i] = data;
+		}
+	} else {
+		for (const key in value) {
+			const child = value[key];
+			if (child === null || typeof child !== 'object') continue;
+			const data = withoutTracked(child, depth + 1);
+			if (data === child) continue;
+			copy ??= prototype === ChangeSet.prototype ? Object.assign(new ChangeSet(), value) : { ...value };
+			copy[key] = data;
+		}
+	}
+	return copy ?? value;
+}
+// by index, since an array can have a constructor or methods of its own
+function copyByIndex(source) {
+	const copy = new Array(source.length);
+	for (let i = 0, l = source.length; i < l; i++) copy[i] = source[i];
+	return copy;
+}
+function editableData(value, depth: number) {
+	if (value === null || typeof value !== 'object') return value;
+	if (depth === MAX_DEPTH) throw TOO_DEEP;
+	const data = isTracked(value) ? collapseData(value) : value;
+	if (Array.isArray(data)) {
+		const copy = copyByIndex(data);
+		for (let i = 0, l = copy.length; i < l; i++) copy[i] = editableData(copy[i], depth + 1);
+		return copy;
+	}
+	if (!isPlainObject(data)) return detached(data);
+	const copy = { ...data };
+	for (const key in copy) copy[key] = editableData(copy[key], depth + 1);
+	return copy;
+}
+export { plainData as plainPayload };
+export function assignedFields(value) {
+	const state = value[TRACKED_STATE];
+	return state ? (state.getChanges() ?? {}) : value;
+}
+export function plainRoot(payload) {
+	return payload?.[TRACKED_STATE] ? plainData(payload) : payload;
 }
 const hasOwnProperty = Object.prototype.hasOwnProperty;
 // a data member named getRecord (JSON can carry one) does not make a value a tracked wrapper
 function isTracked(value) {
-	return typeof value?.getRecord === 'function';
+	return value?.[TRACKED_STATE] !== undefined || typeof value?.getRecord === 'function';
 }
 /**
  * Collapse the changed data and source/record data into single object
@@ -533,7 +744,7 @@ function isTracked(value) {
  * @param target
  * @returns
  */
-export function updateAndFreeze(target, changes = target.getChanges?.(), mergeOwnProperties = true) {
+export function updateAndFreeze(target, changes = target && stateOf(target).getChanges?.(), mergeOwnProperties = true) {
 	let mergedUpdatedObject: any;
 	if (!target) return changes;
 	if (isTracked(target) && target.constructor === Array && !Object.isFrozen(target)) {
@@ -549,13 +760,15 @@ export function updateAndFreeze(target, changes = target.getChanges?.(), mergeOw
 		}
 		return Object.freeze(mergedUpdatedObject);
 	}
+	target = stateOf(target);
+	mergedUpdatedObject = copyWithoutDeletedKeys(target);
 	// copy the changes into the merged updated object
 	for (const key in changes) {
 		// copy the source first so we have properties in the right order and can override them
 		if (!mergedUpdatedObject) mergedUpdatedObject = { ...(isTracked(target) ? target.getRecord() : target) };
 		let value = changes[key];
 		if (value && typeof value === 'object') {
-			if (value.__op__) {
+			if (isOperation(value)) {
 				// Resolve against the explicit operation registry, not the crdt.ts export namespace,
 				// so a crafted/corrupt `__op__` naming another export can't be invoked as an operation.
 				const operation = crdtOperations.operations[value.__op__];
@@ -569,7 +782,7 @@ export function updateAndFreeze(target, changes = target.getChanges?.(), mergeOw
 					harperLogger.warn(`Skipping unrecognized CRDT operation "${value.__op__}" on property "${key}"`);
 				}
 				continue;
-			} else value = updateAndFreeze(value);
+			} else if (isTracked(value)) value = updateAndFreeze(value);
 		}
 		mergedUpdatedObject[key] = value;
 	}
@@ -589,8 +802,10 @@ export function updateAndFreeze(target, changes = target.getChanges?.(), mergeOw
  * @returns
  */
 export function hasChanges(target) {
+	target = stateOf(target);
 	const source = target.getRecord?.();
 	if (source === undefined) return true; // if no original source then it is always a change
+	if (hasDeletedKeys(target)) return true;
 	if (target.constructor === Array) {
 		if (!source) return true;
 		if (target[HAS_ARRAY_CHANGES]) return true;
@@ -599,7 +814,7 @@ export function hasChanges(target) {
 			const sourceValue = source[i];
 			const targetValue = target[i];
 			if (sameValue(targetValue, sourceValue) || sameCopy(targetValue, sourceValue)) continue;
-			if (sourceValue && isTracked(targetValue) && targetValue.getRecord() === sourceValue) {
+			if (sourceValue && isTracked(targetValue) && stateOf(targetValue).getRecord() === sourceValue) {
 				if (hasChanges(targetValue)) return true;
 			} else return true;
 		}
@@ -612,7 +827,7 @@ export function hasChanges(target) {
 			if (value && typeof value === 'object') {
 				const sourceValue = source[key];
 				// could just be a copy, need to check
-				if (sourceValue && isTracked(value) && value.getRecord() === sourceValue) {
+				if (sourceValue && isTracked(value) && stateOf(value).getRecord() === sourceValue) {
 					if (hasChanges(value)) return true;
 				} else return true;
 			} else return true;
@@ -670,7 +885,7 @@ export function releaseOwnBaseline(target, patch, ownKeys = Object.keys(target))
 	}
 }
 function committedOwnValue(value) {
-	return isTracked(value) ? collapseData(value) : plainCopy(value);
+	return isTracked(value) ? collapseData(value) : plainCopy(plainData(value));
 }
 function removeOwnProperty(target, name: string) {
 	if (!hasOwnProperty.call(target, name)) return;
@@ -696,6 +911,14 @@ function plainCopy(value) {
 function isPlainData(value) {
 	const prototype = Object.getPrototypeOf(value);
 	return prototype === Object.prototype || prototype === Array.prototype || prototype === null;
+}
+// of any realm, since a component can run in a VM context with an Object of its own
+function isPlainObject(value) {
+	const prototype = Object.getPrototypeOf(value);
+	return (
+		prototype === ObjectPrototype ||
+		(prototype !== null && Object.getPrototypeOf(prototype) === null && Object.hasOwn(prototype, 'hasOwnProperty'))
+	);
 }
 function contentCopy(value) {
 	let copy;
@@ -749,9 +972,10 @@ export function collapseChanges(target, changes, includeOwnProperties: boolean |
 		let committed = value;
 		if (ownKeys.length > 0 && hasOwnChange(target, key)) committed = OMITTED;
 		else if (isTracked(value)) {
-			if (source && value.getRecord() === source[key] && !hasChanges(value)) committed = OMITTED;
-			else committed = value.constructor === Array ? materializeArray(value) : collapseData(value);
-		}
+			const state = stateOf(value);
+			if (source && state.getRecord() === source[key] && !hasChanges(state)) committed = OMITTED;
+			else committed = state.constructor === Array ? materializeArray(state) : collapseData(state);
+		} else committed = plainData(value);
 		if (committed !== value && patch === changes) {
 			patch = Object.create(null);
 			for (const priorKey in changes) {
@@ -806,7 +1030,7 @@ export function addToChanges(target, property: string, value: number | bigint, f
 	if (changes && Object.hasOwn(changes, property)) {
 		const prior = changes[property];
 		// a tracked wrapper that was only read is not a prior value
-		if (isTracked(prior) && prior.getRecord() === target.getRecord?.()?.[property] && !hasChanges(prior))
+		if (isTracked(prior) && stateOf(prior).getRecord() === target.getRecord?.()?.[property] && !hasChanges(prior))
 			target.set(property, new Addition(value));
 		else if (prior?.__op__ === 'add') target.set(property, new Addition(addDeltas(prior.value, value)));
 		else target.set(property, crdtOperations.addValues(prior, value));
@@ -877,6 +1101,7 @@ class TrackedArray extends Array {
 		this[TRACKED_ARRAY_RECORD] = record;
 		this[TRACKED_WRITABLE_OWNER] = writableOwner;
 		this[TRACKED_WRITABLE_GENERATION] = writableOwner?.[GET_TRACKED_WRITE_GENERATION]?.();
+		hasTrackedValues = true;
 	}
 	[ASSERT_TRACKED_WRITABLE]() {
 		this[TRACKED_WRITABLE_OWNER]?.[ASSERT_TRACKED_WRITABLE]?.(this[TRACKED_WRITABLE_GENERATION]);
