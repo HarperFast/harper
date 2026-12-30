@@ -65,8 +65,9 @@ export function resetRecordFiltersOnOpen(databasePath: string): void {
 let settled = false;
 
 /**
- * Called once this thread has loaded its components. Until then a table may still be given a source or
- * an index, and no cleanup scan lets a compaction remove its expired records.
+ * Called once this thread has loaded its components and, if it was held for a deployment, been admitted.
+ * Until then a table may still be given a source or an index, or its definition be refused with the
+ * deployment, and no cleanup scan lets a compaction remove its expired records.
  */
 export function tablesAreSettled(): void {
 	settled = true;

@@ -423,11 +423,11 @@ function startServers() {
 		if (isProcessShuttingDown()) return shutdownServers();
 		// not in loadRootComponents: a held worker's deferred components are still loading when that returns
 		await loadRuntimeModule('security/jsLoader').finishLockdown();
+		tablesAreSettled();
 		reportStartupPhase('binding listeners');
 		listening = listenOnPorts();
 	});
 	componentsLoadedResolve(ready);
-	loaded.then(tablesAreSettled, () => {});
 	const started = ready
 		.then(() => listening)
 		.then(() => {
