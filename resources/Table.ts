@@ -2554,7 +2554,7 @@ export function makeTable(options): TableResourceClass {
 	let maintenanceClosed = false;
 	let droppingTable = false;
 	// Writes whose put to the source the cache entry of their key does not reflect yet, by key stripe, for every
-	// thread of the process. See resources/DESIGN.md, source versions.
+	// thread of the process. While a key is counted, its entry is no base for a write (`sourceWriteBase`).
 	let pendingSourceWrites: Int32Array | undefined;
 	const ownPendingSourceWrites = new WeakMap<object, Map<number, number>>();
 	let createdTimeProperty: Attribute | undefined,
@@ -14971,8 +14971,10 @@ export function makeTable(options): TableResourceClass {
 		return release;
 	}
 	/**
-	 * The entry a put to a source without `patch` is merged onto, with the record's lock held until
-	 * `releaseWriteBase`; see resources/DESIGN.md, source versions.
+	 * The entry a put to a source without `patch` is merged onto: the committed one while a read would serve it and
+	 * no put it lacks is counted, else the source's own answer. The record's fill lock is held until
+	 * `releaseWriteBase`, once the put has ended: held until the commit, two transactions that write the same two
+	 * keys would wait on each other.
 	 */
 >>>>>>> 9f4df5814 (Apply partial updates of one cached record through a put-only source one at a time)
 	function sourceWriteBase(
