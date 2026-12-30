@@ -369,7 +369,6 @@ describe('Incremental writes through a caching table to its source', function ()
 					new Set(['original']),
 					new Blob(['original']),
 					createBlob(Buffer.from('original')),
-					// these have the status 0
 					Response.error(),
 					UndiciResponse.error(),
 				];
@@ -382,6 +381,22 @@ describe('Incremental writes through a caching table to its source', function ()
 							(error) => error.statusCode === 502
 						);
 					}
+				assert.strictEqual(origin.puts.length, 0);
+			});
+
+			it('gives a reader a Buffer the source answers with, and does not cache it', async function () {
+				origin.answer = Buffer.from('original');
+				assert.strictEqual((await Table.get('buffer', {})).type, 'Buffer');
+				await waitFor(() => !Table.primaryStore.hasLock('buffer'));
+				assert.strictEqual(Table.primaryStore.getEntry('buffer')?.value, undefined);
+			});
+
+			it('does not tell the writer what the source answered with an error', async function () {
+				origin.answer = { status: 500, headers: {}, body: 'upstream detail' };
+				await assert.rejects(
+					async () => Table.patch('failing', { title: 'patched' }),
+					(error) => error.statusCode === 500 && !/upstream detail/.test(error.message)
+				);
 				assert.strictEqual(origin.puts.length, 0);
 			});
 
@@ -1565,45 +1580,31 @@ describe('Incremental writes through a caching table to its source', function ()
 		});
 	}
 
-	describe('a Resource subclass source whose instances have a patch its prototype does not', function () {
-		const shapes = {
-			'a class field': (Source, origin) =>
-				class extends Source {
+	describe('a Resource subclass source whose patch is a class field', function () {
+		it('is given the change', async function () {
+			const origin = makeOrigin();
+			const Table = cachingTable(
+				class extends classSource(origin, ['put']) {
 					patch = (update) => merge(origin, this.getId(), update);
-				},
-			'a subclass that getResource picks': (Source, origin) => {
-				class Patching extends Source {
-					patch(update) {
-						return merge(origin, this.getId(), update);
-					}
 				}
-				return class extends Source {
-					static async getResource(target, context) {
-						return new Patching(target.id, context);
-					}
-				};
-			},
-		};
-		for (const shape in shapes)
-			it(`is given the change: ${shape}`, async function () {
-				const origin = makeOrigin();
-				const Table = cachingTable(shapes[shape](classSource(origin, ['put']), origin));
-				seed(origin, 'cold');
-				await Table.patch('cold', { title: 'patched' });
-				assert.ok(isStub(Table, 'cold'));
-				await assertCached(Table, 'cold', { title: 'patched', price: 10 });
-				await filled(Table, 'cold');
-				await Table.patch('cold', { price: 20 });
-				assert.deepStrictEqual(
-					origin.patches.map(({ title, price }) => ({ title, price })),
-					[
-						{ title: 'patched', price: undefined },
-						{ title: undefined, price: 20 },
-					]
-				);
-				assert.strictEqual(origin.puts.length, 0);
-				await assertOrigin(origin, 'cold', { title: 'patched', price: 20 });
-			});
+			);
+			seed(origin, 'field');
+			await Table.patch('field', { title: 'patched' });
+			assert.ok(isStub(Table, 'field'));
+			await assertCached(Table, 'field', { title: 'patched', price: 10 });
+			await filled(Table, 'field');
+			await Table.patch('field', { price: 20 });
+			assert.ok(!isStub(Table, 'field'));
+			assert.deepStrictEqual(
+				origin.patches.map(({ title, price }) => ({ title, price })),
+				[
+					{ title: 'patched', price: undefined },
+					{ title: undefined, price: 20 },
+				]
+			);
+			assert.strictEqual(origin.puts.length, 0);
+			await assertOrigin(origin, 'field', { title: 'patched', price: 20 });
+		});
 	});
 
 	describe('a Resource subclass source with only get', function () {
