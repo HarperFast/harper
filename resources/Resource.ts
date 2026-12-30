@@ -26,6 +26,7 @@ import { parseQuery } from './search.ts';
 import { RequestTarget } from './RequestTarget.ts';
 import { when, promiseNormalize } from '../utility/when.ts';
 import { registerLiveSubscription } from '../server/liveSubscriptionAuth.ts';
+import { gateResult } from '../server/liveStream.ts';
 import { rowAccessRulesVersion } from './rowAccess.ts';
 import type { JsonSchemaFragment } from './jsonSchemaTypes.ts';
 import { makeSchemaClass, type Contract, type SchemaClass } from './defineResource.ts';
@@ -1264,7 +1265,10 @@ const resolveUser = (_scope: unknown, username: string) =>
 	securityUser!.findAndValidateUser(username, undefined, false);
 const UNWATCHED_ATTRIBUTES = Symbol('unwatchedAttributes');
 
-/** Returns `subscription`, or a promise of it once a principal stale at admission has been rechecked. */
+/**
+ * Returns `subscription`, its stream read through a gate unless closing the stream stops it, or a promise of that once a
+ * principal stale at admission has been rechecked.
+ */
 function registerLiveSubscriptionForContext(
 	subscription: any,
 	resource: any,
@@ -1322,8 +1326,16 @@ function registerLiveSubscriptionForContext(
 			: UNWATCHED_ATTRIBUTES;
 	// the last current set found to hold every admitted attribute; the sets are shared and never mutated
 	let verifiedAttributes = admittedAttributes;
+	const { result, queue, gate } = gateResult(subscription);
+	// nothing is delivered after such a result, and nothing would tell the registry it is over
+	const deliveredAtOnce =
+		!queue &&
+		!gate &&
+		typeof subscription.end !== 'function' &&
+		typeof subscription.close !== 'function' &&
+		typeof subscription.on !== 'function';
 	const handle = registerLiveSubscription({
-		subscription,
+		...(gate ? { revoke: gate.revoke } : { subscription: queue ?? subscription }),
 		username,
 		// JWT exp of the bearer credential (set by the auth layer); undefined for password/mTLS/session.
 		authExpiresAt: user.authExpiresAt,
@@ -1394,6 +1406,8 @@ function registerLiveSubscriptionForContext(
 			return true;
 		},
 	});
+	if (gate) gate.onFinished = handle.unregister;
+	subscription = result;
 	let stale: boolean;
 	try {
 		// a latched principal with no role would otherwise deliver until its first recheck; a provider's principal may
@@ -1404,10 +1418,14 @@ function registerLiveSubscriptionForContext(
 	} catch {
 		stale = true;
 	}
-	if (!stale) return subscription;
+	if (!stale) {
+		if (deliveredAtOnce) handle.unregister();
+		return subscription;
+	}
 	// Admitted by records that changed before it registered, so the notification for that change may already
 	// have run without it: recheck before any delivery.
-	return handle.verify().then((outcome) => {
+	const verifying = deliveredAtOnce ? handle.verify().finally(handle.unregister) : handle.verify();
+	return verifying.then((outcome) => {
 		if (outcome === 'revoked') throw new AccessViolation(user);
 		// closed by its owner meanwhile, perhaps with a terminal error the caller acts on
 		return subscription;

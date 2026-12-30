@@ -57,6 +57,7 @@ import {
 import type { McpProfile } from './transport.ts';
 import { canRoleInvokeOperation } from './operationVisibility.ts';
 import type { RecheckPass } from '../../server/liveSubscriptionAuth.ts';
+import { releaseStream, type StreamReader } from '../../server/liveStream.ts';
 import type { User } from '../../security/user.ts';
 
 interface ParamRouteEntry {
@@ -556,6 +557,7 @@ function changeStreamSubscription(
 		release(uri, () => stream.end?.());
 		throw err;
 	}
+	const reader: StreamReader = { iterator };
 	if (requireRelease && typeof stream.end !== 'function') {
 		const unreleasable =
 			typeof iterator.return !== 'function'
@@ -583,7 +585,7 @@ function changeStreamSubscription(
 				harperLogger.trace(`MCP subscription ${uri} stop callback: ${describeError(err)}`);
 			}
 		}
-		release(uri, () => (typeof stream.end === 'function' ? stream.end() : iterator.return?.()));
+		release(uri, () => releaseStream(stream, reader));
 	};
 	return {
 		start(onUpdate) {
