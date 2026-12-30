@@ -1,6 +1,6 @@
 const assert = require('node:assert');
 const { EventEmitter, getEventListeners } = require('node:events');
-const { PassThrough, Readable, Stream } = require('node:stream');
+const { PassThrough, pipeline, Readable, Stream } = require('node:stream');
 const { types } = require('node:util');
 const testUtils = require('../testUtils');
 
@@ -180,6 +180,7 @@ const RESPONSES = {
 			{ headers: { 'x-custom': 'kept' } }
 		),
 };
+const neverSettles = () => ({ headers: {}, body: new Promise(() => {}) });
 
 describe('A live subscription to a stream that closing does not stop', function () {
 	let mqtt, httpHandler, webSocketListener, users;
@@ -326,21 +327,25 @@ describe('A live subscription to a stream that closing does not stop', function 
 		if (body instanceof ReadableStream) body = Readable.fromWeb(body);
 		else if (!(body instanceof Readable)) body = Readable.from(body);
 		let text = '';
-		body.on('data', (chunk) => (text += chunk));
-		body.on('error', (error) => (text += `error: ${error.message}`));
+		let failure;
+		const sent = new PassThrough();
+		sent.on('data', (chunk) => (text += chunk));
+		// as server/http.ts does, which destroys the body with an error when the client disconnects
+		pipeline(body, sent, (error) => (failure = error));
 		return {
 			response,
 			received: () => {
 				assert.doesNotMatch(text, /error/);
+				assert.ok(!failure || sent.destroyed, failure);
 				return Array.from(text.matchAll(/^data: (.*)$/gm), ([, data]) => {
 					const parsed = JSON.parse(data);
 					return (parsed.value ?? parsed).n;
 				});
 			},
-			ended: () => body.readableEnded,
+			ended: () => sent.readableEnded || sent.destroyed,
 			async disconnect() {
-				body.destroy();
-				await turn();
+				sent.destroy();
+				for (let i = 0; i < 5; i++) await turn();
 			},
 		};
 	}
@@ -609,7 +614,6 @@ describe('A live subscription to a stream that closing does not stop', function 
 	});
 
 	it('does not track a stream whose HEAD request is answered', async () => {
-		const neverSettles = () => ({ headers: {}, body: new Promise(() => {}) });
 		for (const make of [STREAMS['an async generator'], ...Object.values(RESPONSES), neverSettles]) {
 			const path = `LiveStream${++sequence}`;
 			resources.set(
@@ -729,35 +733,45 @@ describe('A live subscription to a stream that closing does not stop', function 
 		assert.strictEqual(tracked(), 0);
 	});
 
-	it('settles a promised body that never does, once its user is dropped or its client disconnects', async () => {
-		const neverSettles = resourceReturning(() => ({ headers: {}, body: new Promise(() => {}) }));
+	it('settles a promised body that never does, once its user is dropped', async () => {
 		const user = await nextUser();
-		const revoked = await neverSettles.connect('a', null, { user, authorize: true });
+		const revoked = await resourceReturning(neverSettles).connect('a', null, { user, authorize: true });
 		await drop(user);
 		assert.strictEqual(await revoked.body, null);
 		assert.strictEqual(tracked(), 0);
+	});
 
-		const client = new AbortController();
-		const context = { user: await keptUser(), authorize: true, signal: client.signal };
-		const abandoned = await neverSettles.connect('a', null, context);
-		assert.strictEqual(tracked(), 1);
-		client.abort();
-		assert.strictEqual(await abandoned.body, null);
+	it('is untracked when the request it was opened with is aborted, though nothing has let go of the stream', async () => {
+		for (const make of [...Object.values(STREAMS), ...Object.values(RESPONSES), neverSettles]) {
+			const client = new AbortController();
+			const context = { user: await keptUser(), authorize: true, signal: client.signal };
+			const connect = async (source) => resourceReturning(() => make(source)).connect('a', null, context);
+			const result = await connect(new Source());
+			assert.strictEqual(tracked(), 1, make.toString());
+			assert.strictEqual(getEventListeners(client.signal, 'abort').length, 1);
+			client.abort();
+			assert.strictEqual(tracked(), 0, make.toString());
+			assert.strictEqual(getEventListeners(client.signal, 'abort').length, 0);
+			if (make === neverSettles) assert.strictEqual(await result.body, null);
+
+			await connect(new Source());
+			assert.strictEqual(tracked(), 0, `${make} is tracked for a client that is gone already`);
+		}
+	});
+
+	it('gates both what HTTP sends of a result and what others iterate of it', async () => {
+		const user = await nextUser();
+		const sources = [new Source(), new Source()];
+		const result = Object.assign(values(sources[0]), { headers: {}, body: values(sources[1]) });
+		const view = await resourceReturning(() => result).connect('a', null, { user, authorize: true });
+		assert.strictEqual(view.body, view.body);
+		const reads = [view.next(), view.body.next()];
+		await drop(user);
+		assert.deepStrictEqual(await Promise.all(reads), [
+			{ value: undefined, done: true },
+			{ value: undefined, done: true },
+		]);
 		assert.strictEqual(tracked(), 0);
-		assert.strictEqual((await neverSettles.connect('a', null, context)).body instanceof Promise, true);
-		assert.strictEqual(tracked(), 0, 'a client that was gone already is tracked');
-
-		const settling = new AbortController();
-		const { promise, resolve } = Promise.withResolvers();
-		const { body } = await resourceReturning(() => ({ headers: {}, body: promise })).connect('a', null, {
-			user: await keptUser(),
-			authorize: true,
-			signal: settling.signal,
-		});
-		assert.strictEqual(getEventListeners(settling.signal, 'abort').length, 1);
-		resolve(new IterableEventQueue());
-		await releaseStream(await body);
-		assert.strictEqual(getEventListeners(settling.signal, 'abort').length, 0);
 	});
 
 	it('writes the head of a response whose body it gates', async () => {
@@ -941,9 +955,12 @@ describe('liveStream.ts', () => {
 			assert.strictEqual(finished(), 1);
 		});
 
-		it('has no throw() for an iterator without one', () => {
-			const { view } = gated({ [Symbol.asyncIterator]: () => ({ next: () => new Promise(() => {}) }) });
-			assert.strictEqual(view[Symbol.asyncIterator]().throw, undefined);
+		it('returns an iterator that has no throw() when its consumer throws', async () => {
+			let returned = 0;
+			const own = { next: async () => ({ value: 1, done: false }), return: async () => (returned++, { done: true }) };
+			const { view, finished } = gated({ [Symbol.asyncIterator]: () => own });
+			await assert.rejects(view[Symbol.asyncIterator]().throw(new Error('thrown')), /thrown/);
+			assert.deepStrictEqual([returned, finished()], [1, 1]);
 		});
 
 		it('returns a settled step as the iterator does, and stops a synchronous generator', () => {
@@ -1065,6 +1082,26 @@ describe('liveStream.ts', () => {
 				);
 			}
 			assert.strictEqual(gated({ async *[Symbol.asyncIterator]() {}, map: () => 'text' }).view.map(), 'text');
+		});
+
+		it('takes a throw() during a read for its consumer leaving, as a destroyed pipeline’s is', async () => {
+			let released = false;
+			const { view, finished } = gated(
+				(async function* () {
+					try {
+						yield 1;
+					} finally {
+						released = true;
+					}
+				})()
+			);
+			const pending = view.next();
+			const thrown = view.throw(new Error('Premature close'));
+			assert.deepStrictEqual(await pending, { value: undefined, done: true });
+			await assert.rejects(thrown, /Premature close/);
+			assert.strictEqual(finished(), 1);
+			await turn();
+			assert.strictEqual(released, true);
 		});
 
 		it('returns an iterator whose read failed, as it may clean up only there', async () => {

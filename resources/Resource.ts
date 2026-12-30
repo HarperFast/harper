@@ -1336,7 +1336,7 @@ function registerLiveSubscriptionForContext(
 	} catch {
 		stale = true;
 	}
-	const { result, queue, gate } = gateResult(subscription, context);
+	const { result, queue, gate } = gateResult(subscription);
 	// nothing is delivered after such a result, and nothing would tell the registry it is over
 	const deliveredAtOnce =
 		!queue &&
@@ -1418,6 +1418,7 @@ function registerLiveSubscriptionForContext(
 			return true;
 		},
 	});
+	gate?.endWith((context as any)?.signal);
 	return handOn(result, handle, deliveredAtOnce ? DELIVERED : gate, stale, user);
 }
 

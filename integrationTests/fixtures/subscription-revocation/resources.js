@@ -45,3 +45,21 @@ export class TickerResponse extends Resource {
 		return new Response(body, { headers: { 'content-type': 'text/event-stream' } });
 	}
 }
+
+let released = 0;
+/** Its stream waits for good after one message, and counts how often Harper lets go of one. */
+export class Held extends Resource {
+	allowRead(user) {
+		return Boolean(user);
+	}
+	get() {
+		return { released };
+	}
+	connect() {
+		const stream = (async function* () {
+			yield { type: 'message', id: 'held', value: { n: 1 } };
+			await new Promise(() => {});
+		})();
+		return Object.assign(stream, { end: () => released++ });
+	}
+}

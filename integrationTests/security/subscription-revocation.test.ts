@@ -628,6 +628,26 @@ suite('Live subscription re-authorization (#1414)', { skip: skipSuite }, (ctx: C
 		});
 	});
 
+	test('a client that disconnects lets go of a stream that is still waiting', async () => {
+		const authorization = 'Basic ' + Buffer.from(`${OBS.username}:${OBS.password}`).toString('base64');
+		const releases = async () => {
+			const response = await fetch(new URL('/Held/any', restURL), {
+				headers: { authorization, accept: 'application/json' },
+			});
+			return (await response.json()).released;
+		};
+		const events = openSse(restURL, '/Held/any', { Authorization: authorization });
+		try {
+			ok(await waitFor(() => events.count() === 1), `no event was delivered (status ${events.status()})`);
+			strictEqual(await releases(), 0);
+		} finally {
+			events.close();
+		}
+		const deadline = Date.now() + 6000;
+		while ((await releases()) === 0 && Date.now() < deadline) await sleep(50);
+		strictEqual(await releases(), 1);
+	});
+
 	test('a scoped-token subscription survives rechecks and terminates at token expiry', async () => {
 		// A scoped token's attribution username is not a real hdb_user, so the recheck must use the
 		// token's embedded role — not re-resolve by name. Read is granted via the operations allowlist

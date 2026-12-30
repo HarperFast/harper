@@ -149,6 +149,7 @@ class StreamGate {
 	#lastReader: GatedReader | undefined;
 	/** What was put on the stream's emitter for the subscriber, by [emitter, event, listener]. */
 	#listeners: [any, string, any][] = [];
+	#signal: AbortSignal | undefined;
 	#released = false;
 	finished = false;
 
@@ -161,6 +162,18 @@ class StreamGate {
 		if (this.finished) onFinished();
 		else this.#onFinished = onFinished;
 	}
+
+	/** Lets go of the stream when the client's request is aborted, as one that waits may not see its reader leave. */
+	endWith(signal: AbortSignal | undefined): void {
+		if (typeof signal?.addEventListener !== 'function') return;
+		if (signal.aborted) return this.#abandon();
+		signal.addEventListener('abort', this.#abandon);
+		this.#signal = signal;
+	}
+
+	readonly #abandon = (): void => {
+		new Promise((resolve) => resolve(this.release())).catch(logLateFailure);
+	};
 
 	/** Stops delivery now; the stream's own release may finish later, or never. */
 	readonly release = (): any => {
@@ -184,6 +197,7 @@ class StreamGate {
 		const onFinished = this.#onFinished;
 		this.#onFinished = undefined;
 		onFinished?.();
+		this.#signal?.removeEventListener('abort', this.#abandon);
 		for (const [emitter, event, listener] of this.#listeners.splice(0)) {
 			try {
 				emitter.removeListener(event, listener);
@@ -268,6 +282,7 @@ class StreamGate {
 	}
 
 	#proxy(source: any): any {
+		const contents: Record<string, any> = {};
 		// for a stream that is its own iterator, as a generator is
 		let ownReader: GatedReader | undefined;
 		// not a proxy of the stream itself, whose own frozen members a trap may not replace
@@ -276,6 +291,8 @@ class StreamGate {
 				if (key === HOLD) return this;
 				if (Object.hasOwn(own, key)) return own[key];
 				const member = source[key];
+				// HTTP sends these of a result that has headers, though others iterate it
+				if ((key === 'body' || key === 'data') && isStream(member)) return (contents[key] ??= this.view(member));
 				if (typeof member !== 'function' || key === 'constructor') return member;
 				switch (key) {
 					case Symbol.asyncIterator:
@@ -338,7 +355,6 @@ class GatedReader implements StreamReader {
 	open = false;
 	declare iterator: AsyncIterator<any> | null | undefined;
 	declare returned: boolean | undefined;
-	declare throw: ((error: any) => any) | undefined;
 
 	constructor(gate: StreamGate, source: any, sync: boolean) {
 		this.#gate = gate;
@@ -353,7 +369,6 @@ class GatedReader implements StreamReader {
 	}
 
 	#describe(iterator: any): void {
-		this.throw = typeof iterator?.throw === 'function' ? (error) => this.#step('throw', error) : undefined;
 		Object.defineProperty(this, Symbol.toStringTag, { value: iterator?.[Symbol.toStringTag], configurable: true });
 	}
 
@@ -367,6 +382,15 @@ class GatedReader implements StreamReader {
 
 	next(value?: any): any {
 		return this.#step('next', value);
+	}
+
+	throw(error: any): any {
+		if (!this.open) return this.#settled(DONE);
+		if (this.#pending.size === 0 && typeof this.iterator?.throw === 'function') return this.#step('throw', error);
+		// what is destroyed while it reads, as a piped body is, has left; a generator would queue this behind that read
+		new Promise((resolve) => resolve(this.return())).catch(logLateFailure);
+		if (this.#sync) throw error;
+		return Promise.reject(error);
 	}
 
 	#settled(step: any): any {
@@ -491,7 +515,7 @@ const queueHold = (queue: IterableEventQueue) => ({ release: () => releaseQueue(
  * A hold on a body that is still a promise, as a listener may stream what it settles to. It may never settle, so what is
  * handed on settles, with no body, once its subscriber is gone.
  */
-function holdPromised(promise: any, signal: AbortSignal | undefined): { result: Promise<any>; gate: StreamGate } {
+function holdPromised(promise: any): { result: Promise<any>; gate: StreamGate } {
 	const { promise: result, resolve, reject } = Promise.withResolvers<any>();
 	const gate = new StreamGate({ [HOLD]: { release: () => resolve(null) } });
 	const finish = () => gate.finish();
@@ -506,7 +530,6 @@ function holdPromised(promise: any, signal: AbortSignal | undefined): { result: 
 		resolve(result);
 	};
 	Promise.resolve(promise)
-		.finally(() => signal?.removeEventListener('abort', gate.release))
 		.then(settled)
 		.catch((error) => {
 			if (gate.finished) logLateFailure(error);
@@ -516,22 +539,15 @@ function holdPromised(promise: any, signal: AbortSignal | undefined): { result: 
 	// what reads the body reports this; a response that is refused is read by nothing
 	result.catch(ignore);
 	Object.assign(result, { [HOLD]: gate });
-	if (signal?.aborted) gate.release();
-	else signal?.addEventListener('abort', gate.release);
 	return { result, gate };
 }
 
 /**
  * Finds the stream that a `subscribe()` or `connect()` result delivers: the result itself or, over HTTP, the `body` or
  * `data` of a response-like one. Returns the `queue` if closing it stops it and otherwise the `gate` on the stream, with
- * the `result` to hand on in place of the resource's own. `context` is the request's, whose `signal` tells of its client's
- * disconnect.
+ * the `result` to hand on in place of the resource's own.
  */
-export function gateResult(
-	result: any,
-	context?: any,
-	depth = 0
-): { result: any; queue?: IterableEventQueue; gate?: StreamGate } {
+export function gateResult(result: any, depth = 0): { result: any; queue?: IterableEventQueue; gate?: StreamGate } {
 	if (!result || typeof result !== 'object') return { result };
 	if (stopsWhenClosed(result)) return { result, queue: result };
 	if (isStream(result)) {
@@ -547,9 +563,7 @@ export function gateResult(
 	if (!headers && typeof content?.[Symbol.asyncIterator] !== 'function' && typeof content?.next !== 'function')
 		return { result };
 	const held: ReturnType<typeof gateResult> =
-		carrier === 'body' && typeof content.then === 'function'
-			? holdPromised(content, context?.signal)
-			: gateResult(content, context, depth + 1);
+		carrier === 'body' && typeof content.then === 'function' ? holdPromised(content) : gateResult(content, depth + 1);
 	const { queue, gate } = held;
 	if (!queue && !gate) return { result };
 	const response = withContent(result, carrier, held.result);
