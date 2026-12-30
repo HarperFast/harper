@@ -4,6 +4,7 @@ const {
 	shutdownDrainsHaveWork,
 	runShutdownDrains,
 	getShutdownDrainCeilingMs,
+	getMqttDisconnectWindowMs,
 	boundedTerminateDelay,
 	getProcessShutdownTimeoutMs,
 	shutdownDrainDeadline,
@@ -79,6 +80,21 @@ describe('shutdownDrain', () => {
 			assert.equal(getShutdownDrainCeilingMs(), 600_000);
 			env.setProperty(CONFIG_PARAMS.REPLICATION_BLOBSENDDRAINTIMEOUT, -5);
 			assert.equal(getShutdownDrainCeilingMs(), 600_000);
+		});
+	});
+
+	describe('getMqttDisconnectWindowMs', () => {
+		afterEach(() => env.setProperty(CONFIG_PARAMS.MQTT_SHUTDOWNDISCONNECTWINDOW, undefined));
+
+		it('defaults to two seconds, and an explicit 0 turns the window off', () => {
+			for (const unset of [undefined, null, '', -1, 'soon']) {
+				env.setProperty(CONFIG_PARAMS.MQTT_SHUTDOWNDISCONNECTWINDOW, unset);
+				assert.equal(getMqttDisconnectWindowMs(), 2000);
+			}
+			env.setProperty(CONFIG_PARAMS.MQTT_SHUTDOWNDISCONNECTWINDOW, '30000');
+			assert.equal(getMqttDisconnectWindowMs(), 30_000);
+			env.setProperty(CONFIG_PARAMS.MQTT_SHUTDOWNDISCONNECTWINDOW, 0);
+			assert.equal(getMqttDisconnectWindowMs(), 0);
 		});
 	});
 
