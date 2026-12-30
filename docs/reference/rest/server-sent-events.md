@@ -139,7 +139,7 @@ export class ConversationFeed extends Resource {
 }
 ```
 
-`request.lastEventId` is `undefined` when the client sent no `Last-Event-ID`.
+`request.lastEventId` is `undefined` when the client sent no `Last-Event-ID`. This `connect()` is `static`, so Harper does not end its stream when the user [loses access](#connect-handler).
 
 ### Upgrading a Cluster
 

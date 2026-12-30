@@ -76,10 +76,10 @@ function ignoreErrors(stream: any): void {
 	if (!stream.listeners?.('error').includes(ignore)) stream.on('error', ignore);
 }
 
-function destroyNodeStream(stream: any): void {
+function destroyNodeStream(stream: any): any {
 	// an error its teardown emits is uncaught if nothing is reading it
 	ignoreErrors(stream);
-	stream.destroy?.();
+	return stream.destroy?.();
 }
 
 function openIterator(stream: any): any {
@@ -129,8 +129,9 @@ function openIterator(stream: any): any {
 			return iterator.next();
 		},
 		return: async (value: any) => {
-			destroyNodeStream(stream);
+			const destroying = destroyNodeStream(stream);
 			readable.destroy();
+			await destroying;
 			return { value, done: true };
 		},
 	};
@@ -157,7 +158,6 @@ class StreamGate {
 		this.source = source;
 	}
 
-	/** Calls back once, when the subscriber can no longer be delivered to. */
 	whenFinished(onFinished: () => void): void {
 		if (this.finished) onFinished();
 		else this.#onFinished = onFinished;
@@ -248,7 +248,7 @@ class StreamGate {
 	 */
 	view(source: any = this.source): any {
 		if (typeof source.then === 'function')
-			return source.then((settled: any) => (isStream(settled) ? this.view(settled) : settled));
+			return source.then((settled: any) => (this.finished ? null : isStream(settled) ? this.view(settled) : settled));
 		if (source instanceof ReadableStream) {
 			const reader = this.#read(source, () => openIterator(source));
 			const stream = new ReadableStream(
@@ -561,8 +561,9 @@ export function gateResult(result: any, depth = 0): { result: any; queue?: Itera
 	}
 	// `data` with a content type can itself be the `data` of a response
 	if ((!headers && typeof contentType !== 'string') || depth > 1) return { result };
-	const carrier = headers && result.body ? 'body' : 'data';
-	const content = result[carrier];
+	const body = headers && result.body;
+	const carrier = body ? 'body' : 'data';
+	const content = body || result.data;
 	// without headers, HTTP sends only this kind of `data` as a body, and serializes any other as a value
 	if (!headers && typeof content?.[Symbol.asyncIterator] !== 'function' && typeof content?.next !== 'function')
 		return { result };

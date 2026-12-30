@@ -1283,8 +1283,10 @@ function registerLiveSubscriptionForContext(
 	// Internal watchers and replication have no user principal, and no record backs the local
 	// principal — nothing to re-authorize.
 	if (!username || securityUser!.isLocalPrincipal(user)) return subscription;
-	// no subscription, or one already closed (a refused resume): nothing will be delivered to revoke
-	if (!subscription || typeof subscription !== 'object' || subscription.closed) return subscription;
+	if (!subscription || typeof subscription !== 'object') return subscription;
+	// already closed (a refused resume): nothing will be delivered to revoke. A stream's own `closed` can be a promise
+	const carriesContent = subscription.headers && (subscription.body || subscription.data);
+	if (subscription.closed === true && !carriesContent) return subscription;
 	const {
 		cloneUserView,
 		hasRecordProvenance,

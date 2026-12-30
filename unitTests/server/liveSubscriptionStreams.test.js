@@ -759,6 +759,24 @@ describe('A live subscription to a stream that closing does not stop', function 
 		}
 	});
 
+	it('ends a stream whose own `closed` is a promise or a method, and the body of a queue that is closed', async () => {
+		const closedQueue = Object.assign(new IterableEventQueue(), { headers: {}, body: values(new Source()) });
+		closedQueue.close();
+		for (const result of [
+			Object.assign(values(new Source()), { closed: new Promise(() => {}) }),
+			Object.assign(values(new Source()), { closed: () => false }),
+			closedQueue,
+		]) {
+			const user = await nextUser();
+			const view = await resourceReturning(() => result).connect('a', null, { user, authorize: true });
+			assert.strictEqual(tracked(), 1);
+			const pending = (view.body ?? view).next();
+			await drop(user);
+			assert.deepStrictEqual(await pending, { value: undefined, done: true });
+			assert.strictEqual(tracked(), 0);
+		}
+	});
+
 	it('gates both what HTTP sends of a result and what others iterate of it', async () => {
 		const over = { value: undefined, done: true };
 		for (const makeOuter of [() => values(new Source()), () => new IterableEventQueue()]) {
@@ -1401,6 +1419,8 @@ describe('liveStream.ts', () => {
 			releaseStream(stream);
 			assert.strictEqual(stream.destroyed, true);
 			await waitFor(() => stream.closed);
+			const failingLate = Object.assign(new Stream(), { destroy: async () => failing('destroy()')() });
+			await assert.rejects(releaseStream(failingLate), /destroy\(\) failed/);
 			assert.strictEqual(stream.writableEnded, false);
 		});
 	});
