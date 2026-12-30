@@ -1,5 +1,10 @@
 #!/usr/bin/env node
 import '../server/threads/nativeAddonGuard.ts';
+
+// Must stay the first import after the native-addon guard — it sizes libuv's thread pool before
+// anything below can initialize it.
+import './uvThreadPool.ts';
+
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { createRequire } from 'node:module';
