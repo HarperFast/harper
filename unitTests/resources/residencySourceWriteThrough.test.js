@@ -670,6 +670,36 @@ describe('Residency-backed partial writes in put-only source fallback (harper#57
 		assert.strictEqual(rafUpdated.sku, 'raf-sku');
 	});
 
+	it('hands source.put plain data when the fresh source record or the patch holds nested objects of a tracked record', async () => {
+		const withMeta = {
+			extraAttributes: [
+				{ name: 'meta', type: 'Any' },
+				{ name: 'extra', type: 'Any' },
+			],
+		};
+		const Origin = makeTable(withMeta);
+		const Cache = makeTable(withMeta);
+		await Origin.put('rec', { id: 'rec', title: 'v1', meta: { a: { deep: 1 } }, extra: { b: { deep: 2 } } });
+		let sourced, patch;
+		await transaction(async (context) => {
+			const record = await Origin.update('rec', context);
+			sourced = { id: 'rec', title: 'v1', meta: { ...record.meta } };
+			patch = { extra: { ...record.extra } };
+		});
+		assert.strictEqual(typeof sourced.meta.a.getRecord, 'function');
+		assert.strictEqual(typeof patch.extra.b.getRecord, 'function');
+		const received = [];
+		Cache.setResidencyById(() => undefined);
+		Cache.sourcedFrom({ get: () => sourced, put: (id, record) => void received.push(record) });
+
+		await Cache.patch('rec', patch);
+		assert.strictEqual(received.length, 1);
+		assert.strictEqual(received[0].meta.a.getRecord, undefined);
+		assert.strictEqual(received[0].extra.b.getRecord, undefined);
+		assert.deepStrictEqual(structuredClone(received[0].meta), { a: { deep: 1 } });
+		assert.deepStrictEqual(structuredClone(received[0].extra), { b: { deep: 2 } });
+	});
+
 	it('isolates async context across same-tick queued throttled source reads', async () => {
 		const Origin = makeTable();
 		const Cache = makeTable();

@@ -27,7 +27,6 @@ import {
 	ResidencyPlacementError,
 } from './residencyMaps.ts';
 import { isDeepStrictEqual, types as utilTypes } from 'node:util';
-import { AsyncLocalStorage } from 'node:async_hooks';
 import { SOURCE_SYMBOL } from 'structon';
 import { createHash, randomUUID } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
@@ -14327,18 +14326,16 @@ export function makeTable(options): TableResourceClass {
 		return (entry as Entry)?.value ?? null;
 	});
 	const defaultGetResidency = TableResource.getResidency;
-	const rawThrottledCallToSource = throttle(
-		async (source, id, sourceContext, existingEntry, runInCallerScope: <T>(fn: () => T) => T) => {
+	const throttledCallToSource = throttle(
+		async (source, id, sourceContext, existingEntry) => {
 			// call the data source if it exists and will fulfill our request for data
-			const resolvedData = await runInCallerScope(() => {
-				if (source && source.get && (!source.get.reliesOnPrototype || source.prototype.get)) {
-					if (source.available?.(existingEntry) !== false) {
-						sourceContext.source = source;
-						return source.get(id, sourceContext);
-					}
+			if (source && source.get && (!source.get.reliesOnPrototype || source.prototype.get)) {
+				if (source.available?.(existingEntry) !== false) {
+					sourceContext.source = source;
+					const resolvedData = await source.get(id, sourceContext);
+					if (resolvedData) return resolvedData;
 				}
-			});
-			if (resolvedData) return resolvedData;
+			}
 		},
 		() => {
 			throw new ServerError('Service unavailable, exceeded request queue limit for resolving cache record', 503);
@@ -14346,8 +14343,6 @@ export function makeTable(options): TableResourceClass {
 		undefined,
 		`cache resolution for ${tableName}`
 	);
-	const throttledCallToSource = (source, id, sourceContext, existingEntry) =>
-		rawThrottledCallToSource(source, id, sourceContext, existingEntry, AsyncLocalStorage.snapshot());
 
 	defaultAllowReads.add(TableResource.prototype.allowRead);
 	try {
@@ -17321,7 +17316,7 @@ export function makeTable(options): TableResourceClass {
 				502
 			);
 		}
-		return raw;
+		return plainPayload(raw);
 	}
 	function putMergedToSource(
 		source: any,
