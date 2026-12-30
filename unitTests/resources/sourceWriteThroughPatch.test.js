@@ -374,10 +374,14 @@ describe('Incremental writes through a caching table to its source', function ()
 					UndiciResponse.error(),
 				];
 				for (origin.answer of answers)
-					await assert.rejects(
-						async () => Table.patch('fieldless', { title: 'patched' }),
-						(error) => error.statusCode === 502
-					);
+					for (const readFirst of [false, true]) {
+						// some of these cannot be read either
+						if (readFirst) await Promise.allSettled([Table.get('fieldless', {})]);
+						await assert.rejects(
+							async () => Table.patch('fieldless', { title: 'patched' }),
+							(error) => error.statusCode === 502
+						);
+					}
 				assert.strictEqual(origin.puts.length, 0);
 			});
 
@@ -1560,6 +1564,47 @@ describe('Incremental writes through a caching table to its source', function ()
 			});
 		});
 	}
+
+	describe('a Resource subclass source whose instances have a patch its prototype does not', function () {
+		const shapes = {
+			'a class field': (Source, origin) =>
+				class extends Source {
+					patch = (update) => merge(origin, this.getId(), update);
+				},
+			'a subclass that getResource picks': (Source, origin) => {
+				class Patching extends Source {
+					patch(update) {
+						return merge(origin, this.getId(), update);
+					}
+				}
+				return class extends Source {
+					static async getResource(target, context) {
+						return new Patching(target.id, context);
+					}
+				};
+			},
+		};
+		for (const shape in shapes)
+			it(`is given the change: ${shape}`, async function () {
+				const origin = makeOrigin();
+				const Table = cachingTable(shapes[shape](classSource(origin, ['put']), origin));
+				seed(origin, 'cold');
+				await Table.patch('cold', { title: 'patched' });
+				assert.ok(isStub(Table, 'cold'));
+				await assertCached(Table, 'cold', { title: 'patched', price: 10 });
+				await filled(Table, 'cold');
+				await Table.patch('cold', { price: 20 });
+				assert.deepStrictEqual(
+					origin.patches.map(({ title, price }) => ({ title, price })),
+					[
+						{ title: 'patched', price: undefined },
+						{ title: undefined, price: 20 },
+					]
+				);
+				assert.strictEqual(origin.puts.length, 0);
+				await assertOrigin(origin, 'cold', { title: 'patched', price: 20 });
+			});
+	});
 
 	describe('a Resource subclass source with only get', function () {
 		let Table, origin;
