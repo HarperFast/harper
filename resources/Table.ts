@@ -712,8 +712,12 @@ function isServableToWaiter(entry: Partial<Entry> | undefined): boolean {
 	);
 }
 // What getFromSource stores for a source that answers with a Response: a reader is given its body.
-function isStoredResponse(record: any): boolean {
-	return Boolean(record.headers && ('data' in record || record.body instanceof Blob));
+// A computed name hides what was stored under it, and its resolver can throw: it counts as a Response's.
+function isStoredResponse(record: any, computed?: Set<string>): boolean {
+	return Boolean(
+		(computed?.has('headers') || record.headers) &&
+		('data' in record || computed?.has('body') || record.body instanceof Blob)
+	);
 }
 // Bytes and lists have no fields a put could be merged from.
 function holdsFields(value: any): boolean {
@@ -14871,10 +14875,20 @@ export function makeTable(options): TableResourceClass {
 		return new ServerError(`The source took too long to supply record ${id} of ${tableName} for a write`, 503);
 	}
 <<<<<<< HEAD
+<<<<<<< HEAD
 >>>>>>> ec4749985 (Allocate the write hand-off only for a read that is a write's base)
 	/** The entry a put to a source without `patch` is merged onto; see resources/DESIGN.md, source versions. */
 >>>>>>> fd1433fc6 (Order source writes per key, keep the write-base read strict, and log every origin-held stub as an invalidation)
 =======
+=======
+	function assertHoldsFields(id: Id, answer: any) {
+		if (!holdsFields(answer))
+			throw new ServerError(
+				`The source answered a read of record ${id} of ${tableName} with something that is not a record`,
+				502
+			);
+	}
+>>>>>>> a3a4db334 (Recognize a cached Response where the table computes one of its fields)
 	function pendingSourceWriteCounts(): Int32Array {
 		return (pendingSourceWrites ??= new Int32Array(
 			(primaryStore as any).getUserSharedBuffer(
@@ -15008,10 +15022,8 @@ export function makeTable(options): TableResourceClass {
 			try {
 				// the count is read first: a write counts itself out after its commit, which the read below then sees
 				if (!sourceWritePending(id, write, transaction)) local = latestCommittedEntry(id);
-				// a resolver of that name keeps a Response from being stored, and must not run for this write
 				servable =
-					isServableToWaiter(local) &&
-					(primaryStore.encoder.resolvedAttributeNames?.has('headers') || !isStoredResponse(local.value));
+					isServableToWaiter(local) && !isStoredResponse(local.value, primaryStore.encoder.resolvedAttributeNames);
 			} catch (error) {
 				releaseRecordLock(id);
 				throw error;
@@ -15928,10 +15940,10 @@ export function makeTable(options): TableResourceClass {
 			if (heldFill) heldFill.waiters--;
 			// a write's base is the source's answer to this request, not another request's fill
 			if (writeBase) return getFromSource(source, id, undefined, context, target, false, true);
-			// what a write that held the lock left in the cache is no answer of the source
-			if (context?.noCache && (!heldFill || heldFill.writeBase))
-				return getFromSource(source, id, primaryStore.getEntry(id), context, target);
 			const entry = primaryStore.getEntry(id);
+			// a write held the lock, and the entry this request refused is still there
+			if (context?.noCache && (!heldFill || heldFill.writeBase) && entry?.version === existingVersion)
+				return getFromSource(source, id, entry, context, target);
 			if (!isServableToWaiter(entry)) {
 				const outcome = heldFill?.source === source ? heldFill.outcome : undefined;
 				if (
@@ -16060,8 +16072,11 @@ export function makeTable(options): TableResourceClass {
 					if (expirationMs && sourceContext.expiresAt == undefined) sourceContext.expiresAt = Date.now() + expirationMs;
 					if (updatedRecord) {
 						if (typeof updatedRecord !== 'object') throw new Error('Only objects can be cached and stored in tables');
-						// fetch gives a Response that carries only a network error the status 0
-						if ((updatedRecord.status > 0 || (writeBase && updatedRecord.status === 0)) && updatedRecord.headers) {
+						// Response.error() has the status 0
+						if (
+							(updatedRecord.status > 0 && updatedRecord.headers) ||
+							(writeBase && updatedRecord instanceof Response)
+						) {
 							// if the source has a status code and headers, treat it as a response
 							const status = updatedRecord.status;
 							if (writeBase && NOT_FOUND_STATUSES.has(status)) {
@@ -16120,14 +16135,12 @@ export function makeTable(options): TableResourceClass {
 								if (status !== 200 && !writeBase) updatedRecord.status = status;
 							}
 						}
-						const answer = updatedRecord;
-						if (typeof answer?.toJSON === 'function') updatedRecord = answer.toJSON();
-						// the toJSON of a Buffer returns an object
-						if (writeBase && !(holdsFields(answer) && holdsFields(updatedRecord)))
-							throw new ServerError(
-								`The source answered a read of record ${id} of ${tableName} with something that is not a record`,
-								502
-							);
+						// before toJSON too: that of a Buffer returns an object
+						if (writeBase) assertHoldsFields(id, updatedRecord);
+						if (typeof updatedRecord.toJSON === 'function') {
+							updatedRecord = updatedRecord.toJSON();
+							if (writeBase) assertHoldsFields(id, updatedRecord);
+						}
 						// updatedRecord may still be a frozen record (e.g. a reused existingRecord); copy-on-mutate
 						// before stamping the primary key and created/updated times below (records are immutable —
 						// 5.2 record caching relies on it — so we must not write through the frozen object).
