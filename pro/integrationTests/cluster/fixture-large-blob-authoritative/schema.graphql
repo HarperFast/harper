@@ -2,4 +2,5 @@ type AuthLocation @table @export {
 	id: Long @primaryKey
 	name: String @indexed
 	image: Blob
+	thumbnail: Blob
 }
