@@ -852,6 +852,20 @@ function sourceImplements(source: any, verb: string): boolean {
 	const handler = source?.[verb];
 	return Boolean(handler && (!handler.reliesOnPrototype || source.prototype?.[verb]));
 }
+// Every write names the whole record to such a source, so a partial update has to find the rest of it.
+function takesWholeRecords(source: any): boolean {
+	return sourceImplements(source, 'get') && sourceImplements(source, 'put') && !sourceImplements(source, 'patch');
+}
+/** Whether what a class source dispatches to has a `patch` its prototype does not: a class field, or a subclass's. */
+function instancePatches(source: any, id: Id, context: Context) {
+	// an object can borrow the static without having instances
+	if (!source.patch?.reliesOnPrototype || !source.getResource) return false;
+	const target = new RequestTarget();
+	target.id = id;
+	return when(source.getResource(target, context, { type: 'update', method: 'patch' }), (resource: any) =>
+		Boolean(resource?.patch)
+	);
+}
 const NOT_FOUND_STATUSES = new Set([404, 410]);
 // Not a thrown Response: REST serves it as the response, reading its body once and merging into its headers.
 function isNotFoundFailure(error: unknown): boolean {
@@ -7756,9 +7770,9 @@ export function makeTable(options): TableResourceClass {
 					putsOwnRecord = true;
 					return () => source.put(id, ownRecord, context);
 				}
-				if (sourceImplements(source, 'put') && sourceImplements(source, 'get')) {
+				if (takesWholeRecords(source)) {
 					putsMergedRecord = true;
-					return () =>
+					const putMerged = () =>
 						when(sourceWriteBase(source, id, context, write, transaction), (base: any) => {
 							// held since the read of the source: a fill in between would cache the record from before
 							const release: (() => void) | undefined = base?.releaseWriteBase;
@@ -7800,6 +7814,10 @@ export function makeTable(options): TableResourceClass {
 							}
 							return written;
 						});
+					return () =>
+						when(instancePatches(source, id, context), (patches: boolean) =>
+							patches ? source.patch(id, recordUpdate, context) : putMerged()
+						);
 				}
 				if (source.patch) return () => source.patch(id, recordUpdate, context);
 			};
@@ -15867,13 +15885,6 @@ export function makeTable(options): TableResourceClass {
 	function sourceReadOutlivedLock(id: Id) {
 		return new ServerError(`The source took too long to supply record ${id} of ${tableName} for a write`, 503);
 	}
-	function assertHoldsFields(id: Id, answer: any) {
-		if (!holdsFields(answer))
-			throw new ServerError(
-				`The source answered a read of record ${id} of ${tableName} with something that is not a record`,
-				502
-			);
-	}
 	function pendingSourceWriteCounts(): Int32Array {
 		return (pendingSourceWrites ??= new Int32Array(
 			(primaryStore as any).getUserSharedBuffer(
@@ -16007,7 +16018,9 @@ export function makeTable(options): TableResourceClass {
 				// the count is read first: a write counts itself out after its commit, which the read below then sees
 				if (!sourceWritePending(id, write, transaction)) local = latestCommittedEntry(id);
 				servable =
-					isServableToWaiter(local) && !isStoredResponse(local.value, primaryStore.encoder.resolvedAttributeNames);
+					isServableToWaiter(local) &&
+					holdsFields(local.value) &&
+					!isStoredResponse(local.value, primaryStore.encoder.resolvedAttributeNames);
 			} catch (error) {
 				releaseRecordLock(id);
 				throw error;
@@ -17493,11 +17506,20 @@ export function makeTable(options): TableResourceClass {
 								if (status !== 200 && !writeBase) updatedRecord.status = status;
 							}
 						}
-						// before toJSON too: that of a Buffer returns an object
-						if (writeBase) assertHoldsFields(id, updatedRecord);
+						const checkAnswer = () => {
+							if (holdsFields(updatedRecord)) return;
+							if (writeBase)
+								throw new ServerError(
+									`The source answered a read of record ${id} of ${tableName} with something that is not a record`,
+									502
+								);
+							// stored, a later partial update would be merged into it
+							if (takesWholeRecords(source)) sourceContext.noCacheStore = true;
+						};
+						checkAnswer(); // the toJSON of a Buffer returns an object
 						if (typeof updatedRecord.toJSON === 'function') {
 							updatedRecord = updatedRecord.toJSON();
-							if (writeBase) assertHoldsFields(id, updatedRecord);
+							checkAnswer();
 						}
 						// updatedRecord may still be a frozen record (e.g. a reused existingRecord); copy-on-mutate
 						// before stamping the primary key and created/updated times below (records are immutable —
