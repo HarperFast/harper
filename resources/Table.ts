@@ -801,11 +801,23 @@ function isServableToWaiter(entry: Entry | undefined): boolean {
 const NOT_FOUND_STATUSES = new Set([404, 410]);
 // Distinct from getFromSource's bare-id fill lock so source writes never invert with cache-fill commits.
 const SOURCE_WRITE_LOCK_KEY = Symbol.for('source-write');
+type SourceWriteLockControl = {
+	isHeld: () => boolean;
+	// false once the lock has lapsed
+	refreshTenure: () => boolean;
+	lapsed: Promise<void>;
+};
+/**
+ * Marks the write whose source call holds a key's source-write lock. A write to the same key made inside that call
+ * finds the frame through the commit hooks it runs in: it takes a turn on `reentrantTail` instead of the lock it would
+ * deadlock on, under a child frame of its own. The holder releases the lock only after those turns end, or on lapse;
+ * from then on no frame under it counts, so later nested writes take the lock themselves.
+ */
 type SourceWriteLockFrame = {
 	store: any;
 	keyId: unknown;
 	active: boolean;
-	refreshTenure: () => boolean;
+	lock: SourceWriteLockControl;
 	reentrantTail?: Promise<unknown>;
 };
 function isActiveSourceCall(write: any): boolean {
@@ -824,7 +836,8 @@ function setOwnProperty(target: any, key: string, value: any): void {
 function activeSourceWriteLockFrame(store: any, keyId: unknown): SourceWriteLockFrame | undefined {
 	for (let hook = currentCommitHook(); hook; hook = hook.parent) {
 		const frame = hook.write.sourceWriteLockFrame as SourceWriteLockFrame | undefined;
-		if (hook.active && frame?.active && frame.store === store && frame.keyId === keyId) return frame;
+		if (hook.active && frame?.active && frame.lock.isHeld() && frame.store === store && frame.keyId === keyId)
+			return frame;
 	}
 	return undefined;
 }
@@ -17072,7 +17085,7 @@ export function makeTable(options): TableResourceClass {
 		for (let prior = write.priorWrite; prior; prior = prior.priorWrite) {
 			if (prior.stagedEntry?.residencyId || prior.entry?.residencyId) return true;
 		}
-		return !isRocksDB && Boolean(primaryStore.getEntry(write.key)?.residencyId);
+		return false;
 	}
 	function assertSourceWriteWanted(transaction: any, context: Context | undefined, write?: any): void {
 		if (!transaction.poisonedMidCommit) {
@@ -17099,9 +17112,6 @@ export function makeTable(options): TableResourceClass {
 			if (frame.reentrantTail === tail) break;
 		}
 	}
-	type SourceWriteLockControl = {
-		refreshTenure: () => boolean;
-	};
 	async function withSourceWriteLock<T>(
 		id: Id,
 		write: any,
@@ -17120,7 +17130,7 @@ export function makeTable(options): TableResourceClass {
 				store: primaryStore,
 				keyId,
 				active: true,
-				refreshTenure: activeFrame.refreshTenure,
+				lock: activeFrame.lock,
 			};
 			let timedOutOnPrior = false;
 			try {
@@ -17141,10 +17151,10 @@ export function makeTable(options): TableResourceClass {
 						throw new ServerError(`Timed out waiting to write record ${id} of ${tableName} to its source`, 503);
 					}
 				}
-				if (activeFrame.active) {
+				if (activeFrame.active && activeFrame.lock.isHeld()) {
 					assertSourceWriteWanted(transaction, context, write);
 					write.sourceWriteLockFrame = childFrame;
-					return await fn({ refreshTenure: activeFrame.refreshTenure });
+					return await fn(activeFrame.lock);
 				}
 			} finally {
 				childFrame.active = false;
@@ -17202,7 +17212,10 @@ export function makeTable(options): TableResourceClass {
 		}
 		let lockReleased = false;
 		let tenure: ReturnType<typeof setTimeout>;
+		let markLapsed!: () => void;
 		const lockControl: SourceWriteLockControl = {
+			isHeld: () => !lockReleased,
+			lapsed: new Promise<void>((resolve) => (markLapsed = resolve)),
 			refreshTenure: () => {
 				if (lockReleased) return false;
 				clearTimeout(tenure);
@@ -17215,7 +17228,7 @@ export function makeTable(options): TableResourceClass {
 			store: primaryStore,
 			keyId,
 			active: true,
-			refreshTenure: lockControl.refreshTenure,
+			lock: lockControl,
 		};
 		const releaseLock = () => {
 			if (lockReleased) return;
@@ -17230,6 +17243,7 @@ export function makeTable(options): TableResourceClass {
 				`Source write lock tenure expired for record ${inspectForLog(id, KEY_FOR_LOG)} of ${tableName}; releasing lock while source call is still in flight`
 			);
 			releaseLock();
+			markLapsed();
 		};
 		tenure = setTimeout(onTenureExpired, sourceFillLockTimeout);
 		tenure.unref?.();
@@ -17281,7 +17295,16 @@ export function makeTable(options): TableResourceClass {
 		if (typeof raw !== 'object') {
 			throw new ServerError(`The source answered a read of record ${id} of ${tableName} with a non-object value`, 502);
 		}
-		if (raw.status > 0 && raw.headers) {
+		const isResponse = !(raw instanceof RecordObject) && typeof raw.status === 'number' && raw.headers;
+		if (isResponse && typeof raw.headers.get !== 'function') {
+			// a cache fill reads this shape as a response, but a record can have both fields, and a wrong guess here
+			// would replace the source's record
+			throw new ServerError(
+				`The source answered a read of record ${id} of ${tableName} for a write with an object that has \`status\` and \`headers\`; return a Response or a record without both`,
+				502
+			);
+		}
+		if (isResponse) {
 			const status = raw.status;
 			if (NOT_FOUND_STATUSES.has(status)) {
 				try {
@@ -17328,25 +17351,28 @@ export function makeTable(options): TableResourceClass {
 		localShardingWrite: boolean
 	): Promise<any> {
 		return withSourceWriteLock(id, write, transaction, context, async (lockControl) => {
-			const baseRecord = await readFreshSourceRecord(source, id, context);
+			const tookTooLong = () =>
+				new ServerError(`The source took too long to supply record ${id} of ${tableName} for a write`, 503);
+			const baseRecord = await Promise.race([
+				readFreshSourceRecord(source, id, context),
+				lockControl.lapsed.then(() => {
+					throw tookTooLong();
+				}),
+			]);
 			assertSourceWriteWanted(transaction, context, write);
-			if (!lockControl.refreshTenure()) {
-				throw new ServerError(`The source took too long to supply record ${id} of ${tableName} for a write`, 503);
-			}
+			if (!lockControl.refreshTenure()) throw tookTooLong();
 			let merged = updateAndFreeze(baseRecord ?? {}, patchSnapshot, false);
 			const created = createdTimeProperty?.name;
 			const restoreCreated = Boolean(
 				created && baseRecord?.[created] != null && merged[created] !== baseRecord[created]
 			);
-			const missingPrimaryKey = Boolean(
-				primaryKey && (!Object.hasOwn(merged, primaryKey) || merged[primaryKey] === undefined)
-			);
-			if (restoreCreated || missingPrimaryKey || merged === baseRecord || !Object.isFrozen(merged)) {
-				merged = Object.freeze({
-					...(missingPrimaryKey ? { [primaryKey]: id } : undefined),
-					...merged,
-					...(restoreCreated ? { [created]: baseRecord[created] } : undefined),
-				});
+			// as a cache fill does, the record goes back under the key it was read by
+			const setPrimaryKey = Boolean(primaryKey && merged[primaryKey] !== id);
+			if (restoreCreated || setPrimaryKey || merged === baseRecord || !Object.isFrozen(merged)) {
+				merged = { ...(setPrimaryKey ? { [primaryKey]: id } : undefined), ...merged };
+				if (setPrimaryKey) merged[primaryKey] = id;
+				if (restoreCreated) merged[created] = baseRecord[created];
+				Object.freeze(merged);
 			}
 			if (residencyPolicy?.byAttribute && localShardingWrite) {
 				assertLocalShardWrite(residencyOwners(databaseName, calculateResidencySlot(id, merged), residencyPolicy.slots));

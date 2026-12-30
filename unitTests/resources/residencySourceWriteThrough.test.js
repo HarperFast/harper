@@ -18,6 +18,8 @@ const { setResidencyPlacementGuard, setResidencyBaselineGuard } = require('#src/
 
 const isLMDB = process.env.HARPER_STORAGE_ENGINE === 'lmdb';
 const SELF = server.hostname;
+// on RocksDB each nested commit that conflicts under the outer transaction parks for 5 s
+const itOnLMDB = isLMDB ? it : it.skip;
 
 describe('Residency-backed partial writes in put-only source fallback (harper#5709)', function () {
 	this.timeout(20_000);
@@ -487,6 +489,46 @@ describe('Residency-backed partial writes in put-only source fallback (harper#57
 		assert.strictEqual(Table.primaryStore.getEntry('cold-fail'), undefined);
 	});
 
+	it('never takes a record for a response that says it is missing', async () => {
+		const extra = { extraAttributes: [{ name: 'status' }, { name: 'headers', type: 'Any' }] };
+		const stored = { id: 'page', title: 't', sku: 's', status: 404, headers: { etag: 'x' } };
+		const Origin = makeTable(extra);
+		const Cache = makeTable(extra);
+		await Origin.put('page', stored);
+		Cache.setResidencyById(() => undefined);
+		let sourced;
+		const received = [];
+		Cache.sourcedFrom({
+			get: (id) => (sourced ? sourced() : Origin.get(id)),
+			put: (id, record) => void received.push({ ...record }),
+		});
+		await Cache.patch('page', { title: 'new' });
+		assert.strictEqual(received.length, 1);
+		assert.strictEqual(received[0].title, 'new');
+		assert.strictEqual(received[0].sku, 's');
+		assert.strictEqual(received[0].status, 404);
+		assert.strictEqual(received[0].headers.etag, 'x');
+
+		// a plain object can be either, so nothing is written
+		for (const status of [404, 200]) {
+			sourced = () => ({ ...stored, status });
+			await assert.rejects(
+				async () => Cache.patch('page', { title: 'guess' }),
+				(err) => err.statusCode === 502
+			);
+		}
+		sourced = () => Response.error();
+		await assert.rejects(
+			async () => Cache.patch('page', { title: 'network' }),
+			(err) => err.statusCode === 502
+		);
+		assert.strictEqual(received.length, 1);
+
+		sourced = () => ({ id: 'other', title: 't', sku: 's' });
+		await Cache.patch('page', { title: 'keyed' });
+		assert.deepStrictEqual(received[1], { id: 'page', title: 'keyed', sku: 's' });
+	});
+
 	it('serializes concurrent PATCH, PUT, and DELETE on residency keys and releases hung holders after tenure', async () => {
 		const Table = makeTable();
 		const origin = makeOrigin({
@@ -533,7 +575,8 @@ describe('Residency-backed partial writes in put-only source fallback (harper#57
 		origin.records.set('hung-get', { id: 'hung-get', title: 't', price: 1, sku: 's' });
 		const getsBeforeHung = origin.gets;
 		const releaseHungGet = gate(origin.getGates);
-		const hungGetPatch = Table.patch('hung-get', { title: 'lapsed' });
+		// the refusal does not wait for the source to answer
+		const hungGetRefused = assert.rejects(Table.patch('hung-get', { title: 'lapsed' }), { statusCode: 503 });
 		await waitFor(
 			() =>
 				origin.gets > getsBeforeHung &&
@@ -541,11 +584,8 @@ describe('Residency-backed partial writes in put-only source fallback (harper#57
 		);
 		await Table.patch('hung-get', { price: 50 });
 		assert.strictEqual(origin.records.get('hung-get').price, 50);
+		await hungGetRefused;
 		releaseHungGet();
-		await assert.rejects(
-			() => hungGetPatch,
-			(err) => err.statusCode === 503
-		);
 		assert.strictEqual(origin.records.get('hung-get').title, 't');
 
 		origin.records.set('hung-put', { id: 'hung-put', title: 't', price: 1, sku: 's' });
@@ -559,6 +599,8 @@ describe('Residency-backed partial writes in put-only source fallback (harper#57
 		releaseHungPut();
 		await hungPutPatch;
 		assert.strictEqual(origin.records.get('hung-put').title, 'slow-put');
+		// the documented limit: a put that outlives its tenure replaces what a later write stored
+		assert.strictEqual(origin.records.get('hung-put').price, 1);
 	});
 
 	it('succeeds when a deferred tracked update is moved into a new transaction scope at save()', async () => {
@@ -913,6 +955,109 @@ describe('Residency-backed partial writes in put-only source fallback (harper#57
 		assert.strictEqual(records.get('reent').price, 77);
 		assert.strictEqual(records.get('reent').sku, 'updated-sku');
 		assert.strictEqual(records.get('reent').count, 9);
+	});
+
+	itOnLMDB('runs two concurrent writes made inside one source call one after the other', async () => {
+		const Table = makeTable({ audit: false });
+		const records = new Map([['pair', { id: 'pair', title: 't', price: 1, sku: 's' }]]);
+		let nested = false;
+		Table.setResidencyById(() => undefined);
+		Table.sourcedFrom({
+			get: async (id) => {
+				const snapshot = { ...records.get(id) };
+				// long enough for reads that are not ordered to overlap
+				await new Promise((resolve) => setTimeout(resolve, 20));
+				return snapshot;
+			},
+			put: async (id, record) => {
+				records.set(id, { ...record });
+				if (nested) return;
+				nested = true;
+				await Promise.all([
+					transaction({}, () => Table.patch(id, { price: 2 })),
+					transaction({}, () => Table.patch(id, { sku: 'both' })),
+				]);
+			},
+		});
+		await Table.patch('pair', { title: 'outer' });
+		const { title, price, sku } = records.get('pair');
+		assert.deepStrictEqual({ title, price, sku }, { title: 'outer', price: 2, sku: 'both' });
+	});
+
+	itOnLMDB('does not stall a write nested in one that outlasts the source call it was made in', async () => {
+		setSourceFillLockTimeoutForTesting(3000);
+		const Table = makeTable({ audit: false });
+		const records = new Map([['outlast', { id: 'outlast', title: 't', price: 1, sku: 's' }]]);
+		let depth = 0;
+		let unawaited;
+		Table.setResidencyById(() => undefined);
+		Table.sourcedFrom({
+			get: async (id) => ({ ...records.get(id) }),
+			put: async (id, record) => {
+				records.set(id, { ...record });
+				depth++;
+				await new Promise((resolve) => setImmediate(resolve));
+				if (depth === 1) {
+					unawaited = transaction({}, () => Table.patch(id, { price: 2 }));
+					await waitFor(() => depth === 2);
+				} else if (depth === 2) {
+					await new Promise((resolve) => setTimeout(resolve, 40));
+					await transaction({}, () => Table.patch(id, { sku: 'inner' }));
+				}
+			},
+		});
+		const started = performance.now();
+		await Table.patch('outlast', { title: 'outer' });
+		await unawaited;
+		const { title, price, sku } = records.get('outlast');
+		assert.deepStrictEqual({ title, price, sku }, { title: 'outer', price: 2, sku: 'inner' });
+		const elapsed = performance.now() - started;
+		assert.ok(elapsed < 2000, `the inner write waited for the lock its own holder keeps (${elapsed}ms)`);
+	});
+
+	itOnLMDB('takes the lock for a nested write made after the lock of the call it runs in lapsed', async () => {
+		setSourceFillLockTimeoutForTesting(80);
+		const Table = makeTable({ audit: false });
+		const records = new Map([['lapse', { id: 'lapse', title: 't', price: 1, sku: 's' }]]);
+		let depth = 0;
+		let holdNextGet = false;
+		let releaseCompetingGet;
+		let writeInnermost;
+		const innermostGate = new Promise((resolve) => (writeInnermost = resolve));
+		Table.setResidencyById(() => undefined);
+		Table.sourcedFrom({
+			get: async (id) => {
+				const snapshot = { ...records.get(id) };
+				if (holdNextGet) {
+					holdNextGet = false;
+					await new Promise((resolve) => (releaseCompetingGet = resolve));
+				}
+				return snapshot;
+			},
+			put: async (id, record) => {
+				records.set(id, { ...record });
+				depth++;
+				if (depth === 1) await transaction({}, () => Table.patch(id, { price: 2 }));
+				else if (depth === 2) {
+					await innermostGate;
+					await transaction({}, () => Table.put(id, { id, title: 'innermost', price: 3, sku: 'i' }));
+				}
+			},
+		});
+		const outer = Table.patch('lapse', { title: 'outer' });
+		await waitFor(
+			() => depth === 2 && !Table.primaryStore.hasLock([Symbol.for('source-write'), Table.tableName, 'lapse'])
+		);
+		setSourceFillLockTimeoutForTesting(undefined);
+		holdNextGet = true;
+		const competing = Table.patch('lapse', { sku: 'competing' });
+		await waitFor(() => Boolean(releaseCompetingGet));
+		writeInnermost();
+		await new Promise((resolve) => setTimeout(resolve, 40));
+		assert.strictEqual(records.get('lapse').title, 'outer', 'the nested PUT must wait for the competing PATCH');
+		releaseCompetingGet();
+		await Promise.all([outer, competing]);
+		assert.strictEqual(records.get('lapse').title, 'innermost');
 	});
 
 	(isLMDB ? describe.skip : describe)('Sharded routing (@sharded)', function () {
