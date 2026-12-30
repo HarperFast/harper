@@ -66,12 +66,12 @@ function catalogNames(database: string) {
 export function captureSeedHashes() {
 	let source = databases.system?.[DATA_LOADER_HASH_TABLE];
 	if (!source && catalogNames('system').has(DATA_LOADER_HASH_TABLE)) {
-		source = resetDatabases().system[DATA_LOADER_HASH_TABLE];
+		source = resetDatabases().system?.[DATA_LOADER_HASH_TABLE];
 		if (!source) throw new ServerError('Could not open the data loader hash table');
 	}
 	if (!source) return;
 	const defaults = [...catalogNames(DEFAULT_DATABASE_NAME)];
-	// The first next() pins the snapshot. The digest hides the database name, so there is no per-database range.
+	// Acquire the snapshot under the checkpoint lock. The digest hides the database name, so there is no per-database range.
 	const iterator = source.primaryStore.getRange({ start: true, snapshot: true })[Symbol.iterator]();
 	let entry = iterator.next();
 	return {
@@ -119,39 +119,34 @@ function writeHash(root: RocksDatabase, key: string, value: string | SeedIntent,
 
 // Replay can restore the row without its confirmation. Follow committed predecessors only:
 // a log scan can also find an aborted attempt from before abort markers were enabled.
-async function seedWasCommitted(target: Table, recordId: any, entry, seedVersion: number) {
+function recoveredHash(target: Table, recordId: any, entry, saved: SeedIntent) {
 	let { version, nodeId, additionalAuditRefs } = entry;
 	const { auditStore, tableId } = target;
-	for (let depth = 0; auditStore && version > seedVersion; depth++) {
+	// Never hold a whole batch for an unbounded history walk. If proof is missing, preserve the row.
+	for (let depth = 0; auditStore && version > saved.version && depth < 64; depth++) {
 		const head = resolveAuditPosition(auditStore, tableId, recordId, version, nodeId, additionalAuditRefs);
 		const record = auditStore.getSync(head.txnLogKey, tableId, recordId, head.nodeId, true);
-		if (!record || record.version !== version || !(record.previousVersion < version)) return false;
+		if (!record || record.version !== version || !(record.previousVersion < version)) return null;
 		version = record.previousVersion;
 		nodeId = record.previousNodeId;
 		additionalAuditRefs = record.previousAdditionalAuditRefs;
-		if (depth % 64 === 63) await setImmediate();
 	}
-	return version === seedVersion;
+	if (version === saved.version) return saved.hash;
+	return version === saved.previousVersion ? (saved.previousHash ?? null) : null;
 }
 
 export function branchHashTable(root: RocksDatabase, target: Table) {
 	const defaults = new Set<string>(root.getSync(DEFAULT_TABLES));
 	return {
 		hasDefaultTable: (name: string) => defaults.has(name),
-		async get(id: string, row?: Record<string, any>, recordId?: any) {
+		get(id: string, row?: Record<string, any>, recordId?: any) {
 			const saved = root.getSync(branchHashKey(id));
 			if (typeof saved === 'string') return { hash: saved };
 			if (!saved) return;
 			const entry = entryMap.get(row);
 			if (!entry) return { hash: null };
 			if (entry.version === saved.previousVersion) return { hash: saved.previousHash };
-			if (saved.committed) return { hash: saved.hash };
-
-			if (await seedWasCommitted(target, recordId, entry, saved.version)) {
-				writeHash(root, branchHashKey(id), { ...saved, committed: true });
-				return { hash: saved.hash };
-			}
-			return { hash: saved.previousHash ?? null };
+			return { hash: saved.committed ? saved.hash : recoveredHash(target, recordId, entry, saved) };
 		},
 	};
 }

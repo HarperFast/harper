@@ -381,7 +381,7 @@ export async function loadDataFile(
 					const existingRecordHash = computeRecordHash(existingRecordSubset);
 
 					const storedHash = privateHashes
-						? (await privateHashes.get(hashKey, existingRecord, recordId))?.hash
+						? privateHashes.get(hashKey, existingRecord, recordId)?.hash
 						: (await trackingTable.get(hashKey))?.hash;
 					let loadedByDataLoader: boolean;
 					if (storedHash !== undefined) {
@@ -575,7 +575,7 @@ export class RecordProcessingError extends DataLoaderError {
 	constructor(tableIdentifier: string, originalError: Error) {
 		super(
 			`Failed to process record in ${tableIdentifier}: ${originalError.message}`,
-			HTTP_STATUS_CODES.INTERNAL_SERVER_ERROR
+			originalError instanceof BranchHashWriteError ? originalError.statusCode : HTTP_STATUS_CODES.INTERNAL_SERVER_ERROR
 		);
 		this.name = 'RecordProcessingError';
 	}
