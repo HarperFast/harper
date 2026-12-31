@@ -950,7 +950,7 @@ export interface HeldAccount {
 /**
  * The records whose user, once disabled or dropped, may no longer use a connection that holds `user`: its own name's
  * and its login's. Names no record backed are left out, and so is what a shared user was resolved for under any other
- * name. A first lookup that `admitted` does not pass gives no creation time: the account may have been recreated since.
+ * name. Only a lookup passed as `admitted` or carried by `user` gives its creation time: any other may predate the account.
  */
 function holdAccounts(
 	user: User | undefined,

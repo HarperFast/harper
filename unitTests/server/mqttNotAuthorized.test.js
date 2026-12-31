@@ -856,6 +856,7 @@ describe('mqtt.ts connection of a user who is disabled or dropped', () => {
 	afterEach(async () => {
 		for (const client of clients.splice(0)) client.socket.handlers.close?.();
 		await seedUsers();
+		for (const suffix of ['_early', '_unknown']) await databases.system.hdb_user.delete(username + suffix);
 	});
 
 	const alter = async (name, changes) => {
