@@ -1,6 +1,13 @@
 import { server, getBearerValidators, type BearerValidatorEntry } from '../server/Server.ts';
 import type { Request } from '../server/serverHelpers/Request.ts';
-import { cloneUserView, isCurrentUser, trackUserRecords, userRecordVersions, type User } from './user.ts';
+import {
+	cloneUserView,
+	isCurrentUser,
+	trackUserRecords,
+	userRecordVersions,
+	withLoginRecord,
+	type User,
+} from './user.ts';
 import { credentialRejectionError, markRejectingValidator } from './credentialRejection.ts';
 import harperLogger from '../utility/logging/harper_logger.ts';
 import { hdbErrors } from '../utility/errors/hdbError.ts';
@@ -127,7 +134,7 @@ async function resolveUser(
 	if (resolved.active === false) {
 		throw credentialRejectionError(AUTHENTICATION_ERROR_MSGS.USER_INACTIVE, HTTP_STATUS_CODES.UNAUTHORIZED);
 	}
-	const user = cloneUserView(resolved, trackUserRecords(resolved, versions));
+	const user = withLoginRecord(cloneUserView(resolved, trackUserRecords(resolved, versions)), versions);
 	if (!isCurrentUser(user)) {
 		authLogger.warn(
 			`Bearer validator's server.getUser view for '${username}' no longer matches its hdb_user/hdb_role records (user modified since lookup, or a getUser view memoized across updates)`

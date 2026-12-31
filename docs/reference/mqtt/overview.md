@@ -105,7 +105,7 @@ When one of a connection's subscriptions falls more than [`subscriptions.maxQueu
 
 <VersionBadge type="changed" version="v5.5.0" />
 
-Setting a user's `active` to `false` with [`alter_user`](../users-and-roles/operations.md), or removing the user with `drop_user`, closes the MQTT connections that user has open. An MQTT 5 client is first sent `DISCONNECT` with reason code `0x87` (Not authorized); an MQTT 3.1.1 connection is closed. The connection's will is not published. A user created again under the same name connects anew.
+Setting a user's `active` to `false` with [`alter_user`](../users-and-roles/operations.md), or removing the user with `drop_user`, closes the MQTT connections that user has open. An MQTT 5 client is first sent `DISCONNECT` with reason code `0x87` (Not authorized); an MQTT 3.1.1 connection is closed. The connection's will is not published. A user created again under the same name connects anew. A user enabled again at once may keep its connections, since what counts is the user as Harper finds it when it checks them, moments after the change.
 
 ### Last Will
 

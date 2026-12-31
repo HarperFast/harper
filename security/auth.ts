@@ -193,15 +193,22 @@ function rejectAuthenticationInPlace(
 	return credentialRejectionResponse(request, 401, message, strategy, credentialRejected);
 }
 
-/** The name `request` logged in with, which a component's `server.getUser` may have answered with a user of another name. */
-export function loginNameOf(request): string | undefined {
-	if (request.loginName) return request.loginName;
-	const authorization = request.headers?.get('authorization');
-	if (!authorization?.startsWith('Basic ')) return;
+/** Reads the record `username` names before its login resolves, for the connection a WebSocket's request opens. */
+function recordLogin(request: any, username: string | undefined): void {
+	if (!request.isWebSocket || !username) return;
 	try {
-		const credentials = atob(authorization.slice(6));
-		return credentials.slice(0, credentials.indexOf(':')) || undefined;
-	} catch {} // not what authenticated it
+		request.loginRecord = userRecordVersions(username);
+	} catch {
+		// the holder reads it again, and refuses the connection if it cannot
+		request.loginRecord = { username };
+	}
+}
+
+function basicUsername(credentials: string): string | undefined {
+	try {
+		const decoded = atob(credentials);
+		return decoded.slice(0, decoded.indexOf(':'));
+	} catch {} // refused as a malformed credential
 }
 
 // TODO: Make this not return a promise if it can be fulfilled synchronously (from cache)
@@ -328,6 +335,7 @@ export async function authentication(request, nextHandler) {
 				if (username === undefined || username === 'Common Name' || username === 'CN')
 					username = request.peerCertificate.subject.CN;
 				let mtlsUser;
+				recordLogin(request, username);
 				try {
 					const getUser = server.getUser;
 					mtlsUser = certificatePrincipal(await server.getUser(username, null, request), getUser);
@@ -339,7 +347,6 @@ export async function authentication(request, nextHandler) {
 				}
 				if (!mtlsCredentialDeferred) {
 					request.user = mtlsUser;
-					request.loginName = username;
 					authAuditLog(request, sessionId, username, AUTH_AUDIT_STATUS.SUCCESS, 'mTLS');
 				}
 			} else {
@@ -354,6 +361,8 @@ export async function authentication(request, nextHandler) {
 			// a principal resolved from another credential here would be contradicted by the deferred
 			// certificate rejection downstream, so the certificate's decision stands alone
 		} else if (authorization) {
+			if (request.isWebSocket && authorization.startsWith('Basic '))
+				recordLogin(request, basicUsername(authorization.slice(6)));
 			let cachedUser = authorizationCache.get(authorization);
 			// A cached Bearer identity must not outlive its token: expiry is the only revocation
 			// mechanism for scoped tokens, so it has to be exact, not cache-TTL-fuzzy.
@@ -546,9 +555,9 @@ export async function authentication(request, nextHandler) {
 			if (principal && principal.authExpiresAt * 1000 > Date.now()) request.user = principal;
 		} else if (session?.user) {
 			try {
+				recordLogin(request, session.user);
 				// or should this be cached in the session?
 				request.user = await server.getUser(session.user, null, request);
-				request.loginName = session.user;
 			} catch (error) {
 				if (LOG_AUTH_FAILED) authAuditLog(request, sessionId, session.user, AUTH_AUDIT_STATUS.FAILURE, 'Session');
 				const failureResponse = settleAuthFailure(request, error, 'Session');

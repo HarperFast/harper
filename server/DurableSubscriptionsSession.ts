@@ -291,6 +291,8 @@ export async function replayLastWill(
 		} else warn('Dropping will from an expired or no longer trusted identity-provider principal');
 	} else if (isPastBearerExpiry(message.user)) {
 		warn('Dropping will from an expired bearer token');
+	} else if (message.user?.accounts?.some((held) => isAccountEnded(held, readUserRecord(held.username)))) {
+		warn('Dropping will of a user who was disabled or dropped');
 	} else if (isLocalPrincipal(message.user)) {
 		message.user = localPrincipal();
 		await publishStoredWill(message, data, message);
@@ -339,6 +341,7 @@ export async function getSession({
 	properties,
 	will,
 	keepalive,
+	accounts = [],
 }: {
 	clientId;
 	user;
@@ -347,6 +350,7 @@ export async function getSession({
 	properties?: any;
 	will: any;
 	keepalive?: number;
+	accounts?: HeldAccount[];
 }) {
 	let session;
 	if (properties?.sessionExpiryInterval > 0) nonDurable = false;
@@ -402,6 +406,7 @@ export async function getSession({
 					: isLocalPrincipal(user)
 						? { username: user.username, _localPrincipal: true }
 						: { username: user?.username };
+		if (accounts.length > 0) will.user.accounts = accounts;
 		// Must be durably persisted before CONNACK is sent (getSession() resolving is what lets
 		// mqtt.ts send CONNACK). Otherwise a client that connects and then disconnects abruptly
 		// (no DISCONNECT packet) can race ahead of this write: SubscriptionsSession.disconnect()

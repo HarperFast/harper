@@ -5,7 +5,7 @@ const testUtils = require('../testUtils.js');
 const { waitFor } = require('../waitFor');
 const { databases } = require('#src/resources/databases');
 const { Headers } = require('#src/server/serverHelpers/Headers');
-const { authentication, loginNameOf } = require('#src/security/auth');
+const { authentication } = require('#src/security/auth');
 const { runStartup } = require('#src/utility/lifecycle');
 const { setMainIsWorker } = require('#js/server/threads/manageThreads');
 
@@ -65,17 +65,34 @@ describe('authentication session helpers', function () {
 		await databases.system.hdb_session.delete(sessionIdOf(cookie));
 	});
 
+	it('records the login of a WebSocket request, for the connection it opens', async () => {
+		const login = await authenticate(remoteRequest(), (request) => request.login('admin', 'password'));
+		const cookie = sessionCookie(login.response);
+		await waitFor(async () => (await storedSession(cookie))?.user === 'admin');
+		const { __createdtime__: createdTime } = await databases.system.hdb_user.get('admin');
+		const basic = `Basic ${btoa('admin:password')}`;
+		// the second Basic request is answered from the authorization cache
+		for (const headers of [{ cookie }, { authorization: basic }, { authorization: basic }]) {
+			const upgrade = Object.assign(remoteRequest(headers), { isWebSocket: true });
+			assert.strictEqual((await authenticate(upgrade)).user.username, 'admin');
+			assert.strictEqual(upgrade.loginRecord.username, 'admin');
+			assert.strictEqual(upgrade.loginRecord.createdTime, createdTime);
+			const plain = remoteRequest(headers);
+			await authenticate(plain);
+			assert.strictEqual(plain.loginRecord, undefined);
+		}
+		await databases.system.hdb_session.delete(sessionIdOf(cookie));
+	});
+
 	it('loads the session and its user from the session cookie', async () => {
 		const login = await authenticate(remoteRequest(), (request) => request.login('admin', 'password'));
 		const cookie = sessionCookie(login.response);
 		await waitFor(async () => (await storedSession(cookie))?.user === 'admin');
-		let session, loginName;
+		let session;
 		const { user, response } = await authenticate(remoteRequest({ cookie: `other=1; ${cookie}` }), (request) => {
 			session = request.session;
-			loginName = loginNameOf(request);
 			return request.session.update({ ...request.session, cart: ['gadget'] });
 		});
-		assert.strictEqual(loginName, 'admin');
 		assert.strictEqual(user.username, 'admin');
 		assert.strictEqual(session.user, 'admin');
 		assert.strictEqual(session.id, sessionIdOf(cookie));

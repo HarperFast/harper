@@ -42,7 +42,6 @@ import { rowAccessRulesVersion } from '../resources/rowAccess.ts';
 import { loggerWithTag } from '../utility/logging/logger.ts';
 import { forComponent as loggerForComponent } from '../utility/logging/harper_logger.ts';
 import { EventEmitter } from 'node:events';
-import { loginNameOf } from '../security/auth.ts';
 import { verifyCertificate } from '../security/certificateVerification/index.ts';
 import { setTimeout as delay } from 'node:timers/promises';
 import { listReplicationPeers } from './replicationMembership.ts';
@@ -236,10 +235,10 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 				ws.on('error', logWebSocketError);
 				authenticated.then(
 					(user) => {
-						setUser(user);
 						const admittedFrames = heldFrames;
 						// a shutdown can start the close before the verdict; the bounded listener stays
 						if (!admittedFrames || ws.readyState > WEBSOCKET_OPEN) return;
+						setUser(user);
 						heldFrames = undefined;
 						ws.removeListener('message', holdFrame);
 						ws.on('message', onMessage);
@@ -1029,12 +1028,15 @@ function onSocket(socket, send, request, user, mqttSettings, login: ConnectionAd
 		}
 		return true;
 	}
-	/** Undefined if the read failed: the CONNECT repeats it, and is refused if it fails again. */
-	function readAccounts(): HeldAccount[] | undefined {
+	/** Reads the records `user` holds now, for its CONNECT, which is refused if they could not be read. */
+	function readAccounts(): () => HeldAccount[] {
 		try {
-			return holdAccounts(user, login.provenance, login.loginName);
+			const held = holdAccounts(user, login);
+			return () => held;
 		} catch (error) {
-			mqttLog.warn?.('Could not read the user of an MQTT connection', error);
+			return () => {
+				throw error;
+			};
 		}
 	}
 	function isUserEnded(): boolean {
@@ -1284,7 +1286,7 @@ function onSocket(socket, send, request, user, mqttSettings, login: ConnectionAd
 								);
 								login = admission;
 							}
-							accountsAtLogin = undefined;
+							accountsAtLogin = readAccounts();
 							if (get(CONFIG_PARAMS.LOGGING_AUDITAUTHEVENTS_LOGSUCCESSFUL)) {
 								authEventLog.notify?.({
 									username: user?.username,
@@ -1358,7 +1360,7 @@ function onSocket(socket, send, request, user, mqttSettings, login: ConnectionAd
 						try {
 							// assigned before any wait, so packets sent right behind the CONNECT wait for it too
 							session = (async () => {
-								accounts = accountsAtLogin ?? holdAccounts(user, login.provenance, login.loginName);
+								accounts = accountsAtLogin();
 								let waited = !clientId;
 								if (clientId) {
 									// simultaneous CONNECTs for one client id take the session over in turn
@@ -1398,6 +1400,7 @@ function onSocket(socket, send, request, user, mqttSettings, login: ConnectionAd
 								return getSession({
 									user,
 									...packet,
+									accounts,
 								} as any);
 							})() as any;
 							session = await session;
@@ -1696,7 +1699,7 @@ function onSocket(socket, send, request, user, mqttSettings, login: ConnectionAd
 		connection,
 		setUser(verdict) {
 			user = verdict;
-			if (user) login = { loginName: loginNameOf(request) };
+			login = { login: request?.loginRecord };
 			accountsAtLogin = readAccounts();
 		},
 	};

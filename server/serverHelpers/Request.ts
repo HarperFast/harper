@@ -6,6 +6,7 @@ import { EventEmitter, setMaxListeners } from 'node:events';
 import { Readable } from 'node:stream';
 import { Headers as ResponseHeaders } from './Headers.ts';
 import { NodeAdapterResponse, type AdaptedResponse } from './NodeAdapterResponse.ts';
+import type { LoginRecord } from '../../security/user.ts';
 import type { ConnectionInfo, ProxiedConnection } from './proxyProtocol.ts';
 import harperLogger from '../../utility/logging/harper_logger.ts';
 import type { ResourceBody } from '../../resources/ResourceInterface.ts';
@@ -51,8 +52,8 @@ export class Request<Body = any> {
 	/** The WebSocket subprotocol the handshake answered, when a `server.ws()` handler on the port registered it. */
 	declare webSocketProtocol?: string;
 	public user?: any; // User object can be attached during authentication
-	/** The name a certificate or session logged in with; `user` may have another (security/auth.ts `loginNameOf`). */
-	declare loginName?: string;
+	/** The record a WebSocket's login named, which a component's `server.getUser` may have answered with another user. */
+	declare loginRecord?: LoginRecord;
 	public response: {
 		status?: number;
 		headers: ResponseHeaders;
