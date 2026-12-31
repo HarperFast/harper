@@ -6,7 +6,7 @@ const { table } = require('#src/resources/databases');
 const Resources = require('#src/resources/Resources');
 const { Resource } = require('#src/resources/Resource');
 const { handleApplication } = require('#src/server/mqtt');
-const { _tickNow } = require('#src/server/liveSubscriptionAuth');
+const { _liveSubscriptionCount, _tickNow } = require('#src/server/liveSubscriptionAuth');
 const { server } = require('#src/server/Server');
 const { forComponent } = require('#src/utility/logging/harper_logger');
 const { setMainIsWorker } = require('#js/server/threads/manageThreads');
@@ -78,6 +78,7 @@ async function connect(
 		clean = true,
 		username,
 		password,
+		will,
 	} = {}
 ) {
 	const { socket, sessions } = open(user);
@@ -99,6 +100,7 @@ async function connect(
 		properties,
 		username,
 		password,
+		will,
 	});
 	await waitFor(() => parse().find((packet) => packet.cmd === 'connack'), { message: 'no CONNACK' });
 	// the listener's registry is shared by every client of this suite, so a client is told apart by identity
@@ -110,6 +112,7 @@ async function connect(
 		session,
 		parse,
 		connack: parse().find((packet) => packet.cmd === 'connack'),
+		send: write,
 		async request(packet, answer) {
 			const id = ++messageId;
 			write({ messageId: id, ...packet });
@@ -609,9 +612,8 @@ describe('mqtt.ts CONNECT through a component’s server.getUser', () => {
 		const after = await connect(open, { username: 'mqtt_memoized', password: 'secret' });
 
 		assert.strictEqual(backed.session.user, memoized, 'the first connection keeps what the component returned');
-		assert.strictEqual(after.session.user, memoized, 'and so does a later one');
 		assert.strictEqual(userModule.isRecordlessPrincipal(memoized), false, 'its record was read at the first login');
-		assert.deepStrictEqual((await after.subscribe(topic)).granted, [NOT_AUTHORIZED], 'its record was dropped');
+		assert.strictEqual(after.connack.reasonCode, NOT_AUTHORIZED, 'its record was dropped');
 	});
 
 	it('keeps a held connection’s memoized user as its CONNECT tracked it when an HTTP login returns it after a drop', async () => {
@@ -812,5 +814,165 @@ describe('mqtt.ts CONNECT through a component’s server.getUser', () => {
 			token.socket.handlers.close();
 			backed.socket.handlers.close();
 		}
+	});
+});
+
+describe('mqtt.ts connection of a user who is disabled or dropped', () => {
+	const userModule = require('#src/security/user');
+	const { databases } = require('#src/resources/databases');
+	let open;
+	let username;
+	const clients = [];
+	before(async () => {
+		setupTestDBPath();
+		await ensureSystemTables();
+		setMainIsWorker(true);
+		if (!Resources.resources) Resources.resetResources();
+		open = mqttListener();
+	});
+	beforeEach(async () => {
+		username = `mqtt_disabled_${++sequence}`;
+		await seedUsers([
+			{ username, active: true, role: { id: `${username}_role`, permission: { super_user: true } } },
+			{ username: `${username}_other`, active: true, role: { id: `${username}_other_role`, permission: {} } },
+		]);
+	});
+	afterEach(async () => {
+		for (const client of clients.splice(0)) client.socket.handlers.close?.();
+		await seedUsers();
+	});
+
+	const alter = async (name, changes) => {
+		const users = databases.system.hdb_user;
+		await users.put({ ...(await users.get(name)), ...changes });
+	};
+	const disable = (name = username) => alter(name, { active: false });
+	const drop = (name = username) => databases.system.hdb_user.delete(name);
+	const connectAs = async (user, options) => {
+		const client = await connect(open, { user, ...options });
+		clients.push(client);
+		return client;
+	};
+	const connectUser = (options) => connectAs(userModule.getUserWithRole(username), options);
+	const closed = (client) => waitFor(() => client.socket.closes > 0, { message: 'the connection was not closed' });
+	/** Resolves once the change has been notified and rechecked, by a connection whose own user it also disables. */
+	const rechecked = async (change) => {
+		const other = await connectAs(userModule.getUserWithRole(`${username}_other`));
+		await change();
+		await disable(`${username}_other`);
+		await closed(other);
+	};
+	const stored = async (topicTable, id = 'a') => {
+		return (await databases[`mqtt_not_authorized_${topicTable}`][topicTable].get(id))?.value;
+	};
+
+	for (const [label, end] of [
+		['disabled', () => disable()],
+		['dropped', () => drop()],
+	]) {
+		it(`is closed as Not authorized once its user is ${label}, and publishes nothing more`, async () => {
+			const topicTable = protectedTable();
+			const client = await connectUser();
+			const publish = (value) => ({
+				cmd: 'publish',
+				topic: `${topicTable}/a`,
+				payload: Buffer.from(JSON.stringify({ id: 'a', value })),
+				qos: 1,
+				retain: true,
+			});
+			assert.strictEqual((await client.request(publish('before'), 'puback')).reasonCode, 0);
+			await end();
+			await closed(client);
+			const disconnect = client.parse().at(-1);
+			assert.strictEqual(disconnect.cmd, 'disconnect');
+			assert.strictEqual(disconnect.reasonCode, NOT_AUTHORIZED);
+			client.send({ ...publish('after'), messageId: 99 });
+			await new Promise((resolve) => setTimeout(resolve, 50));
+			assert.strictEqual(await stored(topicTable), 'before');
+			assert.strictEqual(client.parse().at(-1).cmd, 'disconnect', 'nothing is answered after the DISCONNECT');
+		});
+	}
+
+	it('is closed without a packet for an MQTT 3.1.1 client', async () => {
+		const client = await connectUser({ protocolVersion: 4 });
+		const sent = client.socket.sends.length;
+		await disable();
+		await closed(client);
+		assert.strictEqual(client.socket.sends.length, sent);
+	});
+
+	it('stays open when another user is disabled, or its own record changes otherwise', async () => {
+		const client = await connectUser();
+		await rechecked(() => alter(username, { role: `${username}_other_role` }));
+		assert.strictEqual(client.socket.closes, 0);
+	});
+
+	it('stays open for a principal no hdb_user record backs', async () => {
+		const scoped = await connectAs({ ...superUser, username, _scopedToken: true });
+		const unbacked = await connectAs({ ...superUser, username: `${username}_unknown` });
+		await rechecked(() => disable());
+		assert.strictEqual(scoped.socket.closes, 0, 'a scoped token only shares the name');
+		assert.strictEqual(unbacked.socket.closes, 0);
+	});
+
+	it('refuses a CONNECT whose user was disabled after it authenticated', async () => {
+		const user = userModule.getUserWithRole(username);
+		await disable();
+		const client = await connectAs(user);
+		assert.strictEqual(client.connack.reasonCode, NOT_AUTHORIZED);
+	});
+
+	it('drops the will of a disabled user, and deletes its row', async () => {
+		const topicTable = protectedTable();
+		const clientId = `disabled-will-${sequence}`;
+		const client = await connectUser({
+			clientId,
+			will: { topic: `${topicTable}/will`, payload: Buffer.from('{"value":"will"}'), qos: 0, retain: true },
+		});
+		const { willId } = client.session;
+		const wills = databases.system.hdb_session_will;
+		assert.ok(await wills.get(willId));
+		await disable();
+		await closed(client);
+		client.socket.handlers.close();
+		await waitFor(async () => !(await wills.get(willId)), { message: 'the will row was not deleted' });
+		assert.strictEqual(await stored(topicTable, 'will'), undefined);
+	});
+
+	it('refuses a publish still waiting behind another when its user is disabled', async () => {
+		const name = `Held${++sequence}`;
+		const published = [];
+		let finishFirst;
+		class Held extends Resource {
+			static async publish(_target, data) {
+				published.push(data.value);
+				if (published.length === 1) await new Promise((resolve) => (finishFirst = resolve));
+			}
+		}
+		Resources.resources.set(name, Held, { mqtt: true });
+		const client = await connectUser();
+		for (const value of [1, 2])
+			client.send({
+				cmd: 'publish',
+				topic: `${name}/a`,
+				payload: Buffer.from(JSON.stringify({ value })),
+				qos: 1,
+				messageId: value,
+			});
+		await waitFor(() => finishFirst, { message: 'the first publish never started' });
+		const waiting = client.session.publishing.get(`${name}/a`);
+		await disable();
+		await closed(client);
+		finishFirst();
+		await assert.rejects(waiting, { name: 'SessionEndedError' });
+		assert.deepStrictEqual(published, [1]);
+	});
+
+	it('is no longer watched once it closes', async () => {
+		const watched = _liveSubscriptionCount();
+		const client = await connectUser();
+		assert.strictEqual(_liveSubscriptionCount(), watched + 1);
+		client.socket.handlers.close();
+		assert.strictEqual(_liveSubscriptionCount(), watched);
 	});
 });

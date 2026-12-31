@@ -13,7 +13,9 @@ import {
 	certificatePrincipal,
 	getTrackedUser,
 	isCurrentUser,
+	isDisabledUser,
 	localPrincipal,
+	namesUserRecord,
 	type UserProvenance,
 } from '../security/user.ts';
 import {
@@ -23,6 +25,7 @@ import {
 	isProviderPrincipal,
 	userChangeCount,
 } from '../security/authn/jwtProviders/providerTokens.ts';
+import { registerLiveSubscription } from './liveSubscriptionAuth.ts';
 import { getDeserializer } from './serverHelpers/contentTypes.ts';
 import {
 	getSharedMessageEncoding,
@@ -817,6 +820,7 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 	let aborted = false;
 	// an identity-provider principal's token has no other revocation than its expiry, which ends the connection
 	let authExpiryTimer: ReturnType<typeof setTimeout> | undefined;
+	let unwatchUser: (() => void) | undefined;
 	numberOfConnections++;
 	const mqttOptions = { protocolVersion: 4 };
 	if (draining) {
@@ -1015,9 +1019,30 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 		}
 		return true;
 	}
-	/** A CONNECT to refuse with a CONNACK: its provider or role changed, or its token lapsed, while it waited. */
+	function userDisabled(): boolean {
+		try {
+			return isDisabledUser(user, userProvenance);
+		} catch {
+			return true;
+		}
+	}
+	/** Ends the connection once its user is disabled or dropped; its subscriptions have rechecks of their own. */
+	function watchUser() {
+		// a transport can close from within the CONNACK it was sent, and nothing would unregister it after that
+		if (disconnected || !namesUserRecord(user, userProvenance)) return;
+		unwatchUser = registerLiveSubscription({
+			username: user.username,
+			identityOnly: true,
+			recheck: async () => !userDisabled(),
+			revoke() {
+				session.revoked = true;
+				closeConnection(Object.assign(new Error('User disabled or dropped'), { mqttReasonCode: 0x87 }));
+			},
+		}).unregister;
+	}
+	/** A CONNECT to refuse with a CONNACK: its user, provider or role changed, or its token lapsed, while it waited. */
 	function admissionLapsed(): boolean {
-		return principalStale() || (isProviderPrincipal(user) && user.authExpiresAt * 1000 <= Date.now());
+		return userDisabled() || principalStale() || (isProviderPrincipal(user) && user.authExpiresAt * 1000 <= Date.now());
 	}
 	function armAuthExpiry(expiresAt: number) {
 		clearTimeout(authExpiryTimer);
@@ -1033,6 +1058,7 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 	}
 	function onClose() {
 		clearTimeout(authExpiryTimer);
+		unwatchUser?.();
 		// not pooled: one held mid-packet has that packet's bytes, which a socket outliving its close would also keep
 		parser = undefined;
 		numberOfConnections--;
@@ -1322,7 +1348,7 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 									if (previous) await beforeDeadline(previous, deadline, packet.protocolVersion);
 									// a client that left while it waited takes nothing over
 									if (disconnected || connection.closing || admission === REFUSED || draining) return;
-									// nor does one whose provider or role changed, or whose token lapsed, meanwhile
+									// nor does one whose user, provider or role changed, or whose token lapsed, meanwhile
 									if (admissionLapsed())
 										return void refuseWithConnack(CONNACK_REFUSALS.notAuthorized, MQTT_REASON.NOT_AUTHORIZED);
 									// a durable session has one owner: an older connection for this client on this thread gives
@@ -1338,7 +1364,7 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 										if (disconnected || connection.closing || admission === REFUSED || draining) return;
 									}
 								}
-								// [MQTT-3.2.0-1] a CONNACK answers a provider or role change made, or a token that lapsed, while this
+								// [MQTT-3.2.0-1] a CONNACK answers a user, provider or role change made, or a token that lapsed, while this
 								// CONNECT waited, before the session is read
 								if (admissionLapsed())
 									return void refuseWithConnack(CONNACK_REFUSALS.notAuthorized, MQTT_REASON.NOT_AUTHORIZED);
@@ -1406,6 +1432,7 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 						properties: { receiveMaximum: RECEIVE_MAXIMUM },
 					});
 					session.setListener(listener);
+					watchUser();
 					if (session.sessionWasPresent) {
 						// [MQTT-4.4.0-1] a PUBREL the client never completed is sent again before anything new
 						for (const messageId of session.awaitingCompletion?.keys() ?? [])

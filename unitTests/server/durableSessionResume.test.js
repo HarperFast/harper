@@ -1173,7 +1173,7 @@ describe('MQTT durable sessions resuming through the checked subscription', func
 			[1, 0],
 			'the later CONNECT takes over'
 		);
-		sockets[1].handlers.close();
+		for (const socket of sockets) socket.handlers.close();
 	});
 
 	it('describes a resume refusal in its DISCONNECT, but not another failure', async () => {

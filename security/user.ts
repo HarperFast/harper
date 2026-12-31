@@ -29,6 +29,8 @@ export {
 	canRetryChangedUser,
 	hasRecordProvenance,
 	isRecordlessPrincipal,
+	namesUserRecord,
+	isDisabledUser,
 	isRecordBacked,
 	isInactiveUserRejection,
 	certificatePrincipal,
@@ -907,6 +909,26 @@ function isRecordlessPrincipal(user: User, admitted?: UserProvenance): boolean {
 function isRecordBacked(user: User, admitted?: UserProvenance): boolean | undefined {
 	const provenance = recordedProvenance(user, admitted);
 	return provenance && provenance.userStamp !== null;
+}
+
+/** Whether `user`'s name is an hdb_user's, so that a change to that record may end what `user` holds open. */
+function namesUserRecord(user: User | undefined, admitted?: UserProvenance): boolean {
+	return Boolean(
+		user?.username && !isLocalPrincipal(user) && !(user as any)._scopedToken && !isRecordlessPrincipal(user, admitted)
+	);
+}
+
+/**
+ * Whether the hdb_user record of `user`'s name is inactive, or is gone though `user` was resolved from it. A name that
+ * had no record (a certificate's, or one a component resolved) is not disabled by still having none.
+ */
+function isDisabledUser(user: User | undefined, admitted?: UserProvenance): boolean {
+	if (!namesUserRecord(user, admitted)) return false;
+	const entry = readEntry(systemStore(USER_TABLE_NAME), user.username);
+	if (entry) return !entry.value.active;
+	const provenance = recordedProvenance(user, admitted);
+	// a record that was read left its role id, even where a later lookup marked it UNREAD_RECORD
+	return provenance?.username === user.username && provenance.roleId != null;
 }
 
 /** Whether `error` is `findAndValidateUser` refusing an inactive user, which proves a record had the name. */

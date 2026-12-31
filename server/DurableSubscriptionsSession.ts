@@ -24,7 +24,7 @@ import { auditRetention, getDatabaseGeneration, isResumablePosition } from '../r
 import { exportIdMapping, getNodeNameForId, getThisNodeId } from '../resources/nodeIdMapping.ts';
 import { getThisNodeName } from './nodeName.ts';
 import { ClientError, ServerError } from '../utility/errors/hdbError.ts';
-import { isLocalPrincipal, localPrincipal, type UserProvenance } from '../security/user.ts';
+import { isDisabledUser, isLocalPrincipal, localPrincipal, type UserProvenance } from '../security/user.ts';
 import {
 	isProviderPrincipal,
 	principalFromStored,
@@ -675,6 +675,8 @@ class SubscriptionsSession {
 	keepaliveTimer: any;
 	keepaliveTimerFor: number | undefined;
 	terminated = false;
+	/** Its user was disabled or dropped: a publish still waiting its turn is refused. */
+	revoked = false;
 	incarnation = randomBytes(8).toString('hex');
 	willId: [string, string] | undefined;
 	willDelayMs: number;
@@ -1243,8 +1245,12 @@ class SubscriptionsSession {
 		}
 	}
 	publishQueued(previous: Promise<any>, message, data, context): Promise<any> {
-		const publishNext = () => publishMessage(message, data, context);
+		const publishNext = () => this.publishInTurn(message, data, context);
 		return previous.then(publishNext, publishNext);
+	}
+	publishInTurn(message, data, context): Promise<any> {
+		if (this.revoked) throw new SessionEndedError(this.sessionId);
+		return publishMessage(message, data, context);
 	}
 	createContext(): any {
 		const context: any = {
@@ -1298,6 +1304,8 @@ class SubscriptionsSession {
 	async publishWill(willId: [string, string], confirmations?: number, signal?: AbortSignal) {
 		const will = await getLastWill().get(willId, {});
 		if (signal?.aborted) return false;
+		// the will acts as its connection's user, who may no longer act
+		if (isDisabledUser(this.user, this.userProvenance)) return true;
 		// an identity-provider will acts as its principal rebuilt now, and is dropped when it can no longer be built
 		const providerUser = will?.user?._identityProvider ? principalFromStored(will.user) : undefined;
 		if (will?.user?._identityProvider && !providerUser) return true;
@@ -2249,7 +2257,7 @@ export class DurableSubscriptionsSession extends SubscriptionsSession {
 				if (exactlyOnce) (this.fencedTopics ??= new Set()).add(message.topic);
 				if (this.fencedTopics?.has(message.topic)) throw this.endedError();
 			}
-			return publishMessage(message, data, context);
+			return this.publishInTurn(message, data, context);
 		};
 		return previous.then(publishNext, publishNext);
 	}
