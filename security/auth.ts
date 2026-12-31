@@ -7,7 +7,9 @@ import {
 	isCurrentUser,
 	isLocalPrincipal,
 	localPrincipal,
+	readLoginRecord,
 	trackUserRecords,
+	type LoginRecord,
 	userRecordVersions,
 	type User,
 	type UserRole,
@@ -107,6 +109,8 @@ const DEFAULT_COOKIE_EXPIRES = 'Tue, 01 Oct 8307 19:33:20 GMT';
 const MAX_WARNED_STALE_CREDENTIALS = 1024;
 const warnedNonLocalHeaders = new Set<string>();
 let authorizationCache = new Map<string, User | null>();
+// for a Basic login a component resolved: the record it was read under, which its user may not carry
+let cachedLogins = new Map<string, LoginRecord>();
 let failedCredentials = new Set<string>();
 let warnedStaleCredentials = new Set<string>();
 const validatorClaims = new WeakMap<object, BearerValidatorEntry>();
@@ -138,11 +142,13 @@ onStartup(() => {
 		// TODO: Eventually we probably want to be able to invalidate individual users
 		invalidationGeneration++;
 		authorizationCache = new Map();
+		cachedLogins = new Map();
 		failedCredentials = new Set();
 		warnedStaleCredentials = new Set();
 	});
 	setInterval(() => {
 		authorizationCache = new Map();
+		cachedLogins = new Map();
 		failedCredentials = new Set();
 		warnedStaleCredentials = new Set();
 	}, env.get(CONFIG_PARAMS.AUTHENTICATION_CACHETTL)).unref();
@@ -191,24 +197,6 @@ function rejectAuthenticationInPlace(
 ) {
 	markAuthenticationRejectedInPlace(request, 401, message, cause);
 	return credentialRejectionResponse(request, 401, message, strategy, credentialRejected);
-}
-
-/** Reads the record `username` names before its login resolves, for the connection a WebSocket's request opens. */
-function recordLogin(request: any, username: string | undefined): void {
-	if (!request.isWebSocket || !username) return;
-	try {
-		request.loginRecord = userRecordVersions(username);
-	} catch {
-		// the holder reads it again, and refuses the connection if it cannot
-		request.loginRecord = { username };
-	}
-}
-
-function basicUsername(credentials: string): string | undefined {
-	try {
-		const decoded = atob(credentials);
-		return decoded.slice(0, decoded.indexOf(':'));
-	} catch {} // refused as a malformed credential
 }
 
 // TODO: Make this not return a promise if it can be fulfilled synchronously (from cache)
@@ -335,9 +323,9 @@ export async function authentication(request, nextHandler) {
 				if (username === undefined || username === 'Common Name' || username === 'CN')
 					username = request.peerCertificate.subject.CN;
 				let mtlsUser;
-				recordLogin(request, username);
 				try {
 					const getUser = server.getUser;
+					if (request.isWebSocket && getUser !== getUserImpl) request.loginRecord = readLoginRecord(username);
 					mtlsUser = certificatePrincipal(await server.getUser(username, null, request), getUser);
 				} catch (error) {
 					if (LOG_AUTH_FAILED) authAuditLog(request, sessionId, username, AUTH_AUDIT_STATUS.FAILURE, 'mTLS');
@@ -361,8 +349,6 @@ export async function authentication(request, nextHandler) {
 			// a principal resolved from another credential here would be contradicted by the deferred
 			// certificate rejection downstream, so the certificate's decision stands alone
 		} else if (authorization) {
-			if (request.isWebSocket && authorization.startsWith('Basic '))
-				recordLogin(request, basicUsername(authorization.slice(6)));
 			let cachedUser = authorizationCache.get(authorization);
 			// A cached Bearer identity must not outlive its token: expiry is the only revocation
 			// mechanism for scoped tokens, so it has to be exact, not cache-TTL-fuzzy.
@@ -379,6 +365,7 @@ export async function authentication(request, nextHandler) {
 			if (request.isOperationsServer && ((cachedUser as any)?._bearerValidator || isProviderPrincipal(cachedUser))) {
 				cachedUser = undefined;
 			}
+			if (cachedUser && request.isWebSocket) request.loginRecord = cachedLogins.get(authorization);
 			if (cachedUser?.role) {
 				// Clone so verifyPerms's `role.permission = fullRolePerms` reassignment
 				// doesn't mutate the cache entry (defense-in-depth; operations and other
@@ -395,6 +382,7 @@ export async function authentication(request, nextHandler) {
 				let credentialDeferred = false;
 				let skipAuthorizationCache = false;
 				let validatorEntry: BearerValidatorEntry | undefined;
+				let login: LoginRecord | undefined;
 				const invalidationGen = invalidationGeneration;
 				try {
 					switch (strategy) {
@@ -437,6 +425,8 @@ export async function authentication(request, nextHandler) {
 									// a memoizing server.getUser hands later lookups this same user, so the cache holds a view of it
 									if (provenance && resolved.role) resolved = cloneUserView(resolved, provenance);
 									newUser = resolved;
+									login = versions;
+									if (request.isWebSocket) request.loginRecord = versions;
 								}
 							} else newUser = null;
 							break;
@@ -533,6 +523,7 @@ export async function authentication(request, nextHandler) {
 				if (!credentialDeferred) {
 					if (!skipAuthorizationCache && invalidationGen === invalidationGeneration) {
 						authorizationCache.set(authorization, newUser);
+						if (login) cachedLogins.set(authorization, login);
 						if (validatorEntry) validatorClaims.set(newUser, validatorEntry);
 					}
 					if (LOG_AUTH_SUCCESSFUL && newUser != null)
@@ -555,7 +546,7 @@ export async function authentication(request, nextHandler) {
 			if (principal && principal.authExpiresAt * 1000 > Date.now()) request.user = principal;
 		} else if (session?.user) {
 			try {
-				recordLogin(request, session.user);
+				if (request.isWebSocket && server.getUser !== getUserImpl) request.loginRecord = readLoginRecord(session.user);
 				// or should this be cached in the session?
 				request.user = await server.getUser(session.user, null, request);
 			} catch (error) {

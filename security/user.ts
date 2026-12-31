@@ -32,6 +32,8 @@ export {
 	holdAccounts,
 	readUserRecord,
 	isAccountEnded,
+	isAnyAccountEnded,
+	readLoginRecord,
 	withLoginRecord,
 	isRecordBacked,
 	isInactiveUserRejection,
@@ -919,10 +921,9 @@ function isRecordBacked(user: User, admitted?: UserProvenance): boolean | undefi
 	return provenance && provenance.userStamp !== null;
 }
 
-/** The record of the name a login used, as read before a component's `server.getUser` resolved it. */
+/** The record of the name a login used, read before a component's `server.getUser` answered, maybe with another user. */
 export type LoginRecord = Pick<UserProvenance, 'username' | 'roleId' | 'createdTime'>;
 
-/** What a connection's login recorded (`getTrackedUser`). */
 export interface ConnectionAdmission {
 	provenance?: UserProvenance;
 	login?: LoginRecord;
@@ -931,12 +932,16 @@ export interface ConnectionAdmission {
 // on a principal a cache may hand to later requests, which its login's record must reach too
 const LOGIN_RECORD = Symbol('login record');
 
+function readLoginRecord(username: string): LoginRecord {
+	const record = readUserRecord(username);
+	return { username, roleId: record?.role, createdTime: record?.__createdtime__ };
+}
+
 function withLoginRecord(user: User, login: LoginRecord): User {
 	(user as any)[LOGIN_RECORD] = login;
 	return user;
 }
 
-/** An hdb_user record a connection was admitted with. */
 export interface HeldAccount {
 	username: string;
 	createdTime: number | undefined;
@@ -944,8 +949,8 @@ export interface HeldAccount {
 
 /**
  * The records whose user, once disabled or dropped, may no longer use a connection that holds `user`: its own name's
- * and its login's. Names no record backed are left out. The creation time comes from this login's reads, never from a
- * first lookup: a memoized user may since stand for a recreated account.
+ * and its login's. Names no record backed are left out, and so is what a shared user was resolved for under any other
+ * name. The creation time never comes from a first lookup: a memoized user may since stand for a recreated account.
  */
 function holdAccounts(
 	user: User | undefined,
@@ -953,17 +958,19 @@ function holdAccounts(
 ): HeldAccount[] {
 	if (!user?.username || isLocalPrincipal(user) || (user as any)._scopedToken) return [];
 	login ??= (user as any)[LOGIN_RECORD];
-	const lookup: UserProvenance | undefined = admitted ?? (user as any)[PROVENANCE];
-	const provenance = lookup ?? firstLookup(user);
+	const names = new Set([user.username, login?.username]);
+	const named = (read: UserProvenance | undefined) => (names.has(read?.username) ? read : undefined);
+	const lookup = named(admitted ?? (user as any)[PROVENANCE]);
+	const provenance = lookup ?? named(firstLookup(user)) ?? (login && named(firstLookup(user, login.username)));
 	const accounts: HeldAccount[] = [];
-	for (const username of new Set([user.username, provenance?.username, login?.username])) {
+	for (const username of names) {
 		if (!username || (provenance?.recordless && username === user.username)) continue;
 		const read = provenance?.username === username ? provenance : undefined;
 		const loginRead = login?.username === username ? login : undefined;
 		const record = readUserRecord(username);
 		// a record that was read left its role id, even where a later lookup marked it UNREAD_RECORD
 		if (!record && read?.roleId == null && loginRead?.roleId == null) continue;
-		const createdTime = (lookup && read?.createdTime) ?? loginRead?.createdTime ?? record?.__createdtime__;
+		const createdTime = loginRead?.createdTime ?? (lookup && read?.createdTime) ?? record?.__createdtime__;
 		accounts.push({ username, createdTime });
 	}
 	return accounts;
@@ -976,6 +983,10 @@ function readUserRecord(username: string): any {
 /** `record` is what `readUserRecord` returns now; another creation time is a new account of the same name. */
 function isAccountEnded(held: HeldAccount, record: any): boolean {
 	return !record?.active || (held.createdTime !== undefined && record.__createdtime__ !== held.createdTime);
+}
+
+function isAnyAccountEnded(accounts: HeldAccount[] = []): boolean {
+	return accounts.some((held) => isAccountEnded(held, readUserRecord(held.username)));
 }
 
 /** Whether `error` is `findAndValidateUser` refusing an inactive user, which proves a record had the name. */

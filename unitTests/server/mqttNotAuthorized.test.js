@@ -976,6 +976,43 @@ describe('mqtt.ts connection of a user who is disabled or dropped', () => {
 		assert.strictEqual(unbacked.socket.closes, 0);
 	});
 
+	it('is not closed for a login another request resolved its shared user with', async () => {
+		const shared = { ...superUser, username: `${username}_component` };
+		userModule.trackUserRecords(shared, loginRecord());
+		const client = await connectAs(shared, { login: userModule.readLoginRecord(`${username}_session`) });
+		await rechecked(() => disable());
+		assert.strictEqual(client.socket.closes, 0);
+	});
+
+	it('is held to the record its login was read under, though the user was created again before it resolved', async () => {
+		const login = loginRecord();
+		await recreate();
+		const client = await connectAs(userModule.getUserWithRole(username), { login });
+		assert.strictEqual(client.connack.reasonCode, NOT_AUTHORIZED);
+	});
+
+	it('drops a will left by a crash when its user is disabled while its recovery resolves the user', async () => {
+		const { replayLastWill } = require('#src/server/DurableSubscriptionsSession');
+		const topicTable = protectedTable();
+		const client = await connectUser({
+			clientId: `recovered-will-${topicTable}`,
+			will: { topic: `${topicTable}/a`, payload: Buffer.from('{"value":"will"}'), qos: 0, retain: true },
+		});
+		const will = await databases.system.hdb_session_will.get(client.session.willId);
+		const getUser = server.getUser;
+		server.getUser = async (name) => {
+			const user = userModule.getUserWithRole(name);
+			await disable();
+			return user;
+		};
+		try {
+			assert.strictEqual(await replayLastWill(will), true);
+		} finally {
+			server.getUser = getUser;
+		}
+		assert.strictEqual(await stored(topicTable), undefined);
+	});
+
 	it('is closed when the login a bearer validator claimed is disabled, though its user has another name', async () => {
 		const principal = userModule.withLoginRecord(
 			userModule.cloneUserView(userModule.getUserWithRole(`${username}_other`)),

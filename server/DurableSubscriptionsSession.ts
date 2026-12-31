@@ -25,10 +25,9 @@ import { exportIdMapping, getNodeNameForId, getThisNodeId } from '../resources/n
 import { getThisNodeName } from './nodeName.ts';
 import { ClientError, ServerError } from '../utility/errors/hdbError.ts';
 import {
-	isAccountEnded,
+	isAnyAccountEnded,
 	isLocalPrincipal,
 	localPrincipal,
-	readUserRecord,
 	type HeldAccount,
 	type UserProvenance,
 } from '../security/user.ts';
@@ -262,6 +261,8 @@ export async function replayOrphanedWills(
 	return complete && !stopping();
 }
 
+const ENDED_USER_WILL = 'Dropping will of a user who was disabled or dropped';
+
 /** Publishes or drops `will`, and reports whether it did; false when it is kept for a later recovery. */
 export async function replayLastWill(
 	will: any,
@@ -291,8 +292,8 @@ export async function replayLastWill(
 		} else warn('Dropping will from an expired or no longer trusted identity-provider principal');
 	} else if (isPastBearerExpiry(message.user)) {
 		warn('Dropping will from an expired bearer token');
-	} else if (message.user?.accounts?.some((held) => isAccountEnded(held, readUserRecord(held.username)))) {
-		warn('Dropping will of a user who was disabled or dropped');
+	} else if (isAnyAccountEnded(message.user?.accounts)) {
+		warn(ENDED_USER_WILL);
 	} else if (isLocalPrincipal(message.user)) {
 		message.user = localPrincipal();
 		await publishStoredWill(message, data, message);
@@ -302,6 +303,7 @@ export async function replayLastWill(
 		// The lookup can outlast the bearer or the worker.
 		if (stopping?.()) return false;
 		if (isPastBearerExpiry(persistedUser)) warn('Dropping will from an expired bearer token');
+		else if (isAnyAccountEnded(persistedUser?.accounts)) warn(ENDED_USER_WILL);
 		else await publishStoredWill(message, data, message);
 	}
 	await getLastWill().delete(will.id, {});
@@ -1266,7 +1268,7 @@ class SubscriptionsSession {
 		return publishMessage(message, data, context);
 	}
 	isUserEnded(): boolean {
-		return this.revoked || this.accounts.some((held) => isAccountEnded(held, readUserRecord(held.username)));
+		return this.revoked || isAnyAccountEnded(this.accounts);
 	}
 	createContext(): any {
 		const context: any = {
@@ -1303,7 +1305,7 @@ class SubscriptionsSession {
 		this.subscriptions = [];
 		for (const subscription of subscriptions) this.releaseSubscription(subscription);
 	}
-	/** Its user was disabled or dropped. The will goes now: a crash before the close would leave its row to be published. */
+	/** The will's delete starts now, not after the close, so a crash in between is less likely to leave its row. */
 	revoke() {
 		this.revoked = true;
 		this.endWill(false);

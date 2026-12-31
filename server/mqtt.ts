@@ -14,6 +14,7 @@ import {
 	getTrackedUser,
 	holdAccounts,
 	isAccountEnded,
+	isAnyAccountEnded,
 	isCurrentUser,
 	localPrincipal,
 	readUserRecord,
@@ -811,8 +812,7 @@ function reportConnections(metrics) {
 		});
 	reportDeliveryHealth(metrics, liveConnections);
 }
-// null, not undefined, for a dropped user: a pass keeps it like any other record
-const readAccount = (_scope: unknown, username: string) => readUserRecord(username) ?? null;
+const readAccount = (_scope: unknown, username: string) => readUserRecord(username);
 
 function onSocket(socket, send, request, user, mqttSettings, login: ConnectionAdmission = {}) {
 	if (!addingMetrics) {
@@ -1028,7 +1028,7 @@ function onSocket(socket, send, request, user, mqttSettings, login: ConnectionAd
 		}
 		return true;
 	}
-	/** Reads the records `user` holds now, for its CONNECT, which is refused if they could not be read. */
+	/** A failed read is kept for the CONNECT, which it refuses. */
 	function readAccounts(): () => HeldAccount[] {
 		try {
 			const held = holdAccounts(user, login);
@@ -1041,7 +1041,7 @@ function onSocket(socket, send, request, user, mqttSettings, login: ConnectionAd
 	}
 	function isUserEnded(): boolean {
 		try {
-			return accounts.some((held) => isAccountEnded(held, readUserRecord(held.username)));
+			return isAnyAccountEnded(accounts);
 		} catch (error) {
 			mqttLog.error?.('Could not read the user of an MQTT connection', error);
 			return true;
