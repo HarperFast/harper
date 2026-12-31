@@ -979,6 +979,18 @@ describe('mqtt.ts connection of a user who is disabled or dropped', () => {
 		assert.strictEqual(unbacked.socket.closes, 0);
 	});
 
+	it('is closed when its user is disabled, though a component first built that user before its record existed', async () => {
+		const memoized = { ...superUser, username: `${username}_early` };
+		userModule.trackUserRecords(memoized, userModule.userRecordVersions(memoized.username));
+		await databases.system.hdb_user.put({
+			...(await databases.system.hdb_user.get(username)),
+			username: memoized.username,
+		});
+		const client = await connectAs(memoized, { login: userModule.readLoginRecord(memoized.username) });
+		await disable(memoized.username);
+		await closedAsNotAuthorized(client);
+	});
+
 	it('is not closed for a login another request resolved its shared user with', async () => {
 		const shared = { ...superUser, username: `${username}_component` };
 		userModule.trackUserRecords(shared, loginRecord());

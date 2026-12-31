@@ -367,7 +367,10 @@ export async function authentication(request, nextHandler) {
 			if (request.isOperationsServer && ((cachedUser as any)?._bearerValidator || isProviderPrincipal(cachedUser))) {
 				cachedUser = undefined;
 			}
-			if (cachedUser && request.isWebSocket) request.loginRecord = cachedLogins.get(authorization);
+			if (cachedUser && request.isWebSocket) {
+				const login = cachedLogins.get(authorization);
+				if (login) request.loginRecord = login;
+			}
 			if (cachedUser?.role) {
 				// Clone so verifyPerms's `role.permission = fullRolePerms` reassignment
 				// doesn't mutate the cache entry (defense-in-depth; operations and other

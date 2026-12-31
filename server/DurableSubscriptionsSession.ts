@@ -1264,7 +1264,9 @@ class SubscriptionsSession {
 	}
 	publishInTurn(message, data, context): Promise<any> {
 		// a closed connection is no longer watched, so its user is read here
-		if (this.revoked || (this.terminated && this.isUserEnded())) throw new SessionEndedError(this.sessionId);
+		// latched, so no later publish runs after one was refused
+		if (this.terminated && this.isUserEnded()) this.revoked = true;
+		if (this.revoked) throw new SessionEndedError(this.sessionId);
 		return publishMessage(message, data, context);
 	}
 	isUserEnded(): boolean {

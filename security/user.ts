@@ -950,7 +950,7 @@ export interface HeldAccount {
 /**
  * The records whose user, once disabled or dropped, may no longer use a connection that holds `user`: its own name's
  * and its login's. Names no record backed are left out, and so is what a shared user was resolved for under any other
- * name. The first lookup of a memoized user gives no creation time here: the account may have been recreated since.
+ * name. A first lookup that `admitted` does not pass gives no creation time: the account may have been recreated since.
  */
 function holdAccounts(
 	user: User | undefined,
@@ -964,9 +964,10 @@ function holdAccounts(
 	const provenance = lookup ?? named(firstLookup(user)) ?? (login && named(firstLookup(user, login.username)));
 	const accounts: HeldAccount[] = [];
 	for (const username of names) {
-		if (!username || (provenance?.recordless && username === user.username)) continue;
+		if (!username) continue;
 		const read = provenance?.username === username ? provenance : undefined;
 		const loginRead = login?.username === username ? login : undefined;
+		if (provenance?.recordless && username === user.username && loginRead?.roleId == null) continue;
 		const record = readUserRecord(username);
 		// a record that was read left its role id, even where a later lookup marked it UNREAD_RECORD
 		if (!record && read?.roleId == null && loginRead?.roleId == null) continue;
