@@ -42,7 +42,7 @@ function mqttListener() {
 	const mqtt = { sessions: new Set(), events: new EventEmitter() };
 	const server = { ws: (fn) => ((listener = fn), []), socket: () => ({}), mqtt };
 	handleApplication({ options: { getAll: () => ({ webSocket: {} }) }, server });
-	const open = (user) => {
+	const open = (user, login = {}) => {
 		const socket = { sends: [], handlers: {}, closes: 0, terminations: 0, _socket: { remoteAddress: '127.0.0.1' } };
 		socket.close = () => socket.closes++;
 		// a terminated ws emits 'close' straight away, without waiting on the peer
@@ -56,10 +56,10 @@ function mqttListener() {
 			if (socket.handlers[event] === handler) delete socket.handlers[event];
 		};
 		socket.once = () => {};
-		const headers = { 'sec-websocket-protocol': 'mqtt' };
+		const headers = { 'sec-websocket-protocol': 'mqtt', 'authorization': login.authorization };
 		listener(
 			socket,
-			{ headers: { asObject: headers, get: (name) => headers[name.toLowerCase()] }, user },
+			{ headers: { asObject: headers, get: (name) => headers[name.toLowerCase()] }, user, loginName: login.name },
 			Promise.resolve({ status: 200 }),
 			() => {}
 		);
@@ -80,9 +80,16 @@ async function connect(
 		username,
 		password,
 		will,
+		beforeConnect,
+		login,
 	} = {}
 ) {
-	const { socket, sessions } = open(user);
+	const { socket, sessions } = open(user, login);
+	if (beforeConnect) {
+		// the listener takes its user in a promise reaction
+		await new Promise((resolve) => setImmediate(resolve));
+		await beforeConnect();
+	}
 	const registeredBefore = new Set(sessions);
 	const parse = () => {
 		const parser = mqttPacket.parser({ protocolVersion });
@@ -579,6 +586,12 @@ describe('mqtt.ts reason codes for a refused request', () => {
 	});
 });
 
+async function closedAsNotAuthorized(client) {
+	await waitFor(() => client.socket.closes > 0, { message: 'the connection was not closed' });
+	const last = client.parse().at(-1);
+	assert.deepStrictEqual([last.cmd, last.reasonCode], ['disconnect', NOT_AUTHORIZED]);
+}
+
 describe('mqtt.ts CONNECT through a component’s server.getUser', () => {
 	const userModule = require('#src/security/user');
 	const { databases } = require('#src/resources/databases');
@@ -615,6 +628,7 @@ describe('mqtt.ts CONNECT through a component’s server.getUser', () => {
 		assert.strictEqual(backed.session.user, memoized, 'the first connection keeps what the component returned');
 		assert.strictEqual(userModule.isRecordlessPrincipal(memoized), false, 'its record was read at the first login');
 		assert.strictEqual(after.connack.reasonCode, NOT_AUTHORIZED, 'its record was dropped');
+		for (const client of [backed, after]) client.socket.handlers.close();
 	});
 
 	it('keeps a held connection’s memoized user as its CONNECT tracked it when an HTTP login returns it after a drop', async () => {
@@ -651,7 +665,7 @@ describe('mqtt.ts CONNECT through a component’s server.getUser', () => {
 		);
 
 		assert.strictEqual(userModule.isRecordlessPrincipal(memoized), false);
-		await waitFor(() => held.socket.closes > 0, { message: 'the held connection was not closed' });
+		await closedAsNotAuthorized(held);
 		held.socket.handlers.close();
 	});
 
@@ -668,7 +682,7 @@ describe('mqtt.ts CONNECT through a component’s server.getUser', () => {
 		try {
 			assert.strictEqual(userModule.isRecordlessPrincipal(shared), true, 'its first login had no record');
 			assert.deepStrictEqual((await unbacked.subscribe(`${protectedTable()}/#`)).granted, [1]);
-			await waitFor(() => admitted.socket.closes > 0, { message: 'the record that admitted it was dropped' });
+			await closedAsNotAuthorized(admitted);
 			assert.strictEqual(unbacked.socket.closes, 0);
 		} finally {
 			// no recheck revokes the recordless connection's subscription
@@ -808,7 +822,7 @@ describe('mqtt.ts CONNECT through a component’s server.getUser', () => {
 		await databases.system.hdb_user.delete('mqtt_backing');
 		try {
 			assert.deepStrictEqual((await token.subscribe(`${protectedTable()}/#`)).granted, [1], 'no record admitted it');
-			await waitFor(() => backed.socket.closes > 0, { message: 'the record that admitted it was dropped' });
+			await closedAsNotAuthorized(backed);
 			assert.strictEqual(token.socket.closes, 0);
 		} finally {
 			token.socket.handlers.close();
@@ -909,13 +923,64 @@ describe('mqtt.ts connection of a user who is disabled or dropped', () => {
 		assert.strictEqual(client.parse().at(-1).reasonCode, NOT_AUTHORIZED);
 	});
 
-	it('is closed when its user is dropped and created again before the change is notified', async () => {
-		const client = await connectUser();
+	const recreate = async () => {
 		const users = databases.system.hdb_user;
 		const { __createdtime__, ...record } = await users.get(username);
-		await Promise.all([drop(), new Promise((resolve) => setTimeout(resolve, 2)).then(() => users.put(record))]);
+		await drop();
+		// past the millisecond the first account was created in
+		await waitFor(() => Date.now() > __createdtime__ + 1);
+		await users.put(record);
 		assert.notStrictEqual((await users.get(username)).__createdtime__, __createdtime__);
-		await closed(client);
+	};
+	for (const [label, principal] of [
+		['', () => userModule.getUserWithRole(username)],
+		[' and nothing recorded how it was resolved', () => ({ ...superUser, username })],
+	])
+		it(`refuses a CONNECT whose user was dropped and created again since it authenticated${label}`, async () => {
+			const client = await connectAs(principal(), { beforeConnect: recreate });
+			assert.strictEqual(client.connack.reasonCode, NOT_AUTHORIZED);
+			const again = await connectAs(principal());
+			assert.strictEqual(again.connack.reasonCode, 0, 'the new account connects');
+		});
+
+	it('ends a held account by its record alone', () => {
+		const [held] = userModule.holdAccounts(userModule.getUserWithRole(username));
+		const record = userModule.readUserRecord(username);
+		assert.strictEqual(held.createdTime, record.__createdtime__);
+		assert.strictEqual(userModule.isAccountEnded(held, record), false);
+		assert.strictEqual(userModule.isAccountEnded(held, { ...record, role: 'another', password: 'another' }), false);
+		assert.strictEqual(userModule.isAccountEnded(held, { ...record, active: false }), true);
+		assert.strictEqual(
+			userModule.isAccountEnded(held, { ...record, __createdtime__: record.__createdtime__ + 1 }),
+			true
+		);
+		assert.strictEqual(userModule.isAccountEnded(held, undefined), true);
+	});
+
+	for (const [label, login] of [
+		['its certificate or session', () => ({ name: username })],
+		['its Basic credentials', () => ({ authorization: `Basic ${btoa(`${username}:secret`)}` })],
+	])
+		it(`is closed when the login in ${label} is disabled, though its user has another name`, async () => {
+			const client = await connectAs(userModule.getUserWithRole(`${username}_other`), { login: login() });
+			assert.strictEqual(client.connack.reasonCode, 0);
+			await disable();
+			await closedAsNotAuthorized(client);
+		});
+
+	it('is closed when the login that admitted it is disabled, though a component returned another stored user', async () => {
+		const getUser = server.getUser;
+		server.getUser = async () => userModule.getUserWithRole(`${username}_other`);
+		let client;
+		try {
+			client = await connect(open, { username, password: 'secret' });
+		} finally {
+			server.getUser = getUser;
+		}
+		clients.push(client);
+		assert.strictEqual(client.session.user.username, `${username}_other`);
+		await disable();
+		await closedAsNotAuthorized(client);
 	});
 
 	it('is sent nothing after its own DISCONNECT', async () => {
@@ -936,7 +1001,10 @@ describe('mqtt.ts connection of a user who is disabled or dropped', () => {
 	it('stays open for a principal no hdb_user record backs', async () => {
 		const scoped = await connectAs({ ...superUser, username, _scopedToken: true });
 		const unbacked = await connectAs({ ...superUser, username: `${username}_unknown` });
-		await rechecked(() => disable());
+		await rechecked(async () => {
+			await disable();
+			await databases.system.hdb_user.put({ username: `${username}_unknown`, active: false });
+		});
 		assert.strictEqual(scoped.socket.closes, 0, 'a scoped token only shares the name');
 		assert.strictEqual(unbacked.socket.closes, 0);
 	});
@@ -960,7 +1028,6 @@ describe('mqtt.ts connection of a user who is disabled or dropped', () => {
 		assert.ok(await wills.get(willId));
 		await disable();
 		await closed(client);
-		// enabled again before the peer finishes closing
 		await alter(username, { active: true });
 		client.socket.handlers.close();
 		await waitFor(async () => !(await wills.get(willId)), { message: 'the will row was not deleted' });

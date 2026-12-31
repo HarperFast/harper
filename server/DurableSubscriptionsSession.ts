@@ -28,6 +28,7 @@ import {
 	isAccountEnded,
 	isLocalPrincipal,
 	localPrincipal,
+	readUserRecord,
 	type HeldAccount,
 	type UserProvenance,
 } from '../security/user.ts';
@@ -1259,9 +1260,8 @@ class SubscriptionsSession {
 		if (this.revoked || (this.terminated && this.isUserEnded())) throw new SessionEndedError(this.sessionId);
 		return publishMessage(message, data, context);
 	}
-	/** Whether its user was disabled or dropped, even if re-enabled since. */
 	isUserEnded(): boolean {
-		return this.revoked || this.accounts.some((held) => isAccountEnded(held));
+		return this.revoked || this.accounts.some((held) => isAccountEnded(held, readUserRecord(held.username)));
 	}
 	createContext(): any {
 		const context: any = {
@@ -1292,17 +1292,24 @@ class SubscriptionsSession {
 		// a SUBSCRIBE whose resource resolves after this is released rather than started
 		this.terminated = true;
 		this.stopKeepalive();
-		const willId = this.willId;
-		if (willId && !drainOwnsWill) {
-			this.willId = undefined;
-			this.settleWill(willId, !clientTerminated).catch((error) => {
-				warn(`Error publishing MQTT will for ${this.sessionId}`, error);
-			});
-		}
+		if (!drainOwnsWill) this.endWill(!clientTerminated);
 
 		const subscriptions = this.subscriptions;
 		this.subscriptions = [];
 		for (const subscription of subscriptions) this.releaseSubscription(subscription);
+	}
+	/** Its user was disabled or dropped. The will goes now: a crash before the close would leave its row to be published. */
+	revoke() {
+		this.revoked = true;
+		this.endWill(false);
+	}
+	endWill(publish: boolean) {
+		const willId = this.willId;
+		if (!willId) return;
+		this.willId = undefined;
+		this.settleWill(willId, publish).catch((error) => {
+			warn(`Error publishing MQTT will for ${this.sessionId}`, error);
+		});
 	}
 	/** The will row is session bookkeeping on contexts of its own; only the publish runs as the session (server/DESIGN.md). */
 	async settleWill(willId: [string, string], publish: boolean) {

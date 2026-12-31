@@ -1,5 +1,5 @@
 const assert = require('node:assert');
-const { setupTestDBPath } = require('../testUtils');
+const { ensureSystemTables, setupTestDBPath } = require('../testUtils');
 const { table, databases } = require('#src/resources/databases');
 const Resources = require('#src/resources/Resources');
 const { Resource } = require('#src/resources/Resource');
@@ -214,8 +214,9 @@ function resetsAcrossReloadWhileAway(otherGeneration) {
 describe('MQTT durable sessions resuming through the checked subscription', function () {
 	if (!isRocksDB) return;
 	this.timeout(60_000);
-	before(() => {
+	before(async () => {
 		setupTestDBPath();
+		await ensureSystemTables();
 		setMainIsWorker(true);
 		if (!Resources.resources) Resources.resetResources();
 	});
@@ -1622,8 +1623,9 @@ describe('MQTT durable sessions resuming through the checked subscription', func
 
 describe('MQTT QoS 2 exactly-once exchanges', function () {
 	this.timeout(60_000);
-	before(() => {
+	before(async () => {
 		setupTestDBPath();
+		await ensureSystemTables();
 		setMainIsWorker(true);
 		if (!Resources.resources) Resources.resetResources();
 	});
@@ -2531,8 +2533,9 @@ describe('MQTT QoS 2 exactly-once exchanges', function () {
 describe('MQTT durable sessions on LMDB', function () {
 	if (isRocksDB) return;
 	this.timeout(60_000);
-	before(() => {
+	before(async () => {
 		setupTestDBPath();
+		await ensureSystemTables();
 		setMainIsWorker(true);
 		if (!Resources.resources) Resources.resetResources();
 	});
@@ -2587,8 +2590,9 @@ describe('MQTT durable sessions on LMDB', function () {
 
 describe('MQTT durable record topics on resume', function () {
 	this.timeout(60_000);
-	before(() => {
+	before(async () => {
 		setupTestDBPath();
+		await ensureSystemTables();
 		setMainIsWorker(true);
 		if (!Resources.resources) Resources.resetResources();
 	});
@@ -2680,8 +2684,9 @@ describe('MQTT durable record topics on resume', function () {
 
 describe('MQTT durable collection topics on retained delivery', function () {
 	this.timeout(60_000);
-	before(() => {
+	before(async () => {
 		setupTestDBPath();
+		await ensureSystemTables();
 		setMainIsWorker(true);
 		if (!Resources.resources) Resources.resetResources();
 	});

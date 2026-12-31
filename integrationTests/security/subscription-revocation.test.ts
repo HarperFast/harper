@@ -402,12 +402,12 @@ suite('Live subscription re-authorization (#1414)', { skip: skipSuite }, (ctx: C
 		let reasonCode: number | undefined;
 		mqttClient.on('disconnect', (packet) => (reasonCode = packet.reasonCode));
 		await client.req().send({ operation: 'drop_user', username: GRACE.username }).expect(200);
-		ok(await waitFor(() => !mqttClient.connected), 'the connection did not close after drop_user');
+		ok(await waitFor(() => !mqttClient.connected), 'drop_user closes the connection');
 		strictEqual(reasonCode, 0x87);
 		await assertOracleAlive('mqtt-idle-oracle');
 	});
 
-	test('disabling a user stops its open MQTT connection from publishing, and drops its will', async () => {
+	test('disabling a user closes an MQTT connection that is publishing, and drops its will', async () => {
 		const mqttClient = await mqttConnect(mqttURL, HEIDI, 'subrevoke-publish-mqtt', {
 			topic: 'Owned/disabled-will',
 			payload: Buffer.from('{"value":"will"}'),
@@ -436,13 +436,12 @@ suite('Live subscription re-authorization (#1414)', { skip: skipSuite }, (ctx: C
 		keepPublishing().catch(() => {});
 		ok(await waitFor(() => sent > 5), 'no publish was acknowledged');
 		await client.req().send({ operation: 'alter_user', username: HEIDI.username, active: false }).expect(200);
-		ok(await waitFor(() => !mqttClient.connected), 'the connection did not close after the user was disabled');
+		ok(await waitFor(() => !mqttClient.connected), 'disabling the user closes the connection');
 		publishing = false;
-		// a publish already being stored when the connection closed settles first
 		await assertOracleAlive('mqtt-disabled-settled');
 		const last = await stored('published');
 		await assertOracleAlive('mqtt-disabled-oracle');
-		strictEqual(await stored('published'), last, 'a publish was stored after the connection closed');
+		strictEqual(await stored('published'), last, 'nothing is stored once the connection has closed');
 		strictEqual(await stored('disabled-will'), undefined, "a disabled user's will was published");
 	});
 

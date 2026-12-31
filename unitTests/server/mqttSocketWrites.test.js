@@ -9,7 +9,7 @@ const assert = require('node:assert');
 const net = require('node:net');
 const { WebSocket, WebSocketServer } = require('ws');
 const { EventEmitter } = require('node:events');
-const { setupTestDBPath } = require('../testUtils');
+const { ensureSystemTables, setupTestDBPath } = require('../testUtils');
 const { table } = require('#src/resources/databases');
 const Resources = require('#src/resources/Resources');
 const { transaction } = require('#src/resources/transaction');
@@ -45,6 +45,7 @@ describe('MQTT TCP socket writes', function () {
 
 	before(async () => {
 		setupTestDBPath();
+		await ensureSystemTables();
 		setMainIsWorker(true);
 		if (!Resources.resources) Resources.resetResources();
 		restoreAuth = bypassAuth();
@@ -310,6 +311,7 @@ describe('MQTT WebSocket socket writes', function () {
 
 	before(async () => {
 		setupTestDBPath();
+		await ensureSystemTables();
 		setMainIsWorker(true);
 		if (!Resources.resources) Resources.resetResources();
 		let listener;

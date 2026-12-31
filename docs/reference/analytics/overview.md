@@ -324,7 +324,7 @@ A TLS client that disconnects before completing the handshake (as a TCP health c
 | `connection-lost`   | The client closed or lost the connection without DISCONNECT                                                                         |
 | `keepalive-timeout` | The client sent nothing for one and a half keepalive intervals                                                                      |
 | `takeover`          | A newer connection with the same client id took over the session                                                                    |
-| `not-authorized`    | Its user was disabled or dropped, or its identity provider or that login's role changed (v5.5.0)                                    |
+| `not-authorized`    | Its user was disabled or dropped or, for an identity-provider login, its provider, role or `@rowAccess` rules changed (v5.5.0)      |
 | `shutdown`          | Harper or its worker threads shut down or restarted; counted when the shutdown starts, before the close lands                       |
 | `protocol-error`    | After its CONNECT was accepted, the client sent a malformed packet, sent a second CONNECT, or broke a limit such as Receive Maximum |
 | `socket-error`      | The socket failed                                                                                                                   |

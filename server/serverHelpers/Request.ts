@@ -51,6 +51,8 @@ export class Request<Body = any> {
 	/** The WebSocket subprotocol the handshake answered, when a `server.ws()` handler on the port registered it. */
 	declare webSocketProtocol?: string;
 	public user?: any; // User object can be attached during authentication
+	/** The name a certificate or session logged in with; `user` may have another (security/auth.ts `loginNameOf`). */
+	declare loginName?: string;
 	public response: {
 		status?: number;
 		headers: ResponseHeaders;

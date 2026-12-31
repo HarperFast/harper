@@ -604,6 +604,8 @@ export interface UserProvenance {
 	userStamp: RecordStamp;
 	roleId?: unknown;
 	roleStamp: RecordStamp;
+	/** The user record's `__createdtime__`, which tells a dropped account from one created again under its name. */
+	createdTime?: number;
 	/** No hdb_user record had the user's name before or after a component's server.getUser resolved it. */
 	recordless?: boolean;
 	/** An identity-provider principal: its `provider:id` name is not an hdb_user's, so only its role is checked. */
@@ -626,6 +628,7 @@ function provenanceOf(username: string, entries: UserEntries): UserProvenance {
 		userStamp: stampOf(entries.user),
 		roleId: entries.user?.value.role,
 		roleStamp: stampOf(entries.role),
+		createdTime: entries.user?.value.__createdtime__,
 	};
 }
 
@@ -841,13 +844,13 @@ function cloneUserView(user: User, provenance?: UserProvenance, admission?: obje
  * `server.getUser` for a connection that holds its user (MQTT CONNECT), with a component's principal tracked
  * against the records read for its name before it resolved (`trackUserRecords`). It returns the component's
  * user itself, since a copy would lose its class's private fields, and puts on `admission` what the
- * connection is checked against. `resolver` is the server whose getUser resolves the login.
+ * connection is checked against, with the name that logged in. `resolver` is the server whose getUser resolves the login.
  */
 function getTrackedUser(
 	username: string,
 	password: string | null,
 	request?: unknown,
-	admission?: { provenance?: UserProvenance },
+	admission?: ConnectionAdmission,
 	resolver: { getUser: typeof server.getUser } = server
 ): Promise<User> {
 	// not async, so a CONNECT the core lookup serves gets its promise with nothing added
@@ -859,17 +862,20 @@ async function getComponentUser(
 	username: string,
 	password: string | null,
 	request: unknown,
-	admission: { provenance?: UserProvenance } | undefined,
+	admission: ConnectionAdmission | undefined,
 	resolver: { getUser: typeof server.getUser }
 ): Promise<User> {
 	const versions = userRecordVersions(username);
 	const user = await resolver.getUser(username, password, request as any);
 	const provenance = trackUserRecords(user, versions);
+	if (admission) admission.loginName = username;
 	if (admission && provenance) {
 		const first = firstLookup(user, provenance.username);
 		// lookups complete in any order, so one that read other records than the first may hold a role changed since
 		admission.provenance =
-			first.recordless || sameRecords(first, provenance) ? first : { ...first, userStamp: UNREAD_RECORD };
+			first.recordless || sameRecords(first, provenance)
+				? first
+				: { ...first, userStamp: UNREAD_RECORD, createdTime: provenance.createdTime };
 	}
 	return user;
 }
@@ -912,27 +918,38 @@ function isRecordBacked(user: User, admitted?: UserProvenance): boolean | undefi
 	return provenance && provenance.userStamp !== null;
 }
 
-/** An hdb_user record a connection acts under, as it was when the connection was admitted. */
+/** What a connection's login recorded (`getTrackedUser`). */
+export interface ConnectionAdmission {
+	provenance?: UserProvenance;
+	loginName?: string;
+}
+
+/** An hdb_user record a connection was admitted with. */
 export interface HeldAccount {
 	username: string;
-	existed: boolean;
 	createdTime: number | undefined;
 }
 
 /**
  * The records whose user, once disabled or dropped, may no longer use a connection that holds `user`: the one of its
- * own name and the login's that admitted it. Empty for a principal no record backs.
+ * own name and that of the login that admitted it (`loginName`, or what `admitted` read). Empty for a principal no
+ * record backs. A first lookup's creation time is not used: a memoized user may since stand for a recreated account.
  */
-function holdAccounts(user: User | undefined, admitted?: UserProvenance): HeldAccount[] {
+function holdAccounts(user: User | undefined, admitted?: UserProvenance, loginName?: string): HeldAccount[] {
 	if (!user?.username || isLocalPrincipal(user) || (user as any)._scopedToken) return [];
-	const provenance = recordedProvenance(user, admitted);
+	const lookup: UserProvenance | undefined = admitted ?? (user as any)[PROVENANCE];
+	const provenance = lookup ?? firstLookup(user);
 	if (provenance?.recordless) return [];
-	return Array.from(new Set([provenance?.username ?? user.username, user.username]), (username) => {
+	const accounts: HeldAccount[] = [];
+	for (const username of new Set([user.username, provenance?.username, loginName])) {
+		if (!username) continue;
 		const record = readUserRecord(username);
+		const read = username === provenance?.username;
 		// a record that was read left its role id, even where a later lookup marked it UNREAD_RECORD
-		const wasRead = provenance?.username === username && provenance.roleId != null;
-		return { username, existed: wasRead || record !== undefined, createdTime: record?.__createdtime__ };
-	});
+		if (!record && !(read && provenance.roleId != null)) continue;
+		accounts.push({ username, createdTime: (read ? lookup?.createdTime : undefined) ?? record?.__createdtime__ });
+	}
+	return accounts;
 }
 
 function readUserRecord(username: string): any {
@@ -940,9 +957,8 @@ function readUserRecord(username: string): any {
 }
 
 /** `record` is what `readUserRecord` returns now; another creation time is a new account of the same name. */
-function isAccountEnded(held: HeldAccount, record = readUserRecord(held.username)): boolean {
-	if (!record) return held.existed;
-	return !record.active || (held.createdTime !== undefined && record.__createdtime__ !== held.createdTime);
+function isAccountEnded(held: HeldAccount, record: any): boolean {
+	return !record?.active || (held.createdTime !== undefined && record.__createdtime__ !== held.createdTime);
 }
 
 /** Whether `error` is `findAndValidateUser` refusing an inactive user, which proves a record had the name. */

@@ -193,6 +193,17 @@ function rejectAuthenticationInPlace(
 	return credentialRejectionResponse(request, 401, message, strategy, credentialRejected);
 }
 
+/** The name `request` logged in with, which a component's `server.getUser` may have answered with a user of another name. */
+export function loginNameOf(request): string | undefined {
+	if (request.loginName) return request.loginName;
+	const authorization = request.headers?.get('authorization');
+	if (!authorization?.startsWith('Basic ')) return;
+	try {
+		const credentials = atob(authorization.slice(6));
+		return credentials.slice(0, credentials.indexOf(':')) || undefined;
+	} catch {} // not what authenticated it
+}
+
 // TODO: Make this not return a promise if it can be fulfilled synchronously (from cache)
 export async function authentication(request, nextHandler) {
 	const headers = request.headers.asObject; // we cheat and use the node headers object since it is a little faster
@@ -328,6 +339,7 @@ export async function authentication(request, nextHandler) {
 				}
 				if (!mtlsCredentialDeferred) {
 					request.user = mtlsUser;
+					request.loginName = username;
 					authAuditLog(request, sessionId, username, AUTH_AUDIT_STATUS.SUCCESS, 'mTLS');
 				}
 			} else {
@@ -536,6 +548,7 @@ export async function authentication(request, nextHandler) {
 			try {
 				// or should this be cached in the session?
 				request.user = await server.getUser(session.user, null, request);
+				request.loginName = session.user;
 			} catch (error) {
 				if (LOG_AUTH_FAILED) authAuditLog(request, sessionId, session.user, AUTH_AUDIT_STATUS.FAILURE, 'Session');
 				const failureResponse = settleAuthFailure(request, error, 'Session');

@@ -17,8 +17,8 @@ import {
 	isCurrentUser,
 	localPrincipal,
 	readUserRecord,
+	type ConnectionAdmission,
 	type HeldAccount,
-	type UserProvenance,
 } from '../security/user.ts';
 import {
 	authenticateProviderToken,
@@ -42,6 +42,7 @@ import { rowAccessRulesVersion } from '../resources/rowAccess.ts';
 import { loggerWithTag } from '../utility/logging/logger.ts';
 import { forComponent as loggerForComponent } from '../utility/logging/harper_logger.ts';
 import { EventEmitter } from 'node:events';
+import { loginNameOf } from '../security/auth.ts';
 import { verifyCertificate } from '../security/certificateVerification/index.ts';
 import { setTimeout as delay } from 'node:timers/promises';
 import { listReplicationPeers } from './replicationMembership.ts';
@@ -279,7 +280,7 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 						return socket.on('error', logSocketError).end();
 					}
 					let user;
-					const admission: { provenance?: UserProvenance } = {};
+					const admission: ConnectionAdmission = {};
 					emitEvent('connection', socket);
 					mqttLog.debug?.(
 						`Received ${(socket as any).getCertificate ? 'SSL' : 'TCP'} connection for MQTT from ${socket.remoteAddress}`
@@ -375,7 +376,7 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 
 					const write = (message) => socket.write(message);
 					const send = typeof socket.cork === 'function' ? holdingWriter(socket, write) : write;
-					const { onMessage, onClose } = onSocket(socket, send, null, user, mqttSettings, admission.provenance);
+					const { onMessage, onClose } = onSocket(socket, send, null, user, mqttSettings, admission);
 					socket.on('data', onMessage);
 					socket.on('close', onClose);
 					socket.on('error', logSocketError);
@@ -811,9 +812,10 @@ function reportConnections(metrics) {
 		});
 	reportDeliveryHealth(metrics, liveConnections);
 }
-const readAccount = (_scope: unknown, username: string) => readUserRecord(username);
+// null, not undefined, for a dropped user: a pass keeps it like any other record
+const readAccount = (_scope: unknown, username: string) => readUserRecord(username) ?? null;
 
-function onSocket(socket, send, request, user, mqttSettings, userProvenance?: UserProvenance) {
+function onSocket(socket, send, request, user, mqttSettings, login: ConnectionAdmission = {}) {
 	if (!addingMetrics) {
 		addingMetrics = true;
 		addAnalyticsListener(reportConnections);
@@ -826,6 +828,8 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 	// an identity-provider principal's token has no other revocation than its expiry, which ends the connection
 	let authExpiryTimer: ReturnType<typeof setTimeout> | undefined;
 	let accounts: HeldAccount[] = [];
+	// read when the principal is set, as the client chooses how long after that it sends its CONNECT
+	let accountsAtLogin = readAccounts();
 	const userWatches: (() => void)[] = [];
 	numberOfConnections++;
 	const mqttOptions = { protocolVersion: 4 };
@@ -1025,9 +1029,17 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 		}
 		return true;
 	}
+	/** Undefined if the read failed: the CONNECT repeats it, and is refused if it fails again. */
+	function readAccounts(): HeldAccount[] | undefined {
+		try {
+			return holdAccounts(user, login.provenance, login.loginName);
+		} catch (error) {
+			mqttLog.warn?.('Could not read the user of an MQTT connection', error);
+		}
+	}
 	function isUserEnded(): boolean {
 		try {
-			return accounts.some((held) => isAccountEnded(held));
+			return accounts.some((held) => isAccountEnded(held, readUserRecord(held.username)));
 		} catch (error) {
 			mqttLog.error?.('Could not read the user of an MQTT connection', error);
 			return true;
@@ -1042,7 +1054,7 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 				identityOnly: true,
 				recheck: async (pass) => !isAccountEnded(held, pass.memo(readAccount, held.username, readAccount)),
 				revoke() {
-					session.revoked = true;
+					session.revoke();
 					// a client that sent its own DISCONNECT is sent none
 					if (!disconnected)
 						closeConnection(Object.assign(new Error('User disabled or dropped'), { mqttReasonCode: 0x87 }));
@@ -1261,17 +1273,18 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 							if (providerPayload) {
 								rulesAtAuthentication = rowAccessRulesVersion();
 								user = await authenticateProviderToken(password, providerPayload);
-								userProvenance = undefined;
+								login = {};
 							} else {
-								const admission: { provenance?: UserProvenance } = {};
+								const admission: ConnectionAdmission = {};
 								user = await getTrackedUser(
 									packet.username,
 									password ?? packet.password.toString(),
 									request,
 									admission
 								);
-								userProvenance = admission.provenance;
+								login = admission;
 							}
+							accountsAtLogin = undefined;
 							if (get(CONFIG_PARAMS.LOGGING_AUDITAUTHEVENTS_LOGSUCCESSFUL)) {
 								authEventLog.notify?.({
 									username: user?.username,
@@ -1345,7 +1358,7 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 						try {
 							// assigned before any wait, so packets sent right behind the CONNECT wait for it too
 							session = (async () => {
-								accounts = holdAccounts(user, userProvenance);
+								accounts = accountsAtLogin ?? holdAccounts(user, login.provenance, login.loginName);
 								let waited = !clientId;
 								if (clientId) {
 									// simultaneous CONNECTs for one client id take the session over in turn
@@ -1398,7 +1411,7 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 							if (!session) return;
 							connection.session = session;
 							session.closeConnection = closeConnection;
-							session.userProvenance = userProvenance;
+							session.userProvenance = login.provenance;
 							session.accounts = accounts;
 							if (send.hold) {
 								session.holdSends = send.hold;
@@ -1683,6 +1696,8 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 		connection,
 		setUser(verdict) {
 			user = verdict;
+			if (user) login = { loginName: loginNameOf(request) };
+			accountsAtLogin = readAccounts();
 		},
 	};
 }

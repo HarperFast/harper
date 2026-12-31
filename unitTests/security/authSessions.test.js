@@ -5,7 +5,7 @@ const testUtils = require('../testUtils.js');
 const { waitFor } = require('../waitFor');
 const { databases } = require('#src/resources/databases');
 const { Headers } = require('#src/server/serverHelpers/Headers');
-const { authentication } = require('#src/security/auth');
+const { authentication, loginNameOf } = require('#src/security/auth');
 const { runStartup } = require('#src/utility/lifecycle');
 const { setMainIsWorker } = require('#js/server/threads/manageThreads');
 
@@ -69,11 +69,13 @@ describe('authentication session helpers', function () {
 		const login = await authenticate(remoteRequest(), (request) => request.login('admin', 'password'));
 		const cookie = sessionCookie(login.response);
 		await waitFor(async () => (await storedSession(cookie))?.user === 'admin');
-		let session;
+		let session, loginName;
 		const { user, response } = await authenticate(remoteRequest({ cookie: `other=1; ${cookie}` }), (request) => {
 			session = request.session;
+			loginName = loginNameOf(request);
 			return request.session.update({ ...request.session, cart: ['gadget'] });
 		});
+		assert.strictEqual(loginName, 'admin');
 		assert.strictEqual(user.username, 'admin');
 		assert.strictEqual(session.user, 'admin');
 		assert.strictEqual(session.id, sessionIdOf(cookie));
