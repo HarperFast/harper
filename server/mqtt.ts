@@ -1028,7 +1028,6 @@ function onSocket(socket, send, request, user, mqttSettings, login: ConnectionAd
 		}
 		return true;
 	}
-	/** A failed read is kept for the CONNECT, which it refuses. */
 	function readAccounts(): () => HeldAccount[] {
 		try {
 			const held = holdAccounts(user, login);
@@ -1057,7 +1056,6 @@ function onSocket(socket, send, request, user, mqttSettings, login: ConnectionAd
 				recheck: async (pass) => !isAccountEnded(held, pass.memo(readAccount, held.username, readAccount)),
 				revoke() {
 					session.revoke();
-					// a client that sent its own DISCONNECT is sent none
 					if (!disconnected)
 						closeConnection(Object.assign(new Error('User disabled or dropped'), { mqttReasonCode: 0x87 }));
 				},

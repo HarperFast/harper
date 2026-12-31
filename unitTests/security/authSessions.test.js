@@ -103,7 +103,7 @@ describe('authentication session helpers', function () {
 		}
 	});
 
-	it('gives a WebSocket request the record of its certificate login only if the lookup returned a user', async () => {
+	it('gives a WebSocket request the record of its login only if the lookup returned a user', async () => {
 		const getUser = server.getUser;
 		try {
 			for (const [answer, expected] of [
@@ -111,6 +111,9 @@ describe('authentication session helpers', function () {
 				[null, undefined],
 			]) {
 				server.getUser = async () => answer;
+				const basic = remoteRequest({ authorization: `Basic ${btoa(`admin:${expected}`)}` });
+				await authenticate(Object.assign(basic, { isWebSocket: true }));
+				assert.strictEqual(basic.loginRecord?.username, expected);
 				const upgrade = Object.assign(remoteRequest(), {
 					isWebSocket: true,
 					mtlsConfig: { user: 'admin' },

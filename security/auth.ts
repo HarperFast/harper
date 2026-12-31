@@ -327,8 +327,7 @@ export async function authentication(request, nextHandler) {
 					const getUser = server.getUser;
 					const login = request.isWebSocket && getUser !== getUserImpl ? readLoginRecord(username) : undefined;
 					mtlsUser = certificatePrincipal(await server.getUser(username, null, request), getUser);
-					// a lookup that returns no user leaves the request to its other credentials
-					if (mtlsUser) request.loginRecord = login;
+					if (mtlsUser && login) request.loginRecord = login;
 				} catch (error) {
 					if (LOG_AUTH_FAILED) authAuditLog(request, sessionId, username, AUTH_AUDIT_STATUS.FAILURE, 'mTLS');
 					const failureResponse = settleAuthFailure(request, error, 'mTLS');
@@ -428,8 +427,8 @@ export async function authentication(request, nextHandler) {
 									// a memoizing server.getUser hands later lookups this same user, so the cache holds a view of it
 									if (provenance && resolved.role) resolved = cloneUserView(resolved, provenance);
 									newUser = resolved;
-									login = versions;
-									if (request.isWebSocket) request.loginRecord = versions;
+									if (resolved) login = versions;
+									if (login && request.isWebSocket) request.loginRecord = login;
 								}
 							} else newUser = null;
 							break;
@@ -527,6 +526,7 @@ export async function authentication(request, nextHandler) {
 					if (!skipAuthorizationCache && invalidationGen === invalidationGeneration) {
 						authorizationCache.set(authorization, newUser);
 						if (login) cachedLogins.set(authorization, login);
+						else cachedLogins.delete(authorization);
 						if (validatorEntry) validatorClaims.set(newUser, validatorEntry);
 					}
 					if (LOG_AUTH_SUCCESSFUL && newUser != null)
@@ -549,9 +549,10 @@ export async function authentication(request, nextHandler) {
 			if (principal && principal.authExpiresAt * 1000 > Date.now()) request.user = principal;
 		} else if (session?.user) {
 			try {
-				if (request.isWebSocket && server.getUser !== getUserImpl) request.loginRecord = readLoginRecord(session.user);
+				const login = request.isWebSocket && server.getUser !== getUserImpl ? readLoginRecord(session.user) : undefined;
 				// or should this be cached in the session?
 				request.user = await server.getUser(session.user, null, request);
+				if (request.user && login) request.loginRecord = login;
 			} catch (error) {
 				if (LOG_AUTH_FAILED) authAuditLog(request, sessionId, session.user, AUTH_AUDIT_STATUS.FAILURE, 'Session');
 				const failureResponse = settleAuthFailure(request, error, 'Session');

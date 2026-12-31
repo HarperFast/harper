@@ -80,6 +80,7 @@ async function connect(
 		username,
 		password,
 		will,
+		keepalive,
 		beforeConnect,
 		login,
 	} = {}
@@ -109,6 +110,7 @@ async function connect(
 		username,
 		password,
 		will,
+		keepalive,
 	});
 	await waitFor(() => parse().find((packet) => packet.cmd === 'connack'), { message: 'no CONNACK' });
 	// the listener's registry is shared by every client of this suite, so a client is told apart by identity
@@ -886,7 +888,8 @@ describe('mqtt.ts connection of a user who is disabled or dropped', () => {
 	]) {
 		it(`is closed as Not authorized once its user is ${label}, and publishes nothing more`, async () => {
 			const topicTable = protectedTable();
-			const client = await connectUser();
+			const client = await connectUser({ keepalive: 60 });
+			assert.ok(client.session.keepaliveTimer);
 			const publish = (value) => ({
 				cmd: 'publish',
 				topic: `${topicTable}/a`,
@@ -901,6 +904,7 @@ describe('mqtt.ts connection of a user who is disabled or dropped', () => {
 			assert.strictEqual(disconnect.cmd, 'disconnect');
 			assert.strictEqual(disconnect.reasonCode, NOT_AUTHORIZED);
 			assert.strictEqual(closeCauseOf(client.socket), 'not-authorized');
+			assert.ok(!client.session.keepaliveTimer, 'the close, not its keepalive, now drops a silent client');
 			client.send({ ...publish('after'), messageId: 99 });
 			await new Promise((resolve) => setTimeout(resolve, 50));
 			assert.strictEqual(await stored(topicTable), 'before');
@@ -927,7 +931,6 @@ describe('mqtt.ts connection of a user who is disabled or dropped', () => {
 		const users = databases.system.hdb_user;
 		const { __createdtime__, ...record } = await users.get(username);
 		await drop();
-		// past the millisecond the first account was created in
 		await waitFor(() => Date.now() > __createdtime__ + 1);
 		await users.put(record);
 		assert.notStrictEqual((await users.get(username)).__createdtime__, __createdtime__);

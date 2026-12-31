@@ -950,13 +950,13 @@ export interface HeldAccount {
 /**
  * The records whose user, once disabled or dropped, may no longer use a connection that holds `user`: its own name's
  * and its login's. Names no record backed are left out, and so is what a shared user was resolved for under any other
- * name. The creation time never comes from a first lookup: a memoized user may since stand for a recreated account.
+ * name. A user's own first lookup gives no creation time: a memoized user may since stand for a recreated account.
  */
 function holdAccounts(
 	user: User | undefined,
 	{ provenance: admitted, login }: ConnectionAdmission = {}
 ): HeldAccount[] {
-	if (!user?.username || isLocalPrincipal(user) || (user as any)._scopedToken) return [];
+	if (!user || isLocalPrincipal(user) || (user as any)._scopedToken) return [];
 	login ??= (user as any)[LOGIN_RECORD];
 	const names = new Set([user.username, login?.username]);
 	const named = (read: UserProvenance | undefined) => (names.has(read?.username) ? read : undefined);
@@ -980,7 +980,6 @@ function readUserRecord(username: string): any {
 	return readEntry(systemStore(USER_TABLE_NAME), username)?.value;
 }
 
-/** Another creation time is a new account of the same name. */
 function isAccountEnded(held: HeldAccount, record: any): boolean {
 	return !record?.active || (held.createdTime !== undefined && record.__createdtime__ !== held.createdTime);
 }
