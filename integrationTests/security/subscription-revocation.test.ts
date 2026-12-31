@@ -402,7 +402,7 @@ suite('Live subscription re-authorization (#1414)', { skip: skipSuite }, (ctx: C
 		let reasonCode: number | undefined;
 		mqttClient.on('disconnect', (packet) => (reasonCode = packet.reasonCode));
 		await client.req().send({ operation: 'drop_user', username: GRACE.username }).expect(200);
-		ok(await waitFor(() => !mqttClient.connected), 'the dropped user is still connected');
+		ok(await waitFor(() => !mqttClient.connected), 'the connection did not close after drop_user');
 		strictEqual(reasonCode, 0x87);
 		await assertOracleAlive('mqtt-idle-oracle');
 	});
@@ -428,12 +428,21 @@ suite('Live subscription re-authorization (#1414)', { skip: skipSuite }, (ctx: C
 		await publish('while-active');
 		strictEqual(await stored('published'), 'while-active');
 
+		let publishing = true;
+		let sent = 0;
+		const keepPublishing = async () => {
+			while (publishing && mqttClient.connected) await publish(`across-${sent++}`);
+		};
+		keepPublishing().catch(() => {});
+		ok(await waitFor(() => sent > 5), 'no publish was acknowledged');
 		await client.req().send({ operation: 'alter_user', username: HEIDI.username, active: false }).expect(200);
-		ok(await waitFor(() => !mqttClient.connected), 'the disabled user is still connected');
-		// never acknowledged: the client holds it for a connection it cannot open
-		publish('while-disabled').catch(() => {});
+		ok(await waitFor(() => !mqttClient.connected), 'the connection did not close after the user was disabled');
+		publishing = false;
+		// a publish already being stored when the connection closed settles first
+		await assertOracleAlive('mqtt-disabled-settled');
+		const last = await stored('published');
 		await assertOracleAlive('mqtt-disabled-oracle');
-		strictEqual(await stored('published'), 'while-active', 'a disabled user published');
+		strictEqual(await stored('published'), last, 'a publish was stored after the connection closed');
 		strictEqual(await stored('disabled-will'), undefined, "a disabled user's will was published");
 	});
 

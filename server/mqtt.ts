@@ -12,10 +12,12 @@ import {
 import {
 	certificatePrincipal,
 	getTrackedUser,
+	holdAccounts,
+	isAccountEnded,
 	isCurrentUser,
-	isDisabledUser,
 	localPrincipal,
-	namesUserRecord,
+	readUserRecord,
+	type HeldAccount,
 	type UserProvenance,
 } from '../security/user.ts';
 import {
@@ -388,6 +390,7 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 /** MQTT v5 reason codes for a client breaking the protocol: malformed, protocol error, receive maximum, topic alias, size. */
 const CLIENT_VIOLATION_CODES = new Set([0x81, 0x82, 0x93, 0x94, 0x95]);
 function closeCauseFor(error: any): MqttReason {
+	if (error?.mqttReasonCode === 0x87) return MQTT_REASON.NOT_AUTHORIZED;
 	return CLIENT_VIOLATION_CODES.has(error?.mqttReasonCode) ? MQTT_REASON.PROTOCOL_ERROR : MQTT_REASON.SERVER_ERROR;
 }
 function webSocketRefusalReason(deferred: unknown, inPlaceCause: string | undefined): MqttReason {
@@ -808,6 +811,8 @@ function reportConnections(metrics) {
 		});
 	reportDeliveryHealth(metrics, liveConnections);
 }
+const readAccount = (_scope: unknown, username: string) => readUserRecord(username);
+
 function onSocket(socket, send, request, user, mqttSettings, userProvenance?: UserProvenance) {
 	if (!addingMetrics) {
 		addingMetrics = true;
@@ -820,7 +825,8 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 	let aborted = false;
 	// an identity-provider principal's token has no other revocation than its expiry, which ends the connection
 	let authExpiryTimer: ReturnType<typeof setTimeout> | undefined;
-	let unwatchUser: (() => void) | undefined;
+	let accounts: HeldAccount[] = [];
+	const userWatches: (() => void)[] = [];
 	numberOfConnections++;
 	const mqttOptions = { protocolVersion: 4 };
 	if (draining) {
@@ -1019,30 +1025,35 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 		}
 		return true;
 	}
-	function userDisabled(): boolean {
+	function isUserEnded(): boolean {
 		try {
-			return isDisabledUser(user, userProvenance);
-		} catch {
+			return accounts.some((held) => isAccountEnded(held));
+		} catch (error) {
+			mqttLog.error?.('Could not read the user of an MQTT connection', error);
 			return true;
 		}
 	}
-	/** Ends the connection once its user is disabled or dropped; its subscriptions have rechecks of their own. */
 	function watchUser() {
 		// a transport can close from within the CONNACK it was sent, and nothing would unregister it after that
-		if (disconnected || !namesUserRecord(user, userProvenance)) return;
-		unwatchUser = registerLiveSubscription({
-			username: user.username,
-			identityOnly: true,
-			recheck: async () => !userDisabled(),
-			revoke() {
-				session.revoked = true;
-				closeConnection(Object.assign(new Error('User disabled or dropped'), { mqttReasonCode: 0x87 }));
-			},
-		}).unregister;
+		if (disconnected) return;
+		for (const held of accounts) {
+			const { unregister } = registerLiveSubscription({
+				username: held.username,
+				identityOnly: true,
+				recheck: async (pass) => !isAccountEnded(held, pass.memo(readAccount, held.username, readAccount)),
+				revoke() {
+					session.revoked = true;
+					// a client that sent its own DISCONNECT is sent none
+					if (!disconnected)
+						closeConnection(Object.assign(new Error('User disabled or dropped'), { mqttReasonCode: 0x87 }));
+				},
+			});
+			userWatches.push(unregister);
+		}
 	}
 	/** A CONNECT to refuse with a CONNACK: its user, provider or role changed, or its token lapsed, while it waited. */
 	function admissionLapsed(): boolean {
-		return userDisabled() || principalStale() || (isProviderPrincipal(user) && user.authExpiresAt * 1000 <= Date.now());
+		return isUserEnded() || principalStale() || (isProviderPrincipal(user) && user.authExpiresAt * 1000 <= Date.now());
 	}
 	function armAuthExpiry(expiresAt: number) {
 		clearTimeout(authExpiryTimer);
@@ -1058,7 +1069,7 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 	}
 	function onClose() {
 		clearTimeout(authExpiryTimer);
-		unwatchUser?.();
+		for (const unwatch of userWatches) unwatch();
 		// not pooled: one held mid-packet has that packet's bytes, which a socket outliving its close would also keep
 		parser = undefined;
 		numberOfConnections--;
@@ -1334,6 +1345,8 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 						try {
 							// assigned before any wait, so packets sent right behind the CONNECT wait for it too
 							session = (async () => {
+								accounts = holdAccounts(user, userProvenance);
+								let waited = !clientId;
 								if (clientId) {
 									// simultaneous CONNECTs for one client id take the session over in turn
 									const previous = connecting.get(clientId);
@@ -1362,11 +1375,12 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 											packet.protocolVersion
 										);
 										if (disconnected || connection.closing || admission === REFUSED || draining) return;
+										waited = true;
 									}
 								}
 								// [MQTT-3.2.0-1] a CONNACK answers a user, provider or role change made, or a token that lapsed, while this
 								// CONNECT waited, before the session is read
-								if (admissionLapsed())
+								if (waited && admissionLapsed())
 									return void refuseWithConnack(CONNACK_REFUSALS.notAuthorized, MQTT_REASON.NOT_AUTHORIZED);
 								return getSession({
 									user,
@@ -1385,6 +1399,7 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 							connection.session = session;
 							session.closeConnection = closeConnection;
 							session.userProvenance = userProvenance;
+							session.accounts = accounts;
 							if (send.hold) {
 								session.holdSends = send.hold;
 								session.releaseSends = send.release;

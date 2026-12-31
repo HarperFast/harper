@@ -29,8 +29,9 @@ export {
 	canRetryChangedUser,
 	hasRecordProvenance,
 	isRecordlessPrincipal,
-	namesUserRecord,
-	isDisabledUser,
+	holdAccounts,
+	readUserRecord,
+	isAccountEnded,
 	isRecordBacked,
 	isInactiveUserRejection,
 	certificatePrincipal,
@@ -911,24 +912,37 @@ function isRecordBacked(user: User, admitted?: UserProvenance): boolean | undefi
 	return provenance && provenance.userStamp !== null;
 }
 
-/** Whether `user`'s name is an hdb_user's, so that a change to that record may end what `user` holds open. */
-function namesUserRecord(user: User | undefined, admitted?: UserProvenance): boolean {
-	return Boolean(
-		user?.username && !isLocalPrincipal(user) && !(user as any)._scopedToken && !isRecordlessPrincipal(user, admitted)
-	);
+/** An hdb_user record a connection acts under, as it was when the connection was admitted. */
+export interface HeldAccount {
+	username: string;
+	existed: boolean;
+	createdTime: number | undefined;
 }
 
 /**
- * Whether the hdb_user record of `user`'s name is inactive, or is gone though `user` was resolved from it. A name that
- * had no record (a certificate's, or one a component resolved) is not disabled by still having none.
+ * The records whose user, once disabled or dropped, may no longer use a connection that holds `user`: the one of its
+ * own name and the login's that admitted it. Empty for a principal no record backs.
  */
-function isDisabledUser(user: User | undefined, admitted?: UserProvenance): boolean {
-	if (!namesUserRecord(user, admitted)) return false;
-	const entry = readEntry(systemStore(USER_TABLE_NAME), user.username);
-	if (entry) return !entry.value.active;
+function holdAccounts(user: User | undefined, admitted?: UserProvenance): HeldAccount[] {
+	if (!user?.username || isLocalPrincipal(user) || (user as any)._scopedToken) return [];
 	const provenance = recordedProvenance(user, admitted);
-	// a record that was read left its role id, even where a later lookup marked it UNREAD_RECORD
-	return provenance?.username === user.username && provenance.roleId != null;
+	if (provenance?.recordless) return [];
+	return Array.from(new Set([provenance?.username ?? user.username, user.username]), (username) => {
+		const record = readUserRecord(username);
+		// a record that was read left its role id, even where a later lookup marked it UNREAD_RECORD
+		const wasRead = provenance?.username === username && provenance.roleId != null;
+		return { username, existed: wasRead || record !== undefined, createdTime: record?.__createdtime__ };
+	});
+}
+
+function readUserRecord(username: string): any {
+	return readEntry(systemStore(USER_TABLE_NAME), username)?.value;
+}
+
+/** `record` is what `readUserRecord` returns now; another creation time is a new account of the same name. */
+function isAccountEnded(held: HeldAccount, record = readUserRecord(held.username)): boolean {
+	if (!record) return held.existed;
+	return !record.active || (held.createdTime !== undefined && record.__createdtime__ !== held.createdTime);
 }
 
 /** Whether `error` is `findAndValidateUser` refusing an inactive user, which proves a record had the name. */

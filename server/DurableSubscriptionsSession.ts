@@ -24,7 +24,13 @@ import { auditRetention, getDatabaseGeneration, isResumablePosition } from '../r
 import { exportIdMapping, getNodeNameForId, getThisNodeId } from '../resources/nodeIdMapping.ts';
 import { getThisNodeName } from './nodeName.ts';
 import { ClientError, ServerError } from '../utility/errors/hdbError.ts';
-import { isDisabledUser, isLocalPrincipal, localPrincipal, type UserProvenance } from '../security/user.ts';
+import {
+	isAccountEnded,
+	isLocalPrincipal,
+	localPrincipal,
+	type HeldAccount,
+	type UserProvenance,
+} from '../security/user.ts';
 import {
 	isProviderPrincipal,
 	principalFromStored,
@@ -662,6 +668,7 @@ class SubscriptionsSession {
 	user: any;
 	/** What this connection's CONNECT recorded for `user` (`getTrackedUser`). */
 	userProvenance: UserProvenance | undefined;
+	accounts: HeldAccount[] = [];
 	request: any;
 	socket: any;
 	subscriptions = [];
@@ -675,7 +682,6 @@ class SubscriptionsSession {
 	keepaliveTimer: any;
 	keepaliveTimerFor: number | undefined;
 	terminated = false;
-	/** Its user was disabled or dropped: a publish still waiting its turn is refused. */
 	revoked = false;
 	incarnation = randomBytes(8).toString('hex');
 	willId: [string, string] | undefined;
@@ -1249,8 +1255,13 @@ class SubscriptionsSession {
 		return previous.then(publishNext, publishNext);
 	}
 	publishInTurn(message, data, context): Promise<any> {
-		if (this.revoked) throw new SessionEndedError(this.sessionId);
+		// a closed connection is no longer watched, so its user is read here
+		if (this.revoked || (this.terminated && this.isUserEnded())) throw new SessionEndedError(this.sessionId);
 		return publishMessage(message, data, context);
+	}
+	/** Whether its user was disabled or dropped, even if re-enabled since. */
+	isUserEnded(): boolean {
+		return this.revoked || this.accounts.some((held) => isAccountEnded(held));
 	}
 	createContext(): any {
 		const context: any = {
@@ -1304,8 +1315,7 @@ class SubscriptionsSession {
 	async publishWill(willId: [string, string], confirmations?: number, signal?: AbortSignal) {
 		const will = await getLastWill().get(willId, {});
 		if (signal?.aborted) return false;
-		// the will acts as its connection's user, who may no longer act
-		if (isDisabledUser(this.user, this.userProvenance)) return true;
+		if (this.isUserEnded()) return true;
 		// an identity-provider will acts as its principal rebuilt now, and is dropped when it can no longer be built
 		const providerUser = will?.user?._identityProvider ? principalFromStored(will.user) : undefined;
 		if (will?.user?._identityProvider && !providerUser) return true;
