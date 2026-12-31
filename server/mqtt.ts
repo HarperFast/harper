@@ -1056,8 +1056,10 @@ function onSocket(socket, send, request, user, mqttSettings, login: ConnectionAd
 				recheck: async (pass) => !isAccountEnded(held, pass.memo(readAccount, held.username, readAccount)),
 				revoke() {
 					session.revoke();
-					if (!disconnected)
-						closeConnection(Object.assign(new Error('User disabled or dropped'), { mqttReasonCode: 0x87 }));
+					if (disconnected || connection.closing) return;
+					// a peer that never answers this close is then dropped in seconds, not once its keepalive lapses
+					session.stopKeepalive();
+					closeConnection(Object.assign(new Error('User disabled or dropped'), { mqttReasonCode: 0x87 }));
 				},
 			});
 			userWatches.push(unregister);

@@ -950,7 +950,7 @@ export interface HeldAccount {
 /**
  * The records whose user, once disabled or dropped, may no longer use a connection that holds `user`: its own name's
  * and its login's. Names no record backed are left out, and so is what a shared user was resolved for under any other
- * name. A user's own first lookup gives no creation time: a memoized user may since stand for a recreated account.
+ * name. The first lookup of a memoized user gives no creation time here: the account may have been recreated since.
  */
 function holdAccounts(
 	user: User | undefined,

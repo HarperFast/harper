@@ -1308,8 +1308,6 @@ class SubscriptionsSession {
 	/** The will's delete starts now, not after the close, so a crash in between is less likely to leave its row. */
 	revoke() {
 		this.revoked = true;
-		// a peer that never answers the close is then dropped in seconds, not once its keepalive lapses
-		this.stopKeepalive();
 		this.endWill(false);
 	}
 	endWill(publish: boolean) {
