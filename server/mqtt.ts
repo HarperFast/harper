@@ -12,9 +12,14 @@ import {
 import {
 	certificatePrincipal,
 	getTrackedUser,
+	holdAccounts,
+	isAccountEnded,
+	isAnyAccountEnded,
 	isCurrentUser,
 	localPrincipal,
-	type UserProvenance,
+	readUserRecord,
+	type ConnectionAdmission,
+	type HeldAccount,
 } from '../security/user.ts';
 import {
 	authenticateProviderToken,
@@ -23,6 +28,7 @@ import {
 	isProviderPrincipal,
 	userChangeCount,
 } from '../security/authn/jwtProviders/providerTokens.ts';
+import { registerLiveSubscription } from './liveSubscriptionAuth.ts';
 import { getDeserializer } from './serverHelpers/contentTypes.ts';
 import {
 	getSharedMessageEncoding,
@@ -230,10 +236,10 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 				ws.on('error', logWebSocketError);
 				authenticated.then(
 					(user) => {
-						setUser(user);
 						const admittedFrames = heldFrames;
 						// a shutdown can start the close before the verdict; the bounded listener stays
 						if (!admittedFrames || ws.readyState > WEBSOCKET_OPEN) return;
+						setUser(user);
 						heldFrames = undefined;
 						ws.removeListener('message', holdFrame);
 						ws.on('message', onMessage);
@@ -274,7 +280,7 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 						return socket.on('error', logSocketError).end();
 					}
 					let user;
-					const admission: { provenance?: UserProvenance } = {};
+					const admission: ConnectionAdmission = {};
 					emitEvent('connection', socket);
 					mqttLog.debug?.(
 						`Received ${(socket as any).getCertificate ? 'SSL' : 'TCP'} connection for MQTT from ${socket.remoteAddress}`
@@ -370,7 +376,7 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 
 					const write = (message) => socket.write(message);
 					const send = typeof socket.cork === 'function' ? holdingWriter(socket, write) : write;
-					const { onMessage, onClose } = onSocket(socket, send, null, user, mqttSettings, admission.provenance);
+					const { onMessage, onClose } = onSocket(socket, send, null, user, mqttSettings, admission);
 					socket.on('data', onMessage);
 					socket.on('close', onClose);
 					socket.on('error', logSocketError);
@@ -385,6 +391,7 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 /** MQTT v5 reason codes for a client breaking the protocol: malformed, protocol error, receive maximum, topic alias, size. */
 const CLIENT_VIOLATION_CODES = new Set([0x81, 0x82, 0x93, 0x94, 0x95]);
 function closeCauseFor(error: any): MqttReason {
+	if (error?.mqttReasonCode === 0x87) return MQTT_REASON.NOT_AUTHORIZED;
 	return CLIENT_VIOLATION_CODES.has(error?.mqttReasonCode) ? MQTT_REASON.PROTOCOL_ERROR : MQTT_REASON.SERVER_ERROR;
 }
 function webSocketRefusalReason(deferred: unknown, inPlaceCause: string | undefined): MqttReason {
@@ -805,7 +812,9 @@ function reportConnections(metrics) {
 		});
 	reportDeliveryHealth(metrics, liveConnections);
 }
-function onSocket(socket, send, request, user, mqttSettings, userProvenance?: UserProvenance) {
+const readAccount = (_scope: unknown, username: string) => readUserRecord(username);
+
+function onSocket(socket, send, request, user, mqttSettings, login: ConnectionAdmission = {}) {
 	if (!addingMetrics) {
 		addingMetrics = true;
 		addAnalyticsListener(reportConnections);
@@ -817,6 +826,10 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 	let aborted = false;
 	// an identity-provider principal's token has no other revocation than its expiry, which ends the connection
 	let authExpiryTimer: ReturnType<typeof setTimeout> | undefined;
+	let accounts: HeldAccount[] = [];
+	// read when the principal is set, as the client chooses how long after that it sends its CONNECT
+	let accountsAtLogin = readAccounts();
+	const userWatches: (() => void)[] = [];
 	numberOfConnections++;
 	const mqttOptions = { protocolVersion: 4 };
 	if (draining) {
@@ -1015,9 +1028,46 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 		}
 		return true;
 	}
-	/** A CONNECT to refuse with a CONNACK: its provider or role changed, or its token lapsed, while it waited. */
+	function readAccounts(): () => HeldAccount[] {
+		try {
+			const held = holdAccounts(user, login);
+			return () => held;
+		} catch (error) {
+			return () => {
+				throw error;
+			};
+		}
+	}
+	function isUserEnded(): boolean {
+		try {
+			return isAnyAccountEnded(accounts);
+		} catch (error) {
+			mqttLog.error?.('Could not read the user of an MQTT connection', error);
+			return true;
+		}
+	}
+	function watchUser() {
+		// a transport can close from within the CONNACK it was sent, and nothing would unregister it after that
+		if (disconnected) return;
+		for (const held of accounts) {
+			const { unregister } = registerLiveSubscription({
+				username: held.username,
+				identityOnly: true,
+				recheck: async (pass) => !isAccountEnded(held, pass.memo(readAccount, held.username, readAccount)),
+				revoke() {
+					session.revoke();
+					if (disconnected || connection.closing) return;
+					// a peer that never answers this close is then dropped in seconds, not once its keepalive lapses
+					session.stopKeepalive();
+					closeConnection(Object.assign(new Error('User disabled or dropped'), { mqttReasonCode: 0x87 }));
+				},
+			});
+			userWatches.push(unregister);
+		}
+	}
+	/** A CONNECT to refuse with a CONNACK: its user, provider or role changed, or its token lapsed, while it waited. */
 	function admissionLapsed(): boolean {
-		return principalStale() || (isProviderPrincipal(user) && user.authExpiresAt * 1000 <= Date.now());
+		return isUserEnded() || principalStale() || (isProviderPrincipal(user) && user.authExpiresAt * 1000 <= Date.now());
 	}
 	function armAuthExpiry(expiresAt: number) {
 		clearTimeout(authExpiryTimer);
@@ -1033,6 +1083,7 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 	}
 	function onClose() {
 		clearTimeout(authExpiryTimer);
+		for (const unwatch of userWatches) unwatch();
 		// not pooled: one held mid-packet has that packet's bytes, which a socket outliving its close would also keep
 		parser = undefined;
 		numberOfConnections--;
@@ -1224,17 +1275,18 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 							if (providerPayload) {
 								rulesAtAuthentication = rowAccessRulesVersion();
 								user = await authenticateProviderToken(password, providerPayload);
-								userProvenance = undefined;
+								login = {};
 							} else {
-								const admission: { provenance?: UserProvenance } = {};
+								const admission: ConnectionAdmission = {};
 								user = await getTrackedUser(
 									packet.username,
 									password ?? packet.password.toString(),
 									request,
 									admission
 								);
-								userProvenance = admission.provenance;
+								login = admission;
 							}
+							accountsAtLogin = readAccounts();
 							if (get(CONFIG_PARAMS.LOGGING_AUDITAUTHEVENTS_LOGSUCCESSFUL)) {
 								authEventLog.notify?.({
 									username: user?.username,
@@ -1308,6 +1360,8 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 						try {
 							// assigned before any wait, so packets sent right behind the CONNECT wait for it too
 							session = (async () => {
+								accounts = accountsAtLogin();
+								let waited = !clientId;
 								if (clientId) {
 									// simultaneous CONNECTs for one client id take the session over in turn
 									const previous = connecting.get(clientId);
@@ -1322,7 +1376,7 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 									if (previous) await beforeDeadline(previous, deadline, packet.protocolVersion);
 									// a client that left while it waited takes nothing over
 									if (disconnected || connection.closing || admission === REFUSED || draining) return;
-									// nor does one whose provider or role changed, or whose token lapsed, meanwhile
+									// nor does one whose user, provider or role changed, or whose token lapsed, meanwhile
 									if (admissionLapsed())
 										return void refuseWithConnack(CONNACK_REFUSALS.notAuthorized, MQTT_REASON.NOT_AUTHORIZED);
 									// a durable session has one owner: an older connection for this client on this thread gives
@@ -1336,15 +1390,17 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 											packet.protocolVersion
 										);
 										if (disconnected || connection.closing || admission === REFUSED || draining) return;
+										waited = true;
 									}
 								}
-								// [MQTT-3.2.0-1] a CONNACK answers a provider or role change made, or a token that lapsed, while this
+								// [MQTT-3.2.0-1] a CONNACK answers a user, provider or role change made, or a token that lapsed, while this
 								// CONNECT waited, before the session is read
-								if (admissionLapsed())
+								if (waited && admissionLapsed())
 									return void refuseWithConnack(CONNACK_REFUSALS.notAuthorized, MQTT_REASON.NOT_AUTHORIZED);
 								return getSession({
 									user,
 									...packet,
+									accounts,
 								} as any);
 							})() as any;
 							session = await session;
@@ -1358,7 +1414,8 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 							if (!session) return;
 							connection.session = session;
 							session.closeConnection = closeConnection;
-							session.userProvenance = userProvenance;
+							session.userProvenance = login.provenance;
+							session.accounts = accounts;
 							if (send.hold) {
 								session.holdSends = send.hold;
 								session.releaseSends = send.release;
@@ -1406,6 +1463,7 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 						properties: { receiveMaximum: RECEIVE_MAXIMUM },
 					});
 					session.setListener(listener);
+					watchUser();
 					if (session.sessionWasPresent) {
 						// [MQTT-4.4.0-1] a PUBREL the client never completed is sent again before anything new
 						for (const messageId of session.awaitingCompletion?.keys() ?? [])
@@ -1641,6 +1699,8 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 		connection,
 		setUser(verdict) {
 			user = verdict;
+			login = { login: request?.loginRecord };
+			accountsAtLogin = readAccounts();
 		},
 	};
 }

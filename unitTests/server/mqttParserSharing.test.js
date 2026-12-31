@@ -7,7 +7,7 @@
 const assert = require('node:assert');
 const v8 = require('node:v8');
 const { EventEmitter } = require('node:events');
-const { setupTestDBPath } = require('../testUtils');
+const { ensureSystemTables, setupTestDBPath } = require('../testUtils');
 const { table } = require('#src/resources/databases');
 const Resources = require('#src/resources/Resources');
 const { handleApplication } = require('#src/server/mqtt');
@@ -65,8 +65,9 @@ describe('MQTT packet parsing across connections', function () {
 	let T;
 	let name;
 	let listener;
-	before(() => {
+	before(async () => {
 		setupTestDBPath();
+		await ensureSystemTables();
 		setMainIsWorker(true);
 		if (!Resources.resources) Resources.resetResources();
 		name = 'ParserSharing';

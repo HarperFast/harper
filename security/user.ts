@@ -29,6 +29,12 @@ export {
 	canRetryChangedUser,
 	hasRecordProvenance,
 	isRecordlessPrincipal,
+	holdAccounts,
+	readUserRecord,
+	isAccountEnded,
+	isAnyAccountEnded,
+	readLoginRecord,
+	withLoginRecord,
 	isRecordBacked,
 	isInactiveUserRejection,
 	certificatePrincipal,
@@ -601,6 +607,8 @@ export interface UserProvenance {
 	userStamp: RecordStamp;
 	roleId?: unknown;
 	roleStamp: RecordStamp;
+	/** The user record's `__createdtime__`, which tells a dropped account from one created again under its name. */
+	createdTime?: number;
 	/** No hdb_user record had the user's name before or after a component's server.getUser resolved it. */
 	recordless?: boolean;
 	/** An identity-provider principal: its `provider:id` name is not an hdb_user's, so only its role is checked. */
@@ -623,6 +631,7 @@ function provenanceOf(username: string, entries: UserEntries): UserProvenance {
 		userStamp: stampOf(entries.user),
 		roleId: entries.user?.value.role,
 		roleStamp: stampOf(entries.role),
+		createdTime: entries.user?.value.__createdtime__,
 	};
 }
 
@@ -838,13 +847,13 @@ function cloneUserView(user: User, provenance?: UserProvenance, admission?: obje
  * `server.getUser` for a connection that holds its user (MQTT CONNECT), with a component's principal tracked
  * against the records read for its name before it resolved (`trackUserRecords`). It returns the component's
  * user itself, since a copy would lose its class's private fields, and puts on `admission` what the
- * connection is checked against. `resolver` is the server whose getUser resolves the login.
+ * connection is checked against, with the login's record. `resolver` is the server whose getUser resolves the login.
  */
 function getTrackedUser(
 	username: string,
 	password: string | null,
 	request?: unknown,
-	admission?: { provenance?: UserProvenance },
+	admission?: ConnectionAdmission,
 	resolver: { getUser: typeof server.getUser } = server
 ): Promise<User> {
 	// not async, so a CONNECT the core lookup serves gets its promise with nothing added
@@ -856,17 +865,20 @@ async function getComponentUser(
 	username: string,
 	password: string | null,
 	request: unknown,
-	admission: { provenance?: UserProvenance } | undefined,
+	admission: ConnectionAdmission | undefined,
 	resolver: { getUser: typeof server.getUser }
 ): Promise<User> {
 	const versions = userRecordVersions(username);
 	const user = await resolver.getUser(username, password, request as any);
 	const provenance = trackUserRecords(user, versions);
+	if (admission) admission.login = versions;
 	if (admission && provenance) {
 		const first = firstLookup(user, provenance.username);
 		// lookups complete in any order, so one that read other records than the first may hold a role changed since
 		admission.provenance =
-			first.recordless || sameRecords(first, provenance) ? first : { ...first, userStamp: UNREAD_RECORD };
+			first.recordless || sameRecords(first, provenance)
+				? first
+				: { ...first, userStamp: UNREAD_RECORD, createdTime: provenance.createdTime };
 	}
 	return user;
 }
@@ -909,6 +921,74 @@ function isRecordBacked(user: User, admitted?: UserProvenance): boolean | undefi
 	return provenance && provenance.userStamp !== null;
 }
 
+/** The record of the name a login used, read before a component's `server.getUser` answered, maybe with another user. */
+export type LoginRecord = Pick<UserProvenance, 'username' | 'roleId' | 'createdTime'>;
+
+export interface ConnectionAdmission {
+	provenance?: UserProvenance;
+	login?: LoginRecord;
+}
+
+// on a principal a cache may hand to later requests, which its login's record must reach too
+const LOGIN_RECORD = Symbol('login record');
+
+function readLoginRecord(username: string): LoginRecord {
+	const record = readUserRecord(username);
+	return { username, roleId: record?.role, createdTime: record?.__createdtime__ };
+}
+
+function withLoginRecord(user: User, login: LoginRecord): User {
+	(user as any)[LOGIN_RECORD] = login;
+	return user;
+}
+
+export interface HeldAccount {
+	username: string;
+	createdTime: number | undefined;
+}
+
+/**
+ * The records whose user, once disabled or dropped, may no longer use a connection that holds `user`: its own name's
+ * and its login's. Names no record backed are left out, and so is what a shared user was resolved for under any other
+ * name. Only a lookup passed as `admitted` or carried by `user` gives its creation time: any other may predate the account.
+ */
+function holdAccounts(
+	user: User | undefined,
+	{ provenance: admitted, login }: ConnectionAdmission = {}
+): HeldAccount[] {
+	if (!user || isLocalPrincipal(user) || (user as any)._scopedToken) return [];
+	login ??= (user as any)[LOGIN_RECORD];
+	const names = new Set([user.username, login?.username]);
+	const named = (read: UserProvenance | undefined) => (names.has(read?.username) ? read : undefined);
+	const lookup = named(admitted ?? (user as any)[PROVENANCE]);
+	const provenance = lookup ?? named(firstLookup(user)) ?? (login && named(firstLookup(user, login.username)));
+	const accounts: HeldAccount[] = [];
+	for (const username of names) {
+		if (!username) continue;
+		const read = provenance?.username === username ? provenance : undefined;
+		const loginRead = login?.username === username ? login : undefined;
+		if (provenance?.recordless && username === user.username && loginRead?.roleId == null) continue;
+		const record = readUserRecord(username);
+		// a record that was read left its role id, even where a later lookup marked it UNREAD_RECORD
+		if (!record && read?.roleId == null && loginRead?.roleId == null) continue;
+		const createdTime = loginRead?.createdTime ?? (lookup && read?.createdTime) ?? record?.__createdtime__;
+		accounts.push({ username, createdTime });
+	}
+	return accounts;
+}
+
+function readUserRecord(username: string): any {
+	return readEntry(systemStore(USER_TABLE_NAME), username)?.value;
+}
+
+function isAccountEnded(held: HeldAccount, record: any): boolean {
+	return !record?.active || (held.createdTime !== undefined && record.__createdtime__ !== held.createdTime);
+}
+
+function isAnyAccountEnded(accounts: HeldAccount[] = []): boolean {
+	return accounts.some((held) => isAccountEnded(held, readUserRecord(held.username)));
+}
+
 /** Whether `error` is `findAndValidateUser` refusing an inactive user, which proves a record had the name. */
 function isInactiveUserRejection(error: unknown): boolean {
 	return isCredentialRejection(error) && (error as Error).message === AUTHENTICATION_ERROR_MSGS.USER_INACTIVE;
@@ -936,7 +1016,7 @@ function certificatePrincipal<T>(user: T, getUser?: unknown): T {
 	view[CERTIFICATE_PRINCIPAL] = view;
 	if (!view[PROVENANCE]) {
 		const tracked = firstLookup(user as unknown as User, view.username);
-		if (tracked) view[PROVENANCE] = tracked;
+		if (tracked) view[PROVENANCE] = { ...tracked, createdTime: undefined };
 	}
 	return view;
 }

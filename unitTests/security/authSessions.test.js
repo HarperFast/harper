@@ -6,6 +6,8 @@ const { waitFor } = require('../waitFor');
 const { databases } = require('#src/resources/databases');
 const { Headers } = require('#src/server/serverHelpers/Headers');
 const { authentication } = require('#src/security/auth');
+const userModule = require('#src/security/user');
+const { server } = require('#src/server/Server');
 const { runStartup } = require('#src/utility/lifecycle');
 const { setMainIsWorker } = require('#js/server/threads/manageThreads');
 
@@ -63,6 +65,67 @@ describe('authentication session helpers', function () {
 		assert.match(cookie, /^example_com-hdb-session=/);
 		assert.deepStrictEqual((await storedSession(cookie)).cart, ['widget']);
 		await databases.system.hdb_session.delete(sessionIdOf(cookie));
+	});
+
+	it('gives a WebSocket request the record of the login a component answered with another user', async () => {
+		const users = databases.system.hdb_user;
+		const admin = await users.get('admin');
+		await users.put({ ...admin, username: 'other_admin' });
+		const login = await authenticate(remoteRequest(), (request) => request.login('admin', 'password'));
+		const cookie = sessionCookie(login.response);
+		await waitFor(async () => (await storedSession(cookie))?.user === 'admin');
+		const authorization = `Basic ${btoa('admin:login-record')}`;
+		const upgradeWith = async (headers) => {
+			const upgrade = Object.assign(remoteRequest(headers), { isWebSocket: true });
+			assert.strictEqual((await authenticate(upgrade)).user.username, 'other_admin');
+			return userModule.holdAccounts(upgrade.user, { login: upgrade.loginRecord });
+		};
+		const getUser = server.getUser;
+		server.getUser = async () => userModule.getUserWithRole('other_admin');
+		try {
+			const plain = remoteRequest({ authorization });
+			await authenticate(plain);
+			assert.strictEqual(plain.loginRecord, undefined);
+			const expected = [
+				{ username: 'other_admin', createdTime: (await users.get('other_admin')).__createdtime__ },
+				{ username: 'admin', createdTime: admin.__createdtime__ },
+			];
+			assert.deepStrictEqual(await upgradeWith({ cookie }), expected);
+			assert.deepStrictEqual(await upgradeWith({ authorization }), expected);
+			await users.delete('admin');
+			const held = await upgradeWith({ authorization });
+			assert.deepStrictEqual(held, expected, 'the cached login keeps the record it was read under');
+			assert.strictEqual(userModule.isAnyAccountEnded(held), true);
+		} finally {
+			server.getUser = getUser;
+			await users.delete('other_admin');
+			await databases.system.hdb_session.delete(sessionIdOf(cookie));
+		}
+	});
+
+	it('gives a WebSocket request the record of its login only if the lookup returned a user', async () => {
+		const getUser = server.getUser;
+		try {
+			for (const [answer, expected] of [
+				[{ username: 'component_user' }, 'admin'],
+				[null, undefined],
+			]) {
+				server.getUser = async () => answer;
+				const basic = remoteRequest({ authorization: `Basic ${btoa(`admin:${expected}`)}` });
+				await authenticate(Object.assign(basic, { isWebSocket: true }));
+				assert.strictEqual(basic.loginRecord?.username, expected);
+				const upgrade = Object.assign(remoteRequest(), {
+					isWebSocket: true,
+					mtlsConfig: { user: 'admin' },
+					authorized: true,
+					peerCertificate: { subject: { CN: 'admin' } },
+				});
+				await authenticate(upgrade);
+				assert.strictEqual(upgrade.loginRecord?.username, expected);
+			}
+		} finally {
+			server.getUser = getUser;
+		}
 	});
 
 	it('loads the session and its user from the session cookie', async () => {

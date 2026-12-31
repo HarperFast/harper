@@ -8,14 +8,14 @@
  *   2. an in-place role-permission edit (alter_role) removes the read grant — same event-driven path
  *      but revokes via the ROLE rather than the user record, and
  *   3. the bearer token the subscription was opened with expires — terminated by the expiry timer, and
- *   4. an MQTT connection authenticated before drop_user SUBSCRIBEs after it — rejected at registration.
+ *   4. the user of an MQTT connection that only publishes is dropped or disabled — the connection closes.
  *
  * The periodic pass is configured longer than the suite, so every revocation here comes from a targeted
  * recheck (or the expiry timer), never from a sweep that would mask a targeting defect.
  *
  * Each trigger is exercised on at least two transports (SSE/WS/MQTT) so the fix is verified at the
  * shared re-auth registry, not one protocol's wiring:
- *   drop_user     -> SSE, MQTT (also a SUBSCRIBE after it on an older connection)
+ *   drop_user     -> SSE, MQTT (also a connection with no subscription)
  *   alter_role    -> WS,  MQTT
  *   token expiry  -> SSE, WS
  * A persistent oracle subscription (never revoked) runs for the whole suite and is checked after
@@ -44,6 +44,7 @@ const ROLE = 'subrevoke_role';
 // A dedicated role for the alter_role tests, which strip its read grant in place and restore it —
 // keeping it separate from ROLE avoids any cross-test ordering dependency on the other users' access.
 const ROLE_ALTER = 'subrevoke_role_alter';
+const ROLE_PUBLISH = 'subrevoke_role_publish';
 const ALICE = { username: 'subrevoke_alice', password: 'Alice-pw-1414!' };
 const BOB = { username: 'subrevoke_bob', password: 'Bobby-pw-1414!' };
 const CAROL = { username: 'subrevoke_carol', password: 'Carol-pw-1414!' }; // drop_user / MQTT
@@ -51,7 +52,8 @@ const DAVE = { username: 'subrevoke_dave', password: 'Davey-pw-1414!' }; // toke
 const EVE = { username: 'subrevoke_eve', password: 'Evelyn-pw-1414!' }; // alter_role / WS
 const FRANK = { username: 'subrevoke_frank', password: 'Franky-pw-1414!' }; // alter_role / MQTT
 const OBS = { username: 'subrevoke_obs', password: 'Observ-pw-1414!' }; // never revoked — global-stall oracle
-const GRACE = { username: 'subrevoke_grace', password: 'Gracie-pw-1414!' }; // drop_user between CONNECT and SUBSCRIBE
+const HEIDI = { username: 'subrevoke_heidi', password: 'Heidi-pw-1414!' };
+const GRACE = { username: 'subrevoke_grace', password: 'Gracie-pw-1414!' };
 
 /** An open SSE stream that records how many record events have arrived. */
 interface SseStream {
@@ -146,7 +148,12 @@ function openWs(wsBase: string, path: string, authHeader: string): Promise<WsSub
 	});
 }
 
-function mqttConnect(url: string, user: { username: string; password: string }, clientId: string): Promise<MqttClient> {
+function mqttConnect(
+	url: string,
+	user: { username: string; password: string },
+	clientId: string,
+	will?: IClientOptions['will']
+): Promise<MqttClient> {
 	const opts: IClientOptions = {
 		protocolVersion: 5,
 		reconnectPeriod: 0,
@@ -155,6 +162,7 @@ function mqttConnect(url: string, user: { username: string; password: string }, 
 		rejectUnauthorized: false, // parity with openWs: tolerate self-signed TLS if the harness serves wss
 		...user,
 		clientId,
+		will,
 	};
 	return new Promise((resolveP, reject) => {
 		const mqttClient = mqtt.connect(url, opts);
@@ -246,6 +254,23 @@ suite('Live subscription re-authorization (#1414)', { skip: skipSuite }, (ctx: C
 				.send({ operation: 'add_user', role: ROLE, username: u.username, password: u.password, active: true })
 				.expect(200);
 		}
+		await client
+			.req()
+			.send({
+				operation: 'add_role',
+				role: ROLE_PUBLISH,
+				permission: {
+					super_user: false,
+					data: {
+						tables: { Owned: { read: true, insert: true, update: true, delete: false, attribute_permissions: [] } },
+					},
+				},
+			})
+			.expect(200);
+		await client
+			.req()
+			.send({ operation: 'add_user', role: ROLE_PUBLISH, ...HEIDI, active: true })
+			.expect(200);
 		for (const u of [EVE, FRANK]) {
 			await client
 				.req()
@@ -371,24 +396,50 @@ suite('Live subscription re-authorization (#1414)', { skip: skipSuite }, (ctx: C
 		);
 	});
 
-	test('a SUBSCRIBE after drop_user on a connection authenticated before it delivers nothing', async () => {
-		const mqttClient = await mqttConnect(mqttURL, GRACE, 'subrevoke-stale-mqtt');
+	test('drop_user closes an MQTT connection that has no subscription', async () => {
+		const mqttClient = await mqttConnect(mqttURL, GRACE, 'subrevoke-idle-mqtt');
 		mqttClients.add(mqttClient);
-		const msgs: string[] = [];
-		mqttClient.on('message', (_t, payload) => msgs.push(payload.toString()));
-
+		let reasonCode: number | undefined;
+		mqttClient.on('disconnect', (packet) => (reasonCode = packet.reasonCode));
 		await client.req().send({ operation: 'drop_user', username: GRACE.username }).expect(200);
-		// the user-change notification lands before this connection registers anything
-		await sleep(1000);
-		const granted = await new Promise<number | undefined>((res) =>
-			mqttClient.subscribe('Owned/#', { qos: 1 }, (err, grants) => res(err ? 128 : grants?.[0]?.qos))
-		);
+		ok(await waitFor(() => !mqttClient.connected), 'drop_user closes the connection');
+		strictEqual(reasonCode, 0x87);
+		await assertOracleAlive('mqtt-idle-oracle');
+	});
 
-		await insert({ id: `r-${seq++}`, value: 'mqtt-stale-post' });
-		await sleep(1500);
-		await assertOracleAlive('mqtt-stale-oracle');
-		strictEqual(msgs.length, 0, `a SUBSCRIBE by the dropped user delivered (granted qos ${granted})`);
-		ok(granted === undefined || granted >= 128, `the SUBSCRIBE was granted qos ${granted}`);
+	test('disabling a user closes an MQTT connection that is publishing, and drops its will', async () => {
+		const mqttClient = await mqttConnect(mqttURL, HEIDI, 'subrevoke-publish-mqtt', {
+			topic: 'Owned/disabled-will',
+			payload: Buffer.from('{"value":"will"}'),
+			qos: 1,
+			retain: true,
+		});
+		mqttClients.add(mqttClient);
+		const stored = async (id: string) =>
+			(
+				await client
+					.req()
+					.send({ operation: 'search_by_id', schema: 'data', table: 'Owned', ids: [id], get_attributes: ['value'] })
+					.expect(200)
+			).body[0]?.value;
+		const publish = (value: string) =>
+			mqttClient.publishAsync('Owned/published', JSON.stringify({ value }), { qos: 1, retain: true });
+
+		await publish('while-active');
+		strictEqual(await stored('published'), 'while-active');
+
+		let publishing = true;
+		let sent = 0;
+		const keepPublishing = async () => {
+			while (publishing && mqttClient.connected) await publish(`across-${sent++}`);
+		};
+		keepPublishing().catch(() => {});
+		ok(await waitFor(() => sent > 5), 'publishes are acknowledged while the user is active');
+		await client.req().send({ operation: 'alter_user', username: HEIDI.username, active: false }).expect(200);
+		ok(await waitFor(() => !mqttClient.connected), 'disabling the user closes the connection');
+		publishing = false;
+		await assertOracleAlive('mqtt-disabled-oracle');
+		strictEqual(await stored('disabled-will'), undefined, "a disabled user's will is not published");
 	});
 
 	test('alter_role (removing read in place) terminates an active WS subscription', async () => {

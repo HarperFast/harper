@@ -6,7 +6,7 @@
 const assert = require('node:assert');
 const { EventEmitter } = require('node:events');
 const mqttPacket = require('mqtt-packet');
-const { setupTestDBPath } = require('../testUtils');
+const { ensureSystemTables, setupTestDBPath } = require('../testUtils');
 const { table } = require('#src/resources/databases');
 const Resources = require('#src/resources/Resources');
 const { setMainIsWorker } = require('#src/server/threads/manageThreads');
@@ -50,8 +50,9 @@ const disconnectsSentTo = (socket) =>
 
 describe('MQTT shutdown with a connection that is already closing', function () {
 	this.timeout(30_000);
-	before(() => {
+	before(async () => {
 		setupTestDBPath();
+		await ensureSystemTables();
 		setMainIsWorker(true);
 		if (!Resources.resources) Resources.resetResources();
 	});

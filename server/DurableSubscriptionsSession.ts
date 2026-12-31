@@ -24,7 +24,13 @@ import { auditRetention, getDatabaseGeneration, isResumablePosition } from '../r
 import { exportIdMapping, getNodeNameForId, getThisNodeId } from '../resources/nodeIdMapping.ts';
 import { getThisNodeName } from './nodeName.ts';
 import { ClientError, ServerError } from '../utility/errors/hdbError.ts';
-import { isLocalPrincipal, localPrincipal, type UserProvenance } from '../security/user.ts';
+import {
+	isAnyAccountEnded,
+	isLocalPrincipal,
+	localPrincipal,
+	type HeldAccount,
+	type UserProvenance,
+} from '../security/user.ts';
 import {
 	isProviderPrincipal,
 	principalFromStored,
@@ -255,6 +261,8 @@ export async function replayOrphanedWills(
 	return complete && !stopping();
 }
 
+const ENDED_USER_WILL = 'Dropping will of a user who was disabled or dropped';
+
 /** Publishes or drops `will`, and reports whether it did; false when it is kept for a later recovery. */
 export async function replayLastWill(
 	will: any,
@@ -284,6 +292,8 @@ export async function replayLastWill(
 		} else warn('Dropping will from an expired or no longer trusted identity-provider principal');
 	} else if (isPastBearerExpiry(message.user)) {
 		warn('Dropping will from an expired bearer token');
+	} else if (isAnyAccountEnded(message.user?.accounts)) {
+		warn(ENDED_USER_WILL);
 	} else if (isLocalPrincipal(message.user)) {
 		message.user = localPrincipal();
 		await publishStoredWill(message, data, message);
@@ -293,6 +303,7 @@ export async function replayLastWill(
 		// The lookup can outlast the bearer or the worker.
 		if (stopping?.()) return false;
 		if (isPastBearerExpiry(persistedUser)) warn('Dropping will from an expired bearer token');
+		else if (isAnyAccountEnded(persistedUser?.accounts)) warn(ENDED_USER_WILL);
 		else await publishStoredWill(message, data, message);
 	}
 	await getLastWill().delete(will.id, {});
@@ -332,6 +343,7 @@ export async function getSession({
 	properties,
 	will,
 	keepalive,
+	accounts = [],
 }: {
 	clientId;
 	user;
@@ -340,6 +352,7 @@ export async function getSession({
 	properties?: any;
 	will: any;
 	keepalive?: number;
+	accounts?: HeldAccount[];
 }) {
 	let session;
 	if (properties?.sessionExpiryInterval > 0) nonDurable = false;
@@ -395,6 +408,7 @@ export async function getSession({
 					: isLocalPrincipal(user)
 						? { username: user.username, _localPrincipal: true }
 						: { username: user?.username };
+		if (accounts.length > 0) will.user.accounts = accounts;
 		// Must be durably persisted before CONNACK is sent (getSession() resolving is what lets
 		// mqtt.ts send CONNACK). Otherwise a client that connects and then disconnects abruptly
 		// (no DISCONNECT packet) can race ahead of this write: SubscriptionsSession.disconnect()
@@ -662,6 +676,7 @@ class SubscriptionsSession {
 	user: any;
 	/** What this connection's CONNECT recorded for `user` (`getTrackedUser`). */
 	userProvenance: UserProvenance | undefined;
+	accounts: HeldAccount[] = [];
 	request: any;
 	socket: any;
 	subscriptions = [];
@@ -675,6 +690,7 @@ class SubscriptionsSession {
 	keepaliveTimer: any;
 	keepaliveTimerFor: number | undefined;
 	terminated = false;
+	revoked = false;
 	incarnation = randomBytes(8).toString('hex');
 	willId: [string, string] | undefined;
 	willDelayMs: number;
@@ -1243,8 +1259,18 @@ class SubscriptionsSession {
 		}
 	}
 	publishQueued(previous: Promise<any>, message, data, context): Promise<any> {
-		const publishNext = () => publishMessage(message, data, context);
+		const publishNext = () => this.publishInTurn(message, data, context);
 		return previous.then(publishNext, publishNext);
+	}
+	publishInTurn(message, data, context): Promise<any> {
+		// a closed connection is no longer watched, so its user is read here
+		// latched, so no later publish runs after one was refused
+		if (this.terminated && this.isUserEnded()) this.revoked = true;
+		if (this.revoked) throw new SessionEndedError(this.sessionId);
+		return publishMessage(message, data, context);
+	}
+	isUserEnded(): boolean {
+		return this.revoked || isAnyAccountEnded(this.accounts);
 	}
 	createContext(): any {
 		const context: any = {
@@ -1275,17 +1301,24 @@ class SubscriptionsSession {
 		// a SUBSCRIBE whose resource resolves after this is released rather than started
 		this.terminated = true;
 		this.stopKeepalive();
-		const willId = this.willId;
-		if (willId && !drainOwnsWill) {
-			this.willId = undefined;
-			this.settleWill(willId, !clientTerminated).catch((error) => {
-				warn(`Error publishing MQTT will for ${this.sessionId}`, error);
-			});
-		}
+		if (!drainOwnsWill) this.endWill(!clientTerminated);
 
 		const subscriptions = this.subscriptions;
 		this.subscriptions = [];
 		for (const subscription of subscriptions) this.releaseSubscription(subscription);
+	}
+	/** The will's delete starts now, not after the close, so a crash in between is less likely to leave its row. */
+	revoke() {
+		this.revoked = true;
+		this.endWill(false);
+	}
+	endWill(publish: boolean) {
+		const willId = this.willId;
+		if (!willId) return;
+		this.willId = undefined;
+		this.settleWill(willId, publish).catch((error) => {
+			warn(`Error publishing MQTT will for ${this.sessionId}`, error);
+		});
 	}
 	/** The will row is session bookkeeping on contexts of its own; only the publish runs as the session (server/DESIGN.md). */
 	async settleWill(willId: [string, string], publish: boolean) {
@@ -1298,6 +1331,7 @@ class SubscriptionsSession {
 	async publishWill(willId: [string, string], confirmations?: number, signal?: AbortSignal) {
 		const will = await getLastWill().get(willId, {});
 		if (signal?.aborted) return false;
+		if (this.isUserEnded()) return true;
 		// an identity-provider will acts as its principal rebuilt now, and is dropped when it can no longer be built
 		const providerUser = will?.user?._identityProvider ? principalFromStored(will.user) : undefined;
 		if (will?.user?._identityProvider && !providerUser) return true;
@@ -2249,7 +2283,7 @@ export class DurableSubscriptionsSession extends SubscriptionsSession {
 				if (exactlyOnce) (this.fencedTopics ??= new Set()).add(message.topic);
 				if (this.fencedTopics?.has(message.topic)) throw this.endedError();
 			}
-			return publishMessage(message, data, context);
+			return this.publishInTurn(message, data, context);
 		};
 		return previous.then(publishNext, publishNext);
 	}
