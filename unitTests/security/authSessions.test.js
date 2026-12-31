@@ -103,6 +103,28 @@ describe('authentication session helpers', function () {
 		}
 	});
 
+	it('gives a WebSocket request the record of its certificate login only if the lookup returned a user', async () => {
+		const getUser = server.getUser;
+		try {
+			for (const [answer, expected] of [
+				[{ username: 'component_user' }, 'admin'],
+				[null, undefined],
+			]) {
+				server.getUser = async () => answer;
+				const upgrade = Object.assign(remoteRequest(), {
+					isWebSocket: true,
+					mtlsConfig: { user: 'admin' },
+					authorized: true,
+					peerCertificate: { subject: { CN: 'admin' } },
+				});
+				await authenticate(upgrade);
+				assert.strictEqual(upgrade.loginRecord?.username, expected);
+			}
+		} finally {
+			server.getUser = getUser;
+		}
+	});
+
 	it('loads the session and its user from the session cookie', async () => {
 		const login = await authenticate(remoteRequest(), (request) => request.login('admin', 'password'));
 		const cookie = sessionCookie(login.response);

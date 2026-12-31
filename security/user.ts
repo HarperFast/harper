@@ -980,7 +980,7 @@ function readUserRecord(username: string): any {
 	return readEntry(systemStore(USER_TABLE_NAME), username)?.value;
 }
 
-/** `record` is what `readUserRecord` returns now; another creation time is a new account of the same name. */
+/** Another creation time is a new account of the same name. */
 function isAccountEnded(held: HeldAccount, record: any): boolean {
 	return !record?.active || (held.createdTime !== undefined && record.__createdtime__ !== held.createdTime);
 }

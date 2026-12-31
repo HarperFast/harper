@@ -325,8 +325,10 @@ export async function authentication(request, nextHandler) {
 				let mtlsUser;
 				try {
 					const getUser = server.getUser;
-					if (request.isWebSocket && getUser !== getUserImpl) request.loginRecord = readLoginRecord(username);
+					const login = request.isWebSocket && getUser !== getUserImpl ? readLoginRecord(username) : undefined;
 					mtlsUser = certificatePrincipal(await server.getUser(username, null, request), getUser);
+					// a lookup that returns no user leaves the request to its other credentials
+					if (mtlsUser) request.loginRecord = login;
 				} catch (error) {
 					if (LOG_AUTH_FAILED) authAuditLog(request, sessionId, username, AUTH_AUDIT_STATUS.FAILURE, 'mTLS');
 					const failureResponse = settleAuthFailure(request, error, 'mTLS');
@@ -360,6 +362,7 @@ export async function authentication(request, nextHandler) {
 					(cachedUser._bearerValidator && validatorClaims.get(cachedUser)?.active === false))
 			) {
 				authorizationCache.delete(authorization);
+				cachedLogins.delete(authorization);
 				cachedUser = undefined;
 			}
 			if (request.isOperationsServer && ((cachedUser as any)?._bearerValidator || isProviderPrincipal(cachedUser))) {
