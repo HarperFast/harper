@@ -61,232 +61,123 @@ async function readLog(request: any) {
 	const max = start + limit;
 	const filter = request.filter;
 
+	const filterParams: TailFilterParams = {
+		readLogPath,
+		level,
+		levelDefined,
+		from,
+		fromDefined,
+		to,
+		toDefined,
+		limit,
+		filter,
+	};
+
 	// SSE mode: the server attached a ProgressEmitter as `request.progress` (see
 	// serverHandlers.js) because the client sent `Accept: text/event-stream`. Instead of a
 	// one-shot array, stream the recent backlog and then tail new lines live until the client
 	// disconnects. Scoped to this node's log file; the buffered path above is what aggregates
 	// the cluster for point-in-time reads.
 	if (isStreamingRequest(request)) {
-		return streamLogTail(request.progress, {
-			readLogPath,
-			level,
-			levelDefined,
-			from,
-			fromDefined,
-			to,
-			toDefined,
-			limit,
-			filter,
+		return streamLogTail(request.progress, filterParams);
+	}
+
+	async function readLogFromOffset(fileStart: number): Promise<any[]> {
+		const readLogInputStream = fs.createReadStream(readLogPath, { start: fileStart });
+		readLogInputStream.on('error', (err) => {
+			hdbLogger.error(err);
 		});
-	}
 
-	let fileStart = 0;
-	if (order === 'desc' && !from && !to) {
-		fileStart = Math.max(fs.statSync(readLogPath).size - (max + 5) * ESTIMATED_AVERAGE_ENTRY_SIZE, 0);
-	}
-	const readLogInputStream = fs.createReadStream(readLogPath, { start: fileStart });
-	readLogInputStream.on('error', (err) => {
-		hdbLogger.error(err);
-	});
+		const decoder = new StringDecoder('utf8');
+		let count = 0;
+		const matches: any[] = [];
+		let remaining = '';
+		let pendingLogEntry: LogEntry | undefined;
+		let processedCount = 0;
 
-	let count = 0;
-	let result = [];
-	let remaining = '';
-	let pendingLogEntry;
-	let processedCount = 0;
-	readLogInputStream.on('data', (logData) => {
-		let reader = /(?:^|\n)(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:[\d.]+Z) \[(.+?)]: /g;
-		logData = remaining + logData;
-		let lastPosition = 0;
-		let parsed;
-		while ((parsed = reader.exec(logData))) {
-			if (readLogInputStream.destroyed) break;
+		function onLogMessage(line: LogEntry) {
+			if (!matchesLogFilters(line, filterParams)) return;
+
+			// Yield to event loop every 10 lines to heavily deprioritize this filtering relative to other operations
+			processedCount++;
+			if (processedCount % 10 === 0) {
+				readLogInputStream.pause();
+				setImmediate(() => readLogInputStream.resume());
+			}
+
+			if (order === 'desc') {
+				if (matches.length === max && new Date(line.timestamp) < new Date(matches[max - 1].timestamp)) {
+					return;
+				}
+				pushLineToResult(line, order, matches);
+				if (matches.length > max) matches.pop();
+				return;
+			}
+
+			if (count < start) {
+				count++;
+			} else {
+				pushLineToResult(line, order, matches);
+				count++;
+				if (count === max) readLogInputStream.destroy();
+			}
+		}
+
+		function consumeText(text: string) {
+			const reader = new RegExp(LOG_ENTRY_MARKER);
+			const logData = remaining + text;
+			let lastPosition = 0;
+			let parsed;
+			while ((parsed = reader.exec(logData))) {
+				if (readLogInputStream.destroyed) break;
+				if (pendingLogEntry) {
+					pendingLogEntry.message = logData.slice(lastPosition, parsed.index);
+					onLogMessage(pendingLogEntry);
+				}
+				const [intro, timestamp, tagsString] = parsed;
+				pendingLogEntry = makeLogEntry(timestamp, tagsString, '');
+				lastPosition = parsed.index + intro.length;
+			}
+			remaining = logData.slice(lastPosition);
+		}
+
+		readLogInputStream.on('data', (logData) => {
+			consumeText(decoder.write(logData as Buffer));
+		});
+		readLogInputStream.on('end', () => {
+			if (readLogInputStream.destroyed) return;
+			const tail = decoder.end();
+			if (tail) consumeText(tail);
 			if (pendingLogEntry) {
-				pendingLogEntry.message = logData.slice(lastPosition, parsed.index);
+				pendingLogEntry.message = remaining.trim();
 				onLogMessage(pendingLogEntry);
 			}
-			let [intro, timestamp, tagsString] = parsed;
-			let tags = tagsString.split('] [');
-			let thread = tags[0];
-			let level = tags[1];
-			tags.splice(0, 2);
-			pendingLogEntry = {
-				timestamp,
-				thread,
-				level,
-				tags,
-				message: '',
-			};
-			lastPosition = parsed.index + intro.length;
-		}
-		remaining = logData.slice(lastPosition);
-	});
-	readLogInputStream.on('end', () => {
-		if (readLogInputStream.destroyed) return;
-		if (pendingLogEntry) {
-			pendingLogEntry.message = remaining.trim();
-			onLogMessage(pendingLogEntry);
-		}
-	});
-	readLogInputStream.resume();
-	function onLogMessage(line: any) {
-		if (filter !== undefined) {
-			let found = false;
-			if (
-				['timestamp', 'thread', 'level', 'tags', 'message'].some((attr) => {
-					if (Array.isArray(line[attr])) {
-						return line[attr].some((val) => val.includes(filter));
-					}
-					return line[attr].includes(filter);
-				})
-			) {
-				found = true;
-			}
-			if (!found) return;
-		}
+		});
+		readLogInputStream.resume();
 
-		// Yield to event loop every 10 lines to heavily deprioritize this filtering relative to other operations
-		processedCount++;
-		if (processedCount % 10 === 0) {
-			readLogInputStream.pause();
-			setImmediate(() => readLogInputStream.resume());
-		}
-
-		let logDate;
-		let fromDate;
-		let toDate;
-		switch (true) {
-			case levelDefined && fromDefined && toDefined:
-				logDate = new Date(line.timestamp);
-				fromDate = new Date(from);
-				toDate = new Date(to);
-
-				// If the line matches the log level and timestamp falls between the from & to dates but the result count is less that the start,
-				// increment count and go to next line.
-				if (line.level === level && logDate >= fromDate && logDate <= toDate && count < start) count++;
-				// Else if all the criteria match and the count is equal/above the start, push line to result array.
-				else if (line.level === level && logDate >= fromDate && logDate <= toDate) {
-					pushLineToResult(line, order, result);
-					count++;
-					// If the count of matching lines is the max number of results, end the readline.
-					if (count === max) readLogInputStream.destroy();
-				}
-
-				// If all the criteria do not match, ignore the line and go to the next.
-				break;
-			case levelDefined && fromDefined:
-				logDate = new Date(line.timestamp);
-				fromDate = new Date(from);
-
-				// If the line matches the log level and timestamp is equal/above the fromDate but the result count is less that the start,
-				// increment count and go to next line.
-				if (line.level === level && logDate >= fromDate && count < start) count++;
-				// Else if the level and from date criteria match and the count is equal/above the start, push line to result array.
-				else if (line.level === level && logDate >= fromDate) {
-					pushLineToResult(line, order, result);
-					count++;
-					// If the count of matching lines is the max number of results, end the readline.
-					if (count === max) readLogInputStream.destroy();
-				}
-
-				// If criteria do not match, ignore the line and go to the next.
-				break;
-			case levelDefined && toDefined:
-				logDate = new Date(line.timestamp);
-				toDate = new Date(to);
-
-				// If the line matches the log level and timestamp is equal/below the toDate but the result count is less that the start,
-				// increment count and go to next line.
-				if (line.level === level && logDate <= toDate && count < start) count++;
-				// Else if the level and to date criteria match and the count is equal/above the start, push line to result array.
-				else if (line.level === level && logDate <= toDate) {
-					pushLineToResult(line, order, result);
-					count++;
-					// If the count of matching lines is the max number of results, end the readline.
-					if (count === max) readLogInputStream.destroy();
-				}
-
-				// If criteria do not match, ignore the line and go to the next.
-				break;
-			case fromDefined && toDefined:
-				logDate = new Date(line.timestamp);
-				fromDate = new Date(from);
-				toDate = new Date(to);
-
-				// If timestamp falls between the from & to dates but the result count is less that the start,
-				// increment count and go to next line.
-				if (logDate >= fromDate && logDate <= toDate && count < start) count++;
-				// Else if all the criteria match and the count is equal/above the start, push line to result array.
-				else if (logDate >= fromDate && logDate <= toDate) {
-					pushLineToResult(line, order, result);
-					count++;
-					// If the count of matching lines is the max number of results, end the readline.
-					if (count === max) readLogInputStream.destroy();
-				}
-
-				// If all the criteria do not match, ignore the line and go to the next.
-				break;
-			case levelDefined:
-				// If line level matches but count is below start, just increment count
-				if (line.level === level && count < start) count++;
-				// If level matches and count is equal/above start, add line to result in increment count.
-				else if (line.level === level) {
-					pushLineToResult(line, order, result);
-					count++;
-					// If the count of matching lines is the max number of results, end the readline.
-					if (count === max) readLogInputStream.destroy();
-				}
-
-				// If level criteria do not match, ignore the line and go to the next.
-				break;
-			case fromDefined:
-				logDate = new Date(line.timestamp);
-				fromDate = new Date(from);
-
-				// If timestamp is equal/above the fromDate but the result count is less that the start,
-				// increment count and go to next line.
-				if (logDate >= fromDate && count < start) count++;
-				// Else if from date criteria match and the count is equal/above the start, push line to result array.
-				else if (logDate >= fromDate && count >= start) {
-					pushLineToResult(line, order, result);
-					count++;
-					// If the count of matching lines is the max number of results, end the readline.
-					if (count === max) readLogInputStream.destroy();
-				}
-
-				// If criteria do not match, ignore the line and go to the next.
-				break;
-			case toDefined:
-				logDate = new Date(line.timestamp);
-				toDate = new Date(to);
-
-				// If timestamp is equal/below the toDate but the result count is less that the start,
-				// increment count and go to next line.
-				if (logDate <= toDate && count < start) count++;
-				// Else if to date criteria match and the count is equal/above the start, push line to result array.
-				else if (logDate <= toDate && count >= start) {
-					pushLineToResult(line, order, result);
-					count++;
-					// If the count of matching lines is the max number of results, end the readline.
-					if (count === max) readLogInputStream.destroy();
-				}
-
-				// If criteria do not match, ignore the line and go to the next.
-				break;
-			default:
-				// If count is under the start, increment count and go to next line
-				if (count < start) count++;
-				// Else push line to result and increment count
-				else {
-					pushLineToResult(line, order, result);
-					count++;
-					// If the count of matching lines is the max number of results, end the readline.
-					if (count === max) readLogInputStream.destroy();
-				}
-		}
+		await once(readLogInputStream, 'close');
+		return matches;
 	}
 
-	await once(readLogInputStream, 'close');
+	let result: any[];
+	if (order === 'desc') {
+		if (max <= 0) {
+			result = [];
+		} else {
+			const fileSize = fs.statSync(readLogPath).size;
+			let windowSize = (max + 5) * ESTIMATED_AVERAGE_ENTRY_SIZE;
+			let matches: any[] = [];
+			while (true) {
+				const fileStart = fromDefined || toDefined ? 0 : Math.max(fileSize - windowSize, 0);
+				matches = await readLogFromOffset(fileStart);
+				if (fileStart === 0 || matches.length >= max) break;
+				windowSize *= 2;
+			}
+			result = matches.slice(start, max);
+		}
+	} else {
+		result = await readLogFromOffset(0);
+	}
 	let replicatedResponse = await whenReplicatedResponse;
 	if (replicatedResponse.replicated) {
 		// if this was a replicated request, add our node name to each of our own lines

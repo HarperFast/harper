@@ -22,16 +22,16 @@ _Restricted to super_user roles only._
 
 ### Parameters
 
-| Parameter   | Required | Type   | Description                                                                                            |
-| ----------- | -------- | ------ | ------------------------------------------------------------------------------------------------------ |
-| `operation` | Yes      | string | Must be `"read_log"`                                                                                   |
-| `start`     | No       | number | Result offset to start from. Default: `0` (first entry in `hdb.log`).                                  |
-| `limit`     | No       | number | Maximum number of entries to return. Default: `1000`.                                                  |
-| `level`     | No       | string | Filter by log level. One of: `notify`, `error`, `warn`, `info`, `debug`, `trace`. Default: all levels. |
-| `from`      | No       | string | Start of time window. Format: `YYYY-MM-DD` or `YYYY-MM-DD hh:mm:ss`. Default: first entry in log.      |
-| `until`     | No       | string | End of time window. Format: `YYYY-MM-DD` or `YYYY-MM-DD hh:mm:ss`. Default: last entry in log.         |
-| `order`     | No       | string | Sort order: `asc` or `desc` by timestamp. Default: maintains `hdb.log` order.                          |
-| `filter`    | No       | string | A substring that must appear in each returned log line.                                                |
+| Parameter   | Required | Type   | Description                                                                                                                                                                |
+| ----------- | -------- | ------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `operation` | Yes      | string | Must be `"read_log"`                                                                                                                                                       |
+| `start`     | No       | number | Result offset to start from. Default: `0` (first matching entry, or newest matching entry when `order` is `desc`).                                                         |
+| `limit`     | No       | number | Maximum number of entries to return. Default: `1000`.                                                                                                                      |
+| `level`     | No       | string | Filter by log level. One of: `notify`, `error`, `warn`, `info`, `debug`, `trace`. Default: all levels.                                                                     |
+| `from`      | No       | string | Start of time window. Format: `YYYY-MM-DD` or `YYYY-MM-DD hh:mm:ss`. Default: first entry in log.                                                                          |
+| `until`     | No       | string | End of time window. Format: `YYYY-MM-DD` or `YYYY-MM-DD hh:mm:ss`. Default: last entry in log.                                                                             |
+| `order`     | No       | string | Sort order: `asc` or `desc` by timestamp. With `desc`, returns the newest `limit` matching entries and `start` counts from the newest. Default: maintains `hdb.log` order. |
+| `filter`    | No       | string | A substring that must appear in each returned log line.                                                                                                                    |
 
 ### Request
 
