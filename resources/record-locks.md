@@ -837,9 +837,10 @@ publishing `g+1` is not by itself what stops `g`, and the note must not pretend 
 
 1. **Stage** `g+1` to every node named in `homes(g)` and in `homes(g+1)`.
 2. **Quiesce.** Staging durably retracts the node's active generation, so a restart does not bring
-   `g` back, and then tells every worker. The evidence that the node stopped granting and honouring
-   delegations under `g` is a **successful stage response**, not the stored row: the row is written
-   first, and a worker that has not acknowledged can still hold `g`. A failed stage is retried (a
+   `g` back, and then tells every worker. The evidence that the node admits nothing new under `g` is a
+   **successful stage response**, not the stored row: the row is written first, and a worker that has
+   not acknowledged can still hold `g`. Locks already held may still commit after that response; step 3
+   covers them. A failed stage is retried (a
    matching re-stage notifies every worker again), or the node is **externally fenced** — stopped or
    powered off — before the transition may continue. This is the step that carries the whole safety argument, and it is why the operator, not
    a protocol, is the authority: **declaring a node removed is not a fence; stopping it is.**

@@ -287,9 +287,12 @@ retention, but only one of its two cases leads to a copy:
 
 - **At subscribe,** replication compares the resume position with the
   [per-log purge bounds](#per-log-purge-bounds) and decides there whether a copy is needed.
-- **Mid-stream,** nothing escalates. The merged reader (`failLog`, `resources/RocksTransactionLogStore.ts`)
-  logs the error and reports that log as done; replication withholds its origin-floor certification and
-  starts no copy, so the peer misses that log's writes at least until it resubscribes.
+- **Mid-stream,** no path starts a copy itself. In an ordinary merged range the reader (`failLog`,
+  `resources/RocksTransactionLogStore.ts`) logs the error and reports that log as done, and replication
+  only withholds its origin-floor certification: the peer misses that log's writes at least until it
+  resubscribes. In a single-log range the error reaches the send loop, which closes the socket (1011), so
+  the peer resubscribes. After a copy, a failed boundary range is rebuilt as a timestamp range. Even at
+  resubscribe, a receiver that refuses copies gets the retained log with the purged rows missing.
 
 Retirement is two things, and teardown needs both. `stopAuditCleanup()` latches the loop closed and
 cancels the pending timer, and it **returns a drain barrier** — a promise that settles once the pass
