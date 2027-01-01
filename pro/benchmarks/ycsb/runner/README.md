@@ -2,7 +2,7 @@
 
 A fixed, sandboxed GitHub Actions runner host for the storage/throughput benchmark
 workflows that need consistent hardware to be meaningful — e.g.
-[`ycsb-cluster-nightly`](../../../.github/workflows/ycsb-cluster-nightly.yml) here, and
+[`ycsb-cluster-nightly`](../../../.github/workflows/pro-ycsb-cluster-nightly.yml) here, and
 harper core's `perf-benchmarks-nightly`. Shared GitHub runners are too small/variable for
 cluster and storage trends, so these run on one fixed machine.
 
@@ -43,7 +43,7 @@ base clock: 2.3 GHz P-cores, 1.7 GHz E-cores on the current host), and the host 
   drain and on any poll pass that finds the lock free; that job's measurement was already lost.
 
 This applies to every workflow that targets `harper-bench`, in both repos.
-[`ycsb-cluster-nightly`](../../../.github/workflows/ycsb-cluster-nightly.yml) checks the state
+[`ycsb-cluster-nightly`](../../../.github/workflows/pro-ycsb-cluster-nightly.yml) checks the state
 from inside the job (`benchmarks/ycsb/check-cpu-pinned.mts`): it publishes a trend point only
 when `no_turbo` is `1` and every online CPU's `scaling_max_freq` equals its `base_frequency`.
 Otherwise it warns and skips the publish steps. The state goes into the job summary and the

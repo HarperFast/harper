@@ -126,7 +126,6 @@ path that falls back, is a much better position than doing it instead of one.
 It is also a **core** change: `LockCoordinator.acquire` decides off-owner before it ever looks for a
 live delegation (`recordLockCoordinator.ts`, the `ownsCoordination()` branch precedes
 `#liveDelegation`), so the fast path has to be taken there. harper-pro only supplies the transport.
-That makes it a second coordinated harper + harper-pro pair, on top of #865 and harper#2667.
 
 ## Sketch, for the follow-up
 
@@ -160,8 +159,7 @@ removes a narrowing that the PR's ledger item 5 was resting on. That item counts
 as a completed fence on the ownerless-handoff path, justified by the process-wide native key lock.
 If the key is already free while a staged write is still in flight, the residual window is not
 "teardown released the key early"; it is any commit in flight when the worker exits, with no
-misordering required. A review round re-ruled the item to major on exactly that reading, so it is
-probed here rather than left as an inference.
+misordering required.
 
 ```
 npm run pro:probe:record-lock-exit-commit

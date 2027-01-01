@@ -72,9 +72,7 @@ is a boot load in a fresh realm, so under every lockdown mode it accepts exactly
 load and rejects what one would fail to. No load in the deploying thread could promise that: the main thread,
 where the operations API deploys, runs no application code, and an after-load worker's intrinsics are
 already sealed or frozen, so a dependency that extends one at load (reflect-metadata) throws there yet loads at every boot
-(#2881). The in-process probe that tried, `validateComponentLoads`, is gone in every mode, along with what kept its
-throwaway load off the live worker: the guard that dropped its registrations and diverted its status writes, the
-transient Scope flag, and the frozen-intrinsics check. `restart: false` gets no verdict —
+(#2881). `restart: false` gets no verdict —
 nothing restarts, so nothing could certify it — and the response reports `certification: 'not-requested'`;
 a restarting deploy that could not be armed reports `'unavailable'`.
 
@@ -259,8 +257,7 @@ did not need it:
   sharing that id would count as one owner. `prepareApplication` therefore takes `artifactId` and lets
   `broadcastDeployStart` keep minting a fresh token per invocation.
 - **`.artifact.json` is mandatory and versioned**, written before `.complete` so the marker vouches for it.
-  It carries the root-config entry the build would have published (explicitly `null` for a payload deploy,
-  which owns none), `installationIsOpaque`, and the isolation intent that was admitted — everything a later
+  It carries the root-config entry the build would have published (explicitly `null` for a payload deploy), `installationIsOpaque`, and the isolation intent that was admitted — everything a later
   activation cannot re-derive. An _optional_ record could not distinguish a payload build from a package
   build whose record was lost, so a missing, malformed or wrong-version one is refused rather than defaulted.
 - **Claiming an id is exclusive.** `buildCandidateApplication` used to tolerate an existing deployment

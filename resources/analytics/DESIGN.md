@@ -291,7 +291,7 @@ A reported entry marked `perThread: true` is rolled up per `(metric, path, metho
 
 A key's samples need not carry the same measures: callback metrics (`recordAction(fn)`) and
 analytics listeners report whatever fields they have. `aggregation()` keeps, per fold target (an action, or one thread's record for `byThread`
-metrics), the count of samples that carried each measure in the cycle-local `measureCounts` map —
+metrics), the count of samples that carried each measure in the `PeriodAggregate`'s `#measureCounts` map —
 not on the action, which `storeMetric` persists and aggregate listeners receive. A measure's first
 sample seeds it, `max[A-Z]`-named measures fold with `Math.max`, and the rest are a running mean
 weighted by that count. A measure in every sample has a count equal to the target's `count`, so it

@@ -41,7 +41,7 @@ directory of a file target.
 
 New watch sites must go through it. As of this writing the sites are `components/EntryHandler.ts`,
 `components/OptionsWatcher.ts`, `config/RootConfigWatcher.ts`, `security/keys.ts`,
-`server/threads/manageThreads.js`, and `resources/blob.ts`. `fs.watchFile` (`utility/logging/readLog.ts`)
+`server/threads/manageThreads.ts`, and `resources/blob.ts`. `fs.watchFile` (`utility/logging/readLog.ts`)
 is stat polling with no fs-event handle and is outside this invariant.
 
 Five of those six sites arm the watch through `guardedWatch()` (`utility/watcherFallback.ts`) rather

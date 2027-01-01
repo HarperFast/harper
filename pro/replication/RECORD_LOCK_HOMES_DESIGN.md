@@ -6,7 +6,7 @@ homeIncarnation }` (`resources/recordLockCoordinator.ts`): an operator-published
 digest-agreed map, immutable per generation. This note covers the harper-pro mechanism behind it —
 a durable `recordLockHomes` generation record, a peer digest check, the §4.3 change runbook
 (stage → quiesce/fence → drain → activate), and `homeIncarnation` advanced per **coordination
-incarnation** (§5.1). The planning rounds that shaped it are in harper-pro#822's description.
+incarnation** (§5.1).
 
 ## The invariant this change enforces
 
@@ -39,8 +39,7 @@ the keys whose home is moving. This is a direct consequence of "staging immediat
 `active`," and it is more availability cost than core's design prose suggests is necessary (it
 describes quiescing only the nodes losing a key's ownership, implicitly). It is accepted because
 anything less either reopens the two-holder bug (a local timer) or requires a canonical,
-cross-node-synchronized partial-quiesce protocol, which is not built (narrowing the outage is the
-open lever on harper-pro#856). The window lasts until the operator activates: the drain interval
+cross-node-synchronized partial-quiesce protocol, which is not built. The window lasts until the operator activates: the drain interval
 (`DELEGATION_LEASE_MS + LOCK_LEASE_SKEW_MS`) plus operator latency, or seconds when every node
 proves its drain on stage (`record_lock_apply_homes` then activates immediately).
 
@@ -230,8 +229,7 @@ pointer or `undefined`) on any error in between.
   immediately; activation is idempotent and refuses a generation that does not match what is
   staged.
 - Not covered by any test: digest mismatch across real nodes (only the pure decision is
-  unit-tested), `record_lock_fence_external`, a coordinating-worker or process restart exercising
-  incarnation ordering under real IPC, and a persistence failure injected mid-bump.
+  unit-tested) and the `record_lock_fence_external` operation.
 
 ## Assembling a home map: `record_lock_propose_homes`
 
@@ -556,7 +554,7 @@ Accepted on that basis, by the task owner's ruling on #822.
 
 A survey-only dry run (`plan: true`) is cheap — phase 1 is already factored as a pure decision over
 the survey — but it changes the operation's contract and is not built.
-Narrowing the outage to only the keys whose home moves remains the open lever on harper-pro#856.
+Narrowing the outage to only the keys whose home moves is not built.
 `record_lock_propose_homes` stays the read-only helper that suggests a list. `homeMap()`, the
 freshness barrier and the poison rules are untouched; nothing here runs on a lock path.
 

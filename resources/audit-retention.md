@@ -2,15 +2,14 @@
 
 Design notes for the audit/transaction-log retention lifecycle: the floor that makes a short replay
 detectable, the self-rearming cleanup cadence, and the removal-loop rules. Indexed from the root
-[DESIGN.md](../DESIGN.md). Moved out of `resources/DESIGN.md` intact (harper#2711) so that file stays
-under its 1000-line budget; no note's content changed in the move.
+[DESIGN.md](../DESIGN.md).
 
 ## Audit retention floor
 
 `Table.subscribe`'s `startTime` replay just begins wherever the audit log now begins, so a consumer
 resuming below the retention horizon is silently handed a short replay. The floor records what
 pruning removed (harper#2447); it is internal, with deliberately no public accessor. **A resume is
-not checked against it** but against the database generation (next section): this floor also steers
+not checked against it** but against the database generation ([its note](./DESIGN.md#database-generation-and-resumable-positions)): this floor also steers
 reconciliation, survives a restore, and absorbs at `Infinity`. The exception is `checkRetention`, for LMDB, which has
 no generation: `resumeRefusal` compares the cursor with this floor alone (a RocksDB `portablePositions` resume uses the
 resume floor, with the bounds in `portableHistoryStart`). It is sound for a position issued by a
@@ -273,19 +272,17 @@ backoff) nor restricts itself to one worker — pre-existing LMDB behavior, not 
 
 Two things a purge does **not** need to coordinate, both load-bearing for the continuous cadence.
 Unlinking a segment a consumer has mapped is safe **on POSIX**: the inode outlives the unlink, and the
-mapping cache (`_logBuffers`) holds `WeakRef`s, with a strong ref only on the newest segment, which is
-never purge-eligible — so nothing pins a purged inode and no cross-worker cache invalidation is
+mapping cache (`_logBuffers`) and the newest-segment fast path (`_currentLogBuffer`) hold only
+`WeakRef`s — so nothing pins a purged inode and no cross-worker cache invalidation is
 required. Windows does not share that property: deleting a mapped segment raises a sharing violation,
 so the purge throws, is warn-logged, re-arms, and makes no progress for as long as a consumer holds the
 mapping. The continuous cadence therefore turns a Windows retention stall into a steady state rather
 than a one-off, and nothing covers it — the Rocks retention integration test skips win32.
-What is _not_ covered is the segment a lagging consumer has not mapped yet: `TransactionLog.query()`'s
-iterator returns `done` when its next segment cannot be mapped, indistinguishable from being caught up
-(rocksdb-js `src/transaction-log-reader.ts`). A consumer that far behind needs a full copy rather than
-log replay, so the gap is a missing escalation signal in the reader, not a reason to hold retention —
-tracked as HarperFast/rocksdb-js#805. Continuous retention is what moves it from unreachable-in-steady-state
-to routine: a peer offline longer than `logging.auditRetention` now resumes into a purged prefix and is
-recorded as caught up, and `txnlogReplayGapBytes` observes the gap without escalating on it.
+What a purge can still take is the segment a lagging consumer has not mapped yet: when
+`TransactionLog.query()`'s iterator would advance past segments it can no longer read, it throws
+`TransactionLogGapError` (rocksdb-js `src/transaction-log-reader.ts`, HarperFast/rocksdb-js#805). A
+consumer that far behind needs a full copy rather than log replay, which replication decides from the
+[per-log purge bounds](#per-log-purge-bounds); it is not a reason to hold retention.
 
 Retirement is two things, and teardown needs both. `stopAuditCleanup()` latches the loop closed and
 cancels the pending timer, and it **returns a drain barrier** — a promise that settles once the pass

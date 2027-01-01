@@ -96,7 +96,7 @@ Consequences that shape the code:
   #2323 stays fixed. A `lock()` whose wait outlives its link (a self-committing link's commit, or a mid-scope
   `txn.commit()`) does everything after the wait on the link that replaced it: the pending-write check below,
   registration, the clock pin, the read-snapshot refresh, and a coalesced follower's lookup. Whether the scope
-  ended is read from the chain root (`lockScopeEnded`), since a dropped explicit link is CLOSED while the scope
+  ended is read from the chain root (`lockScopeClosure`), since a dropped explicit link is CLOSED while the scope
   lives on. `abort()` still drops the chain without handing anything over: it releases scoped handles
   link by link after the cut. Covered by `recordLockChainedImmediateLinks.test.js`,
   `recordLockChainedMidScopeCommit.test.js`, `recordLockLeftChainLockLink.test.js` and
@@ -689,21 +689,6 @@ Design note for harper#2498 / harper-pro#822 (Phase 1 of harper#483). It replace
 Ricart–Agrawala arbitration rule the harper#2498 branch originally implemented. Phase 0 (harper#2462) is
 unchanged and remains the local primitive everything here builds on.
 
-Planning review cleared this design over ten rounds; the rounds that changed it are recorded in the PRs harper#2498, harper#2613, harper#2627 and harper#2667.
-
-### 1. The problem with what was on the branch
-
-`table.lock(id)` on the branch ran Ricart–Agrawala (removed by harper#2498): the requester wrote
-`LOCK_REQUEST` and waited for a `LOCK_GRANT` from **every** participant. Core set `agreedDown` for nobody, so nothing is ever excluded from that set, and harper-pro#822 states the
-consequence in its own limitations list: a crashed peer blocks new cluster locks for its databases
-until it leaves `hdb_nodes`. Unanimity is not a high-availability protocol.
-
-Two costs follow from the same rule. Every acquisition is `P+1` durable commits and up to `P²−1`
-frame deliveries for `P` participants (each participant's grant is a transaction-log entry
-replicated to every subscriber), and every acquisition pays a full network round even when the same
-node locked the same key a millisecond ago. `P=12` — a size we run today — is 13 commits and 143
-deliveries **per lock**.
-
 ### 2. The invariants
 
 **Only the first of these two ships in Phase 1**, and the second is narrowed rather than met. They
@@ -810,8 +795,7 @@ decided at run time — the decision was made by the operator and published.
 **A digest check is not a freshness check**, and §4.3 is where that is paid for. It proves two nodes
 that can talk to each other hold the same map; it cannot tell a node that its own map is a generation
 behind, because a stale map is internally consistent. Nothing here bounds a node that never receives
-a new generation — only §4.3's staged transition, with acknowledgements bound to incarnation and one
-durable activation record, does.
+a new generation — only §4.3's staged transition does.
 
 #### 4.2 Why the operator, and what that buys
 
@@ -852,37 +836,26 @@ Delegations are volatile and bounded, so the transition is a drain rather than a
 publishing `g+1` is not by itself what stops `g`, and the note must not pretend otherwise:
 
 1. **Stage** `g+1` to every node named in `homes(g)` and in `homes(g+1)`.
-2. **Quiesce.** Each of those nodes acknowledges that it has stopped granting and stopped honouring
-   delegations under `g`, and **its acknowledgement carries its `homeIncarnation`** (§5.1). A node
-   that does not acknowledge must be **externally fenced** — stopped or powered off —
-   before the transition may continue. This is the step that carries the whole safety argument, and
-   it is why the operator, not a protocol, is the authority: **declaring a node removed is not a
-   fence; stopping it is.**
-3. **Drain.** Wait `maxDelegationMs + skew` after the last acknowledgement or fence. That interval
+2. **Quiesce.** Staging durably retracts the node's active generation, so it stops granting and
+   honouring delegations under `g`, and a restart does not bring `g` back. A node that cannot be
+   staged must be **externally fenced** — stopped or powered off — before the transition may
+   continue. This is the step that carries the whole safety argument, and it is why the operator, not
+   a protocol, is the authority: **declaring a node removed is not a fence; stopping it is.**
+3. **Drain.** Wait `DELEGATION_LEASE_MS + skew` after the last acknowledgement or fence. That interval
    bounds every delegation `g` could have issued before it stopped. A node's own drain proof
    (harper-pro#856) replaces the wait for that node. A fenced node needs none, because nothing on it
    can commit. **Isolating a node is not fencing it**: a handle it admitted can still commit, and where
    peers keep digest agreement across a partition, as harper-pro's do, it keeps homing its own keys
    under `g`.
-4. **Activate.** One **durable activation record**, issued by the control plane, carries the staged
-   generation, the routing-capability version (§4.4), every acknowledgement with the incarnation it
-   was given under, the external-fence attestations, and a not-before instant. A node answers
-   `homeMap()` with `g+1` only once that record is active. Grants then resume under `g+1`; keys whose
-   home did not move are affected by the drain exactly as much as keys that did, because an unchanged
-   home is still a new arbiter under a new token prefix.
+4. **Activate.** The operator activates the staged generation on each node in `homes(g+1)`, and no
+   node measures the drain wait itself (harper-pro `replication/RECORD_LOCK_HOMES_DESIGN.md` §2 and
+   "Applying a home map across the cluster"). A node answers `homeMap()` with `g+1` only once it is
+   active there. Grants then resume under `g+1`; keys whose home did not move are affected by the
+   drain exactly as much as keys that did, because an unchanged home is still a new arbiter under a
+   new token prefix.
 
-**An acknowledgement dies with the incarnation that gave it.** Round 10's counterexample, and the
-reason step 2 records an incarnation rather than a node name: `A` acknowledges quiescence, then
-restarts during the drain. Its new incarnation has none of that state and still holds `g` locally.
-If the operator activates `g+1` on `A`'s old acknowledgement, `A` waits out its own §4.3 restart
-quarantine and then serves `g` indefinitely, alongside whoever `g+1` homes those keys on. Binding the
-acknowledgement to `homeIncarnation` invalidates it the moment `A` restarts, so activation blocks
-until `A` re-acknowledges in its new incarnation or is fenced.
-
-The record is **one-shot per reconfiguration, not a renewal**. Steady-state locking never contacts
-the control plane; only a transition does. That is the whole distinction from the continuously leased
-generation capabilities §9 rejects, and it is why this is a strengthening of the chosen design rather
-than a move toward that one.
+Steady-state locking never contacts the control plane; only a transition does. That is the whole
+distinction from the continuously leased generation capabilities §9 rejects.
 
 **Why step 2 is not optional.** Without it, a node that never receives `g+1` keeps serving `g` from
 its own retained copy, and nothing in a one-time digest check can tell it that its internally
@@ -897,8 +870,7 @@ lasts as long as the coordinating thread; remembering it across a restart, and a
 harper-pro's. The rollback route here is a configuration
 restore or a partial publish rather than a protocol bug, which is exactly why it is refused rather
 than assumed away: a generation is the high-order component of every fencing token (§5.1), so
-re-minting under an older one issues tokens ordering _below_ ones already handed out. Core enforces
-this for the life of its process; remembering it across a restart is harper-pro's half.
+re-minting under an older one issues tokens ordering _below_ ones already handed out.
 
 **A restarted home is the one interval core enforces itself.** Delegations are volatile, so a cold
 coordinator has no record of what a previous incarnation granted, and the generation does not change
@@ -998,10 +970,7 @@ cannot both be enabled in one cluster.
 failures on every restart, because they answer only half of what a restart raises. A restarting node
 is a **home** for its share of the ring _and_ a **delegate** for keys it locked elsewhere, and a
 restart is **planned** (a deploy, a component reload, a rolling worker restart, an upgrade) or
-**unplanned** (a crash, an OOM, `kill -9`, host loss). central-manager#603 is blocked on the result:
-on harper-pro 5.3.2, which predates the harper#3254 round, every deploy cost about 365 s of immediate
-503s on the restarted node's homed keys, re-armed by each table's first lock and by every
-coordinating-worker move. With the round in place, three gaps remain:
+**unplanned** (a crash, an OOM, `kill -9`, host loss). With the round in place, three gaps remain:
 
 - **G1 — the delegate side.** A home's grant to the restarted node outlives that node's incarnation.
   A recall reaches the new incarnation, which holds no such token and confirms
@@ -1236,22 +1205,8 @@ epoch)`: an id already seen, or older than the window, is `stale` — never a fr
   thread lost from the members themselves.
 
 **Verification.** The real-node cases below live in harper-pro, which owns the transport they exercise:
-`integrationTests/cluster/recordLockRestartAvailability.test.mjs` (rolling process and worker restarts,
-holders never overlapping under concurrent locked increments, `kill -9`, a member down, a duplicated
-request, a peer on the previous wire) and `recordLockRestart.test.mjs`. Unit, with independent clocks: retire frees a dead epoch's grant and leaves a
-renewed one; a database handed off on one worker does not retire another database's grants on a live
-worker; a request tagged below a retired floor is refused; repeated, reordered and lower notices are
-no-ops; an untagged grant is never retired, and a malformed tag is rejected; two successive restarts;
-a holder that outlives its home's restart stays the only holder until it releases; a peer down when
-the restarting node asks keeps the timer, anchored at the epoch; a table built late in an epoch is not
-re-quarantined; `recovering` is waited out and a long `quarantineMs` is not; an unreachable or
-blackholed home is retried for the ride-through and no longer; the wait stops at the lease; throwing
-or missing hooks keep today's behavior. Integration on two real nodes, RocksDB: requests already
-pending and issued during a rolling worker restart and a rolling process restart succeed when
-`min(timeout, lease)` outlasts the downtime, with changed PID and incarnation checked; `kill -9` of
-one node, timed until its keys grant again; a key the killed node held grants to its peer once it is
-back; holders never overlap and final committed values match a serial run; several databases, with
-HTTP and replication-pool owners; old/new mixed requesters, homes and round members.
+`integrationTests/cluster/recordLockRestartAvailability.test.mjs` and `recordLockRestart.test.mjs`.
+Unit: `unitTests/resources/recordLockCoordinator.test.js` ("§4.5" suites).
 
 ### 5. Exclusion
 
@@ -1273,8 +1228,7 @@ map (§4.1) and incremented once per **coordination incarnation** — a process 
 coordinating-worker restart — not a random id, and not once per process. Coordinator state, the
 delegation counter included, is per-thread: a replacement coordinating worker starts counting from
 zero, so an incarnation that did not advance with it would let the new worker re-mint tokens its
-predecessor already issued, and would leave §4.3's incarnation-bound quiescence acknowledgements
-attesting to state that restart discarded. A random incarnation makes a
+predecessor already issued. A random incarnation makes a
 stale reply identifiable but not orderable, and a home that restarts and re-issues counter 1 after
 having issued counter 50 would let a delayed counter-50 write defeat its successor. The token must
 also survive key deletion and re-creation, which it does because it is scoped to the home and the
@@ -1287,8 +1241,8 @@ clock at receipt overlaps the next delegate.
 
 - The requester reads its monotonic clock at **send** (`t_send`) and sets its delegation deadline to
   `t_send + durationMs`. Never from receipt, never from `deadline − Date.now()`.
-- A reply arriving after `t_send + durationMs − minUsefulMs` is **rejected**, not clamped: a
-  delegation with no usable window is a retry, not a hold.
+- A reply arriving after `t_send + durationMs` is **discarded**, not clamped, and a delegation with
+  less than the requested lease left admits nothing.
 - Every message carries `(generation, homeIncarnation, delegationCounter, requestId)` and is bound to
   the authenticated replication origin. A reply that does not match the requester's current generation
   and its outstanding request is discarded; a validly authenticated node that the current generation
@@ -1330,8 +1284,7 @@ So recall is defined as four steps, in order:
    handle handed back from a lapsed lease, and the `hasLeaseProtectedWrite` fence in `DatabaseTransaction.performCommit()` consults that
    predicate immediately before native submission — so revocation must set the lapsed state, and must
    also reach handles a staged write still holds after `unlock()` removed them from the transaction's
-   lock registry. A grace window (`min(remaining delegation, recallGraceMs)`) before revocation is a
-   fairness knob, not a safety one.
+   lock registry.
 3. **Settle** every transaction that staged a write to `K` under this delegation — committed or
    aborted — including a native commit already submitted, whose completion the pre-submission fence
    does not prove. Settlement follows the **logical** transaction through retry and replay
@@ -1554,15 +1507,15 @@ lease` means carrying the revoker on the Phase 0 handle that already exists inst
 
 ### 9. Approaches considered
 
-| Axis                | Candidate                                                                                                                                                                                                                                                                                                                                              | Why not chosen                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
-| ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Different layer** | Put arbitration entirely in harper-pro's replication layer, or behind an embedded/external Raft group that owns the lock table.                                                                                                                                                                                                                        | The disqualifier for a full replicated lock table is specific, not "bigger": **replicating per-key ownership puts durable, majority-acknowledged work on every acquisition**, which is exactly what volatile delegations remove and what §10's amortization depends on. It would also still need §7's fence, because it is off-stream. The consensus objection is now clean rather than hypocritical: this design runs no election of its own, at any rate, so "adds consensus" is an argument it is entitled to make. If Harper later wants consensus for membership, shard maps and schema changes, §4's map is the piece to replace with it — and the replacement would be invisible to §§5–8.                                                                                                                                                                                                                                                                                                                                                           |
-| **Deeper cause**    | Do not hand out locks at all: make the conflicting operation a conditional/compare-and-swap write evaluated by one authority (the residency owner).                                                                                                                                                                                                    | Covers only retryable single-record read-modify-write. `lock()` exists in harper#483 for a caller holding the lock across arbitrary application work, including calls to other systems, which no CAS expresses. It also does not remove the authority problem: an independent local CAS against asynchronously replicated copies is not cluster-wide exclusion. Worth having _as well_.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
-| **Do less**         | Keep Ricart–Agrawala and accept the availability limit: it was implemented, tested, and gated off by `replication.recordLocks`.                                                                                                                                                                                                                        | The limit is the feature's value, not a rollout caveat: a lock any single unreachable peer disables is not usable for the correctness-critical work `lock()` exists for. Cost points the same way — 13 durable commits and 143 frame deliveries per lock at `P=12`, per key, with no amortization for a node locking the same record repeatedly.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
-| **Do more**         | Durable membership epochs: agree `members[]` by single-decree consensus over a majority, with acceptor state persisted before acknowledgement, so an unreachable node is rehomed automatically. **This note's own design through round 6.**                                                                                                            | Rejected 2026-09-13. What it buys over the chosen map is exactly one thing: **unattended rehoming**. What it costs is a durable consensus subsystem in harper-pro — persisted promises and accepted values, ballots, renewal leases as the liveness signal, acceptor-side retirement reservations, transitive activation protection, and a conservative restart quarantine to reconstruct reservations a crash lost. All of that exists to _infer_ whether an unreachable node is briefly down or permanently gone. An operator already knows, and can say so in one published generation. The judgement is not that consensus is too hard; it is that **this particular decision has an authority who can simply state it**, so inferring it is unpaid complexity.                                                                                                                                                                                                                                                                                         |
-| **Do more (2)**     | A centrally **leased** operator map: the same published generations, but nodes hold short-lived authenticated capabilities for the current one and must renew them from the control plane. The operator stops renewing `g`, waits capability expiry plus the maximum delegation interval, then activates `g+1`. Raised by the round-8 planning review. | **Overruled, with a concrete disqualifier: it makes every node's ability to lock depend on continuously reaching the control plane.** A control-plane outage longer than the capability lease stops record locking on every node in the cluster, including nodes that are healthy and agree with each other — a strictly larger availability dependency than the transition it replaces, and one that is paid continuously rather than at reconfiguration time. It also reintroduces the renewal lease and the clock-rate bound this revision exists to delete, and it does not remove the operator from the loop: the capability issuer must still decide to stop renewing. What it does buy is real: it fences a partitioned old generation mechanically. **Round 10 showed that half can be had without the dependency** — §4.3's one-shot durable activation record, which is issued once per reconfiguration rather than renewed, so steady-state locking never contacts the control plane. That was adopted; only the continuous renewal is rejected. |
-| **Adjacent**        | Derive the map from `server.shards`, which already maps shard id → node list and already routes residency reads.                                                                                                                                                                                                                                       | A shard map is a **residency** directive — it says where records live. Making it the lock-home map couples arbitration to data placement and requires sharding configuration, which one customer uses. The chosen map is a separate, purpose-built `recordLockHomes` generation, so a cluster adopts record locks without adopting sharding. Where sharding _is_ configured a shard map may be published as the home set, but only if it already names every node that locks: §4.1's rule binds, so a shard map covering a subset of the cluster would leave the omitted nodes unable to lock at all.                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
-| **Chosen**          | Operator-agreed immutable home map + rendezvous homes + volatile per-record delegations, local Phase 0 locks underneath.                                                                                                                                                                                                                               | No agreement protocol runs at any rate: the only agreed state is published out of band and checked by digest. A single arbiter per key removes the contention protocol entirely; a monotonic generation is what makes §5.1's fencing token orderable; repeated locking by one node costs zero cluster messages. The price is stated in §4.2 and is the whole of the tradeoff: **an unavailable home's keys stay unavailable until an operator acts.**                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| Axis                | Candidate                                                                                                                                                                                                                                                                                                                                              | Why not chosen                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Different layer** | Put arbitration entirely in harper-pro's replication layer, or behind an embedded/external Raft group that owns the lock table.                                                                                                                                                                                                                        | The disqualifier for a full replicated lock table is specific, not "bigger": **replicating per-key ownership puts durable, majority-acknowledged work on every acquisition**, which is exactly what volatile delegations remove and what §10's amortization depends on. It would also still need §7's fence, because it is off-stream. The consensus objection is now clean rather than hypocritical: this design runs no election of its own, at any rate, so "adds consensus" is an argument it is entitled to make. If Harper later wants consensus for membership, shard maps and schema changes, §4's map is the piece to replace with it — and the replacement would be invisible to §§5–8.                                                                                                                                                                                                                                                                                                    |
+| **Deeper cause**    | Do not hand out locks at all: make the conflicting operation a conditional/compare-and-swap write evaluated by one authority (the residency owner).                                                                                                                                                                                                    | Covers only retryable single-record read-modify-write. `lock()` exists in harper#483 for a caller holding the lock across arbitrary application work, including calls to other systems, which no CAS expresses. It also does not remove the authority problem: an independent local CAS against asynchronously replicated copies is not cluster-wide exclusion. Worth having _as well_.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| **Do less**         | Keep Ricart–Agrawala and accept the availability limit: it was implemented, tested, and gated off by `replication.recordLocks`.                                                                                                                                                                                                                        | The limit is the feature's value, not a rollout caveat: a lock any single unreachable peer disables is not usable for the correctness-critical work `lock()` exists for. Cost points the same way — 13 durable commits and 143 frame deliveries per lock at `P=12`, per key, with no amortization for a node locking the same record repeatedly.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| **Do more**         | Durable membership epochs: agree `members[]` by single-decree consensus over a majority, with acceptor state persisted before acknowledgement, so an unreachable node is rehomed automatically. **This note's own design through round 6.**                                                                                                            | Rejected 2026-09-13. What it buys over the chosen map is exactly one thing: **unattended rehoming**. What it costs is a durable consensus subsystem in harper-pro — persisted promises and accepted values, ballots, renewal leases as the liveness signal, acceptor-side retirement reservations, transitive activation protection, and a conservative restart quarantine to reconstruct reservations a crash lost. All of that exists to _infer_ whether an unreachable node is briefly down or permanently gone. An operator already knows, and can say so in one published generation. The judgement is not that consensus is too hard; it is that **this particular decision has an authority who can simply state it**, so inferring it is unpaid complexity.                                                                                                                                                                                                                                  |
+| **Do more (2)**     | A centrally **leased** operator map: the same published generations, but nodes hold short-lived authenticated capabilities for the current one and must renew them from the control plane. The operator stops renewing `g`, waits capability expiry plus the maximum delegation interval, then activates `g+1`. Raised by the round-8 planning review. | **Overruled, with a concrete disqualifier: it makes every node's ability to lock depend on continuously reaching the control plane.** A control-plane outage longer than the capability lease stops record locking on every node in the cluster, including nodes that are healthy and agree with each other — a strictly larger availability dependency than the transition it replaces, and one that is paid continuously rather than at reconfiguration time. It also reintroduces the renewal lease and the clock-rate bound this revision exists to delete, and it does not remove the operator from the loop: the capability issuer must still decide to stop renewing. What it does buy is real: it fences a partitioned old generation mechanically. Half of that is had without the dependency: §4.3's staging durably retracts the old generation once per reconfiguration, so steady-state locking never contacts the control plane. A node that cannot be staged still has to be stopped. |
+| **Adjacent**        | Derive the map from `server.shards`, which already maps shard id → node list and already routes residency reads.                                                                                                                                                                                                                                       | A shard map is a **residency** directive — it says where records live. Making it the lock-home map couples arbitration to data placement and requires sharding configuration, which one customer uses. The chosen map is a separate, purpose-built `recordLockHomes` generation, so a cluster adopts record locks without adopting sharding. Where sharding _is_ configured a shard map may be published as the home set, but only if it already names every node that locks: §4.1's rule binds, so a shard map covering a subset of the cluster would leave the omitted nodes unable to lock at all.                                                                                                                                                                                                                                                                                                                                                                                                |
+| **Chosen**          | Operator-agreed immutable home map + rendezvous homes + volatile per-record delegations, local Phase 0 locks underneath.                                                                                                                                                                                                                               | No agreement protocol runs at any rate: the only agreed state is published out of band and checked by digest. A single arbiter per key removes the contention protocol entirely; a monotonic generation is what makes §5.1's fencing token orderable; repeated locking by one node costs zero cluster messages. The price is stated in §4.2 and is the whole of the tradeoff: **an unavailable home's keys stay unavailable until an operator acts.**                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
 
 **Quorum-granted bounded delegations** (each voter reserves `K`; `floor(n/2)+1` wins; a preferred
 proposer to damp contention) also amortize local locks, and is the closest rejected alternative. The
@@ -1595,9 +1548,8 @@ the re-acquisition rate are as load-bearing as the handoff rate.
 
 **No measurement exists yet on a real cluster** — not a round's latency, not audit growth, not the
 current `lock()` rate; harper-pro's loopback three-node bench (`replication/RECORD_LOCK_COST_BASELINE.md`,
-`RECORD_LOCK_COST_DELEGATIONS.md`) is the only data. harper-pro#822 already carries an enablement gate; producing these numbers is
-this design's first deliverable, before the protocol change lands. Everything above is a message
-count, not a benchmark. The gate needs: acquisition latency distribution; delegation re-acquisition
+`RECORD_LOCK_COST_DELEGATIONS.md`) is the only data. Everything above is a message
+count, not a benchmark. Still wanted: acquisition latency distribution; delegation re-acquisition
 rate at candidate `durationMs`; the §4.3 restart quarantine's observed effect on lock availability;
 hot-key handoff throughput; **cold-key throughput
 and backlog sensitivity on the recovery path**; allocation rate on the cached-delegation path; cap
@@ -1713,29 +1665,8 @@ narrowly than it is is the same hole with a paragraph in front of it.
 
 ### 11. What survives from harper#2498
 
-Unchanged and reused:
-
-- `resources/recordLock.ts` — the Phase 0 primitives, the `scope` option, the monotonic lease
-  deadline, the contained release hook.
-- The commit-time lease fence in `Table.ts` / `DatabaseTransaction.ts`. It moves from a per-round
-  lease to a delegation lease with no change to the mechanism; §6 adds revocation and settlement
-  tracking on top of it rather than replacing it.
-- `lock()` integration: coalescing of concurrent calls on one key, `scope: 'node'` semantics,
-  fail-closed behavior with no transport, synchronous `unlock()`, the `LockUnavailableError` / 423 /
-  409 contract.
-- The `LOCK_RELEASE` control entry end to end — the nibble, the private `Packr`, `recordId: null`
-  and the key in the payload (the audit dedup collision at `ts_R` documented in `DESIGN.md` applies
-  identically), the receive routing off the record path, and the filters on every surface that
-  reports audit entries as record activity.
-- `ClusterLockTransport` as the boundary, the per-database registry, fail-closed membership
-  validation, and `ownsCoordination()` thread ownership.
-- harper-pro#822's topology work: participant derivation from the replication group, per-database
-  coordination ownership, the `replication.recordLocks` switch, `cluster_status.recordLocks`.
-
-**Three defects inherited with that substrate.** A cross-model review of the branch at `b26d5e22`
-found them in code this note keeps rather than in the arbitration rule it deletes, so they did not go
-away on their own. **All three are fixed on this branch** as part of landing the replacement; they are
-recorded here because the reasoning is the design's, not the fix's:
+**Three rules for code around the coordinator**, each from a defect in the substrate kept from
+harper#2498:
 
 - **Transport replacement does not fence live authority** (`registerClusterLockTransport`, now fenced). Re-registering
   a transport — a component reload is enough — closes the current coordinator and installs an empty
@@ -1758,23 +1689,7 @@ recorded here because the reasoning is the design's, not the fix's:
   it holds any lease-protected write and skip the pass when it does not — while still fencing a
   released-but-staged locked write, which is the case the loop exists for.
 
-Removed — **done on this branch**:
-
-- The Ricart–Agrawala state machine — `LOCK_REQUEST`/`LOCK_GRANT` nibbles, per-peer round tracking,
-  deferral queues, `(tsR, nodeName)` ordering, synthesized grants, withdraw-on-timeout, and
-  `agreedDown` DOWN-exclusion. Nibbles 9 and 10 are retired rather than migrated; 9 has since been
-  taken by eviction on `main`, so a migration was never available.
-
-Added — **core's half is done on this branch**:
-
-- The home ring (§4.4), the delegation table, recall-and-drain (§6), ordered fencing tokens (§5.1)
-  and §8's aggregate caps, in `resources/recordLockCoordinator.ts`.
-- The transport interface core needs from harper-pro: `homeMap(database)`,
-  `requestDelegation(...)`, `recallDelegation(...)`, and `establishLockFreshness(...)`, plus the
-  inbound handlers core exposes so a transport can route a peer's request, recall, or positioned
-  release to the right coordinator.
-
-Added — **harper-pro's delegation server, on harper-pro#822**:
+**The delegation wire.**
 
 - The wire: `record_lock_delegate` and `record_lock_recall` as registered operations over the
   replication connections that already exist, in `replication/recordLockRpc.ts`. A request prefers
@@ -1785,39 +1700,8 @@ Added — **harper-pro's delegation server, on harper-pro#822**:
   worker under a bound, and a relay that times out answers `not-home`, never a grant.
 - The `ClusterLockTransport` implementation, capability level 4 (`RECORD_LOCKS_CAPABILITY`) and the enablement gate, in
   `replication/recordLockTransport.ts` and `replication/protocolCapabilities.ts`.
-
-Shipped in harper-pro#822 and harper-pro#865:
-
-- **The operator-agreed home map (§4)** behind `transport.homeMap(database)`: an operator-staged,
-  explicitly activated `recordLockHomes` generation with a peer digest check
-  (`replication/recordLockHomes.ts`, `RECORD_LOCK_HOMES_DESIGN.md`). harper-pro#825 still carries its
-  earlier "durable membership epoch" title, though this is the scope that shipped.
-- **`homeIncarnation` advanced per coordination incarnation, not per process** (§5.1), durable and
-  monotonic in this node's `hdb_nodes` row (`recordLockIncarnation`,
-  `replication/recordLockTransport.ts`). It matters because coordinator state is per-thread: a
-  replacement coordinating worker restarts the delegation counter at zero, so an incarnation that
-  only advanced per process would let it re-mint tokens its predecessor issued, and a delayed
-  release carrying one of those tokens would clear a live grant.
-- **The transport registered on every worker thread that can serve a `lock()`** (harper-pro#865, for
-  harper-pro#852). The transport registers from the replication built-in's `start()`, and a built-in
-  is a trusted plugin that `placedOnThisThread` loads on **every** http worker, dedicated
-  application workers (harper#2524) included — so every serving thread latches
-  `clusterRequiredDatabases` and fails closed rather than taking the Phase 0 lock alone. The
-  `ownsCoordination()` 503 is no longer the path a non-owner takes: instead of answering 503 it
-  **relays** the acquire (and the matching release) to the coordinating worker over the worker port
-  mesh, installing the granted admission locally as a remote admission whose handle a recall on the
-  owner fences before the delegation release is written. A `lock()` therefore succeeds uniformly on
-  every http worker at `threads.count > 1`.
-
-Still owed by harper-pro:
-
-- **A received `lockRelease` routed to the thread that owns coordination.** Core's log-delivery sink
-  runs wherever `subscribeOnThisThread(applicationWorkerIndex())` is true, which since harper#2524's
-  dedicated application workers is _routinely_ a different thread from the coordinating one — so this
-  is now the expected shape, not an edge case. `applyEntry` drops an entry it receives off the owner
-  thread (it counts and warns, it cannot forward), and the home then holds its grant until
-  `DELEGATION_LEASE_MS + skew` even though the delegate stopped admitting cleanly. Relaying it is the
-  same obligation the delegation RPC already carries.
+- `homeIncarnation` (§5.1) is durable and monotonic in this node's `hdb_nodes` row
+  (`recordLockIncarnation`, `replication/recordLockTransport.ts`).
 
 #### Protocol version and mixed deployments
 
@@ -1835,8 +1719,6 @@ entry (§7.2; nibble 13, payload `[1, nonce]`) rides the same capability: a rece
 resolves the nibble to no entry type at all and the replication sink treats it as an unknown
 operation, so such a peer must not be sent one — and a recovery drain that reaches a member which
 cannot produce a barrier has no fence and fails closed.
-
-**Merging the substrate was gated on removing RA:** harper#2498 merged with no RA arbitration reachable.
 
 ### 12. Verification route
 
@@ -1881,57 +1763,25 @@ cannot produce a barrier has no fence and fails closed.
   through revoke, settlement callbacks, release persistence, shutdown and table removal — callers
   settle, admission stays closed, no unhandled rejection, no fabricated handoff. A release entry that
   commits after its waiting caller timed out must be harmless when replayed later.
-- Enablement stays gated on those results and on §10's measurements.
-
-### 13. Rollout
-
-harper#2498 merged without Ricart–Agrawala: the §11 substrate landed with the arbitration replaced.
-harper-pro#822 kept its capability, participant-set, ownership and switch work and replaced its
-transport with the delegation wire, the operator-agreed home map and `establishLockFreshness()`.
-Neither is enabled by default: cluster record locks need `replication.recordLocks: true` on RocksDB,
-and core still fails closed without `establishLockFreshness()` or an agreed home map, which no core
-build supplies.
 
 ### 14. Decomposition and implementation status
 
-Two things had to be settled before implementation, and one still is:
-
-1. **The guarantee decision — settled, exclusion-only** (§7.3 (b), §10). harper#2540 added the
-   admission stamp floor instead of the fenced and quorum-confirmed arms.
-2. **The measurement gate of §10 comes before the protocol change, not after it.** Tracked as
-   harper-pro#824.
-
-The work is decomposed as harper-pro#825 (the operator-agreed home map, §4 — a `recordLockHomes`
-generation, a peer digest check and the §4.3 change runbook; shipped in harper-pro#822), harper#2541 (home ring, delegations,
-drain and caps, §§5/6/8, plus the three inherited substrate defects in §11) and harper#2542
-(successor freshness, §7).
-
-**Status.** harper#2541 and harper#2542's core halves are implemented: the Ricart–Agrawala state
-machine is gone, and the home ring, the delegation table, recall with §6 steps 1, 2 and 4, ordered
-fencing tokens, the caps, the §4.3 restart quarantine, the generation monotonicity floor and the
-transport-swap grant fence are in place, with all three inherited defects fixed. **§6 step 3 —
-settlement — is bounded by the commit-conflict budget (`retainForCommit(holdDeadlineMono)` /
-`releaseCommitHold()`, harper#3236)**: a submitted native `RocksTransaction` retains a commit hold
+**§6 step 3 — settlement — is bounded by the commit-conflict budget** (`retainForCommit(holdDeadlineMono)` /
+`releaseCommitHold()`, harper#3236): a submitted native `RocksTransaction` retains a commit hold
 on each write's `KeyLockHandle` until local commit landing (or `commitOutcome` rejection), so
 `revokeLease()` defers `store.unlock(key)` and `onRelease` (`LOCK_RELEASE` emission) while the
 commit is within `commitConflictBudget()`. Past `commitConflictBudget()`, `KeyLockHandle`'s
 `#holdTimer` (as well as `noteOverdueLoggedCommit` between retry attempts) releases the hold so a
 wedged conflict cannot pin the key forever, and a peer's own monotonic delegation lease (§5.2) can
-still expire first — which is limitation (2)'s third route in §10. harper-pro#822 supplies
-the operator-agreed home map and `establishLockFreshness()`; the feature is opt-in
-(`replication.recordLocks: true`). A `lockRelease` that reaches a non-coordinating thread is handed
-to the transport's `relayControlEntry` (harper-pro#977). Without the hook, a thread that has a
-coordinator counts and warns (`droppedOffOwner`); a thread with none only warns once — it holds no
-grant and no counter. **The measurement gate
-(harper-pro#824) has loopback results only** (`replication/RECORD_LOCK_COST_DELEGATIONS.md`) and
-remains open, and the decision to implement ahead of it was the human's, recorded here so the
-sequence is not mistaken for the one this note recommends.
+still expire first — which is limitation (2)'s third route in §10.
 
-One behavior surfaced by implementing §6 is still an open decision, tracked as harper#2580: a
-`{hold: true}` write that was staged and then unlocked is **revoked** rather than waited for when a
-successor takes the key, so the request fails at commit. That is safe and it is what §6 specifies,
-but it is surprising, and the alternative — draining on the transaction rather than the handle —
-costs bounded-time handoff. If revoke stands, harper#2547 must say so.
+A `lockRelease` that reaches a non-coordinating thread is handed to the transport's
+`relayControlEntry` (harper-pro#977). Without the hook, a thread that has a coordinator counts and
+warns (`droppedOffOwner`); a thread with none only warns once — it holds no grant and no counter.
+
+A `{hold: true}` write that was staged and then unlocked is **revoked** rather than waited for when a
+successor takes the key, so the request fails at commit (decided in harper#2580): draining on the
+transaction rather than the handle would cost bounded-time handoff. harper#2547 must say so.
 
 **The documentation obligation is harper#2547, and it is not optional.** §10's rule that the two
 limitations may not be softened is the condition on which exclusion-only was chosen over the fenced arm;
@@ -1979,18 +1829,13 @@ lineage the LRU evicted) — stricter than the reachable-member barrier §10 lim
 Either way it returns the established positions so the delegation can carry them onward. Bloom false positives
 only select the slower safe path; there are no false negatives while absence is trusted.
 
-The recovery drain's fence is the `lockBarrier` control entry (harper#2625). Each reachable member
-commits one on request — `writeLockBarrier(database, table, nonce)` resolves to the entry's own
-transaction-log position, and the requester matches the entry on its origin, position and the nonce
-it supplied — and the requester drains that member's stream until it has applied that entry. The entry is appended after every transaction the member had committed when it was asked,
-which is the property no highest-key head, received tail, or sender-emitted marker has (§7.2 of the
-ownership note lists the disqualifier for each). It carries only a version and a nonce, replicates
-like the release, and the coordinator ignores it. `establishLockFreshness` also receives the wait
-remaining on the lock deadline so the transport can bound the drain to it. A member or transport
-that cannot produce a barrier leaves the recovery marker with no fence, and the lock fails closed
-with the same 503 — the transport's rejection is what fails it: core does not second-guess a
-positioned recovery reply beyond normalizing it: `#establishFreshness` refuses a set it cannot use,
-keeps only origins in the current home map, and installs the grant on the rest, empty included.
+The recovery drain's fence is the `lockBarrier` control entry (harper#2625; §7.2).
+`establishLockFreshness` also receives the wait remaining on the lock deadline so the transport can
+bound the drain to it. A member or transport that cannot produce a barrier leaves the recovery
+marker with no fence, and the lock fails closed with the same 503 — the transport's rejection is what
+fails it: core does not second-guess a positioned recovery reply beyond normalizing it:
+`#establishFreshness` refuses a set it cannot use, keeps only origins in the current home map, and
+installs the grant on the rest, empty included.
 
 The release wire format becomes a versioned tuple with a leading version and trailing dependency
 set. The decoder still accepts the exact historical five-tuple as a release with unknown lineage;
