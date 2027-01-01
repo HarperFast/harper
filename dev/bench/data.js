@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798791115504,
+  "lastUpdate": 1798791120049,
   "repoUrl": "https://github.com/HarperFast/harper",
   "entries": {
     "YCSB Throughput (single-node)": [
@@ -49670,6 +49670,73 @@ window.BENCHMARK_DATA = {
           {
             "name": "E insert p99 — short ranges",
             "value": 54.95,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Kris Zyp",
+            "username": "kriszyp",
+            "email": "kriszyp@gmail.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "13b6154893abdfb423033f098e085935d5579fe3",
+          "message": "Keep every field when a nested object of a tracked record is spread, listed or has a key deleted (#5782)\n\n* Make nested objects of a tracked record act like plain objects\n\nOn a record from `update()`, spreading a nested object or listing its keys\nreturned nothing, so `record.meta = { ...record.meta, note }` saved only\n`note`. A nested object is now a proxy that presents the stored properties as\nits own: spread, `Object.keys`, `Object.assign`, `Object.hasOwn`, `in` and\n`delete` work, and `delete` removes the key from storage.\n\nA write that carries nested objects of a record, as a spread does, stores them\nas plain data.\n\nDispatch-Task: harper-nested-tracked-object-spread\nCo-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>\n\n* Fix what review found in nested tracked objects\n\n- A stored key named `getChanges`, or a stored `undefined` under a method's\n  name, no longer reaches the tracked object's own method.\n- Converting a value of a stored nested object given to another record copies\n  the object instead of failing on it.\n- A published message, a payload of another class and a wrapper built from a\n  spread are stored and handed to a source as plain data.\n- A class field that refers to itself no longer makes an update throw.\n- A source's record is made plain before its caller gets it.\n- Listing keys costs less, and a write with an origin node is not walked.\n\nDispatch-Task: harper-nested-tracked-object-spread\nCo-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>\n\n* Replace a nested value that needs conversion, and unwrap more payload shapes\n\n- Validation replaces a nested object or array it converts a value in, since\n  one that is not frozen can also be shared with another record.\n- A published tracked array, and an object that refers to itself, are plain\n  all the way through.\n- Only a replicated or replayed write skips the check for tracked values.\n\nDispatch-Task: harper-nested-tracked-object-spread\nCo-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>\n\n* Copy a stored nested object where a write unwraps it, not where it validates\n\nCopying during validation could drop fields of a lazily decoded record or a\nclass instance. Validation is as before again; a payload that carries a nested\nobject of a record now gets an editable copy of its data.\n\nDispatch-Task: harper-nested-tracked-object-spread\nCo-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>\n\n* Convert a stored nested value in a copy only when it is frozen\n\nValidation converts in place as before. Where that threw because the object is\na stored record's, it now converts in a copy, so a write no longer copies the\nwhole subtree of every nested object it carries.\n\nDispatch-Task: harper-nested-tracked-object-spread\nCo-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>\n\n* Limit payload handling to branches that hold a tracked object\n\nA payload or source result without one is handled as on main: same conversion,\nsame identity, no copies. Only plain objects and arrays are walked. Validation\nis main's again, and the helpers that compared or converted copies are gone.\n\nA property descriptor now copies a Date or Bytes assigned in this update too,\nand a class that extends another tracked class keeps its accessors.\n\nDispatch-Task: harper-nested-tracked-object-spread\nCo-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>\n\n* Convert stored values in an array reassigned from its own elements\n\n`record.items = record.items.filter(...)` failed when a kept element still\nheld a value that needs conversion, since it was replaced by the frozen stored\nobject. It now gets a copy of its own, as a payload's does.\n\nDispatch-Task: harper-nested-tracked-object-spread\nCo-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>\n\n* Give every unwrapped branch a copy of its own\n\nA value rebuilt inside a nested object or an array element is converted like\none assigned to the record, and a stored Date or Bytes value is no longer\nshared with the record it is given to. Putting the instance itself hands its\nsource plain data.\n\nDispatch-Task: harper-nested-tracked-object-spread\nCo-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>\n\n* Walk an array assigned in a nested object once\n\nThe computed-field check also reads an object's assigned fields once, and a\npublished message is made plain after its key is checked.\n\nDispatch-Task: harper-nested-tracked-object-spread\nCo-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>\n\n* Keep resolvers and deep recursion out of nested object copies\n\nListing the keys of a nested object no longer runs a resolver over a stored\nkey of the same name, a value that refers to itself no longer overflows\n`update()`, and an array assigned in a nested object is copied once.\n\nDispatch-Task: harper-nested-tracked-object-spread\nCo-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>\n\n* Copy an unwrapped array by index\n\nAn array can have a constructor or methods of its own, which `slice` and\n`map` would run on a write.\n\nDispatch-Task: harper-nested-tracked-object-spread\nCo-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>\n\n* Return the record create() wrote when its payload held tracked objects\n\nAlso keep a change set's prototype when copying it, list a nested object's\nkeys once, and document that logging a sub-object does not show its data.\n\nDispatch-Task: harper-nested-tracked-object-spread\nCo-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>\n\n* Walk a payload given to create() once\n\nThe staged write already holds the converted record, so create() returns\nthat one.\n\nDispatch-Task: harper-nested-tracked-object-spread\nCo-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>\n\n* Name a log form that shows nested sub-objects, and trim comments\n\nDispatch-Task: harper-nested-tracked-object-spread\nCo-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>\n\n---------\n\nCo-authored-by: Claude Opus 5.6 <noreply@anthropic.com>",
+          "timestamp": "2026-12-30T03:01:02Z",
+          "url": "https://github.com/HarperFast/harper/commit/13b6154893abdfb423033f098e085935d5579fe3"
+        },
+        "date": 1798791119453,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "C read p99 — read only",
+            "value": 6.88,
+            "unit": "ms"
+          },
+          {
+            "name": "B read p99 — read mostly",
+            "value": 10.76,
+            "unit": "ms"
+          },
+          {
+            "name": "B update p99 — read mostly",
+            "value": 11.54,
+            "unit": "ms"
+          },
+          {
+            "name": "A read p99 — update heavy",
+            "value": 25.57,
+            "unit": "ms"
+          },
+          {
+            "name": "A update p99 — update heavy",
+            "value": 26.12,
+            "unit": "ms"
+          },
+          {
+            "name": "F read p99 — read-modify-write",
+            "value": 24.36,
+            "unit": "ms"
+          },
+          {
+            "name": "F rmw p99 — read-modify-write",
+            "value": 44.35,
+            "unit": "ms"
+          },
+          {
+            "name": "E scan p99 — short ranges",
+            "value": 46.4,
+            "unit": "ms"
+          },
+          {
+            "name": "E insert p99 — short ranges",
+            "value": 56.42,
             "unit": "ms"
           }
         ]
