@@ -836,19 +836,22 @@ Delegations are volatile and bounded, so the transition is a drain rather than a
 publishing `g+1` is not by itself what stops `g`, and the note must not pretend otherwise:
 
 1. **Stage** `g+1` to every node named in `homes(g)` and in `homes(g+1)`.
-2. **Quiesce.** Staging durably retracts the node's active generation, so it stops granting and
-   honouring delegations under `g`, and a restart does not bring `g` back. A node that cannot be
-   staged must be **externally fenced** — stopped or powered off — before the transition may
-   continue. This is the step that carries the whole safety argument, and it is why the operator, not
+2. **Quiesce.** Staging durably retracts the node's active generation, so a restart does not bring
+   `g` back, and then tells every worker. The evidence that the node stopped granting and honouring
+   delegations under `g` is a **successful stage response**, not the stored row: the row is written
+   first, and a worker that has not acknowledged can still hold `g`. A failed stage is retried (a
+   matching re-stage notifies every worker again), or the node is **externally fenced** — stopped or
+   powered off — before the transition may continue. This is the step that carries the whole safety argument, and it is why the operator, not
    a protocol, is the authority: **declaring a node removed is not a fence; stopping it is.**
-3. **Drain.** Wait `DELEGATION_LEASE_MS + skew` after the last acknowledgement or fence. That interval
+3. **Drain.** Wait `DELEGATION_LEASE_MS + skew` after the last successful stage response or fence. That interval
    bounds every delegation `g` could have issued before it stopped. A node's own drain proof
    (harper-pro#856) replaces the wait for that node. A fenced node needs none, because nothing on it
    can commit. **Isolating a node is not fencing it**: a handle it admitted can still commit, and where
    peers keep digest agreement across a partition, as harper-pro's do, it keeps homing its own keys
    under `g`.
 4. **Activate.** The operator activates the staged generation on each node in `homes(g+1)`, and no
-   node measures the drain wait itself (harper-pro `replication/RECORD_LOCK_HOMES_DESIGN.md` §2 and
+   node measures the drain wait itself: a node only refuses an activation within
+   `MIN_DRAIN_BACKSTOP_MS` of its own stage, a backstop far short of the drain (harper-pro `replication/RECORD_LOCK_HOMES_DESIGN.md` §2 and
    "Applying a home map across the cluster"). A node answers `homeMap()` with `g+1` only once it is
    active there. Grants then resume under `g+1`; keys whose home did not move are affected by the
    drain exactly as much as keys that did, because an unchanged home is still a new arbiter under a
@@ -1763,6 +1766,8 @@ cannot produce a barrier has no fence and fails closed.
   through revoke, settlement callbacks, release persistence, shutdown and table removal — callers
   settle, admission stays closed, no unhandled rejection, no fabricated handoff. A release entry that
   commits after its waiting caller timed out must be harmless when replayed later.
+- Recommending cluster record locks (today an opt-in, `replication.recordLocks`) stays gated on those
+  results and on §10's measurements, which exist for loopback clusters only (harper-pro#824).
 
 ### 14. Decomposition and implementation status
 

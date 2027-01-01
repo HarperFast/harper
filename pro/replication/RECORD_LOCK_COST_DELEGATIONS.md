@@ -16,7 +16,8 @@ The raw results of every run land in a JSON file (`RECORD_LOCK_BENCH_OUT`). Not 
 `test:integration:cluster`: it measures, it does not gate.
 
 The feature is enabled for the bench cluster only, through the existing `replication.recordLocks`
-gate. The default is unchanged and still off.
+gate, and these runs set `HARPER_TEST_RECORD_LOCK_RESTART_HOLD_MS=0` (since removed) to lift the
+six-minute restart hold. The default is unchanged and still off.
 
 **The BEFORE and AFTER substrates are not identical, and two rows are sensitive to it.** The baseline
 was taken with `core` on the Ricart–Agrawala commit, which sat on an older harper `main`; this run's

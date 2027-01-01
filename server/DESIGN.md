@@ -492,8 +492,9 @@ on the **main thread**, and the main thread loads components with `resources.isW
 (`server/loadRootComponents.ts`), so the componentLoader's `resources.isWorker &&
 extensionModule.handleApplication` gate (`components/componentLoader.ts`) means http's
 `handleApplication` never runs there — the main thread's `universalHeaders` array holds no
-configured headers. `universalHeaders` is per-thread module state. Pro's unlicensed notice is likewise
-added by each worker (`refreshUnlicensedHeader`, `pro/licensing/usageLicensing.ts`).
+configured headers. `universalHeaders` is per-thread module state. The one entry the main thread can
+carry is Pro's unlicensed notice, which `recordUsage` (`pro/licensing/usageLicensing.ts`) sets or clears
+there; each worker keeps its own copy current through `refreshUnlicensedHeader`.
 Corollary: with `threads: 0` the ops API shares the worker where `handleApplication` _did_ run,
 so ops responses **will** carry the headers there (benign).
 

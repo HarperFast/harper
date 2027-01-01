@@ -273,16 +273,23 @@ backoff) nor restricts itself to one worker — pre-existing LMDB behavior, not 
 Two things a purge does **not** need to coordinate, both load-bearing for the continuous cadence.
 Unlinking a segment a consumer has mapped is safe **on POSIX**: the inode outlives the unlink, and the
 mapping cache (`_logBuffers`) and the newest-segment fast path (`_currentLogBuffer`) hold only
-`WeakRef`s — so nothing pins a purged inode and no cross-worker cache invalidation is
-required. Windows does not share that property: deleting a mapped segment raises a sharing violation,
+`WeakRef`s — so no cache pins a purged inode and no cross-worker cache invalidation is
+required; an open iterator does hold its current segment, and that file's disk space, until it advances
+or is collected. Windows does not share that property: deleting a mapped segment raises a sharing violation,
 so the purge throws, is warn-logged, re-arms, and makes no progress for as long as a consumer holds the
 mapping. The continuous cadence therefore turns a Windows retention stall into a steady state rather
 than a one-off, and nothing covers it — the Rocks retention integration test skips win32.
 What a purge can still take is the segment a lagging consumer has not mapped yet: when
 `TransactionLog.query()`'s iterator would advance past segments it can no longer read, it throws
 `TransactionLogGapError` (rocksdb-js `src/transaction-log-reader.ts`, HarperFast/rocksdb-js#805). A
-consumer that far behind needs a full copy rather than log replay, which replication decides from the
-[per-log purge bounds](#per-log-purge-bounds); it is not a reason to hold retention.
+consumer that far behind needs a full copy rather than log replay, so the gap is not a reason to hold
+retention, but only one of its two cases leads to a copy:
+
+- **At subscribe,** replication compares the resume position with the
+  [per-log purge bounds](#per-log-purge-bounds) and decides there whether a copy is needed.
+- **Mid-stream,** nothing escalates. The merged reader (`failLog`, `resources/RocksTransactionLogStore.ts`)
+  logs the error and reports that log as done; replication withholds its origin-floor certification and
+  starts no copy, so the peer misses that log's writes at least until it resubscribes.
 
 Retirement is two things, and teardown needs both. `stopAuditCleanup()` latches the loop closed and
 cancels the pending timer, and it **returns a drain barrier** — a promise that settles once the pass
