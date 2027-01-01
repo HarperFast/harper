@@ -243,8 +243,6 @@ origin)` sharing one request and one nonce is only sound for a caller whose depe
 | **Do less**         | Document the hole classes instead of poisoning; clear poison on `COPY_COMPLETE`.                                                                                                                                                                                                                | Rejected by the task owner (2026-09-15); and a base copy cannot re-deliver an absence (fact 3).                                                                                                                                                  |
 | **Chosen**          | Exact same-table nonce barriers for every unsatisfied cross-origin dependency and for recovery; permanent durable per-`(origin, table)` poison from every drop and from core's failure hook; self-origin decided by the ever-recloned flag; bounded, authorized requests, one barrier per wait. | Every admission rests on an entry the origin appended after the write in question and this node committed, over a stream with no recorded hole for that table; nothing rests on a key comparison, a cursor, or a timeout.                        |
 
-The planning rounds that produced this table are in harper-pro#822's description.
-
 ## Testing
 
 - `unitTests/replication/recordLockFreshness.test.mjs` — the barrier wait over injected

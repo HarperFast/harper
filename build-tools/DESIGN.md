@@ -24,7 +24,7 @@ Copied manifests omit only unused optional `react-native-fs` edges and optional-
 
 The Docker image uses a normal global tarball install. Bundled JavaScript versions stay fixed on npm 10, 11 and 12, but **the unbundled native subtrees and externally supplied peers can still resolve ranged transitives**; exact root pins do not make the entire image reproducible. A consumer's conflicting dependencies/overrides can also split shared unbundled modules, which the installation checker reports. Bundled CVE fixes require a Harper lock update and release; rebuilding an unchanged tarball keeps the same JavaScript bytes. Bundles are not deduplicated with the consumer's packages.
 
-The PR-gated consumer matrix installs the Linux-produced archive on Linux/npm 10, 11 and 12 and Windows/npm 11, runs consumer `npm ci`, verifies the bundle and module resolution, opens both engines and checks filtering, then tests a global install. Docker smoke repeats the installed-version/resolution checks against the source lock on the image's platform; nightly downstream application tests use the same artifact.
+The PR-gated consumer matrix installs the Linux-produced archive on Linux/npm 10, 11 and 12 and Windows/npm 12, runs consumer `npm ci`, verifies the bundle and module resolution, opens both engines and checks filtering, then tests a global install. Docker smoke repeats the installed-version/resolution checks against the source lock on the image's platform; nightly downstream application tests use the same artifact.
 
 ## The published image runs `tini -g` as PID 1, not Harper (`Dockerfile`)
 
@@ -38,7 +38,7 @@ user-visible in four ways worth knowing before changing the entrypoint:
 - **`-g` forwards `docker stop`'s SIGTERM to Harper's process group**, not just Harper. This reaches
   descendants a component spawns in-group — they now receive SIGTERM directly instead of only seeing
   their parent go away — and is the boundary most likely to change behaviour for such a component. It
-  does **not** reach Harper-managed subprocesses: `utility/processManagement/processManagement.js`
+  does **not** reach Harper-managed subprocesses: `utility/processManagement/processManagement.ts`
   forks them `detached: true`, which `setsid()`s them into their own group and session, so tini's
   group signal never arrives.
 - **`docker exec … ps` and anything keying off PID 1** now sees `tini`, not `node`.

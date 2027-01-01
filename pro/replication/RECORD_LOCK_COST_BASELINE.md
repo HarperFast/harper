@@ -1,6 +1,6 @@
 # Cluster record locks: cost baseline (Ricart–Agrawala, harper-pro#822)
 
-The before-figures the replacement protocol (harper `docs/record-lock-ownership.md` §10) has to beat.
+The before-figures the replacement protocol (harper `resources/record-locks.md` §10) has to beat.
 Numbers, not tuning: nothing in the lock protocol was changed to produce them.
 
 ```

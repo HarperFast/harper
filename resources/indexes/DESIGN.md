@@ -395,8 +395,8 @@ only the wrapper's minimum search pool for ordinary-versus-expensive query isola
 scaling with host CPU. Read-only handles reserve search threads and queue bytes, but the wrapper
 does not reserve their validation-only indexing-thread or writer-memory values.
 
-Every runtime flush is a native publication barrier. Full-text activation chooses and benchmarks the
-runtime flush thresholds; the adapter does not reinterpret a flush because the runtime uses durable
+Every runtime flush is a native publication barrier. Full-text registers with the runtime's default
+flush thresholds; the adapter does not reinterpret a flush because the runtime uses durable
 cursor progress to bound replay work and transaction-log retention.
 
 The native commit payload contains Harper's exact derived-index cursor. A publish makes the Tantivy
@@ -892,7 +892,8 @@ layer-0 maximum it has; the JS graph's own cap in `addConnection` governs non-`n
 only. A binary-code v2 slot reopens the question.
 
 Upgrading a plane built at 128 costs one rebuild per node, the first time a process opens it under
-the new default; no GA release line carries plane files, so this reaches 5.3 pre-releases only.
+the new default; the default changed in 5.3.0-beta.2, before any GA release, so this reaches only earlier
+5.3 pre-releases.
 Declaring `nativePlaneLayer0Cap: 128` does not avoid that rebuild — adding the property changes the
 attribute's canonical structural options, which reindexes the attribute by itself
 (`indexOptionsStructurallyChanged` in `resources/databases.ts`); it preserves the geometry only once

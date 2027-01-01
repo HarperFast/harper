@@ -20,34 +20,13 @@ A request entering `http.ts` does **not** go through Fastify unless no Harper ha
 
 ### Core dispatch
 
-- `Server.ts` — Defines the `Server` interface — the contract that protocol plugins use to register listeners. Has `socket()`, `http()`, `ws()`, `upgrade()`, `contentTypes`, `getUser()`, `operation()`, `replication`, etc.
-- `http.ts` — Native HTTP/WS server. Registration entry points (`onRequest`, `onUpgrade`, `onWebSocket`), per-port middleware chains, UDS support, PROXY protocol. **See section map below.**
 - `middlewareChain.ts` — Topological sort respecting `before`/`after` constraints on listener registrations (`topoSort`). Falls back to registration order on cycle. Also `urlPath`/`host` sub-route dispatch: a mount is a prefix with a segment boundary, the mount prefix is stripped from `request.pathname` before the sub-chain runs, and the root mount `'/'` normalizes to _no_ path constraint (joins the default chain, nothing stripped — #1766).
-- `REST.ts` — Resource-routed REST handler: URL → `Resource.getResource()` → method dispatch + content negotiation.
-- `graphqlQuerying.ts` — GraphQL query/mutation/subscription execution against Resources.
-- `mqtt.ts` — MQTT broker (connect/sub/pub mapped onto Resource interface).
-- `DurableSubscriptionsSession.ts` — Persistent subscription state (resume across reconnects).
-
-### Operations & Fastify
-
-- `operationsServer.ts` — Boots Fastify for operations API. `buildServer()` constructs the server; `handler()` parses `{operation: ...}` and dispatches.
-- `fastifyRoutes.ts` — Legacy custom functions. Discovers routes from each component's `routes/` folder.
 
 ### Helpers
 
-- `serverHelpers/Request.ts` — Wraps `IncomingMessage` with Harper-specific fields (user, response, headers).
-- `serverHelpers/Headers.ts` — Header mutation/merge utilities.
-- `serverHelpers/contentTypes.ts` — (de)serialization registry; `serialize`, `serializeMessage`, `getMessageSerializer`, `getDeserializer`.
 - `serverHelpers/sharedMessageEncoding.ts` — Per-message encoding shared across the subscribers of a topic — one serialization per (message, content type) and, for MQTT QoS 0, one PUBLISH packet per (payload, topic, protocol version). Keyed on the message object, which `transactionBroadcast` dispatches by identity to every subscription of a key. **Identity contract:** see below.
-- `serverHelpers/serverUtilities.ts` — `OperationDefinition` and shared helpers.
-- `serverHelpers/OperationFunctionObject.ts` — Wraps an operation handler with metadata.
-- `serverHelpers/JSONStream.ts` — Streaming JSON output for large responses.
-- `nodeName.ts` — Resolves this node's name (config → hostname).
-- `static.ts` — Static file serving for component-bundled assets.
 - `metricsListener.ts` — The optional `analytics.metricsPort` listener: `GET /metrics` with no credentials, on the main thread. Why a listener: [resources/analytics/DESIGN.md](../resources/analytics/DESIGN.md#a-credential-free-scrape-is-granted-by-its-listener-never-by-an-address).
-- `throttle.ts` — Event-loop backpressure: runs a caller's calls one per `setImmediate` cycle and hands a call to the caller's limit handler (HTTP request queues, cache-source resolution) once queue depth × average cycle time passes the limit.
 - `storageReclamation.ts` — Disk-pressure signals to downstream consumers; `getStorageSpaceStats()` is the shared quota-aware (falls back to `statfs`) source of available/free/size storage numbers — used by `Table.getStorageStats()` (#1976). NOT used for blob storage path weighting (`resources/blob.ts`): quota-status.json is a single instance-wide figure, so it can't distinguish between multiple `STORAGE_BLOBPATHS` disks — that still needs raw per-path `statfs`.
-- `serverRegistry.ts` — Trivial registry export.
 - `status/` — `get_status`/`set_status`/`clear_status` over `system.hdb_status`, aggregated with flat component status, `componentStatusComplete` (false when a thread's statuses are missing), an opt-in component tree (`components: true`), and opt-in resolved middleware chains (`middleware: true`, #1573). Both status views render errors with the shared `serializeStatusError()` formatter; raw Error objects remain internal.
 
 > **Subscription message identity.** [sharedMessageEncoding.ts](serverHelpers/sharedMessageEncoding.ts) shares bytes by envelope identity and version ([subscriptionValueIdentity.test.js](../unitTests/resources/subscriptionValueIdentity.test.js)). Internal sharing is sound because `transactionBroadcast` forwards one audit envelope, `auditStore.getValue` memoizes on the entry and `primaryStore.getEntry` guards versions.
@@ -68,13 +47,6 @@ A request entering `http.ts` does **not** go through Fastify unless no Harper ha
 > and objects stay records. Pinned by `integrationTests/mqtt/passthrough-envelope-shape.test.ts`.
 
 ### Threads
-
-- `threads/socketRouter.ts` — Starts the HTTP worker pool (`startHTTPThreads`), dedicated pools such as `replication` (`admittedWorkerPools`) and isolated applications' dedicated workers (`reconcileIsolatedWorkers`); workers bind their own ports, so no socket is routed.
-- `threads/workerPools.ts` — Dedicated worker pools: which pools run, which worker type owns a listener (`claimListener`), and whether this thread binds it (`shouldBindListenerHere`).
-- `threads/manageThreads.ts` — Thread pool lifecycle.
-- `threads/threadServer.ts` — Worker entry point — loads components (`startServers`) and binds each registered server itself (`listenOnPorts`, `reusePort` where the OS has it).
-- `threads/itc.ts` — Inter-thread comms primitives.
-- `transactionLogCooling.ts` — Main-thread timer that cools transaction-log mmaps.
 
 Process-wide shutdown begins by calling `beginProcessShutdown()` in `threads/manageThreads.ts`.
 Once set, it blocks every worker replacement path and makes new `startWorker()`
@@ -154,13 +126,9 @@ The twelve declared package globals are also runtime named exports from `index.t
 
 `npm run outline -- server/http.ts` lists every symbol; these entries say what it cannot.
 
-- `registerUdsCleanupPaths`, `recordUdsBindSuccess`, `cleanupUdsFiles`, `markUdsBindFailed`, `writeUdsMetadata`, `cleanupSocketsDirectory`, `ensureSocketsDirectory` — UDS socket / metadata file lifecycle. The sockets directory is the access gate for these mirrors (they skip TLS and trust the PROXY v2 identity), so `ensureSocketsDirectory` forces it to `0700` at every creator (`http.ts`, `threadServer.ts` Bun and raw TLS) before any registration. A worker that cannot secure it skips its mirror; an isolated worker, reachable only through its mirror, fails startup instead of reporting ready. `writeUdsMetadata` publishes the yaml via `atomicWriteFile`, so readers never see a partial file. Ownership-aware: `recordUdsBindSuccess` captures the inode a worker's own bind confirmed; `cleanupUdsFiles`/`markUdsBindFailed` only unlink a path when the inode on disk still matches, so an overlapping restart's outgoing worker can never delete the replacement that already rebound the same path (see restartWorkers() in manageThreads.js). `publishUdsMetadata` writes a mirror's yaml only after that bind and only while its inode is on disk, so the same check covers the yaml (harper#4436, [threads/DESIGN.md](threads/DESIGN.md)). `cleanupSocketsDirectory` is the separate crash-path sweep, run once from `socketRouter.ts`'s `startHTTPThreads` on main-thread startup, before any worker can bind.
+- `registerUdsCleanupPaths`, `recordUdsBindSuccess`, `cleanupUdsFiles`, `markUdsBindFailed`, `writeUdsMetadata`, `cleanupSocketsDirectory`, `ensureSocketsDirectory` — UDS socket / metadata file lifecycle. The sockets directory is the access gate for these mirrors (they skip TLS and trust the PROXY v2 identity), so `ensureSocketsDirectory` forces it to `0700` at every creator (`http.ts`, `threadServer.ts` Bun and raw TLS) before any registration. A worker that cannot secure it skips its mirror; an isolated worker, reachable only through its mirror, fails startup instead of reporting ready. `writeUdsMetadata` publishes the yaml via `atomicWriteFile`, so readers never see a partial file. Ownership-aware: `recordUdsBindSuccess` captures the inode a worker's own bind confirmed; `cleanupUdsFiles`/`markUdsBindFailed` only unlink a path when the inode on disk still matches, so an overlapping restart's outgoing worker can never delete the replacement that already rebound the same path (see restartWorkers() in manageThreads.ts). `publishUdsMetadata` writes a mirror's yaml only after that bind and only while its inode is on disk, so the same check covers the yaml (harper#4436, [threads/DESIGN.md](threads/DESIGN.md)). `cleanupSocketsDirectory` is the separate crash-path sweep, run once from `socketRouter.ts`'s `startHTTPThreads` on main-thread startup, before any worker can bind.
 - `deliverSocket()` — Exported but called nowhere in core or harper-pro (`proxyRequest` is its only caller); workers bind their own ports.
 - `proxyRequest()` — Exported but called nowhere in core or harper-pro.
-- `getHTTPServer(port, secure, options)` — **The largest function in the file.** Creates/retrieves the underlying Node HTTP/HTTPS server. Wires `request`, `upgrade`, error handlers, TLS context, and the per-port middleware chain.
-- `makeCallbackChain()` — Builds the per-port handler chain via `middlewareChain.topoSort`, and records its resolved order for `get_status`.
-- `buildChains()` — Stores a built chain, and rebuilds every other already-built chain of that kind when the registration is on the `'all'` pseudo-port. See "Middleware ordering" below.
-- `onWebSocket()` / `websocketListeners` (const) — Register WebSocket listener; auto-adds default upgrade handler the first time it runs for a port. Underlying list of registrations.
 - `enableProxyProtocol()` — PROXY v1/v2 stripping on UDS mirrors (Node 24+-compatible workaround). Decoding lives in `serverHelpers/proxyProtocol.ts`; v2 TLVs forward the client source address plus the connection's TLS facts a fronting proxy (symphony) observed — ALPN, SNI authority, TLS version/cipher, JA3/JA4 fingerprints, and the mTLS client cert chain. These are surfaced on `request.connectionInfo` (see below); the verified cert chain is additionally exposed with TLSSocket semantics (`authorized`, `getPeerCertificate()`) so HTTP/MQTT mTLS auth works unchanged, and the SSL TLV lets `request.protocol` report `https` on the plaintext UDS mirror. A peer that stalls mid-header is destroyed after `prehandoffTimeout` (default 10s), matching `withProxyProtocol`'s guard on the raw-socket path.
 
 ### Middleware ordering (`before` / `after`)
@@ -468,19 +436,9 @@ Within a pass, `Resource.ts` resolves each username once (`RecheckPass.memo`) an
 
 ## "Where is X" cheat sheet
 
-- Where do I register a new HTTP handler? — `http.ts → httpServer()` (or `onRequest()` for the request-only form)
-- Where do I register a WebSocket handler? — `http.ts → onWebSocket()`
-- How does `before`/`after` middleware ordering work? — `middlewareChain.ts → topoSort`
-- Where does PROXY protocol get parsed? — `serverHelpers/proxyProtocol.ts` (applied by `http.ts → enableProxyProtocol` / `createH2CProxyFront`)
 - How does an app read forwarded TLS facts (JA3/JA4, ALPN, SNI, mTLS cert)? — `request.connectionInfo` (`ConnectionInfo` from `serverHelpers/proxyProtocol.ts`); only set from a trusted PROXY v2 header on the UDS mirror, never from a request header
 - Why does mTLS revocation checking look up the client cert's issuer itself? — `security/certificateVerification/trustedIssuers.ts` — Node only completes a peer chain from the _listener_ context's store, but Harper's client CAs live on SNI contexts (`security/keys.ts → createTLSSelector`), so a resumed TLS session (and Node 26.8.0/26.8.1, nodejs/node#65579) exposes the leaf alone; `verifyCertificate` recovers the issuer from the published CA set and otherwise applies `failureMode`
-- Where is the REST request → Resource dispatch? — `REST.ts → http()`
-- Where is the operations API request handled? — `operationsServer.ts → handler`
-- How are content types (de)serialized? — `serverHelpers/contentTypes.ts`
-- Why doesn't every MQTT subscriber re-serialize the message it receives? — `serverHelpers/sharedMessageEncoding.ts` (memoized on the message object the fan-out shares); consumed by the outbound listener in `mqtt.ts`
-- Where do durable subscriptions live? — `DurableSubscriptionsSession.ts`
 - How do worker threads get their connections? — Each binds its ports itself after the main thread's first bind (`threads/threadServer.ts → listenOnPorts`, `reusePort` where the OS has it); `threads/socketRouter.ts → startHTTPThreads` starts them
-- Where is the Operations API wired into Fastify? — `operationsServer.ts → buildServer`
 
 ---
 
@@ -524,10 +482,7 @@ on `scope.options.on('change', ...)`. Three invariants to preserve:
   response rather than reusing the request's original `headers`, so `applyUniversalHeaders()` must
   be called again on whichever object actually gets returned — applying it only once, before the
   `status === -1` branch, is a trap that silently drops universal headers on every unhandled/404
-  response. CI first caught this on the uWS shard (the integration suite's only unauthenticated
-  404 case landed there); the same bug existed unnoticed on Bun's parallel `status === -1`
-  branches (`getBunHTTPServer`'s bare-404 return and `bunDelegateToNodeServer`'s two `Response`s)
-  and is fixed alongside it in #1568.
+  response.
 
 **Why the operations API doesn't get these headers in normal mode**: ops requests _do_ flow
 through the Harper-native `requestHandler` (`httpServer()` calls `getServer()` for every
@@ -538,7 +493,8 @@ on the **main thread**, and the main thread loads components with `resources.isW
 extensionModule.handleApplication` gate (`components/componentLoader.ts`) means http's
 `handleApplication` never runs there — the main thread's `universalHeaders` array holds no
 configured headers. `universalHeaders` is per-thread module state. The one entry the main thread can
-carry is Pro's unlicensed notice, which `recordUsage` (`pro/licensing/usageLicensing.ts`) adds there.
+carry is Pro's unlicensed notice, which `recordUsage` (`pro/licensing/usageLicensing.ts`) sets or clears
+there; each worker keeps its own copy current through `refreshUnlicensedHeader`.
 Corollary: with `threads: 0` the ops API shares the worker where `handleApplication` _did_ run,
 so ops responses **will** carry the headers there (benign).
 
